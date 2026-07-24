@@ -63,38 +63,43 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertTrue(scriptText.contains("MDM_ENROLL_STAGED"))
     }
 
-    /// The CA is now delivered as an ordinary configuration profile installed through System Settings —
-    /// the normal interactive way to trust an internal CA — instead of `security add-trusted-cert`,
-    /// whose SecurityAgent sheet is raised by a root CLI with no GUI app, never becomes key, and
-    /// defeated five consecutive automated attempts. The enroll script therefore only pins `/etc/hosts`
-    /// and queues the ROOT profile; nothing in it prompts, so it is fully synchronous.
-    func testEnrollScriptQueuesRootProfileAndNeverTrustsViaCLI() throws {
+    /// The enroll script establishes NO trust of its own. Both routes it has historically tried are
+    /// closed: `security add-trusted-cert` raises a SecurityAgent sheet a root CLI can never focus,
+    /// and a manually installed root PROFILE has not been auto-trusted for TLS since macOS Ventura.
+    /// Trust is written to the admin domain during the preceding minimal-agent boot, so all this
+    /// script does is make the server's DNS name resolve.
+    func testEnrollScriptOnlyPinsTheHostAndTrustsNothing() throws {
         let controller = try MDMServerController.makeFresh()
         let script = controller.enrollScript()
 
-        // The prompt-raising CLI trust step is gone.
-        XCTAssertFalse(
-            script.contains("add-trusted-cert"),
-            "CA trust must come from the root PROFILE install, not the un-driveable CLI sheet")
+        // Checked against the script's EXECUTABLE lines only. The script carries a comment recording
+        // why each of these routes is closed, and that record is worth more than the convenience of a
+        // whole-file substring match — a future reader reaching for one of them should find the reason
+        // in place rather than rediscover it over thirteen live runs.
+        func assertNeverInvoked(_ needle: String, _ why: String) {
+            for line in script.split(separator: "\n") {
+                let code = line.drop(while: { $0 == " " })
+                guard !code.hasPrefix("#") else { continue }
+                XCTAssertFalse(code.contains(needle), "\(why): \(code)")
+            }
+        }
+        assertNeverInvoked(
+            "add-trusted-cert",
+            "the CLI trust sheet is un-driveable; trust comes from the minimal-agent boot")
+        assertNeverInvoked(
+            MDMServerController.Artifact.rootProfile,
+            "installing the root profile manually cannot establish TLS trust on Ventura or later")
+        assertNeverInvoked(
+            MDMServerController.Artifact.profile,
+            "the enrollment profile is opened by the host, after the pre-flight passes")
         // Synchronous: nothing prompts, so no backgrounding or sentinel.
         XCTAssertFalse(script.contains("disown"))
         XCTAssertFalse(script.contains("BGLOG"))
         XCTAssertTrue(script.contains("MDM_ENROLL_STAGED"))
 
-        // It queues the ROOT profile — not the enrollment profile, which the host opens only after the
-        // CA is trusted.
-        XCTAssertTrue(script.contains(MDMServerController.Artifact.rootProfile))
-        XCTAssertFalse(
-            script.contains(MDMServerController.Artifact.profile),
-            "the enrollment profile must not be opened until the CA root is installed")
-
-        // `open` runs unprivileged so the profile queues in the console user's System Settings.
-        var sawOpen = false
-        for line in script.split(separator: "\n") where line.contains("open \"$ROOT_PROFILE\"") {
-            sawOpen = true
-            XCTAssertFalse(line.contains("sudo"), "open must run unprivileged: \(line)")
-        }
-        XCTAssertTrue(sawOpen, "the script must open the CA root profile")
+        // What it must still do: pin the server name to the discovered gateway.
+        XCTAssertTrue(script.contains("/etc/hosts"))
+        XCTAssertTrue(script.contains(controller.config.serverDNSName))
 
         // Console-user canary present; script is not wrapped in sudo and tolerates `open`'s exit.
         XCTAssertTrue(script.contains("stat -f%Su /dev/console"))
@@ -102,9 +107,9 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertTrue(script.contains("set -uo pipefail"))
     }
 
-    /// The root profile must be a standalone, installable profile carrying exactly the CA — and
-    /// unsigned, since signing it with the CA it delivers would be circular.
-    func testRootProfileCarriesOnlyTheCAAndIsUnsigned() throws {
+    /// The root profile generator is retained for hand diagnosis, but it must NOT be staged: staging
+    /// it is what invited the dead end of trying to bootstrap trust from a manual profile install.
+    func testRootProfileIsGeneratableButNotStaged() throws {
         let controller = try MDMServerController.makeFresh()
         let data = try controller.rootProfile()
         let dict = try MDMPlist.parse(data)  // plain plist ⇒ unsigned
@@ -119,14 +124,18 @@ final class MDMServerControllerTests: XCTestCase {
             Array(try XCTUnwrap(payloads[0]["PayloadContent"] as? Data)),
             try controller.ca.rootCertificateDER())
 
-        // Staged alongside the enrollment profile so the guest can install them in order.
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-root-profile-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         try controller.stageArtifacts(into: dir)
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(MDMServerController.Artifact.rootProfile).path),
+            "the root profile must not be staged into the guest share")
+        // The bare `.cer` IS staged — the host's pre-flight verifies trust against it in the guest.
         XCTAssertTrue(
             FileManager.default.fileExists(
-                atPath: dir.appendingPathComponent(MDMServerController.Artifact.rootProfile).path))
+                atPath: dir.appendingPathComponent(MDMServerController.Artifact.caCert).path))
     }
 
     /// The enrollment profile must be CMS-signed by a CA-issued leaf, and the signature must
@@ -148,11 +157,16 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertGreaterThan(signed.count, unsigned.count)
     }
 
-    /// Signing must never be what breaks enrollment: the profile still installs unsigned, so the
-    /// controller degrades to the unsigned plist rather than throwing.
-    func testEnrollmentProfileStillProducedIfSigningIsUnavailable() throws {
+    /// The staged profile is always the SIGNED one. This used to fall back to the unsigned plist on a
+    /// signing failure, on the theory that "an unsigned profile still installs" — but an unsigned
+    /// enrollment profile is exactly what macOS refuses with an authentication error, so the fallback
+    /// could only convert a precise host-side bug into an unattributable failure inside the guest.
+    func testStagedEnrollmentProfileIsAlwaysTheSignedForm() throws {
         let controller = try MDMServerController.makeFresh()
-        XCTAssertNoThrow(try controller.enrollmentProfile())
+        let staged = try controller.enrollmentProfile()
+        XCTAssertThrowsError(
+            try MDMPlist.parse(staged),
+            "the staged profile must be CMS-signed, never a bare plist")
         XCTAssertNoThrow(try controller.unsignedEnrollmentProfile())
     }
 

@@ -354,7 +354,13 @@ import Testing
         // slash) while `root` here does not, and URL equality is literal about that distinction.
         #expect(bundle.mdmStateURL.deletingLastPathComponent().path == bundle.root.path)
         #expect(bundle.mdmStateURL != bundle.metadataURL)
-        #expect(bundle.mdmDiagnosticsURL.path.hasSuffix("/Diagnostics/MDM"))
+        // Diagnostics live OUTSIDE the bundle, keyed by its name. Inside it, they were destroyed by
+        // the next clean rebuild or "Delete & reinstall" — so the evidence for a failed enrollment was
+        // routinely deleted by the first step taken to investigate it.
+        #expect(bundle.mdmDiagnosticsURL.path == "/tmp/Diagnostics/example.bundle/MDM")
+        #expect(
+            bundle.provisioningDiagnosticsURL.path == "/tmp/Diagnostics/example.bundle/Provisioning")
+        #expect(!bundle.mdmDiagnosticsURL.path.hasPrefix(bundle.root.path + "/"))
     }
 
     // MARK: - Base status (bundle.json ⇄ MacVMBaseStatus, provisioning readback)
@@ -1723,6 +1729,35 @@ import Testing
             (text: "Nucleic MDM Enrollment", box: profile),
             (text: "Installed", box: .zero),
         ]) == .installed)
+    }
+
+    /// macOS 27's Device Management pane renders an installed profile as its display name over an
+    /// "<n> settings" subtitle and never prints the word "Installed" — so keying `.installed` on that
+    /// word alone classified a *completed* install as "there is still a row to open". A live run
+    /// stalled exactly there: the CA root profile sat installed and selected on screen while the pass
+    /// re-clicked its row, exhausted the click budget, and then idled to its deadline.
+    @Test func uamdmClassifierReadsTheMacOS27InstalledRow() {
+        let row = CGRect(x: 0.2, y: 0.4, width: 0.3, height: 0.05)
+        #expect(MacVMEngine.uamdmApprovalAction(
+            in: [
+                (text: "Nucleic MDM Root CA", box: row),
+                (text: "1 setting", box: .zero),
+            ],
+            profile: .root) == .installed)
+        // Plural, and with the surrounding pane chrome the real screen carries.
+        #expect(MacVMEngine.uamdmApprovalAction(
+            in: [
+                (text: "Device Management", box: .zero),
+                (text: "Work or School Account", box: .zero),
+                (text: "Nucleic MDM Enrollment", box: row),
+                (text: "3 settings", box: .zero),
+            ],
+            profile: .enrollment) == .installed)
+        // A row with no settings subtitle is still just a row to open — the hint must not fire on the
+        // pending/downloaded state, which is the one the loop genuinely has to click.
+        #expect(MacVMEngine.uamdmApprovalAction(
+            in: [(text: "Nucleic MDM Root CA", box: row)],
+            profile: .root) == .openEnrollmentProfile(row))
     }
 
     @Test func uamdmPasswordFieldIsClickedAtItsBoxCenter() {

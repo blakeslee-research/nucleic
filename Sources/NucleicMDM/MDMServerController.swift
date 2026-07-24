@@ -23,8 +23,10 @@ public struct MDMServerController: Sendable {
     /// Staged-artifact filenames (shared by the generator here and the enroll script).
     public enum Artifact {
         public static let caCert = "nucleic-mdm-ca.cer"
-        /// The CA root as its own installable profile, opened and installed BEFORE ``profile`` so the
-        /// guest trusts the CA by the time the enrollment profile is validated.
+        /// The CA root as its own installable profile. **Not staged and not part of the enrollment
+        /// flow** — a manually installed profile's root has not been auto-trusted for TLS since macOS
+        /// Ventura, so this could never bootstrap the trust it was introduced to provide. Retained
+        /// only for hand diagnosis of a guest's profile UI.
         public static let rootProfile = "nucleic-mdm-ca.mobileconfig"
         public static let profile = "nucleic-mdm-enroll.mobileconfig"
         public static let enrollScript = "mdm-enroll.sh"
@@ -137,9 +139,13 @@ public struct MDMServerController: Sendable {
 
     // MARK: - Artifacts
 
-    /// The enrollment `.mobileconfig` bytes.
     /// The CA root as a standalone, installable configuration profile. Unsigned by necessity: signing
     /// it with the CA it carries would be circular.
+    ///
+    /// **Not used by enrollment.** Installing this by hand puts the certificate in the System keychain
+    /// but leaves its SSL trust unset on macOS Ventura and later, so it cannot bootstrap the check-in
+    /// TLS or the enrollment profile's signature — the job it was added for. Kept as a diagnostic
+    /// artifact only; real trust comes from the minimal-agent boot's admin-domain trust write.
     public func rootProfile(uuids: MDMEnrollmentProfile.RootUUIDs = MDMEnrollmentProfile.RootUUIDs())
         throws -> Data
     {
@@ -157,14 +163,17 @@ public struct MDMServerController: Sendable {
     }
 
     /// The enrollment `.mobileconfig` to stage: CMS-signed by a CA-issued leaf so System Settings shows
-    /// it as verified rather than "Not Signed", and so its certificate payloads are trusted rather than
-    /// merely installed. Falls back to the unsigned plist if signing fails — an unsigned profile still
-    /// installs, so a signing problem must not be the thing that breaks enrollment.
+    /// it as verified rather than "Not Signed".
+    ///
+    /// A signing failure now **throws** rather than falling back to the unsigned plist. The old
+    /// fallback was written on the theory that "an unsigned profile still installs", but an unsigned
+    /// enrollment profile is precisely what macOS refuses with an authentication error — so the
+    /// fallback could only ever convert a precise, host-side signing bug into an unattributable GUI
+    /// failure inside the guest.
     public func enrollmentProfile(uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs())
         throws -> Data
     {
-        let unsigned = try unsignedEnrollmentProfile(uuids: uuids)
-        return (try? MDMProfileSigner.sign(profile: unsigned, using: ca)) ?? unsigned
+        try MDMProfileSigner.sign(profile: try unsignedEnrollmentProfile(uuids: uuids), using: ca)
     }
 
     /// The CA root certificate in DER (`.cer`).
@@ -172,21 +181,23 @@ public struct MDMServerController: Sendable {
         Data(try ca.rootCertificateDER())
     }
 
-    /// The in-guest enroll script. Discovers the vmnet gateway, pins the server DNS name to it, and
-    /// queues the **CA root profile** for installation. The host then drives System Settings to install
-    /// it and only afterwards opens the enrollment profile (``openEnrollmentProfileCommand``).
+    /// The in-guest enroll script. Discovers the vmnet gateway and pins the server DNS name to it, so
+    /// the enrollment profile's stable URL resolves. That is now its whole job.
     ///
-    /// It runs **as the console (agent) user**, not under a single `sudo bash`: `open` must register
-    /// the downloaded profile in the *console user's* System Settings ▸ Device Management (run as root
-    /// it registers for root, and the GUI shows nothing to approve — finding 1). Only the `/etc/hosts`
-    /// pin needs privilege, via the agent account's passwordless sudo.
+    /// It runs **as the console (agent) user**, not under a single `sudo bash`: only the `/etc/hosts`
+    /// pin needs privilege, via the agent account's passwordless sudo, and the host's subsequent
+    /// `open` of the enrollment profile must register it in the *console user's* System Settings (run
+    /// as root it registers for root, and the GUI shows nothing to approve — finding 1).
     ///
-    /// It no longer runs `security add-trusted-cert`. That command's SecurityAgent sheet is raised by a
-    /// root CLI with no GUI app: it never becomes key, and five consecutive automated attempts typed
-    /// into nothing while the sheet sat inactive (the operator had to click it by hand). Delivering the
-    /// CA as an ordinary configuration profile — the normal interactive way to trust an internal CA —
-    /// routes the approval through System Settings instead, whose install sheet the surface already
-    /// drives successfully. Nothing in this script prompts, so it stays synchronous.
+    /// It establishes no trust of its own, by design. `security add-trusted-cert` raises a
+    /// SecurityAgent sheet owned by a root CLI with no GUI app: it never becomes key, and five
+    /// consecutive automated attempts typed into nothing. Its replacement — delivering the CA as an
+    /// ordinary configuration profile — turned out to be a dead end for a different reason: since
+    /// macOS Ventura a root installed by a MANUALLY installed profile is no longer auto-trusted for
+    /// TLS (auto-trust survives only for roots delivered *by* an MDM, which is what we are enrolling
+    /// into). CA trust is therefore established in the preceding minimal-agent boot, in the admin
+    /// trust domain, and verified by the host before this profile is opened. Nothing here prompts, so
+    /// the script stays synchronous.
     public func enrollScript() -> String {
         """
         #!/bin/bash
@@ -194,7 +205,6 @@ public struct MDMServerController: Sendable {
         # SIP-on; only the /etc/hosts pin uses passwordless sudo. Deliberately not one `sudo bash`.
         set -uo pipefail
         SHARE="$(cd "$(dirname "$0")" && pwd)"
-        ROOT_PROFILE="$SHARE/\(Artifact.rootProfile)"
         HOSTNAME_PIN="\(config.serverDNSName)"
 
         # The console user must be the agent account for `open` to reach a real System Settings, and
@@ -217,18 +227,13 @@ public struct MDMServerController: Sendable {
         fi
         echo "[mdm-enroll] pinned $HOSTNAME_PIN -> $GW"
 
-        # Queue the CA ROOT profile for installation. The host then drives System Settings ▸ Device
-        # Management to install it, and only afterwards opens the enrollment profile.
-        #
-        # This replaces the CLI keychain-trust command, whose SecurityAgent sheet is raised by a root
-        # process with no GUI app: it never becomes key, and five consecutive automated attempts typed
-        # into nothing. The profile-install sheet belongs to System Settings and is already proven
-        # driveable. Nothing here prompts, so the script stays synchronous — no backgrounding.
-        if open "$ROOT_PROFILE"; then
-          echo "[mdm-enroll] opened CA root profile"
-        else
-          echo "[mdm-enroll] WARN: open returned $? (the profile may still have queued)" >&2
-        fi
+        # Nothing else happens here. CA trust is established during the PRECEDING minimal-agent boot,
+        # in the guest's admin trust domain, because neither route available from this boot works:
+        # `security add-trusted-cert` raises a SecurityAgent sheet that a root CLI with no GUI app can
+        # never focus, and a root delivered by a MANUALLY installed configuration profile has not been
+        # auto-trusted for TLS since macOS Ventura (it installs with SSL trust "no value specified").
+        # The host verifies that trust — with macOS's own verdict — before it opens the enrollment
+        # profile (`preflightEnrollment`), so this script only has to make the name resolve.
         echo "MDM_ENROLL_STAGED"
         """
     }
@@ -247,8 +252,11 @@ public struct MDMServerController: Sendable {
     ) throws -> URL {
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)
+        // The `.cer` is staged for the host's pre-flight (`security verify-cert -p ssl` in the guest),
+        // not for installation — the guest was made to trust it during the minimal-agent boot. The
+        // standalone root PROFILE is deliberately NOT staged: installing it manually cannot establish
+        // TLS trust on macOS Ventura or later, so staging it would only invite that dead end again.
         try caCertificateDER().write(to: directory.appendingPathComponent(Artifact.caCert))
-        try rootProfile().write(to: directory.appendingPathComponent(Artifact.rootProfile))
         try enrollmentProfile(uuids: uuids).write(
             to: directory.appendingPathComponent(Artifact.profile))
         let scriptURL = directory.appendingPathComponent(Artifact.enrollScript)

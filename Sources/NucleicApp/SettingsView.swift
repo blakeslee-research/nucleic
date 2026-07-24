@@ -747,6 +747,15 @@ private struct MacVMSettingsTab: View {
                         } label: {
                             Label("Rebuild / re-provision base image", systemImage: "arrow.clockwise")
                         }
+                        // The MDM pass alone, against the existing install: minutes instead of the ~40
+                        // a rebuild costs, over the identical Mode A path. Without this the only way to
+                        // exercise enrollment was a full rebuild, which is why the fast loop the repair
+                        // was designed around went unused.
+                        Button {
+                            Task { await runMDMRevalidation() }
+                        } label: {
+                            Label("Re-run MDM enrollment pass", systemImage: "checkmark.shield")
+                        }
                         Button(role: .destructive) {
                             confirmingBaseDelete = true
                         } label: {
@@ -1384,6 +1393,21 @@ private struct MacVMSettingsTab: View {
         } catch {
             buildError = "\(error)"
         }
+    }
+
+    /// Re-run only the MDM enrollment/policy pass against the existing base. Shares `building` so the
+    /// panel's controls stay consistent while a guest is booted; the error surfaces in the same place a
+    /// build error does, because to the operator this is the same kind of failure.
+    private func runMDMRevalidation() async {
+        building = true
+        buildError = nil
+        defer { building = false }
+        do {
+            try await store.revalidateMacVMBaseMDMPolicy()
+        } catch {
+            buildError = "\(error)"
+        }
+        baseStatus = await store.macVMBaseStatus()
     }
 
     /// Kick off the Linux base build. `linuxBuilding` routes the shared progress bar to the Linux

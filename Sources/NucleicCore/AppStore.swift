@@ -2740,6 +2740,18 @@ public final class AppStore: ConflictArbiter {
         try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
     }
 
+    /// Re-run **only** the mandatory MDM enrollment/policy pass against the already-built base. Minutes
+    /// rather than the ~40 a full rebuild costs, and it exercises the identical Mode A code path — the
+    /// iteration loop the enrollment repair is worked in. It deliberately does not stamp the
+    /// provisioning recipe: the toolchain and readiness passes have not run, so a success here means
+    /// "enrollment works now", not "this base is publishable". Throws so the panel can surface it.
+    public func revalidateMacVMBaseMDMPolicy() async throws {
+        guard let macVMManager else {
+            throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
+        }
+        try await macVMManager.revalidateBaseMDMPolicy()
+    }
+
     /// Force a re-provision of any engine-built VM base (macOS + Linux) whose provisioning recipe is
     /// older than the one this app version ships — the case where an app update changed the base's
     /// baked-in toolchain/agent. Long-running when it fires, so it's launched off the startup path (a

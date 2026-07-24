@@ -6,11 +6,12 @@ golden-base build complete unattended. The design and the current specification 
 what was tried, what each live run revealed, what was fixed, and — deliberately called out — what was
 tried and turned out to be **wrong**.
 
-**Status at last entry:** the GUI automation drives the whole Device Management flow unattended
-(profile row → confirm → password sheet). The remaining work is CA trust: the CLI trust command could
-not be driven, so CA delivery has been moved to a standalone configuration profile installed through
-System Settings *before* the enrollment profile. That two-phase flow is implemented and unit-verified;
-its first live run is pending.
+**Status at last entry:** CA trust no longer goes through the GUI at all. Both profile-based routes
+are closed by Apple (a manually installed root has not been auto-trusted for TLS since macOS
+Ventura), so trust is now written to the admin trust domain during the *minimal-agent* boot and
+verified by the guest's own `security verify-cert -p ssl`. The enrollment profile is opened only after
+a pre-flight in which macOS itself confirms the root is trusted, the profile's signature verifies, and
+the check-in TLS handshake completes. Implemented and unit-verified; first live run pending.
 
 ---
 
@@ -52,7 +53,8 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | 12 | Final "enroll you" sheet stalls | Focus race + a single shared retry budget | Two-click focus; per-sheet budgets |
 | 13 | Same cert error again | Server trace: **no connection ever arrives**; keystrokes never land (`landed=false`) | Pointer/click race → move-then-settle-then-press |
 | — | (design) fixed-resolution click math | Latent: works only at 1920×1200 | Derive geometry from the captured frame |
-| — | (design) CLI trust sheet can't be focused at all | Root CLI dialog never becomes key | **Deliver CA as a profile via System Settings** (current) |
+| — | (design) CLI trust sheet can't be focused at all | Root CLI dialog never becomes key | Deliver CA as a profile via System Settings (superseded) |
+| 14 | Root CA profile installs, pass still stalls | Two: the loop only asked "am I done?" on `.unknown`, which an installed row never reaches; **and** a manually installed root has not been auto-trusted for TLS since Ventura | Poll the guest every frame; move trust to the minimal-agent boot (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -180,7 +182,71 @@ normalized box through a hardcoded 1920×1200. Now geometry is measured from the
 (`imageSize(ofJPEG:)`), so clicks stay correct at any panel size. The placeholder matcher was also
 loosened to `password`/`passcode`/`pin` with word-scaled tolerance.
 
-### Current change — CA via System Settings, not the CLI
+### Run 14 — REVERSAL: a separate root profile is not trusted either
+
+The two-phase flow ran, and the screenshot settled it: **the CA root profile installed correctly**
+("Nucleic MDM Root CA — 1 setting" under Device ▸ Device Management) and the pass still did not
+proceed. Two independent defects, one in the automation and one in the design:
+
+**1. The approval loop could not recognize its own success.** `installProfileViaComputerUse` asked the
+guest whether it was finished **only inside `case .unknown`**. But an installed profile leaves its row
+on screen, and that row keeps matching `rowBoxes()` — so the classifier returned
+`.openEnrollmentProfile` forever and `.unknown` was never reached. `.installed` could not rescue it
+either: it required the literal OCR text `"Installed"`, and macOS 27 renders an installed profile as
+its name over a **"1 setting"** subtitle. The loop re-clicked the row until `maxControlClicks`, idled
+to the 300 s deadline, and threw — with the profile sitting installed on screen the whole time. A unit
+test asserted the wrong wording, which is why this survived review.
+
+*Fixed:* the guest predicate is polled on a cadence on **every** frame, whatever the screen shows;
+`.installed` no longer returns success on its own but forces an immediate re-ask; the "n settings"
+subtitle is recognized. Pixels can now only ever say "ask the guest again".
+
+**2. The design's premise was false.** The run-13 pivot assumed "a profile-delivered root installed at
+System scope with admin approval is trusted". It is not, and not because of the ordering that run 10
+was blamed on. Since **macOS Ventura**, a root delivered by a *manually installed* profile is
+deliberately not auto-trusted for TLS — Apple DTS: *"this is a deliberate change to bring macOS more
+in line with iOS… you have to manually trust a user-installed root certificate."* The certificate
+installs with SSL trust "no value specified". Auto-trust survives only for roots delivered **by** an
+MDM. So the separate-profile route could never have worked, and would have failed at the next step
+with the same "certificate could not be verified" as run 10 — a fourth reversal, caught by reading
+Apple's documentation rather than by burning another run.
+
+Compounding it, `caIsTrusted` — the completion predicate for that phase — ran
+`security find-certificate`, which proves **presence in a keychain, not trust**. It would have
+returned true for exactly the guests that cannot enrol. `probeCATrusted` had the same flaw while its
+doc comment claimed to answer precisely the question it did not ask.
+
+### Current change — trust in the minimal-agent boot, verified by macOS
+
+CA trust moves **one boot earlier**, into the minimal-agent pass, and stops being a GUI problem:
+
+- The `com.apple.trust-settings.admin` authorization right is relaxed for the length of that boot,
+  `security add-trusted-cert -d -r trustRoot` runs, and the right is restored. The relaxation is
+  **read back before it is relied on** — `authorizationdb write` itself needs `system.right.write`, so
+  it can silently no-op, which is the most likely reason this route was recorded as "doesn't work" the
+  first time it was tried (nothing in that attempt verified the write took effect).
+- Success is the **guest's own evaluation** (`security verify-cert -p ssl`), never a command's exit
+  status. The boot reports `CA=1`/`CA=0` in its STATUS readback and the build fails there, naming the
+  cause, rather than three layers later as an unactionable alert. A root that verifies for `basic` but
+  not `ssl` is called out separately — that is the exact Ventura symptom and needs a different fix.
+- The standalone root profile is no longer staged or opened; Phase 1 is gone. Before the enrollment
+  profile is opened, `preflightEnrollment` asks macOS the three questions that decide the outcome —
+  root trusted for SSL, profile signature verifies, check-in TLS handshake completes — so a broken
+  enrollment is named on the host instead of inferred from a screenshot.
+- `enrollmentProfile()` no longer falls back to an unsigned plist when signing fails. That fallback
+  was justified by "an unsigned profile still installs", but an unsigned enrollment profile is exactly
+  what macOS refuses with an authentication error, so it could only turn a precise host-side bug into
+  an unattributable guest failure.
+- Diagnostics moved **outside** the base bundle (`<root>/Diagnostics/<bundle>/…`). Inside it, they
+  were destroyed by the next clean rebuild or "Delete & reinstall" — so the evidence for run 13 was
+  deleted by the first step taken to investigate it, and this log is all that survived.
+- `revalidateBaseMDMPolicy()` finally has a caller (Settings ▸ Virtual Machines ▸ ⋯ ▸ **Re-run MDM
+  enrollment pass**). It was written as the ~3-minute iteration loop the whole repair depends on and
+  had been unreachable from the app the entire time.
+
+**Live run pending.**
+
+### Superseded — CA via System Settings, not the CLI
 
 Even with the pointer-settle fix, the CLI trust sheet is owned by a root process with **no GUI app**,
 so it never becomes key and could not be driven. Rather than keep fighting focus on a window macOS will
@@ -213,6 +279,10 @@ CLI trust, enrollment profile still CMS-signed). **Live run pending.**
 2. Made the in-profile root the sole trust mechanism (the CA can't bootstrap itself).
 3. Detached CLI `add-trusted-cert` and tried to drive its sheet (the dialog can't be focused;
    superseded by the profile approach).
+4. Delivered the CA as a **separate** profile installed before the enrollment profile, on the theory
+   that the run-10 failure was one of ordering. It was not: since Ventura *no* manually installed
+   profile's root is auto-trusted for TLS, so separateness changes nothing. This one was caught by
+   reading Apple's documentation instead of by another live run — which is the cheaper habit.
 
 The lesson, recorded plainly: changes made on inference about macOS behavior were wrong more than once.
 Finding #9 (duplicate serials) also sat unfixed for nine runs despite being flagged on day one. The
@@ -222,9 +292,14 @@ and CA-trust probes, keystroke-landing checks), and (b) instrument the layer tha
 
 ## Open questions for the next run
 
-- Does the root-profile install sheet confirm with a different button label than the enrollment sheet?
-- Does a profile-delivered root satisfy the check-in TLS (it should, unlike the in-*enrollment*-profile
-  case, because it installs first and separately)?
+- **Does relaxing `com.apple.trust-settings.admin` actually suppress the SecurityAgent prompt on macOS
+  27?** This is the load-bearing unknown, and the run answers it directly: the boot reports `CA=1`, or
+  it reports `CA=0` with the authorization rule and `dump-trust-settings -d` beside it. If the rule
+  read-back shows `allow` and trust still does not land, the next move is writing
+  `/Library/Security/Trust Settings/Admin.plist` directly — that path carries no SIP `restricted` flag
+  on macOS 27, so root can write it — and if *that* fails too, the local-CA approach is exhausted and
+  the answer is a publicly trusted certificate for a real DNS name (no bootstrap to win).
+- With trust established, does the enrollment profile install in **one** approval (no CA phase)?
 - With the pointer-settle fix, does `landed=true` hold consistently for the profile-install password
   sheet?
 - Once the guest connects: does the no-APNs `TokenUpdate` drain the queued FDA + notification profiles
