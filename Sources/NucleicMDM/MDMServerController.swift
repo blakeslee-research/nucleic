@@ -25,6 +25,12 @@ public struct MDMServerController: Sendable {
         public static let caCert = "nucleic-mdm-ca.cer"
         public static let profile = "nucleic-mdm-enroll.mobileconfig"
         public static let enrollScript = "mdm-enroll.sh"
+        /// Written by the enroll script's detached trust+open block when it finishes; carries
+        /// `trust_rc=<n>`. The host polls it to confirm the CA-trust step completed (and with what
+        /// status) after the surface has answered its prompt.
+        public static let enrollDoneSentinel = "mdm-enroll.done"
+        /// stdout/stderr of that detached block, kept on the share for diagnostics.
+        public static let enrollBackgroundLog = "mdm-enroll.bg.log"
     }
 
     /// Create a controller with a fresh CA + identity (base build). Reuse ``init(ca:config:…)`` with a
@@ -140,18 +146,49 @@ public struct MDMServerController: Sendable {
         Data(try ca.rootCertificateDER())
     }
 
-    /// The in-guest enroll script (runs as root during provisioning). Discovers the vmnet gateway,
-    /// pins the server DNS name to it, trusts the CA root in the System keychain, and opens the
-    /// enrollment profile (the GUI approval that follows is driven by the host computer-use surface).
+    /// The in-guest enroll script. Discovers the vmnet gateway, pins the server DNS name to it, trusts
+    /// the CA root in the System keychain, and opens the enrollment profile (the GUI approval that
+    /// follows is driven by the host computer-use surface).
+    ///
+    /// It runs **as the console (agent) user**, not under a single `sudo bash`, for two reasons the
+    /// first live macOS 27 runs surfaced:
+    ///
+    ///  1. `open` must register the downloaded profile in the *console user's* System Settings ▸
+    ///     Device Management. Run as root it registers for root, and the GUI the surface drives shows
+    ///     nothing to approve (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, finding 1).
+    ///  2. `security add-trusted-cert` into the System keychain modifies *admin* trust settings, which
+    ///     on macOS 27 raises a SecurityAgent authorization prompt even for root — confirmed on a live
+    ///     run, and NOT suppressible by an `authorizationdb write … allow` (that was tried and the
+    ///     prompt still appeared). So the prompt must be *answered*, by the host computer-use surface
+    ///     (docs/MACOS_VM_MDM.md §8.0). But that surface loop only runs after this script returns, so
+    ///     the trust step (and the `open` after it) is launched **detached**: the script pins
+    ///     `/etc/hosts`, backgrounds `add-trusted-cert` + `open`, and returns `MDM_ENROLL_STAGED`
+    ///     immediately, leaving the SecurityAgent trust sheet up for the surface to answer. Completion
+    ///     and the trust exit status are reported through the `mdm-enroll.done` sentinel on the share.
+    ///
+    /// The background block writes only to a log file on the share, never the exec channel's stdio, so
+    /// the agent's exec session sees the shell exit promptly and the detached work survives (the base
+    /// build runs it non-interactively, so no SIGHUP reaches the background job on exit).
     public func enrollScript() -> String {
         """
         #!/bin/bash
-        # Nucleic MDM enroll — staged + run by provisioning (docs/MACOS_VM_MDM.md §4). Root, SIP-on.
-        set -euo pipefail
+        # Nucleic MDM enroll — staged + run by provisioning (docs/MACOS_VM_MDM.md §4). Console user,
+        # SIP-on; privileged steps use passwordless sudo. Deliberately not one `sudo bash`, and the
+        # GUI-prompting steps are detached so the host surface can answer their SecurityAgent sheets.
+        set -uo pipefail
         SHARE="$(cd "$(dirname "$0")" && pwd)"
         CA_CERT="$SHARE/\(Artifact.caCert)"
         PROFILE="$SHARE/\(Artifact.profile)"
         HOSTNAME_PIN="\(config.serverDNSName)"
+        DONE="$SHARE/\(Artifact.enrollDoneSentinel)"
+        BGLOG="$SHARE/\(Artifact.enrollBackgroundLog)"
+        rm -f "$DONE"
+
+        # The console user must be the agent account for `open` to reach a real System Settings, and
+        # for the surface to find the enrollment row. A mismatch means auto-login didn't take — report
+        # it (this is the auto-login canary) but continue; the surface still has a chance.
+        CONSOLE_USER="$(/usr/bin/stat -f%Su /dev/console 2>/dev/null || echo unknown)"
+        echo "[mdm-enroll] console user: $CONSOLE_USER (running as $(/usr/bin/id -un))"
 
         echo "[mdm-enroll] discovering vmnet gateway…"
         GW="$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')"
@@ -160,20 +197,32 @@ public struct MDMServerController: Sendable {
         fi
         # Pin the server DNS name to the gateway so the profile's stable URL resolves (the vmnet
         # subnet is not fixed across clones — /etc/hosts is root-writable with SIP on).
-        if grep -q "[[:space:]]$HOSTNAME_PIN\\$" /etc/hosts 2>/dev/null; then
-          sed -i '' "/[[:space:]]$HOSTNAME_PIN\\$/d" /etc/hosts || true
+        sudo /usr/bin/sed -i '' "/[[:space:]]$HOSTNAME_PIN\\$/d" /etc/hosts 2>/dev/null || true
+        printf '%s %s\\n' "$GW" "$HOSTNAME_PIN" | sudo /usr/bin/tee -a /etc/hosts >/dev/null
+        if ! grep -q "[[:space:]]$HOSTNAME_PIN\\$" /etc/hosts; then
+          echo "[mdm-enroll] ERROR: could not pin $HOSTNAME_PIN in /etc/hosts" >&2; exit 1
         fi
-        printf '%s %s\\n' "$GW" "$HOSTNAME_PIN" >> /etc/hosts
         echo "[mdm-enroll] pinned $HOSTNAME_PIN -> $GW"
 
         # Trust the CA root in the System keychain BEFORE enrolling (root payloads inside a manually
-        # installed profile are not auto-trusted on modern macOS; see §2.3).
-        security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_CERT"
-        echo "[mdm-enroll] CA root trusted"
-
-        # Open the enrollment profile — this queues it in System Settings ▸ Device Management. The
-        # host computer-use surface then drives the Install ▸ password approval (UAMDM).
-        open "$PROFILE"
+        # installed profile are not auto-trusted on modern macOS; see §2.3). This raises a SecurityAgent
+        # trust-settings prompt on macOS 27 that only the host surface can answer, so run it — and the
+        # profile open that must follow it — DETACHED, redirected to a log so the exec channel's stdio
+        # closes and this script can return. The surface answers the trust prompt, then the profile
+        # install. Completion + trust rc land in the sentinel the host polls.
+        {
+          TRUST_RC=0
+          sudo /usr/bin/security add-trusted-cert -d -r trustRoot \\
+            -k /Library/Keychains/System.keychain "$CA_CERT" || TRUST_RC=$?
+          echo "[mdm-enroll] add-trusted-cert exit $TRUST_RC"
+          if open "$PROFILE"; then
+            echo "[mdm-enroll] opened enrollment profile"
+          else
+            echo "[mdm-enroll] WARN: open returned $? (the profile may still have queued)"
+          fi
+          printf 'trust_rc=%s\\n' "$TRUST_RC" > "$DONE"
+        } >> "$BGLOG" 2>&1 &
+        disown 2>/dev/null || true
         echo "MDM_ENROLL_STAGED"
         """
     }

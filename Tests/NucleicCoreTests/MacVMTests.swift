@@ -1559,7 +1559,7 @@ import Testing
             (text: "Install", box: install),
             (text: "Unrelated Printer Profile", box: CGRect(x: 0.2, y: 0.7, width: 0.3, height: 0.05)),
         ]
-        #expect(MacVMEngine.uamdmApprovalAction(in: lines, expectedUser: "agent") == .unknown)
+        #expect(MacVMEngine.uamdmApprovalAction(in: lines) == .unknown)
     }
 
     @Test func uamdmClassifierSelectsOnlyExactNucleicControls() {
@@ -1570,30 +1570,48 @@ import Testing
             (text: "Nucleic MDM Enrollment", box: profile),
             (text: "Don't Install", box: dontInstall),
             (text: " Install ", box: install),
-        ], expectedUser: "agent")
+        ])
         #expect(action == .install(install))
 
         #expect(MacVMEngine.uamdmApprovalAction(
-            in: [(text: "Nucleic MDM Enrollment", box: profile)], expectedUser: "agent")
+            in: [(text: "Nucleic MDM Enrollment", box: profile)])
             == .openEnrollmentProfile(profile))
     }
 
-    @Test func uamdmAuthenticationRequiresFullExpectedSecurityAgentContext() {
+    @Test func uamdmInstallAuthRecognizedWithoutTheAccountShortName() {
+        // The live macOS 27 install sheet shows the account's full name, not the short name, so the
+        // classifier must not require the short name (finding 5) — but still needs the intent phrase,
+        // a Password label, and a submit control together.
         let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
         let submit = CGRect(x: 0.7, y: 0.25, width: 0.15, height: 0.04)
         let complete = [
             (text: "System Settings is trying to modify your system settings.", box: .zero),
             (text: "Enter your password to allow this.", box: .zero),
-            (text: "agent", box: .zero),
+            (text: "Nucleic Agent", box: .zero),
             (text: "Password", box: password),
             (text: "Modify Settings", box: submit),
         ]
-        #expect(MacVMEngine.uamdmApprovalAction(in: complete, expectedUser: "agent")
-            == .authenticate(passwordLabel: password, submit: submit))
-        #expect(MacVMEngine.uamdmApprovalAction(
-            in: Array(complete.dropFirst()), expectedUser: "agent") == .unknown)
-        #expect(MacVMEngine.uamdmApprovalAction(in: complete, expectedUser: "different-user")
-            == .unknown)
+        #expect(MacVMEngine.uamdmApprovalAction(in: complete)
+            == .authenticate(kind: .profileInstall, passwordLabel: password, submit: submit))
+        // Drop the intent phrase → no longer an actionable auth sheet.
+        #expect(MacVMEngine.uamdmApprovalAction(in: Array(complete.dropFirst())) == .unknown)
+    }
+
+    @Test func uamdmCertificateTrustSheetIsRecognizedAndDistinctFromInstall() {
+        // The `security add-trusted-cert` SecurityAgent sheet — the confirmed §8.0 blocker — must be
+        // classified as its own kind, with its own "Update Settings" submit, so the loop answers both
+        // it and the later install sheet (each once).
+        let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
+        let submit = CGRect(x: 0.60, y: 0.30, width: 0.15, height: 0.04)
+        let trust = [
+            (text: "You are making changes to the System Certificate Trust Settings.", box: .zero),
+            (text: "Enter your password to continue with \"security\".", box: .zero),
+            (text: "Nucleic Agent", box: .zero),
+            (text: "Password", box: password),
+            (text: "Update Settings", box: submit),
+        ]
+        #expect(MacVMEngine.uamdmApprovalAction(in: trust)
+            == .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit))
     }
 
     @Test func uamdmClassifierDoesNotMistakeNotInstalledForSuccess() {
@@ -1601,11 +1619,11 @@ import Testing
         #expect(MacVMEngine.uamdmApprovalAction(in: [
             (text: "Nucleic MDM Enrollment", box: profile),
             (text: "Not Installed", box: .zero),
-        ], expectedUser: "agent") == .openEnrollmentProfile(profile))
+        ]) == .openEnrollmentProfile(profile))
         #expect(MacVMEngine.uamdmApprovalAction(in: [
             (text: "Nucleic MDM Enrollment", box: profile),
             (text: "Installed", box: .zero),
-        ], expectedUser: "agent") == .installed)
+        ]) == .installed)
     }
 
     @Test func uamdmPasswordPointStaysOnLabelRowAndInsideFramebuffer() {
@@ -1699,7 +1717,10 @@ import Testing
         let labels = [
             MacVMEngine.stateLabel(.openEnrollmentProfile(.zero)),
             MacVMEngine.stateLabel(.install(.zero)),
-            MacVMEngine.stateLabel(.authenticate(passwordLabel: .zero, submit: .zero)),
+            MacVMEngine.stateLabel(
+                .authenticate(kind: .certificateTrust, passwordLabel: .zero, submit: .zero)),
+            MacVMEngine.stateLabel(
+                .authenticate(kind: .profileInstall, passwordLabel: .zero, submit: .zero)),
             MacVMEngine.stateLabel(.installed),
             MacVMEngine.stateLabel(.unknown),
         ]
