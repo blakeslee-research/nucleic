@@ -497,6 +497,26 @@ extension MacVMEngine {
             approvalTimeout: approvalTimeout)
         step("drove System Settings enrollment approval")
 
+        // The enroll script backgrounded the CA-trust + open so the surface could answer the trust
+        // prompt; its sentinel (host-visible on the same share) records whether add-trusted-cert
+        // actually succeeded. Best-effort diagnostics only — the authoritative gate is verify below.
+        let sentinelURL = shareDir.appendingPathComponent(
+            MDMServerController.Artifact.enrollDoneSentinel)
+        if let sentinel = try? String(contentsOf: sentinelURL, encoding: .utf8) {
+            step("enroll trust sentinel: \(sentinel.trimmingCharacters(in: .whitespacesAndNewlines))")
+        } else {
+            recorder?.note(
+                "enroll trust sentinel absent — add-trusted-cert may still be blocked on its prompt, "
+                    + "or the detached block did not complete")
+        }
+        if let bgLog = try? String(
+            contentsOf: shareDir.appendingPathComponent(
+                MDMServerController.Artifact.enrollBackgroundLog), encoding: .utf8),
+            !bgLog.isEmpty
+        {
+            recorder?.note("enroll background log:\n\(Self.indentedGuestOutput(stdout: bgLog, stderr: ""))")
+        }
+
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
         let drained = await waitForDrain(controller: controller, timeout: approvalTimeout)
         guard drained else {
@@ -802,16 +822,17 @@ extension MacVMEngine {
     /// machine. It types the password only into a recognized Apple authorization sheet with a located
     /// password field, and submits with Return.
     ///
-    /// With the CA root now delivered inside the enrollment profile, there is a single password sheet
-    /// (the profile install). It is answered at most ``maxAuthAttempts`` times and only re-answered
-    /// once the sheet has persisted past ``reAuthDelaySeconds`` (a correct answer dismisses it within a
-    /// second, so a still-present sheet means the last attempt failed — a dropped keystroke, say). A
-    /// `cmd+a` precedes the password so a re-type replaces rather than appends. The loop is
-    /// time-bounded rather than iteration-bounded, since a cold System Settings launch plus install can
-    /// exceed the old ~20 s budget (finding 3). It cycles ``deviceManagementPaneCandidates`` only when
-    /// nothing actionable is on screen; a SecurityAgent modal always stays on top, so opening a pane
-    /// behind it never dismisses a prompt.
-    static let maxAuthAttempts = 3
+    /// Two password sheets appear in sequence — the CA-trust sheet raised by the detached
+    /// `add-trusted-cert`, then the profile-install sheet — so the budget covers both with headroom for
+    /// a retry. A sheet is re-answered only once it has persisted past ``reAuthDelaySeconds`` (a
+    /// correct answer dismisses it within a second, so a still-present sheet means the last attempt
+    /// failed — a dropped keystroke, say). A `cmd+a` precedes the password so a re-type replaces rather
+    /// than appends. The loop is time-bounded rather than iteration-bounded, since the trust step's
+    /// latency plus a cold System Settings launch and the install can exceed the old ~20 s budget
+    /// (finding 3). It cycles ``deviceManagementPaneCandidates`` only while nothing enrollment-related
+    /// is on screen; a SecurityAgent modal always stays on top, so opening a pane behind it never
+    /// dismisses a prompt.
+    static let maxAuthAttempts = 5
     static let reAuthDelaySeconds: TimeInterval = 6
     private func approveEnrollmentViaComputerUse(
         target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost,
@@ -842,10 +863,15 @@ extension MacVMEngine {
             lastLines = lines
             let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
             let action = Self.uamdmApprovalAction(in: lines)
-            // Once the enrollment UI (profile row / a password sheet) has appeared, stop re-opening
-            // Device Management panes: a review/install sheet can momentarily read as `.unknown`, and
-            // re-navigating then would dismiss it. Pane cycling exists only to first surface the profile.
-            if case .unknown = action {} else { reachedEnrollmentUI = true }
+            // Once the ENROLLMENT UI (profile row / review sheet / installed) has appeared, stop
+            // re-opening Device Management panes: a review sheet can momentarily read as `.unknown`,
+            // and re-navigating then would dismiss it. Deliberately NOT latched by a password sheet —
+            // the CA-trust sheet appears *before* the profile is queued, so latching on it would stop
+            // pane cycling before the profile row was ever surfaced.
+            switch action {
+            case .openEnrollmentProfile, .install, .installed: reachedEnrollmentUI = true
+            case .authenticate, .unknown: break
+            }
             var acted = false
             switch action {
             case .openEnrollmentProfile(let box):

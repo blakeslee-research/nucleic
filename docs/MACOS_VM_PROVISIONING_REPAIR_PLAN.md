@@ -581,6 +581,34 @@ Verified: build clean; MacVM (142) and NucleicMDM (37) green, with the Enroll-bu
 and the ServerCapabilities-present profile test; the emitted profile again carries ServerCapabilities.
 The install completing and the queue draining are the next run.
 
+### Eighth live run — the CA cannot bootstrap itself from inside the profile (2026-07-23)
+
+`ServerCapabilities` cleared the previous failure and the install proceeded further, then failed with
+**"The certificate could not be verified (authentication error)."** This lands exactly where the
+in-profile `com.apple.security.root` payload was made the *only* trust mechanism, so that bet was
+wrong and **docs/MACOS_VM_MDM.md §2.3 was right**: the identity/check-in TLS is validated before the
+profile's own root payload takes effect, so the CA cannot bootstrap its own validation.
+
+**Fixed:** `security add-trusted-cert` into the System keychain is restored, and it must run *before*
+the profile opens. Because it raises the unsuppressible SecurityAgent trust sheet (§8.0), it is again
+launched **detached** — the script pins `/etc/hosts`, backgrounds `add-trusted-cert` → `open`, and
+returns `MDM_ENROLL_STAGED` immediately so the surface's approval loop can answer that sheet. This is
+now viable where it wasn't before: the generic password-sheet handler is *proven* on hardware (the
+seventh run's install prompt autofilled and submitted correctly). The in-profile root payload is kept
+as well — harmless, and it makes the trust durable in the sealed base — but the System-keychain trust
+is what lets the install succeed. The trust exit status and the detached block's log are read back into
+the transcript.
+
+Two consequences handled: the pane-cycling latch no longer trips on a *password* sheet (the trust sheet
+appears before the profile is queued, so latching there would stop cycling before the profile row was
+ever surfaced — it now latches only on the profile row / review sheet / installed), and the auth budget
+rose 3 → 5 to cover two sheets with retry headroom.
+
+Verified: emitted enroll script passes `bash -n` with the trust step at line 43 preceding `open` at 46,
+both inside the detached block; profile retains root + ServerCapabilities; build clean; MacVM (142) and
+NucleicMDM (37) green, with a test asserting trust precedes open. Two sheets answered in sequence, the
+install completing, and the no-APNs drain are the next run.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so
