@@ -477,6 +477,52 @@ reports per-kind attempt counts (`trust×3`).
 Verified: build clean; MacVM (141) and NucleicMDM (35) green; the field-click test asserts the click
 stays inside the dialog. The trust answer landing, and the profile-install stage, are the next run.
 
+### Fifth live run — OCR corrupted the exact labels, prompting an architecture change (2026-07-23)
+
+This run the trust sheet was on screen but classified `unknown` for all 123 frames again — this time
+because Vision mis-read the very labels the classifier keyed on: the field placeholder "Password" came
+back as **"Peseword"** and the button "Update Settings" as **"Updale Settings"**. `exact("Password")`
+and `exact("Update Settings")` both missed, so the field and button could not be located even though
+the sheet was plainly visible. This is the fragility the exact-label approach always carried.
+
+Two responses — one architectural, one to the OCR itself:
+
+**Removed the CA-trust prompt entirely (the better way).** Apple removed headless MDM-enrollment
+install in macOS 11, so the *profile-install* approval is genuinely unavoidable — but the *trust*
+prompt is not. The CA root is now delivered inside the enrollment profile as a
+`com.apple.security.root` payload (installed first, before the MDM payload's check-in TLS), so the
+single profile-Install approval establishes trust too. `security add-trusted-cert` — and its
+unsuppressible SecurityAgent sheet, the wall that stalled four straight runs — is gone. The enroll
+script is now trivial and synchronous (pin hosts, open profile); no backgrounding, sentinel, or marker
+race. This bets that a profile-delivered root installed at System scope with admin approval is trusted
+for the check-in TLS (the standard enterprise mechanism; the doc's §2.3 "not auto-trusted" caveat
+appears to describe iOS's manual-trust step, which macOS lacks). If it proves wrong, the server log
+will show the check-in TLS failing with no successful drain — a clean, unambiguous signal.
+
+**Made the one remaining prompt generic and OCR-noise-tolerant** (the user's request to detect generic
+Apple password requests rather than brittle exact matches):
+
+- Detection keys on the stable phrase **"Enter your password"** plus a *located* password field — not
+  on a sheet-specific intent phrase or account name. This handles any Apple authorization sheet.
+- The password field is found by **fuzzy match** (Levenshtein ≤ 2 to "password"), so "Peseword" and
+  similar OCR slips still resolve; the lowest such box on screen is the field.
+- Submission is **Return** (the sheet's default button), so the button label is never OCR-matched —
+  removing the "Updale Settings" class of failure entirely.
+- In the sealed base build the only password sheets are our own provisioning prompts and the only
+  secret typed is the machine's own agent password, so a generic detector is safe here; a non-English
+  locale still yields `unknown` rather than speculative input.
+
+Folded in while the check-in path is now imminent: dropped the unimplemented `ServerCapabilities`
+(Workstream 2.1, finding 7) and made the check-in channel ack unmodeled `MessageType`s with an empty
+200 instead of 400 (Workstream 2.2, finding 8) — both would otherwise abort the handshake the profile
+install is about to trigger.
+
+Verified: emitted profile lints clean with payload order root → pkcs12 → mdm and no
+`ServerCapabilities`; emitted enroll script passes `bash -n` with no trust/background steps; build
+clean; MacVM (141) and NucleicMDM (37) green, including fuzzy-field and OCR-noise regressions and the
+ack-don't-throw check-in test. Whether the profile-delivered root establishes trust, and the no-APNs
+drain, are the next run.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so
@@ -495,16 +541,16 @@ stays inside the dialog. The trust answer landing, and the profile-install stage
       phrasings. The safety property stays what it already is: credentials submitted at most once,
       with both a Password label and a submit control required in the same capture. Accept `Install...`
       alongside `Install…`.
-- [ ] 1.6 Make guest state the success signal: OCR drives actions only, and the loop terminates on
+- [x] 1.6 Make guest state the success signal: OCR drives actions only, and the loop terminates on
       `verifyEnrolled`. Tighten `verifyEnrolled` so Mode A requires *User Approved* rather than also
       accepting a bare `MDM enrollment: Yes`.
 
 ## Workstream 2 — MDM protocol conformance
 
-- [ ] 2.1 Remove `ServerCapabilities` from the enrollment profile.
-- [ ] 2.2 Never 400 the check-in channel: add an `other(type:udid:)` case, ack unknown types with an
+- [x] 2.1 Remove `ServerCapabilities` from the enrollment profile.
+- [x] 2.2 Never 400 the check-in channel: add an `other(type:udid:)` case, ack unknown types with an
       empty 200, and reserve 400 for a body that is not a property list (logging its prefix).
-- [ ] 2.3 Regression-test both; they are Linux-runnable in `NucleicMDMTests`.
+- [x] 2.3 Regression-test both; they are Linux-runnable in `NucleicMDMTests`.
 
 ## Workstream 3 — CA and TLS identity correctness
 

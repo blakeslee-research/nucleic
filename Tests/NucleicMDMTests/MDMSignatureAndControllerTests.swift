@@ -51,39 +51,35 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
 
         let scriptText = try String(contentsOf: script, encoding: .utf8)
-        XCTAssertTrue(scriptText.contains("add-trusted-cert"))
         XCTAssertTrue(scriptText.contains("/etc/hosts"))
         XCTAssertTrue(scriptText.contains(controller.config.serverDNSName))
         XCTAssertTrue(scriptText.contains("MDM_ENROLL_STAGED"))
     }
 
-    /// The enroll script must be console-user-scoped and must NOT wedge the exec channel on the CA
-    /// trust prompt: the first live macOS 27 runs showed `security add-trusted-cert` raising a
-    /// SecurityAgent trust-settings sheet that no `authorizationdb` override suppresses, so the prompt
-    /// is answered by the host surface and the trust step runs detached (docs/MACOS_VM_MDM.md §8.0,
-    /// docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md finding 1).
-    func testEnrollScriptBackgroundsTrustAndOpensAsConsoleUser() throws {
+    /// With the CA root now delivered inside the enrollment profile, the enroll script no longer runs
+    /// `security add-trusted-cert` at all — which removes the SecurityAgent trust-settings prompt that
+    /// stalled four consecutive live runs (docs/MACOS_VM_MDM.md §8.0). It just pins `/etc/hosts` and
+    /// opens the profile as the console user; nothing here prompts, so it is fully synchronous.
+    func testEnrollScriptOpensProfileAsConsoleUserWithoutTrustStep() throws {
         let controller = try MDMServerController.makeFresh()
         let script = controller.enrollScript()
 
-        // The trust step self-elevates but is launched detached (backgrounded brace group `} &`), so
-        // the synchronous exec channel returns while its SecurityAgent prompt is still up.
-        XCTAssertTrue(
-            script.contains("sudo /usr/bin/security add-trusted-cert"),
-            "the trust step must self-elevate")
-        XCTAssertTrue(
-            script.contains("} >> \"$BGLOG\" 2>&1 &"),
-            "trust + open must be detached so the exec channel does not wedge on the prompt")
-        XCTAssertTrue(script.contains("MDM_ENROLL_STAGED"))
-        XCTAssertTrue(
-            script.contains(MDMServerController.Artifact.enrollDoneSentinel),
-            "completion must be reported via the sentinel the host polls")
+        // The prompt-raising trust step is gone entirely (the profile carries the root instead).
+        XCTAssertFalse(
+            script.contains("add-trusted-cert"),
+            "the CA-trust step must be removed — the profile's embedded root establishes trust")
+        // Synchronous: no backgrounding, no sentinel.
+        XCTAssertFalse(script.contains("&\n"))
+        XCTAssertFalse(script.contains("disown"))
 
         // `open` must NOT be under sudo — it runs as the console user so the profile queues in their
         // System Settings.
+        var sawOpen = false
         for line in script.split(separator: "\n") where line.contains("open \"$PROFILE\"") {
+            sawOpen = true
             XCTAssertFalse(line.contains("sudo"), "open must run unprivileged: \(line)")
         }
+        XCTAssertTrue(sawOpen, "the script must open the enrollment profile")
 
         // Console-user canary present; script is not wrapped in sudo and tolerates `open`'s exit.
         XCTAssertTrue(script.contains("stat -f%Su /dev/console"))

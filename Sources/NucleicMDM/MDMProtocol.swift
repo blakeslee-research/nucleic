@@ -11,8 +11,14 @@ public enum MDMCheckInMessage: Sendable, Equatable {
     case tokenUpdate(udid: String, pushMagic: String?, tokenHex: String?)
     /// The device is unenrolling (profile removed / `CheckOutWhenRemoved`).
     case checkOut(udid: String)
+    /// Any other check-in `MessageType` we don't model (`SetBootstrapToken`, `GetBootstrapToken`,
+    /// `DeclarativeManagement`, …). These are acked with an empty 200 rather than rejected: a 400 on
+    /// the check-in channel aborts enrollment, and modern `mdmclient` sends several of these during a
+    /// normal handshake (finding 8 / Workstream 2.2).
+    case other(type: String, udid: String)
 
-    /// Parse a check-in plist body.
+    /// Parse a check-in plist body. Only a body that is not a property list with a `MessageType` is a
+    /// hard error; an unrecognized type is carried as `.other` so the server can ack it.
     public static func parse(_ body: Data) throws -> MDMCheckInMessage {
         let dict = try MDMPlist.parse(body)
         guard let type = dict["MessageType"] as? String else {
@@ -29,13 +35,15 @@ public enum MDMCheckInMessage: Sendable, Equatable {
         case "CheckOut":
             return .checkOut(udid: udid)
         default:
-            throw MDMProtocolError.unsupported("unsupported check-in MessageType '\(type)'")
+            return .other(type: type, udid: udid)
         }
     }
 
     public var udid: String {
         switch self {
-        case .authenticate(let u, _), .tokenUpdate(let u, _, _), .checkOut(let u): return u
+        case .authenticate(let u, _), .tokenUpdate(let u, _, _), .checkOut(let u),
+             .other(_, let u):
+            return u
         }
     }
 }

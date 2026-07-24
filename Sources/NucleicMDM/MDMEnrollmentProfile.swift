@@ -22,10 +22,14 @@ public enum MDMEnrollmentProfile {
         public var profile: UUID
         public var identity: UUID
         public var mdm: UUID
-        public init(profile: UUID = UUID(), identity: UUID = UUID(), mdm: UUID = UUID()) {
+        public var root: UUID
+        public init(
+            profile: UUID = UUID(), identity: UUID = UUID(), mdm: UUID = UUID(), root: UUID = UUID()
+        ) {
             self.profile = profile
             self.identity = identity
             self.mdm = mdm
+            self.root = root
         }
     }
 
@@ -34,14 +38,33 @@ public enum MDMEnrollmentProfile {
     /// - Parameters:
     ///   - config: the deployment identifiers/endpoints.
     ///   - identity: the device identity to bake (its PKCS#12 + password).
+    ///   - caCertificateDER: the CA root, delivered as a trusted `com.apple.security.root` payload so
+    ///     installing the profile establishes the TLS trust the MDM check-in needs — instead of a
+    ///     separate `security add-trusted-cert`, whose System-keychain trust-settings change raises a
+    ///     SecurityAgent prompt that cannot be suppressed on macOS 27 (the blocker that stalled four
+    ///     consecutive live runs; docs/MACOS_VM_MDM.md §8.0). A profile-delivered root installed at
+    ///     System scope with admin approval is trusted, and the profile install is the single approval
+    ///     UAMDM already requires — so this removes a whole prompt rather than adding one.
     ///   - uuids: payload UUIDs (defaulted random; pass fixed ones in tests).
     ///   - profileIdentifier: the top-level `PayloadIdentifier`.
     public static func make(
         config: MDMConfiguration,
         identity: MDMDeviceIdentity,
+        caCertificateDER: Data,
         uuids: UUIDs = UUIDs(),
         profileIdentifier: String = "xyz.blakeslee.nucleic.mdm.enroll"
     ) throws -> Data {
+        // Delivered first so the root is present before the MDM payload's check-in TLS runs.
+        let rootPayload: [String: Any] = [
+            "PayloadType": "com.apple.security.root",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": "\(profileIdentifier).root",
+            "PayloadUUID": uuids.root.uuidString,
+            "PayloadDisplayName": "Nucleic MDM Root CA",
+            "PayloadCertificateFileName": "nucleic-mdm-ca.cer",
+            "PayloadContent": caCertificateDER,
+        ]
+
         let identityPayload: [String: Any] = [
             "PayloadType": "com.apple.security.pkcs12",
             "PayloadVersion": 1,
@@ -66,7 +89,9 @@ public enum MDMEnrollmentProfile {
             "ServerURL": config.serverURL,
             "Topic": config.topic,
             "SignMessage": true,
-            "ServerCapabilities": ["com.apple.mdm.per-user-connections"],
+            // No `ServerCapabilities`: advertising `com.apple.mdm.per-user-connections` asks macOS to
+            // open a per-user channel and send user-scoped check-ins this single-device server does not
+            // implement (finding 7 / Workstream 2.1).
         ]
 
         let profile: [String: Any] = [
@@ -81,7 +106,7 @@ public enum MDMEnrollmentProfile {
             "PayloadOrganization": config.organization,
             "PayloadScope": "System",
             "PayloadRemovalDisallowed": false,
-            "PayloadContent": [identityPayload, mdmPayload],
+            "PayloadContent": [rootPayload, identityPayload, mdmPayload],
         ]
 
         return try MDMPlist.serialize(profile)

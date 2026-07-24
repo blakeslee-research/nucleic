@@ -29,8 +29,17 @@ final class MDMProtocolTests: XCTestCase {
         XCTAssertEqual(try MDMCheckInMessage.parse(body), .checkOut(udid: "ABC-123"))
     }
 
-    func testUnsupportedMessageTypeThrows() throws {
+    func testUnmodeledMessageTypeParsesAsOtherNotThrows() throws {
+        // A 400 on the check-in channel aborts enrollment, and modern mdmclient sends types we don't
+        // model (SetBootstrapToken/GetBootstrapToken/…) during a normal handshake. They must parse as
+        // `.other` (the server acks them with an empty 200), not throw (finding 8 / Workstream 2.2).
         let body = try plist(["MessageType": "GetBootstrapToken", "UDID": "x"])
+        XCTAssertEqual(try MDMCheckInMessage.parse(body), .other(type: "GetBootstrapToken", udid: "x"))
+    }
+
+    func testCheckInWithoutMessageTypeStillThrows() throws {
+        // A body that is not a plist with a MessageType is still a hard error (the 400 case).
+        let body = try plist(["UDID": "x"])
         XCTAssertThrowsError(try MDMCheckInMessage.parse(body))
     }
 

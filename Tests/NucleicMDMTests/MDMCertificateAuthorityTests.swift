@@ -83,33 +83,49 @@ final class MDMCertificateAuthorityTests: XCTestCase {
 
 final class MDMEnrollmentProfileTests: XCTestCase {
     private func makeProfile(uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs())
-        throws -> (MDMConfiguration, MDMDeviceIdentity, [String: Any])
+        throws -> (MDMConfiguration, MDMDeviceIdentity, MDMCertificateAuthority, [String: Any])
     {
         let ca = try MDMCertificateAuthority.generate()
         let config = MDMConfiguration.generate()
         let identity = try MDMDeviceIdentity.issue(from: ca)
-        let data = try MDMEnrollmentProfile.make(config: config, identity: identity, uuids: uuids)
-        return (config, identity, try MDMPlist.parse(data))
+        let data = try MDMEnrollmentProfile.make(
+            config: config, identity: identity,
+            caCertificateDER: Data(try ca.rootCertificateDER()), uuids: uuids)
+        return (config, identity, ca, try MDMPlist.parse(data))
     }
 
-    func testProfileIsValidPlistWithBothPayloads() throws {
-        let (_, _, dict) = try makeProfile()
+    func testProfileCarriesRootIdentityAndMDMPayloads() throws {
+        let (_, _, _, dict) = try makeProfile()
         XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
         let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
         let types = payloads.compactMap { $0["PayloadType"] as? String }
+        // The CA root rides in the profile so installing it establishes trust (no add-trusted-cert),
+        // and it is delivered FIRST so the root is present before the MDM check-in TLS runs.
+        XCTAssertEqual(types.first, "com.apple.security.root")
         XCTAssertTrue(types.contains("com.apple.security.pkcs12"))
         XCTAssertTrue(types.contains("com.apple.mdm"))
     }
 
-    func testMDMPayloadReferencesPKCS12Identity() throws {
+    func testRootPayloadHoldsTheCADER() throws {
+        let (_, _, ca, dict) = try makeProfile()
+        let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
+        let root = try XCTUnwrap(
+            payloads.first { $0["PayloadType"] as? String == "com.apple.security.root" })
+        let der = try XCTUnwrap(root["PayloadContent"] as? Data)
+        XCTAssertEqual(Array(der), try ca.rootCertificateDER())
+    }
+
+    func testMDMPayloadReferencesPKCS12IdentityAndDropsServerCapabilities() throws {
         let uuids = MDMEnrollmentProfile.UUIDs()
-        let (config, identity, dict) = try makeProfile(uuids: uuids)
+        let (config, identity, _, dict) = try makeProfile(uuids: uuids)
         let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
         let mdm = try XCTUnwrap(payloads.first { $0["PayloadType"] as? String == "com.apple.mdm" })
         XCTAssertEqual(mdm["IdentityCertificateUUID"] as? String, uuids.identity.uuidString)
         XCTAssertEqual(mdm["ServerURL"] as? String, config.serverURL)
         XCTAssertEqual(mdm["Topic"] as? String, config.topic)
         XCTAssertEqual(mdm["SignMessage"] as? Bool, true)
+        // The unimplemented per-user channel is no longer advertised (finding 7).
+        XCTAssertNil(mdm["ServerCapabilities"])
 
         let p12 = try XCTUnwrap(
             payloads.first { $0["PayloadType"] as? String == "com.apple.security.pkcs12" })
