@@ -1600,18 +1600,44 @@ import Testing
     @Test func uamdmCertificateTrustSheetIsRecognizedAndDistinctFromInstall() {
         // The `security add-trusted-cert` SecurityAgent sheet — the confirmed §8.0 blocker — must be
         // classified as its own kind, with its own "Update Settings" submit, so the loop answers both
-        // it and the later install sheet (each once).
+        // it and the later install sheet (each once). These are the EXACT lines Vision returned on the
+        // live guest: the sentence wraps across three observations, so a per-line substring test for
+        // "Certificate Trust Settings" misses it — the bug that made 153 frames classify `unknown`
+        // while this very sheet sat on screen. Regression pinned with the wrapped lines verbatim.
         let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
         let submit = CGRect(x: 0.60, y: 0.30, width: 0.15, height: 0.04)
-        let trust = [
-            (text: "You are making changes to the System Certificate Trust Settings.", box: .zero),
-            (text: "Enter your password to continue with \"security\".", box: .zero),
+        let trust: [(text: String, box: CGRect)] = [
+            (text: "You are making changes to the", box: .zero),
+            (text: "System Certificate Trust", box: .zero),
+            (text: "Settings.", box: .zero),
+            (text: "Enter your password to continue", box: .zero),
+            (text: "with \"security\".", box: .zero),
             (text: "Nucleic Agent", box: .zero),
             (text: "Password", box: password),
             (text: "Update Settings", box: submit),
+            (text: "Cancel", box: CGRect(x: 0.60, y: 0.24, width: 0.15, height: 0.04)),
         ]
         #expect(MacVMEngine.uamdmApprovalAction(in: trust)
             == .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit))
+    }
+
+    @Test func uamdmContextPhrasesSurviveVisionLineWrapping() {
+        // A context sentence split across OCR observations must still match (reading-order join), but a
+        // Password label + submit control are still required before it becomes an actionable auth sheet.
+        let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
+        let submit = CGRect(x: 0.60, y: 0.30, width: 0.15, height: 0.04)
+        let wrappedNoControls: [(text: String, box: CGRect)] = [
+            (text: "System Certificate Trust", box: .zero),
+            (text: "Settings.", box: .zero),
+        ]
+        // Recognized as trust context, but with no Password/submit it is not yet actionable.
+        #expect(MacVMEngine.uamdmApprovalAction(in: wrappedNoControls) == .unknown)
+        // Add the controls → actionable.
+        #expect(MacVMEngine.uamdmApprovalAction(in: wrappedNoControls + [
+            (text: "password", box: .zero),
+            (text: "Password", box: password),
+            (text: "Update Settings", box: submit),
+        ]) == .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit))
     }
 
     @Test func uamdmClassifierDoesNotMistakeNotInstalledForSuccess() {
