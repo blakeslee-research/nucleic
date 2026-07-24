@@ -648,6 +648,31 @@ granted extra clicks on incidental text noise while starving a genuinely stuck s
 
 Build clean; MacVM (142) and NucleicMDM (39) green.
 
+### Tenth live run — sheet focus, and a shared retry budget (2026-07-24)
+
+The certificate failure is **gone**: the serial fix plus profile signing carried the flow through the
+review sheet and the Enroll confirmation. It then stalled at the last step — "Device Management is
+trying to enroll you in a remote management (MDM) service" — with the password never submitted. The
+operator's step-by-step named both causes precisely.
+
+**A sheet that isn't key swallows the first click.** The trust sheet "is not consistently foregrounded…
+must be manually clicked on to foreground, at which point it is automatically completed" — i.e. the
+typing was always correct, but the sheet was not key, and the first click on a non-key window is
+consumed activating it, so the caret never landed and the keystrokes went nowhere. The answer sequence
+now sends **two** clicks at the password field, 600 ms apart: the first foregrounds the sheet, the
+second places the caret. Both target the same field, so neither can stray onto another control.
+
+**The retry budget was global, not per sheet.** `maxAuthAttempts` was one counter for the whole loop, so
+while the unfocused trust sheet was retried every 6 s it consumed all five attempts — leaving nothing
+for the final enrollment sheet, which is exactly where the run stalled. Attempts are now tracked per
+sheet, keyed by a slug derived from the sheet's own wording (`certificate-trust`, `mdm-enroll`,
+`modify-settings`, `profile-install`), so each gets its own budget and the failure summary reports them
+individually (`certificate-trust×5, mdm-enroll×0` would have made this obvious at a glance).
+
+Verified: build clean; MacVM (143) and NucleicMDM (39) green, including a test that pins the exact
+macOS 27 wording of each sheet to a distinct budget key and asserts two different sheets cannot collide
+onto one.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so

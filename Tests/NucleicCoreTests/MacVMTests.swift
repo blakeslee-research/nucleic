@@ -1605,7 +1605,8 @@ import Testing
             (text: "Password", box: field),
             (text: "Modify Settings", box: CGRect(x: 0.7, y: 0.25, width: 0.15, height: 0.04)),
         ]
-        #expect(MacVMEngine.uamdmApprovalAction(in: install) == .authenticate(passwordField: field))
+        #expect(MacVMEngine.uamdmApprovalAction(in: install)
+            == .authenticate(sheet: "modify-settings", passwordField: field))
         // No "Enter your password" phrase → not an actionable sheet.
         #expect(MacVMEngine.uamdmApprovalAction(in: Array(install.dropFirst(1)).filter {
             !$0.text.contains("Enter your password")
@@ -1627,7 +1628,33 @@ import Testing
             (text: "Peseword", box: field),
             (text: "Updale Settings", box: CGRect(x: 0.6, y: 0.3, width: 0.15, height: 0.04)),
         ]
-        #expect(MacVMEngine.uamdmApprovalAction(in: mangled) == .authenticate(passwordField: field))
+        #expect(MacVMEngine.uamdmApprovalAction(in: mangled)
+            == .authenticate(sheet: "certificate-trust", passwordField: field))
+    }
+
+    @Test func uamdmDistinguishesEachAuthorizationSheetForItsOwnRetryBudget() {
+        // The flow raises several sheets in sequence; each needs its own budget, or retries spent on
+        // the first leave the last unanswered — how a live run stalled on the final MDM enrollment
+        // sheet after exhausting a single shared counter upstream.
+        let field = CGRect(x: 0.44, y: 0.39, width: 0.03, height: 0.02)
+        func sheet(_ intent: String) -> String? {
+            let action = MacVMEngine.uamdmApprovalAction(in: [
+                (text: intent, box: .zero),
+                (text: "Enter your password to continue", box: .zero),
+                (text: "Password", box: field),
+            ])
+            if case .authenticate(let s, _) = action { return s }
+            return nil
+        }
+        #expect(sheet("You are making changes to the System Certificate Trust Settings.")
+            == "certificate-trust")
+        // The exact wording of the final enrollment sheet observed on macOS 27.
+        #expect(sheet("Device Management is trying to enroll you in a remote management (MDM) service.")
+            == "mdm-enroll")
+        #expect(sheet("System Settings is trying to modify your system settings.") == "modify-settings")
+        // Distinct sheets must not collide onto one budget key.
+        #expect(sheet("You are making changes to the System Certificate Trust Settings.")
+            != sheet("Device Management is trying to enroll you in a remote management (MDM) service."))
     }
 
     @Test func passwordFieldFuzzyMatchAndEditDistanceBounds() {
@@ -1750,7 +1777,7 @@ import Testing
         let labels = [
             MacVMEngine.stateLabel(.openEnrollmentProfile(.zero)),
             MacVMEngine.stateLabel(.install(.zero)),
-            MacVMEngine.stateLabel(.authenticate(passwordField: .zero)),
+            MacVMEngine.stateLabel(.authenticate(sheet: "mdm-enroll", passwordField: .zero)),
             MacVMEngine.stateLabel(.installed),
             MacVMEngine.stateLabel(.unknown),
         ]
