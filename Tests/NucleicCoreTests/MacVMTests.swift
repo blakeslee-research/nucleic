@@ -1578,6 +1578,20 @@ import Testing
             == .openEnrollmentProfile(profile))
     }
 
+    @Test func uamdmReviewSheetEnrollButtonIsClicked() {
+        // The macOS 27 profile-review sheet confirms with "Enroll", not "Install" — a live run stalled
+        // because the classifier only knew "Install". The Enroll button (not Ignore/Cancel) is chosen.
+        let enroll = CGRect(x: 0.28, y: 0.24, width: 0.06, height: 0.03)
+        let action = MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Are you sure you want to install this device profile?", box: .zero),
+            (text: "Nucleic MDM Enrollment", box: CGRect(x: 0.4, y: 0.5, width: 0.2, height: 0.03)),
+            (text: "Enroll", box: enroll),
+            (text: "Ignore", box: CGRect(x: 0.55, y: 0.24, width: 0.06, height: 0.03)),
+            (text: "Cancel", box: CGRect(x: 0.62, y: 0.24, width: 0.06, height: 0.03)),
+        ])
+        #expect(action == .install(enroll))
+    }
+
     @Test func uamdmAnyApplePasswordSheetIsAnswerableWithoutSheetSpecificLabels() {
         // Generic detection: the stable "Enter your password" phrase + a located Password field is
         // enough. No account short name, no sheet-specific intent phrase, no submit-button label are

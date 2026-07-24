@@ -558,6 +558,29 @@ Also addressed from the same report:
 Verified: build clean; MacVM (141) and NucleicMDM (37) green. The profile-review → Install → password
 → drain sequence, with clicks now landing correctly, is the next run.
 
+### Seventh live run — the review sheet's button is "Enroll", and ServerCapabilities is required (2026-07-23)
+
+The coordinate fix landed: the double-click now opened the profile-review sheet ("Are you sure you
+want to install this device profile?"). Two issues from there, both confirmed on the live guest — and
+the password-field autofill + Return-submit worked correctly once reached, so those fixes are proven.
+
+- **The confirm button is "Enroll", not "Install".** The macOS 27 review sheet uses "Enroll"; the
+  classifier only knew "Install"/"Install…", so it never clicked. Added "Enroll" (chosen over
+  Ignore/Cancel) as a confirm-button candidate, and `"install this device profile"` as an additional
+  enrollment context. After a manual Enroll click, the flow proceeded exactly as designed.
+
+- **`ServerCapabilities` is mandatory, not harmful — finding 7 was backwards.** After Enroll, the
+  install failed with "MDM payload is missing 'ServerCapabilities' key that indicates it supports a
+  user channel." macOS 27 *requires* the key. Restored
+  `ServerCapabilities: ["com.apple.mdm.per-user-connections"]` in the enrollment profile. Workstream
+  2.2 (ack unmodeled check-ins with an empty 200) is what makes advertising the per-user channel safe:
+  macOS will send user-scoped check-ins we don't fully model, and they are acked so the device channel
+  still drains the InstallProfile queue.
+
+Verified: build clean; MacVM (142) and NucleicMDM (37) green, with the Enroll-button classifier test
+and the ServerCapabilities-present profile test; the emitted profile again carries ServerCapabilities.
+The install completing and the queue draining are the next run.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so
@@ -582,7 +605,9 @@ Verified: build clean; MacVM (141) and NucleicMDM (37) green. The profile-review
 
 ## Workstream 2 — MDM protocol conformance
 
-- [x] 2.1 Remove `ServerCapabilities` from the enrollment profile.
+- [~] 2.1 ~~Remove `ServerCapabilities` from the enrollment profile.~~ **Reversed by the seventh live
+      run:** macOS 27 *requires* the key (install fails without it). It is kept; Workstream 2.2 makes
+      advertising the per-user channel safe by acking the unmodeled check-ins it triggers.
 - [x] 2.2 Never 400 the check-in channel: add an `other(type:udid:)` case, ack unknown types with an
       empty 200, and reserve 400 for a body that is not a property list (logging its prefix).
 - [x] 2.3 Regression-test both; they are Linux-runnable in `NucleicMDMTests`.

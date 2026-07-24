@@ -89,9 +89,13 @@ public enum MDMEnrollmentProfile {
             "ServerURL": config.serverURL,
             "Topic": config.topic,
             "SignMessage": true,
-            // No `ServerCapabilities`: advertising `com.apple.mdm.per-user-connections` asks macOS to
-            // open a per-user channel and send user-scoped check-ins this single-device server does not
-            // implement (finding 7 / Workstream 2.1).
+            // `ServerCapabilities` is REQUIRED on macOS 27: a live run failed profile installation with
+            // "MDM payload is missing 'ServerCapabilities' key that indicates it supports a user
+            // channel." (Finding 7 had it backwards — the key is mandatory, not harmful.) Advertising
+            // the per-user channel makes macOS send user-scoped check-ins (UserAuthenticate, a per-user
+            // TokenUpdate); the server acks the ones it doesn't model with an empty 200 (Workstream
+            // 2.2), which is enough for the device channel to still drain our InstallProfile queue.
+            "ServerCapabilities": ["com.apple.mdm.per-user-connections"],
         ]
 
         let profile: [String: Any] = [
