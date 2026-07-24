@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import os
 
 #if canImport(Vision)
@@ -56,9 +57,17 @@ extension MacVMEngine {
 
     // MARK: - Pure helpers (unit-tested)
 
-    /// Convert a Vision-normalized bounding box (bottom-left origin) to a click point in the
-    /// surface's coordinate space (1920×1200, top-left origin — the same space `capture` and
-    /// `.click` share, see ``MacVMSurfaceHost``).
+    /// Convert a Vision-normalized bounding box (bottom-left origin) to a click point in the surface's
+    /// coordinate space (top-left origin).
+    ///
+    /// `width`/`height` should come from the **capture the box was recognized in**
+    /// (``imageSize(ofJPEG:)``), not from a constant. `MacVMSurfaceHost` guarantees that captures and
+    /// `.click` coordinates share one space, so measuring the frame keeps the two consistent by
+    /// construction — whereas the previous hardcoded 1920×1200 silently misplaced every click if the
+    /// panel, the view size, or the capture normalization ever differed. Vision already hands us a
+    /// resolution-independent box; this is the only place that resolution enters at all.
+    ///
+    /// The defaults remain the documented surface size so pure unit tests can pass a box alone.
     static func clickPoint(
         forNormalizedBox box: CGRect, width: Int = 1920, height: Int = 1200
     ) -> (x: Int, y: Int) {
@@ -67,6 +76,29 @@ extension MacVMEngine {
             y: Int(((1 - box.midY) * CGFloat(height)).rounded())
         )
     }
+
+    /// Click point measured against a captured frame's true dimensions.
+    static func clickPoint(forNormalizedBox box: CGRect, in frame: CGSize) -> (x: Int, y: Int) {
+        clickPoint(
+            forNormalizedBox: box,
+            width: Int(frame.width.rounded()), height: Int(frame.height.rounded()))
+    }
+
+    /// The pixel dimensions of a captured JPEG, read from its header without decoding the image.
+    /// `nil` when the data isn't a readable image; callers fall back to the documented surface size.
+    static func imageSize(ofJPEG data: Data) -> CGSize? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber,
+              width.doubleValue > 0, height.doubleValue > 0
+        else { return nil }
+        return CGSize(width: width.doubleValue, height: height.doubleValue)
+    }
+
+    /// The surface's documented coordinate space, used only when a capture cannot be measured.
+    static let defaultSurfaceSize = CGSize(width: 1920, height: 1200)
 
     /// Recognize text lines in a JPEG framebuffer capture, each with its normalized bounding box.
     /// Runs detached — Vision's synchronous `perform` must not park the engine actor.

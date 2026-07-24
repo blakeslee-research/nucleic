@@ -769,6 +769,30 @@ surface, so it applies to every consumer of the computer-use path, not just enro
 
 Build clean; MacVM (143) green.
 
+### Removing the fixed-resolution assumption
+
+Reviewing the click path surfaced a latent bug independent of the race above:
+`clickPoint(forNormalizedBox:width:height:)` multiplied Vision's normalized box through a **hardcoded
+1920×1200**. Vision already returns resolution-independent coordinates, and `MacVMSurfaceHost`
+guarantees that captures and `.click` share one space — so the constant was both redundant and a silent
+failure waiting to happen: any change to the guest panel, the view size, or the capture normalization
+would misplace *every* click with no error anywhere.
+
+Geometry is now measured from the frame being acted on. `imageSize(ofJPEG:)` reads the capture's true
+dimensions from its header (no decode), and `clickPoint(forNormalizedBox:in:)` scales against that, so
+the only place a resolution enters the system is derived from the same image the text was recognized
+in. The old constants remain solely as a fallback for an unreadable capture and as unit-test defaults.
+
+The placeholder matcher was loosened in the same spirit: it accepts `password`/`passcode`/`pin` with a
+tolerance that scales to the word (about a quarter of its characters), rather than one fixed edit
+distance that was lenient on short words and strict on long ones. It still refuses unrelated short UI
+text — `Wallpaper`, `Cancel`, and `Passkeys Access for Web Browsers` are all rejected by test.
+
+Tests pin the property that matters: the same normalized box maps proportionally onto 1920×1200,
+3840×2400, and a non-16:10 2560×1440 panel, each axis scaling independently.
+
+Build clean; MacVM (145) and NucleicMDM (39) green.
+
 ### Twelfth live run — the decision tree resolves: everything reduces to the trust prompt
 
 The trace answered it on first use. The guest's own probes and the server's connection log agree:

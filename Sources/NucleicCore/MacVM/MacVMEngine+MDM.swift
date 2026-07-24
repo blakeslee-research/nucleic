@@ -109,15 +109,27 @@ extension MacVMEngine {
     /// click point; but OCR frequently corrupts the word, so match any short token within edit distance
     /// 2 of "password" (e.g. "Peseword"). When several match, take the lowest on screen (the field sits
     /// below the account row). `nil` when no plausible field is visible — the caller then does nothing.
+    /// Placeholder spellings a password field may present. Matched fuzzily, so this only needs to cover
+    /// genuinely different words rather than every way OCR can mangle one.
+    static let passwordPlaceholders = ["password", "passcode", "pin"]
+
     static func passwordFieldBox(in lines: [(text: String, box: CGRect)]) -> CGRect? {
         let candidates = lines.compactMap { line -> CGRect? in
             let token = line.text.trimmingCharacters(
                 in: .whitespacesAndNewlines).lowercased()
-            guard token.count >= 5, token.count <= 12,
-                  editDistance(token, "password") <= 2
-            else { return nil }
-            return line.box
+            guard !token.isEmpty, token.count <= 14 else { return nil }
+            // Tolerance scales with the word: a fixed distance of 2 is generous on "pin" and stingy on
+            // "password". Roughly a quarter of the characters may be wrong, which covers the observed
+            // OCR damage ("Peseword") without letting unrelated short words in.
+            let matched = passwordPlaceholders.contains { candidate in
+                guard abs(token.count - candidate.count) <= 2 else { return false }
+                let tolerance = max(1, candidate.count / 4)
+                return editDistance(token, candidate) <= tolerance
+            }
+            return matched ? line.box : nil
         }
+        // Lowest on screen: the password field sits below the account row, and on a sheet that shows
+        // both, the lower one is the field we must type into.
         return candidates.min { $0.midY < $1.midY }
     }
 
@@ -969,6 +981,10 @@ extension MacVMEngine {
                 continue
             }
             lastJPEG = jpeg
+            // Measure the frame we are about to act on. Vision's boxes are normalized, so the ONLY
+            // place a resolution enters is this conversion — taking it from the capture itself keeps
+            // clicks correct whatever the guest panel or surface normalization happens to be.
+            let frame = Self.imageSize(ofJPEG: jpeg) ?? Self.defaultSurfaceSize
             let lines = await Self.recognizeTextLines(inJPEG: jpeg)
             lastLines = lines
             let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
@@ -990,7 +1006,7 @@ extension MacVMEngine {
                 // stable text got none. Bounded, and only while the same state persists.
                 if Self.shouldReact(now: Date(), last: &lastRowClickAt, count: &rowClicks) {
                     acted = true
-                    let point = Self.clickPoint(forNormalizedBox: box)
+                    let point = Self.clickPoint(forNormalizedBox: box, in: frame)
                     recorder?.note("double-click enrollment row at (\(point.x), \(point.y))")
                     await surface.send(
                         name: target.name,
@@ -999,7 +1015,7 @@ extension MacVMEngine {
             case .install(let box):
                 if Self.shouldReact(now: Date(), last: &lastInstallClickAt, count: &installClicks) {
                     acted = true
-                    let point = Self.clickPoint(forNormalizedBox: box)
+                    let point = Self.clickPoint(forNormalizedBox: box, in: frame)
                     recorder?.note("click Enroll/Install at (\(point.x), \(point.y))")
                     await surface.send(
                         name: target.name,
@@ -1015,7 +1031,7 @@ extension MacVMEngine {
                     acted = true
                     authAttempts[sheet] = attempts + 1
                     lastAuthAt[sheet] = Date()
-                    let field = Self.clickPoint(forNormalizedBox: passwordField)
+                    let field = Self.clickPoint(forNormalizedBox: passwordField, in: frame)
                     recorder?.note(
                         "answer \"\(sheet)\" sheet (attempt \(attempts + 1)): "
                             + "focus+click field at (\(field.x), \(field.y))")
