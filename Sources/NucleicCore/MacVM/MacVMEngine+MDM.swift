@@ -154,18 +154,6 @@ extension MacVMEngine {
         return .unknown
     }
 
-    /// The password field sits immediately to the right of its label in the standard SecurityAgent
-    /// sheet. Keep the point within the framebuffer and on the same row; this is used only after the
-    /// strict authentication classifier above has accepted the screen.
-    static func uamdmPasswordFieldPoint(
-        forNormalizedLabelBox box: CGRect, width: Int = 1920, height: Int = 1200
-    ) -> Point {
-        let x = min(0.90, box.maxX + 0.18)
-        return Point(
-            x: Int((x * CGFloat(width)).rounded()),
-            y: Int(((1 - box.midY) * CGFloat(height)).rounded()))
-    }
-
     public enum MDMOrchestrationError: Error, CustomStringConvertible {
         case guestCommandFailed(String)
         case enrollmentNotApproved(String)
@@ -814,11 +802,16 @@ extension MacVMEngine {
     ///
     /// Two SecurityAgent password sheets appear in sequence — the certificate-trust sheet raised by
     /// the (now backgrounded) `security add-trusted-cert`, then the profile-install sheet — so answers
-    /// are tracked per ``AuthKind`` and each is submitted at most once. The loop is time-bounded rather
-    /// than iteration-bounded, because the trust step's own latency plus a cold System Settings launch
-    /// can exceed the old ~20 s iteration budget (finding 3). It cycles ``deviceManagementPaneCandidates``
-    /// only when nothing actionable is on screen; a SecurityAgent modal always stays on top, so opening
-    /// a pane behind it never dismisses a prompt we still owe an answer.
+    /// are tracked per ``AuthKind``. Each is answered at most ``maxAuthAttemptsPerKind`` times and only
+    /// re-answered once the *same* sheet has persisted past ``reAuthDelaySeconds`` (a correct answer
+    /// dismisses the sheet within a second, so a persisting sheet means the last attempt failed — a
+    /// dropped first keystroke, say). A `cmd+a` precedes the password so a re-type replaces rather than
+    /// appends. The loop is time-bounded rather than iteration-bounded, because the trust step's own
+    /// latency plus a cold System Settings launch can exceed the old ~20 s iteration budget (finding
+    /// 3). It cycles ``deviceManagementPaneCandidates`` only when nothing actionable is on screen; a
+    /// SecurityAgent modal always stays on top, so opening a pane behind it never dismisses a prompt.
+    static let maxAuthAttemptsPerKind = 3
+    static let reAuthDelaySeconds: TimeInterval = 6
     private func approveEnrollmentViaComputerUse(
         target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost,
         recorder: MDMDiagnosticsRecorder?, approvalTimeout: TimeInterval
@@ -829,7 +822,8 @@ extension MacVMEngine {
         var lastJPEG: Data?
         var lastLines: [(text: String, box: CGRect)] = []
         var actedFingerprints = Set<String>()
-        var answeredAuth = Set<AuthKind>()
+        var authAttempts: [AuthKind: Int] = [:]
+        var lastAuthAt: [AuthKind: Date] = [:]
         var paneIndex = 0
         var nextPaneOpen = Date()  // surface the pane on the first idle capture
 
@@ -865,15 +859,28 @@ extension MacVMEngine {
                         .click(x: point.x, y: point.y, button: .left, count: 1))
                 }
             case .authenticate(let kind, let passwordLabel, let submit):
-                // Each distinct SecurityAgent sheet is answered exactly once. Re-typing into the same
-                // kind (e.g. because the first attempt hasn't dismissed yet) is what risks locking the
-                // account or leaking the password into a changed field.
-                if answeredAuth.insert(kind).inserted {
+                // Answer this sheet if we have not exhausted our attempts for its kind AND we did not
+                // just try (a correct answer dismisses the sheet fast, so a still-present sheet means
+                // the last attempt failed — only then is a re-type warranted).
+                let attempts = authAttempts[kind, default: 0]
+                let sinceLast = lastAuthAt[kind].map { Date().timeIntervalSince($0) }
+                    ?? .greatestFiniteMagnitude
+                if attempts < Self.maxAuthAttemptsPerKind, sinceLast >= Self.reAuthDelaySeconds {
                     acted = true
-                    let field = Self.uamdmPasswordFieldPoint(forNormalizedLabelBox: passwordLabel)
+                    authAttempts[kind] = attempts + 1
+                    lastAuthAt[kind] = Date()
+                    // Click the CENTER of the "Password" box. On the macOS 27 SecurityAgent sheet
+                    // "Password" is the placeholder *inside* the field, so its box center lands in the
+                    // field; the old `maxX + 0.18` offset (which assumed a label to the left of the
+                    // field) clicked past the right edge of the dialog and the password went nowhere.
+                    let field = Self.clickPoint(forNormalizedBox: passwordLabel)
                     await surface.send(
                         name: target.name,
                         .click(x: field.x, y: field.y, button: .left, count: 1))
+                    // Let focus settle before typing: the first synthesized keystroke after a focus
+                    // change is intermittently dropped, so cmd+a (harmless if the field is empty) goes
+                    // first and absorbs any drop before the password itself.
+                    try? await Task.sleep(nanoseconds: 400_000_000)
                     await surface.send(name: target.name, .key(chord: "cmd+a"))
                     await surface.send(name: target.name, .text(password))
                     let button = Self.clickPoint(forNormalizedBox: submit)
@@ -917,7 +924,7 @@ extension MacVMEngine {
             ? "every approval capture recognized no text — the guest framebuffer appears blank to the "
                 + "host surface rather than showing an unrecognized screen"
             : "expected Device Management approval state was not reached "
-                + "(answered: \(answeredAuth.isEmpty ? "no sheets" : answeredAuth.map(Self.authLabel).sorted().joined(separator: ", ")))"
+                + "(sheets answered: \(authAttempts.isEmpty ? "none" : authAttempts.sorted { $0.key.hashValue < $1.key.hashValue }.map { "\(Self.authLabel($0.key))×\($0.value)" }.joined(separator: ", ")))"
         let diagnostic = await recordMDMApprovalDiagnostic(
             bundle: bundle, target: target, jpeg: lastJPEG, lines: lastLines,
             reason: reason, recorder: recorder)

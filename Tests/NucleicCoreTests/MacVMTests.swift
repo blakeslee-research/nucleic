@@ -1652,14 +1652,15 @@ import Testing
         ]) == .installed)
     }
 
-    @Test func uamdmPasswordPointStaysOnLabelRowAndInsideFramebuffer() {
-        let label = CGRect(x: 0.35, y: 0.40, width: 0.10, height: 0.04)
-        let point = MacVMEngine.uamdmPasswordFieldPoint(forNormalizedLabelBox: label)
-        #expect(point.x == 1210) // (0.35 + 0.10 + 0.18) × 1920, rounded
-        #expect(point.y == 696)  // (1 − 0.42) × 1200
-        let edge = MacVMEngine.uamdmPasswordFieldPoint(
-            forNormalizedLabelBox: CGRect(x: 0.88, y: 0.1, width: 0.2, height: 0.1))
-        #expect(edge.x == 1728)  // capped at 90% of 1920
+    @Test func uamdmPasswordFieldIsClickedAtItsBoxCenter() {
+        // The macOS 27 SecurityAgent sheet renders "Password" as the placeholder INSIDE the field, so
+        // the field is clicked at the recognized box's center (`clickPoint`). The earlier heuristic
+        // offset the click to the right of the box — off the edge of the narrow dialog — so the field
+        // never focused and the typed password went nowhere (164 frames stuck on the trust sheet).
+        let field = CGRect(x: 0.44, y: 0.61, width: 0.03, height: 0.02)
+        let point = MacVMEngine.clickPoint(forNormalizedBox: field)
+        #expect(point.x == Int(((0.44 + 0.015) * 1920).rounded()))  // box mid-x, inside the dialog
+        #expect(point.x < 1075)  // stays within the ~x845–1075 dialog, unlike the old maxX+0.18 offset
     }
 
     // MARK: - Built-in MDM policy assets
