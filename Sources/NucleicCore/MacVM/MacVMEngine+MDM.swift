@@ -491,31 +491,45 @@ extension MacVMEngine {
         }
         step("guest enroll staged (CA trusted, /etc/hosts pinned, profile opened)")
 
-        // Drive the UAMDM approval through System Settings ▸ Device Management (spike §8.3).
-        try await approveEnrollmentViaComputerUse(
-            target: target, bundle: bundle, surface: surface, recorder: recorder,
-            approvalTimeout: approvalTimeout)
-        step("drove System Settings enrollment approval")
-
         // The enroll script backgrounded the CA-trust + open so the surface could answer the trust
         // prompt; its sentinel (host-visible on the same share) records whether add-trusted-cert
-        // actually succeeded. Best-effort diagnostics only — the authoritative gate is verify below.
-        let sentinelURL = shareDir.appendingPathComponent(
-            MDMServerController.Artifact.enrollDoneSentinel)
-        if let sentinel = try? String(contentsOf: sentinelURL, encoding: .utf8) {
-            step("enroll trust sentinel: \(sentinel.trimmingCharacters(in: .whitespacesAndNewlines))")
-        } else {
-            recorder?.note(
-                "enroll trust sentinel absent — add-trusted-cert may still be blocked on its prompt, "
-                    + "or the detached block did not complete")
+        // actually succeeded. Recorded on BOTH paths — when approval fails, whether the CA was trusted
+        // is the first thing the next diagnosis needs, and it is lost if only the success path reads it.
+        func recordTrustOutcome() {
+            if let sentinel = try? String(
+                contentsOf: shareDir.appendingPathComponent(
+                    MDMServerController.Artifact.enrollDoneSentinel), encoding: .utf8)
+            {
+                recorder?.note(
+                    "enroll trust sentinel: "
+                        + sentinel.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else {
+                recorder?.note(
+                    "enroll trust sentinel absent — add-trusted-cert may still be blocked on its "
+                        + "prompt, or the detached block did not complete")
+            }
+            if let bgLog = try? String(
+                contentsOf: shareDir.appendingPathComponent(
+                    MDMServerController.Artifact.enrollBackgroundLog), encoding: .utf8),
+                !bgLog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                recorder?.note(
+                    "enroll background log:\n"
+                        + Self.indentedGuestOutput(stdout: bgLog, stderr: ""))
+            }
         }
-        if let bgLog = try? String(
-            contentsOf: shareDir.appendingPathComponent(
-                MDMServerController.Artifact.enrollBackgroundLog), encoding: .utf8),
-            !bgLog.isEmpty
-        {
-            recorder?.note("enroll background log:\n\(Self.indentedGuestOutput(stdout: bgLog, stderr: ""))")
+
+        // Drive the UAMDM approval through System Settings ▸ Device Management (spike §8.3).
+        do {
+            try await approveEnrollmentViaComputerUse(
+                target: target, bundle: bundle, surface: surface, recorder: recorder,
+                approvalTimeout: approvalTimeout)
+        } catch {
+            recordTrustOutcome()
+            throw error
         }
+        recordTrustOutcome()
+        step("drove System Settings enrollment approval")
 
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
         let drained = await waitForDrain(controller: controller, timeout: approvalTimeout)
@@ -834,6 +848,21 @@ extension MacVMEngine {
     /// dismisses a prompt.
     static let maxAuthAttempts = 5
     static let reAuthDelaySeconds: TimeInterval = 6
+    /// Bounds for re-clicking a control that is still on screen (the enrollment row, the Enroll
+    /// button). A click that worked changes the screen within a second or two, so a state that
+    /// persists past ``reClickDelaySeconds`` means the click missed and is worth one more try.
+    static let maxControlClicks = 4
+    static let reClickDelaySeconds: TimeInterval = 4
+
+    /// Whether to (re)act on a control that is still showing: at most `maxControlClicks` times, and
+    /// never twice inside `reClickDelaySeconds`. Mutates the caller's counters.
+    static func shouldReact(now: Date, last: inout Date?, count: inout Int) -> Bool {
+        let elapsed = last.map { now.timeIntervalSince($0) } ?? .greatestFiniteMagnitude
+        guard count < maxControlClicks, elapsed >= reClickDelaySeconds else { return false }
+        count += 1
+        last = now
+        return true
+    }
     private func approveEnrollmentViaComputerUse(
         target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost,
         recorder: MDMDiagnosticsRecorder?, approvalTimeout: TimeInterval
@@ -843,7 +872,8 @@ extension MacVMEngine {
 
         var lastJPEG: Data?
         var lastLines: [(text: String, box: CGRect)] = []
-        var actedFingerprints = Set<String>()
+        var rowClicks = 0, installClicks = 0
+        var lastRowClickAt: Date?, lastInstallClickAt: Date?
         var authAttempts = 0
         var lastAuthAt: Date?
         var paneIndex = 0
@@ -875,7 +905,10 @@ extension MacVMEngine {
             var acted = false
             switch action {
             case .openEnrollmentProfile(let box):
-                if actedFingerprints.insert("open:" + fingerprint).inserted {
+                // Re-click on a cadence rather than once per distinct OCR fingerprint: incidental text
+                // noise (a clock tick) used to grant an extra click while a genuinely stuck screen with
+                // stable text got none. Bounded, and only while the same state persists.
+                if Self.shouldReact(now: Date(), last: &lastRowClickAt, count: &rowClicks) {
                     acted = true
                     let point = Self.clickPoint(forNormalizedBox: box)
                     recorder?.note("double-click enrollment row at (\(point.x), \(point.y))")
@@ -884,10 +917,10 @@ extension MacVMEngine {
                         .click(x: point.x, y: point.y, button: .left, count: 2))
                 }
             case .install(let box):
-                if actedFingerprints.insert("install:" + fingerprint).inserted {
+                if Self.shouldReact(now: Date(), last: &lastInstallClickAt, count: &installClicks) {
                     acted = true
                     let point = Self.clickPoint(forNormalizedBox: box)
-                    recorder?.note("click Install at (\(point.x), \(point.y))")
+                    recorder?.note("click Enroll/Install at (\(point.x), \(point.y))")
                     await surface.send(
                         name: target.name,
                         .click(x: point.x, y: point.y, button: .left, count: 1))
@@ -982,6 +1015,10 @@ extension MacVMEngine {
         var recognizedText: [String]
         var frontmostUI: String
         var tccAttribution: String
+        /// The guest's own profile-installation log. When an install fails with a message like "The
+        /// certificate could not be verified", this is the only place the *reason* (which certificate,
+        /// which validation step) is recorded — the on-screen alert says nothing actionable.
+        var profileInstallLog: String
         var screenshotFile: String?
     }
 
@@ -1010,11 +1047,21 @@ extension MacVMEngine {
                 target,
                 command: "sudo /usr/bin/log show --last 2m --style compact --predicate "
                     + Self.shQuote("subsystem == \"com.apple.TCC\"")))
+            // Why a profile install failed lives here, not on screen: ManagedClient/mdmclient/profiles
+            // record the failing certificate and validation step.
+            let installLog = (try? await runMDMGuest(
+                target,
+                command: "sudo /usr/bin/log show --last 10m --style compact --predicate "
+                    + Self.shQuote(
+                        "subsystem == \"com.apple.ManagedClient\" "
+                            + "OR process == \"mdmclient\" OR process == \"profiles\"")))
             let record = MDMApprovalDiagnostic(
                 capturedAt: ISO8601DateFormatter().string(from: Date()), reason: reason,
                 recognizedText: lines.map(\.text),
                 frontmostUI: frontmost.map { $0.stdout + $0.stderr } ?? "unavailable",
                 tccAttribution: tcc.map { String(($0.stdout + $0.stderr).suffix(16_000)) }
+                    ?? "unavailable",
+                profileInstallLog: installLog.map { String(($0.stdout + $0.stderr).suffix(24_000)) }
                     ?? "unavailable",
                 screenshotFile: jpeg == nil ? nil : screenshotURL.lastPathComponent)
             recorder?.note("approval failed: \(reason)")

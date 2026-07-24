@@ -154,7 +154,7 @@ public struct MDMCertificateAuthority: Sendable {
     /// used for Mode B beyond that window must re-issue the server identity (cheap; the CA persists).
     public func issueServerCertificate(
         dnsName: String, ipSANs: [String] = [], validityDays: Int = 397, now: Date = Date()
-    ) throws -> (certificate: Certificate, privateKey: _RSA.Signing.PrivateKey, serial: Int) {
+    ) throws -> (certificate: Certificate, privateKey: _RSA.Signing.PrivateKey) {
         let leafKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
         let leafCertKey = Certificate.PrivateKey(leafKey)
         var sans: [GeneralName] = [.dnsName(dnsName)]
@@ -173,7 +173,30 @@ public struct MDMCertificateAuthority: Sendable {
         let cert = try signLeaf(
             subject: subject, publicKey: leafCertKey.publicKey, extensions: extensions,
             validityDays: validityDays, now: now)
-        return (cert, leafKey, nextSerial)
+        return (cert, leafKey)
+    }
+
+    /// Issue a leaf for **signing the enrollment profile** (CMS). Distinct from the root: a CA cert's
+    /// KeyUsage is `keyCertSign`/`cRLSign`, so signing content with it violates its own constraints —
+    /// this leaf carries `digitalSignature`. The guest verifies the signature against the CA root it
+    /// already trusts (`add-trusted-cert`), which turns the profile from "Not Signed" into a verified
+    /// one whose certificate payloads macOS is willing to trust.
+    public func issueProfileSigningCertificate(
+        commonName: String = "Nucleic Profile Signing", validityDays: Int = 1825, now: Date = Date()
+    ) throws -> (certificate: Certificate, privateKey: _RSA.Signing.PrivateKey) {
+        let leafKey = try _RSA.Signing.PrivateKey(keySize: .bits2048)
+        let leafCertKey = Certificate.PrivateKey(leafKey)
+        let subject = try DistinguishedName { CommonName(commonName) }
+        let extensions = try Certificate.Extensions {
+            Critical(BasicConstraints.notCertificateAuthority)
+            KeyUsage(digitalSignature: true)
+            SubjectKeyIdentifier(hash: leafCertKey.publicKey)
+            AuthorityKeyIdentifier(keyIdentifier: rootSubjectKeyID())
+        }
+        let cert = try signLeaf(
+            subject: subject, publicKey: leafCertKey.publicKey, extensions: extensions,
+            validityDays: validityDays, now: now)
+        return (cert, leafKey)
     }
 
     /// Issue the **device identity** from a CSR (host-generated for the baked PKCS#12 today; the
@@ -212,7 +235,7 @@ public struct MDMCertificateAuthority: Sendable {
         do {
             return try Certificate(
                 version: .v3,
-                serialNumber: Certificate.SerialNumber(bytes: ArraySlice(serialBytes(nextSerial))),
+                serialNumber: Certificate.SerialNumber(bytes: ArraySlice(Self.randomSerialBytes())),
                 publicKey: publicKey,
                 notValidBefore: notBefore,
                 notValidAfter: notAfter,
@@ -232,12 +255,24 @@ public struct MDMCertificateAuthority: Sendable {
         SubjectKeyIdentifier(hash: rootCertificate.publicKey).keyIdentifier
     }
 
-    /// Big-endian minimal serial bytes (positive; high-bit-safe for ASN.1 INTEGER).
-    private func serialBytes(_ value: Int) -> [UInt8] {
-        var v = value, out: [UInt8] = []
-        repeat { out.insert(UInt8(v & 0xFF), at: 0); v >>= 8 } while v > 0
-        if out.first! & 0x80 != 0 { out.insert(0, at: 0) }
-        return out
+    /// A fresh random 16-byte positive serial for each issued leaf.
+    ///
+    /// Serials MUST be unique per issuer: X.509 identifies a certificate by (issuer, serialNumber),
+    /// and Apple's keychain/trust machinery keys certificate lookups on exactly that pair. The old
+    /// counter could not work — the CA is a value type, so the `let nextSerial` never advanced across
+    /// non-mutating issuance and *every* leaf was stamped serial 2. The device identity baked into the
+    /// enrollment profile and the MDM server's TLS leaf therefore collided, and a live macOS 27 run
+    /// failed profile installation with "The certificate could not be verified (authentication error)".
+    /// Randomness also keeps serials unique across CA reloads, which a persisted counter would not
+    /// guarantee. 16 bytes satisfies RFC 5280 §4.1.2.2 (≤20 octets) and the CA/B ≥64-bit entropy rule;
+    /// the top bit is cleared so the ASN.1 INTEGER is positive, and a zero leading octet is avoided so
+    /// the encoding stays minimal.
+    static func randomSerialBytes() -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in bytes.indices { bytes[i] = UInt8.random(in: 0...255) }
+        bytes[0] &= 0x7F
+        if bytes[0] == 0 { bytes[0] = 1 }
+        return bytes
     }
 
     /// Parse a dotted-quad or IPv6 literal into a SAN `ipAddress` octet string, or `nil` if unparseable.

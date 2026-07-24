@@ -609,6 +609,45 @@ both inside the detached block; profile retains root + ServerCapabilities; build
 NucleicMDM (37) green, with a test asserting trust precedes open. Two sheets answered in sequence, the
 install completing, and the no-APNs drain are the next run.
 
+### Ninth live run — duplicate certificate serials, and an unsigned profile (2026-07-23)
+
+Both password sheets were answered (trust, then install) and the Enroll click landed, but installation
+still failed with "The certificate could not be verified (authentication error)". Two defects found.
+
+**Every issued certificate carried serial number 2 (finding 9, finally fixed).** `signLeaf` stamped
+`serialBytes(nextSerial)`, and `nextSerial` is a `let` on a value type that never advanced — so the
+device identity baked into the profile and the MDM server's TLS leaf shared `(issuer, serialNumber)`.
+X.509 identifies a certificate by exactly that pair, and Apple's keychain/trust machinery keys
+certificate lookups on it, so the guest could not resolve which certificate was which. Leaves now get a
+fresh 16-byte random serial (RFC 5280 §4.1.2.2; positive, minimally encoded, unique across CA reloads
+in a way a persisted counter would not be). The root keeps serial 1. The old `testUniqueSerials`, which
+*documented* the collision, is replaced by one that issues nine leaves and asserts nine distinct
+serials.
+
+**The profile was unsigned ("Nucleic (Not Signed)").** Strictly, the error cannot be about a *missing*
+signature — an unsigned profile has no signing certificate to verify — so this is not self-evidently
+the cause. But it is the right thing to fix regardless: on modern macOS, certificate payloads inside an
+*unsigned* profile are installed without being granted trust, which is precisely the failure class
+here, and this profile exists to deliver a CA root plus a PKCS#12 identity that the check-in TLS then
+depends on. The enrollment profile is now CMS-signed (attached `SignedData`) by a CA-issued
+`digitalSignature` leaf — a CA the guest already trusts by the time it opens the profile. Signing is
+best-effort: it falls back to the unsigned plist rather than breaking enrollment, and
+`unsignedEnrollmentProfile()` remains for inspection.
+
+Verified beyond the unit tests, since this changes the staged artifact's format: the emitted profile is
+DER `id-signedData`, `openssl pkcs7` reports the signer as `CN=Nucleic Profile Signing` issued by
+`CN=Nucleic MDM Root CA`, and — the decisive check — **macOS's own `security cms -D` recovers the
+plist**, which lints clean and still contains root → pkcs12 → mdm with `ServerCapabilities`.
+
+Also this round: the trust sentinel and the detached block's log are now recorded on the *failure* path
+too (previously lost, so whether `add-trusted-cert` actually succeeded was unknowable), the diagnostics
+capture the guest's `ManagedClient`/`mdmclient`/`profiles` log — where the real reason an install failed
+is recorded, since the on-screen alert says nothing actionable — and control clicks (enrollment row,
+Enroll) retry on a bounded time cadence instead of once per distinct OCR fingerprint, which previously
+granted extra clicks on incidental text noise while starving a genuinely stuck screen.
+
+Build clean; MacVM (142) and NucleicMDM (39) green.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so
