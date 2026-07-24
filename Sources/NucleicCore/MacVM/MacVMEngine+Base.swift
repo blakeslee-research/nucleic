@@ -33,12 +33,25 @@ public struct MacVMBundle: Sendable, Equatable {
     /// Host-only MDM CA/configuration/device identity. Contains private keys; never copied into clones.
     public var mdmStateURL: URL { root.appendingPathComponent("mdm-state.json") }
     /// Captures and metadata retained when an expected MDM approval screen cannot be recognized.
+    ///
+    /// Deliberately a **sibling** of the bundle, not a child. Diagnostics written inside the bundle
+    /// are destroyed by the very next "Delete & reinstall" or clean rebuild — which is exactly what
+    /// happens after a failed enrollment, so the evidence for the failure being investigated was
+    /// routinely deleted by the first step taken to investigate it. Keyed by bundle name so several
+    /// bases don't collide.
     public var mdmDiagnosticsURL: URL {
-        root.appendingPathComponent("Diagnostics/MDM", isDirectory: true)
+        diagnosticsRoot.appendingPathComponent("MDM", isDirectory: true)
     }
-    /// Host-captured STATUS and log files from a failed guest provisioning phase.
+    /// Host-captured STATUS and log files from a failed guest provisioning phase. Outside the bundle
+    /// for the same reason as ``mdmDiagnosticsURL``.
     public var provisioningDiagnosticsURL: URL {
-        root.appendingPathComponent("Diagnostics/Provisioning", isDirectory: true)
+        diagnosticsRoot.appendingPathComponent("Provisioning", isDirectory: true)
+    }
+    /// `<bundle-parent>/Diagnostics/<bundle-name>` — outlives the bundle it describes.
+    private var diagnosticsRoot: URL {
+        root.deletingLastPathComponent()
+            .appendingPathComponent("Diagnostics", isDirectory: true)
+            .appendingPathComponent(root.lastPathComponent, isDirectory: true)
     }
     /// The saved runtime state (full guest RAM + device state) written by a **suspend-to-disk**
     /// (`VZVirtualMachine.saveMachineState(to:)`), consumed by the next boot's

@@ -1,4 +1,5 @@
 import Foundation
+import NucleicMDM
 #if arch(arm64)
 import Virtualization
 #endif
@@ -27,17 +28,21 @@ extension MacVMEngine {
         var installedPackageIDs: [String] = []
     }
 
-    /// Parsed readback of the `CODE=… SIP=… APP=… LA=… TCC=…` line the guest bootstrap writes to the
-    /// STATUS file on the shared directory after provisioning (docs/MACOS_VM.md §4.4).
+    /// Parsed readback of the `CODE=… SIP=… APP=… LA=… TCC=… CA=…` line the guest bootstrap writes to
+    /// the STATUS file on the shared directory after provisioning (docs/MACOS_VM.md §4.4).
     struct ProvisionStatusFlags: Sendable, Equatable {
         var exitCode: Int32 = -1
         var sipDisabled = false
         var agentApp = false
         var launchAgent = false
         var tccCount = 0
+        /// The guest's own answer to "does this machine trust the Nucleic MDM root for SSL?", written
+        /// only by the minimal-agent pass. Defaults to `false` so an older bootstrap that predates the
+        /// token is treated as untrusted rather than silently passing the gate.
+        var caTrusted = false
     }
 
-    /// Parse the `CODE=0 SIP=1 APP=1 LA=1 TCC=3` readback line (order-independent, tolerant of noise).
+    /// Parse the `CODE=0 SIP=1 APP=1 LA=1 TCC=3 CA=1` readback line (order-independent, noise-tolerant).
     static func parseProvisionStatus(_ output: String) -> ProvisionStatusFlags {
         var flags = ProvisionStatusFlags()
         for token in output.split(whereSeparator: { $0 == " " || $0.isNewline }) {
@@ -50,6 +55,7 @@ extension MacVMEngine {
             case "APP": flags.agentApp = (value == "1")
             case "LA": flags.launchAgent = (value == "1")
             case "TCC": flags.tccCount = Int(value) ?? 0
+            case "CA": flags.caTrusted = (value == "1")
             default: break
             }
         }
@@ -280,8 +286,12 @@ extension MacVMEngine {
     </plist>
     """
 
-    /// The only pre-MDM guest mutation: durable sudo, nash, auto-login, and the native vsock agent.
-    /// It deliberately performs no toolchain download, custom mount, TCC write, or optional app copy.
+    /// The staged filename of the MDM CA root this pass must make the guest trust.
+    static let minimalAgentCACertName = MDMServerController.Artifact.caCert
+
+    /// The only pre-MDM guest mutation: durable sudo, nash, auto-login, the native vsock agent, and
+    /// system trust for the MDM CA. It deliberately performs no toolchain download, custom mount, TCC
+    /// write, or optional app copy.
     static func minimalAgentBootstrapScript(user: String) -> String {
         let entry = guestSharePath(os: .macOS, name: provisionShareName)
         let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
@@ -334,6 +344,69 @@ extension MacVMEngine {
         /bin/sleep 2
         run_required sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent"
 
+        # ── System trust for the Nucleic MDM CA ───────────────────────────────────────────────────
+        # This boot is the ONLY place the guest can gain trust in our CA, and it must happen before
+        # any profile is opened (docs/MACOS_VM_MDM.md §2.3). Both of the obvious alternatives are
+        # closed by Apple, for different reasons:
+        #
+        #   * Since Big Sur, an admin-domain trust change requires interactive admin authorization, so
+        #     `add-trusted-cert` raises a SecurityAgent sheet owned by a root CLI with no GUI app. That
+        #     sheet never becomes key and defeated five consecutive automated attempts.
+        #   * Since Ventura, a root delivered by a MANUALLY installed configuration profile is no
+        #     longer auto-trusted for TLS — it lands in the keychain with SSL trust "no value
+        #     specified" — so the profile route cannot bootstrap trust either. (Auto-trust survives
+        #     only for roots delivered BY an MDM, which is the thing we are trying to enrol into.)
+        #
+        # So the authorization right that gates the change is relaxed for the length of this boot, the
+        # change is made, and the right is put back. The relaxation is READ BACK before it is relied
+        # on: `authorizationdb write` itself needs `system.right.write`, so it can silently no-op and
+        # leave the prompt exactly where it was — the most likely reason an earlier attempt at this
+        # route was recorded as "does not work".
+        CA_CERT="$SHARE/\(minimalAgentCACertName)"
+        CA=0
+        if [ ! -f "$CA_CERT" ]; then
+          echo "✗ CA trust: $CA_CERT was never staged."
+        else
+          sudo /usr/bin/security authorizationdb write com.apple.trust-settings.admin allow >/dev/null 2>&1
+          RULE="$(sudo /usr/bin/security authorizationdb read com.apple.trust-settings.admin 2>/dev/null)"
+          if printf '%s' "$RULE" | /usr/bin/grep -q '<string>allow</string>'; then
+            echo "✓ CA trust: com.apple.trust-settings.admin relaxed for this boot."
+            sudo /usr/bin/security add-trusted-cert -d -r trustRoot \\
+              -k /Library/Keychains/System.keychain "$CA_CERT" \\
+              || echo "⚠ CA trust: add-trusted-cert reported a failure (verdict below is authoritative)."
+          else
+            echo "✗ CA trust: could not relax com.apple.trust-settings.admin. The rule still reads:"
+            printf '%s\\n' "$RULE"
+          fi
+          # Restore the right immediately, whether or not the change landed: the base is cloned into
+          # every session, so a permanently weakened guest is not an acceptable cost of provisioning.
+          sudo /usr/bin/security authorizationdb remove com.apple.trust-settings.admin >/dev/null 2>&1 || true
+
+          # The guest's own evaluation is the authority, not the exit status above: add-trusted-cert
+          # can return 0 while the resulting setting is not what TLS evaluation consults (precisely
+          # the Ventura regression). Restart trustd first so the answer reflects the new admin domain
+          # rather than a cached one.
+          sudo /usr/bin/killall trustd 2>/dev/null || true
+          /bin/sleep 2
+          if sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl >/dev/null 2>&1; then
+            CA=1
+            echo "✓ CA trust: the Nucleic MDM root verifies for SSL in this guest."
+          else
+            # Distinguish "no trust at all" from "trusted, but not for SSL" — the latter is the exact
+            # Ventura symptom and calls for a different fix than the former.
+            if sudo /usr/bin/security verify-cert -c "$CA_CERT" -p basic >/dev/null 2>&1; then
+              echo "✗ CA trust: the root verifies for BASIC but NOT for SSL — an SSL-scoped trust"
+              echo "  setting is missing, not the trust record itself."
+            else
+              echo "✗ CA trust: the root does not verify at all; no admin-domain trust was recorded."
+            fi
+            echo "── security verify-cert -p ssl ──"
+            sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl 2>&1 || true
+            echo "── security dump-trust-settings -d ──"
+            sudo /usr/bin/security dump-trust-settings -d 2>&1 || true
+          fi
+        fi
+
         test -x /usr/local/bin/nash || CODE=1
         test -d /Applications/NucleicVMAgent.app || CODE=1
         test -f "\(plist)" || CODE=1
@@ -341,7 +414,8 @@ extension MacVMEngine {
         APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
         LA=$(test -f "\(plist)" && echo 1 || echo 0)
         TCC=$(sudo sqlite3 "\(tccDB)" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') AND auth_value=2;" 2>/dev/null || echo 0)
-        printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
+        printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s CA=%s\\n' \\
+          "$CODE" "$SIP" "$APP" "$LA" "$TCC" "$CA" > "$SHARE/STATUS"
         sync
         if [ "$CODE" -eq 0 ]; then
           echo "✓ Minimal exec agent ready; shutting down for the MDM policy boot."
@@ -399,6 +473,11 @@ extension MacVMEngine {
         try Self.minimalAgentBootstrapScript(user: user).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
+        // Stage the CA root so this boot can put it in the guest's admin trust domain. The controller
+        // is created here rather than in the MDM pass so the base's CA exists — and is persisted —
+        // before the guest that must trust it ever boots; the MDM pass then loads the same one.
+        try loadOrCreateMDMController(for: bundle).caCertificateDER().write(
+            to: stageDir.appendingPathComponent(Self.minimalAgentCACertName))
 
         let mount = MacVMSpec.Mount(
             host: stageDir.path, name: Self.provisionShareName, readOnly: false,
@@ -452,6 +531,24 @@ extension MacVMEngine {
             var message = "minimal exec-agent bootstrap failed (exit \(flags.exitCode), "
                 + "app=\(flags.agentApp), launchAgent=\(flags.launchAgent))"
             if let detail { message += "; guest log:\n\(detail)" }
+            if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
+            throw MacVMError.provisionFailed(message)
+        }
+        // Fail HERE, on the guest's own trust evaluation, rather than three layers later as an
+        // unactionable "the certificate could not be verified" alert during the profile install. An
+        // untrusted CA cannot produce a working enrollment: the profile's CMS signature and the
+        // check-in TLS both chain to it, so continuing only converts a precise cause into a vague
+        // symptom. The guest log names which step failed and what the trust domain actually holds.
+        guard flags.caTrusted else {
+            let diagnostic = preserveProvisioningDiagnostics(
+                bundle: bundle, phase: "minimal-agent", statusURL: statusURL, logURL: logURL)
+            var message =
+                "the guest does not trust the Nucleic MDM CA for SSL after the minimal-agent boot, "
+                + "so MDM enrollment cannot succeed (the enrollment profile is signed by this CA and "
+                + "the check-in TLS chains to it)"
+            if let detail = Self.provisionLogTail(at: logURL) {
+                message += "; guest log:\n\(detail)"
+            }
             if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
             throw MacVMError.provisionFailed(message)
         }

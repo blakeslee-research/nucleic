@@ -182,8 +182,14 @@ extension MacVMEngine {
                 .filter { $0.text.localizedCaseInsensitiveContains(profile.keyword) }
                 .map(\.box)
         }
+        // A HINT that the profile has landed — never the answer. macOS 27's Device Management renders
+        // an installed profile as its display name over a "<n> settings" subtitle; it does not print
+        // the word "Installed" anywhere, which is why keying on that word alone recognized a completed
+        // install as "there is still a row to open". The caller treats this state by re-asking the
+        // guest immediately, so a false positive costs one extra probe and nothing else.
         if contains(profile.keyword),
            !exact("Installed").isEmpty || contains("This profile is installed")
+            || contains(" setting")
         {
             return .installed
         }
@@ -226,6 +232,7 @@ extension MacVMEngine {
         case policyCommandsFailed([String: String])
         case profilesMissing([String])
         case drainTimedOut(pending: Int)
+        case preflightFailed(String)
         public var description: String {
             switch self {
             case .guestCommandFailed(let s): return "MDM guest step failed: \(s)"
@@ -244,6 +251,10 @@ extension MacVMEngine {
                 return "MDM reported success but required profiles are missing: "
                     + identifiers.joined(separator: ", ")
             case .drainTimedOut(let p): return "MDM command drain timed out with \(p) still queued"
+            case .preflightFailed(let detail):
+                return "MDM pre-flight failed — the guest cannot complete this enrollment "
+                    + "(ssl=CA trusted for TLS, cms=profile signature verifies, tls=check-in "
+                    + "handshake): \(detail)"
             }
         }
     }
@@ -550,27 +561,18 @@ extension MacVMEngine {
             recorder?.note("[\(phase)] guest → MDM server reachability: \(reach)")
         }
 
-        // ── Phase 1: install the CA ROOT profile through System Settings.
+        // ── Pre-flight: let macOS answer, before any GUI is involved, whether this can work at all.
         //
-        // Delivering the CA as an ordinary configuration profile is the normal interactive way to trust
-        // an internal CA, and it replaces `security add-trusted-cert` — whose SecurityAgent sheet is
-        // raised by a root CLI with no GUI app, never becomes key, and defeated five automated
-        // attempts. The profile-install sheet belongs to System Settings and is already proven
-        // driveable. It also avoids the chicken-and-egg of carrying the root inside the enrollment
-        // profile, where it was still installing while the payloads depending on it were validated.
-        do {
-            try await installProfileViaComputerUse(
-                target: target, bundle: bundle, surface: surface, recorder: recorder,
-                profile: .root, approvalTimeout: approvalTimeout,
-                isComplete: { await self.caIsTrusted(target: target) })
-        } catch {
-            await recordReachability("after-root-profile")
-            throw error
-        }
-        step("installed the CA root profile — the guest now trusts \(controller.config.serverDNSName)")
-        await recordReachability("after-root-profile")
+        // Every failure in this pass so far has surfaced as an unactionable alert in the guest ("the
+        // certificate could not be verified") whose real cause was three layers down. The three
+        // questions below are the ones that actually decide the outcome, and the guest's own tools
+        // answer all of them in one exec — so a broken enrollment is now named on the host, in the
+        // transcript, instead of being inferred from a screenshot.
+        try await preflightEnrollment(
+            target: target, controller: controller, recorder: recorder)
+        step("pre-flight passed: CA trusted for SSL, profile signature verifies, check-in TLS validates")
 
-        // ── Phase 2: queue and install the ENROLLMENT profile, now that the CA is trusted.
+        // ── Queue and install the ENROLLMENT profile.
         let openEnrollment = controller.openEnrollmentProfileCommand(
             guestShareDirectory: Self.guestSharePath(os: .macOS, name: Self.provisionShareName))
         let opened = try await runMDMGuest(target, command: openEnrollment)
@@ -822,16 +824,26 @@ extension MacVMEngine {
     private func probeCATrusted(
         target: MDMGuestTarget, controller: MDMServerController
     ) async -> String {
-        let command =
-            "/usr/bin/security find-certificate -a -c "
-            + Self.shQuote("Nucleic MDM Root CA")
-            + " /Library/Keychains/System.keychain 2>&1 | /usr/bin/grep -c 'labl' || true"
+        // Presence and trust are different questions, and only the second one matters. The earlier
+        // version of this probe counted `find-certificate` hits — which reports 1 for a root sitting
+        // in the System keychain with its SSL trust unset, the exact state that cannot enrol. It is
+        // reported alongside the verdict now so "installed but untrusted" is legible at a glance.
+        let caPath = Self.shQuote(
+            Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+                + "/\(MDMServerController.Artifact.caCert)")
+        let command = """
+            N=$(/usr/bin/security find-certificate -a -c \(Self.shQuote("Nucleic MDM Root CA")) \
+              /Library/Keychains/System.keychain 2>/dev/null | /usr/bin/grep -c 'labl' || true)
+            SSL=no; /usr/bin/security verify-cert -c \(caPath) -p ssl >/dev/null 2>&1 && SSL=yes
+            BASIC=no; /usr/bin/security verify-cert -c \(caPath) -p basic >/dev/null 2>&1 && BASIC=yes
+            printf 'in System keychain=%s, trusted for ssl=%s, for basic=%s' "$N" "$SSL" "$BASIC"
+            """
         guard let result = try? await runMDMGuest(target, command: command) else {
             return "CA-trust probe could not run"
         }
-        let count = (result.stdout + result.stderr)
+        let text = (result.stdout + result.stderr)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return "Nucleic MDM Root CA in System keychain: \(count)"
+        return text.isEmpty ? "CA-trust probe produced no output" : text
     }
 
     /// Nudge `mdmclient` to poll for commands. There is no single documented trigger, so try a small
@@ -966,6 +978,10 @@ extension MacVMEngine {
     /// persists past ``reClickDelaySeconds`` means the click missed and is worth one more try.
     static let maxControlClicks = 4
     static let reClickDelaySeconds: TimeInterval = 4
+    /// How often the loop asks the guest whether the profile has landed. Every frame would be one
+    /// guest exec per ~0.5 s for no benefit; a few seconds is well inside the time an install takes,
+    /// and the `.installed` screen short-circuits the wait when the pixels suggest we are already done.
+    static let completionPollSeconds: TimeInterval = 3
 
     /// Whether to (re)act on a control that is still showing: at most `maxControlClicks` times, and
     /// never twice inside `reClickDelaySeconds`. Mutates the caller's counters.
@@ -976,15 +992,59 @@ extension MacVMEngine {
         last = now
         return true
     }
-    /// Whether the guest's System keychain currently holds our CA root — the completion test for the
-    /// root-profile phase.
-    private func caIsTrusted(target: MDMGuestTarget) async -> Bool {
-        let command =
-            "/usr/bin/security find-certificate -c "
-            + Self.shQuote("Nucleic MDM Root CA")
-            + " /Library/Keychains/System.keychain >/dev/null 2>&1 && echo TRUSTED || true"
-        guard let result = try? await runMDMGuest(target, command: command) else { return false }
-        return result.stdout.contains("TRUSTED")
+    /// Ask macOS, in the guest, whether this enrollment can possibly succeed — before a single pixel
+    /// is clicked. Throws with the failing check named.
+    ///
+    /// The predecessor of this check asked `security find-certificate`, which proves only that the
+    /// certificate is *present in a keychain*. Presence is not trust: since macOS Ventura a root can
+    /// sit in the System keychain with its SSL trust unset, which is exactly the state a manually
+    /// installed root profile leaves behind. A presence test therefore passes on precisely the guests
+    /// that cannot enrol.
+    ///
+    ///  * **ssl** — `verify-cert -p ssl` is the guest's own trust evaluation for TLS. This is the
+    ///    load-bearing one: the check-in TLS and the profile's signature both chain to this root.
+    ///  * **cms** — `security cms -D` decodes the staged profile and verifies its signature. It proves
+    ///    the profile is well-formed and signed by a chain this guest can build; if macOS still
+    ///    objects at install time, the reason is recorded in the approval diagnostic's install log.
+    ///  * **tls** — an actual HTTPS request to the check-in URL, without `--insecure`. This exercises
+    ///    the whole path `mdmclient` will take: the `/etc/hosts` pin, the route to the vmnet gateway,
+    ///    and certificate validation. Any HTTP status counts as success — a 400 from our own server
+    ///    means the handshake completed, which is the question being asked.
+    private func preflightEnrollment(
+        target: MDMGuestTarget, controller: MDMServerController,
+        recorder: MDMDiagnosticsRecorder?
+    ) async throws {
+        let share = Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+        let caPath = Self.shQuote("\(share)/\(MDMServerController.Artifact.caCert)")
+        let profilePath = Self.shQuote("\(share)/\(MDMServerController.Artifact.profile)")
+        let checkIn = Self.shQuote(controller.config.checkInURL)
+        let command = """
+            SSL=0; CMS=0; TLS=0
+            /usr/bin/security verify-cert -c \(caPath) -p ssl >/dev/null 2>&1 && SSL=1
+            /usr/bin/security cms -D -i \(profilePath) >/dev/null 2>&1 && CMS=1
+            /usr/bin/curl -sS -o /dev/null -m 15 \(checkIn) >/dev/null 2>&1 && TLS=1
+            printf 'PREFLIGHT ssl=%s cms=%s tls=%s\\n' "$SSL" "$CMS" "$TLS"
+            if [ "$SSL" != 1 ] || [ "$CMS" != 1 ] || [ "$TLS" != 1 ]; then
+              echo '── verify-cert -p ssl ──'
+              /usr/bin/security verify-cert -c \(caPath) -p ssl 2>&1
+              echo '── cms -D ──'
+              /usr/bin/security cms -D -i \(profilePath) 2>&1 | /usr/bin/head -c 400
+              echo
+              echo '── curl (verified) ──'
+              /usr/bin/curl -sS -o /dev/null -m 15 -w 'http=%{http_code}\\n' \(checkIn) 2>&1
+              echo '── curl (insecure, to separate reachability from trust) ──'
+              /usr/bin/curl -sS -k -o /dev/null -m 15 -w 'http=%{http_code}\\n' \(checkIn) 2>&1
+              echo '── /etc/hosts pin ──'
+              /usr/bin/grep \(Self.shQuote(controller.config.serverDNSName)) /etc/hosts 2>&1
+            fi
+            """
+        let result = try await runMDMGuest(target, command: command)
+        let output = result.stdout + result.stderr
+        recorder?.note("pre-flight:\n" + Self.indentedGuestOutput(stdout: result.stdout, stderr: result.stderr))
+        guard output.contains("PREFLIGHT ssl=1 cms=1 tls=1") else {
+            throw MDMOrchestrationError.preflightFailed(
+                Self.boundedGuestOutput(stdout: result.stdout, stderr: result.stderr))
+        }
     }
 
     private func installProfileViaComputerUse(
@@ -1005,6 +1065,7 @@ extension MacVMEngine {
         var paneIndex = 0
         var nextPaneOpen = Date()  // surface the pane on the first idle capture
         var reachedEnrollmentUI = false
+        var nextCompletionCheck = Date()  // ask the guest on the very first capture
 
         while Date() < deadline {
             guard let jpeg = await surface.capture(name: target.name) else {
@@ -1031,6 +1092,25 @@ extension MacVMEngine {
             switch action {
             case .openEnrollmentProfile, .install, .installed: reachedEnrollmentUI = true
             case .authenticate, .unknown: break
+            }
+            // The guest's own state is the authority, and it is asked on EVERY frame (on a cadence),
+            // not only when the screen is unrecognized. A profile that has finished installing leaves
+            // its row on screen, and that row keeps classifying as "there is a row to open" — so the
+            // loop never reached `.unknown` after a SUCCESSFUL install and therefore never asked
+            // whether it was done. It re-clicked the row until its click budget ran out, then idled to
+            // the deadline and failed. That is the exact shape of the observed stall: the CA root
+            // profile was installed and selected on screen while the pass reported it never happened.
+            if Date() >= nextCompletionCheck {
+                nextCompletionCheck = Date().addingTimeInterval(Self.completionPollSeconds)
+                if await isComplete() {
+                    recorder?.recordFrame(
+                        jpeg: jpeg, lines: lines.map(\.text),
+                        state: "complete-\(Self.stateLabel(action))", acted: false)
+                    recorder?.note(
+                        "\(profile.displayName): confirmed complete by guest state "
+                            + "(screen read as \(Self.stateLabel(action)))")
+                    return
+                }
             }
             var acted = false
             switch action {
@@ -1112,20 +1192,15 @@ extension MacVMEngine {
                     }
                 }
             case .installed:
+                // Deliberately does NOT return. The screen saying "installed" is a reason to ask the
+                // guest again right now, not a success signal in its own right — a row can read as
+                // installed while `profiles status` still reports no enrollment, and acting on the
+                // pixels there would hand the caller a false success.
                 recorder?.recordFrame(
                     jpeg: jpeg, lines: lines.map(\.text), state: "installed", acted: false)
-                recorder?.note("\(profile.displayName): shown as installed")
-                return
+                recorder?.note("\(profile.displayName): shown as installed — re-asking the guest")
+                nextCompletionCheck = .distantPast
             case .unknown:
-                // The guest's own state is the authority, not the pixels: if the profile has landed,
-                // stop regardless of what the screen happens to show.
-                if await isComplete() {
-                    recorder?.recordFrame(
-                        jpeg: jpeg, lines: lines.map(\.text), state: "complete-while-unknown",
-                        acted: false)
-                    recorder?.note("\(profile.displayName): confirmed complete by guest state")
-                    return
-                }
                 // Nothing to act on: surface the Device Management pane so the queued profile becomes
                 // visible, cycling candidate ids on a cadence — but only until the enrollment UI has
                 // first appeared (after that, re-navigating would dismiss a review/install sheet).
