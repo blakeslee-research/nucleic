@@ -67,9 +67,23 @@ extension MacVMEngine {
     enum UAMDMApprovalAction: Equatable {
         case openEnrollmentProfile(CGRect)
         case install(CGRect)
-        case authenticate(passwordField: CGRect)
+        /// `sheet` identifies WHICH authorization sheet this is, so each gets its own retry budget.
+        case authenticate(sheet: String, passwordField: CGRect)
         case installed
         case unknown
+    }
+
+    /// A stable slug for the authorization sheet on screen. The enroll flow raises several in
+    /// sequence — System certificate trust, then the MDM enrollment itself — and a single shared retry
+    /// budget spent on the first leaves the last one unanswered, which is exactly how a live run
+    /// stalled on "Device Management is trying to enroll you…" after exhausting its attempts upstream.
+    static func authSheetKey(in joined: String) -> String {
+        func has(_ s: String) -> Bool { joined.localizedCaseInsensitiveContains(s) }
+        if has("Certificate Trust") || has("System Certificate") { return "certificate-trust" }
+        if has("remote management") || has("enroll you in") { return "mdm-enroll" }
+        if has("modify your system settings") { return "modify-settings" }
+        if has("configuration profile") || has("install a new") { return "profile-install" }
+        return "generic"
     }
 
     /// Levenshtein distance, bounded use — for tolerating OCR substitutions in short UI labels.
@@ -148,7 +162,8 @@ extension MacVMEngine {
         if contains("Enter your password") || contains("enter password"),
            let password = Self.passwordFieldBox(in: normalized)
         {
-            return .authenticate(passwordField: password)
+            return .authenticate(
+                sheet: Self.authSheetKey(in: joined), passwordField: password)
         }
 
         // The profile-review sheet ("Are you sure you want to install this device profile?") confirms
@@ -874,8 +889,8 @@ extension MacVMEngine {
         var lastLines: [(text: String, box: CGRect)] = []
         var rowClicks = 0, installClicks = 0
         var lastRowClickAt: Date?, lastInstallClickAt: Date?
-        var authAttempts = 0
-        var lastAuthAt: Date?
+        var authAttempts: [String: Int] = [:]
+        var lastAuthAt: [String: Date] = [:]
         var paneIndex = 0
         var nextPaneOpen = Date()  // surface the pane on the first idle capture
         var reachedEnrollmentUI = false
@@ -925,25 +940,36 @@ extension MacVMEngine {
                         name: target.name,
                         .click(x: point.x, y: point.y, button: .left, count: 1))
                 }
-            case .authenticate(let passwordField):
-                // Answer if attempts remain AND we did not just try (a correct answer dismisses the
-                // sheet within a second, so a still-present sheet means the last attempt failed — a
-                // dropped keystroke, say — and only then is a re-type warranted).
-                let sinceLast = lastAuthAt.map { Date().timeIntervalSince($0) }
+            case .authenticate(let sheet, let passwordField):
+                // Budget is PER SHEET: the flow raises several authorization sheets in sequence, and a
+                // shared counter spent retrying the first leaves the last unanswered.
+                let attempts = authAttempts[sheet, default: 0]
+                let sinceLast = lastAuthAt[sheet].map { Date().timeIntervalSince($0) }
                     ?? .greatestFiniteMagnitude
-                if authAttempts < Self.maxAuthAttempts, sinceLast >= Self.reAuthDelaySeconds {
+                if attempts < Self.maxAuthAttempts, sinceLast >= Self.reAuthDelaySeconds {
                     acted = true
-                    authAttempts += 1
-                    lastAuthAt = Date()
-                    // Click the CENTER of the fuzzily-located Password field (the placeholder sits
-                    // inside it), let focus settle, then cmd+a (absorbs a dropped first keystroke and
-                    // clears any residue) → type → Return. Return activates the sheet's default button,
-                    // so no button label needs to be OCR-matched (the labels mis-OCR frequently).
+                    authAttempts[sheet] = attempts + 1
+                    lastAuthAt[sheet] = Date()
                     let field = Self.clickPoint(forNormalizedBox: passwordField)
-                    recorder?.note("answer password sheet: click field at (\(field.x), \(field.y))")
+                    recorder?.note(
+                        "answer \"\(sheet)\" sheet (attempt \(attempts + 1)): "
+                            + "focus+click field at (\(field.x), \(field.y))")
+                    // TWO clicks, deliberately. A SecurityAgent sheet often appears without becoming
+                    // key, and the first click on a non-key window is consumed activating it — so a
+                    // single click leaves the caret unplaced and the keystrokes go nowhere (observed
+                    // live: the sheet sat untouched until a human clicked it, after which the very same
+                    // automation completed it). The first click foregrounds; the second places the
+                    // caret in the field. Both target the field, so neither can hit another control.
                     await surface.send(
                         name: target.name,
                         .click(x: field.x, y: field.y, button: .left, count: 1))
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    await surface.send(
+                        name: target.name,
+                        .click(x: field.x, y: field.y, button: .left, count: 1))
+                    // Let focus settle, then cmd+a (absorbs a dropped first keystroke and clears any
+                    // residue) → type → Return. Return activates the sheet's default button, so no
+                    // button label needs OCR-matching (those labels mis-OCR frequently).
                     try? await Task.sleep(nanoseconds: 400_000_000)
                     await surface.send(name: target.name, .key(chord: "cmd+a"))
                     await surface.send(name: target.name, .text(password))
@@ -988,7 +1014,12 @@ extension MacVMEngine {
             ? "every approval capture recognized no text — the guest framebuffer appears blank to the "
                 + "host surface rather than showing an unrecognized screen"
             : "expected Device Management approval state was not reached "
-                + "(password sheets answered: \(authAttempts))"
+                + "(password sheets answered: "
+                + (authAttempts.isEmpty
+                    ? "none"
+                    : authAttempts.sorted { $0.key < $1.key }
+                        .map { "\($0.key)×\($0.value)" }.joined(separator: ", "))
+                + ")"
         let diagnostic = await recordMDMApprovalDiagnostic(
             bundle: bundle, target: target, jpeg: lastJPEG, lines: lastLines,
             reason: reason, recorder: recorder)
@@ -1003,7 +1034,7 @@ extension MacVMEngine {
         switch action {
         case .openEnrollmentProfile: return "open-enrollment-profile"
         case .install: return "install"
-        case .authenticate: return "authenticate"
+        case .authenticate(let sheet, _): return "authenticate-\(sheet)"
         case .installed: return "installed"
         case .unknown: return "unknown"
         }
