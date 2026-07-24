@@ -741,6 +741,34 @@ the host (routing/firewall/binding); `ACCEPTED` then `FAILED: -9831` ⇒ the gue
 not trust the CA, so `add-trusted-cert` did not take effect; a full request flow ⇒ TLS is fine and the
 fault is elsewhere.
 
+### Twelfth live run — the trace answered it: a pointer/click race (2026-07-24)
+
+The server trace read: `listener READY`, `LISTENING on 192.168.65.1:8443`, and then **no `ACCEPTED`
+line at all**. The guest never opened a TCP connection, so this was never a TLS or certificate problem
+in the server — the third branch of the decision tree, resolved in one run instead of by inference.
+(Note the vmnet subnet had moved from `192.168.64.x` to `192.168.65.x`; the gateway discovery handled
+that correctly and bound the right address.)
+
+The transcript supplied the cause. The keystroke-landing check reported
+`"certificate-trust" attempt N: password landed in field=false` five times: the CA-trust sheet never
+received the password, so the CA was never trusted, so the profile's certificate payloads could not be
+validated ("The certificate could not be verified"), so `mdmclient` never reached the check-in stage
+and never connected. One root cause, presenting as a certificate error three layers downstream.
+
+Why the keystrokes missed was settled by measurement rather than argument. The diagnostic frame
+(1920×1200) cropped around the computed click point shows **(880, 466) lands squarely inside the
+Password field** — the coordinate was right. But the sheet's "Update Settings" button renders **grey,
+not blue**, and System Settings is frontmost: the click was activating the window *behind* the sheet.
+
+**Fixed:** the pointer move is now posted as its own event, followed by a `pointerSettleMillis` (180 ms)
+settle, before the button-down. Previously the move and press went out in one batch, so the guest could
+process the button-down while its pointer was still at the previous location and deliver the click to
+whatever was under the *old* position. That also explains the intermittency the operator observed —
+"sometimes activated and completed if lucky" is exactly what a race looks like. The fix is in the
+surface, so it applies to every consumer of the computer-use path, not just enrollment.
+
+Build clean; MacVM (143) green.
+
 ### Twelfth live run — the decision tree resolves: everything reduces to the trust prompt
 
 The trace answered it on first use. The guest's own probes and the server's connection log agree:
