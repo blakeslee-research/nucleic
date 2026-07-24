@@ -392,7 +392,15 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             let p = guestPoint(x, y, in: view)
             let (down, up): (NSEvent.EventType, NSEvent.EventType) =
                 button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
-            var steps = [MouseStep(type: .mouseMoved, point: p)]
+            // Move FIRST, as its own posted event, and let the guest actually reposition its pointer
+            // before the button goes down. Posting the move and the press back-to-back races: the guest
+            // can process the button-down while its pointer is still at the PREVIOUS location, so the
+            // click lands on whatever was under the old position. That is how clicks aimed at an
+            // inactive dialog kept activating the window behind it instead — and why the same click
+            // "sometimes worked if lucky". The settle is short enough to stay imperceptible per action.
+            await postMouseSequence([.init(type: .mouseMoved, point: p)], window: window)
+            try? await Task.sleep(for: .milliseconds(pointerSettleMillis))
+            var steps: [MouseStep] = []
             // A double click is two complete gestures whose second pair carries clickCount=2. Sending
             // one pair marked as count 2 skips the first click and is not AppKit's double-click shape.
             for click in 1...max(1, count) {
@@ -449,6 +457,12 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     /// enough to clear the endpoint between strokes. Each sleep also yields the main actor, so a long
     /// payload interleaves with host work rather than monopolizing it.
     static let interStrokeMillis = 3
+
+    /// How long to let the guest's pointer arrive at a new location before pressing the button. The
+    /// guest's virtual trackpad processes the move as its own HID report; pressing in the same batch
+    /// can be handled while the pointer is still at its previous position, sending the click to the
+    /// wrong window entirely.
+    let pointerSettleMillis = 180
 
     // MARK: - NSEvent synthesis (delivered to the view; no system event posting ⇒ no permissions)
 

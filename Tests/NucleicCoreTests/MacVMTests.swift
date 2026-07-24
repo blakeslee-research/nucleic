@@ -1657,6 +1657,46 @@ import Testing
             != sheet("Device Management is trying to enroll you in a remote management (MDM) service."))
     }
 
+    @Test func clickPointScalesWithTheCapturedFrameNotAFixedResolution() {
+        // Vision boxes are normalized, so the SAME box must land proportionally on any panel size.
+        // Hardcoding 1920×1200 silently misplaced every click the moment the capture differed.
+        let box = CGRect(x: 0.50, y: 0.60, width: 0.04, height: 0.02)  // midX 0.52, midY 0.61
+        let hd = MacVMEngine.clickPoint(forNormalizedBox: box, in: CGSize(width: 1920, height: 1200))
+        #expect(hd.x == 998)   // 0.52 × 1920
+        #expect(hd.y == 468)   // (1 − 0.61) × 1200
+
+        // A different panel: the point must move proportionally, not stay put. (Compared with a ±1
+        // tolerance because rounding each product independently is not exactly linear.)
+        let retina = MacVMEngine.clickPoint(
+            forNormalizedBox: box, in: CGSize(width: 3840, height: 2400))
+        #expect(abs(retina.x - hd.x * 2) <= 1)
+        #expect(abs(retina.y - hd.y * 2) <= 1)
+
+        // And a non-16:10 panel scales each axis independently.
+        let wide = MacVMEngine.clickPoint(
+            forNormalizedBox: box, in: CGSize(width: 2560, height: 1440))
+        #expect(wide.x == Int((0.52 * 2560).rounded()))
+        #expect(wide.y == Int((0.39 * 1440).rounded()))
+    }
+
+    @Test func passwordPlaceholderMatchingToleratesSpellingAndOCRDamage() {
+        let field = CGRect(x: 0.44, y: 0.39, width: 0.03, height: 0.02)
+        func box(_ text: String) -> CGRect? {
+            MacVMEngine.passwordFieldBox(in: [(text: text, box: field)])
+        }
+        // Real placeholder variants.
+        #expect(box("Password") == field)
+        #expect(box("Passcode") == field)
+        // Observed OCR damage.
+        #expect(box("Peseword") == field)
+        #expect(box("Passwrd") == field)
+        // Must NOT swallow unrelated UI words that happen to be short.
+        #expect(box("Wallpaper") == nil)
+        #expect(box("Passkeys Access for Web Browsers") == nil)
+        #expect(box("Cancel") == nil)
+        #expect(box("") == nil)
+    }
+
     @Test func passwordFieldFuzzyMatchAndEditDistanceBounds() {
         #expect(MacVMEngine.editDistance("peseword", "password") == 2)
         #expect(MacVMEngine.editDistance("password", "password") == 0)

@@ -9,6 +9,7 @@ enum ModelCatalog {
     /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
     /// on Codex (`codex app-server`), and the `grok-*` SKUs on Grok over ACP (`grok agent stdio`).
     static let models: [String] = [
+        "claude-opus-5",
         "claude-fable-5",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
@@ -175,6 +176,7 @@ enum ModelCatalog {
     /// best-effort prettifier for unknown SKUs.
     static func displayName(_ sku: String) -> String {
         switch sku {
+        case "claude-opus-5": return "Opus 5"
         case "claude-fable-5": return "Fable 5"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
@@ -212,7 +214,7 @@ enum ModelCatalog {
         return version.isEmpty ? "\(familyName)\(suffix)" : "\(familyName) \(version)\(suffix)"
     }
 
-    static let fallbackModel = "claude-opus-4-8[1m]"
+    static let fallbackModel = "claude-opus-5"
     static let fallbackEffort = "high"
     static let fallbackSupervisorModel = "claude-fable-5"
     static let fallbackOrchestraWorkerModel = "claude-sonnet-5"
@@ -225,11 +227,11 @@ enum ModelCatalog {
 
     /// Per-provider default model + effort, **highest priority first**, used to pick a new-chat
     /// default the user can actually run. The first provider the user has connected wins: Claude
-    /// → Fable 5 at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
+    /// → Opus 5 at high effort, then Codex → GPT-5.5 at medium, then Grok → Grok Build at
     /// "auto" (its only reasoning mode). Consulted by `resolvedDefault` when the stored default's
     /// backend isn't connected — so the default is never a model on a provider the user lacks.
     static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
-        (.claudeCode, "claude-opus-4-8[1m]", "high"),
+        (.claudeCode, "claude-opus-5", "high"),
         (.codex, "gpt-5.5", "medium"),
         (.grok, "grok-build", "auto"),
         (.opencode, "opencode", "auto"),
@@ -245,6 +247,7 @@ enum ModelCatalog {
     /// GPT-5.5, Sonnet ↔ GPT-5.4, Haiku ↔ GPT-5.4 Mini). Nil for an unrecognized SKU.
     static func crossProviderAlternative(for sku: String) -> String? {
         switch sku {
+        case "claude-opus-5": return "gpt-5.5"
         case "claude-fable-5": return "gpt-5.5"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
         case "claude-sonnet-5", "claude-sonnet-4-6": return "gpt-5.4"
@@ -263,6 +266,7 @@ enum ModelCatalog {
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5: 1M (max and default)
         if sku.hasPrefix("claude-sonnet-5") { return 1_000_000 }  // Sonnet 5: 1M
+        if sku.hasPrefix("claude-opus-5") { return 1_000_000 }  // Opus 5: 1M (default)
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)

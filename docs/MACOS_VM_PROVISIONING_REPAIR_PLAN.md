@@ -741,6 +741,96 @@ the host (routing/firewall/binding); `ACCEPTED` then `FAILED: -9831` ⇒ the gue
 not trust the CA, so `add-trusted-cert` did not take effect; a full request flow ⇒ TLS is fine and the
 fault is elsewhere.
 
+### Twelfth live run — the trace answered it: a pointer/click race (2026-07-24)
+
+The server trace read: `listener READY`, `LISTENING on 192.168.65.1:8443`, and then **no `ACCEPTED`
+line at all**. The guest never opened a TCP connection, so this was never a TLS or certificate problem
+in the server — the third branch of the decision tree, resolved in one run instead of by inference.
+(Note the vmnet subnet had moved from `192.168.64.x` to `192.168.65.x`; the gateway discovery handled
+that correctly and bound the right address.)
+
+The transcript supplied the cause. The keystroke-landing check reported
+`"certificate-trust" attempt N: password landed in field=false` five times: the CA-trust sheet never
+received the password, so the CA was never trusted, so the profile's certificate payloads could not be
+validated ("The certificate could not be verified"), so `mdmclient` never reached the check-in stage
+and never connected. One root cause, presenting as a certificate error three layers downstream.
+
+Why the keystrokes missed was settled by measurement rather than argument. The diagnostic frame
+(1920×1200) cropped around the computed click point shows **(880, 466) lands squarely inside the
+Password field** — the coordinate was right. But the sheet's "Update Settings" button renders **grey,
+not blue**, and System Settings is frontmost: the click was activating the window *behind* the sheet.
+
+**Fixed:** the pointer move is now posted as its own event, followed by a `pointerSettleMillis` (180 ms)
+settle, before the button-down. Previously the move and press went out in one batch, so the guest could
+process the button-down while its pointer was still at the previous location and deliver the click to
+whatever was under the *old* position. That also explains the intermittency the operator observed —
+"sometimes activated and completed if lucky" is exactly what a race looks like. The fix is in the
+surface, so it applies to every consumer of the computer-use path, not just enrollment.
+
+Build clean; MacVM (143) green.
+
+### Removing the fixed-resolution assumption
+
+Reviewing the click path surfaced a latent bug independent of the race above:
+`clickPoint(forNormalizedBox:width:height:)` multiplied Vision's normalized box through a **hardcoded
+1920×1200**. Vision already returns resolution-independent coordinates, and `MacVMSurfaceHost`
+guarantees that captures and `.click` share one space — so the constant was both redundant and a silent
+failure waiting to happen: any change to the guest panel, the view size, or the capture normalization
+would misplace *every* click with no error anywhere.
+
+Geometry is now measured from the frame being acted on. `imageSize(ofJPEG:)` reads the capture's true
+dimensions from its header (no decode), and `clickPoint(forNormalizedBox:in:)` scales against that, so
+the only place a resolution enters the system is derived from the same image the text was recognized
+in. The old constants remain solely as a fallback for an unreadable capture and as unit-test defaults.
+
+The placeholder matcher was loosened in the same spirit: it accepts `password`/`passcode`/`pin` with a
+tolerance that scales to the word (about a quarter of its characters), rather than one fixed edit
+distance that was lenient on short words and strict on long ones. It still refuses unrelated short UI
+text — `Wallpaper`, `Cancel`, and `Passkeys Access for Web Browsers` are all rejected by test.
+
+Tests pin the property that matters: the same normalized box maps proportionally onto 1920×1200,
+3840×2400, and a non-16:10 2560×1440 panel, each axis scaling independently.
+
+Build clean; MacVM (145) and NucleicMDM (39) green.
+
+### CA trust moved to the System Settings install flow
+
+The CLI keychain-trust step was abandoned. `security add-trusted-cert` raises a SecurityAgent sheet
+owned by a root process with no GUI application: it never becomes key, and five consecutive automated
+attempts typed into nothing while the sheet sat inactive — the operator had to click it by hand every
+time. Rather than keep fighting for focus on a window macOS will not activate, the CA is now delivered
+the ordinary interactive way: **as its own configuration profile, installed through System Settings
+before the enrollment profile.** That routes the approval through the profile-install sheet, which
+belongs to System Settings and which the surface already drives successfully.
+
+This is distinct from the earlier failed attempt to carry the root *inside* the enrollment profile.
+There the root was still being installed while the very payloads depending on it were validated — the
+chicken-and-egg §2.3 warned about. As a separate, earlier install it is fully in place and trusted
+before the enrollment profile is opened at all.
+
+Shape of the change:
+
+- `MDMEnrollmentProfile.makeRootProfile` builds a standalone `com.apple.security.root` profile named
+  "Nucleic MDM Root CA", staged as `nucleic-mdm-ca.mobileconfig`. Deliberately **unsigned** — signing
+  it with the CA it delivers would be circular, since the guest cannot verify that signature until this
+  profile is installed.
+- The enroll script now only pins `/etc/hosts` and opens the **root** profile. It is fully synchronous
+  again: nothing in it prompts, so no backgrounding, no sentinel, no marker race.
+- Enrollment runs in two phases, each a full install driven through Device Management:
+  root profile → confirm the CA is in the guest's System keychain → open the enrollment profile →
+  install it → confirm enrollment. Reachability and CA-trust probes are recorded after each phase.
+- The approval loop is generalized from "approve enrollment" to `installProfileViaComputerUse`, keyed
+  to a `ProfileTarget` (display name + an OCR-tolerant row keyword) and a completion predicate asked of
+  the **guest**, not the screen. So the same proven loop installs either profile, and pixels never
+  decide success.
+
+Verified on the real emitted artifacts: all four staged; the enroll script passes `bash -n`, opens only
+`$ROOT_PROFILE`, and contains no CLI trust invocation; the root profile lints clean and carries exactly
+one `com.apple.security.root` payload holding the CA DER; the enrollment profile is still CMS-signed
+(`id-signedData`). Build clean; MacVM (145) and NucleicMDM (40) green, including new coverage that the
+root profile is unsigned and single-payload and that the enroll script cannot open the enrollment
+profile early.
+
 ### Twelfth live run — the decision tree resolves: everything reduces to the trust prompt
 
 The trace answered it on first use. The guest's own probes and the server's connection log agree:
