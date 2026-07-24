@@ -90,7 +90,11 @@ do {
     #if canImport(Network)
     let host = opts["host"] ?? "127.0.0.1"
     let strict = opts["strict"] != nil
-    let server = controller.makeServer(requireValidSignature: strict) { line in
+    // The fine-grained trace lands beside the staged artifacts, so the spike can be used to reproduce
+    // and read a TLS/connection failure without a guest in the loop.
+    let debugLog = MDMDebugLog(url: outDir.appendingPathComponent("mdm-server-debug.log"))
+    print("Debug trace:    \(debugLog.path)")
+    let server = controller.makeServer(requireValidSignature: strict, debug: debugLog) { line in
         let stamp = ISO8601DateFormatter().string(from: Date())
         print("[\(stamp)] \(line)")
     }

@@ -474,7 +474,9 @@ extension MacVMEngine {
         step("staged MDM artifacts into \(shareDir.lastPathComponent); queued \(profiles.count) profile(s)")
 
         // Start the server on the vmnet-facing address (+ IP SAN so the cert also matches the raw IP).
-        let server = controller.makeServer(log: recorder?.protocolLogSink ?? Self.mdmUnifiedLogSink)
+        let server = controller.makeServer(
+            debug: recorder?.serverDebugLog,
+            log: recorder?.protocolLogSink ?? Self.mdmUnifiedLogSink)
         let ipSANs = hostBindAddress == "127.0.0.1" ? [] : [hostBindAddress]
         _ = try await server.start(host: hostBindAddress, ipSANs: ipSANs)
         defer { Task { await server.stop() } }
@@ -625,7 +627,9 @@ extension MacVMEngine {
         }
         let commandUUIDs = await controller.queueInstallProfiles(profiles)
 
-        let server = controller.makeServer(log: recorder?.protocolLogSink ?? Self.mdmUnifiedLogSink)
+        let server = controller.makeServer(
+            debug: recorder?.serverDebugLog,
+            log: recorder?.protocolLogSink ?? Self.mdmUnifiedLogSink)
         let ipSANs = hostBindAddress == "127.0.0.1" ? [] : [hostBindAddress]
         _ = try await server.start(host: hostBindAddress, ipSANs: ipSANs)
         defer { Task { await server.stop() } }

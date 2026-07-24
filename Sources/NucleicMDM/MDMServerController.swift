@@ -278,11 +278,12 @@ public struct MDMServerController: Sendable {
     /// Build the HTTPS server bound to this controller's CA/identity/queue.
     public func makeServer(
         requireValidSignature: Bool = false,
+        debug: MDMDebugLog? = nil,
         log: @escaping NucleicMDMServer.LogSink = { _ in }
     ) -> NucleicMDMServer {
         NucleicMDMServer(
             config: config, ca: ca, deviceIdentity: deviceIdentity, queue: queue,
-            requireValidSignature: requireValidSignature, log: log)
+            requireValidSignature: requireValidSignature, debug: debug, log: log)
     }
     #endif
 }

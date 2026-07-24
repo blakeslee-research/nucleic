@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import NucleicMDM
 
 // Host-side evidence for one Mode A attempt (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, Workstream 0).
 //
@@ -31,6 +32,12 @@ extension MacVMEngine {
         static let retainedRuns = 5
 
         let directory: URL
+        /// The MDM server's own fine-grained trace (`mdm-server-debug.log` in this run's directory):
+        /// listener lifecycle, per-connection state transitions, raw bytes, parsed requests, queue
+        /// movement. Separate from ``protocolLogSink`` because the failure being chased — a guest whose
+        /// TLS handshake fails — produces no HTTP request at all and is therefore invisible in the
+        /// request-level transcript.
+        let serverDebugLog: MDMDebugLog?
         private let lock = NSLock()
         private var handle: FileHandle?
         private var frameCount = 0
@@ -51,6 +58,8 @@ extension MacVMEngine {
                 return nil
             }
             self.directory = run
+            self.serverDebugLog = MDMDebugLog(
+                url: run.appendingPathComponent("mdm-server-debug.log"))
             Self.pruneOldRuns(in: root, keeping: Self.retainedRuns, excluding: run)
             let transcript = run.appendingPathComponent("transcript.log")
             if fm.createFile(
