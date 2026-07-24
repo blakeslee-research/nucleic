@@ -55,22 +55,37 @@ extension MacVMEngine {
         return .enroll
     }
 
+    /// Which SecurityAgent password sheet the flow is answering. The two appear at different points
+    /// and must each be answered exactly once — the enroll flow raises two prompts, not one, so a
+    /// single "credentials already submitted" latch would leave the second unanswered.
+    enum AuthKind: Equatable, Sendable {
+        /// `security add-trusted-cert` modifying System certificate trust settings (docs §8.0). Raised
+        /// first, before any profile is queued, with an "Update Settings" submit button.
+        case certificateTrust
+        /// Installing the enrollment profile itself ("… is trying to modify your system settings").
+        case profileInstall
+    }
+
     /// The only UI states Mode A is allowed to act on. Every actionable case carries a bounding box
     /// produced from the current framebuffer; `unknown` means no input may be sent.
     enum UAMDMApprovalAction: Equatable {
         case openEnrollmentProfile(CGRect)
         case install(CGRect)
-        case authenticate(passwordLabel: CGRect, submit: CGRect)
+        case authenticate(kind: AuthKind, passwordLabel: CGRect, submit: CGRect)
         case installed
         case unknown
     }
 
-    /// Classify OCR lines from System Settings. The authentication case is deliberately strict: the
-    /// expected account and both full SecurityAgent phrases must be visible before a password may be
-    /// typed. English-only recognition is a known validation item; another locale safely yields
-    /// `unknown` instead of receiving speculative input.
+    /// Classify OCR lines from System Settings / SecurityAgent. Still deliberately strict about *when*
+    /// a password may be typed — a recognized intent phrase, a `Password` label, and a submit control
+    /// must all be present in the same capture — but no longer keyed on the account short name: the
+    /// live macOS 27 sheets show the account's *full* name ("Nucleic Agent"), so matching the short
+    /// name (`agent`) was both unnecessary and fragile (finding 5). The at-most-once-per-kind guard in
+    /// the caller, plus the required Password+submit pairing here, remain the safety boundary against
+    /// typing into an unrelated sheet. English-only recognition is a known limitation; another locale
+    /// safely yields `unknown` rather than speculative input.
     static func uamdmApprovalAction(
-        in lines: [(text: String, box: CGRect)], expectedUser: String
+        in lines: [(text: String, box: CGRect)]
     ) -> UAMDMApprovalAction {
         let normalized = lines.map {
             (text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), box: $0.box)
@@ -91,20 +106,33 @@ extension MacVMEngine {
             return .installed
         }
 
-        let authContext = contains("is trying to modify your system settings")
-            && contains("Enter your password to allow this")
-            && contains(expectedUser)
-        if authContext,
+        // Certificate-trust SecurityAgent sheet (from `security add-trusted-cert`). Checked before the
+        // install sheet because it appears first and carries its own submit label.
+        let trustContext = contains("Certificate Trust Settings")
+            || (contains("changes to the") && contains("Trust Settings"))
+        if trustContext, contains("password"),
            let password = lowest(exact("Password")),
-           let submit = lowest(exact("Modify Settings") + exact("OK"))
+           let submit = lowest(exact("Update Settings") + exact("Update"))
         {
-            return .authenticate(passwordLabel: password, submit: submit)
+            return .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit)
+        }
+
+        // Profile-install SecurityAgent sheet.
+        let installAuthContext = contains("is trying to modify your system settings")
+            && contains("Enter your password")
+        if installAuthContext,
+           let password = lowest(exact("Password")),
+           let submit = lowest(exact("Modify Settings") + exact("OK") + exact("Update Settings"))
+        {
+            return .authenticate(kind: .profileInstall, passwordLabel: password, submit: submit)
         }
 
         let enrollmentContext = contains("Nucleic MDM Enrollment")
             || contains("Nucleic Device Management")
             || (contains("Device Management") && contains("Nucleic"))
-        if enrollmentContext, let install = lowest(exact("Install") + exact("Install…")) {
+        if enrollmentContext,
+           let install = lowest(exact("Install") + exact("Install…") + exact("Install..."))
+        {
             return .install(install)
         }
         if let profile = lowest(exact("Nucleic MDM Enrollment")) {
@@ -315,7 +343,7 @@ extension MacVMEngine {
         profiles: [Data],
         surface: any MacVMSurfaceHost,
         controller: MDMServerController? = nil,
-        approvalTimeout: TimeInterval = 120
+        approvalTimeout: TimeInterval = 300
     ) async throws -> MDMOutcome {
         try await enrollBaseInMDM(
             target: .registered(name: name), bundle: bundle, shareDir: shareDir,
@@ -334,7 +362,7 @@ extension MacVMEngine {
         profiles: [Data],
         surface: any MacVMSurfaceHost,
         controller: MDMServerController? = nil,
-        approvalTimeout: TimeInterval = 120
+        approvalTimeout: TimeInterval = 300
     ) async throws -> MDMOutcome {
         try await enrollBaseInMDM(
             target: .instance(instance, name: name), bundle: bundle, shareDir: shareDir,
@@ -354,7 +382,7 @@ extension MacVMEngine {
         hostBindAddress: String? = nil,
         profiles: [Data],
         surface: any MacVMSurfaceHost,
-        approvalTimeout: TimeInterval = 120
+        approvalTimeout: TimeInterval = 300
     ) async throws -> MDMOutcome {
         let target = MDMGuestTarget.instance(instance, name: name)
         let bindAddress: String
@@ -427,8 +455,11 @@ extension MacVMEngine {
         let scriptGuestPath =
             Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
             + "/\(MDMServerController.Artifact.enrollScript)"
+        // Run the enroll script as the console (agent) user, NOT under `sudo bash`: `open` must
+        // register the profile for the console user's System Settings, and its privileged steps
+        // self-elevate via passwordless sudo (see MDMServerController.enrollScript).
         let enroll = try await runMDMGuest(
-            target, command: "sudo /bin/bash \(Self.shQuote(scriptGuestPath))")
+            target, command: "/bin/bash \(Self.shQuote(scriptGuestPath))")
         // The enroll script narrates its progress (gateway discovery, hosts pin, CA trust) on stdout,
         // so a failure message built from stderr alone discards the half that says how far it got —
         // and the "exit 0 but no marker" case discards all of it.
@@ -445,8 +476,23 @@ extension MacVMEngine {
 
         // Drive the UAMDM approval through System Settings ▸ Device Management (spike §8.3).
         try await approveEnrollmentViaComputerUse(
-            target: target, bundle: bundle, surface: surface, recorder: recorder)
+            target: target, bundle: bundle, surface: surface, recorder: recorder,
+            approvalTimeout: approvalTimeout)
         step("drove System Settings enrollment approval")
+
+        // The enroll script backgrounded the CA-trust + open so the surface could answer the trust
+        // prompt; its sentinel (host-visible on the same share) records whether add-trusted-cert
+        // actually succeeded. Best-effort diagnostics only — the authoritative gate is verify below.
+        if let sentinel = try? String(
+            contentsOf: shareDir.appendingPathComponent(
+                MDMServerController.Artifact.enrollDoneSentinel), encoding: .utf8)
+        {
+            step("enroll trust sentinel: \(sentinel.trimmingCharacters(in: .whitespacesAndNewlines))")
+        } else {
+            recorder?.note(
+                "enroll trust sentinel not present yet — add-trusted-cert may still be blocked on its "
+                    + "prompt, or the detached block did not complete")
+        }
 
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
         let drained = await waitForDrain(controller: controller, timeout: approvalTimeout)
@@ -739,24 +785,42 @@ extension MacVMEngine {
         return await controller.queue.isDrained
     }
 
-    /// Drive System Settings ▸ General ▸ Device Management with a bounded OCR state machine. It
-    /// never sends a generic Return and never types the password unless the expected SecurityAgent
-    /// wording, account, password label, and submit control are all visible in the same capture.
+    /// System Settings pane identifiers that reach Device Management, newest first. macOS 27 renamed
+    /// the pane; the pre-Ventura `com.apple.preferences.configurationprofiles` id no longer navigates
+    /// there (finding 2). The approval loop cycles these when nothing actionable is on screen and
+    /// records which one surfaced the profile, so §8.3 can be closed with a fact instead of a guess.
+    static let deviceManagementPaneCandidates = [
+        "x-apple.systempreferences:com.apple.Profiles-Settings.extension",
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
+        "x-apple.systempreferences:com.apple.preferences.configurationprofiles",
+    ]
+
+    /// Drive the SecurityAgent + System Settings ▸ Device Management approval with a bounded OCR state
+    /// machine. It never sends a generic Return and never types the password unless a recognized
+    /// SecurityAgent sheet, a Password label, and a submit control are all visible in the same capture.
+    ///
+    /// Two SecurityAgent password sheets appear in sequence — the certificate-trust sheet raised by
+    /// the (now backgrounded) `security add-trusted-cert`, then the profile-install sheet — so answers
+    /// are tracked per ``AuthKind`` and each is submitted at most once. The loop is time-bounded rather
+    /// than iteration-bounded, because the trust step's own latency plus a cold System Settings launch
+    /// can exceed the old ~20 s iteration budget (finding 3). It cycles ``deviceManagementPaneCandidates``
+    /// only when nothing actionable is on screen; a SecurityAgent modal always stays on top, so opening
+    /// a pane behind it never dismisses a prompt we still owe an answer.
     private func approveEnrollmentViaComputerUse(
         target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost,
-        recorder: MDMDiagnosticsRecorder?
+        recorder: MDMDiagnosticsRecorder?, approvalTimeout: TimeInterval
     ) async throws {
         let password = try resolveAgentPassword()
-        _ = try await runMDMGuest(
-            target,
-            command: "open 'x-apple.systempreferences:com.apple.preferences.configurationprofiles'")
-        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        let deadline = Date().addingTimeInterval(approvalTimeout)
 
         var lastJPEG: Data?
         var lastLines: [(text: String, box: CGRect)] = []
         var actedFingerprints = Set<String>()
-        var submittedCredentials = false
-        for _ in 0..<16 {
+        var answeredAuth = Set<AuthKind>()
+        var paneIndex = 0
+        var nextPaneOpen = Date()  // surface the pane on the first idle capture
+
+        while Date() < deadline {
             guard let jpeg = await surface.capture(name: target.name) else {
                 // A capture the surface can't produce at all is itself evidence — distinct from one
                 // that renders but recognizes nothing — so it gets a frame rather than a silent skip.
@@ -768,37 +832,42 @@ extension MacVMEngine {
             let lines = await Self.recognizeTextLines(inJPEG: jpeg)
             lastLines = lines
             let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
-            let action = Self.uamdmApprovalAction(in: lines, expectedUser: MacVMSettings.sshUser)
+            let action = Self.uamdmApprovalAction(in: lines)
             var acted = false
             switch action {
             case .openEnrollmentProfile(let box):
-                guard actedFingerprints.insert("open:" + fingerprint).inserted else { break }
-                acted = true
-                let point = Self.clickPoint(forNormalizedBox: box)
-                await surface.send(
-                    name: target.name,
-                    .click(x: point.x, y: point.y, button: .left, count: 2))
+                if actedFingerprints.insert("open:" + fingerprint).inserted {
+                    acted = true
+                    let point = Self.clickPoint(forNormalizedBox: box)
+                    await surface.send(
+                        name: target.name,
+                        .click(x: point.x, y: point.y, button: .left, count: 2))
+                }
             case .install(let box):
-                guard actedFingerprints.insert("install:" + fingerprint).inserted else { break }
-                acted = true
-                let point = Self.clickPoint(forNormalizedBox: box)
-                await surface.send(
-                    name: target.name,
-                    .click(x: point.x, y: point.y, button: .left, count: 1))
-            case .authenticate(let passwordLabel, let submit):
-                guard !submittedCredentials else { break }
-                submittedCredentials = true
-                acted = true
-                let field = Self.uamdmPasswordFieldPoint(forNormalizedLabelBox: passwordLabel)
-                await surface.send(
-                    name: target.name,
-                    .click(x: field.x, y: field.y, button: .left, count: 1))
-                await surface.send(name: target.name, .key(chord: "cmd+a"))
-                await surface.send(name: target.name, .text(password))
-                let button = Self.clickPoint(forNormalizedBox: submit)
-                await surface.send(
-                    name: target.name,
-                    .click(x: button.x, y: button.y, button: .left, count: 1))
+                if actedFingerprints.insert("install:" + fingerprint).inserted {
+                    acted = true
+                    let point = Self.clickPoint(forNormalizedBox: box)
+                    await surface.send(
+                        name: target.name,
+                        .click(x: point.x, y: point.y, button: .left, count: 1))
+                }
+            case .authenticate(let kind, let passwordLabel, let submit):
+                // Each distinct SecurityAgent sheet is answered exactly once. Re-typing into the same
+                // kind (e.g. because the first attempt hasn't dismissed yet) is what risks locking the
+                // account or leaking the password into a changed field.
+                if answeredAuth.insert(kind).inserted {
+                    acted = true
+                    let field = Self.uamdmPasswordFieldPoint(forNormalizedLabelBox: passwordLabel)
+                    await surface.send(
+                        name: target.name,
+                        .click(x: field.x, y: field.y, button: .left, count: 1))
+                    await surface.send(name: target.name, .key(chord: "cmd+a"))
+                    await surface.send(name: target.name, .text(password))
+                    let button = Self.clickPoint(forNormalizedBox: submit)
+                    await surface.send(
+                        name: target.name,
+                        .click(x: button.x, y: button.y, button: .left, count: 1))
+                }
             case .installed:
                 recorder?.recordFrame(
                     jpeg: jpeg, lines: lines.map(\.text), state: "installed", acted: false)
@@ -809,6 +878,16 @@ extension MacVMEngine {
                         jpeg: jpeg, lines: lines.map(\.text), state: "enrolled-while-unknown",
                         acted: false)
                     return
+                }
+                // Nothing to act on: (re)surface the Device Management pane so the queued profile
+                // becomes visible, cycling candidate ids on a cadence.
+                if Date() >= nextPaneOpen {
+                    let pane = Self.deviceManagementPaneCandidates[
+                        paneIndex % Self.deviceManagementPaneCandidates.count]
+                    _ = try? await runMDMGuest(target, command: "open \(Self.shQuote(pane))")
+                    recorder?.note("opened Device Management pane candidate: \(pane)")
+                    paneIndex += 1
+                    nextPaneOpen = Date().addingTimeInterval(20)
                 }
             }
             // Recorded AFTER the action so the frame's `acted` flag reflects what this screen caused;
@@ -824,7 +903,8 @@ extension MacVMEngine {
         let reason = blind
             ? "every approval capture recognized no text — the guest framebuffer appears blank to the "
                 + "host surface rather than showing an unrecognized screen"
-            : "expected Device Management approval state was not reached"
+            : "expected Device Management approval state was not reached "
+                + "(answered: \(answeredAuth.isEmpty ? "no sheets" : answeredAuth.map(Self.authLabel).sorted().joined(separator: ", ")))"
         let diagnostic = await recordMDMApprovalDiagnostic(
             bundle: bundle, target: target, jpeg: lastJPEG, lines: lastLines,
             reason: reason, recorder: recorder)
@@ -839,9 +919,17 @@ extension MacVMEngine {
         switch action {
         case .openEnrollmentProfile: return "open-enrollment-profile"
         case .install: return "install"
-        case .authenticate: return "authenticate"
+        case .authenticate(let kind, _, _): return "authenticate-\(authLabel(kind))"
         case .installed: return "installed"
         case .unknown: return "unknown"
+        }
+    }
+
+    /// Stable slug for an ``AuthKind`` — used in state labels and the failure summary.
+    static func authLabel(_ kind: AuthKind) -> String {
+        switch kind {
+        case .certificateTrust: return "trust"
+        case .profileInstall: return "install"
         }
     }
 
