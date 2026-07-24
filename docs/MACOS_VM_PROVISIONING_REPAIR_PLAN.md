@@ -793,6 +793,44 @@ Tests pin the property that matters: the same normalized box maps proportionally
 
 Build clean; MacVM (145) and NucleicMDM (39) green.
 
+### CA trust moved to the System Settings install flow
+
+The CLI keychain-trust step was abandoned. `security add-trusted-cert` raises a SecurityAgent sheet
+owned by a root process with no GUI application: it never becomes key, and five consecutive automated
+attempts typed into nothing while the sheet sat inactive — the operator had to click it by hand every
+time. Rather than keep fighting for focus on a window macOS will not activate, the CA is now delivered
+the ordinary interactive way: **as its own configuration profile, installed through System Settings
+before the enrollment profile.** That routes the approval through the profile-install sheet, which
+belongs to System Settings and which the surface already drives successfully.
+
+This is distinct from the earlier failed attempt to carry the root *inside* the enrollment profile.
+There the root was still being installed while the very payloads depending on it were validated — the
+chicken-and-egg §2.3 warned about. As a separate, earlier install it is fully in place and trusted
+before the enrollment profile is opened at all.
+
+Shape of the change:
+
+- `MDMEnrollmentProfile.makeRootProfile` builds a standalone `com.apple.security.root` profile named
+  "Nucleic MDM Root CA", staged as `nucleic-mdm-ca.mobileconfig`. Deliberately **unsigned** — signing
+  it with the CA it delivers would be circular, since the guest cannot verify that signature until this
+  profile is installed.
+- The enroll script now only pins `/etc/hosts` and opens the **root** profile. It is fully synchronous
+  again: nothing in it prompts, so no backgrounding, no sentinel, no marker race.
+- Enrollment runs in two phases, each a full install driven through Device Management:
+  root profile → confirm the CA is in the guest's System keychain → open the enrollment profile →
+  install it → confirm enrollment. Reachability and CA-trust probes are recorded after each phase.
+- The approval loop is generalized from "approve enrollment" to `installProfileViaComputerUse`, keyed
+  to a `ProfileTarget` (display name + an OCR-tolerant row keyword) and a completion predicate asked of
+  the **guest**, not the screen. So the same proven loop installs either profile, and pixels never
+  decide success.
+
+Verified on the real emitted artifacts: all four staged; the enroll script passes `bash -n`, opens only
+`$ROOT_PROFILE`, and contains no CLI trust invocation; the root profile lints clean and carries exactly
+one `com.apple.security.root` payload holding the CA DER; the enrollment profile is still CMS-signed
+(`id-signedData`). Build clean; MacVM (145) and NucleicMDM (40) green, including new coverage that the
+root profile is unsigned and single-payload and that the enroll script cannot open the enrollment
+profile early.
+
 ### Twelfth live run — the decision tree resolves: everything reduces to the trust prompt
 
 The trace answered it on first use. The guest's own probes and the server's connection log agree:

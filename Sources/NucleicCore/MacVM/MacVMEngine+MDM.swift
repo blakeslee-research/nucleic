@@ -145,8 +145,21 @@ extension MacVMEngine {
     ///    only secret typed is the machine's own agent password, so a generic detector is both safe and
     ///    far less brittle than matching exact wording that OCR corrupts. A locale without the English
     ///    phrase yields `unknown` rather than speculative input.
+    /// A profile the surface is driving through Device Management. `keyword` is a short, distinctive
+    /// fragment of the profile's display name — matched case-insensitively as a substring so ordinary
+    /// OCR noise elsewhere in the row cannot hide it.
+    struct ProfileTarget: Sendable, Equatable {
+        let displayName: String
+        let keyword: String
+
+        static let root = ProfileTarget(displayName: "Nucleic MDM Root CA", keyword: "Root CA")
+        static let enrollment = ProfileTarget(
+            displayName: "Nucleic MDM Enrollment", keyword: "Enrollment")
+    }
+
     static func uamdmApprovalAction(
-        in lines: [(text: String, box: CGRect)]
+        in lines: [(text: String, box: CGRect)],
+        profile: ProfileTarget = .enrollment
     ) -> UAMDMApprovalAction {
         let normalized = lines.map {
             (text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), box: $0.box)
@@ -162,7 +175,14 @@ extension MacVMEngine {
             boxes.min { $0.midY < $1.midY }
         }
 
-        if contains("Nucleic MDM Enrollment"),
+        // Row/context matching is keyed to the profile currently being driven, so the same loop can
+        // install the CA root first and the enrollment profile afterwards.
+        func rowBoxes() -> [CGRect] {
+            normalized
+                .filter { $0.text.localizedCaseInsensitiveContains(profile.keyword) }
+                .map(\.box)
+        }
+        if contains(profile.keyword),
            !exact("Installed").isEmpty || contains("This profile is installed")
         {
             return .installed
@@ -181,7 +201,7 @@ extension MacVMEngine {
         // The profile-review sheet ("Are you sure you want to install this device profile?") confirms
         // with an **Enroll** button on macOS 27, not "Install" — a live run stalled because the
         // classifier only knew "Install". Accept both, plus the "…" variants, in a Nucleic context.
-        let enrollmentContext = contains("Nucleic MDM Enrollment")
+        let enrollmentContext = contains(profile.keyword)
             || contains("Nucleic Device Management")
             || contains("install this device profile")
             || (contains("Device Management") && contains("Nucleic"))
@@ -191,8 +211,8 @@ extension MacVMEngine {
         {
             return .install(install)
         }
-        if let profile = lowest(exact("Nucleic MDM Enrollment")) {
-            return .openEnrollmentProfile(profile)
+        if let row = lowest(rowBoxes()) {
+            return .openEnrollmentProfile(row)
         }
         return .unknown
     }
@@ -518,58 +538,59 @@ extension MacVMEngine {
                     + "\(enroll.stdout.contains("MDM_ENROLL_STAGED") ? "present" : "absent")): "
                     + Self.boundedGuestOutput(stdout: enroll.stdout, stderr: enroll.stderr))
         }
-        step("guest enroll staged (CA trusted, /etc/hosts pinned, profile opened)")
+        step("guest enroll staged (/etc/hosts pinned, CA root profile queued)")
 
-        // The enroll script backgrounded the CA-trust + open so the surface could answer the trust
-        // prompt; its sentinel (host-visible on the same share) records whether add-trusted-cert
-        // actually succeeded. Recorded on BOTH paths — when approval fails, whether the CA was trusted
-        // is the first thing the next diagnosis needs, and it is lost if only the success path reads it.
-        // Asked of the guest AFTER the trust step has had its chance: can it resolve, connect to, and
-        // TLS-validate the MDM server? Every failed run so far has left this unknown, because the host
-        // listener only logs requests that actually arrive — and none ever have.
-        func recordReachability() async {
+        // Can the guest resolve, connect to, and TLS-validate the MDM server? Recorded around each
+        // phase: the host listener only logs requests that actually arrive, so without this a guest
+        // that never connects is indistinguishable from one the server rejected.
+        func recordReachability(_ phase: String) async {
             let trusted = await probeCATrusted(target: target, controller: controller)
             let reach = await probeMDMReachability(target: target, controller: controller)
-            recorder?.note("guest CA trust: \(trusted)")
-            recorder?.note("guest → MDM server reachability: \(reach)")
+            recorder?.note("[\(phase)] guest CA trust: \(trusted)")
+            recorder?.note("[\(phase)] guest → MDM server reachability: \(reach)")
         }
 
-        func recordTrustOutcome() {
-            if let sentinel = try? String(
-                contentsOf: shareDir.appendingPathComponent(
-                    MDMServerController.Artifact.enrollDoneSentinel), encoding: .utf8)
-            {
-                recorder?.note(
-                    "enroll trust sentinel: "
-                        + sentinel.trimmingCharacters(in: .whitespacesAndNewlines))
-            } else {
-                recorder?.note(
-                    "enroll trust sentinel absent — add-trusted-cert may still be blocked on its "
-                        + "prompt, or the detached block did not complete")
-            }
-            if let bgLog = try? String(
-                contentsOf: shareDir.appendingPathComponent(
-                    MDMServerController.Artifact.enrollBackgroundLog), encoding: .utf8),
-                !bgLog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                recorder?.note(
-                    "enroll background log:\n"
-                        + Self.indentedGuestOutput(stdout: bgLog, stderr: ""))
-            }
-        }
-
-        // Drive the UAMDM approval through System Settings ▸ Device Management (spike §8.3).
+        // ── Phase 1: install the CA ROOT profile through System Settings.
+        //
+        // Delivering the CA as an ordinary configuration profile is the normal interactive way to trust
+        // an internal CA, and it replaces `security add-trusted-cert` — whose SecurityAgent sheet is
+        // raised by a root CLI with no GUI app, never becomes key, and defeated five automated
+        // attempts. The profile-install sheet belongs to System Settings and is already proven
+        // driveable. It also avoids the chicken-and-egg of carrying the root inside the enrollment
+        // profile, where it was still installing while the payloads depending on it were validated.
         do {
-            try await approveEnrollmentViaComputerUse(
+            try await installProfileViaComputerUse(
                 target: target, bundle: bundle, surface: surface, recorder: recorder,
-                approvalTimeout: approvalTimeout)
+                profile: .root, approvalTimeout: approvalTimeout,
+                isComplete: { await self.caIsTrusted(target: target) })
         } catch {
-            recordTrustOutcome()
-            await recordReachability()
+            await recordReachability("after-root-profile")
             throw error
         }
-        recordTrustOutcome()
-        await recordReachability()
+        step("installed the CA root profile — the guest now trusts \(controller.config.serverDNSName)")
+        await recordReachability("after-root-profile")
+
+        // ── Phase 2: queue and install the ENROLLMENT profile, now that the CA is trusted.
+        let openEnrollment = controller.openEnrollmentProfileCommand(
+            guestShareDirectory: Self.guestSharePath(os: .macOS, name: Self.provisionShareName))
+        let opened = try await runMDMGuest(target, command: openEnrollment)
+        guard opened.stdout.contains("MDM_ENROLL_PROFILE_OPENED") else {
+            throw MDMOrchestrationError.guestCommandFailed(
+                "could not open the enrollment profile: "
+                    + Self.boundedGuestOutput(stdout: opened.stdout, stderr: opened.stderr))
+        }
+        step("queued the enrollment profile")
+
+        do {
+            try await installProfileViaComputerUse(
+                target: target, bundle: bundle, surface: surface, recorder: recorder,
+                profile: .enrollment, approvalTimeout: approvalTimeout,
+                isComplete: { await self.verifyEnrolled(target: target) })
+        } catch {
+            await recordReachability("after-enrollment-profile")
+            throw error
+        }
+        await recordReachability("after-enrollment-profile")
         step("drove System Settings enrollment approval")
 
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
@@ -955,9 +976,22 @@ extension MacVMEngine {
         last = now
         return true
     }
-    private func approveEnrollmentViaComputerUse(
+    /// Whether the guest's System keychain currently holds our CA root — the completion test for the
+    /// root-profile phase.
+    private func caIsTrusted(target: MDMGuestTarget) async -> Bool {
+        let command =
+            "/usr/bin/security find-certificate -c "
+            + Self.shQuote("Nucleic MDM Root CA")
+            + " /Library/Keychains/System.keychain >/dev/null 2>&1 && echo TRUSTED || true"
+        guard let result = try? await runMDMGuest(target, command: command) else { return false }
+        return result.stdout.contains("TRUSTED")
+    }
+
+    private func installProfileViaComputerUse(
         target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost,
-        recorder: MDMDiagnosticsRecorder?, approvalTimeout: TimeInterval
+        recorder: MDMDiagnosticsRecorder?, profile: ProfileTarget,
+        approvalTimeout: TimeInterval,
+        isComplete: @escaping () async -> Bool
     ) async throws {
         let password = try resolveAgentPassword()
         let deadline = Date().addingTimeInterval(approvalTimeout)
@@ -988,7 +1022,7 @@ extension MacVMEngine {
             let lines = await Self.recognizeTextLines(inJPEG: jpeg)
             lastLines = lines
             let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
-            let action = Self.uamdmApprovalAction(in: lines)
+            let action = Self.uamdmApprovalAction(in: lines, profile: profile)
             // Once the ENROLLMENT UI (profile row / review sheet / installed) has appeared, stop
             // re-opening Device Management panes: a review sheet can momentarily read as `.unknown`,
             // and re-navigating then would dismiss it. Deliberately NOT latched by a password sheet —
@@ -1080,12 +1114,16 @@ extension MacVMEngine {
             case .installed:
                 recorder?.recordFrame(
                     jpeg: jpeg, lines: lines.map(\.text), state: "installed", acted: false)
+                recorder?.note("\(profile.displayName): shown as installed")
                 return
             case .unknown:
-                if await verifyEnrolled(target: target) {
+                // The guest's own state is the authority, not the pixels: if the profile has landed,
+                // stop regardless of what the screen happens to show.
+                if await isComplete() {
                     recorder?.recordFrame(
-                        jpeg: jpeg, lines: lines.map(\.text), state: "enrolled-while-unknown",
+                        jpeg: jpeg, lines: lines.map(\.text), state: "complete-while-unknown",
                         acted: false)
+                    recorder?.note("\(profile.displayName): confirmed complete by guest state")
                     return
                 }
                 // Nothing to act on: surface the Device Management pane so the queued profile becomes

@@ -63,45 +63,70 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertTrue(scriptText.contains("MDM_ENROLL_STAGED"))
     }
 
-    /// The CA-trust step is required — a live run with only the in-profile `com.apple.security.root`
-    /// payload failed installation with "The certificate could not be verified (authentication error)",
-    /// confirming docs/MACOS_VM_MDM.md §2.3: the CA cannot bootstrap its own validation from inside the
-    /// profile being validated. So `add-trusted-cert` is back, and because it raises an unsuppressible
-    /// SecurityAgent sheet (§8.0) it must be DETACHED so the synchronous exec channel can return and
-    /// the host surface can answer that sheet.
-    func testEnrollScriptBackgroundsTrustAndOpensAsConsoleUser() throws {
+    /// The CA is now delivered as an ordinary configuration profile installed through System Settings —
+    /// the normal interactive way to trust an internal CA — instead of `security add-trusted-cert`,
+    /// whose SecurityAgent sheet is raised by a root CLI with no GUI app, never becomes key, and
+    /// defeated five consecutive automated attempts. The enroll script therefore only pins `/etc/hosts`
+    /// and queues the ROOT profile; nothing in it prompts, so it is fully synchronous.
+    func testEnrollScriptQueuesRootProfileAndNeverTrustsViaCLI() throws {
         let controller = try MDMServerController.makeFresh()
         let script = controller.enrollScript()
 
-        // The trust step self-elevates but is launched detached (backgrounded brace group `} &`), so
-        // the exec channel returns while its SecurityAgent prompt is still up.
-        XCTAssertTrue(
-            script.contains("sudo /usr/bin/security add-trusted-cert"),
-            "the trust step must self-elevate")
-        XCTAssertTrue(
-            script.contains("} >> \"$BGLOG\" 2>&1 &"),
-            "trust + open must be detached so the exec channel does not wedge on the prompt")
-        XCTAssertTrue(
-            script.contains(MDMServerController.Artifact.enrollDoneSentinel),
-            "completion must be reported via the sentinel the host reads")
+        // The prompt-raising CLI trust step is gone.
+        XCTAssertFalse(
+            script.contains("add-trusted-cert"),
+            "CA trust must come from the root PROFILE install, not the un-driveable CLI sheet")
+        // Synchronous: nothing prompts, so no backgrounding or sentinel.
+        XCTAssertFalse(script.contains("disown"))
+        XCTAssertFalse(script.contains("BGLOG"))
         XCTAssertTrue(script.contains("MDM_ENROLL_STAGED"))
 
-        // `open` must NOT be under sudo — it runs as the console user so the profile queues in their
-        // System Settings, and it must come AFTER the trust step within the detached block.
+        // It queues the ROOT profile — not the enrollment profile, which the host opens only after the
+        // CA is trusted.
+        XCTAssertTrue(script.contains(MDMServerController.Artifact.rootProfile))
+        XCTAssertFalse(
+            script.contains(MDMServerController.Artifact.profile),
+            "the enrollment profile must not be opened until the CA root is installed")
+
+        // `open` runs unprivileged so the profile queues in the console user's System Settings.
         var sawOpen = false
-        for line in script.split(separator: "\n") where line.contains("open \"$PROFILE\"") {
+        for line in script.split(separator: "\n") where line.contains("open \"$ROOT_PROFILE\"") {
             sawOpen = true
             XCTAssertFalse(line.contains("sudo"), "open must run unprivileged: \(line)")
         }
-        XCTAssertTrue(sawOpen, "the script must open the enrollment profile")
-        let trustIndex = try XCTUnwrap(script.range(of: "add-trusted-cert")).lowerBound
-        let openIndex = try XCTUnwrap(script.range(of: "open \"$PROFILE\"")).lowerBound
-        XCTAssertLessThan(trustIndex, openIndex, "CA trust must be established before the profile opens")
+        XCTAssertTrue(sawOpen, "the script must open the CA root profile")
 
         // Console-user canary present; script is not wrapped in sudo and tolerates `open`'s exit.
         XCTAssertTrue(script.contains("stat -f%Su /dev/console"))
         XCTAssertFalse(script.contains("set -euo pipefail"))
         XCTAssertTrue(script.contains("set -uo pipefail"))
+    }
+
+    /// The root profile must be a standalone, installable profile carrying exactly the CA — and
+    /// unsigned, since signing it with the CA it delivers would be circular.
+    func testRootProfileCarriesOnlyTheCAAndIsUnsigned() throws {
+        let controller = try MDMServerController.makeFresh()
+        let data = try controller.rootProfile()
+        let dict = try MDMPlist.parse(data)  // plain plist ⇒ unsigned
+        XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
+        XCTAssertEqual(dict["PayloadDisplayName"] as? String, "Nucleic MDM Root CA")
+        XCTAssertEqual(dict["PayloadScope"] as? String, "System")
+
+        let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
+        XCTAssertEqual(payloads.count, 1, "the root profile carries only the CA")
+        XCTAssertEqual(payloads[0]["PayloadType"] as? String, "com.apple.security.root")
+        XCTAssertEqual(
+            Array(try XCTUnwrap(payloads[0]["PayloadContent"] as? Data)),
+            try controller.ca.rootCertificateDER())
+
+        // Staged alongside the enrollment profile so the guest can install them in order.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-root-profile-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try controller.stageArtifacts(into: dir)
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(MDMServerController.Artifact.rootProfile).path))
     }
 
     /// The enrollment profile must be CMS-signed by a CA-issued leaf, and the signature must
