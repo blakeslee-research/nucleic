@@ -453,6 +453,30 @@ Verified: build clean; MacVM (142) and NucleicMDM (35) suites green; the seven U
 include the wrapped-line regressions. The flow reaching and completing the profile install is the next
 run.
 
+### Fourth live run — the password field was clicked off the dialog edge (2026-07-23)
+
+The trust sheet was now recognized and answered ("answered: trust"), but 164 frames stayed on
+`authenticate-trust` with only one marked `acted`, and the final screenshot showed the sheet still up
+with the **"Password" placeholder still visible** — i.e. the field was empty; the password was never
+typed into it. The cause was geometric: `uamdmPasswordFieldPoint` clicked at `box.maxX + 0.18`, which
+assumed "Password" was a *label* with the field to its right. On the macOS 27 SecurityAgent sheet
+"Password" is the placeholder *inside* a full-width field, and `maxX + 0.18` (≈ x 0.65) lands past the
+right edge of the narrow centered dialog (≈ x 0.44–0.56). So the field never focused, the password
+typed into empty space, and "Update Settings" submitted an empty field.
+
+**Fixed:** the field is now clicked at the recognized "Password" box's **center** (`clickPoint`), which
+lands inside the field. A short settle pause precedes typing, and `cmd+a` goes first so a re-type
+replaces rather than appends. `uamdmPasswordFieldPoint` and its test are removed.
+
+Hardened while here, because a 40-minute rebuild is too costly to lose to one flaky keystroke: auth is
+now answered up to `maxAuthAttemptsPerKind` (3) times per sheet, and only re-answered once the *same*
+sheet has persisted past `reAuthDelaySeconds` (6 s) — a correct answer dismisses the sheet within a
+second, so a persisting sheet is the signal that the last attempt failed. The failure summary now
+reports per-kind attempt counts (`trust×3`).
+
+Verified: build clean; MacVM (141) and NucleicMDM (35) green; the field-click test asserts the click
+stays inside the dialog. The trust answer landing, and the profile-install stage, are the next run.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so
