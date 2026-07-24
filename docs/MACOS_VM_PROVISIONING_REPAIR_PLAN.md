@@ -523,6 +523,41 @@ clean; MacVM (141) and NucleicMDM (37) green, including fuzzy-field and OCR-nois
 ack-don't-throw check-in test. Whether the profile-delivered root establishes trust, and the no-APNs
 drain, are the next run.
 
+### Sixth live run — profile-delivered root worked; clicks landed on the desktop (2026-07-23)
+
+The profile-delivered root removed the trust prompt entirely: the run reached System Settings ▸ Device
+Management showing **"Nucleic MDM Enrollment — Profile not installed. Double-click to review."** in a
+proper window. The classifier recognized the row and double-clicked it seven times — but every click
+landed on the desktop, not the row, so the profile never opened.
+
+Root cause was a coordinate-scaling bug in the computer-use surface, exposed by the diagnostic monitor
+being on-screen. `MacVMComputerSurface.guestPoint` built mouse-event locations in fixed 1920×1200
+coordinates. Off-screen the HID window is a native 1920×1200, so that is correct and ordinary agent
+computer-use works. But when the monitor is shown, `setWindowOnScreen` resizes the window to 1280×800
+and the `VZVirtualMachineView` autoresizes to fit — so a location computed for 1920×1200 maps to the
+wrong place in the smaller view, landing a row double-click on the desktop. Showing the monitor during
+the MDM approval (the previous checkpoint's change) is what surfaced it.
+
+**Fixed:** `guestPoint` now scales the event location by the view's *live* bounds, so clicks land
+correctly whether the window is off-screen (1920×1200), shown (1280×800), or user-resized. It reduces
+to the old identity flip when the view is 1920×1200. Applied to click, move, and drag.
+
+Also addressed from the same report:
+
+- **First-boot timing.** The bootstrap's first Terminal launch fired before the freshly-booted desktop
+  was ready, wasting the attempt (then waiting a full retry interval). `driveHIDBootstrap` now holds an
+  initial settle before the first launch — 20 s on the declarative first boot, 8 s otherwise — the
+  Spotlight/cold-launch pauses in `typeBootstrapLaunch` are a touch longer, and the launch-retry
+  interval dropped 40 → 25 s.
+- **Sampling frequency.** The bootstrap poll dropped 3 s → 1 s, and the approval loop now samples every
+  ~0.4 s (0.9 s right after it acts, to let the UI react) instead of 1.25 s, so an element is acted on
+  promptly after it appears. Pane cycling stops once the enrollment UI first appears, so a review/
+  install sheet that momentarily reads as `unknown` is not navigated away from. Each click's target
+  coordinate is now logged to the transcript to confirm the mapping on the next run.
+
+Verified: build clean; MacVM (141) and NucleicMDM (37) green. The profile-review → Install → password
+→ drain sequence, with clicks now landing correctly, is the next run.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so

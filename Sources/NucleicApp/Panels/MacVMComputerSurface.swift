@@ -385,11 +385,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         switch input {
         case let .move(x, y):
             await postMouseSequence(
-                [.init(type: .mouseMoved, point: guestPoint(x, y))], window: window)
+                [.init(type: .mouseMoved, point: guestPoint(x, y, in: view))], window: window)
             cursors[name] = CGPoint(x: x, y: y)
 
         case let .click(x, y, button, count):
-            let p = guestPoint(x, y)
+            let p = guestPoint(x, y, in: view)
             let (down, up): (NSEvent.EventType, NSEvent.EventType) =
                 button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
             var steps = [MouseStep(type: .mouseMoved, point: p)]
@@ -403,7 +403,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             cursors[name] = CGPoint(x: x, y: y)
 
         case let .drag(fromX, fromY, toX, toY):
-            let from = guestPoint(fromX, fromY), to = guestPoint(toX, toY)
+            let from = guestPoint(fromX, fromY, in: view), to = guestPoint(toX, toY, in: view)
             await postMouseSequence(
                 [
                     .init(type: .mouseMoved, point: from),
@@ -452,9 +452,21 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     // MARK: - NSEvent synthesis (delivered to the view; no system event posting ⇒ no permissions)
 
-    /// Guest (top-left origin) → window/view point (AppKit bottom-left origin).
-    private func guestPoint(_ x: Int, _ y: Int) -> NSPoint {
-        NSPoint(x: CGFloat(x), y: CGFloat(Self.fbHeight - y))
+    /// Guest (top-left origin, 1920×1200 logical) → window point (AppKit bottom-left origin), **scaled
+    /// to the view's current size**.
+    ///
+    /// Off-screen the HID window is a native 1920×1200, so this is the identity flip. But when the
+    /// diagnostic monitor / operator-assist viewer is shown, the window is resized (1280×800) and the
+    /// `VZVirtualMachineView` autoresizes to fit — so an event location computed for 1920×1200 lands in
+    /// the wrong place (a base-build double-click on the enrollment row hit the desktop instead). The
+    /// event's `locationInWindow` must be in the *current* window/view space, so scale by the view's
+    /// live bounds; VZ maps that back to the guest. Reduces to `(x, 1200−y)` when the view is 1920×1200.
+    private func guestPoint(_ x: Int, _ y: Int, in view: NSView) -> NSPoint {
+        let w = view.bounds.width, h = view.bounds.height
+        guard w > 0, h > 0 else { return NSPoint(x: CGFloat(x), y: CGFloat(Self.fbHeight - y)) }
+        return NSPoint(
+            x: CGFloat(x) / CGFloat(Self.fbWidth) * w,
+            y: (1 - CGFloat(y) / CGFloat(Self.fbHeight)) * h)
     }
 
     private struct MouseStep {
