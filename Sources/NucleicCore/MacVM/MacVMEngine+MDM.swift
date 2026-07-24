@@ -510,6 +510,16 @@ extension MacVMEngine {
         // prompt; its sentinel (host-visible on the same share) records whether add-trusted-cert
         // actually succeeded. Recorded on BOTH paths — when approval fails, whether the CA was trusted
         // is the first thing the next diagnosis needs, and it is lost if only the success path reads it.
+        // Asked of the guest AFTER the trust step has had its chance: can it resolve, connect to, and
+        // TLS-validate the MDM server? Every failed run so far has left this unknown, because the host
+        // listener only logs requests that actually arrive — and none ever have.
+        func recordReachability() async {
+            let trusted = await probeCATrusted(target: target, controller: controller)
+            let reach = await probeMDMReachability(target: target, controller: controller)
+            recorder?.note("guest CA trust: \(trusted)")
+            recorder?.note("guest → MDM server reachability: \(reach)")
+        }
+
         func recordTrustOutcome() {
             if let sentinel = try? String(
                 contentsOf: shareDir.appendingPathComponent(
@@ -541,9 +551,11 @@ extension MacVMEngine {
                 approvalTimeout: approvalTimeout)
         } catch {
             recordTrustOutcome()
+            await recordReachability()
             throw error
         }
         recordTrustOutcome()
+        await recordReachability()
         step("drove System Settings enrollment approval")
 
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
@@ -734,6 +746,55 @@ extension MacVMEngine {
                     + (detail.isEmpty ? "" : ": \(detail.prefix(400))"))
         }
         return address
+    }
+
+    /// Ask the GUEST whether it can reach and TLS-validate the MDM server — the exact thing macOS is
+    /// complaining about when profile installation fails with "The certificate could not be verified
+    /// (authentication error)", which surfaces at the moment `mdmclient` first contacts the ServerURL.
+    ///
+    /// This is the missing link in every failed run so far: the host listener logs "listening" and then
+    /// never records a single request, so it has never been established whether the guest fails at DNS,
+    /// at TCP, or at certificate validation. `curl`'s exit code separates them precisely — 6 unresolved
+    /// host, 7 connection refused, 28 timeout, 35/60 TLS/certificate failure — and the same command run
+    /// with `--insecure` distinguishes "cannot connect at all" from "connects but distrusts our CA".
+    private func probeMDMReachability(
+        target: MDMGuestTarget, controller: MDMServerController
+    ) async -> String {
+        let url = controller.config.checkInURL
+        let quoted = Self.shQuote(url)
+        let command = """
+            S=$(/usr/bin/curl -sS -o /dev/null -m 10 -w '%{http_code}' \(quoted) 2>&1); \
+            RC=$?; \
+            I=$(/usr/bin/curl -sS -k -o /dev/null -m 10 -w '%{http_code}' \(quoted) 2>&1); \
+            IRC=$?; \
+            printf 'verified: rc=%s out=%s | insecure: rc=%s out=%s | hosts-pins=%s' \
+              "$RC" "$S" "$IRC" "$I" \
+              "$(/usr/bin/grep -c \(Self.shQuote(controller.config.serverDNSName)) /etc/hosts)"
+            """
+        guard let result = try? await runMDMGuest(target, command: command) else {
+            return "reachability probe could not run"
+        }
+        let text = (result.stdout + " " + result.stderr)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? "reachability probe produced no output" : text
+    }
+
+    /// Whether the guest currently trusts our CA root, asked of the guest's own trust store. Answers
+    /// the question the trust sentinel alone cannot: `add-trusted-cert` may exit 0 while the resulting
+    /// trust setting is not what TLS evaluation actually uses.
+    private func probeCATrusted(
+        target: MDMGuestTarget, controller: MDMServerController
+    ) async -> String {
+        let command =
+            "/usr/bin/security find-certificate -a -c "
+            + Self.shQuote("Nucleic MDM Root CA")
+            + " /Library/Keychains/System.keychain 2>&1 | /usr/bin/grep -c 'labl' || true"
+        guard let result = try? await runMDMGuest(target, command: command) else {
+            return "CA-trust probe could not run"
+        }
+        let count = (result.stdout + result.stderr)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Nucleic MDM Root CA in System keychain: \(count)"
     }
 
     /// Nudge `mdmclient` to poll for commands. There is no single documented trigger, so try a small

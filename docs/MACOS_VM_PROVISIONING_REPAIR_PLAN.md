@@ -673,6 +673,35 @@ Verified: build clean; MacVM (143) and NucleicMDM (39) green, including a test t
 macOS 27 wording of each sheet to a distinct budget key and asserts two different sheets cannot collide
 onto one.
 
+### Eleventh live run — the GUI now completes; the failure is guest→server TLS (2026-07-24)
+
+The focus and per-sheet-budget fixes worked. The transcript shows the whole GUI sequence running
+unattended for the first time: `certificate-trust` answered → pane opened → enrollment row
+double-clicked → **Enroll clicked** → `mdm-enroll` sheet answered. Installation then failed with the
+same "The certificate could not be verified (authentication error)".
+
+The decisive observation is in the transcript's *absence*: the host listener logs
+`MDM server listening on 192.168.64.1:8443` and then **never records a single request** — in this run
+or any previous one. Guest→host reachability has therefore never actually been demonstrated (it is an
+open P2 item). Combined with the error appearing at the moment `mdmclient` first contacts the
+ServerURL, the likely failure is the **check-in TLS handshake**, not a payload import — the earlier
+assumption that this was about a certificate *inside* the profile does not fit the evidence.
+
+Rather than guess a fourth time, the guest is now asked directly. Two probes run after the trust step
+has had its chance, on both the success and failure paths, and land in the transcript:
+
+- **CA trust:** does `Nucleic MDM Root CA` actually appear in the guest's System keychain? (The trust
+  sentinel only reports `add-trusted-cert`'s exit status, which can be 0 while the resulting trust
+  setting is not what TLS evaluation consults.)
+- **Reachability:** `curl` the CheckInURL from the guest, once normally and once with `--insecure`.
+  curl's exit code separates the possibilities precisely — 6 unresolved, 7 refused, 28 timeout, 35/60
+  TLS/certificate — and the verified-vs-insecure pair is the clean discriminator: *both* failing with
+  7/28 means the guest cannot reach the host at all (firewall / listener binding), whereas insecure
+  succeeding while verified fails with 60 means it reaches the server fine and distrusts our CA. The
+  count of `/etc/hosts` pins is reported alongside, to rule out the DNS pin.
+
+Build clean; MacVM (143) and NucleicMDM (39) green.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so
