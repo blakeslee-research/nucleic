@@ -93,8 +93,14 @@ extension MacVMEngine {
         func exact(_ text: String) -> [CGRect] {
             normalized.filter { $0.text == text }.map(\.box)
         }
+        // Context phrases are matched against ALL lines joined in reading order, NOT line by line:
+        // Vision emits one observation per *rendered* line, so a sheet's sentence wraps across several
+        // ("System Certificate Trust" / "Settings.") and a per-line substring test misses it — which
+        // is exactly why every frame of the first surface run classified `unknown` while the trust
+        // sheet sat on screen unanswered. `exact` stays per-line, since it locates click targets.
+        let joined = normalized.map(\.text).joined(separator: " ")
         func contains(_ fragment: String) -> Bool {
-            normalized.contains { $0.text.localizedCaseInsensitiveContains(fragment) }
+            joined.localizedCaseInsensitiveContains(fragment)
         }
         func lowest(_ boxes: [CGRect]) -> CGRect? {
             boxes.min { $0.midY < $1.midY }
@@ -107,9 +113,9 @@ extension MacVMEngine {
         }
 
         // Certificate-trust SecurityAgent sheet (from `security add-trusted-cert`). Checked before the
-        // install sheet because it appears first and carries its own submit label.
-        let trustContext = contains("Certificate Trust Settings")
-            || (contains("changes to the") && contains("Trust Settings"))
+        // install sheet because it appears first and carries its own submit label. "Certificate Trust"
+        // stays intact on one OCR line even when the full sentence wraps.
+        let trustContext = contains("Certificate Trust") || contains("System Certificate")
         if trustContext, contains("password"),
            let password = lowest(exact("Password")),
            let submit = lowest(exact("Update Settings") + exact("Update"))
@@ -117,12 +123,19 @@ extension MacVMEngine {
             return .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit)
         }
 
-        // Profile-install SecurityAgent sheet.
-        let installAuthContext = contains("is trying to modify your system settings")
-            && contains("Enter your password")
+        // Profile-install SecurityAgent sheet. The exact intent wording is not yet observed on macOS
+        // 27 (the flow has never reached it), so accept the known phrasings — "… modify your system
+        // settings" and the profile-specific "… install a new configuration profile" — with the
+        // Password label + submit pairing (below) as the real safety gate. `.profileInstall` is only
+        // reachable after `.certificateTrust`, and the caller answers each kind once.
+        let installAuthContext = contains("Enter your password")
+            && (contains("modify your system settings")
+                || contains("configuration profile")
+                || contains("install a new"))
         if installAuthContext,
            let password = lowest(exact("Password")),
-           let submit = lowest(exact("Modify Settings") + exact("OK") + exact("Update Settings"))
+           let submit = lowest(
+            exact("Modify Settings") + exact("Install") + exact("OK") + exact("Update Settings"))
         {
             return .authenticate(kind: .profileInstall, passwordLabel: password, submit: submit)
         }

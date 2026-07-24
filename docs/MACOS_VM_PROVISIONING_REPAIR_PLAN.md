@@ -427,6 +427,32 @@ build clean; MacVM 140/140 and NucleicMDM 35/35, with new classifier coverage fo
 account-name-independent install sheet, and the two distinct auth kinds. The surface actually
 answering these two prompts still needs a bootable guest — the next run.
 
+### Third live run — OCR line-wrapping defeated the classifier (2026-07-23)
+
+The detached-enroll change worked (`mdm-enroll.sh exit 0`), the pane candidates cycled, and — the
+diagnostic bundle's final screenshot proved it — the **certificate-trust sheet was on screen the whole
+time**. Yet all 153 frames classified `unknown` ("answered: no sheets"), captures were non-blank
+(~420 KB), and the server logged no check-ins. The recognized text showed why: Vision emits one
+observation per *rendered* line, so the sheet's sentence arrived as three separate lines —
+`"You are making changes to the"` / `"System Certificate Trust"` / `"Settings."` — and the classifier's
+per-line `contains("Certificate Trust Settings")` matched none of them.
+
+**Fixed:** context phrases are now matched against **all recognized lines joined in reading order**,
+not line by line, so a wrapped sentence still matches. `exact()` stays per-line (it locates the click
+targets). The trust context simplified to `"Certificate Trust"` / `"System Certificate"` — fragments
+that survive on a single line regardless. A regression test pins the exact wrapped lines Vision
+returned on the guest, and a second test asserts a split sentence still classifies while still
+requiring a Password label + submit before it is actionable.
+
+Anticipating the next stage (never reached before, so its wording is unconfirmed): the profile-install
+auth context was broadened to also accept `"install a new configuration profile"`, since macOS may
+word that sheet differently from the trust sheet — the Password + submit pairing remains the safety
+gate. If the real install sheet still misses, the transcript will now carry its exact lines to pin.
+
+Verified: build clean; MacVM (142) and NucleicMDM (35) suites green; the seven UAMDM classifier tests
+include the wrapped-line regressions. The flow reaching and completing the profile install is the next
+run.
+
 ## Workstream 1 — enrollment-pass blockers
 
 - [x] 1.1 Run the enroll script as the console user with per-step `sudo` (hosts pin, CA trust), so
