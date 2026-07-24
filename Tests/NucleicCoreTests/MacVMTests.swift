@@ -1578,66 +1578,58 @@ import Testing
             == .openEnrollmentProfile(profile))
     }
 
-    @Test func uamdmInstallAuthRecognizedWithoutTheAccountShortName() {
-        // The live macOS 27 install sheet shows the account's full name, not the short name, so the
-        // classifier must not require the short name (finding 5) — but still needs the intent phrase,
-        // a Password label, and a submit control together.
-        let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
-        let submit = CGRect(x: 0.7, y: 0.25, width: 0.15, height: 0.04)
-        let complete = [
+    @Test func uamdmAnyApplePasswordSheetIsAnswerableWithoutSheetSpecificLabels() {
+        // Generic detection: the stable "Enter your password" phrase + a located Password field is
+        // enough. No account short name, no sheet-specific intent phrase, no submit-button label are
+        // required (they mis-OCR; the loop submits with Return). Works for both the profile-install and
+        // the residual trust sheet.
+        let field = CGRect(x: 0.44, y: 0.39, width: 0.03, height: 0.02)
+        let install: [(text: String, box: CGRect)] = [
             (text: "System Settings is trying to modify your system settings.", box: .zero),
             (text: "Enter your password to allow this.", box: .zero),
             (text: "Nucleic Agent", box: .zero),
-            (text: "Password", box: password),
-            (text: "Modify Settings", box: submit),
+            (text: "Password", box: field),
+            (text: "Modify Settings", box: CGRect(x: 0.7, y: 0.25, width: 0.15, height: 0.04)),
         ]
-        #expect(MacVMEngine.uamdmApprovalAction(in: complete)
-            == .authenticate(kind: .profileInstall, passwordLabel: password, submit: submit))
-        // Drop the intent phrase → no longer an actionable auth sheet.
-        #expect(MacVMEngine.uamdmApprovalAction(in: Array(complete.dropFirst())) == .unknown)
+        #expect(MacVMEngine.uamdmApprovalAction(in: install) == .authenticate(passwordField: field))
+        // No "Enter your password" phrase → not an actionable sheet.
+        #expect(MacVMEngine.uamdmApprovalAction(in: Array(install.dropFirst(1)).filter {
+            !$0.text.contains("Enter your password")
+        }) == .unknown)
     }
 
-    @Test func uamdmCertificateTrustSheetIsRecognizedAndDistinctFromInstall() {
-        // The `security add-trusted-cert` SecurityAgent sheet — the confirmed §8.0 blocker — must be
-        // classified as its own kind, with its own "Update Settings" submit, so the loop answers both
-        // it and the later install sheet (each once). These are the EXACT lines Vision returned on the
-        // live guest: the sentence wraps across three observations, so a per-line substring test for
-        // "Certificate Trust Settings" misses it — the bug that made 153 frames classify `unknown`
-        // while this very sheet sat on screen. Regression pinned with the wrapped lines verbatim.
-        let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
-        let submit = CGRect(x: 0.60, y: 0.30, width: 0.15, height: 0.04)
-        let trust: [(text: String, box: CGRect)] = [
+    @Test func uamdmTolueratesOCRNoiseInFieldAndWrappedContext() {
+        // The EXACT lines Vision returned on the live guest that stalled: the sentence wraps across
+        // three observations, and the field placeholder came back as "Peseword" and the button as
+        // "Updale Settings". Reading-order join handles the wrap; fuzzy field matching handles the
+        // placeholder typo; Return-submit means the mangled button label no longer matters.
+        let field = CGRect(x: 0.44, y: 0.39, width: 0.03, height: 0.02)
+        let mangled: [(text: String, box: CGRect)] = [
             (text: "You are making changes to the", box: .zero),
             (text: "System Certificate Trust", box: .zero),
             (text: "Settings.", box: .zero),
             (text: "Enter your password to continue", box: .zero),
-            (text: "with \"security\".", box: .zero),
             (text: "Nucleic Agent", box: .zero),
-            (text: "Password", box: password),
-            (text: "Update Settings", box: submit),
-            (text: "Cancel", box: CGRect(x: 0.60, y: 0.24, width: 0.15, height: 0.04)),
+            (text: "Peseword", box: field),
+            (text: "Updale Settings", box: CGRect(x: 0.6, y: 0.3, width: 0.15, height: 0.04)),
         ]
-        #expect(MacVMEngine.uamdmApprovalAction(in: trust)
-            == .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit))
+        #expect(MacVMEngine.uamdmApprovalAction(in: mangled) == .authenticate(passwordField: field))
     }
 
-    @Test func uamdmContextPhrasesSurviveVisionLineWrapping() {
-        // A context sentence split across OCR observations must still match (reading-order join), but a
-        // Password label + submit control are still required before it becomes an actionable auth sheet.
-        let password = CGRect(x: 0.35, y: 0.45, width: 0.1, height: 0.04)
-        let submit = CGRect(x: 0.60, y: 0.30, width: 0.15, height: 0.04)
-        let wrappedNoControls: [(text: String, box: CGRect)] = [
-            (text: "System Certificate Trust", box: .zero),
-            (text: "Settings.", box: .zero),
-        ]
-        // Recognized as trust context, but with no Password/submit it is not yet actionable.
-        #expect(MacVMEngine.uamdmApprovalAction(in: wrappedNoControls) == .unknown)
-        // Add the controls → actionable.
-        #expect(MacVMEngine.uamdmApprovalAction(in: wrappedNoControls + [
-            (text: "password", box: .zero),
-            (text: "Password", box: password),
-            (text: "Update Settings", box: submit),
-        ]) == .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit))
+    @Test func passwordFieldFuzzyMatchAndEditDistanceBounds() {
+        #expect(MacVMEngine.editDistance("peseword", "password") == 2)
+        #expect(MacVMEngine.editDistance("password", "password") == 0)
+        let field = CGRect(x: 0.44, y: 0.39, width: 0.03, height: 0.02)
+        // Lowest of several plausible matches is chosen (the field, below the account row).
+        let high = CGRect(x: 0.44, y: 0.9, width: 0.03, height: 0.02)
+        #expect(MacVMEngine.passwordFieldBox(in: [
+            (text: "Passwrd", box: high),
+            (text: "Peseword", box: field),
+        ]) == field)
+        // A word too far from "password" is not treated as the field.
+        #expect(MacVMEngine.passwordFieldBox(in: [
+            (text: "Wallpaper", box: field),
+        ]) == nil)
     }
 
     @Test func uamdmClassifierDoesNotMistakeNotInstalledForSuccess() {
@@ -1744,10 +1736,7 @@ import Testing
         let labels = [
             MacVMEngine.stateLabel(.openEnrollmentProfile(.zero)),
             MacVMEngine.stateLabel(.install(.zero)),
-            MacVMEngine.stateLabel(
-                .authenticate(kind: .certificateTrust, passwordLabel: .zero, submit: .zero)),
-            MacVMEngine.stateLabel(
-                .authenticate(kind: .profileInstall, passwordLabel: .zero, submit: .zero)),
+            MacVMEngine.stateLabel(.authenticate(passwordField: .zero)),
             MacVMEngine.stateLabel(.installed),
             MacVMEngine.stateLabel(.unknown),
         ]

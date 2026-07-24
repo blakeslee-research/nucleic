@@ -55,35 +55,70 @@ extension MacVMEngine {
         return .enroll
     }
 
-    /// Which SecurityAgent password sheet the flow is answering. The two appear at different points
-    /// and must each be answered exactly once — the enroll flow raises two prompts, not one, so a
-    /// single "credentials already submitted" latch would leave the second unanswered.
-    enum AuthKind: Equatable, Sendable {
-        /// `security add-trusted-cert` modifying System certificate trust settings (docs §8.0). Raised
-        /// first, before any profile is queued, with an "Update Settings" submit button.
-        case certificateTrust
-        /// Installing the enrollment profile itself ("… is trying to modify your system settings").
-        case profileInstall
-    }
-
     /// The only UI states Mode A is allowed to act on. Every actionable case carries a bounding box
     /// produced from the current framebuffer; `unknown` means no input may be sent.
+    ///
+    /// `authenticate` carries only the password *field* box — it is answered by clicking that field,
+    /// typing, and pressing **Return** to activate the default button, rather than OCR-matching a
+    /// specific button label. Live runs showed Vision mangling both the field placeholder
+    /// ("Password" → "Peseword") and the button ("Update Settings" → "Updale Settings"), so keying on
+    /// exact labels was the core fragility; Return-to-submit removes the button dependency, and the
+    /// field is found by fuzzy match (see ``passwordFieldBox``).
     enum UAMDMApprovalAction: Equatable {
         case openEnrollmentProfile(CGRect)
         case install(CGRect)
-        case authenticate(kind: AuthKind, passwordLabel: CGRect, submit: CGRect)
+        case authenticate(passwordField: CGRect)
         case installed
         case unknown
     }
 
-    /// Classify OCR lines from System Settings / SecurityAgent. Still deliberately strict about *when*
-    /// a password may be typed — a recognized intent phrase, a `Password` label, and a submit control
-    /// must all be present in the same capture — but no longer keyed on the account short name: the
-    /// live macOS 27 sheets show the account's *full* name ("Nucleic Agent"), so matching the short
-    /// name (`agent`) was both unnecessary and fragile (finding 5). The at-most-once-per-kind guard in
-    /// the caller, plus the required Password+submit pairing here, remain the safety boundary against
-    /// typing into an unrelated sheet. English-only recognition is a known limitation; another locale
-    /// safely yields `unknown` rather than speculative input.
+    /// Levenshtein distance, bounded use — for tolerating OCR substitutions in short UI labels.
+    static func editDistance(_ a: String, _ b: String) -> Int {
+        let s = Array(a), t = Array(b)
+        if s.isEmpty { return t.count }
+        if t.isEmpty { return s.count }
+        var prev = Array(0...t.count)
+        var curr = [Int](repeating: 0, count: t.count + 1)
+        for i in 1...s.count {
+            curr[0] = i
+            for j in 1...t.count {
+                let cost = s[i - 1] == t[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return prev[t.count]
+    }
+
+    /// Locate the password field's click target in a recognized SecurityAgent sheet, tolerant of OCR
+    /// noise. macOS renders "Password" as the placeholder *inside* the field, so its box center is the
+    /// click point; but OCR frequently corrupts the word, so match any short token within edit distance
+    /// 2 of "password" (e.g. "Peseword"). When several match, take the lowest on screen (the field sits
+    /// below the account row). `nil` when no plausible field is visible — the caller then does nothing.
+    static func passwordFieldBox(in lines: [(text: String, box: CGRect)]) -> CGRect? {
+        let candidates = lines.compactMap { line -> CGRect? in
+            let token = line.text.trimmingCharacters(
+                in: .whitespacesAndNewlines).lowercased()
+            guard token.count >= 5, token.count <= 12,
+                  editDistance(token, "password") <= 2
+            else { return nil }
+            return line.box
+        }
+        return candidates.min { $0.midY < $1.midY }
+    }
+
+    /// Classify OCR lines from System Settings / SecurityAgent into the one action, if any, that is
+    /// safe to take. Two robustness rules learned from live macOS 27 runs:
+    ///
+    ///  * **Context phrases match the lines joined in reading order**, not line by line — Vision emits
+    ///    one observation per rendered line, so a sheet's sentence wraps across several and a per-line
+    ///    substring test misses it.
+    ///  * **Any Apple authorization password sheet is answerable**, detected by the stable phrase
+    ///    "Enter your password" plus a fuzzily-located Password field — not by a sheet-specific label.
+    ///    In the sealed base build the only password sheets are our own provisioning prompts, and the
+    ///    only secret typed is the machine's own agent password, so a generic detector is both safe and
+    ///    far less brittle than matching exact wording that OCR corrupts. A locale without the English
+    ///    phrase yields `unknown` rather than speculative input.
     static func uamdmApprovalAction(
         in lines: [(text: String, box: CGRect)]
     ) -> UAMDMApprovalAction {
@@ -93,11 +128,6 @@ extension MacVMEngine {
         func exact(_ text: String) -> [CGRect] {
             normalized.filter { $0.text == text }.map(\.box)
         }
-        // Context phrases are matched against ALL lines joined in reading order, NOT line by line:
-        // Vision emits one observation per *rendered* line, so a sheet's sentence wraps across several
-        // ("System Certificate Trust" / "Settings.") and a per-line substring test misses it — which
-        // is exactly why every frame of the first surface run classified `unknown` while the trust
-        // sheet sat on screen unanswered. `exact` stays per-line, since it locates click targets.
         let joined = normalized.map(\.text).joined(separator: " ")
         func contains(_ fragment: String) -> Bool {
             joined.localizedCaseInsensitiveContains(fragment)
@@ -112,32 +142,13 @@ extension MacVMEngine {
             return .installed
         }
 
-        // Certificate-trust SecurityAgent sheet (from `security add-trusted-cert`). Checked before the
-        // install sheet because it appears first and carries its own submit label. "Certificate Trust"
-        // stays intact on one OCR line even when the full sentence wraps.
-        let trustContext = contains("Certificate Trust") || contains("System Certificate")
-        if trustContext, contains("password"),
-           let password = lowest(exact("Password")),
-           let submit = lowest(exact("Update Settings") + exact("Update"))
+        // Any Apple authorization password sheet (trust settings, profile install, unlock, …). The
+        // canonical SecurityAgent line is stable even when the rest of the sheet wraps or mis-OCRs; a
+        // located password field is the only other requirement, and Return submits.
+        if contains("Enter your password") || contains("enter password"),
+           let password = Self.passwordFieldBox(in: normalized)
         {
-            return .authenticate(kind: .certificateTrust, passwordLabel: password, submit: submit)
-        }
-
-        // Profile-install SecurityAgent sheet. The exact intent wording is not yet observed on macOS
-        // 27 (the flow has never reached it), so accept the known phrasings — "… modify your system
-        // settings" and the profile-specific "… install a new configuration profile" — with the
-        // Password label + submit pairing (below) as the real safety gate. `.profileInstall` is only
-        // reachable after `.certificateTrust`, and the caller answers each kind once.
-        let installAuthContext = contains("Enter your password")
-            && (contains("modify your system settings")
-                || contains("configuration profile")
-                || contains("install a new"))
-        if installAuthContext,
-           let password = lowest(exact("Password")),
-           let submit = lowest(
-            exact("Modify Settings") + exact("Install") + exact("OK") + exact("Update Settings"))
-        {
-            return .authenticate(kind: .profileInstall, passwordLabel: password, submit: submit)
+            return .authenticate(passwordField: password)
         }
 
         let enrollmentContext = contains("Nucleic MDM Enrollment")
@@ -481,20 +492,6 @@ extension MacVMEngine {
             approvalTimeout: approvalTimeout)
         step("drove System Settings enrollment approval")
 
-        // The enroll script backgrounded the CA-trust + open so the surface could answer the trust
-        // prompt; its sentinel (host-visible on the same share) records whether add-trusted-cert
-        // actually succeeded. Best-effort diagnostics only — the authoritative gate is verify below.
-        if let sentinel = try? String(
-            contentsOf: shareDir.appendingPathComponent(
-                MDMServerController.Artifact.enrollDoneSentinel), encoding: .utf8)
-        {
-            step("enroll trust sentinel: \(sentinel.trimmingCharacters(in: .whitespacesAndNewlines))")
-        } else {
-            recorder?.note(
-                "enroll trust sentinel not present yet — add-trusted-cert may still be blocked on its "
-                    + "prompt, or the detached block did not complete")
-        }
-
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
         let drained = await waitForDrain(controller: controller, timeout: approvalTimeout)
         guard drained else {
@@ -796,21 +793,20 @@ extension MacVMEngine {
         "x-apple.systempreferences:com.apple.preferences.configurationprofiles",
     ]
 
-    /// Drive the SecurityAgent + System Settings ▸ Device Management approval with a bounded OCR state
-    /// machine. It never sends a generic Return and never types the password unless a recognized
-    /// SecurityAgent sheet, a Password label, and a submit control are all visible in the same capture.
+    /// Drive the System Settings ▸ Device Management profile-install approval with a bounded OCR state
+    /// machine. It types the password only into a recognized Apple authorization sheet with a located
+    /// password field, and submits with Return.
     ///
-    /// Two SecurityAgent password sheets appear in sequence — the certificate-trust sheet raised by
-    /// the (now backgrounded) `security add-trusted-cert`, then the profile-install sheet — so answers
-    /// are tracked per ``AuthKind``. Each is answered at most ``maxAuthAttemptsPerKind`` times and only
-    /// re-answered once the *same* sheet has persisted past ``reAuthDelaySeconds`` (a correct answer
-    /// dismisses the sheet within a second, so a persisting sheet means the last attempt failed — a
-    /// dropped first keystroke, say). A `cmd+a` precedes the password so a re-type replaces rather than
-    /// appends. The loop is time-bounded rather than iteration-bounded, because the trust step's own
-    /// latency plus a cold System Settings launch can exceed the old ~20 s iteration budget (finding
-    /// 3). It cycles ``deviceManagementPaneCandidates`` only when nothing actionable is on screen; a
-    /// SecurityAgent modal always stays on top, so opening a pane behind it never dismisses a prompt.
-    static let maxAuthAttemptsPerKind = 3
+    /// With the CA root now delivered inside the enrollment profile, there is a single password sheet
+    /// (the profile install). It is answered at most ``maxAuthAttempts`` times and only re-answered
+    /// once the sheet has persisted past ``reAuthDelaySeconds`` (a correct answer dismisses it within a
+    /// second, so a still-present sheet means the last attempt failed — a dropped keystroke, say). A
+    /// `cmd+a` precedes the password so a re-type replaces rather than appends. The loop is
+    /// time-bounded rather than iteration-bounded, since a cold System Settings launch plus install can
+    /// exceed the old ~20 s budget (finding 3). It cycles ``deviceManagementPaneCandidates`` only when
+    /// nothing actionable is on screen; a SecurityAgent modal always stays on top, so opening a pane
+    /// behind it never dismisses a prompt.
+    static let maxAuthAttempts = 3
     static let reAuthDelaySeconds: TimeInterval = 6
     private func approveEnrollmentViaComputerUse(
         target: MDMGuestTarget, bundle: MacVMBundle, surface: any MacVMSurfaceHost,
@@ -822,8 +818,8 @@ extension MacVMEngine {
         var lastJPEG: Data?
         var lastLines: [(text: String, box: CGRect)] = []
         var actedFingerprints = Set<String>()
-        var authAttempts: [AuthKind: Int] = [:]
-        var lastAuthAt: [AuthKind: Date] = [:]
+        var authAttempts = 0
+        var lastAuthAt: Date?
         var paneIndex = 0
         var nextPaneOpen = Date()  // surface the pane on the first idle capture
 
@@ -858,35 +854,28 @@ extension MacVMEngine {
                         name: target.name,
                         .click(x: point.x, y: point.y, button: .left, count: 1))
                 }
-            case .authenticate(let kind, let passwordLabel, let submit):
-                // Answer this sheet if we have not exhausted our attempts for its kind AND we did not
-                // just try (a correct answer dismisses the sheet fast, so a still-present sheet means
-                // the last attempt failed — only then is a re-type warranted).
-                let attempts = authAttempts[kind, default: 0]
-                let sinceLast = lastAuthAt[kind].map { Date().timeIntervalSince($0) }
+            case .authenticate(let passwordField):
+                // Answer if attempts remain AND we did not just try (a correct answer dismisses the
+                // sheet within a second, so a still-present sheet means the last attempt failed — a
+                // dropped keystroke, say — and only then is a re-type warranted).
+                let sinceLast = lastAuthAt.map { Date().timeIntervalSince($0) }
                     ?? .greatestFiniteMagnitude
-                if attempts < Self.maxAuthAttemptsPerKind, sinceLast >= Self.reAuthDelaySeconds {
+                if authAttempts < Self.maxAuthAttempts, sinceLast >= Self.reAuthDelaySeconds {
                     acted = true
-                    authAttempts[kind] = attempts + 1
-                    lastAuthAt[kind] = Date()
-                    // Click the CENTER of the "Password" box. On the macOS 27 SecurityAgent sheet
-                    // "Password" is the placeholder *inside* the field, so its box center lands in the
-                    // field; the old `maxX + 0.18` offset (which assumed a label to the left of the
-                    // field) clicked past the right edge of the dialog and the password went nowhere.
-                    let field = Self.clickPoint(forNormalizedBox: passwordLabel)
+                    authAttempts += 1
+                    lastAuthAt = Date()
+                    // Click the CENTER of the fuzzily-located Password field (the placeholder sits
+                    // inside it), let focus settle, then cmd+a (absorbs a dropped first keystroke and
+                    // clears any residue) → type → Return. Return activates the sheet's default button,
+                    // so no button label needs to be OCR-matched (the labels mis-OCR frequently).
+                    let field = Self.clickPoint(forNormalizedBox: passwordField)
                     await surface.send(
                         name: target.name,
                         .click(x: field.x, y: field.y, button: .left, count: 1))
-                    // Let focus settle before typing: the first synthesized keystroke after a focus
-                    // change is intermittently dropped, so cmd+a (harmless if the field is empty) goes
-                    // first and absorbs any drop before the password itself.
                     try? await Task.sleep(nanoseconds: 400_000_000)
                     await surface.send(name: target.name, .key(chord: "cmd+a"))
                     await surface.send(name: target.name, .text(password))
-                    let button = Self.clickPoint(forNormalizedBox: submit)
-                    await surface.send(
-                        name: target.name,
-                        .click(x: button.x, y: button.y, button: .left, count: 1))
+                    await surface.send(name: target.name, .key(chord: "return"))
                 }
             case .installed:
                 recorder?.recordFrame(
@@ -924,7 +913,7 @@ extension MacVMEngine {
             ? "every approval capture recognized no text — the guest framebuffer appears blank to the "
                 + "host surface rather than showing an unrecognized screen"
             : "expected Device Management approval state was not reached "
-                + "(sheets answered: \(authAttempts.isEmpty ? "none" : authAttempts.sorted { $0.key.hashValue < $1.key.hashValue }.map { "\(Self.authLabel($0.key))×\($0.value)" }.joined(separator: ", ")))"
+                + "(password sheets answered: \(authAttempts))"
         let diagnostic = await recordMDMApprovalDiagnostic(
             bundle: bundle, target: target, jpeg: lastJPEG, lines: lastLines,
             reason: reason, recorder: recorder)
@@ -939,17 +928,9 @@ extension MacVMEngine {
         switch action {
         case .openEnrollmentProfile: return "open-enrollment-profile"
         case .install: return "install"
-        case .authenticate(let kind, _, _): return "authenticate-\(authLabel(kind))"
+        case .authenticate: return "authenticate"
         case .installed: return "installed"
         case .unknown: return "unknown"
-        }
-    }
-
-    /// Stable slug for an ``AuthKind`` — used in state labels and the failure summary.
-    static func authLabel(_ kind: AuthKind) -> String {
-        switch kind {
-        case .certificateTrust: return "trust"
-        case .profileInstall: return "install"
         }
     }
 

@@ -161,6 +161,9 @@ public actor NucleicMDMServer {
             log("check-in TokenUpdate udid=\(shortID(udid)) — \(pending) command(s) queued to drain")
         case .checkOut(let udid):
             log("check-in CheckOut udid=\(shortID(udid))")
+        case .other(let type, let udid):
+            // Acked, not rejected — a 400 here aborts enrollment (finding 8).
+            log("check-in \(type) udid=\(shortID(udid)) — acked (unmodeled type)")
         }
         // MDM check-in acks are an empty 200.
         return .empty
