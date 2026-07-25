@@ -56,7 +56,8 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | — | (design) CLI trust sheet can't be focused at all | Root CLI dialog never becomes key | Deliver CA as a profile via System Settings (superseded) |
 | 14 | Root CA profile installs, pass still stalls | Two: the loop only asked "am I done?" on `.unknown`, which an installed row never reaches; **and** a manually installed root has not been auto-trusted for TLS since Ventura | Poll the guest every frame; move trust to the minimal-agent boot |
 | 15 | Boot 1 stops with `CA=0` | `authorizationdb write … allow` **silently no-ops** on macOS 27 — read back, the rule is unchanged | Write `/Library/Security/Trust Settings/Admin.plist` directly |
-| 16 | Boot 1 freezes at "trying add-trusted-cert anyway" | `add-trusted-cert` blocks on its SecurityAgent sheet; closing stdin does nothing (it is a GUI dialog, not a terminal read) | Command removed for good + every `security` call bounded (current) |
+| 16 | Boot 1 freezes at "trying add-trusted-cert anyway" | `add-trusted-cert` blocks on its SecurityAgent sheet; closing stdin does nothing (it is a GUI dialog, not a terminal read) | Command removed for good + every `security` call bounded |
+| 17 | `Admin.plist` written correctly, still `CSSMERR_TP_NOT_TRUSTED` | Either trustd only reads trust settings at start-up (stale verdict), or the path is legacy on macOS 27 | Report `CAFILE` separately from `CA`; let boot 2's pre-flight decide (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -349,7 +350,50 @@ silent fifteen-minute stall. Every `security` invocation now runs under a `run_b
 the emitted script is linted with `bash -n` from a unit test — a mis-escaped continuation in a Swift
 multi-line string otherwise costs a full boot to discover.
 
-### Current change — trust as a file, since no API will do it
+### Run 17 — the file is written correctly and macOS ignores it (in this boot)
+
+No stall this time — the bounded commands did their job and the boot completed. `Admin.plist` landed
+exactly as designed:
+
+```
+-rw-r--r--@ 1 root  wheel  724  /Library/Security/Trust Settings/Admin.plist
+  "trustList" => { "91CAAB33236EFADF68665EE15C04F0DF2E624306" => {
+      issuerName … modDate … serialNumber 0x01
+      trustSettings => [ { "kSecTrustSettingsResult" => 1 } ] } }
+  "trustVersion" => 1
+```
+
+…and Security did not see it:
+
+```
+Cert Verify Result: CSSMERR_TP_NOT_TRUSTED
+SecTrustSettingsCopyCertificates: No Trust Settings were found.
+```
+
+So the encoder is fine and the write is fine; the question is whether macOS 27 reads that path at all.
+Two live hypotheses, and they need different answers:
+
+1. **Timing.** Trust settings are read when `trustd` starts. `killall trustd` may not be equivalent to
+   a boot, and this boot ends in a shutdown anyway — so the verdict taken *in* boot 1 may simply be
+   stale, and the guest may trust the root the moment it comes back up.
+2. **The path is legacy.** `/Library/Security/Trust Settings/Admin.plist` is a decade-old location; if
+   macOS 27 keeps the admin domain elsewhere, the file is inert no matter when it is read.
+
+The next run separates them for free. Boot 1 now reports two facts instead of one — `CAFILE` (the
+trust domain is on disk *and* the CA is in the System keychain, i.e. everything this boot controls)
+and `CA` (whether the running system already honours it) — and the build gates on `CAFILE`, not on a
+verdict that may be stale. Boot 2's pre-flight, on a freshly booted system, is the authoritative
+answer, and it fails in seconds before any GUI if trust genuinely did not take.
+
+The run also added a check worth having on its own: whether `add-certificates` actually imported the
+CA. A trust setting that references a certificate absent from the keychain is inert, and that failure
+is indistinguishable from a rejected format without asking.
+
+**If hypothesis 2 is the true one, the local-CA approach is finished** — profile delivery, the
+authorization relaxation, `add-trusted-cert`, and the file will all have been closed — and the answer
+is a certificate from a CA macOS already trusts.
+
+### Superseded — trust as a file, since no API will do it
 
 With every authorization-gated route closed, the remaining one is the file the API would have written:
 `/Library/Security/Trust Settings/Admin.plist`. That directory is `root:wheel` and carries **no SIP
@@ -368,10 +412,10 @@ dumps `plutil -p` of the installed file alongside `dump-trust-settings -d` when 
 
 ## Open questions for the next run
 
-- **Does trustd honour a hand-written `Admin.plist`?** The load-bearing unknown, and the boot answers
-  it directly: `CA=1`, or `CA=0` with `plutil -p` of the installed file and `dump-trust-settings -d`
-  beside it. A wrong key name looks identical to no file at all, which is why the layout is unit-
-  pinned and why the failure path dumps the file back.
+- **Does trustd honour a hand-written `Admin.plist` after a reboot?** Run 17 showed it does not inside
+  the boot that wrote it, with the file provably correct on disk. The next run answers the reboot
+  case: boot 2's pre-flight reports `ssl=1` (timing was the problem, and the pipeline is unblocked) or
+  `ssl=0` (the path is legacy on macOS 27, and the local-CA approach is finished).
 - ~~Does `add-trusted-cert` succeed as root without the relaxation?~~ **Answered by run 16: no — it
   hangs on its authorization sheet.** The command is removed and test-guarded against return.
 - If both fail, the local-CA approach is exhausted: every route to trusting our own root on macOS 27

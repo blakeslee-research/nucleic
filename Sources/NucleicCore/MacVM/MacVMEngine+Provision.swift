@@ -40,6 +40,11 @@ extension MacVMEngine {
         /// only by the minimal-agent pass. Defaults to `false` so an older bootstrap that predates the
         /// token is treated as untrusted rather than silently passing the gate.
         var caTrusted = false
+        /// Whether the admin trust domain was installed and the CA imported — everything the
+        /// minimal-agent boot actually controls. Separate from ``caTrusted`` because trust settings are
+        /// read when trustd starts, so a boot that ends in a shutdown can install them correctly and
+        /// still evaluate as untrusted until the next boot.
+        var caTrustFileInstalled = false
     }
 
     /// Parse the `CODE=0 SIP=1 APP=1 LA=1 TCC=3 CA=1` readback line (order-independent, noise-tolerant).
@@ -56,6 +61,7 @@ extension MacVMEngine {
             case "LA": flags.launchAgent = (value == "1")
             case "TCC": flags.tccCount = Int(value) ?? 0
             case "CA": flags.caTrusted = (value == "1")
+            case "CAFILE": flags.caTrustFileInstalled = (value == "1")
             default: break
             }
         }
@@ -381,6 +387,7 @@ extension MacVMEngine {
         CA_TRUST_PLIST="$SHARE/\(minimalAgentTrustSettingsName)"
         ADMIN_TRUST="/Library/Security/Trust Settings/Admin.plist"
         CA=0
+        CAFILE=0
 
         # Hard deadline for anything that could conceivably block. macOS ships no timeout(1), and this
         # boot has no way to answer a prompt, so an unbounded command turns a diagnosable failure into
@@ -436,11 +443,33 @@ extension MacVMEngine {
           # 0644, not 0600: trustd does not run as root, and trust settings are public information
           # (certificates plus a trust flag) — an unreadable file would simply be ignored.
           sudo /bin/chmod 0644 "$ADMIN_TRUST" 2>&1 || true
+          # Two facts, reported separately, because they fail for different reasons and only one of
+          # them is actionable from this boot. CAFILE says the trust domain is on disk and the
+          # certificate is in the keychain — everything this boot controls. CA says the running system
+          # already honours it, which it may not until a restart: the settings are read at trustd
+          # start-up, and `killall trustd` is not obviously equivalent to a boot.
+          if sudo /bin/test -s "$ADMIN_TRUST"; then CAFILE=1; fi
+          if run_bounded 30 sudo /usr/bin/security find-certificate \\
+            -c "Nucleic MDM Root CA" /Library/Keychains/System.keychain >/dev/null 2>&1
+          then
+            echo "  the CA is present in the System keychain"
+          else
+            echo "  ⚠ the CA is NOT in the System keychain — add-certificates did not import it, so"
+            echo "    no trust setting can apply to it"
+            CAFILE=0
+          fi
           if ca_verified; then CA=1; fi
         fi
 
         if [ "$CA" -eq 1 ]; then
           echo "✓ CA trust: the Nucleic MDM root verifies for SSL in this guest."
+        elif [ "$CAFILE" -eq 1 ]; then
+          echo "⚠ CA trust: the trust domain is installed and the CA is in the System keychain, but"
+          echo "  this running system does not honour it yet. Trust settings are read when trustd"
+          echo "  starts, and this boot ends in a shutdown — so the next boot's pre-flight is the"
+          echo "  authoritative answer. Continuing rather than failing on a possibly stale verdict."
+          echo "── security dump-trust-settings -d ──"
+          run_bounded 30 sudo /usr/bin/security dump-trust-settings -d 2>&1 || true
         elif [ -f "$CA_CERT" ]; then
           # Distinguish "no trust at all" from "trusted, but not for SSL" — the latter is the Ventura
           # symptom and needs a different fix from the former.
@@ -464,8 +493,8 @@ extension MacVMEngine {
         APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
         LA=$(test -f "\(plist)" && echo 1 || echo 0)
         TCC=$(sudo sqlite3 "\(tccDB)" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') AND auth_value=2;" 2>/dev/null || echo 0)
-        printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s CA=%s\\n' \\
-          "$CODE" "$SIP" "$APP" "$LA" "$TCC" "$CA" > "$SHARE/STATUS"
+        printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s CA=%s CAFILE=%s\\n' \\
+          "$CODE" "$SIP" "$APP" "$LA" "$TCC" "$CA" "$CAFILE" > "$SHARE/STATUS"
         sync
         if [ "$CODE" -eq 0 ]; then
           echo "✓ Minimal exec agent ready; shutting down for the MDM policy boot."
@@ -588,18 +617,20 @@ extension MacVMEngine {
             if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
             throw MacVMError.provisionFailed(message)
         }
-        // Fail HERE, on the guest's own trust evaluation, rather than three layers later as an
-        // unactionable "the certificate could not be verified" alert during the profile install. An
-        // untrusted CA cannot produce a working enrollment: the profile's CMS signature and the
-        // check-in TLS both chain to it, so continuing only converts a precise cause into a vague
-        // symptom. The guest log names which step failed and what the trust domain actually holds.
-        guard flags.caTrusted else {
+        // Gate on what this boot actually controls: the trust domain written and the CA imported.
+        // Deliberately NOT on `caTrusted`. Trust settings are read when trustd starts, and this boot
+        // ends in a shutdown, so a correct install can still evaluate as untrusted here — failing on
+        // that verdict would reject a guest that works the moment it reboots. The MDM pass's
+        // pre-flight re-asks macOS on the *next* boot and fails there, before any GUI, if trust
+        // genuinely did not take: that is the authoritative check, and it costs seconds.
+        guard flags.caTrustFileInstalled else {
             let diagnostic = preserveProvisioningDiagnostics(
                 bundle: bundle, phase: "minimal-agent", statusURL: statusURL, logURL: logURL)
             var message =
-                "the guest does not trust the Nucleic MDM CA for SSL after the minimal-agent boot, "
-                + "so MDM enrollment cannot succeed (the enrollment profile is signed by this CA and "
-                + "the check-in TLS chains to it)"
+                "the Nucleic MDM CA could not be installed into the guest's trust store during the "
+                + "minimal-agent boot (the admin trust domain was not written, or the certificate "
+                + "never reached the System keychain), so MDM enrollment cannot succeed — the "
+                + "enrollment profile is signed by this CA and the check-in TLS chains to it"
             if let detail = Self.provisionLogTail(at: logURL) {
                 message += "; guest log:\n\(detail)"
             }
