@@ -869,17 +869,32 @@ extension MacVMEngine {
     /// one stable trigger on macOS 27.
     private func nudgeMDMCheckIn(target: MDMGuestTarget) async -> String {
         let candidates = [
-            // Documented-ish: renew the enrollment (forces a check-in on modern macOS).
-            "sudo profiles renew -type enrollment",
-            // Kick the daemon so it reconnects and polls.
+            // `kickstart` WITHOUT -k first: the daemon is on-demand and usually NOT running, and `-k`
+            // means "kill the running instance before restarting", so it fails outright on a stopped
+            // service. Twelve consecutive nudges reported "no candidate succeeded" for this reason.
+            "sudo launchctl kickstart system/com.apple.mdmclient.daemon",
+            // Then the restart form, for the case where it IS already running.
             "sudo launchctl kickstart -k system/com.apple.mdmclient.daemon",
+            // Kept last and no longer described as a check-in trigger: on macOS 27 `profiles help`
+            // defines `renew` as "renew configuration profile installed certificate", not re-enroll,
+            // and it exits non-zero on a non-DEP device. It is here only because it is harmless.
+            "sudo profiles renew -type enrollment",
         ]
+        var attempts: [String] = []
         for cmd in candidates {
-            if let result = try? await runMDMGuest(target, command: cmd), result.exitCode == 0 {
-                return "ok via `\(cmd)`"
+            guard let result = try? await runMDMGuest(target, command: cmd) else {
+                attempts.append("`\(cmd)` → could not run")
+                continue
             }
+            if result.exitCode == 0 { return "ok via `\(cmd)`" }
+            // Report WHY, per candidate. The previous version swallowed every message and said only
+            // "no candidate succeeded", which turned a fixable argument bug into four runs of mystery.
+            let why = (result.stdout + result.stderr)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\n", with: " ⏎ ")
+            attempts.append("`\(cmd)` → exit \(result.exitCode)\(why.isEmpty ? "" : ": \(why)")")
         }
-        return "no candidate mdmclient trigger succeeded (spike §8.2)"
+        return "no mdmclient trigger succeeded — " + attempts.joined(separator: "; ")
     }
 
     /// Return required top-level profile identifiers absent from the guest's machine-level profile
