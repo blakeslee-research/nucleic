@@ -568,6 +568,34 @@ use.
 Note what this run does **not** tell us: nothing has yet reached the profile install, so both the
 unsigned-profile change (run 19) and certificate pinning (run 18) remain completely untested.
 
+### Observability added before run 21 — no more inference
+
+Runs 14–20 were each diagnosed partly by inference, and three of the inferences were wrong. The
+missing evidence was always the same shape: *macOS knew why it failed and nobody asked it.* What a run
+now records, at every milestone and before every failure it can propagate:
+
+- **`captureGuestMDMState`** — `profiles status -type enrollment`, the installed-profile inventory,
+  the staged share listing, the frontmost app, and — the load-bearing part — the last 5 minutes of the
+  **`ManagedClient` / `mdmclient` / `profiles` / System Settings unified log**. macOS records the real
+  reason a profile install failed there (which payload, which validation step); the on-screen alert
+  only ever says "the certificate could not be verified". That log was previously captured *only* on
+  approval-loop timeout, so the common case — a visible failure alert — recorded nothing. Run 19's
+  cause had to be inferred from the absence of a server connection; it should have been read.
+  Called at: `before-install`, `profile-installed`, and every failure path (`pre-flight`,
+  `open-profile`, `enrollment-approval`, `queue-drain`, `command-acknowledgement`,
+  `enrollment-verification`, `profile-inventory`). Each is read-only, `|| true`-guarded, and bounded
+  at 60 s, so it can never itself fail or hang a pass.
+- **`.installFailed` is now a classified state.** The failure alert is matched *first*, because it
+  sits on top of the Device Management pane and every later rule still matches the row underneath —
+  which is why the loop previously kept "working" against a dead screen for 300 s and then reported a
+  generic timeout. It now stops immediately, captures, and throws an error naming the on-screen text.
+- **The staged artifacts are preserved** into `staged/` beside the transcript on failure. Regenerating
+  a profile to inspect it produces different UUIDs, a different identity, and a different signature —
+  it is not the same file, so it cannot answer questions about the one that failed.
+- **`FAILED at <phase>` is written to the transcript**, so the phase is greppable rather than deduced
+  from which step notes are absent.
+- **`holdBaseOnMDMFailure` defaults to ON**, so the guest survives the failure it caused.
+
 ## Open questions for the next run
 
 - ~~Does trustd honour a hand-written `Admin.plist` after a reboot?~~ **Answered by run 18: no.**

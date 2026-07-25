@@ -70,6 +70,10 @@ extension MacVMEngine {
         /// `sheet` identifies WHICH authorization sheet this is, so each gets its own retry budget.
         case authenticate(sheet: String, passwordField: CGRect)
         case installed
+        /// macOS put a *failure* alert on screen ("Profile installation failed. The certificate could
+        /// not be verified"). Previously unrecognized: the loop idled past it to its 300 s deadline
+        /// and reported a generic timeout, discarding the one screen that named the fault.
+        case installFailed(String)
         case unknown
     }
 
@@ -195,6 +199,15 @@ extension MacVMEngine {
                 .filter { $0.text.localizedCaseInsensitiveContains(profile.keyword) }
                 .map(\.box)
         }
+        // Checked FIRST: a failure alert sits on top of the Device Management pane, so every later
+        // rule would still match the row underneath it and the loop would keep "working" against a
+        // dead screen. Matched on fragments that survive OCR damage and cannot plausibly appear on a
+        // healthy screen in this flow.
+        for fragment in ["installation failed", "could not be verified", "failed to install"]
+        where contains(fragment) {
+            return .installFailed(joined)
+        }
+
         // A HINT that the profile has landed — never the answer. macOS 27's Device Management renders
         // an installed profile as its display name over an "<n> settings" subtitle and never prints
         // the word "Installed", so that word alone cannot detect a completed install.
@@ -253,6 +266,7 @@ extension MacVMEngine {
         case profilesMissing([String])
         case drainTimedOut(pending: Int)
         case preflightFailed(String)
+        case profileInstallRejected(String)
         public var description: String {
             switch self {
             case .guestCommandFailed(let s): return "MDM guest step failed: \(s)"
@@ -271,6 +285,10 @@ extension MacVMEngine {
                 return "MDM reported success but required profiles are missing: "
                     + identifiers.joined(separator: ", ")
             case .drainTimedOut(let p): return "MDM command drain timed out with \(p) still queued"
+            case .profileInstallRejected(let screen):
+                return "macOS rejected the enrollment profile at install time. On-screen: \(screen). "
+                    + "The ManagedClient log in this attempt's diagnostics names the failing "
+                    + "validation step."
             case .preflightFailed(let detail):
                 return "MDM pre-flight failed — the guest cannot complete this enrollment "
                     + "(reach=server reachable at all [required], profile=staged profile parses as "
@@ -546,20 +564,40 @@ extension MacVMEngine {
         // questions below are the ones that actually decide the outcome, and the guest's own tools
         // answer all of them in one exec — so a broken enrollment is now named on the host, in the
         // transcript, instead of being inferred from a screenshot.
-        try await preflightEnrollment(
-            target: target, controller: controller, recorder: recorder)
-        step("pre-flight passed: CA trusted for SSL, profile signature verifies, check-in TLS validates")
+        do {
+            try await preflightEnrollment(
+                target: target, controller: controller, recorder: recorder)
+        } catch {
+            await captureGuestMDMState(target: target, recorder: recorder, label: "pre-flight")
+            preserveStagedArtifacts(from: shareDir, recorder: recorder)
+            throw error
+        }
+        step("pre-flight passed: server reachable and the staged profile parses")
 
         // ── Queue and install the ENROLLMENT profile.
         let openEnrollment = controller.openEnrollmentProfileCommand(
             guestShareDirectory: Self.guestSharePath(os: .macOS, name: Self.provisionShareName))
         let opened = try await runMDMGuest(target, command: openEnrollment)
         guard opened.stdout.contains("MDM_ENROLL_PROFILE_OPENED") else {
+            await captureGuestMDMState(target: target, recorder: recorder, label: "open-profile")
+            preserveStagedArtifacts(from: shareDir, recorder: recorder)
             throw MDMOrchestrationError.guestCommandFailed(
                 "could not open the enrollment profile: "
                     + Self.boundedGuestOutput(stdout: opened.stdout, stderr: opened.stderr))
         }
         step("queued the enrollment profile")
+        // Baseline: what the guest's MDM state looks like BEFORE the install is driven, so the
+        // post-install capture can be diffed against something rather than read in isolation.
+        await captureGuestMDMState(target: target, recorder: recorder, label: "before-install")
+
+        // Every exit from here on — success or failure — leaves the guest's own view in the
+        // transcript. A 15-minute build must never have to be repeated just to learn where it stopped.
+        func failing(_ phase: String, _ error: Error) async -> Error {
+            await captureGuestMDMState(target: target, recorder: recorder, label: phase)
+            preserveStagedArtifacts(from: shareDir, recorder: recorder)
+            recorder?.note("FAILED at \(phase): \(error)")
+            return error
+        }
 
         do {
             try await installProfileViaComputerUse(
@@ -568,9 +606,10 @@ extension MacVMEngine {
                 isComplete: { await self.verifyEnrolled(target: target) })
         } catch {
             await recordReachability("after-enrollment-profile")
-            throw error
+            throw await failing("enrollment-approval", error)
         }
         await recordReachability("after-enrollment-profile")
+        await captureGuestMDMState(target: target, recorder: recorder, label: "profile-installed")
         step("drove System Settings enrollment approval")
 
         // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
@@ -578,24 +617,33 @@ extension MacVMEngine {
         guard drained else {
             let pending = await controller.queue.pendingCount
             recorder?.note("drain timed out with \(pending) command(s) still queued")
-            throw MDMOrchestrationError.drainTimedOut(pending: pending)
+            throw await failing(
+                "queue-drain", MDMOrchestrationError.drainTimedOut(pending: pending))
         }
-        let installed = try await acknowledgedProfileCount(
-            commandUUIDs: commandUUIDs, controller: controller)
+        let installed: Int
+        do {
+            installed = try await acknowledgedProfileCount(
+                commandUUIDs: commandUUIDs, controller: controller)
+        } catch {
+            throw await failing("command-acknowledgement", error)
+        }
         step("acknowledged \(installed) InstallProfile command(s)")
 
         // Verify enrollment + exact installed profile identifiers from the guest's own view.
         let enrolled = await verifyEnrolled(target: target)
         guard enrolled else {
-            throw MDMOrchestrationError.enrollmentNotApproved(
-                "`profiles status -type enrollment` did not report User Approved")
+            throw await failing(
+                "enrollment-verification",
+                MDMOrchestrationError.enrollmentNotApproved(
+                    "`profiles status -type enrollment` did not report User Approved"))
         }
         step("profiles status: User Approved")
         let requiredIdentifiers = try Self.configurationProfileIdentifiers(in: profiles)
         let missingIdentifiers = try await missingInstalledProfileIdentifiers(
             target: target, requiredIdentifiers: requiredIdentifiers)
         guard missingIdentifiers.isEmpty else {
-            throw MDMOrchestrationError.profilesMissing(missingIdentifiers)
+            throw await failing(
+                "profile-inventory", MDMOrchestrationError.profilesMissing(missingIdentifiers))
         }
         step("verified installed profiles: \(requiredIdentifiers.joined(separator: ", "))")
         // Persist identifiers only after both MDM acknowledgements and the guest inventory agree.
@@ -976,6 +1024,71 @@ extension MacVMEngine {
     /// certificate payload inside the profile, and no CLI can stand in for that. The authoritative
     /// answer is therefore the enrollment itself — which is why this pre-flight now checks only the
     /// things that are prerequisites for it rather than trying to predict its verdict.
+    /// Snapshot the guest's own view of MDM into the transcript. Called before **every** failure this
+    /// pass can propagate, and after each milestone, so a run explains itself without a second run.
+    ///
+    /// The load-bearing part is the last section. macOS records the real reason a profile install
+    /// failed — which payload, which validation step — in the `ManagedClient`/`mdmclient` logs; the
+    /// on-screen alert says only "the certificate could not be verified". That log was previously
+    /// captured *only* when the approval loop timed out, so a run that failed with a visible alert
+    /// (the common case) recorded nothing, and its cause had to be inferred from the absence of a
+    /// server connection. Inference is what wasted the runs this log documents.
+    ///
+    /// Every command is read-only and `|| true`-guarded: this must never be the reason a pass fails,
+    /// and it must never hang — `runMDMGuest` bounds the whole bundle at 60 s.
+    fileprivate func captureGuestMDMState(
+        target: MDMGuestTarget, recorder: MDMDiagnosticsRecorder?, label: String
+    ) async {
+        let share = Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+        let predicate =
+            "subsystem == \"com.apple.ManagedClient\" OR process == \"mdmclient\" "
+            + "OR process == \"profiles\" OR process == \"ManagedClient\" "
+            + "OR process == \"System Settings\""
+        let command = """
+            echo '── profiles status -type enrollment ──'
+            /usr/bin/profiles status -type enrollment 2>&1 || true
+            echo '── installed configuration profiles ──'
+            sudo /usr/bin/profiles show -type configuration -output stdout-xml 2>&1 \
+              | /usr/bin/grep -E 'PayloadIdentifier|PayloadDisplayName' | /usr/bin/head -40 || true
+            echo '── staged share ──'
+            /bin/ls -l \(Self.shQuote(share)) 2>&1 || true
+            echo '── frontmost app ──'
+            /usr/bin/lsappinfo front 2>&1 || true
+            echo '── ManagedClient / mdmclient / profiles log (last 5m) ──'
+            sudo /usr/bin/log show --last 5m --style compact --predicate \(Self.shQuote(predicate)) \
+              2>&1 | /usr/bin/tail -c 12000 || true
+            """
+        guard let result = try? await runMDMGuest(target, command: command) else {
+            recorder?.note("[\(label)] guest MDM state: probe could not run")
+            return
+        }
+        recorder?.note(
+            "[\(label)] guest MDM state:\n"
+                + Self.indentedGuestOutput(stdout: result.stdout, stderr: result.stderr))
+    }
+
+    /// Copy the exact artifacts that were staged into the guest beside this attempt's transcript, so a
+    /// failure can be inspected against the real bytes instead of regenerated ones (a regenerated
+    /// profile has fresh UUIDs, a fresh identity, and a fresh signature, so it is not the same file).
+    /// Host-only and 0700, alongside `mdm-state.json`, which already holds the CA private key.
+    func preserveStagedArtifacts(from shareDir: URL, recorder: MDMDiagnosticsRecorder?) {
+        guard let directory = recorder?.directory else { return }
+        let fm = FileManager.default
+        let destination = directory.appendingPathComponent("staged", isDirectory: true)
+        do {
+            try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: destination.path)
+            for name in try fm.contentsOfDirectory(atPath: shareDir.path) {
+                let target = destination.appendingPathComponent(name)
+                try? fm.removeItem(at: target)
+                try? fm.copyItem(at: shareDir.appendingPathComponent(name), to: target)
+            }
+            recorder?.note("preserved the staged artifacts into staged/")
+        } catch {
+            recorder?.note("could not preserve staged artifacts: \(error)")
+        }
+    }
+
     private func preflightEnrollment(
         target: MDMGuestTarget, controller: MDMServerController,
         recorder: MDMDiagnosticsRecorder?
@@ -1079,7 +1192,8 @@ extension MacVMEngine {
             // the CA-trust sheet appears *before* the profile is queued, so latching on it would stop
             // pane cycling before the profile row was ever surfaced.
             switch action {
-            case .openEnrollmentProfile, .install, .installed: reachedEnrollmentUI = true
+            case .openEnrollmentProfile, .install, .installed, .installFailed:
+                reachedEnrollmentUI = true
             case .authenticate, .unknown: break
             }
             // The guest's own state is the authority, and it is asked on EVERY frame (on a cadence),
@@ -1180,6 +1294,21 @@ extension MacVMEngine {
                                 + "key. Retrying rather than submitting empty.")
                     }
                 }
+            case .installFailed(let screen):
+                // Stop immediately and say why. Continuing would burn the remaining budget clicking
+                // behind a modal alert and then report a timeout, which is what made the real cause
+                // invisible before. The guest-state capture below carries the ManagedClient log entry
+                // that names the actual validation failure.
+                recorder?.recordFrame(
+                    jpeg: jpeg, lines: lines.map(\.text), state: "install-failed", acted: false)
+                recorder?.note("\(profile.displayName): macOS reported an install failure on screen")
+                await captureGuestMDMState(
+                    target: target, recorder: recorder, label: "install-failed")
+                _ = await recordMDMApprovalDiagnostic(
+                    bundle: bundle, target: target, jpeg: jpeg, lines: lines,
+                    reason: "macOS showed an install-failure alert", recorder: recorder)
+                throw MDMOrchestrationError.profileInstallRejected(
+                    Self.boundedGuestOutput(stdout: screen, stderr: ""))
             case .installed:
                 // Deliberately does NOT return. The screen saying "installed" is a reason to ask the
                 // guest again right now, not a success signal in its own right — a row can read as
@@ -1240,6 +1369,7 @@ extension MacVMEngine {
         case .install: return "install"
         case .authenticate(let sheet, _): return "authenticate-\(sheet)"
         case .installed: return "installed"
+        case .installFailed: return "install-failed"
         case .unknown: return "unknown"
         }
     }
