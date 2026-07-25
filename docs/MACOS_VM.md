@@ -625,6 +625,13 @@ hardware, which Nucleic drives entirely from the host:
   at app startup). macOS caps concurrent macOS guests at 2, so main-queue VMs are not a scale concern.
 - **Screenshots** — the view's framebuffer via `cacheDisplay`, normalized to a **1920×1200 JPEG**
   (the guest display size), so image pixels map 1:1 to input coordinates.
+- **Recognition captures** — `captureForRecognition` returns the *same* grab **unnormalized and
+  lossless** (PNG at the guest's native 3840×2400), for the one consumer that is an OCR engine rather
+  than a model looking at a picture: the MDM approval loop (§9.1). Normalizing halves every glyph and
+  the JPEG rings its edges, which is what made Vision substitute characters there. Because this image
+  is *not* 1:1 with input coordinates, clicks derived from it map through Vision's **normalized** box
+  against `MacVMEngine.surfaceInputSize` — never through the capture's pixel size. To keep the grab
+  native on a non-Retina host too, the off-screen HID window is sized `3840 / backingScale` points.
 - **Input** — synthesized `NSEvent`s (mouse down/up/moved/dragged, real `scrollWheel`, keyDown/keyUp
   with modifiers) delivered straight to the view, which forwards them to the guest's virtual HID. The
   keycodes come from `MacVMKeyMap` (host-side mirror of the agent's `KeyMap`).

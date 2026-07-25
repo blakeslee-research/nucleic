@@ -23,6 +23,10 @@ follows, the device never polls `/server`, and the two queued policy profiles (P
 suppression) time out still queued. Mode A never nudged; Mode B always did. Fixed in run 25's change;
 whether nudging alone suffices is the open question.
 
+**Enrollment works but was not repeatable**, and the reason was the OCR rather than the state machine
+around it: the approval loop read a 1920×1200 JPEG of a guest that renders at 3840×2400, then compared
+the result to exact strings. See "Current change — the OCR itself was the unreliable part" below.
+
 ---
 
 **Historical note on `-323`:** it was never a CA-trust problem. Run 22 traced it to our own
@@ -731,6 +735,66 @@ ManagedClient subsystem.
 **Not yet verified end to end.** The `profiles install` bisection on a live macOS 27 guest could not be
 run — the base image was mid-reprovision — so the proof is at the importer level (through the exact
 symbol `mdmclient` links) rather than through the plugin itself. The next real run is the test.
+
+### Current change — the OCR itself was the unreliable part (2026-07-25)
+
+Enrollment works, but not *repeatably*: across runs the same screens produced different classifications,
+and the failures always traced back to a misread label rather than to a wrong decision made on a
+correct one. Runs 5, 21 and 25 all recorded the same shape — "Password" → **"Peseword"**, "Update
+Settings" → **"Updale Settings"**, `unknown` on a sheet that is plainly on screen. Each was patched
+locally (fuzzy field match, Return-to-submit); the recognizer and the frames it reads were never
+examined. They are the cause.
+
+**The capture was half the guest's resolution, then JPEG-compressed.** `makeGraphics` gives the guest a
+3840×2400 panel at 220 PPI — a 1920×1200-pt desktop rendered @ 2×. The host surface's `capture()`
+normalized every grab to 1920×1200 and encoded it at JPEG quality 0.7, because that is the
+computer-use screenshot contract. For a model looking at a screenshot that is right; for OCR it
+destroys the signal — macOS body labels render ~13 pt, so they reached Vision ~13 px tall with ringing
+on every antialiased edge. That is precisely the regime where the recognizer starts substituting
+glyphs, and it explains why the damage was always *isolated characters in short labels*.
+
+Worse, the resolution depended on the **host's** display. `bitmapImageRepForCachingDisplay` allocates
+at the view's backing scale, so a 1920×1200-pt view yielded the guest's native pixels only on a Retina
+Mac; on a 1× host every grab was already a 2:1 downsample before anything else touched it. The pass's
+reliability was a function of which monitor the developer was plugged into.
+
+**Fixed at the source, in three layers.**
+
+- **`captureForRecognition`** — a second surface entry point returning the framebuffer at native
+  resolution, losslessly (PNG), with no normalization. `capture()` is untouched, so the computer-use
+  coordinate contract is unchanged. The off-screen HID window is now sized `3840 / backingScale`
+  points, so the grab is exactly the guest's native 3840×2400 on a 1× and a 2× host alike — the host
+  display is out of the equation. Input coordinates are unaffected: `guestPoint` already mapped the
+  1920×1200 input space through the view's live bounds.
+- **The recognizer is configured for this vocabulary** — `en-US`, language correction ON, and
+  `customWords` from a new `approvalLexicon` (the words these screens are actually made of). Vision is
+  also asked for its top 3 candidates per line instead of 1, and the reading carrying the most known
+  words wins. This never invents text; it only picks between alternates Vision already computed.
+  (Correction had been disabled to stop it "correcting" UI labels — but with no `customWords` that
+  merely removed its only defence against glyph confusion, and "Peseword" happened anyway.)
+- **Every match in the classifier is fuzzy** — this was the real fragility. `passwordFieldBox` was
+  fuzzy because run 5 forced it to be; *everything else* still compared exactly (`text == "Enroll"`,
+  `contains("Enrollment")`). One wrong glyph in a six-letter button meant `.unknown`, and the loop
+  spent its deadline re-navigating panes past a perfectly good review sheet. All matching now runs
+  through `ocrFold` (lowercase, merge `I`/`l`/`1` and `O`/`0`, punctuation → separator) plus a bounded
+  edit distance — roughly one damaged glyph in eight.
+
+**Wrong turn caught by a test, worth recording.** The first version of `fuzzyContains` was a plain
+approximate-substring search. It made "Nucleic MDM Enrollme**nt Installed**" read as "not installed"
+for a single insertion — so the negation guard that protects the `.installed` classification fired on
+a profile that *had* installed. Phrase matching is now anchored to word boundaries, which real UI
+phrases always respect. Fuzziness that swallows the wrong control is worse than no fuzziness.
+
+**Two latent bugs fixed on the way.** Clicks were scaled by the *capture's* pixel size, which was only
+correct while captures happened to equal the input space — with a native-resolution capture that would
+have doubled every coordinate off the screen; they now map through the fixed `surfaceInputSize`. And
+the diagnostics recorder now writes the capture's **pixel dimensions** into `transcript.log` (and
+transcodes frames to bounded JPEGs, so full-resolution evidence doesn't fill the bundle), because a
+downsampled capture and a changed macOS wording were previously the same line in the log.
+
+Verified: build clean; full suite green (1371 + 292 + 74 + 20). New coverage for mangled button/row
+text, the word-boundary false positive, fold merges, candidate selection, and the input-space click
+mapping. Whether this removes the run-to-run variance is the next live run.
 
 ## Open questions for the next run
 

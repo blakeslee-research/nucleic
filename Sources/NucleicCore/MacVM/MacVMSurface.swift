@@ -11,7 +11,8 @@ import Foundation
 /// `VZVirtualMachineView`); the engine drives it through this protocol, exactly like `MacVMManager`
 /// is injected. All coordinates are the guest's **1920×1200** framebuffer space, 1:1 with the JPEG
 /// screenshots `capture` returns (the engine normalizes captures to that size, matching the existing
-/// computer-use coordinate contract).
+/// computer-use coordinate contract). The one exception is ``captureForRecognition(name:)``, which is
+/// deliberately *not* 1:1 — see its documentation.
 public protocol MacVMSurfaceHost: AnyObject, Sendable {
     /// Register the VM `name` with the host surface. Implementations may bind a view eagerly or retain
     /// the VM and materialize the AppKit surface on first capture/input/viewing demand. `virtualMachine`
@@ -22,6 +23,23 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
     func detach(name: String) async
     /// Capture the current framebuffer as **JPEG bytes at 1920×1200**, or `nil` when unavailable.
     func capture(name: String) async -> Data?
+    /// Capture the current framebuffer for **text recognition**: the guest's pixels at the surface's
+    /// native backing resolution, encoded losslessly, or `nil` when unavailable.
+    ///
+    /// Deliberately NOT 1:1 with the input coordinate space. ``capture(name:)`` normalizes to
+    /// 1920×1200 and lossy-compresses, which is right for a screenshot a model looks at but throws
+    /// away exactly what an OCR engine needs: the guest renders a 2× Retina panel, so normalizing
+    /// halves every glyph's linear resolution and the JPEG then rings the antialiased edges. That
+    /// combination is what made Vision substitute characters in the MDM approval loop ("Password" →
+    /// "Peseword", "Update Settings" → "Updale Settings") and, through them, made the loop miss the
+    /// controls it had to click.
+    ///
+    /// Because the returned image may be LARGER than the input space, a recognized bounding box must
+    /// be mapped to a click through its **normalized** coordinates against
+    /// ``MacVMEngine/surfaceInputSize`` — never against this image's pixel dimensions.
+    ///
+    /// Default: ``capture(name:)``, so a surface with no higher-fidelity path still works.
+    func captureForRecognition(name: String) async -> Data?
     /// Inject one input action into `name`; no-op when `name` has no surface.
     func send(name: String, _ input: MacVMSurfaceInput) async
     /// The host-tracked pointer position (we synthesize the moves, so we know it), for `cursor_position`.
@@ -41,6 +59,8 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
 }
 
 extension MacVMSurfaceHost {
+    /// Surfaces with no higher-fidelity path recognize against the ordinary screenshot.
+    public func captureForRecognition(name: String) async -> Data? { await capture(name: name) }
     /// Surfaces without a diagnostic-monitor concept inherit a no-op.
     public func setObserverVisible(name: String, visible: Bool) async {}
     /// Surfaces without an on-screen viewer inherit a no-op.
