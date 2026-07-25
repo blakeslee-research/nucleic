@@ -1083,16 +1083,12 @@ import Testing
         #expect(script.contains("chmod 0440 /private/etc/sudoers.d/nucleic-agent"))
     }
 
-    @Test func macOSGuestProvisionerRequiresNashAndPreGrantsNetworkVolumes() throws {
+    @Test func macOSGuestProvisionerRequiresNashAndWritesNoTCC() throws {
         // NASH.md §7.5 (M5, locked): nash is the ONLY shell the in-guest exec surface runs, so the
         // provisioner must install the staged nash to /usr/local/bin and HARD-FAIL when none is
         // staged — a nash-less base has a dead exec surface (the agent refuses to run commands
         // under anything else). The staging side is MacVMEngine.resolveNashBinary() → the
-        // provisioning share (which likewise throws when no binary is available). Phase 7d must
-        // also pre-grant kTCCServiceSystemPolicyNetworkVolumes to the agent in the agent USER's
-        // TCC.db — the virtiofs share counts as a network volume, and without the grant the first
-        // share-touching child blocks on an invisible consent prompt (the real "mac_vm_exec never
-        // returns" cause).
+        // provisioning share (which likewise throws when no binary is available).
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
@@ -1102,8 +1098,25 @@ import Testing
         #expect(script.contains("no nash binary staged — ABORTING"))  // required, not optional
         #expect(!script.contains("SKIPPING. The in-guest agent will run commands under /bin/zsh"))
         #expect(script.contains("/etc/profile.d/nucleic-nash-path.sh"))  // PATH for `nash -l`
-        #expect(script.contains("kTCCServiceSystemPolicyNetworkVolumes"))  // the hang fix
-        #expect(script.contains(#"USER_TCC_DB="$AGENT_HOME_DIR/Library/Application Support/com.apple.TCC/TCC.db""#))
+
+        // The provisioner writes NO TCC rows, and must not start again. It used to sqlite3-INSERT
+        // them — including the kTCCServiceSystemPolicyNetworkVolumes grant that fixes the
+        // "mac_vm_exec never returns" hang — but every one of those writes was gated on SIP being
+        // DISABLED, and SIP is a hard invariant of this base. The gate never opened: `csrutil
+        // disable` was reachable only from a recoveryOS window that was itself unreachable code, so
+        // the branch never executed in any build. It read like a working lane and was not one.
+        // Network Volumes now comes from the MDM PPPC profile, which is why the MDM pass is
+        // mandatory and fail-closed.
+        //
+        // Checked against EXECUTABLE lines only — the script keeps a comment explaining why each of
+        // these is gone, and that record is worth more than a whole-file substring match.
+        for line in script.split(separator: "\n") {
+            let code = line.drop(while: { $0 == " " })
+            guard !code.hasPrefix("#") else { continue }
+            for banned in ["kTCCServiceSystemPolicy", "TCC.db", "csrutil", "SIP_OFF"] {
+                #expect(!code.contains(banned), "SIP-off TCC lane must stay removed: \(code)")
+            }
+        }
     }
 
     // MARK: - Network-volumes consent grant (MacVMEngine+ConsentGrant)
@@ -1986,8 +1999,6 @@ import Testing
         #expect(script.contains("Refusing to open the graphical xcode-select installer"))
         #expect(!script.contains("sudo xcode-select --install"))
         #expect(!script.contains("CLT_PROMPT"))
-        // codesign → designated-requirement extraction: an unsigned bundle degrades to csreq NULL.
-        #expect(script.contains("sed -n 's/^designated => //p' || true"))
     }
 
     /// The launch staleness check must treat a base whose last pass failed as needing re-provisioning

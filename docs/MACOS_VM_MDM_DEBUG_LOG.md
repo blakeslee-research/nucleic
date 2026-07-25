@@ -6,12 +6,13 @@ golden-base build complete unattended. The design and the current specification 
 what was tried, what each live run revealed, what was fixed, and — deliberately called out — what was
 tried and turned out to be **wrong**.
 
-**Status at last entry:** CA trust no longer goes through the GUI at all. Both profile-based routes
-are closed by Apple (a manually installed root has not been auto-trusted for TLS since macOS
-Ventura), so trust is now written to the admin trust domain during the *minimal-agent* boot and
-verified by the guest's own `security verify-cert -p ssl`. The enrollment profile is opened only after
-a pre-flight in which macOS itself confirms the root is trusted, the profile's signature verifies, and
-the check-in TLS handshake completes. Implemented and unit-verified; first live run pending.
+**Status at last entry:** **the local CA is finished.** All five routes to trusting a self-issued root
+on macOS 27 have been tried and closed by live evidence (see the table under run 18): both profile
+deliveries, the authorization-database relaxation, `add-trusted-cert`, and a hand-written admin trust
+domain — the last ignored even across a full reboot. Everything *else* in the pipeline is now proven
+healthy: boot 1 completes, the `mdm.nucleic.internal` pin resolves, the guest reaches the server, and
+the server answers a `--insecure` probe with a correct 400. The single remaining fault is that the
+guest will not trust our CA, and the remaining fix is a certificate from a CA it already trusts.
 
 ---
 
@@ -57,7 +58,8 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | 14 | Root CA profile installs, pass still stalls | Two: the loop only asked "am I done?" on `.unknown`, which an installed row never reaches; **and** a manually installed root has not been auto-trusted for TLS since Ventura | Poll the guest every frame; move trust to the minimal-agent boot |
 | 15 | Boot 1 stops with `CA=0` | `authorizationdb write … allow` **silently no-ops** on macOS 27 — read back, the rule is unchanged | Write `/Library/Security/Trust Settings/Admin.plist` directly |
 | 16 | Boot 1 freezes at "trying add-trusted-cert anyway" | `add-trusted-cert` blocks on its SecurityAgent sheet; closing stdin does nothing (it is a GUI dialog, not a terminal read) | Command removed for good + every `security` call bounded |
-| 17 | `Admin.plist` written correctly, still `CSSMERR_TP_NOT_TRUSTED` | Either trustd only reads trust settings at start-up (stale verdict), or the path is legacy on macOS 27 | Report `CAFILE` separately from `CA`; let boot 2's pre-flight decide (current) |
+| 17 | `Admin.plist` written correctly, still `CSSMERR_TP_NOT_TRUSTED` | Either trustd only reads trust settings at start-up (stale verdict), or the path is legacy on macOS 27 | Report `CAFILE` separately from `CA`; let boot 2's pre-flight decide |
+| 18 | Pre-flight `ssl=0 cms=1 tls=0` on a **fresh boot** | The path is legacy: macOS 27 ignores a hand-written `Admin.plist` even across a reboot. Local-CA trust is exhausted | Move to a certificate from a CA macOS already trusts (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -410,18 +412,109 @@ name fails *silently* in the guest: trustd ignores the entry rather than errorin
 The boot now runs both attempts in order and lets the guest's own `verify-cert -p ssl` decide, and
 dumps `plutil -p` of the installed file alongside `dump-trust-settings -d` when neither works.
 
+### Run 18 — the local CA is finished: `Admin.plist` is ignored across a reboot
+
+The reboot hypothesis is dead, and this run says so cleanly. Boot 1 wrote the trust domain and passed
+its `CAFILE` gate; boot 2 came up on a **freshly booted system** and the pre-flight reported:
+
+```
+PREFLIGHT ssl=0 cms=1 tls=0
+── verify-cert -p ssl ──  Cert Verify Result: CSSMERR_TP_NOT_TRUSTED
+── curl (verified) ──     http=000
+── curl (insecure) ──     http=400
+── /etc/hosts pin ──      192.168.64.1 mdm.nucleic.internal
+```
+
+and the server trace agrees exactly:
+
+```
+conn id=1 ACCEPTED from=192.168.64.72:49152 — FAILED: -9831: unknown Cert Authority
+conn id=3 REQUEST GET /checkin → RESPONSE 400        # the --insecure probe
+```
+
+Everything except trust is healthy: the new `mdm.nucleic.internal` name resolves through the
+`/etc/hosts` pin, the route to the vmnet gateway works, and the server answers the moment validation
+is bypassed. **Every route to trusting our own CA on macOS 27 is now closed:**
+
+| Route | Outcome |
+|---|---|
+| Root payload in the enrollment profile | Not auto-trusted since Ventura (run 10) |
+| Standalone root profile, installed first | Same — separateness changes nothing (run 14) |
+| `authorizationdb write … allow` | Silently no-ops; rule unchanged on read-back (run 15) |
+| `security add-trusted-cert` | Blocks forever on an undriveable SecurityAgent sheet (runs 2, 3, 16) |
+| Hand-written `/Library/Security/Trust Settings/Admin.plist` | Written correctly, ignored — before *and* after a reboot (runs 17, 18) |
+
+The remaining answer is the one this log has been circling since run 14: **a certificate from a CA
+macOS already trusts.** That fixes the check-in TLS and the profile signature together, with SIP on
+and no bootstrap to win.
+
+Two secondary findings from the same run, both now fixed:
+
+- `cms=1` **while** `ssl=0` proves `security cms -D` does not require a trusted chain. It was
+  documented as "proves the profile is signed by a chain this guest can build" — it does not. It is a
+  well-formedness check, and `ssl` is the only trust verdict.
+- The `tls` probe was measuring the wrong trust store. macOS's `/usr/bin/curl` is LibreSSL-backed and
+  validates against `/etc/ssl/cert.pem`, not the keychain, so it can fail on a chain the system trusts
+  — gating on it would block a working guest for a reason `mdmclient` does not share. The gate is now
+  `ssl` + `cms`, with `curl` demoted to a reachability signal and `nscurl` (NSURLSession — the same
+  evaluation `mdmclient` performs) added as the meaningful end-to-end check.
+- A *successful* boot 1 preserved no diagnostics at all, so the run whose trust step actually mattered
+  left no record. Its log is now kept on the success path too.
+
+### Current change — stop needing system trust: pin the CA in the profile
+
+Eighteen runs were spent trying to get a self-issued root *into* the macOS trust store. The question
+was wrong. Apple provides a mechanism for exactly this situation, and the enrollment profile simply
+never used it:
+
+```
+CheckInURLPinningCertificateUUIDs = [<root payload UUID>]
+ServerURLPinningCertificateUUIDs  = [<root payload UUID>]
+PinningRevocationCheckRequired    = false
+```
+
+Both keys take the PayloadUUID of a certificate payload carried **in the same profile**, and name the
+anchor `mdmclient` evaluates the check-in and command URLs against — "the UUID of a certificate to use
+when evaluating trust to the '…/connect/' URLs of MDM servers" (Apple's device-management reference).
+Available since **macOS 10.13**, so it has been there the whole time. Pointing them at the root
+payload the profile already carries means the guest validates our server against the CA it installs
+*from this profile*, instead of against a trust store we cannot write to.
+
+The root is pinned rather than the TLS leaf deliberately: the leaf is reissued on every
+`server.start()` with a fresh random serial, and a Mode B push reissues it again, so a leaf pin would
+break the moment the server restarted. `PinningRevocationCheckRequired` stays at its default `false`
+because a private CA publishes no CRL/OCSP responder — requiring a positive revocation answer would
+fail every connection.
+
+Two consequences elsewhere:
+
+- **The pre-flight had to stop gating on `ssl`.** It required the CA to be in the system trust store —
+  precisely the condition this design no longer needs, so the gate would have rejected the very
+  configuration that works. It now gates on `reach` (can the guest open a connection at all) and
+  `cms` (is the profile well-formed), and reports `ssl`/`tls` as advisory. No CLI probe can exercise
+  the pinned path — pinning is evaluated by `mdmclient` against a payload inside the profile — so the
+  pre-flight now checks prerequisites rather than trying to predict the verdict.
+- **Boot 1's CA-trust step is no longer a gate.** It is kept best-effort (cheap, harmless, and it puts
+  the certificate in the keychain), but its verdict is logged, never enforced.
+
+**Live run pending.** This is the first change in the series that removes the failing requirement
+instead of trying to satisfy it.
+
 ## Open questions for the next run
 
-- **Does trustd honour a hand-written `Admin.plist` after a reboot?** Run 17 showed it does not inside
-  the boot that wrote it, with the file provably correct on disk. The next run answers the reboot
-  case: boot 2's pre-flight reports `ssl=1` (timing was the problem, and the pipeline is unblocked) or
-  `ssl=0` (the path is legacy on macOS 27, and the local-CA approach is finished).
+- ~~Does trustd honour a hand-written `Admin.plist` after a reboot?~~ **Answered by run 18: no.**
 - ~~Does `add-trusted-cert` succeed as root without the relaxation?~~ **Answered by run 16: no — it
   hangs on its authorization sheet.** The command is removed and test-guarded against return.
-- If both fail, the local-CA approach is exhausted: every route to trusting our own root on macOS 27
-  will have been closed, and the answer becomes a **publicly trusted certificate for a real DNS name**
-  (ACME through `cloud/nucleic-edge`, pinned to the vmnet gateway in `/etc/hosts` exactly as now) —
-  no bootstrap left to win, and it fixes the profile signature at the same time.
+- **Does pinning let the enrollment complete with the CA untrusted?** The whole question now. Expect
+  `ssl=0` in the pre-flight report — that is no longer a failure. What matters is whether the profile
+  installs and `mdmclient` opens a check-in the server accepts; the trace will show a completed TLS
+  handshake and a `PUT /checkin` instead of `-9831: unknown Cert Authority`.
+- If pinning does not work, the fallback is a publicly trusted certificate for a real name (ACME
+  through `cloud/nucleic-edge`) — but note `.internal` could not be used for that, since no public CA
+  issues for a private-use TLD, so the MDM name would have to move to a real zone.
+- Does the profile's own CMS signature matter? It is signed by our untrusted CA, so System Settings
+  will show it unverified. Profiles install in that state; if this run fails at *install* rather than
+  at check-in, shipping it unsigned is the next thing to try.
 - With trust established, does the enrollment profile install in **one** approval (no CA phase)?
 - With the pointer-settle fix, does `landed=true` hold consistently for the profile-install password
   sheet?

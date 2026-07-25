@@ -151,6 +151,28 @@ final class MDMEnrollmentProfileTests: XCTestCase {
         XCTAssertEqual(
             mdm["ServerCapabilities"] as? [String], ["com.apple.mdm.per-user-connections"])
 
+        // Certificate pinning is what makes this whole pipeline viable: `mdmclient` evaluates our
+        // server against the ROOT payload carried in this same profile, not against the guest's trust
+        // store — which is the only option left, because macOS 27 has no non-interactive way to put a
+        // self-issued root into that store (five routes closed; debug log runs 10–18). Both URLs must
+        // be pinned: pinning only the command channel would leave the check-in handshake — the FIRST
+        // connection enrollment makes — validating against a store that does not trust us.
+        XCTAssertEqual(
+            mdm["CheckInURLPinningCertificateUUIDs"] as? [String], [uuids.root.uuidString])
+        XCTAssertEqual(
+            mdm["ServerURLPinningCertificateUUIDs"] as? [String], [uuids.root.uuidString])
+        // The pinned UUID must actually name a certificate payload that ships in this profile —
+        // a dangling UUID pins to nothing and fails closed.
+        XCTAssertTrue(
+            payloads.contains {
+                $0["PayloadUUID"] as? String == uuids.root.uuidString
+                    && ($0["PayloadType"] as? String)?.hasPrefix("com.apple.security") == true
+            },
+            "the pinned UUID must reference a certificate payload inside this profile")
+        // A private CA publishes no CRL/OCSP responder, so a required revocation check would fail
+        // every connection.
+        XCTAssertEqual(mdm["PinningRevocationCheckRequired"] as? Bool, false)
+
         let p12 = try XCTUnwrap(
             payloads.first { $0["PayloadType"] as? String == "com.apple.security.pkcs12" })
         XCTAssertEqual(p12["Password"] as? String, identity.password)

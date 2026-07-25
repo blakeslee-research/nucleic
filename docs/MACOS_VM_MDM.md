@@ -73,38 +73,42 @@ them for Screen Recording.
    driveable by the existing `MacVMSurfaceHost` input path (the same surface that
    already types the bootstrap launch into Terminal). Verify with
    `profiles status -type enrollment` (must report *User Approved*).
-3. **TLS trust bootstrap is a chicken-and-egg that must be solved explicitly, and
-   both obvious routes are closed by Apple.** `mdmclient` requires the
-   ServerURL/CheckInURL to be HTTPS with a chain the *system* trusts, and the
-   enrollment handshake happens **during** the profile install — before MDM can
-   deliver anything. The enrollment profile is also CMS-signed by a CA-issued
-   leaf, so its signature validates against the same root. Two routes were tried
-   and both are dead ends:
-   - **A root payload inside a manually installed profile is not auto-trusted.**
-     Since macOS Ventura this is deliberate ("to bring macOS more in line with
-     iOS" — Apple DTS): the certificate installs, but its SSL trust reads *"no
-     value specified"*. Auto-trust survives only for roots delivered **by** an
-     MDM — the thing we are enrolling into. This kills both carrying the root
-     inside the enrollment profile *and* installing it as a separate profile
-     first.
-   - **`security add-trusted-cert` raises a SecurityAgent sheet.** Since Big Sur
-     an admin-domain trust change needs interactive admin authorization; running
-     as root is not sufficient. The sheet is owned by a root CLI with no GUI app,
-     never becomes key, and defeated five consecutive automated attempts.
+3. **TLS trust is solved by PINNING, not by trusting the CA.** The enrollment
+   profile carries `CheckInURLPinningCertificateUUIDs` and
+   `ServerURLPinningCertificateUUIDs`, each naming the PayloadUUID of the
+   `com.apple.security.root` payload in the same profile (macOS 10.13+). So
+   `mdmclient` evaluates the check-in and command URLs against the CA the profile
+   itself installs, and the guest's system trust store is never consulted. The
+   root is pinned rather than the TLS leaf because the leaf is reissued on every
+   `server.start()`. `PinningRevocationCheckRequired` stays `false`: a private CA
+   publishes no CRL/OCSP responder.
 
-   **Resolution:** trust is written during the *minimal-agent boot*, one boot
-   before the MDM pass, by relaxing the `com.apple.trust-settings.admin`
-   authorization right for the length of that boot, running `add-trusted-cert`,
-   and restoring the right. The relaxation is **read back** before it is relied
-   on (`authorizationdb write` itself needs `system.right.write`, so it can
-   silently no-op), and the result is verified by the guest's own evaluation —
-   `security verify-cert -p ssl` — not by the command's exit status. The pass
-   fails there, loudly, if the guest does not end up trusting the root.
-   `/Library/Keychains` is not SIP-protected, so this works on the SIP-on base.
-   Before the enrollment profile is opened, `preflightEnrollment` re-asks macOS
-   the three questions that actually decide the outcome: is the root trusted for
-   SSL, does the profile's CMS signature verify, does the check-in TLS handshake
-   complete.
+   This replaced a long and entirely unsuccessful effort to put the root into the
+   system trust store, kept below because the dead ends are worth not repeating —
+   **all five routes are closed on macOS 27** (see
+   `docs/MACOS_VM_MDM_DEBUG_LOG.md`, runs 10–18):
+   - **A root payload in a manually installed profile is not auto-trusted.**
+     Deliberate since Ventura ("to bring macOS more in line with iOS" — Apple
+     DTS): the certificate installs, but its SSL trust reads *"no value
+     specified"*. Auto-trust survives only for roots delivered **by** an MDM —
+     the thing we are enrolling into. This kills carrying the root inside the
+     enrollment profile *and* installing it as a separate profile first.
+   - **`security add-trusted-cert` raises an unanswerable SecurityAgent sheet.**
+     Since Big Sur an admin-domain trust change needs interactive admin
+     authorization; root is not sufficient. The sheet is owned by a root CLI with
+     no GUI app, never becomes key, and blocks until the boot times out.
+   - **`security authorizationdb write com.apple.trust-settings.admin allow`
+     silently no-ops.** The recipe every CI write-up gives; reading the rule back
+     shows it unchanged (the write itself needs `system.right.write`).
+   - **A hand-written `/Library/Security/Trust Settings/Admin.plist` is ignored.**
+     The path is not SIP-protected and the file lands correctly, but Security does
+     not read it — `dump-trust-settings -d` reports an empty domain, before *and*
+     after a reboot.
+
+   Because pinning removes the requirement, `preflightEnrollment` gates on
+   prerequisites rather than trust: can the guest reach the server at all
+   (`curl -k`), and does the staged profile decode. It reports the system-trust
+   verdict too, but an `ssl=0` is expected and is not a failure.
 4. **APNs is the one hard Apple gate — and we can mostly sidestep it.** Normally a
    server wakes `mdmclient` to poll by pushing through Apple's APNs, which needs an
    Apple **MDM push certificate** (vendor-gated). But:

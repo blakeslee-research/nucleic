@@ -1,8 +1,13 @@
 import Foundation
 import NucleicMDM
+import os
 #if arch(arm64)
 import Virtualization
 #endif
+
+/// Diagnostics for the provisioning passes (the guest's own log lands on the share; this is the
+/// host-side narration that explains what the engine did with it).
+private let provisionLog = Logger(subsystem: "com.nucleic", category: "macvm.provision")
 
 /// Three-stage provisioning of the golden macOS base: a minimal automount/HID boot installs nash and
 /// the native vsock agent; a direct-instance boot enrolls the lightweight MDM and verifies policy;
@@ -617,26 +622,28 @@ extension MacVMEngine {
             if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
             throw MacVMError.provisionFailed(message)
         }
-        // Gate on what this boot actually controls: the trust domain written and the CA imported.
-        // Deliberately NOT on `caTrusted`. Trust settings are read when trustd starts, and this boot
-        // ends in a shutdown, so a correct install can still evaluate as untrusted here — failing on
-        // that verdict would reject a guest that works the moment it reboots. The MDM pass's
-        // pre-flight re-asks macOS on the *next* boot and fails there, before any GUI, if trust
-        // genuinely did not take: that is the authoritative check, and it costs seconds.
-        guard flags.caTrustFileInstalled else {
-            let diagnostic = preserveProvisioningDiagnostics(
-                bundle: bundle, phase: "minimal-agent", statusURL: statusURL, logURL: logURL)
-            var message =
-                "the Nucleic MDM CA could not be installed into the guest's trust store during the "
-                + "minimal-agent boot (the admin trust domain was not written, or the certificate "
-                + "never reached the System keychain), so MDM enrollment cannot succeed — the "
-                + "enrollment profile is signed by this CA and the check-in TLS chains to it"
-            if let detail = Self.provisionLogTail(at: logURL) {
-                message += "; guest log:\n\(detail)"
-            }
-            if let diagnostic { message += "; diagnostic: \(diagnostic.path)" }
-            throw MacVMError.provisionFailed(message)
+        // CA trust is NOT gated, and no longer needs to be. The enrollment profile pins its own CA
+        // (`ServerURLPinningCertificateUUIDs`), so `mdmclient` anchors on the root carried in the
+        // profile rather than on the guest's trust store — which is the only reason this pipeline is
+        // viable at all, since macOS 27 offers no non-interactive way to put a self-issued root in
+        // that store (five routes tried and closed: docs/MACOS_VM_MDM_DEBUG_LOG.md, runs 10–18).
+        //
+        // The boot's trust attempt is kept as best-effort because it is cheap, harmless, and makes the
+        // certificate present in the System keychain — but its verdict is recorded, never enforced.
+        // Gating on it would fail every build for a condition the design deliberately does not need.
+        if !flags.caTrusted {
+            provisionLog.info(
+                """
+                minimal-agent boot: the CA is not in the guest's system trust store (expected on \
+                macOS 27) — enrollment relies on the profile's certificate pinning instead
+                """)
         }
+        // Preserve the log on SUCCESS too, not just on the failure paths above. This boot is where CA
+        // trust is established, and its verdict is needed to interpret a failure that surfaces one
+        // boot later in the MDM pre-flight — but a successful boot used to write nothing, so the run
+        // that actually mattered left no record of what its trust step reported.
+        _ = preserveProvisioningDiagnostics(
+            bundle: bundle, phase: "minimal-agent", statusURL: statusURL, logURL: logURL)
         return ProvisionResult(
             provisioned: true,
             agentInstalled: true,
