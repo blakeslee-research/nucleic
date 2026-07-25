@@ -600,9 +600,18 @@ public actor MacVMManager {
 
     /// Delete the built base image so the next ``buildBaseImage`` reinstalls macOS from scratch.
     /// `includingRestoreImages` also clears the cached `.ipsw` (forces a fresh download). Throws while
-    /// the base is busy (building / Recovery).
-    public func deleteBaseImage(includingRestoreImages: Bool) async throws {
-        try await engine.deleteBaseImage(includingRestoreImages: includingRestoreImages)
+    /// the base is busy (building / Recovery) unless `force` is set, which force-cancels the holder first.
+    public func deleteBaseImage(includingRestoreImages: Bool, force: Bool = false) async throws {
+        try await engine.deleteBaseImage(
+            includingRestoreImages: includingRestoreImages, force: force)
+    }
+
+    /// Forcibly abandon whatever is holding the base image — a hung provisioning pass or a guest held
+    /// open by ``MacVMSettings/holdBaseOnMDMFailure`` — and release its claim, without deleting anything.
+    /// Returns a summary of what was released.
+    @discardableResult
+    public func forceCancelBaseWork() async -> String {
+        await engine.forceCancelBaseWork()
     }
 
     /// Re-run only the mandatory MDM enrollment/policy pass against the already-built base — the fast
@@ -633,9 +642,10 @@ public actor MacVMManager {
         await engine.currentLinuxBaseStatus()
     }
 
-    /// Delete the built Linux base so the next ``buildLinuxBaseImage`` rebuilds from scratch.
-    public func deleteLinuxBaseImage() async throws {
-        try await engine.deleteLinuxBaseImage()
+    /// Delete the built Linux base so the next ``buildLinuxBaseImage`` rebuilds from scratch. `force`
+    /// force-cancels whatever is holding the base first instead of refusing.
+    public func deleteLinuxBaseImage(force: Bool = false) async throws {
+        try await engine.deleteLinuxBaseImage(force: force)
     }
 
     /// Show or hide the diagnostic monitor window for the in-flight base build (watch a stuck build).
