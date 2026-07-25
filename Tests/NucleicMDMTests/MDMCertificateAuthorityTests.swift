@@ -25,13 +25,13 @@ final class MDMCertificateAuthorityTests: XCTestCase {
             try ca.rootCertificate.serializeAsPEM().pemString,
             try reloaded.rootCertificate.serializeAsPEM().pemString)
         // The reloaded CA still issues (its key survived the PEM round-trip).
-        _ = try reloaded.issueServerCertificate(dnsName: "nucleic-mdm.host")
+        _ = try reloaded.issueServerCertificate(dnsName: "mdm.nucleic.internal")
     }
 
     func testServerCertificateHasDNSSANAndServerAuth() throws {
         let ca = try MDMCertificateAuthority.generate()
         let issued = try ca.issueServerCertificate(
-            dnsName: "nucleic-mdm.host", ipSANs: ["192.168.66.1"])
+            dnsName: "mdm.nucleic.internal", ipSANs: ["192.168.66.1"])
         // Chains to the root: issuer DN matches, and the signature verifies.
         XCTAssertEqual(issued.certificate.issuer, ca.rootCertificate.subject)
         let san = try SubjectAlternativeNames(
@@ -43,7 +43,7 @@ final class MDMCertificateAuthorityTests: XCTestCase {
             if case .dnsName(let n) = name { return n }
             return nil
         }
-        XCTAssertTrue(dnsNames.contains("nucleic-mdm.host"))
+        XCTAssertTrue(dnsNames.contains("mdm.nucleic.internal"))
         let eku = try ExtendedKeyUsage(
             XCTUnwrap(
                 issued.certificate.extensions.first {

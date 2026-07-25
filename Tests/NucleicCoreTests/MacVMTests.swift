@@ -1882,7 +1882,7 @@ import Testing
         // The enroll script narrates on stdout and fails on stderr, so a message built from either
         // alone loses half the story — which is how the "exit 0 but no marker" case went unexplained.
         let summary = MacVMEngine.boundedGuestOutput(
-            stdout: "[mdm-enroll] pinned nucleic-mdm.host -> 192.168.64.1\n",
+            stdout: "[mdm-enroll] pinned mdm.nucleic.internal -> 192.168.64.1\n",
             stderr: "LSOpenURLsWithRole() failed\n")
         #expect(summary.contains("stdout: [mdm-enroll] pinned"))
         #expect(summary.contains("stderr: LSOpenURLsWithRole"))

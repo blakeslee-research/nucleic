@@ -11,6 +11,15 @@ import Foundation
 public struct MDMConfiguration: Codable, Sendable, Equatable {
     /// The DNS name the server's TLS cert is issued for and the enrollment profile's URLs use. The
     /// guest resolves it to the vmnet gateway via `/etc/hosts` (see the enroll script).
+    ///
+    /// It is a **name, never an IP** — `mdmclient` is documented to reject an IP-literal `ServerURL`,
+    /// and the vmnet subnet is not stable across clones anyway, so no address is ever baked into a
+    /// profile. It lives under **`.internal`**, the TLD ICANN reserved in 2024 for private use and
+    /// guaranteed never to be delegated. The previous default sat under `.host` — a *real* gTLD we do
+    /// not own — so a guest whose `/etc/hosts` pin was missing would not fail to resolve, it would
+    /// resolve on the public internet and hand its check-ins to whoever registered the domain.
+    /// (`.local` would be the wrong fix on macOS: it routes through mDNSResponder, where `/etc/hosts`
+    /// entries are unreliable.)
     public var serverDNSName: String
     /// The TCP port the host MDM HTTPS listener binds (loopback + the vmnet-facing address).
     public var port: Int
@@ -28,7 +37,7 @@ public struct MDMConfiguration: Codable, Sendable, Equatable {
     public var checkInURL: String { "\(baseURL)/checkin" }
 
     public init(
-        serverDNSName: String = "nucleic-mdm.host",
+        serverDNSName: String = "mdm.nucleic.internal",
         port: Int = 8443,
         topic: String,
         organization: String = "Nucleic",
@@ -43,7 +52,7 @@ public struct MDMConfiguration: Codable, Sendable, Equatable {
 
     /// Build a fresh configuration with a random topic (used at base-build time).
     public static func generate(
-        serverDNSName: String = "nucleic-mdm.host", port: Int = 8443,
+        serverDNSName: String = "mdm.nucleic.internal", port: Int = 8443,
         organization: String = "Nucleic", deviceName: String = "Nucleic macOS Guest",
         topicUUID: UUID = UUID()
     ) -> MDMConfiguration {
