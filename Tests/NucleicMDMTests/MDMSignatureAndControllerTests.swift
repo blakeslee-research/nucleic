@@ -46,17 +46,17 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertTrue(
             FileManager.default.fileExists(
                 atPath: dir.appendingPathComponent(MDMServerController.Artifact.caCert).path))
-        // The STAGED profile is CMS-signed (DER), not a bare plist — System Settings shows it as
-        // verified rather than "Not Signed", and certificate payloads in a signed profile are trusted
-        // rather than merely installed. The plist is recoverable from the signature's payload.
+        // The STAGED profile is an UNSIGNED plist. It was CMS-signed until a live run failed the
+        // install with "The certificate could not be verified (authentication error)" while the
+        // server trace showed mdmclient had never connected — so the rejection was the profile's own
+        // signing chain, which ends at a CA the guest cannot be made to trust, not the check-in TLS.
+        // macOS installs an unsigned profile after flagging it "Not Signed"; that is the working case.
         let staged = try Data(
             contentsOf: dir.appendingPathComponent(MDMServerController.Artifact.profile))
-        XCTAssertEqual(staged.first, 0x30, "a CMS SignedData is a DER SEQUENCE")
-        XCTAssertThrowsError(try MDMPlist.parse(staged), "staged profile must be signed, not raw XML")
-
-        // The unsigned form remains available and is the real profile content.
-        let dict = try MDMPlist.parse(try controller.unsignedEnrollmentProfile())
+        let dict = try MDMPlist.parse(staged)
         XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
+        XCTAssertNotEqual(
+            staged.first, 0x30, "a DER SEQUENCE here would mean the profile got signed again")
 
         let scriptText = try String(contentsOf: script, encoding: .utf8)
         XCTAssertTrue(scriptText.contains("/etc/hosts"))

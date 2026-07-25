@@ -1831,6 +1831,40 @@ import Testing
             in: [(text: "Nucleic MDM Enrollment", box: row)]) == .openEnrollmentProfile(row))
     }
 
+    /// Regression, from a live run that classified twenty consecutive frames as `.installed` while the
+    /// row on them read "Profile not installed. Double-click to review" — so the loop never clicked it
+    /// and the enrollment never started. The `.installed` hint had been matching the bare substring
+    /// " setting", which occurs inside **"System Settings"** in the menu bar of every screen this loop
+    /// ever inspects. The subtitle must be matched as a whole line, and an explicit "not installed"
+    /// must veto the hint outright.
+    @Test func uamdmClassifierIsNotFooledByTheSystemSettingsMenuBar() {
+        let row = CGRect(x: 0.2, y: 0.4, width: 0.3, height: 0.05)
+        // The exact shape of the failing frame: menu-bar chrome plus a not-installed row.
+        let downloaded: [(text: String, box: CGRect)] = [
+            (text: "System Settings", box: .zero),
+            (text: "Device Management", box: .zero),
+            (text: "Downloaded", box: .zero),
+            (text: "Nucleic MDM Enrollment", box: row),
+            (text: "Profile not installed. Double-click to review.", box: .zero),
+        ]
+        #expect(MacVMEngine.uamdmApprovalAction(in: downloaded) == .openEnrollmentProfile(row))
+
+        // "System Settings" alone must never satisfy the settings-count subtitle.
+        #expect(!MacVMEngine.isSettingsCountLine("System Settings"))
+        #expect(!MacVMEngine.isSettingsCountLine("Settings"))
+        #expect(!MacVMEngine.isSettingsCountLine("Privacy & Security settings"))
+        #expect(MacVMEngine.isSettingsCountLine("1 setting"))
+        #expect(MacVMEngine.isSettingsCountLine("3 settings"))
+        #expect(MacVMEngine.isSettingsCountLine("  12 Settings  "))
+
+        // And an installed row that ALSO carries the menu bar still classifies as installed.
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "System Settings", box: .zero),
+            (text: "Nucleic MDM Enrollment", box: row),
+            (text: "3 settings", box: .zero),
+        ]) == .installed)
+    }
+
     @Test func uamdmPasswordFieldIsClickedAtItsBoxCenter() {
         // The macOS 27 SecurityAgent sheet renders "Password" as the placeholder INSIDE the field, so
         // the field is clicked at the recognized box's center (`clickPoint`). The earlier heuristic

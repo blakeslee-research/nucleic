@@ -113,6 +113,20 @@ extension MacVMEngine {
     /// genuinely different words rather than every way OCR can mangle one.
     static let passwordPlaceholders = ["password", "passcode", "pin"]
 
+    /// Whether one recognized line is Device Management's installed-profile subtitle — `1 setting`,
+    /// `3 settings`. Matched as a whole line on purpose: the bare substring " setting" also occurs in
+    /// "System Settings", which is present in the menu bar of every screen this loop inspects.
+    static func isSettingsCountLine(_ text: String) -> Bool {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count == 2,
+              parts[0].allSatisfy(\.isNumber), !parts[0].isEmpty,
+              parts[1] == "setting" || parts[1] == "settings"
+        else { return false }
+        return true
+    }
+
     static func passwordFieldBox(in lines: [(text: String, box: CGRect)]) -> CGRect? {
         let candidates = lines.compactMap { line -> CGRect? in
             let token = line.text.trimmingCharacters(
@@ -182,13 +196,20 @@ extension MacVMEngine {
                 .map(\.box)
         }
         // A HINT that the profile has landed — never the answer. macOS 27's Device Management renders
-        // an installed profile as its display name over a "<n> settings" subtitle; it does not print
-        // the word "Installed" anywhere, which is why keying on that word alone recognized a completed
-        // install as "there is still a row to open". The caller treats this state by re-asking the
-        // guest immediately, so a false positive costs one extra probe and nothing else.
-        if contains(profile.keyword),
+        // an installed profile as its display name over an "<n> settings" subtitle and never prints
+        // the word "Installed", so that word alone cannot detect a completed install.
+        //
+        // The subtitle is matched as a WHOLE LINE (`3 settings`), not as a substring of the joined
+        // text. Substring matching was a live regression: " setting" occurs inside "System Settings"
+        // in the menu bar of every screen this loop ever sees, so the hint fired constantly — a run
+        // classified twenty consecutive frames as `.installed` while the row on them read "Profile not
+        // installed. Double-click to review", and the loop never clicked it.
+        //
+        // The explicit-negation guard is belt-and-braces for the same failure: whatever else is on
+        // screen, a row that says it is NOT installed is not installed.
+        if contains(profile.keyword), !contains("not installed"),
            !exact("Installed").isEmpty || contains("This profile is installed")
-            || contains(" setting")
+            || normalized.contains(where: { Self.isSettingsCountLine($0.text) })
         {
             return .installed
         }
@@ -1034,7 +1055,6 @@ extension MacVMEngine {
             let frame = Self.imageSize(ofJPEG: jpeg) ?? Self.defaultSurfaceSize
             let lines = await Self.recognizeTextLines(inJPEG: jpeg)
             lastLines = lines
-            let fingerprint = lines.map(\.text).sorted().joined(separator: "|")
             let action = Self.uamdmApprovalAction(in: lines, profile: profile)
             // Once the ENROLLMENT UI (profile row / review sheet / installed) has appeared, stop
             // re-opening Device Management panes: a review sheet can momentarily read as `.unknown`,

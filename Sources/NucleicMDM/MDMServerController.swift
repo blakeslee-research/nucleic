@@ -142,18 +142,25 @@ public struct MDMServerController: Sendable {
             caCertificateDER: caCertificateDER(), uuids: uuids)
     }
 
-    /// The enrollment `.mobileconfig` to stage: CMS-signed by a CA-issued leaf so System Settings shows
-    /// it as verified rather than "Not Signed".
+    /// The enrollment `.mobileconfig` to stage — **unsigned**, deliberately.
     ///
-    /// A signing failure now **throws** rather than falling back to the unsigned plist. The old
-    /// fallback was written on the theory that "an unsigned profile still installs", but an unsigned
-    /// enrollment profile is precisely what macOS refuses with an authentication error — so the
-    /// fallback could only ever convert a precise, host-side signing bug into an unattributable GUI
-    /// failure inside the guest.
+    /// It used to be CMS-signed by a CA-issued leaf, so System Settings would show it "verified"
+    /// rather than "Not Signed". A live run showed that is exactly backwards here: the install failed
+    /// with *"Profile installation failed. The certificate could not be verified (authentication
+    /// error)"* — and the server trace proves `mdmclient` never opened a connection, so the rejection
+    /// happened **before any network contact** and cannot have been the check-in TLS. What macOS
+    /// could not verify was the profile's own signing chain, which terminates at a CA the guest has
+    /// no way to trust (five routes closed; docs/MACOS_VM_MDM_DEBUG_LOG.md runs 10–18).
+    ///
+    /// Unsigned is the ordinary case: macOS installs an unsigned profile after showing it as "Not
+    /// Signed", which is how every self-service `.mobileconfig` works. Signing only helps when the
+    /// signer chains to something the guest already trusts — and if that were available, none of this
+    /// subsystem's difficulty would exist. The server's own authentication is unaffected: device
+    /// messages still carry `Mdm-Signature`, verified host-side against our CA.
     public func enrollmentProfile(uuids: MDMEnrollmentProfile.UUIDs = MDMEnrollmentProfile.UUIDs())
         throws -> Data
     {
-        try MDMProfileSigner.sign(profile: try unsignedEnrollmentProfile(uuids: uuids), using: ca)
+        try unsignedEnrollmentProfile(uuids: uuids)
     }
 
     /// The CA root certificate in DER (`.cer`).
