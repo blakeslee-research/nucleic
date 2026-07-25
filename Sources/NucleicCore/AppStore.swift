@@ -376,6 +376,10 @@ public final class AppStore: ConflictArbiter {
     /// The periodic background image-update check loop; cancelled/restarted with the service.
     @ObservationIgnored private var imageUpdateCheckTask: Task<Void, Never>?
 
+    /// The in-flight VM base build/provision (macOS or Linux — only one runs at a time), retained so
+    /// ``forceCancelMacVMBaseWork()`` can cancel a wedged pass instead of waiting out its timeouts.
+    @ObservationIgnored private var macVMBaseWorkTask: Task<Void, Error>?
+
     public private(set) var summaries: [SessionSummary] = []
 
     /// Every local turn that must keep executing continuously, including provisioning, approval
@@ -2717,7 +2721,28 @@ public final class AppStore: ConflictArbiter {
         guard let macVMManager else {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
         }
-        try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
+        // Run through a retained child task so ``forceCancelMacVMBaseWork()`` can actually cancel the
+        // build, not just clear the engine's flags. The panel awaits this call, so without a handle the
+        // only owner of the running build was the caller's own await and a wedged pass was unkillable.
+        let task = Task { try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath) }
+        macVMBaseWorkTask = task
+        defer { if macVMBaseWorkTask == task { macVMBaseWorkTask = nil } }
+        try await task.value
+    }
+
+    /// Forcibly cancel whatever the macOS VM base is doing — a hung provisioning pass, or a guest held
+    /// open after a failed MDM pass (`nucleic.macvm.holdBaseOnMDMFailure`) — and release its claim on the
+    /// base image. Nothing is deleted. Returns a summary of what was released, for the panel to show.
+    ///
+    /// This is the escape hatch for "provisioning is stuck and every other button refuses". It cancels
+    /// the in-flight build task *and* clears the engine-side flags, because either one alone leaves the
+    /// base pinned: the task keeps running, or its `defer` re-clears state the cancel just fixed.
+    @discardableResult
+    public func forceCancelMacVMBaseWork() async -> String {
+        macVMBaseWorkTask?.cancel()
+        macVMBaseWorkTask = nil
+        guard let macVMManager else { return "The macOS VM service isn't wired in this build." }
+        return await macVMManager.forceCancelBaseWork()
     }
 
     /// Re-run **only** the mandatory MDM enrollment/policy pass against the already-built base. Minutes
@@ -2744,12 +2769,23 @@ public final class AppStore: ConflictArbiter {
     /// Delete the built base image so the next ``buildMacVMBaseImage(localRestoreImagePath:)`` reinstalls
     /// macOS **from scratch** (the full install, not the reentrant re-provision). When
     /// `includingRestoreImages` is set, the cached `.ipsw` is cleared too, so the restore image is
-    /// re-downloaded. Throws if the base is busy (a build in flight or a Recovery window open).
-    public func deleteMacVMBaseImage(includingRestoreImages: Bool) async throws {
+    /// re-downloaded.
+    ///
+    /// `force` (the panel's default) cancels the in-flight pass and releases every claim on the base
+    /// first, so an explicit delete is never refused because a hung build left its flag set. Pass
+    /// `force: false` for the polite behaviour — refuse while the base is busy.
+    public func deleteMacVMBaseImage(
+        includingRestoreImages: Bool, force: Bool = true
+    ) async throws {
         guard let macVMManager else {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
         }
-        try await macVMManager.deleteBaseImage(includingRestoreImages: includingRestoreImages)
+        if force {
+            macVMBaseWorkTask?.cancel()
+            macVMBaseWorkTask = nil
+        }
+        try await macVMManager.deleteBaseImage(
+            includingRestoreImages: includingRestoreImages, force: force)
     }
 
     /// Show or hide the diagnostic monitor window for the in-flight base build — a live
@@ -2774,16 +2810,24 @@ public final class AppStore: ConflictArbiter {
         guard let macVMManager else {
             throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
         }
-        try await macVMManager.buildLinuxBaseImage()
+        // Retained so a wedged Linux build is cancellable too — see ``buildMacVMBaseImage``.
+        let task = Task { try await macVMManager.buildLinuxBaseImage() }
+        macVMBaseWorkTask = task
+        defer { if macVMBaseWorkTask == task { macVMBaseWorkTask = nil } }
+        try await task.value
     }
 
     /// Delete the built Linux base so the next ``buildLinuxVMBaseImage()`` rebuilds from scratch.
-    /// Throws if the base is busy (a build in flight).
-    public func deleteLinuxVMBaseImage() async throws {
+    /// `force` (the panel's default) cancels the in-flight pass first rather than refusing.
+    public func deleteLinuxVMBaseImage(force: Bool = true) async throws {
         guard let macVMManager else {
             throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
         }
-        try await macVMManager.deleteLinuxBaseImage()
+        if force {
+            macVMBaseWorkTask?.cancel()
+            macVMBaseWorkTask = nil
+        }
+        try await macVMManager.deleteLinuxBaseImage(force: force)
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {

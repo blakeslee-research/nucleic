@@ -53,8 +53,13 @@ extension MacVMEngine {
     /// Deletes the downloaded artifacts too, so "delete and rebuild" really does start over. Keeping
     /// them meant a base broken by a bad or stale download rebuilt from the very same bytes and failed
     /// identically — the cache is exactly what a user reaches for this button to clear.
-    public func deleteLinuxBaseImage() throws {
-        guard !baseIsBusy else {
+    /// `force` skips the busy check and force-cancels whatever is holding the base first — see
+    /// ``forceCancelBaseWork()``. The settings panel always forces.
+    public func deleteLinuxBaseImage(force: Bool = false) async throws {
+        if force {
+            await forceCancelBaseWork()
+        }
+        guard force || !baseIsBusy else {
             throw MacVMError.baseBusy("a base image build is in progress — wait for it to finish, then delete.")
         }
         try? FileManager.default.removeItem(at: builtLinuxBaseDir)
@@ -98,6 +103,7 @@ extension MacVMEngine {
             return
         }
         baseBuilding = true
+        baseWorkCancelled = false  // a new, deliberate pass — re-enable bundle writes
         baseBuildGuest = .linux
         // Hold the anti-nap assertion for the whole build (the assemble/provision VMs never enter
         // `live`), so a Linux base rebuild that fires at launch after an update isn't App-Napped or

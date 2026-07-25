@@ -150,11 +150,65 @@ extension MacVMEngine {
     /// Delete the engine-built golden base so the next ``buildBaseImage`` reinstalls macOS **from
     /// scratch** (the full install path, not the reentrant re-provision). Removes the base bundle and,
     /// when `includingRestoreImages` is set, the cached `.ipsw` too — so the restore image is also
-    /// re-downloaded. Refuses while the base is busy (a build in flight or a Recovery window open), so
-    /// it can't yank the disk out from under a running install. A configured *prebuilt* base is left
-    /// untouched (Nucleic didn't create it); this only clears `builtBaseDir`.
-    public func deleteBaseImage(includingRestoreImages: Bool) throws {
-        guard !baseIsBusy else {
+    /// re-downloaded. Refuses while the base is busy (a build in flight or a Recovery window open)
+    /// **unless** `force` is set, so it can't accidentally yank the disk out from under a running
+    /// install. A configured *prebuilt* base is left untouched (Nucleic didn't create it); this only
+    /// clears `builtBaseDir`.
+    /// Forcibly abandon whatever is holding the base and release every claim on it, so a delete or a
+    /// fresh build can proceed immediately.
+    ///
+    /// The escape hatch for a wedged pass. A provisioning step that hangs — `awaitAgentReady` spinning
+    /// for its full 300 s because the in-guest agent never came up, or an MDM approval loop waiting on a
+    /// screen that never appears — leaves `baseBuilding` set, and a failure held under
+    /// ``MacVMSettings/holdBaseOnMDMFailure`` pins the base for the life of the process. Both made
+    /// "Delete base image" refuse, so the only way out was quitting the app.
+    ///
+    /// This powers off every held diagnostic guest, drops the busy flags, and marks the in-flight pass
+    /// cancelled so it cannot write the bundle back as it unwinds. It does **not** wait for that
+    /// unwinding: the pass is blocked on a guest that is now gone, so its next command fails and it
+    /// throws on its own. Returns a human-readable summary of what was released, for the panel to show.
+    @discardableResult
+    public func forceCancelBaseWork() async -> String {
+        var released: [String] = []
+        #if arch(arm64)
+        if !heldDiagnosticInstances.isEmpty {
+            released.append(
+                "\(heldDiagnosticInstances.count) held diagnostic guest"
+                    + (heldDiagnosticInstances.count == 1 ? "" : "s"))
+            let held = heldDiagnosticInstances
+            heldDiagnosticInstances.removeAll()
+            for instance in held { await instance.stop() }
+        }
+        #endif
+        if baseBuilding { released.append("an in-flight base build/provision pass") }
+        if baseAppInstalling { released.append("a base app/package injection") }
+
+        // Set before clearing the flags: a pass unwinding concurrently must see the cancellation, not a
+        // window where it looks like an ordinary run.
+        baseWorkCancelled = true
+        baseBuilding = false
+        baseAppInstalling = false
+        baseBuildGuest = nil
+        baseObserverRequested = false
+        baseProgress = nil
+        syncBackgroundActivity()
+
+        guard !released.isEmpty else { return "Nothing was holding the base image." }
+        return "Force-released " + released.joined(separator: " and ") + "."
+    }
+
+    /// Reset the force-cancel latch the way a new deliberate pass does. Test-only seam: the real
+    /// clearers are the `baseBuilding = true` / `baseAppInstalling = true` sites, which all need a VM.
+    func clearBaseWorkCancelledForTesting() { baseWorkCancelled = false }
+
+    /// Delete the base. `force` skips the busy check and calls ``forceCancelBaseWork()`` first, which is
+    /// what the settings panel always does — a delete the operator explicitly asked for should not be
+    /// refused because a hung pass never cleared its flag.
+    public func deleteBaseImage(includingRestoreImages: Bool, force: Bool = false) async throws {
+        if force {
+            await forceCancelBaseWork()
+        }
+        guard force || !baseIsBusy else {
             throw MacVMError.baseBusy(
                 baseBuilding
                     ? "a base image build is in progress — wait for it to finish, then delete."
@@ -195,7 +249,12 @@ extension MacVMEngine {
     }
 
     /// Persist the base's provisioning status to `bundle.json`.
+    ///
+    /// A no-op once ``forceCancelBaseWork()`` has fired: the cancelled pass is still unwinding and would
+    /// otherwise re-create `bundle.json` inside a bundle the operator just deleted, resurrecting a
+    /// half-built base that the panel then reports as installed.
     func writeBaseStatus(_ bundle: MacVMBundle, _ status: MacVMBaseStatus) {
+        guard !baseWorkCancelled else { return }
         if let data = try? JSONSerialization.data(withJSONObject: status.dictionary) {
             try? data.write(to: bundle.metadataURL)
         }
@@ -415,6 +474,7 @@ extension MacVMEngine {
             throw MacVMError.installFailed("a base image build is already in progress")
         }
         baseBuilding = true
+        baseWorkCancelled = false  // a new, deliberate pass — re-enable bundle writes
         baseBuildGuest = .macOS
         // Hold the anti-nap assertion for the whole build/provision pass: the base VM booted below never
         // enters `live`, so without this an auto-rebuild that fires at launch (e.g. after an update,

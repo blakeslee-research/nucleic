@@ -426,11 +426,12 @@ public actor MacVMManager {
     public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {
         throw LinuxUnsupported()
     }
-    public func deleteBaseImage(includingRestoreImages: Bool) async throws {
+    public func deleteBaseImage(includingRestoreImages: Bool, force: Bool = false) async throws {
         throw LinuxUnsupported()
     }
+    public func forceCancelBaseWork() async -> String { "No VM service in this build." }
     public func buildLinuxBaseImage() async throws { throw LinuxUnsupported() }
-    public func deleteLinuxBaseImage() async throws { throw LinuxUnsupported() }
+    public func deleteLinuxBaseImage(force: Bool = false) async throws { throw LinuxUnsupported() }
     public func setBaseProvisionObserver(visible: Bool) async {}
     public func presentOperatorAssist(name: String, visible: Bool) async {}
     public func reconcile(activeSessions: [SessionID]) async {}
