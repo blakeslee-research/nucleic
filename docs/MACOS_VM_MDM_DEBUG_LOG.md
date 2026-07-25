@@ -60,7 +60,8 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | 16 | Boot 1 freezes at "trying add-trusted-cert anyway" | `add-trusted-cert` blocks on its SecurityAgent sheet; closing stdin does nothing (it is a GUI dialog, not a terminal read) | Command removed for good + every `security` call bounded |
 | 17 | `Admin.plist` written correctly, still `CSSMERR_TP_NOT_TRUSTED` | Either trustd only reads trust settings at start-up (stale verdict), or the path is legacy on macOS 27 | Report `CAFILE` separately from `CA`; let boot 2's pre-flight decide |
 | 18 | Pre-flight `ssl=0 cms=1 tls=0` on a **fresh boot** | The path is legacy: macOS 27 ignores a hand-written `Admin.plist` even across a reboot. Local-CA trust is exhausted | Stop needing system trust — pin the CA in the profile |
-| 19 | Row never clicked; manual install → "certificate could not be verified" | Two: the `.installed` hint matched " setting" inside **"System Settings"**; and the profile's own CMS signature chains to an untrusted CA (no connection was ever made, so not TLS) | Whole-line subtitle match + "not installed" veto; stage the profile **unsigned** (current) |
+| 19 | Row never clicked; manual install → "certificate could not be verified" | Two: the `.installed` hint matched " setting" inside **"System Settings"**; and the profile's own CMS signature chains to an untrusted CA (no connection was ever made, so not TLS) | Whole-line subtitle match + "not installed" veto; stage the profile **unsigned** |
+| 20 | `PREFLIGHT cms=0` — never reached the install | Self-inflicted: run 19 unsigned the profile but the gate still required `security cms -D`, which cannot decode a plain plist | Accept plist **or** cms; pin the coupling with a `plutil -lint` test; hold the guest on failure by default (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -541,6 +542,31 @@ of this subsystem's difficulty would exist. Device authentication is unaffected:
 
 **Pinning remains unproven either way** — nothing reached the point of a check-in. The next run tests
 it for the first time.
+
+### Run 20 — the build failed at its own gate
+
+```
+PREFLIGHT reach=1 cms=0 ssl=0 tls=0
+── cms -D ──  security: failed to add data to decoder: UNKNOWN (-8183)
+```
+
+Self-inflicted, and it never reached the install. Run 19 made the enrollment profile **unsigned** and
+left the pre-flight gating on `security cms -D` — a tool that by definition cannot decode a plain
+plist. Two coupled things were changed and only one was reasoned about, so the gate rejected exactly
+what the change was meant to produce.
+
+Fixed by accepting either form and reporting which was found (`profile=plist` / `profile=cms`), so the
+check survives the profile changing shape again. The coupling is now covered by a test that runs the
+real `plutil -lint` against the actual staged artifact rather than asserting a shape twice.
+
+**`holdBaseOnMDMFailure` now defaults to ON.** A failed pass stopped and destroyed its guest
+immediately, so the screen that could explain the failure was gone before it could be looked at, and
+an operator wanting to drive the remaining step by hand had nothing left to drive. The base is
+unusable after a failed pass regardless (the stamp is withheld), so the held VM slot had no competing
+use.
+
+Note what this run does **not** tell us: nothing has yet reached the profile install, so both the
+unsigned-profile change (run 19) and certificate pinning (run 18) remain completely untested.
 
 ## Open questions for the next run
 

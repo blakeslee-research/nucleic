@@ -273,9 +273,10 @@ extension MacVMEngine {
             case .drainTimedOut(let p): return "MDM command drain timed out with \(p) still queued"
             case .preflightFailed(let detail):
                 return "MDM pre-flight failed — the guest cannot complete this enrollment "
-                    + "(reach=server reachable at all [required], cms=profile decodes [required], "
-                    + "ssl=CA in the system trust store [advisory — the profile pins its own CA "
-                    + "instead], tls=curl/LibreSSL handshake [advisory]): \(detail)"
+                    + "(reach=server reachable at all [required], profile=staged profile parses as "
+                    + "plist or cms [required], ssl=CA in the system trust store [advisory — the "
+                    + "profile pins its own CA instead], tls=curl/LibreSSL handshake [advisory]): "
+                    + "\(detail)"
             }
         }
     }
@@ -960,9 +961,11 @@ extension MacVMEngine {
     ///  * **ssl** — `verify-cert -p ssl`, the guest's system-trust evaluation. **Advisory.** It was
     ///    the gate until the profile began pinning its own CA; `mdmclient` now anchors on the root
     ///    carried in the profile, so a `0` here is expected and not a failure.
-    ///  * **cms** — `security cms -D` decodes the staged profile. A live run showed this passes with
-    ///    the CA *untrusted* (`ssl=0 cms=1`), so read it as "well-formed and signed", not as proof the
-    ///    chain is trusted. `ssl` is what carries that.
+    ///  * **profile** — the staged profile parses, as `plist` (unsigned) or `cms` (signed). Required,
+    ///    but it must accept BOTH: gating on `security cms -D` alone failed every build the moment the
+    ///    profile stopped being signed, because that tool cannot decode a plain plist. It is a
+    ///    well-formedness check only — a live run showed `cms -D` succeeding with the CA untrusted, so
+    ///    it never carried any trust meaning.
     ///  * **tls** — `curl` to the check-in URL without `--insecure`. **Advisory only.** macOS's
     ///    `/usr/bin/curl` is LibreSSL-backed and validates against `/etc/ssl/cert.pem` rather than the
     ///    keychain, so it can fail on a chain the system trusts. Useful as a reachability signal (its
@@ -982,15 +985,25 @@ extension MacVMEngine {
         let profilePath = Self.shQuote("\(share)/\(MDMServerController.Artifact.profile)")
         let checkIn = Self.shQuote(controller.config.checkInURL)
         let command = """
-            SSL=0; CMS=0; TLS=0; REACH=0
+            SSL=0; PROF=0; TLS=0; REACH=0
             /usr/bin/security verify-cert -c \(caPath) -p ssl >/dev/null 2>&1 && SSL=1
-            /usr/bin/security cms -D -i \(profilePath) >/dev/null 2>&1 && CMS=1
+            # Accept EITHER form. The staged profile is an unsigned plist today, but was CMS-signed
+            # until run 19 and could be again; a check that only understood one of them would fail the
+            # build on the other. (It did: `cms -D` cannot decode a plain plist, so gating on it
+            # rejected every build the moment the profile stopped being signed.)
+            if /usr/bin/plutil -lint \(profilePath) >/dev/null 2>&1; then
+              PROF=plist
+            elif /usr/bin/security cms -D -i \(profilePath) >/dev/null 2>&1; then
+              PROF=cms
+            fi
             /usr/bin/curl -sS -o /dev/null -m 15 \(checkIn) >/dev/null 2>&1 && TLS=1
             /usr/bin/curl -sS -k -o /dev/null -m 15 \(checkIn) >/dev/null 2>&1 && REACH=1
-            printf 'PREFLIGHT reach=%s cms=%s ssl=%s tls=%s\\n' "$REACH" "$CMS" "$SSL" "$TLS"
-            if [ "$REACH" != 1 ] || [ "$CMS" != 1 ]; then
+            printf 'PREFLIGHT reach=%s profile=%s ssl=%s tls=%s\\n' "$REACH" "$PROF" "$SSL" "$TLS"
+            if [ "$REACH" != 1 ] || [ "$PROF" = 0 ]; then
               echo '── verify-cert -p ssl ──'
               /usr/bin/security verify-cert -c \(caPath) -p ssl 2>&1
+              echo '── plutil -lint ──'
+              /usr/bin/plutil -lint \(profilePath) 2>&1
               echo '── cms -D ──'
               /usr/bin/security cms -D -i \(profilePath) 2>&1 | /usr/bin/head -c 400
               echo
@@ -1014,7 +1027,11 @@ extension MacVMEngine {
         // stay in the report — they are the cheapest way to see which trust regime a guest is in, and
         // `tls` is doubly weak as a verdict because macOS's `/usr/bin/curl` is LibreSSL-backed and
         // validates against `/etc/ssl/cert.pem` rather than the keychain.
-        guard output.contains("PREFLIGHT reach=1 cms=1") else {
+        // `profile=` reports WHICH form was recognized (`plist` or `cms`), so the transcript records
+        // what was actually staged rather than just that something parsed. Only `0` is a failure.
+        guard output.contains("PREFLIGHT reach=1 profile=plist")
+            || output.contains("PREFLIGHT reach=1 profile=cms")
+        else {
             throw MDMOrchestrationError.preflightFailed(
                 Self.boundedGuestOutput(stdout: result.stdout, stderr: result.stderr))
         }

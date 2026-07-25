@@ -58,6 +58,26 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertNotEqual(
             staged.first, 0x30, "a DER SEQUENCE here would mean the profile got signed again")
 
+        // The staged profile must satisfy the SAME tool the guest's pre-flight runs on it. This is the
+        // coupling that broke a live run: the profile was switched from CMS-signed to unsigned while
+        // the pre-flight still gated on `security cms -D`, which cannot decode a plain plist — so the
+        // build failed at its own gate, before ever attempting the install. Running the real tool here
+        // ties the two ends together instead of asserting a shape twice.
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/plutil") {
+            let lint = Process()
+            lint.executableURL = URL(fileURLWithPath: "/usr/bin/plutil")
+            lint.arguments = [
+                "-lint", dir.appendingPathComponent(MDMServerController.Artifact.profile).path,
+            ]
+            lint.standardOutput = Pipe()
+            lint.standardError = Pipe()
+            try lint.run()
+            lint.waitUntilExit()
+            XCTAssertEqual(
+                lint.terminationStatus, 0,
+                "the staged profile must pass the pre-flight's `plutil -lint` check")
+        }
+
         let scriptText = try String(contentsOf: script, encoding: .utf8)
         XCTAssertTrue(scriptText.contains("/etc/hosts"))
         XCTAssertTrue(scriptText.contains(controller.config.serverDNSName))
