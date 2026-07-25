@@ -747,6 +747,7 @@ private struct MacVMSettingsTab: View {
                         } label: {
                             Label("Rebuild / re-provision base image", systemImage: "arrow.clockwise")
                         }
+                        .disabled(building || deleting)
                         // The MDM pass alone, against the existing install: minutes instead of the ~40
                         // a rebuild costs, over the identical Mode A path. Without this the only way to
                         // exercise enrollment was a full rebuild, which is why the fast loop the repair
@@ -756,10 +757,20 @@ private struct MacVMSettingsTab: View {
                         } label: {
                             Label("Re-run MDM enrollment pass", systemImage: "checkmark.shield")
                         }
+                        .disabled(building || deleting)
+                        Divider()
+                        // Deliberately NOT disabled while a build is in flight: a wedged pass is exactly
+                        // when these are needed, and gating them on `building` is what left a stuck
+                        // provisioning run with no way out but quitting the app.
+                        Button {
+                            Task { await forceCancelBaseWork() }
+                        } label: {
+                            Label("Force cancel provisioning", systemImage: "stop.circle")
+                        }
                         Button(role: .destructive) {
                             confirmingBaseDelete = true
                         } label: {
-                            Label("Delete base image…", systemImage: "trash")
+                            Label("Force delete base image…", systemImage: "trash")
                         }
                     } label: {
                         Image(systemName: "ellipsis")
@@ -767,7 +778,7 @@ private struct MacVMSettingsTab: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .disabled(!supported || building || deleting)
+                    .disabled(!supported)
                 }
             } else {
                 Button {
@@ -798,7 +809,7 @@ private struct MacVMSettingsTab: View {
         }
         .disabled(!serviceEnabled || !supported)
         .confirmationDialog(
-            "Delete the installed base image?", isPresented: $confirmingBaseDelete,
+            "Force delete the installed base image?", isPresented: $confirmingBaseDelete,
             titleVisibility: .visible
         ) {
             Button("Delete & reinstall (keep download)", role: .destructive) {
@@ -809,10 +820,12 @@ private struct MacVMSettingsTab: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes the installed macOS base so the next build reinstalls from scratch — "
-                + "unlike Rebuild, which only re-provisions the existing install. Keep the cached "
-                + "~14 GB restore image for a faster reinstall, or re-download it too for a fully "
-                + "clean slate. Running sessions and any configured prebuilt base are unaffected.")
+            Text("Cancels any provisioning pass in flight, powers off its guest, and removes the "
+                + "installed macOS base so the next build reinstalls from scratch — unlike Rebuild, "
+                + "which only re-provisions the existing install. This does not wait for a stuck pass "
+                + "to finish or ask it politely. Keep the cached ~14 GB restore image for a faster "
+                + "reinstall, or re-download it too for a fully clean slate. Running sessions and any "
+                + "configured prebuilt base are unaffected.")
         }
     }
 
@@ -1437,14 +1450,32 @@ private struct MacVMSettingsTab: View {
         }
     }
 
+    /// Force-cancel whatever the base is doing — a hung provisioning pass, or a guest held open after a
+    /// failed MDM pass — without deleting anything. Reports what was released in the same place a build
+    /// error appears, because "nothing was holding the base" is itself the answer when a run looks stuck.
+    private func forceCancelBaseWork() async {
+        buildError = nil
+        let summary = await store.forceCancelMacVMBaseWork()
+        building = false
+        baseProgress = nil
+        buildError = summary
+        baseStatus = await store.macVMBaseStatus()
+    }
+
     /// Delete the installed base (and cached restore image) so the next build reinstalls macOS from
-    /// scratch. Refreshes status immediately so the panel flips back to "Build base image".
+    /// scratch. Force-cancels any in-flight pass first — the store defaults `force` to true — so this
+    /// cannot be refused by a wedged build. Refreshes status immediately so the panel flips back to
+    /// "Build base image".
     private func deleteBaseImage(includingRestoreImages: Bool) async {
         deleting = true
         buildError = nil
         defer { deleting = false }
         do {
             try await store.deleteMacVMBaseImage(includingRestoreImages: includingRestoreImages)
+            // The cancelled pass may still be unwinding; drop the local build state so the panel does
+            // not keep rendering a checklist for a build that no longer owns anything.
+            building = false
+            baseProgress = nil
             baseStatus = await store.macVMBaseStatus()
             baseOSVersion = await store.macVMBaseOSVersion()
         } catch {

@@ -156,6 +156,7 @@ extension MacVMEngine {
                     + "drive. Build the base image first.")
         }
         baseBuilding = true
+        baseWorkCancelled = false  // a new, deliberate pass — re-enable bundle writes
         syncBackgroundActivity()
         defer {
             baseBuilding = false

@@ -119,6 +119,7 @@ extension MacVMEngine {
         }
 
         baseAppInstalling = true
+        baseWorkCancelled = false  // a new, deliberate pass — re-enable bundle writes
         // Hold the anti-nap assertion for the boot (the base VM never enters `live`, which is what the
         // assertion otherwise keys off) so a backgrounded app isn't App-Napped mid-injection.
         syncBackgroundActivity()

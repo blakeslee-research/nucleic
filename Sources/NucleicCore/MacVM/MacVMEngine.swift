@@ -234,6 +234,12 @@ public actor MacVMEngine {
     var heldDiagnosticInstances: [MacVMInstance] = []
     #endif
 
+    /// Set by ``forceCancelBaseWork()`` and cleared when a new base pass starts. A pass that was
+    /// force-cancelled is still unwinding — its guest commands are failing one by one — and must not
+    /// write `bundle.json` back on the way out, or a bundle the operator just deleted reappears
+    /// half-built and the panel flips back to "installed".
+    var baseWorkCancelled = false
+
     /// The base disk is being written (a build/provisioning pass, a Recovery session, or an app
     /// injection), so it must not be read for a copy-on-write clone right now (a torn read would
     /// corrupt the clone).

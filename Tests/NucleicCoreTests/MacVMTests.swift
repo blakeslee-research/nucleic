@@ -2170,4 +2170,61 @@ import Testing
         #expect(await second.next() == [])
         #expect(await engine.runningVMs() == [])
     }
+
+    // MARK: - Force cancel / force delete
+
+    /// A force-cancelled pass must not be able to write `bundle.json` back as it unwinds — otherwise the
+    /// bundle the operator just deleted reappears half-built and the panel reports it as installed.
+    /// The same flag must be cleared by the next deliberate pass, or every later build would silently
+    /// fail to record its own progress.
+    @Test func forceCancelStopsBundleWritesUntilTheNextDeliberatePass() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macvm-forcecancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = MacVMEngine(storageRoot: root)
+        let baseDir = root.appendingPathComponent("base", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        let bundle = MacVMBundle(root: baseDir)
+
+        var status = MacVMBaseStatus()
+        status.installed = true
+        await engine.writeBaseStatus(bundle, status)
+        #expect(await engine.readBaseStatus(bundle).installed, "a normal pass records its status")
+
+        // Force-cancel, then simulate the unwinding pass trying to write again after a delete.
+        let summary = await engine.forceCancelBaseWork()
+        #expect(summary.contains("Nothing was holding"), "fresh engine holds nothing: \(summary)")
+        try FileManager.default.removeItem(at: bundle.metadataURL)
+        await engine.writeBaseStatus(bundle, status)
+        #expect(
+            !FileManager.default.fileExists(atPath: bundle.metadataURL.path),
+            "a cancelled pass must not resurrect bundle.json")
+
+        // A new deliberate pass clears the latch. `buildBaseImage` is the real clearer, but it needs a
+        // VM; assert the invariant at the flag level so a future pass that forgets to reset it is caught.
+        await engine.clearBaseWorkCancelledForTesting()
+        await engine.writeBaseStatus(bundle, status)
+        #expect(
+            await engine.readBaseStatus(bundle).installed,
+            "the next deliberate pass must be able to record status again")
+    }
+
+    /// Force delete must not consult `baseIsBusy` — that guard is exactly what left a wedged
+    /// provisioning run with no way out but quitting the app.
+    @Test func forceDeleteRemovesTheBundleAndClearsProgress() async throws {
+        let suite = UserDefaults(suiteName: "macvm-forcedelete-\(UUID().uuidString)")!
+        try await ContainerServiceSettings.withDefaults(suite) {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("macvm-forcedelete-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let engine = MacVMEngine(storageRoot: root)
+            let baseDir = root.appendingPathComponent("base", isDirectory: true)
+            try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: baseDir.appendingPathComponent("Disk.img"))
+
+            try await engine.deleteBaseImage(includingRestoreImages: false, force: true)
+            #expect(!FileManager.default.fileExists(atPath: baseDir.path), "the bundle is gone")
+            #expect(await engine.currentBaseProgress() == nil, "progress is cleared")
+        }
+    }
 }
