@@ -1719,6 +1719,69 @@ import Testing
         ]) == nil)
     }
 
+    /// `bash -n` over a generated script; `nil` when it parses. Returns the parser's own message so a
+    /// failure names the line rather than just asserting "invalid".
+    static func bashSyntaxError(in script: String) -> String? {
+        let bash = URL(fileURLWithPath: "/bin/bash")
+        guard FileManager.default.isExecutableFile(atPath: bash.path) else { return nil }
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-bootstrap-lint-\(UUID().uuidString).sh")
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+        do { try script.write(to: scriptURL, atomically: true, encoding: .utf8) } catch {
+            return "could not stage the script: \(error)"
+        }
+        let process = Process()
+        process.executableURL = bash
+        process.arguments = ["-n", scriptURL.path]
+        let errors = Pipe()
+        process.standardError = errors
+        do { try process.run() } catch { return "could not run bash -n: \(error)" }
+        let output = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus != 0 else { return nil }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    /// `security add-trusted-cert` must never appear in the boot-1 bootstrap again. It raises a
+    /// SecurityAgent authorization sheet owned by a root CLI with no GUI app: it never becomes key so
+    /// it cannot be driven, and it is a GUI dialog rather than a terminal read so redirecting stdin
+    /// does not dismiss it — the command just blocks until the whole 900 s boot times out. It has
+    /// wedged this build three separate times. Relaxing the gating right first is not a way back in
+    /// either: `authorizationdb write … allow` silently no-ops on macOS 27.
+    ///
+    /// The standing rule this pins: nothing in this script may be able to hang the build. Every
+    /// `security` invocation runs under `run_bounded`, so an unanswerable prompt becomes a reported
+    /// failure in seconds instead of a silent stall.
+    @Test func minimalAgentBootstrapCannotStallOnAnUnanswerablePrompt() {
+        let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
+        var sawBoundedSecurityCall = false
+        for line in script.split(separator: "\n") {
+            let code = line.drop(while: { $0 == " " })
+            guard !code.hasPrefix("#") else { continue }
+            #expect(
+                !code.contains("add-trusted-cert"),
+                "raises an undriveable SecurityAgent sheet and blocks the boot: \(code)")
+            #expect(
+                !code.contains("authorizationdb"),
+                "silently no-ops on macOS 27; it only ever bought a false sense of progress: \(code)")
+            if code.contains("/usr/bin/security ") {
+                sawBoundedSecurityCall = true
+                #expect(
+                    code.contains("run_bounded"),
+                    "every security call must carry a hard deadline: \(code)")
+            }
+        }
+        #expect(sawBoundedSecurityCall, "the trust step still has to talk to `security` at all")
+        // The script is assembled in a Swift multi-line string, where a mis-escaped `\` continuation
+        // or quote produces a file that only fails once a guest is booted — a ~15-minute round trip to
+        // learn something `bash -n` answers instantly.
+        #expect(Self.bashSyntaxError(in: script) == nil)
+        // Trust is established by writing the admin domain as a file — the one route that calls no
+        // authorization-gated API and therefore cannot prompt.
+        #expect(script.contains("/Library/Security/Trust Settings/Admin.plist"))
+        #expect(script.contains("run_bounded()"))
+    }
+
     @Test func uamdmClassifierDoesNotMistakeNotInstalledForSuccess() {
         let profile = CGRect(x: 0.2, y: 0.7, width: 0.3, height: 0.05)
         #expect(MacVMEngine.uamdmApprovalAction(in: [
