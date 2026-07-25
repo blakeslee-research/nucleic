@@ -1054,9 +1054,20 @@ extension MacVMEngine {
             /bin/ls -l \(Self.shQuote(share)) 2>&1 || true
             echo '── frontmost app ──'
             /usr/bin/lsappinfo front 2>&1 || true
-            echo '── ManagedClient / mdmclient / profiles log (last 5m) ──'
-            sudo /usr/bin/log show --last 5m --style compact --predicate \(Self.shQuote(predicate)) \
-              2>&1 | /usr/bin/tail -c 12000 || true
+            echo '── ManagedClient / mdmclient / profiles log (last 5m, info+debug) ──'
+            # `--info --debug` is not optional here. Without them `log show` emits only Default-level
+            # messages, and a live run captured the top-level failure —
+            #   Error Domain=ConfigProfilePluginDomain Code=-323 "The certificate could not be
+            #   verified (authentication error)."
+            # — without the payload-level lines that say WHICH certificate failed, which is the one
+            # thing needed to act on it. The tail is widened to match the extra volume.
+            sudo /usr/bin/log show --last 5m --info --debug --style compact \
+              --predicate \(Self.shQuote(predicate)) 2>&1 | /usr/bin/tail -c 40000 || true
+            echo '── profile-install errors only ──'
+            sudo /usr/bin/log show --last 5m --info --debug --style compact \
+              --predicate \(Self.shQuote(predicate)) 2>&1 \
+              | /usr/bin/grep -iE 'error|fail|denied|invalid|verif|cert|payload|scep|identity' \
+              | /usr/bin/tail -c 20000 || true
             """
         guard let result = try? await runMDMGuest(target, command: command) else {
             recorder?.note("[\(label)] guest MDM state: probe could not run")
