@@ -58,16 +58,17 @@ extension MacVMEngine {
     // MARK: - Pure helpers (unit-tested)
 
     /// Convert a Vision-normalized bounding box (bottom-left origin) to a click point in the surface's
-    /// coordinate space (top-left origin).
+    /// **input** coordinate space (top-left origin).
     ///
-    /// `width`/`height` should come from the **capture the box was recognized in**
-    /// (``imageSize(ofJPEG:)``), not from a constant. `MacVMSurfaceHost` guarantees that captures and
-    /// `.click` coordinates share one space, so measuring the frame keeps the two consistent by
-    /// construction — whereas the previous hardcoded 1920×1200 silently misplaced every click if the
-    /// panel, the view size, or the capture normalization ever differed. Vision already hands us a
-    /// resolution-independent box; this is the only place that resolution enters at all.
+    /// `width`/`height` must be the space `MacVMSurfaceInput` coordinates live in —
+    /// ``surfaceInputSize`` — NOT the pixel size of the capture the box was recognized in. The two are
+    /// deliberately no longer the same: recognition runs on a native-resolution capture
+    /// (``MacVMSurfaceHost/captureForRecognition(name:)``) that can be twice the input space on each
+    /// axis, so measuring the frame would double every click and put it off the screen. Vision's box
+    /// is resolution-independent, which is exactly what lets the two spaces differ safely; this is the
+    /// only place a resolution enters at all.
     ///
-    /// The defaults remain the documented surface size so pure unit tests can pass a box alone.
+    /// The defaults remain the input space so pure unit tests can pass a box alone.
     static func clickPoint(
         forNormalizedBox box: CGRect, width: Int = 1920, height: Int = 1200
     ) -> (x: Int, y: Int) {
@@ -77,16 +78,20 @@ extension MacVMEngine {
         )
     }
 
-    /// Click point measured against a captured frame's true dimensions.
+    /// Click point in a given coordinate space. Callers driving a real surface pass
+    /// ``surfaceInputSize``; the parameter exists so the mapping stays a pure, testable function.
     static func clickPoint(forNormalizedBox box: CGRect, in frame: CGSize) -> (x: Int, y: Int) {
         clickPoint(
             forNormalizedBox: box,
             width: Int(frame.width.rounded()), height: Int(frame.height.rounded()))
     }
 
-    /// The pixel dimensions of a captured JPEG, read from its header without decoding the image.
-    /// `nil` when the data isn't a readable image; callers fall back to the documented surface size.
-    static func imageSize(ofJPEG data: Data) -> CGSize? {
+    /// The pixel dimensions of a capture, read from its header without decoding the image. `nil` when
+    /// the data isn't a readable image. Recorded as evidence — a recognition capture that comes back
+    /// at the input space rather than the guest's native panel size means the framebuffer grab was
+    /// downsampled before Vision saw it, which is the difference between reliable OCR and character
+    /// substitutions.
+    static func imageSize(ofCapture data: Data) -> CGSize? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
                 as? [CFString: Any],
@@ -97,28 +102,112 @@ extension MacVMEngine {
         return CGSize(width: width.doubleValue, height: height.doubleValue)
     }
 
-    /// The surface's documented coordinate space, used only when a capture cannot be measured.
-    static let defaultSurfaceSize = CGSize(width: 1920, height: 1200)
+    /// Re-encode a capture as a bounded JPEG for an evidence directory.
+    ///
+    /// Recognition captures are lossless and full-resolution — right for Vision, wrong for the ~40
+    /// frames an approval run preserves beside a base. A human reading those frames needs to see which
+    /// screen was up, not every pixel of it, so they are downsampled and compressed on the way to
+    /// disk. `nil` when the data isn't a decodable image; the caller then writes it unchanged.
+    static func evidenceJPEG(
+        from data: Data, maxPixelSize: Int = 1920, quality: CGFloat = 0.6
+    ) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        // One decode-and-downsample pass rather than a full decode followed by a resize.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { return nil }
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            out, "public.jpeg" as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(
+            destination, image,
+            [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return out as Data
+    }
 
-    /// Recognize text lines in a JPEG framebuffer capture, each with its normalized bounding box.
-    /// Runs detached — Vision's synchronous `perform` must not park the engine actor.
-    nonisolated static func recognizeTextLines(inJPEG data: Data) async -> [(text: String, box: CGRect)] {
+    /// The surface's **input** coordinate space: the space `MacVMSurfaceInput` coordinates are
+    /// interpreted in (`MacVMComputerSurface.fbWidth`/`fbHeight`), and therefore the space every click
+    /// derived from a recognized box must be expressed in. Fixed, and deliberately independent of what
+    /// a capture happens to measure — see ``clickPoint(forNormalizedBox:width:height:)``.
+    static let surfaceInputSize = CGSize(width: 1920, height: 1200)
+
+    /// How many alternate readings to ask Vision for per line. Vision computes these anyway; taking
+    /// more than the top one costs nothing and lets ``bestCandidate(among:lexicon:)`` recover a line
+    /// whose *first* reading was damaged but whose second says "Enroll".
+    static let recognitionCandidateCount = 3
+
+    /// Recognize text lines in a framebuffer capture, each with its normalized bounding box. Runs
+    /// detached — Vision's synchronous `perform` must not park the engine actor.
+    ///
+    /// `lexicon` is the vocabulary the caller is going to match against (see
+    /// ``MacVMEngine/approvalLexicon``). It is used twice, and both uses are conservative:
+    ///
+    ///  * as Vision's `customWords`, so language correction has the proper nouns and UI labels of this
+    ///    flow ("Nucleic", "Enroll", "mobileconfig") in its prior rather than fighting them;
+    ///  * to pick between the alternates Vision returns for a line, preferring the reading that
+    ///    contains more known words. This never invents text — every candidate considered is one
+    ///    Vision itself proposed — it only breaks the tie in favour of the vocabulary that actually
+    ///    appears on these screens.
+    ///
+    /// Language correction is ON here, unlike the first version of this call. It was disabled to stop
+    /// Vision "correcting" UI labels into ordinary English, but with an empty `customWords` list that
+    /// merely removed the model's only defence against low-resolution glyph confusion, and the damage
+    /// it was meant to prevent ("Password" → "Peseword") happened anyway. Correction plus the flow's
+    /// own vocabulary is the configuration that fixes both, and the caller's matching is fuzzy in any
+    /// case (``MacVMEngine/ocrFold(_:)``), so neither side depends on an exact spelling.
+    nonisolated static func recognizeTextLines(
+        inCapture data: Data, lexicon: Set<String> = []
+    ) async -> [(text: String, box: CGRect)] {
         #if canImport(Vision)
         let raw = await Task.detached(priority: .userInitiated) { () -> [(String, CGRect)] in
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = false
+            request.recognitionLanguages = ["en-US"]
+            request.usesLanguageCorrection = true
+            request.customWords = lexicon.sorted()
+            let candidates = recognitionCandidateCount
             let handler = VNImageRequestHandler(data: data)
             guard (try? handler.perform([request])) != nil else { return [] }
             return (request.results ?? []).compactMap { observation in
-                guard let top = observation.topCandidates(1).first else { return nil }
-                return (top.string, observation.boundingBox)
+                let readings = observation.topCandidates(candidates).map(\.string)
+                guard let text = MacVMEngine.bestCandidate(among: readings, lexicon: lexicon)
+                else { return nil }
+                return (text, observation.boundingBox)
             }
         }.value
         return raw.map { (text: $0.0, box: $0.1) }
         #else
         return []
         #endif
+    }
+
+    /// Choose one reading from Vision's ranked alternates: the first one with the most `lexicon` words
+    /// in it, falling back to Vision's own top choice. `nil` only when there are no readings at all.
+    ///
+    /// Ties keep Vision's ordering, so an empty lexicon (or a line with no known words in any reading)
+    /// is exactly the old behaviour. Pure and `nonisolated` so it is unit-testable without Vision.
+    nonisolated static func bestCandidate(among readings: [String], lexicon: Set<String>) -> String? {
+        guard let top = readings.first else { return nil }
+        guard !lexicon.isEmpty, readings.count > 1 else { return top }
+        func score(_ reading: String) -> Int {
+            reading.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .reduce(into: 0) { total, word in
+                    if lexicon.contains(word.lowercased()) { total += 1 }
+                }
+        }
+        var best = top
+        var bestScore = score(top)
+        for reading in readings.dropFirst() where score(reading) > bestScore {
+            bestScore = score(reading)
+            best = reading
+        }
+        return best
     }
 }
 

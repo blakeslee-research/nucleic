@@ -25,6 +25,14 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     static let fbWidth = 1920
     static let fbHeight = 1200
 
+    /// The guest's **native panel resolution in pixels** (matches `MacVMEngine.makeGraphics`: a
+    /// 3840×2400 @ 220 PPI display, i.e. the 1920×1200-pt desktop rendered @ 2×).
+    ///
+    /// This is the ceiling on how much real detail a framebuffer grab can carry, and the target the
+    /// off-screen window is sized to hit — see ``offScreenContentSize(for:)``.
+    static let guestPixelWidth = 3840
+    static let guestPixelHeight = 2400
+
     /// Where the agent-driven HID window is parked so it renders (ordered-in) without showing to the
     /// user. Far off any plausible display arrangement; kept there by `pinnedOffScreen` +
     /// `KeyableWindow.constrainFrameRect`, and re-asserted by `reparkOffScreenWindows` after a display
@@ -114,10 +122,37 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             w.ignoresMouseEvents = true
             e.view.capturesSystemKeys = false
             if w.styleMask != [.borderless] { w.styleMask = [.borderless] }
-            w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
+            // Re-derive from THIS window's backing scale: the display change that triggered this may
+            // have moved it between a 1× and a 2× screen, which changes the point size that yields the
+            // guest's native pixels (see `offScreenContentSize`).
+            w.setContentSize(offScreenContentSize(for: w))
             w.setFrameOrigin(Self.offScreenOrigin)
             w.orderFrontRegardless()
         }
+    }
+
+    /// The off-screen HID window's content size, in **points**, chosen so that `cacheDisplay` renders
+    /// the guest at its native ``guestPixelWidth``×``guestPixelHeight`` pixels on this host.
+    ///
+    /// `bitmapImageRepForCachingDisplay` allocates at the view's *backing scale*, so the pixels a grab
+    /// can contain are `points × backingScaleFactor` — and the backing scale belongs to the **host's**
+    /// display, not the guest's. A 1920×1200-pt view therefore yielded the guest's native 3840×2400
+    /// only on a Retina host; on a 1× host every grab was a 2:1 downsample of the guest's panel before
+    /// anything else touched it. That is invisible in a screenshot and fatal to OCR, and it made the
+    /// MDM approval loop's reliability depend on which display the user happened to be running on.
+    /// Sizing in the opposite direction removes the host from the equation: 1920 pt @ 2× and 3840 pt
+    /// @ 1× both grab 3840 px.
+    ///
+    /// Input coordinates are unaffected — `guestPoint` maps the 1920×1200 input space through the
+    /// view's *live* bounds — and ``capture(name:)`` still normalizes to 1920×1200, so the public
+    /// computer-use contract is unchanged either way.
+    private func offScreenContentSize(for window: NSWindow) -> NSSize {
+        // `backingScaleFactor` is the host display's; an off-screen window reports the main screen's.
+        // Clamp so a 0/garbage value can never inflate the window without bound.
+        let scale = min(max(window.backingScaleFactor, 1), 2)
+        return NSSize(
+            width: CGFloat(Self.guestPixelWidth) / scale,
+            height: CGFloat(Self.guestPixelHeight) / scale)
     }
 
     // MARK: - MacVMSurfaceHost
@@ -173,6 +208,9 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         // Keep AppKit from constraining this window onto a valid screen when the display topology
         // changes (see `KeyableWindow.constrainFrameRect` and `reparkOffScreenWindows`).
         window.pinnedOffScreen = true
+        // Size for a native-resolution framebuffer grab now that the window exists and can report its
+        // backing scale (the view autoresizes with the content view).
+        window.setContentSize(offScreenContentSize(for: window))
         window.setFrameOrigin(Self.offScreenOrigin)
         window.orderFrontRegardless()
         window.makeFirstResponder(view)
@@ -303,7 +341,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         e.view.capturesSystemKeys = false
         w.orderOut(nil)
         w.styleMask = [.borderless]
-        w.setContentSize(NSSize(width: Self.fbWidth, height: Self.fbHeight))
+        w.setContentSize(offScreenContentSize(for: w))
         w.setFrameOrigin(Self.offScreenOrigin)
         w.orderFrontRegardless()
         markUsed(name)
@@ -338,6 +376,37 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     /// allocated per call and touched nowhere else once filled, so moving it off-main is a safe hand-off
     /// (boxed because `NSBitmapImageRep` isn't `Sendable`).
     func capture(name: String) async -> Data? {
+        guard let boxed = await grabFramebuffer(name) else { return nil }
+        let width = Self.fbWidth, height = Self.fbHeight  // read the main-actor constants here, pre-hop
+        return await Task.detached(priority: .userInitiated) {
+            Self.encode(boxed.value, width: width, height: height)
+        }.value
+    }
+
+    /// The OCR path: the SAME framebuffer grab, encoded **as-is** — no downscale to the 1920×1200
+    /// coordinate space and no lossy compression.
+    ///
+    /// Both of the steps `capture` performs are actively harmful to text recognition. The downscale
+    /// halves every glyph (macOS body labels render ~13 pt, so they arrive at ~13 px — below where
+    /// Vision reads reliably), and JPEG at 0.7 rings the subpixel-antialiased edges that are the only
+    /// thing separating similar glyphs at that size. Handing Vision the untouched backing-scale bitmap
+    /// costs one PNG encode and removes both.
+    func captureForRecognition(name: String) async -> Data? {
+        guard let boxed = await grabFramebuffer(name) else { return nil }
+        let width = Self.fbWidth, height = Self.fbHeight
+        return await Task.detached(priority: .userInitiated) {
+            // Lossless, at whatever resolution the grab carried. Falls back to the normalized JPEG
+            // rather than returning nothing, so a rep PNG can't encode still yields a usable frame.
+            boxed.value.representation(using: .png, properties: [:])
+                ?? Self.encode(boxed.value, width: width, height: height)
+        }.value
+    }
+
+    /// Grab the guest framebuffer into a fresh `NSBitmapImageRep`, respecting the app-wide main-thread
+    /// budget. Boxed for the hop off the main actor: the rep is freshly allocated per call and touched
+    /// nowhere else once filled, so the hand-off is safe even though `NSBitmapImageRep` isn't
+    /// `Sendable`. Only this step must run on the main actor — every encode is a background task.
+    private func grabFramebuffer(_ name: String) async -> UncheckedSendableBox<NSBitmapImageRep>? {
         guard let e = await activate(name) else { return nil }
         markUsed(name)
         guard await awaitFramebufferBudget() else { return nil }
@@ -346,12 +415,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let view = active.view
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
         view.cacheDisplay(in: view.bounds, to: rep)
-
-        let boxed = UncheckedSendableBox(value: rep)
-        let width = Self.fbWidth, height = Self.fbHeight  // read the main-actor constants here, pre-hop
-        return await Task.detached(priority: .userInitiated) {
-            Self.encode(boxed.value, width: width, height: height)
-        }.value
+        return UncheckedSendableBox(value: rep)
     }
 
     /// Downscale a raw backing-scale framebuffer bitmap to a `width`×`height` JPEG. `nonisolated` so it

@@ -98,14 +98,22 @@ extension MacVMEngine {
         // MARK: - Approval frames
 
         /// Record one approval-loop iteration. The recognized text always goes to the transcript; the
-        /// JPEG is written only when it can carry information the previous frames didn't — the first
+        /// image is written only when it can carry information the previous frames didn't — the first
         /// frame, any frame whose classified state changed, any frame we acted on, and any frame that
         /// recognized nothing (the blank-framebuffer signature) — and always within the image budget.
+        ///
+        /// `capture` is the frame the recognizer actually read: full guest resolution and losslessly
+        /// encoded, so it is transcoded to a bounded JPEG on the way to disk. Its **pixel dimensions
+        /// go into the transcript** — a recognition capture that arrives at the 1920×1200 input space
+        /// rather than the guest's native panel means the framebuffer grab was downsampled before
+        /// Vision ever saw it, which is the difference between clean OCR and the character
+        /// substitutions that used to make this loop miss the controls it had to click. Without the
+        /// number recorded, that is indistinguishable from "macOS changed its wording".
         ///
         /// Returns the frame index, so the caller can reference it in an error message.
         @discardableResult
         func recordFrame(
-            jpeg: Data?, lines: [String], state: String, acted: Bool
+            capture: Data?, lines: [String], state: String, acted: Bool
         ) -> Int {
             lock.lock()
             frameCount += 1
@@ -122,16 +130,26 @@ extension MacVMEngine {
             let recognized = lines.isEmpty
                 ? "<nothing recognized>"
                 : lines.joined(separator: " ⏐ ")
+            let measured = capture.flatMap { MacVMEngine.imageSize(ofCapture: $0) }
+            let describedCapture: String
+            switch (capture, measured) {
+            case (nil, _): describedCapture = " capture=nil"
+            case (let data?, let size?):
+                describedCapture =
+                    " capture=\(data.count)B \(Int(size.width))×\(Int(size.height))px"
+            case (let data?, nil): describedCapture = " capture=\(data.count)B ?×?px"
+            }
             append(
                 "frame \(String(format: "%03d", index)) state=\(state)"
-                    + (acted ? " acted" : "")
-                    + (jpeg == nil ? " capture=nil" : " capture=\(jpeg!.count)B")
+                    + (acted ? " acted" : "") + describedCapture
                     + " text: \(recognized)")
 
-            if write, let jpeg {
+            if write, let capture {
+                // Always land as a JPEG the size of a screenshot, whatever the recognizer was handed.
+                let bytes = MacVMEngine.evidenceJPEG(from: capture) ?? capture
                 let url = directory.appendingPathComponent(
                     "frame-\(String(format: "%03d", index)).jpg")
-                try? jpeg.write(to: url, options: .atomic)
+                try? bytes.write(to: url, options: .atomic)
                 try? FileManager.default.setAttributes(
                     [.posixPermissions: 0o600], ofItemAtPath: url.path)
             }

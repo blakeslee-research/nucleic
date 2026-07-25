@@ -77,12 +77,34 @@ extension MacVMEngine {
         case unknown
     }
 
+    /// The vocabulary these approval screens are built from, lowercased and single-word.
+    ///
+    /// Handed to Vision as `customWords` so language correction has this flow's proper nouns and UI
+    /// labels in its prior, and used to choose between the alternate readings Vision returns for a
+    /// line (``bestCandidate(among:lexicon:)``). It is a *preference*, never a rewrite: a word not in
+    /// here is recognized exactly as before.
+    ///
+    /// Single words on purpose — `customWords` is matched at the word-recognition stage, so a phrase
+    /// entry would never match anything.
+    static let approvalLexicon: Set<String> = [
+        // What the profile and this flow are called.
+        "nucleic", "mdm", "enrollment", "enroll", "agent", "device", "management",
+        // The Device Management pane and its row states.
+        "profile", "profiles", "install", "installed", "downloaded", "verified", "settings",
+        "setting", "configuration", "remote", "supervision", "work", "school", "account",
+        // The SecurityAgent authorization sheets.
+        "password", "passcode", "certificate", "trust", "system", "modify", "authenticate",
+        "administrator", "unlock",
+        // Buttons the loop must either press or scrupulously avoid.
+        "continue", "cancel", "ignore", "allow", "deny", "update", "review", "done",
+    ]
+
     /// A stable slug for the authorization sheet on screen. The enroll flow raises several in
     /// sequence — System certificate trust, then the MDM enrollment itself — and a single shared retry
     /// budget spent on the first leaves the last one unanswered, which is exactly how a live run
     /// stalled on "Device Management is trying to enroll you…" after exhausting its attempts upstream.
     static func authSheetKey(in joined: String) -> String {
-        func has(_ s: String) -> Bool { joined.localizedCaseInsensitiveContains(s) }
+        func has(_ s: String) -> Bool { fuzzyContains(joined, s) }
         if has("Certificate Trust") || has("System Certificate") { return "certificate-trust" }
         if has("remote management") || has("enroll you in") { return "mdm-enroll" }
         if has("modify your system settings") { return "modify-settings" }
@@ -106,6 +128,99 @@ extension MacVMEngine {
             swap(&prev, &curr)
         }
         return prev[t.count]
+    }
+
+    /// Glyphs Vision interchanges on rendered UI text, folded onto one representative. Small and
+    /// deliberate: every entry is a pair that is genuinely ambiguous at a body-label size (`I`/`l`/`1`
+    /// share a stroke, `O`/`0` an outline), and each merge slightly increases the chance that two
+    /// *different* words compare equal, so speculative additions cost accuracy rather than buying it.
+    private static let ocrConfusables: [Character: Character] = [
+        "1": "l", "i": "l", "|": "l", "!": "l",
+        "0": "o",
+        "5": "s",
+    ]
+
+    /// Fold a recognized string into the form all comparisons happen in: lowercased, glyph-confusions
+    /// merged (``ocrConfusables``), punctuation reduced to spaces, and whitespace collapsed.
+    ///
+    /// This is the layer that was missing. Everything below matched OCR output *exactly* —
+    /// `text == "Enroll"`, `contains("Enrollment")` — while the one place that didn't
+    /// (``passwordFieldBox``) was fuzzy precisely because a live run proved Vision mangles these
+    /// labels. So a single wrong glyph in the button meant the classifier returned `.unknown`, the
+    /// loop treated a perfectly good review sheet as nothing to act on, and the pass burned its
+    /// deadline re-navigating panes. Folding first, then allowing a bounded edit distance, makes every
+    /// match as forgiving as the password field's already was.
+    static func ocrFold(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        var pendingSpace = false
+        for character in s.lowercased() {
+            let folded = ocrConfusables[character] ?? character
+            if folded.isLetter || folded.isNumber {
+                if pendingSpace, !out.isEmpty { out.append(" ") }
+                pendingSpace = false
+                out.append(folded)
+            } else {
+                // Punctuation and whitespace alike become ONE separator: "Double-click" and "Double
+                // click" must fold together, and a stray recognized comma must not split a phrase.
+                pendingSpace = true
+            }
+        }
+        return out
+    }
+
+    /// How many folded characters may differ before two strings are considered different things.
+    /// Roughly one damaged glyph in eight, floored at one.
+    ///
+    /// Tuned against what the recognizer actually does now that it reads a native-resolution capture:
+    /// isolated substitutions, not wholesale garbage. Being generous here is not free — `fuzzyContains`
+    /// searches every window of the joined screen text, so a large tolerance on a short phrase starts
+    /// finding matches in unrelated chrome.
+    static func ocrTolerance(for folded: String) -> Int { max(1, folded.count / 8) }
+
+    /// Whether a recognized line reads as `label` — folded equality, else a bounded edit distance.
+    /// The length guard is what keeps "Don't Install" from reading as the "Install" button.
+    static func fuzzyEquals(_ line: String, _ label: String) -> Bool {
+        let a = ocrFold(line), b = ocrFold(label)
+        if a == b { return true }
+        let tolerance = ocrTolerance(for: b)
+        guard abs(a.count - b.count) <= tolerance else { return false }
+        return editDistance(a, b) <= tolerance
+    }
+
+    /// Whether `haystack` contains a passage that reads as `needle`.
+    ///
+    /// Approximate substring search: ordinary edit-distance DP, but with the match free to *begin* at
+    /// any word boundary and to *end* at any word boundary, so an OCR slip inside a wrapped sentence
+    /// no longer hides the whole phrase.
+    ///
+    /// The word-boundary anchoring is not a refinement — a free-floating version of this is wrong.
+    /// Allowing a match to start mid-word lets "Nucleic MDM Enrollme**nt Installed**" read as "not
+    /// installed" for one insertion, which is exactly the negation the `.installed` classification
+    /// checks: a *successfully installed* profile classified as not-installed, and the loop clicking
+    /// a row that had nothing left to do. Real UI phrases always start and end on word boundaries, so
+    /// requiring that costs nothing and removes a whole class of coincidental hit.
+    static func fuzzyContains(_ haystack: String, _ needle: String) -> Bool {
+        let n = Array(ocrFold(needle)), h = Array(ocrFold(haystack))
+        guard !n.isEmpty else { return true }
+        guard !h.isEmpty else { return false }
+        let tolerance = ocrTolerance(for: String(n))
+        // Folding leaves a single space as the only separator, so a boundary is exactly a space.
+        func isWordStart(_ j: Int) -> Bool { j == 0 || h[j - 1] == " " }
+        func isWordEnd(_ j: Int) -> Bool { j == h.count || h[j] == " " }
+        // Larger than any reachable distance, so an ineligible start can never win the `min`.
+        let unreachable = h.count + n.count + 1
+        var prev = (0...h.count).map { isWordStart($0) ? 0 : unreachable }
+        var curr = [Int](repeating: 0, count: h.count + 1)
+        for i in 1...n.count {
+            curr[0] = i
+            for j in 1...h.count {
+                let cost = n[i - 1] == h[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            }
+            swap(&prev, &curr)
+        }
+        return (0...h.count).contains { isWordEnd($0) && prev[$0] <= tolerance }
     }
 
     /// Locate the password field's click target in a recognized SecurityAgent sheet, tolerant of OCR
@@ -133,13 +248,12 @@ extension MacVMEngine {
 
     static func passwordFieldBox(in lines: [(text: String, box: CGRect)]) -> CGRect? {
         let candidates = lines.compactMap { line -> CGRect? in
-            let token = line.text.trimmingCharacters(
-                in: .whitespacesAndNewlines).lowercased()
+            let token = ocrFold(line.text)
             guard !token.isEmpty, token.count <= 14 else { return nil }
             // Tolerance scales with the word: a fixed distance of 2 is generous on "pin" and stingy on
             // "password". Roughly a quarter of the characters may be wrong, which covers the observed
             // OCR damage ("Peseword") without letting unrelated short words in.
-            let matched = passwordPlaceholders.contains { candidate in
+            let matched = passwordPlaceholders.map(ocrFold).contains { candidate in
                 guard abs(token.count - candidate.count) <= 2 else { return false }
                 let tolerance = max(1, candidate.count / 4)
                 return editDistance(token, candidate) <= tolerance
@@ -181,12 +295,16 @@ extension MacVMEngine {
         let normalized = lines.map {
             (text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), box: $0.box)
         }
-        func exact(_ text: String) -> [CGRect] {
-            normalized.filter { $0.text == text }.map(\.box)
+        // Every matcher below is fuzzy (``ocrFold`` + a bounded edit distance). Exact comparison is
+        // what made this classifier the flow's weakest link: one substituted glyph in a six-letter
+        // button label was the difference between pressing Enroll and classifying the review sheet as
+        // `.unknown`.
+        func labelled(_ text: String) -> [CGRect] {
+            normalized.filter { fuzzyEquals($0.text, text) }.map(\.box)
         }
         let joined = normalized.map(\.text).joined(separator: " ")
         func contains(_ fragment: String) -> Bool {
-            joined.localizedCaseInsensitiveContains(fragment)
+            fuzzyContains(joined, fragment)
         }
         func lowest(_ boxes: [CGRect]) -> CGRect? {
             boxes.min { $0.midY < $1.midY }
@@ -196,7 +314,7 @@ extension MacVMEngine {
         // install the CA root first and the enrollment profile afterwards.
         func rowBoxes() -> [CGRect] {
             normalized
-                .filter { $0.text.localizedCaseInsensitiveContains(profile.keyword) }
+                .filter { fuzzyContains($0.text, profile.keyword) }
                 .map(\.box)
         }
         // Checked FIRST: a failure alert sits on top of the Device Management pane, so every later
@@ -221,7 +339,7 @@ extension MacVMEngine {
         // The explicit-negation guard is belt-and-braces for the same failure: whatever else is on
         // screen, a row that says it is NOT installed is not installed.
         if contains(profile.keyword), !contains("not installed"),
-           !exact("Installed").isEmpty || contains("This profile is installed")
+           !labelled("Installed").isEmpty || contains("This profile is installed")
             || normalized.contains(where: { Self.isSettingsCountLine($0.text) })
         {
             return .installed
@@ -239,14 +357,15 @@ extension MacVMEngine {
 
         // The profile-review sheet ("Are you sure you want to install this device profile?") confirms
         // with an **Enroll** button on macOS 27, not "Install" — a live run stalled because the
-        // classifier only knew "Install". Accept both, plus the "…" variants, in a Nucleic context.
+        // classifier only knew "Install". Accept both in a Nucleic context. The "Install…"/"Install..."
+        // variants need no entries of their own: `ocrFold` drops trailing punctuation, so an ellipsis
+        // (however Vision renders it) folds onto the bare label.
         let enrollmentContext = contains(profile.keyword)
             || contains("Nucleic Device Management")
             || contains("install this device profile")
             || (contains("Device Management") && contains("Nucleic"))
         if enrollmentContext,
-           let install = lowest(
-            exact("Enroll") + exact("Install") + exact("Install…") + exact("Install..."))
+           let install = lowest(labelled("Enroll") + labelled("Install"))
         {
             return .install(install)
         }
@@ -1293,7 +1412,7 @@ extension MacVMEngine {
         let password = try resolveAgentPassword()
         let deadline = Date().addingTimeInterval(approvalTimeout)
 
-        var lastJPEG: Data?
+        var lastCapture: Data?
         var lastLines: [(text: String, box: CGRect)] = []
         var rowClicks = 0, installClicks = 0
         var lastRowClickAt: Date?, lastInstallClickAt: Date?
@@ -1305,19 +1424,20 @@ extension MacVMEngine {
         var nextCompletionCheck = Date()  // ask the guest on the very first capture
 
         while Date() < deadline {
-            guard let jpeg = await surface.capture(name: target.name) else {
+            // The RECOGNITION capture, not the normalized screenshot: full guest resolution, no lossy
+            // compression. Halving the glyphs and then JPEG-ringing their edges is what turned
+            // "Password" into "Peseword" and "Update Settings" into "Updale Settings" on live runs,
+            // and every missed control downstream started as a misread character here.
+            guard let capture = await surface.captureForRecognition(name: target.name) else {
                 // A capture the surface can't produce at all is itself evidence — distinct from one
                 // that renders but recognizes nothing — so it gets a frame rather than a silent skip.
-                recorder?.recordFrame(jpeg: nil, lines: [], state: "no-capture", acted: false)
+                recorder?.recordFrame(capture: nil, lines: [], state: "no-capture", acted: false)
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
-            lastJPEG = jpeg
-            // Measure the frame we are about to act on. Vision's boxes are normalized, so the ONLY
-            // place a resolution enters is this conversion — taking it from the capture itself keeps
-            // clicks correct whatever the guest panel or surface normalization happens to be.
-            let frame = Self.imageSize(ofJPEG: jpeg) ?? Self.defaultSurfaceSize
-            let lines = await Self.recognizeTextLines(inJPEG: jpeg)
+            lastCapture = capture
+            let lines = await Self.recognizeTextLines(
+                inCapture: capture, lexicon: Self.approvalLexicon)
             lastLines = lines
             let action = Self.uamdmApprovalAction(in: lines, profile: profile)
             // Once the ENROLLMENT UI (profile row / review sheet / installed) has appeared, stop
@@ -1341,7 +1461,7 @@ extension MacVMEngine {
                 nextCompletionCheck = Date().addingTimeInterval(Self.completionPollSeconds)
                 if await isComplete() {
                     recorder?.recordFrame(
-                        jpeg: jpeg, lines: lines.map(\.text),
+                        capture: capture, lines: lines.map(\.text),
                         state: "complete-\(Self.stateLabel(action))", acted: false)
                     recorder?.note(
                         "\(profile.displayName): confirmed complete by guest state "
@@ -1357,7 +1477,11 @@ extension MacVMEngine {
                 // stable text got none. Bounded, and only while the same state persists.
                 if Self.shouldReact(now: Date(), last: &lastRowClickAt, count: &rowClicks) {
                     acted = true
-                    let point = Self.clickPoint(forNormalizedBox: box, in: frame)
+                    // Vision's box is normalized, so it maps into the surface's INPUT space directly.
+                    // It must NOT be scaled by the capture's pixel size: the recognition capture is
+                    // the guest's native panel (2× the input space on each axis), so measuring the
+                    // frame would send every click to twice its coordinates — off the screen.
+                    let point = Self.clickPoint(forNormalizedBox: box, in: Self.surfaceInputSize)
                     recorder?.note("double-click enrollment row at (\(point.x), \(point.y))")
                     await surface.send(
                         name: target.name,
@@ -1366,7 +1490,7 @@ extension MacVMEngine {
             case .install(let box):
                 if Self.shouldReact(now: Date(), last: &lastInstallClickAt, count: &installClicks) {
                     acted = true
-                    let point = Self.clickPoint(forNormalizedBox: box, in: frame)
+                    let point = Self.clickPoint(forNormalizedBox: box, in: Self.surfaceInputSize)
                     recorder?.note("click Enroll/Install at (\(point.x), \(point.y))")
                     // TWO clicks, for the same reason `.authenticate` below uses two: the review sheet
                     // can come up without being key, and the first click on a non-key window is spent
@@ -1394,7 +1518,8 @@ extension MacVMEngine {
                     acted = true
                     authAttempts[sheet] = attempts + 1
                     lastAuthAt[sheet] = Date()
-                    let field = Self.clickPoint(forNormalizedBox: passwordField, in: frame)
+                    let field = Self.clickPoint(
+                        forNormalizedBox: passwordField, in: Self.surfaceInputSize)
                     recorder?.note(
                         "answer \"\(sheet)\" sheet (attempt \(attempts + 1)): "
                             + "focus+click field at (\(field.x), \(field.y))")
@@ -1424,8 +1549,9 @@ extension MacVMEngine {
                     // attempt is recorded as landed=false and the retry cadence tries again.
                     try? await Task.sleep(nanoseconds: 700_000_000)
                     var landed = false
-                    if let check = await surface.capture(name: target.name) {
-                        let after = await Self.recognizeTextLines(inJPEG: check)
+                    if let check = await surface.captureForRecognition(name: target.name) {
+                        let after = await Self.recognizeTextLines(
+                            inCapture: check, lexicon: Self.approvalLexicon)
                         landed = Self.passwordFieldBox(in: after) == nil
                     }
                     recorder?.note(
@@ -1446,12 +1572,12 @@ extension MacVMEngine {
                 // invisible before. The guest-state capture below carries the ManagedClient log entry
                 // that names the actual validation failure.
                 recorder?.recordFrame(
-                    jpeg: jpeg, lines: lines.map(\.text), state: "install-failed", acted: false)
+                    capture: capture, lines: lines.map(\.text), state:"install-failed", acted: false)
                 recorder?.note("\(profile.displayName): macOS reported an install failure on screen")
                 await captureGuestMDMState(
                     target: target, recorder: recorder, label: "install-failed")
                 _ = await recordMDMApprovalDiagnostic(
-                    bundle: bundle, target: target, jpeg: jpeg, lines: lines,
+                    bundle: bundle, target: target, capture: capture, lines: lines,
                     reason: "macOS showed an install-failure alert", recorder: recorder)
                 throw MDMOrchestrationError.profileInstallRejected(
                     Self.boundedGuestOutput(stdout: screen, stderr: ""))
@@ -1461,7 +1587,7 @@ extension MacVMEngine {
                 // installed while `profiles status` still reports no enrollment, and acting on the
                 // pixels there would hand the caller a false success.
                 recorder?.recordFrame(
-                    jpeg: jpeg, lines: lines.map(\.text), state: "installed", acted: false)
+                    capture: capture, lines: lines.map(\.text), state:"installed", acted: false)
                 recorder?.note("\(profile.displayName): shown as installed — re-asking the guest")
                 nextCompletionCheck = .distantPast
             case .unknown:
@@ -1480,7 +1606,8 @@ extension MacVMEngine {
             // Recorded AFTER the action so the frame's `acted` flag reflects what this screen caused;
             // the password itself is never written — only the classified state and recognized text.
             recorder?.recordFrame(
-                jpeg: jpeg, lines: lines.map(\.text), state: Self.stateLabel(action), acted: acted)
+                capture: capture, lines: lines.map(\.text), state: Self.stateLabel(action),
+                acted: acted)
             // Sample often so an element is acted on promptly after it appears. A frame we just acted on
             // gets a slightly longer settle for the UI to react before the next capture.
             try? await Task.sleep(nanoseconds: acted ? 900_000_000 : 400_000_000)
@@ -1500,7 +1627,7 @@ extension MacVMEngine {
                         .map { "\($0.key)×\($0.value)" }.joined(separator: ", "))
                 + ")"
         let diagnostic = await recordMDMApprovalDiagnostic(
-            bundle: bundle, target: target, jpeg: lastJPEG, lines: lastLines,
+            bundle: bundle, target: target, capture: lastCapture, lines: lastLines,
             reason: reason, recorder: recorder)
         throw MDMOrchestrationError.enrollmentNotApproved(
             reason
@@ -1536,7 +1663,7 @@ extension MacVMEngine {
     /// Preserve enough evidence to diagnose a changed/foreign modal without recording credentials.
     /// The guest queries use non-interactive command-line tools; failures are themselves recorded.
     private func recordMDMApprovalDiagnostic(
-        bundle: MacVMBundle, target: MDMGuestTarget, jpeg: Data?,
+        bundle: MacVMBundle, target: MDMGuestTarget, capture: Data?,
         lines: [(text: String, box: CGRect)], reason: String,
         recorder: MDMDiagnosticsRecorder?
     ) async -> URL? {
@@ -1548,8 +1675,11 @@ extension MacVMEngine {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             let screenshotURL = directory.appendingPathComponent("approval-final.jpg")
-            if let jpeg {
-                try jpeg.write(to: screenshotURL, options: .atomic)
+            if let capture {
+                // Same transcode as the per-frame evidence: the recognizer's capture is a lossless
+                // full-resolution image, and this file is for a human to look at.
+                try (Self.evidenceJPEG(from: capture) ?? capture)
+                    .write(to: screenshotURL, options: .atomic)
                 try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: screenshotURL.path)
             }
             let frontmost = (try? await runMDMGuest(
@@ -1574,7 +1704,7 @@ extension MacVMEngine {
                     ?? "unavailable",
                 profileInstallLog: installLog.map { String(($0.stdout + $0.stderr).suffix(24_000)) }
                     ?? "unavailable",
-                screenshotFile: jpeg == nil ? nil : screenshotURL.lastPathComponent)
+                screenshotFile: capture == nil ? nil : screenshotURL.lastPathComponent)
             recorder?.note("approval failed: \(reason)")
             let metadataURL = directory.appendingPathComponent("approval.json")
             let encoder = JSONEncoder()

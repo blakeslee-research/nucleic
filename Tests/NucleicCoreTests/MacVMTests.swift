@@ -1716,6 +1716,122 @@ import Testing
         #expect(box("") == nil)
     }
 
+    /// The regression this whole workstream exists for: every match in the classifier except the
+    /// password field compared OCR output EXACTLY, so one substituted glyph in a six-letter button
+    /// label meant the review sheet classified as `.unknown` and the loop sat there re-navigating
+    /// panes until its deadline. These are the readings Vision actually produced on live runs.
+    @Test func uamdmClassifierActsOnMangledButtonAndRowText() {
+        let row = CGRect(x: 0.2, y: 0.4, width: 0.3, height: 0.05)
+        let enroll = CGRect(x: 0.28, y: 0.24, width: 0.06, height: 0.03)
+
+        // "Enroll" read as "EnroII" (capital-i for l — the single most common UI-text confusion).
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Are you sure you want to instaII this device profile?", box: .zero),
+            (text: "Nucleic MDM EnroIIment", box: row),
+            (text: "EnroII", box: enroll),
+            (text: "Cancel", box: CGRect(x: 0.62, y: 0.24, width: 0.06, height: 0.03)),
+        ]) == .install(enroll))
+
+        // The ellipsis variant needs no table entry of its own — folding drops trailing punctuation.
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrollment", box: row),
+            (text: "Install…", box: enroll),
+        ]) == .install(enroll))
+
+        // A damaged row still opens: the pending row is the one state the loop MUST click.
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrolment", box: row),
+            (text: "Profile not installed. Double-click to review.", box: .zero),
+        ]) == .openEnrollmentProfile(row))
+
+        // And a wrapped sentence with damage inside it still identifies its sheet.
+        let field = CGRect(x: 0.44, y: 0.39, width: 0.03, height: 0.02)
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Device Management is trying to enroII you in a", box: .zero),
+            (text: "remote management (MDM) service.", box: .zero),
+            (text: "Enter your passwerd to allow this.", box: .zero),
+            (text: "Password", box: field),
+        ]) == .authenticate(sheet: "mdm-enroll", passwordField: field))
+    }
+
+    /// Fuzziness that swallows the wrong control is worse than none: these are the neighbours on the
+    /// very screens the loop drives, and none of them may read as a button it is allowed to press.
+    @Test func fuzzyLabelMatchingStillRejectsTheWrongControls() {
+        #expect(MacVMEngine.fuzzyEquals("Install", "Install"))
+        #expect(MacVMEngine.fuzzyEquals(" Install ", "Install"))
+        #expect(MacVMEngine.fuzzyEquals("lnstall", "Install"))
+        #expect(MacVMEngine.fuzzyEquals("Install…", "Install"))
+        // Destructive or dismissive neighbours on the same sheet.
+        #expect(!MacVMEngine.fuzzyEquals("Don't Install", "Install"))
+        #expect(!MacVMEngine.fuzzyEquals("Uninstall", "Install"))
+        #expect(!MacVMEngine.fuzzyEquals("Installed", "Install"))
+        #expect(!MacVMEngine.fuzzyEquals("Ignore", "Enroll"))
+        #expect(!MacVMEngine.fuzzyEquals("Cancel", "Enroll"))
+        #expect(!MacVMEngine.fuzzyEquals("Enrolled", "Enroll"))
+
+        // Phrase search survives damage inside a wrapped sentence…
+        #expect(MacVMEngine.fuzzyContains(
+            "You are making changes to the System Certiflcate Trust Settings.", "Certificate Trust"))
+        // …without finding phrases that simply are not there.
+        #expect(!MacVMEngine.fuzzyContains(
+            "Nucleic Agent Password Modify Settings", "Enter your password"))
+        #expect(!MacVMEngine.fuzzyContains(
+            "Nucleic MDM Enrollment Profile not installed. Double-click to review.",
+            "installation failed"))
+
+        // Phrase matching must respect word boundaries. Without that, "Enrollme[nt Installed]" is a
+        // single insertion away from "not installed" — so the negation guard that protects the
+        // `.installed` classification fired on a profile that HAD installed, and the loop went back to
+        // clicking a row with nothing left to do.
+        #expect(!MacVMEngine.fuzzyContains("Nucleic MDM Enrollment Installed", "not installed"))
+        #expect(MacVMEngine.fuzzyContains("Nucleic MDM Enrollment Not Installed", "not installed"))
+    }
+
+    /// Folding is the shared normalization every match runs through, so its merges are load-bearing
+    /// in both directions: too few and OCR damage still hides a label, too many and distinct labels
+    /// collide.
+    @Test func ocrFoldMergesConfusableGlyphsAndPunctuation() {
+        #expect(MacVMEngine.ocrFold("Install") == MacVMEngine.ocrFold("lnstall"))
+        #expect(MacVMEngine.ocrFold("Enroll") == MacVMEngine.ocrFold("EnroII"))
+        #expect(MacVMEngine.ocrFold("Double-click") == MacVMEngine.ocrFold("Double click"))
+        #expect(MacVMEngine.ocrFold("Install…") == MacVMEngine.ocrFold("Install"))
+        #expect(MacVMEngine.ocrFold("  Enroll  ") == MacVMEngine.ocrFold("Enroll"))
+        // Distinct words must survive folding as distinct words.
+        #expect(MacVMEngine.ocrFold("Enroll") != MacVMEngine.ocrFold("Ignore"))
+        #expect(MacVMEngine.ocrFold("Install") != MacVMEngine.ocrFold("Installed"))
+    }
+
+    /// Vision ranks several readings per line and we ask for them; preferring the one carrying more of
+    /// this flow's vocabulary recovers a line whose top reading was the damaged one. It must never
+    /// invent text — only choose among readings Vision itself proposed — and must keep Vision's own
+    /// order when the lexicon says nothing.
+    @Test func recognitionPrefersTheReadingWithKnownVocabulary() {
+        let lexicon = MacVMEngine.approvalLexicon
+        #expect(MacVMEngine.bestCandidate(among: ["EnroII", "Enroll", "Enrol"], lexicon: lexicon)
+            == "Enroll")
+        #expect(MacVMEngine.bestCandidate(
+            among: ["Nucleic MDM Enroliment", "Nucleic MDM Enrollment"], lexicon: lexicon)
+            == "Nucleic MDM Enrollment")
+        // No lexicon hit anywhere → Vision's own top choice, unchanged.
+        #expect(MacVMEngine.bestCandidate(among: ["zzz", "qqq"], lexicon: lexicon) == "zzz")
+        #expect(MacVMEngine.bestCandidate(among: [], lexicon: lexicon) == nil)
+        // An empty lexicon is exactly the old behaviour.
+        #expect(MacVMEngine.bestCandidate(among: ["EnroII", "Enroll"], lexicon: []) == "EnroII")
+    }
+
+    /// Clicks are computed in the surface's INPUT space, never in the capture's pixel space. Once
+    /// recognition moved to a native-resolution capture the two stopped being the same size, and
+    /// scaling by the frame would have doubled every coordinate straight off the screen.
+    @Test func clickMappingUsesTheInputSpaceNotTheCaptureResolution() {
+        #expect(MacVMEngine.surfaceInputSize == CGSize(width: 1920, height: 1200))
+        let box = CGRect(x: 0.50, y: 0.60, width: 0.04, height: 0.02)
+        let click = MacVMEngine.clickPoint(forNormalizedBox: box, in: MacVMEngine.surfaceInputSize)
+        #expect(click.x == 998)
+        #expect(click.y == 468)
+        // A 2× recognition capture recognizes the SAME normalized box; the click must not move.
+        #expect(click == MacVMEngine.clickPoint(forNormalizedBox: box))
+    }
+
     @Test func passwordFieldFuzzyMatchAndEditDistanceBounds() {
         #expect(MacVMEngine.editDistance("peseword", "password") == 2)
         #expect(MacVMEngine.editDistance("password", "password") == 0)
