@@ -59,7 +59,8 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | 15 | Boot 1 stops with `CA=0` | `authorizationdb write … allow` **silently no-ops** on macOS 27 — read back, the rule is unchanged | Write `/Library/Security/Trust Settings/Admin.plist` directly |
 | 16 | Boot 1 freezes at "trying add-trusted-cert anyway" | `add-trusted-cert` blocks on its SecurityAgent sheet; closing stdin does nothing (it is a GUI dialog, not a terminal read) | Command removed for good + every `security` call bounded |
 | 17 | `Admin.plist` written correctly, still `CSSMERR_TP_NOT_TRUSTED` | Either trustd only reads trust settings at start-up (stale verdict), or the path is legacy on macOS 27 | Report `CAFILE` separately from `CA`; let boot 2's pre-flight decide |
-| 18 | Pre-flight `ssl=0 cms=1 tls=0` on a **fresh boot** | The path is legacy: macOS 27 ignores a hand-written `Admin.plist` even across a reboot. Local-CA trust is exhausted | Move to a certificate from a CA macOS already trusts (current) |
+| 18 | Pre-flight `ssl=0 cms=1 tls=0` on a **fresh boot** | The path is legacy: macOS 27 ignores a hand-written `Admin.plist` even across a reboot. Local-CA trust is exhausted | Stop needing system trust — pin the CA in the profile |
+| 19 | Row never clicked; manual install → "certificate could not be verified" | Two: the `.installed` hint matched " setting" inside **"System Settings"**; and the profile's own CMS signature chains to an untrusted CA (no connection was ever made, so not TLS) | Whole-line subtitle match + "not installed" veto; stage the profile **unsigned** (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -500,6 +501,47 @@ Two consequences elsewhere:
 **Live run pending.** This is the first change in the series that removes the failing requirement
 instead of trying to satisfy it.
 
+### Run 19 — pinning is not the blocker; the profile's own signature is
+
+First run with certificate pinning. Two independent failures, and the split between them is the
+useful part.
+
+**1. A regression I introduced.** The loop never clicked the profile row. Twenty consecutive frames
+recorded `state=installed` while the OCR text on those same frames read
+`Nucleic MDM Enrollment ⏐ Protile not instsled. Deuble-elick to review.` Cause: the `.installed` hint
+added in run 14 matched the bare substring `" setting"` — which occurs inside **"System Settings"** in
+the menu bar of every screen this loop inspects. So the hint fired always, the loop spent its budget
+re-asking the guest "are you enrolled yet?", and never double-clicked. Fixed by matching the subtitle
+as a whole line (`3 settings`) and vetoing on an explicit "not installed", both regression-tested
+against the exact failing frame.
+
+**2. The real finding, from the manual continuation.** Driven by hand past the row, the install failed
+with *"Profile installation failed. The certificate could not be verified (authentication error)."*
+The server trace is decisive about what that is **not**:
+
+```
+03:37:44  conn id=1 ACCEPTED → FAILED: -9831            # pre-flight: curl, verified
+03:37:44  conn id=2 ACCEPTED → READY → GET /checkin → 400   # pre-flight: curl -k
+(nothing further)
+```
+
+The manual install happened at ~03:40 and produced **no connection at all**. So the profile was
+rejected *before any network contact*, which rules out the check-in TLS — and therefore rules out
+pinning as the cause. What macOS could not verify was the profile's own CMS signing chain, which
+terminates at a CA the guest cannot be made to trust.
+
+So the profile is now staged **unsigned**. That inverts an assumption this log carried for several
+runs — that "an unsigned enrollment profile is exactly what macOS refuses with an authentication
+error", which was the stated reason for removing the unsigned fallback. The evidence says the
+opposite: unsigned is the ordinary case (macOS flags it "Not Signed" and installs, as every
+self-service `.mobileconfig` does), while signed-by-an-untrusted-CA is what hard-fails. Signing only
+helps when the signer chains to something the guest already trusts — and if that were available, none
+of this subsystem's difficulty would exist. Device authentication is unaffected: check-ins still carry
+`Mdm-Signature`, verified host-side against our CA.
+
+**Pinning remains unproven either way** — nothing reached the point of a check-in. The next run tests
+it for the first time.
+
 ## Open questions for the next run
 
 - ~~Does trustd honour a hand-written `Admin.plist` after a reboot?~~ **Answered by run 18: no.**
@@ -512,9 +554,8 @@ instead of trying to satisfy it.
 - If pinning does not work, the fallback is a publicly trusted certificate for a real name (ACME
   through `cloud/nucleic-edge`) — but note `.internal` could not be used for that, since no public CA
   issues for a private-use TLD, so the MDM name would have to move to a real zone.
-- Does the profile's own CMS signature matter? It is signed by our untrusted CA, so System Settings
-  will show it unverified. Profiles install in that state; if this run fails at *install* rather than
-  at check-in, shipping it unsigned is the next thing to try.
+- ~~Does the profile's own CMS signature matter?~~ **Answered by run 19: yes, and it was fatal.** The
+  profile is now unsigned. Watch for it installing after a "Not Signed" warning rather than failing.
 - With trust established, does the enrollment profile install in **one** approval (no CA phase)?
 - With the pointer-settle fix, does `landed=true` hold consistently for the profile-install password
   sheet?
