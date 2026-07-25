@@ -1,3 +1,4 @@
+import Crypto
 import Foundation
 import XCTest
 
@@ -168,6 +169,47 @@ final class MDMServerControllerTests: XCTestCase {
             try MDMPlist.parse(staged),
             "the staged profile must be CMS-signed, never a bare plist")
         XCTAssertNoThrow(try controller.unsignedEnrollmentProfile())
+    }
+
+    /// The admin trust-settings file is the fallback for a platform with no non-interactive trust API
+    /// left, so its shape is the whole contract — a wrong key name fails *silently* in the guest
+    /// (trustd just ignores the entry) rather than erroring. Pinned against the layout Security itself
+    /// writes for `add-trusted-cert -r trustRoot`.
+    func testAdminTrustSettingsMatchesTheSecurityFrameworkLayout() throws {
+        let controller = try MDMServerController.makeFresh()
+        let plist = try controller.adminTrustSettingsPlist(now: Date(timeIntervalSince1970: 1_700_000))
+        let root = try XCTUnwrap(
+            try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any])
+
+        XCTAssertEqual(root["trustVersion"] as? Int, 1)
+        let trustList = try XCTUnwrap(root["trustList"] as? [String: Any])
+        XCTAssertEqual(trustList.count, 1, "exactly one certificate is trusted")
+
+        // Keyed by the certificate's SHA-1 fingerprint in upper-case hex.
+        let key = try XCTUnwrap(trustList.keys.first)
+        XCTAssertEqual(key.count, 40, "SHA-1 hex is 40 characters")
+        XCTAssertEqual(key, key.uppercased())
+        XCTAssertTrue(key.allSatisfy(\.isHexDigit))
+        let expected = Insecure.SHA1.hash(data: try controller.caCertificateDER())
+            .map { String(format: "%02X", $0) }.joined()
+        XCTAssertEqual(key, expected, "the key must be the SHA-1 of the DER we stage as the .cer")
+
+        let entry = try XCTUnwrap(trustList[key] as? [String: Any])
+        XCTAssertNotNil(entry["issuerName"] as? Data)
+        XCTAssertNotNil(entry["serialNumber"] as? Data)
+        XCTAssertEqual(entry["modDate"] as? Date, Date(timeIntervalSince1970: 1_700_000))
+
+        // A lone blanket result and no policy scoping — `add-trusted-cert` with no `-p` writes this,
+        // and any `kSecTrustSettingsPolicy` here would narrow trust to one policy instead of all.
+        let settings = try XCTUnwrap(entry["trustSettings"] as? [[String: Any]])
+        XCTAssertEqual(settings.count, 1)
+        XCTAssertEqual(settings[0]["kSecTrustSettingsResult"] as? Int, 1)  // ResultTrustRoot
+        XCTAssertNil(settings[0]["kSecTrustSettingsPolicy"])
+
+        // The root's own serial, so the entry actually describes the certificate we trust.
+        let recordedSerial: [UInt8] = Array(try XCTUnwrap(entry["serialNumber"] as? Data))
+        let actualSerial: [UInt8] = Array(controller.ca.rootCertificate.serialNumber.bytes)
+        XCTAssertEqual(recordedSerial, actualSerial)
     }
 
     func testCACertificateDERIsAValidCertificate() throws {
