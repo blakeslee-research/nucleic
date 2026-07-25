@@ -288,6 +288,9 @@ extension MacVMEngine {
 
     /// The staged filename of the MDM CA root this pass must make the guest trust.
     static let minimalAgentCACertName = MDMServerController.Artifact.caCert
+    /// The staged admin-domain trust settings installed when no API can establish trust
+    /// non-interactively (``MDMAdminTrustSettings``).
+    static let minimalAgentTrustSettingsName = "nucleic-mdm-trust-admin.plist"
 
     /// The only pre-MDM guest mutation: durable sudo, nash, auto-login, the native vsock agent, and
     /// system trust for the MDM CA. It deliberately performs no toolchain download, custom mount, TCC
@@ -362,49 +365,83 @@ extension MacVMEngine {
         # on: `authorizationdb write` itself needs `system.right.write`, so it can silently no-op and
         # leave the prompt exactly where it was — the most likely reason an earlier attempt at this
         # route was recorded as "does not work".
+        # The attempts are ordered cheapest-first and NONE of them gates the next: each runs, then the
+        # guest's own `verify-cert -p ssl` decides whether to stop. Exit statuses are not trusted here
+        # — `add-trusted-cert` can return 0 while the setting it wrote is not the one TLS consults.
         CA_CERT="$SHARE/\(minimalAgentCACertName)"
+        CA_TRUST_PLIST="$SHARE/\(minimalAgentTrustSettingsName)"
+        ADMIN_TRUST="/Library/Security/Trust Settings/Admin.plist"
         CA=0
+
+        ca_verified() {
+          sudo /usr/bin/killall trustd 2>/dev/null || true
+          /bin/sleep 2
+          sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl >/dev/null 2>&1
+        }
+
         if [ ! -f "$CA_CERT" ]; then
           echo "✗ CA trust: $CA_CERT was never staged."
         else
-          sudo /usr/bin/security authorizationdb write com.apple.trust-settings.admin allow >/dev/null 2>&1
+          # (1) The documented API path. Try to relax the authorization right first — on macOS 27 that
+          # write silently no-ops (a live run read the rule straight back and got the original
+          # `[entitled, authenticate-admin]`), so the result is only logged, never depended on. The
+          # trust command then runs REGARDLESS of whether the relaxation landed: the rule is `k-of-n 1`,
+          # so it is worth learning whether root alone happens to satisfy it. stdin is closed so a
+          # prompt fails fast instead of wedging this boot the way the old enroll script did.
+          echo "── (1) authorizationdb + add-trusted-cert ──"
+          sudo /usr/bin/security authorizationdb write com.apple.trust-settings.admin allow 2>&1 || true
           RULE="$(sudo /usr/bin/security authorizationdb read com.apple.trust-settings.admin 2>/dev/null)"
           if printf '%s' "$RULE" | /usr/bin/grep -q '<string>allow</string>'; then
-            echo "✓ CA trust: com.apple.trust-settings.admin relaxed for this boot."
-            sudo /usr/bin/security add-trusted-cert -d -r trustRoot \\
-              -k /Library/Keychains/System.keychain "$CA_CERT" \\
-              || echo "⚠ CA trust: add-trusted-cert reported a failure (verdict below is authoritative)."
+            echo "  right relaxed for this boot"
           else
-            echo "✗ CA trust: could not relax com.apple.trust-settings.admin. The rule still reads:"
-            printf '%s\\n' "$RULE"
+            echo "  right NOT relaxed (write no-opped); trying add-trusted-cert anyway"
           fi
-          # Restore the right immediately, whether or not the change landed: the base is cloned into
-          # every session, so a permanently weakened guest is not an acceptable cost of provisioning.
+          sudo /usr/bin/security add-trusted-cert -d -r trustRoot \\
+            -k /Library/Keychains/System.keychain "$CA_CERT" </dev/null 2>&1 || true
+          # Restore the right whether or not anything landed: the base is cloned into every session, so
+          # a permanently weakened guest is not an acceptable cost of provisioning.
           sudo /usr/bin/security authorizationdb remove com.apple.trust-settings.admin >/dev/null 2>&1 || true
+          if ca_verified; then CA=1; echo "  ✓ trusted via add-trusted-cert"; fi
 
-          # The guest's own evaluation is the authority, not the exit status above: add-trusted-cert
-          # can return 0 while the resulting setting is not what TLS evaluation consults (precisely
-          # the Ventura regression). Restart trustd first so the answer reflects the new admin domain
-          # rather than a cached one.
-          sudo /usr/bin/killall trustd 2>/dev/null || true
-          /bin/sleep 2
-          if sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl >/dev/null 2>&1; then
-            CA=1
-            echo "✓ CA trust: the Nucleic MDM root verifies for SSL in this guest."
-          else
-            # Distinguish "no trust at all" from "trusted, but not for SSL" — the latter is the exact
-            # Ventura symptom and calls for a different fix than the former.
-            if sudo /usr/bin/security verify-cert -c "$CA_CERT" -p basic >/dev/null 2>&1; then
-              echo "✗ CA trust: the root verifies for BASIC but NOT for SSL — an SSL-scoped trust"
-              echo "  setting is missing, not the trust record itself."
-            else
-              echo "✗ CA trust: the root does not verify at all; no admin-domain trust was recorded."
+          # (2) Write the trust domain as a FILE. `/Library/Security/Trust Settings` is root-owned and
+          # carries no SIP `restricted` flag, and trustd reads the admin domain from there — so this
+          # establishes the same trust without calling the authorization-gated API at all. Paired with
+          # `add-certificates`, which imports into the System keychain without prompting.
+          if [ "$CA" -ne 1 ] && [ -f "$CA_TRUST_PLIST" ]; then
+            echo "── (2) direct admin trust-settings write ──"
+            sudo /usr/bin/security add-certificates -k /Library/Keychains/System.keychain "$CA_CERT" 2>&1 || true
+            sudo /bin/mkdir -p "$(dirname "$ADMIN_TRUST")" 2>&1 || true
+            if [ -f "$ADMIN_TRUST" ]; then
+              echo "  NOTE: an Admin.plist already exists and is being replaced; prior admin trust"
+              echo "  settings (there should be none on a fresh base) would be lost."
             fi
-            echo "── security verify-cert -p ssl ──"
-            sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl 2>&1 || true
-            echo "── security dump-trust-settings -d ──"
-            sudo /usr/bin/security dump-trust-settings -d 2>&1 || true
+            sudo /bin/cp "$CA_TRUST_PLIST" "$ADMIN_TRUST" 2>&1 || true
+            sudo /usr/sbin/chown root:wheel "$ADMIN_TRUST" 2>&1 || true
+            # 0644, not 0600: trustd does not run as root, and trust settings are public information
+            # (certificates plus a trust flag) — an unreadable file would simply be ignored.
+            sudo /bin/chmod 0644 "$ADMIN_TRUST" 2>&1 || true
+            if ca_verified; then CA=1; echo "  ✓ trusted via $ADMIN_TRUST"; fi
           fi
+        fi
+
+        if [ "$CA" -eq 1 ]; then
+          echo "✓ CA trust: the Nucleic MDM root verifies for SSL in this guest."
+        elif [ -f "$CA_CERT" ]; then
+          # Distinguish "no trust at all" from "trusted, but not for SSL" — the latter is the Ventura
+          # symptom and needs a different fix from the former.
+          if sudo /usr/bin/security verify-cert -c "$CA_CERT" -p basic >/dev/null 2>&1; then
+            echo "✗ CA trust: the root verifies for BASIC but NOT for SSL — an SSL-scoped trust"
+            echo "  setting is missing, not the trust record itself."
+          else
+            echo "✗ CA trust: the root does not verify at all; no admin-domain trust was recorded."
+          fi
+          echo "── security verify-cert -p ssl ──"
+          sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl 2>&1 || true
+          echo "── security dump-trust-settings -d ──"
+          sudo /usr/bin/security dump-trust-settings -d 2>&1 || true
+          echo "── $ADMIN_TRUST ──"
+          sudo /bin/ls -l "$ADMIN_TRUST" 2>&1 || true
+          sudo /usr/bin/plutil -p "$ADMIN_TRUST" 2>&1 | /usr/bin/head -40 || true
         fi
 
         test -x /usr/local/bin/nash || CODE=1
@@ -473,11 +510,15 @@ extension MacVMEngine {
         try Self.minimalAgentBootstrapScript(user: user).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
-        // Stage the CA root so this boot can put it in the guest's admin trust domain. The controller
-        // is created here rather than in the MDM pass so the base's CA exists — and is persisted —
-        // before the guest that must trust it ever boots; the MDM pass then loads the same one.
-        try loadOrCreateMDMController(for: bundle).caCertificateDER().write(
+        // Stage the CA root so this boot can put it in the guest's admin trust domain, plus the
+        // ready-made trust-settings file for the case where no API will do it non-interactively. The
+        // controller is created here rather than in the MDM pass so the base's CA exists — and is
+        // persisted — before the guest that must trust it ever boots; the MDM pass loads the same one.
+        let mdm = try loadOrCreateMDMController(for: bundle)
+        try mdm.caCertificateDER().write(
             to: stageDir.appendingPathComponent(Self.minimalAgentCACertName))
+        try mdm.adminTrustSettingsPlist().write(
+            to: stageDir.appendingPathComponent(Self.minimalAgentTrustSettingsName))
 
         let mount = MacVMSpec.Mount(
             host: stageDir.path, name: Self.provisionShareName, readOnly: false,

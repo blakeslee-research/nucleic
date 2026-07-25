@@ -181,6 +181,13 @@ public struct MDMServerController: Sendable {
         Data(try ca.rootCertificateDER())
     }
 
+    /// `/Library/Security/Trust Settings/Admin.plist` granting this CA blanket root trust — the
+    /// fallback used when no supported API can establish that trust non-interactively
+    /// (``MDMAdminTrustSettings``).
+    public func adminTrustSettingsPlist(now: Date = Date()) throws -> Data {
+        try MDMAdminTrustSettings.plist(trusting: ca.rootCertificate, now: now)
+    }
+
     /// The in-guest enroll script. Discovers the vmnet gateway and pins the server DNS name to it, so
     /// the enrollment profile's stable URL resolves. That is now its whole job.
     ///

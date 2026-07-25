@@ -54,7 +54,8 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | 13 | Same cert error again | Server trace: **no connection ever arrives**; keystrokes never land (`landed=false`) | Pointer/click race → move-then-settle-then-press |
 | — | (design) fixed-resolution click math | Latent: works only at 1920×1200 | Derive geometry from the captured frame |
 | — | (design) CLI trust sheet can't be focused at all | Root CLI dialog never becomes key | Deliver CA as a profile via System Settings (superseded) |
-| 14 | Root CA profile installs, pass still stalls | Two: the loop only asked "am I done?" on `.unknown`, which an installed row never reaches; **and** a manually installed root has not been auto-trusted for TLS since Ventura | Poll the guest every frame; move trust to the minimal-agent boot (current) |
+| 14 | Root CA profile installs, pass still stalls | Two: the loop only asked "am I done?" on `.unknown`, which an installed row never reaches; **and** a manually installed root has not been auto-trusted for TLS since Ventura | Poll the guest every frame; move trust to the minimal-agent boot |
+| 15 | Boot 1 stops with `CA=0` | `authorizationdb write … allow` **silently no-ops** on macOS 27 — read back, the rule is unchanged | Write `/Library/Security/Trust Settings/Admin.plist` directly (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -290,15 +291,70 @@ durable corrections were (a) always ask the guest, not the screen (completion pr
 and CA-trust probes, keystroke-landing checks), and (b) instrument the layer that is actually silent
 (the server connection trace).
 
+### Run 15 — the authorizationdb recipe does not work on macOS 27
+
+First run of the boot-1 trust step. It failed, and — for the first time in this log — it failed
+*where the fault was*, with the evidence already written down. STATUS:
+
+```
+CODE=0 SIP=0 APP=1 LA=1 TCC=0 CA=0
+```
+
+The agent installed fine; only trust failed, and the guest log says exactly how:
+
+```
+✗ CA trust: could not relax com.apple.trust-settings.admin. The rule still reads:
+    <array><string>entitled</string><string>authenticate-admin</string></array>
+✗ CA trust: the root does not verify at all; no admin-domain trust was recorded.
+── security verify-cert -p ssl ──   Cert Verify Result: CSSMERR_TP_NOT_TRUSTED
+── security dump-trust-settings -d ── SecTrustSettingsCopyCertificates: No Trust Settings were found.
+```
+
+So **`security authorizationdb write com.apple.trust-settings.admin allow` silently no-ops on macOS
+27** — the recipe every CI write-up gives, and the one this log had already recorded as "tried, didn't
+work" without ever checking why. The read-back is what turned that into a fact: the write returns
+without complaint and the rule is unchanged. (`authorizationdb write` needs `system.right.write`,
+which root alone does not satisfy.)
+
+Note what this run did *not* cost: no GUI stall, no 300 s timeout, no guesswork from a screenshot, and
+the diagnostics survived the failure because they no longer live inside the base bundle. The build
+stopping at boot 1 is the intended behaviour — an untrusted CA cannot enrol, so continuing would only
+have converted a named cause into the old unattributable alert.
+
+One gap the run exposed in the step itself: `add-trusted-cert` was *skipped* because the relaxation
+hadn't landed, so it is still unknown whether root alone satisfies the `k-of-n 1` rule. It now runs
+unconditionally (with stdin closed, so a prompt fails fast rather than wedging the boot as the old
+enroll script did), and the ladder no longer gates any attempt on the previous one's success.
+
+### Current change — trust as a file, since no API will do it
+
+With every authorization-gated route closed, the remaining one is the file the API would have written:
+`/Library/Security/Trust Settings/Admin.plist`. That directory is `root:wheel` and carries **no SIP
+`restricted` flag** on macOS 27, and `trustd` reads the admin trust domain from it — so writing it
+directly establishes the same trust without calling an authorization-gated API at all. Paired with
+`security add-certificates`, which imports into the System keychain without prompting.
+
+`MDMAdminTrustSettings` builds that file host-side from the CA: keyed by the certificate's SHA-1
+fingerprint (upper-case hex), with `issuerName`, `serialNumber`, `modDate`, and a single
+`kSecTrustSettingsResult = 1` (`ResultTrustRoot`) and no policy scoping — the shape
+`add-trusted-cert -r trustRoot` produces. The layout is pinned by a unit test, because a wrong key
+name fails *silently* in the guest: trustd ignores the entry rather than erroring.
+
+The boot now runs both attempts in order and lets the guest's own `verify-cert -p ssl` decide, and
+dumps `plutil -p` of the installed file alongside `dump-trust-settings -d` when neither works.
+
 ## Open questions for the next run
 
-- **Does relaxing `com.apple.trust-settings.admin` actually suppress the SecurityAgent prompt on macOS
-  27?** This is the load-bearing unknown, and the run answers it directly: the boot reports `CA=1`, or
-  it reports `CA=0` with the authorization rule and `dump-trust-settings -d` beside it. If the rule
-  read-back shows `allow` and trust still does not land, the next move is writing
-  `/Library/Security/Trust Settings/Admin.plist` directly — that path carries no SIP `restricted` flag
-  on macOS 27, so root can write it — and if *that* fails too, the local-CA approach is exhausted and
-  the answer is a publicly trusted certificate for a real DNS name (no bootstrap to win).
+- **Does trustd honour a hand-written `Admin.plist`?** The load-bearing unknown, and the boot answers
+  it directly: `CA=1`, or `CA=0` with `plutil -p` of the installed file and `dump-trust-settings -d`
+  beside it. A wrong key name looks identical to no file at all, which is why the layout is unit-
+  pinned and why the failure path dumps the file back.
+- **Does `add-trusted-cert` succeed as root without the relaxation?** Untested — run 15 skipped it.
+  Now always attempted, so the next run reports it either way.
+- If both fail, the local-CA approach is exhausted: every route to trusting our own root on macOS 27
+  will have been closed, and the answer becomes a **publicly trusted certificate for a real DNS name**
+  (ACME through `cloud/nucleic-edge`, pinned to the vmnet gateway in `/etc/hosts` exactly as now) —
+  no bootstrap left to win, and it fixes the profile signature at the same time.
 - With trust established, does the enrollment profile install in **one** approval (no CA phase)?
 - With the pointer-settle fix, does `landed=true` hold consistently for the profile-install password
   sheet?
