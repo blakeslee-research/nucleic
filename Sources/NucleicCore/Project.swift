@@ -933,8 +933,15 @@ public enum MacVMSettings {
     public static let holdBaseOnMDMFailureKey = "nucleic.macvm.holdBaseOnMDMFailure"
 
     /// Whether a failed MDM policy pass should leave its guest running for live inspection.
+    ///
+    /// **Defaults to ON.** A failed pass used to stop and destroy the guest immediately, which meant
+    /// the one screen that could explain the failure was gone before anyone could look at it — and an
+    /// operator who wanted to drive the remaining step by hand had nothing left to drive. The base is
+    /// unusable after a failed pass either way (the recipe stamp is withheld), so holding the guest
+    /// costs a VM slot that had no other use and buys the only direct evidence available.
+    /// Set the key to `false` explicitly to restore the tear-down behaviour.
     public static var holdBaseOnMDMFailure: Bool {
-        defaults.bool(forKey: holdBaseOnMDMFailureKey)
+        defaults.object(forKey: holdBaseOnMDMFailureKey) as? Bool ?? true
     }
 
     /// Absolute host paths to user-provided `.app` bundles to bake into the base image's
