@@ -96,6 +96,31 @@ public enum MDMEnrollmentProfile {
             // TokenUpdate); the server acks the ones it doesn't model with an empty 200 (Workstream
             // 2.2), which is enough for the device channel to still drain our InstallProfile queue.
             "ServerCapabilities": ["com.apple.mdm.per-user-connections"],
+            // ── Certificate pinning: why this profile does not need the CA in the system trust store.
+            //
+            // Both keys take the PayloadUUID of a certificate payload carried in THIS profile, and
+            // name the anchor `mdmclient` evaluates the check-in and command URLs against — Apple's
+            // designed mechanism for an MDM server fronted by a private CA (macOS 10.13+). Pointing
+            // them at the root payload below means the guest validates our server against the CA it
+            // just installed *from this profile*, instead of against the system trust store.
+            //
+            // That matters because there is no way left to put a self-issued root INTO the macOS 27
+            // trust store non-interactively. All five routes were tried and closed by live evidence:
+            // a root payload in a manually installed profile has not been auto-trusted since Ventura;
+            // `security authorizationdb write … allow` silently no-ops; `add-trusted-cert` blocks
+            // forever on a SecurityAgent sheet no automation can focus; and a hand-written
+            // /Library/Security/Trust Settings/Admin.plist is ignored, before and after a reboot
+            // (docs/MACOS_VM_MDM_DEBUG_LOG.md, runs 10–18). Pinning sidesteps the question entirely
+            // rather than answering it — no system trust, no public CA, no domain to own.
+            //
+            // The ROOT is pinned rather than the TLS leaf on purpose: the leaf is reissued on every
+            // `server.start()` (fresh random serial), and a Mode B push to a live clone reissues it
+            // again, so pinning the leaf would break the moment the server restarted.
+            "CheckInURLPinningCertificateUUIDs": [uuids.root.uuidString],
+            "ServerURLPinningCertificateUUIDs": [uuids.root.uuidString],
+            // Left at its default (false) deliberately: a private CA publishes no CRL/OCSP responder,
+            // so requiring a positive revocation answer would fail every connection.
+            "PinningRevocationCheckRequired": false,
         ]
 
         let profile: [String: Any] = [

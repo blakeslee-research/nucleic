@@ -252,8 +252,9 @@ extension MacVMEngine {
             case .drainTimedOut(let p): return "MDM command drain timed out with \(p) still queued"
             case .preflightFailed(let detail):
                 return "MDM pre-flight failed — the guest cannot complete this enrollment "
-                    + "(ssl=CA trusted for TLS, cms=profile signature verifies, tls=check-in "
-                    + "handshake): \(detail)"
+                    + "(reach=server reachable at all [required], cms=profile decodes [required], "
+                    + "ssl=CA in the system trust store [advisory — the profile pins its own CA "
+                    + "instead], tls=curl/LibreSSL handshake [advisory]): \(detail)"
             }
         }
     }
@@ -931,15 +932,26 @@ extension MacVMEngine {
     /// installed root profile leaves behind. A presence test therefore passes on precisely the guests
     /// that cannot enrol.
     ///
-    ///  * **ssl** — `verify-cert -p ssl` is the guest's own trust evaluation for TLS. This is the
-    ///    load-bearing one: the check-in TLS and the profile's signature both chain to this root.
-    ///  * **cms** — `security cms -D` decodes the staged profile and verifies its signature. It proves
-    ///    the profile is well-formed and signed by a chain this guest can build; if macOS still
-    ///    objects at install time, the reason is recorded in the approval diagnostic's install log.
-    ///  * **tls** — an actual HTTPS request to the check-in URL, without `--insecure`. This exercises
-    ///    the whole path `mdmclient` will take: the `/etc/hosts` pin, the route to the vmnet gateway,
-    ///    and certificate validation. Any HTTP status counts as success — a 400 from our own server
-    ///    means the handshake completed, which is the question being asked.
+    ///  * **reach** — can the guest open a TLS connection to the check-in URL *at all* (`curl -k`)?
+    ///    This is the required one: it covers the `/etc/hosts` pin, the route to the vmnet gateway,
+    ///    and the listener actually being up. Any HTTP status counts — a 400 from our own server is a
+    ///    completed handshake, which is the question.
+    ///  * **ssl** — `verify-cert -p ssl`, the guest's system-trust evaluation. **Advisory.** It was
+    ///    the gate until the profile began pinning its own CA; `mdmclient` now anchors on the root
+    ///    carried in the profile, so a `0` here is expected and not a failure.
+    ///  * **cms** — `security cms -D` decodes the staged profile. A live run showed this passes with
+    ///    the CA *untrusted* (`ssl=0 cms=1`), so read it as "well-formed and signed", not as proof the
+    ///    chain is trusted. `ssl` is what carries that.
+    ///  * **tls** — `curl` to the check-in URL without `--insecure`. **Advisory only.** macOS's
+    ///    `/usr/bin/curl` is LibreSSL-backed and validates against `/etc/ssl/cert.pem` rather than the
+    ///    keychain, so it can fail on a chain the system trusts. Useful as a reachability signal (its
+    ///    `--insecure` twin in the failure dump separates "cannot connect" from "distrusts the CA"),
+    ///    not as a trust verdict.
+    ///
+    /// No probe here can exercise the *pinned* path: pinning is evaluated by `mdmclient` against a
+    /// certificate payload inside the profile, and no CLI can stand in for that. The authoritative
+    /// answer is therefore the enrollment itself — which is why this pre-flight now checks only the
+    /// things that are prerequisites for it rather than trying to predict its verdict.
     private func preflightEnrollment(
         target: MDMGuestTarget, controller: MDMServerController,
         recorder: MDMDiagnosticsRecorder?
@@ -949,12 +961,13 @@ extension MacVMEngine {
         let profilePath = Self.shQuote("\(share)/\(MDMServerController.Artifact.profile)")
         let checkIn = Self.shQuote(controller.config.checkInURL)
         let command = """
-            SSL=0; CMS=0; TLS=0
+            SSL=0; CMS=0; TLS=0; REACH=0
             /usr/bin/security verify-cert -c \(caPath) -p ssl >/dev/null 2>&1 && SSL=1
             /usr/bin/security cms -D -i \(profilePath) >/dev/null 2>&1 && CMS=1
             /usr/bin/curl -sS -o /dev/null -m 15 \(checkIn) >/dev/null 2>&1 && TLS=1
-            printf 'PREFLIGHT ssl=%s cms=%s tls=%s\\n' "$SSL" "$CMS" "$TLS"
-            if [ "$SSL" != 1 ] || [ "$CMS" != 1 ] || [ "$TLS" != 1 ]; then
+            /usr/bin/curl -sS -k -o /dev/null -m 15 \(checkIn) >/dev/null 2>&1 && REACH=1
+            printf 'PREFLIGHT reach=%s cms=%s ssl=%s tls=%s\\n' "$REACH" "$CMS" "$SSL" "$TLS"
+            if [ "$REACH" != 1 ] || [ "$CMS" != 1 ]; then
               echo '── verify-cert -p ssl ──'
               /usr/bin/security verify-cert -c \(caPath) -p ssl 2>&1
               echo '── cms -D ──'
@@ -971,7 +984,16 @@ extension MacVMEngine {
         let result = try await runMDMGuest(target, command: command)
         let output = result.stdout + result.stderr
         recorder?.note("pre-flight:\n" + Self.indentedGuestOutput(stdout: result.stdout, stderr: result.stderr))
-        guard output.contains("PREFLIGHT ssl=1 cms=1 tls=1") else {
+        // Gate on REACHABILITY and a well-formed profile — deliberately NOT on system trust.
+        //
+        // `ssl` was a gate until the enrollment profile began pinning its own CA
+        // (`ServerURLPinningCertificateUUIDs`). `mdmclient` now evaluates our server against the root
+        // carried in the profile rather than against the system trust store, so requiring the root to
+        // ALSO be in that store would reject the very configuration that works. Both `ssl` and `tls`
+        // stay in the report — they are the cheapest way to see which trust regime a guest is in, and
+        // `tls` is doubly weak as a verdict because macOS's `/usr/bin/curl` is LibreSSL-backed and
+        // validates against `/etc/ssl/cert.pem` rather than the keychain.
+        guard output.contains("PREFLIGHT reach=1 cms=1") else {
             throw MDMOrchestrationError.preflightFailed(
                 Self.boundedGuestOutput(stdout: result.stdout, stderr: result.stderr))
         }
