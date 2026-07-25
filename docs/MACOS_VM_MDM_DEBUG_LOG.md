@@ -6,21 +6,38 @@ golden-base build complete unattended. The design and the current specification 
 what was tried, what each live run revealed, what was fixed, and — deliberately called out — what was
 tried and turned out to be **wrong**.
 
-**Status at last entry:** **`-323` was never a CA-trust problem.** Run 22 traced it to our own
+**Status at last entry:** **enrollment works.** Run 25 reached `MDM enrollment: Yes (User Approved)`
+with `mdmclient` completing a TLS handshake against our private-CA server and sending a signed
+`Authenticate` (200 OK). That settles the two questions this log carried longest:
+
+- **Certificate pinning works.** `ServerURLPinningCertificateUUIDs` / `CheckInURLPinningCertificateUUIDs`
+  against a root carried only inside the profile — no system trust required for the check-in.
+- **CA trust resolves itself.** Post-enrollment the guest reports `in System keychain=1, trusted for
+  ssl=yes, for basic=yes`, and verified `curl` returns 400 instead of rc=60. A root delivered **by an
+  MDM** is auto-trusted, exactly as Apple documents. The five closed routes under run 18 were all
+  attempts to win trust *before* enrollment — a fight that never needed to be had. **The ACME /
+  public-CA fallback is not needed and should not be built.**
+
+**The one remaining fault** is the no-APNs command drain: `Authenticate` arrives, `TokenUpdate` never
+follows, the device never polls `/server`, and the two queued policy profiles (PPPC/FDA + notification
+suppression) time out still queued. Mode A never nudged; Mode B always did. Fixed in run 25's change;
+whether nudging alone suffices is the open question.
+
+---
+
+**Historical note on `-323`:** it was never a CA-trust problem. Run 22 traced it to our own
 PKCS#12: macOS's configuration-profile certificate plugin imports identities through `SecItemImport`
 (legacy CDSA — `nm -u /usr/libexec/mdmclient` lists `_SecItemImport`, not `SecPKCS12Import`), and that
 importer accepts only the RFC 7292 v1 algorithms. `PKCS12.swift` was emitting PBES2/AES-256 with a
 SHA-256 MAC, so the identity payload failed to parse and the plugin reported the generic certificate
 error. It is fixed (`pbeWithSHAAnd3-KeyTripleDES-CBC` + SHA-1 MAC) and gated by tests.
 
-The five closed CA-trust routes under run 18 remain factually correct and worth keeping, but the
+The five closed CA-trust routes under run 18 remain factually correct as *observations*, but the
 conclusion drawn from them — "the remaining fix is a certificate from a CA it already trusts" — was
-**wrong**, and it cost several runs plus a planned ACME/public-CA detour. Certificate *pinning*
-(`ServerURLPinningCertificateUUIDs`) is Apple's documented mechanism for exactly this situation and
-never needed the system trust store. Everything else in the pipeline is proven healthy: boot 1
-completes, the `mdm.nucleic.internal` pin resolves, the guest reaches the server, the GUI automation
-drives the enrollment sheet and the admin password lands. **Pinning and the no-APNs `TokenUpdate`
-drain are still unexercised** — nothing has yet reached a check-in — so those are the next unknowns.
+**wrong**, and it cost several runs plus a planned ACME/public-CA detour. Two mechanisms make that
+whole line of work unnecessary, and run 25 confirmed both live: pinning
+(`ServerURLPinningCertificateUUIDs`) carries the check-in without the trust store, and enrollment
+itself then promotes the root to full system trust.
 
 ---
 
@@ -71,7 +88,10 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | 19 | Row never clicked; manual install → "certificate could not be verified" | Two: the `.installed` hint matched " setting" inside **"System Settings"**; and the profile's own CMS signature chains to an untrusted CA (no connection was ever made, so not TLS) | Whole-line subtitle match + "not installed" veto; stage the profile **unsigned** |
 | 20 | `PREFLIGHT cms=0` — never reached the install | Self-inflicted: run 19 unsigned the profile but the gate still required `security cms -D`, which cannot decode a plain plist | Accept plist **or** cms; pin the coupling with a `plutil -lint` test; hold the guest on failure by default |
 | 21 | GUI fully worked, then `ConfigProfilePluginDomain -323` with **no connection ever made** | Not yet known — but proven to be payload validation, so not TLS, not pinning, not the CMS signature (the profile was unsigned and failed identically) | Capture `log show --info --debug`; classify `.installFailed` first; preserve staged artifacts |
-| 22 | (no new run — run 21's artifacts + host experiments) | **Our PKCS#12.** The profile plugin imports via legacy `SecItemImport`, which rejects a SHA-256 `MacData` (`-25264`) and a PBES2 key bag; only `SecPKCS12Import` — the one API we had ever tested against — accepts them | Emit `pbeWithSHAAnd3-KeyTripleDES-CBC` + SHA-1 MAC; assert **both** importers in tests; probe the identity in the pre-flight; widen the log predicate (current) |
+| 22 | (no new run — run 21's artifacts + host experiments) | **Our PKCS#12.** The profile plugin imports via legacy `SecItemImport`, which rejects a SHA-256 `MacData` (`-25264`) and a PBES2 key bag; only `SecPKCS12Import` — the one API we had ever tested against — accepts them | Emit `pbeWithSHAAnd3-KeyTripleDES-CBC` + SHA-1 MAC; assert **both** importers in tests; probe the identity in the pre-flight; widen the log predicate |
+| 23 | `PREFLIGHT … identity=fail`, "Unknown format in import" — build blocked at 14 s | **The new probe, not the p12.** `security import` picks its parser from the filename extension; the probe wrote to an extensionless `mktemp` file. The staged blob was correct (`pbeWithSHA1And3-KeyTripleDES-CBC`, MAC verified) and imported fine one directory over as `.p12` | Name the temp file `identity.p12`; classify on **exit status** when the message is unrecognised, so silence can never fail a build |
+| 24 | Enroll sheet sat through 9 clicks over 4 min, pointer on the right pixel | Single click on a sheet that isn't key is consumed activating it. `.authenticate` had used two clicks for this exact reason since run 12; `.install` never did | Give `.install` the same two-click activate-then-press |
+| 25 | **Enrolled** (`User Approved`), then `drain timed out with 2 command(s) still queued` | No APNs ⇒ no `TokenUpdate` ⇒ the device never polls `/server`. `nudgeMDMCheckIn` existed but was wired only into Mode B; Mode A waited passively | Nudge on a 25 s cadence from inside `waitForDrain`, first nudge immediate; add `apsd` to the log predicate (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -724,18 +744,32 @@ symbol `mdmclient` links) rather than through the plugin itself. The next real r
   is why enumerating them did not help; what finally settled it was asking which *API* does the import
   (`nm -u`) and then running the real bytes through it. `com.apple.security.scep` remains deferred and
   is **not** needed — the pre-baked identity is fine once it is encoded in a format Apple can read.
-- Pinning is still unexercised — nothing has reached a check-in — so it remains neither proven nor
-  disproven.
-- If pinning does not work, the fallback is a publicly trusted certificate for a real name (ACME
-  through `cloud/nucleic-edge`) — but note `.internal` could not be used for that, since no public CA
-  issues for a private-use TLD, so the MDM name would have to move to a real zone.
+- ~~Pinning is still unexercised.~~ **Answered by run 25: it works.** `mdmclient` completed the TLS
+  handshake and delivered a signed `Authenticate` against a root carried only inside the profile.
+- ~~If pinning does not work, the fallback is a publicly trusted certificate (ACME).~~ **Not needed —
+  do not build it.** Pinning carries the check-in, and enrollment then promotes the root to full system
+  trust (`trusted for ssl=yes` post-install, where every pre-enrollment route had failed). The
+  `.internal` name can stay.
 - ~~Does the profile's own CMS signature matter?~~ **No.** Run 19 concluded "yes, and it was fatal";
   run 21 refuted that (the profile was unsigned and failed identically, `profile=plist`), and run 22
   found the real cause. Unsigned is the ordinary case: macOS flags "Not Signed" and installs. Apple
   documents signing as optional and even permits a self-signed signer, so this line of inquiry is
   closed — it was a wrong inference kept as an answer for two runs.
-- With trust established, does the enrollment profile install in **one** approval (no CA phase)?
-- With the pointer-settle fix, does `landed=true` hold consistently for the profile-install password
-  sheet?
-- Once the guest connects: does the no-APNs `TokenUpdate` drain the queued FDA + notification profiles
-  (the last unexercised step)?
+- ~~With trust established, does the enrollment profile install in **one** approval (no CA phase)?~~
+  **Yes** — run 25: one row double-click, one Enroll sheet, one password sheet, done.
+- ~~With the pointer-settle fix, does `landed=true` hold consistently?~~ **Yes** in runs 21 and 25.
+- ~~Does the no-APNs `TokenUpdate` drain the queued FDA + notification profiles?~~ **No — run 25: it
+  never arrives.** `Authenticate` is delivered and acked, then nothing: no `TokenUpdate`, no `/server`
+  poll, both `InstallProfile` commands still queued at the 5-minute timeout.
+
+**The one open question.** Is nudging enough to make an enrolled-but-tokenless device fetch commands?
+Run 25 wired `nudgeMDMCheckIn` (`profiles renew -type enrollment`, then a `mdmclient.daemon` kickstart)
+into `waitForDrain` on a 25 s cadence — the same lever Mode B has always used. What to read next run:
+
+- Does each `drain nudge N (M queued)` line in the transcript produce a matching `conn … ACCEPTED` in
+  `mdm-server-debug.log`? If yes, the device is polling and the queue should move.
+- `apsd` is now in the log predicate. If it shows APNs registration failing, the missing `TokenUpdate`
+  is explained, and the question becomes whether macOS will serve commands with no push token at all.
+- If it will not, do **not** reach for APNs. The two policy profiles are ordinary configuration
+  profiles; they can be installed the same GUI way the enrollment profile now is, with the MDM channel
+  used only for what genuinely needs it.
