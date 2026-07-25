@@ -46,8 +46,8 @@ extension MacVMEngine {
         guard MacVMPackage.installShell(forIDs: packageIDs) != nil else { return [] }
         guard !baseIsBusy else {
             throw MacVMError.baseBusy(
-                baseBuilding ? "a base image build is in progress"
-                    : baseRecoveryActive ? "the base is open in a Recovery window"
+                baseBuilding
+                    ? "a base image build is in progress"
                     : "the base is already installing apps")
         }
         let base = try await ensureBaseBundle()  // throws .baseImageMissing when none exists

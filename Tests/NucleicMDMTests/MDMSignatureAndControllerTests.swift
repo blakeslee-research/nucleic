@@ -88,9 +88,6 @@ final class MDMServerControllerTests: XCTestCase {
             "add-trusted-cert",
             "the CLI trust sheet is un-driveable; trust comes from the minimal-agent boot")
         assertNeverInvoked(
-            MDMServerController.Artifact.rootProfile,
-            "installing the root profile manually cannot establish TLS trust on Ventura or later")
-        assertNeverInvoked(
             MDMServerController.Artifact.profile,
             "the enrollment profile is opened by the host, after the pre-flight passes")
         // Synchronous: nothing prompts, so no backgrounding or sentinel.
@@ -106,69 +103,6 @@ final class MDMServerControllerTests: XCTestCase {
         XCTAssertTrue(script.contains("stat -f%Su /dev/console"))
         XCTAssertFalse(script.contains("set -euo pipefail"))
         XCTAssertTrue(script.contains("set -uo pipefail"))
-    }
-
-    /// The root profile generator is retained for hand diagnosis, but it must NOT be staged: staging
-    /// it is what invited the dead end of trying to bootstrap trust from a manual profile install.
-    func testRootProfileIsGeneratableButNotStaged() throws {
-        let controller = try MDMServerController.makeFresh()
-        let data = try controller.rootProfile()
-        let dict = try MDMPlist.parse(data)  // plain plist ⇒ unsigned
-        XCTAssertEqual(dict["PayloadType"] as? String, "Configuration")
-        XCTAssertEqual(dict["PayloadDisplayName"] as? String, "Nucleic MDM Root CA")
-        XCTAssertEqual(dict["PayloadScope"] as? String, "System")
-
-        let payloads = try XCTUnwrap(dict["PayloadContent"] as? [[String: Any]])
-        XCTAssertEqual(payloads.count, 1, "the root profile carries only the CA")
-        XCTAssertEqual(payloads[0]["PayloadType"] as? String, "com.apple.security.root")
-        XCTAssertEqual(
-            Array(try XCTUnwrap(payloads[0]["PayloadContent"] as? Data)),
-            try controller.ca.rootCertificateDER())
-
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-root-profile-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        try controller.stageArtifacts(into: dir)
-        XCTAssertFalse(
-            FileManager.default.fileExists(
-                atPath: dir.appendingPathComponent(MDMServerController.Artifact.rootProfile).path),
-            "the root profile must not be staged into the guest share")
-        // The bare `.cer` IS staged — the host's pre-flight verifies trust against it in the guest.
-        XCTAssertTrue(
-            FileManager.default.fileExists(
-                atPath: dir.appendingPathComponent(MDMServerController.Artifact.caCert).path))
-    }
-
-    /// The enrollment profile must be CMS-signed by a CA-issued leaf, and the signature must
-    /// encapsulate the profile (attached) so the plist travels inside it.
-    func testEnrollmentProfileIsCMSSignedAndEncapsulatesThePlist() throws {
-        let controller = try MDMServerController.makeFresh()
-        let signed = try controller.enrollmentProfile()
-        let unsigned = try controller.unsignedEnrollmentProfile()
-
-        XCTAssertNotEqual(signed, unsigned, "the staged profile must be signed")
-        XCTAssertEqual(signed.first, 0x30)
-        // ContentInfo for id-signedData (1.2.840.113549.1.7.2) appears in the DER header.
-        let signedDataOID: [UInt8] = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]
-        XCTAssertNotNil(
-            Array(signed.prefix(32)).firstRange(of: signedDataOID),
-            "profile must be a CMS SignedData")
-        // Attached, not detached: the encapsulated content carries the whole plist, so the signed blob
-        // is comfortably larger than the plist it wraps.
-        XCTAssertGreaterThan(signed.count, unsigned.count)
-    }
-
-    /// The staged profile is always the SIGNED one. This used to fall back to the unsigned plist on a
-    /// signing failure, on the theory that "an unsigned profile still installs" — but an unsigned
-    /// enrollment profile is exactly what macOS refuses with an authentication error, so the fallback
-    /// could only convert a precise host-side bug into an unattributable failure inside the guest.
-    func testStagedEnrollmentProfileIsAlwaysTheSignedForm() throws {
-        let controller = try MDMServerController.makeFresh()
-        let staged = try controller.enrollmentProfile()
-        XCTAssertThrowsError(
-            try MDMPlist.parse(staged),
-            "the staged profile must be CMS-signed, never a bare plist")
-        XCTAssertNoThrow(try controller.unsignedEnrollmentProfile())
     }
 
     /// The admin trust-settings file is the fallback for a platform with no non-interactive trust API

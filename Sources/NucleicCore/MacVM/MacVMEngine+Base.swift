@@ -147,38 +147,6 @@ extension MacVMEngine {
         return status
     }
 
-    /// Filesystem path of the current (complete) base bundle — the prebuilt one if configured, else
-    /// the engine-built base — or `nil` when none exists. The Recovery helper builds a VZ config from
-    /// it (via ``makeConfiguration``) to boot the base into recoveryOS for the one-time `csrutil disable`.
-    public func baseBundleRootPath() -> String? {
-        let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
-            ?? MacVMBundle(root: builtBaseDir)
-        return bundle.isComplete ? bundle.root.path : nil
-    }
-
-    /// Claim the base for an exclusive **Recovery** boot (the app-layer window boots it writable, so
-    /// the engine must know to refuse builds + fresh clones meanwhile). Returns the base path on
-    /// success; throws ``MacVMError/baseBusy(_:)`` if the base is already building or in Recovery, or
-    /// ``MacVMError/baseImageMissing(_:)`` when there's no base to boot. Pair with ``endBaseRecovery()``.
-    public func beginBaseRecovery() throws -> String {
-        guard !baseIsBusy else {
-            throw MacVMError.baseBusy(
-                baseBuilding ? "a base image build is in progress" : "a Recovery session is already open")
-        }
-        guard let path = baseBundleRootPath() else {
-            throw MacVMError.baseImageMissing("no base image has been built yet")
-        }
-        baseRecoveryActive = true
-        syncBackgroundActivity()  // the Recovery VM never enters `live` — keep the app off App Nap
-        return path
-    }
-
-    /// Release the base after a Recovery window closes (its VM powered off), re-allowing builds/clones.
-    public func endBaseRecovery() {
-        baseRecoveryActive = false
-        syncBackgroundActivity()
-    }
-
     /// Delete the engine-built golden base so the next ``buildBaseImage`` reinstalls macOS **from
     /// scratch** (the full install path, not the reentrant re-provision). Removes the base bundle and,
     /// when `includingRestoreImages` is set, the cached `.ipsw` too — so the restore image is also
@@ -441,13 +409,10 @@ extension MacVMEngine {
             throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         }
         // Serialize base builds: two concurrent ones share the `base.building` temp path and would
-        // delete each other's work-in-progress; a Recovery session has the base booted writable. The
-        // check+set is atomic on the actor (no await between).
+        // delete each other's work-in-progress. The check+set is atomic on the actor (no await
+        // between).
         guard !baseIsBusy else {
-            throw MacVMError.installFailed(
-                baseRecoveryActive
-                    ? "the base image is open in a Recovery window — close it first"
-                    : "a base image build is already in progress")
+            throw MacVMError.installFailed("a base image build is already in progress")
         }
         baseBuilding = true
         baseBuildGuest = .macOS

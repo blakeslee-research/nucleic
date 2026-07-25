@@ -152,7 +152,6 @@ extension MacVMEngine {
         let displayName: String
         let keyword: String
 
-        static let root = ProfileTarget(displayName: "Nucleic MDM Root CA", keyword: "Root CA")
         static let enrollment = ProfileTarget(
             displayName: "Nucleic MDM Enrollment", keyword: "Enrollment")
     }
@@ -402,50 +401,6 @@ extension MacVMEngine {
 
     // MARK: - Mode A — enroll the base at build time
 
-    /// Enroll the running base guest in the local MDM and install `profiles`, then verify — the Mode A
-    /// path invoked as a provisioning phase before the base is sealed (docs/MACOS_VM_MDM.md §4).
-    ///
-    /// Steps: stage the CA/profile/enroll-script into `shareDir` (the virtiofs provision share) →
-    /// start the host MDM server (queue pre-loaded, so the device's post-`TokenUpdate` poll drains it
-    /// with no APNs) → run `mdm-enroll.sh` in the guest (trust CA, pin `/etc/hosts`, open the profile)
-    /// → drive the System Settings approval via `surface` → wait for the queue to drain → verify with
-    /// `profiles`. `hostBindAddress` is the host's vmnet-facing address the guest reaches (the gateway).
-    public func enrollBaseInMDM(
-        name: String,
-        bundle: MacVMBundle,
-        shareDir: URL,
-        hostBindAddress: String,
-        profiles: [Data],
-        surface: any MacVMSurfaceHost,
-        controller: MDMServerController? = nil,
-        approvalTimeout: TimeInterval = 300
-    ) async throws -> MDMOutcome {
-        try await enrollBaseInMDM(
-            target: .registered(name: name), bundle: bundle, shareDir: shareDir,
-            hostBindAddress: hostBindAddress, profiles: profiles, surface: surface,
-            controller: controller, approvalTimeout: approvalTimeout)
-    }
-
-    #if arch(arm64)
-    /// Mode A entry point for the base-maintenance VM, which is not present in the session registry.
-    func enrollBaseInMDM(
-        instance: MacVMInstance,
-        name: String,
-        bundle: MacVMBundle,
-        shareDir: URL,
-        hostBindAddress: String,
-        profiles: [Data],
-        surface: any MacVMSurfaceHost,
-        controller: MDMServerController? = nil,
-        approvalTimeout: TimeInterval = 300
-    ) async throws -> MDMOutcome {
-        try await enrollBaseInMDM(
-            target: .instance(instance, name: name), bundle: bundle, shareDir: shareDir,
-            hostBindAddress: hostBindAddress, profiles: profiles, surface: surface,
-            controller: controller, approvalTimeout: approvalTimeout)
-    }
-    #endif
-
     #if arch(arm64)
     /// Install or update the base policy without ever enrolling twice. Guest enrollment status is the
     /// source of truth; persisted host state is mandatory before updating an existing enrollment.
@@ -627,22 +582,6 @@ extension MacVMEngine {
     }
 
     // MARK: - Mode B — push to a live clone
-
-    /// Push (install) `profiles` to a *running* session clone without rebuilding the base
-    /// (docs/MACOS_VM_MDM.md §4, Mode B). The clone is already enrolled (it inherited the base's
-    /// identity), so this re-pins `/etc/hosts` to the current gateway, starts the server with the
-    /// commands queued, nudges `mdmclient` to check in over the exec channel, and waits for the drain.
-    public func pushProfilesToClone(
-        name: String,
-        profiles: [Data],
-        controller: MDMServerController,
-        hostBindAddress: String,
-        timeout: TimeInterval = 90
-    ) async throws -> MDMOutcome {
-        try await pushProfiles(
-            target: .registered(name: name), profiles: profiles, controller: controller,
-            hostBindAddress: hostBindAddress, timeout: timeout, baseBundle: nil)
-    }
 
     private func pushProfiles(
         target: MDMGuestTarget,
@@ -849,10 +788,6 @@ extension MacVMEngine {
     /// Nudge `mdmclient` to poll for commands. There is no single documented trigger, so try a small
     /// candidate list and report which (if any) returned cleanly — the §8.2 spike narrows this to the
     /// one stable trigger on macOS 27.
-    func nudgeMDMCheckIn(name: String) async -> String {
-        await nudgeMDMCheckIn(target: .registered(name: name))
-    }
-
     private func nudgeMDMCheckIn(target: MDMGuestTarget) async -> String {
         let candidates = [
             // Documented-ish: renew the enrollment (forces a check-in on modern macOS).
@@ -881,11 +816,6 @@ extension MacVMEngine {
         }
         let inventory = result.stdout + result.stderr
         return requiredIdentifiers.filter { !inventory.contains($0) }
-    }
-
-    /// Whether a registered session guest reports User-Approved MDM enrollment.
-    func verifyEnrolled(name: String) async -> Bool {
-        await verifyEnrolled(target: .registered(name: name))
     }
 
     private func verifyEnrolled(target: MDMGuestTarget) async -> Bool {

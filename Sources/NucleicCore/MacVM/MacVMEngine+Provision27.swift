@@ -75,21 +75,6 @@ extension MacVMInstance {
         }
     }
 
-    /// Boot straight into **macOS recoveryOS** (`startUpFromMacOSRecovery`). Used by the Recovery
-    /// helper so an operator can `csrutil disable` the base — the one AX-agent step that can't be
-    /// scripted (recoveryOS runs no agent). Runs on the VM queue like every VZ start.
-    func startInRecovery() async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            queue.async { [self] in
-                let options = VZMacOSVirtualMachineStartOptions()
-                options.startUpFromMacOSRecovery = true
-                vm.start(options: options) { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                }
-            }
-        }
-    }
-
     /// Wait (bounded) for the guest to power itself off after an in-guest `shutdown -h`, then
     /// force-stop if it's still up — the base publish needs a quiesced disk either way.
     func awaitStopped(timeout: TimeInterval) async {

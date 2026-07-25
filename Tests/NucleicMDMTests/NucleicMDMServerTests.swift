@@ -147,7 +147,7 @@ private final class MDMTestClient: NSObject, URLSessionDelegate, @unchecked Send
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        // Anchor evaluation to our CA only; the leaf's SAN is nucleic-mdm.host, so also relax the
+        // Anchor evaluation to our CA only; the leaf's SAN is mdm.nucleic.internal, so also relax the
         // hostname policy by evaluating with an SSL policy for that name (we connected by IP).
         let caCertDER = (try? ca.rootCertificateDER()).flatMap { Data($0) }
         if let caCertDER, let caCert = SecCertificateCreateWithData(nil, caCertDER as CFData) {

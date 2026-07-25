@@ -153,10 +153,17 @@ Nucleic already has every transport MDM needs:
   candidate trigger list (§8.2).
 - **NAT networking** (guest → host gateway reachable): → carries the MDM HTTPS
   protocol itself, which must be TCP/HTTP. The vmnet subnet is not guaranteed
-  stable, so the enrollment profile does **not** embed a gateway IP: the server's
-  TLS cert carries a stable DNS SAN (`nucleic-mdm.host`), and the in-guest enroll
-  script discovers its default gateway and pins `nucleic-mdm.host → <gateway>` in
-  `/etc/hosts` (root-writable with SIP on) before enrolling.
+  stable, and `mdmclient` rejects an IP-literal `ServerURL`, so the enrollment
+  profile embeds a **name, never an address**: the server's TLS cert carries a
+  stable DNS SAN (`mdm.nucleic.internal`), and the in-guest enroll script
+  discovers its default gateway and pins `mdm.nucleic.internal → <gateway>` in
+  `/etc/hosts` (root-writable with SIP on) before enrolling. The name sits under
+  **`.internal`** — reserved by ICANN in 2024 for private use and guaranteed never
+  delegated — so a guest that loses its `/etc/hosts` pin fails to resolve rather
+  than reaching a stranger's server. (It previously sat under `.host`, a real gTLD
+  Nucleic does not own. `.local` would be worse still: macOS routes it through
+  mDNSResponder, where `/etc/hosts` entries are unreliable.) Other private names
+  can share the `*.nucleic.internal` space.
 - **`MacVMBaseStatus` flags** (`provisioned`, `sipDisabled`, `agentInstalled`,
   `axAgentReady` — `MacVMSpec.swift`): `mdmEnrolled` and `profilesInstalled` are written host-side
   only after acknowledgements and exact guest inventory verification. They, persisted MDM identity,
@@ -171,13 +178,13 @@ Nucleic already has every transport MDM needs:
         │       /checkin  — MDM check-in: Authenticate, TokenUpdate, CheckOut               │
         │       /server   — MDM command channel: Idle → command plist → Acknowledged        │
         │   • MDMCertificateAuthority: local RSA CA (persisted per base); issues the TLS    │
-        │     server identity (SAN nucleic-mdm.host) and the device identity cert           │
+        │     server identity (SAN mdm.nucleic.internal) and the device identity cert       │
         │   • PKCS#12 device identity baked into the enrollment profile (no /scep endpoint) │
         │   • Per-device command queue (InstallProfile / RemoveProfile / …)                 │
         │   • NO APNs: commands drain at enrollment; live nudges come via vsock             │
         └───────▲───────────────────────────────────────────────────────────▲──────────────┘
                 │ virtiofs (stage CA cert + enrollment profile + enroll.sh)  │ vsock :2035
-                │ NAT/HTTPS (MDM check-in/command; nucleic-mdm.host→gateway) │ mdmclient nudge
+                │ NAT/HTTPS (check-in/command; mdm.nucleic.internal→gateway) │ mdmclient nudge
         ┌───────┴───────────────────────── GUEST (macOS 27) ─────────────────┴──────────────┐
         │  enroll step (root): trust CA root → pin /etc/hosts → open enrollment profile     │
         │  computer-use surface: System Settings ▸ Device Management ▸ Install ▸ password   │
