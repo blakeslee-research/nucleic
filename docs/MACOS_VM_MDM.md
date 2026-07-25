@@ -15,10 +15,12 @@ here (real interop needs a live `mdmclient`, i.e. a hardware spike). We instead
 ship a **pre-baked PKCS#12 device identity** embedded in the enrollment profile
 (`com.apple.security.pkcs12`): the host generates the device keypair, the CA
 issues its cert, and the profile carries the `PKCS12`+`Password`. This is also
-hand-rolled ASN.1 (RFC 7292: PBES2/PBKDF2-SHA256 + AES-256-CBC shrouded key, and
-the PKCS#12 v1 MAC), but it is **self-contained and verifiable on-host** with
-`openssl pkcs12` / `security import`, needs **no `/scep` endpoint**, and makes
-Mode A + the notification fix work end to end. SCEP moves to the P0 hardware
+hand-rolled ASN.1 (RFC 7292: a `pbeWithSHAAnd3-KeyTripleDES-CBC` shrouded key bag
+plus a SHA-1 PKCS#12 v1 MAC — those obsolete algorithms are **mandatory**, not a
+default; see `Sources/NucleicMDM/PKCS12.swift` and run 22 of the debug log), but
+it is **self-contained and verifiable on-host** with `openssl pkcs12` /
+`security import`, needs **no `/scep` endpoint**, and makes Mode A + the
+notification fix work end to end. SCEP moves to the P0 hardware
 spike (§8): if a future use case needs in-guest key generation, add a
 `com.apple.security.scep` payload + `/scep` endpoint behind the same
 `MDMDeviceIdentity` seam. Trade-off: the device private key travels inside the
@@ -208,10 +210,16 @@ Nucleic already has every transport MDM needs:
   `CheckOutWhenRemoved` = true).
 - **PKCS#12 identity** (`MDMDeviceIdentity` + `PKCS12`): the CA issues a
   `clientAuth` leaf for the host-generated device key; `PKCS12` (RFC 7292) wraps
-  key+cert — PBES2 (PBKDF2-HMAC-SHA256 + AES-256-CBC) shrouded key bag, plaintext
-  cert bag, PKCS#12 v1 MAC (HMAC-SHA-256). Verifiable on-host with
-  `openssl pkcs12 -info` / `security import`. All crypto is cross-platform
-  (`_CryptoExtras` PBKDF2/AES-CBC + swift-crypto HMAC), ASN.1 via swift-asn1.
+  key+cert — `pbeWithSHAAnd3-KeyTripleDES-CBC` shrouded key bag, plaintext cert
+  bag, PKCS#12 v1 MAC (HMAC-**SHA-1**). Those algorithms are load-bearing: the
+  configuration-profile certificate plugin imports through `SecItemImport`
+  (legacy CDSA), which rejects PBES2/AES and a SHA-256 MAC — the failure surfaces
+  as `ConfigProfilePluginDomain -323 "The certificate could not be verified
+  (authentication error)"` and blocked enrollment for eleven runs. `PKCS12Tests`
+  pins the wire OIDs and asserts **both** Apple importers accept the blob;
+  `preflightEnrollment` re-checks it in the guest with `security import` before
+  the GUI pass. Crypto is cross-platform (swift-crypto HMAC/SHA-1 plus the local
+  `TripleDES`, since swift-crypto ships no 3DES), ASN.1 via swift-asn1.
 - **Device auth:** `SignMessage=true` makes every check-in/command request carry
   an `Mdm-Signature` header (detached CMS over the body, signed with the baked
   identity). The server verifies it against the local CA — this is the auth

@@ -1040,10 +1040,18 @@ extension MacVMEngine {
         target: MDMGuestTarget, recorder: MDMDiagnosticsRecorder?, label: String
     ) async {
         let share = Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+        // `ProfileHelper` and `ProfilesSettingsExt` are separate processes from `System Settings` and do
+        // the actual staging and payload validation; `securityd`/`trustd` are where the *reason* lands.
+        // Run 21's `-323` was caught only because ProfilesSettingsExt happens to log under the
+        // ManagedClient subsystem, while the line that named the cause — a CSSM
+        // `-25264 MAC verification failed during PKCS12 import` from the certificate payload's
+        // SecItemImport call — was filtered out, which cost several runs of guessing.
         let predicate =
             "subsystem == \"com.apple.ManagedClient\" OR process == \"mdmclient\" "
             + "OR process == \"profiles\" OR process == \"ManagedClient\" "
-            + "OR process == \"System Settings\""
+            + "OR process == \"System Settings\" OR process == \"ProfileHelper\" "
+            + "OR process == \"ProfilesSettingsExt\" OR process == \"securityd\" "
+            + "OR process == \"trustd\""
         let command = """
             echo '── profiles status -type enrollment ──'
             /usr/bin/profiles status -type enrollment 2>&1 || true
@@ -1054,9 +1062,20 @@ extension MacVMEngine {
             /bin/ls -l \(Self.shQuote(share)) 2>&1 || true
             echo '── frontmost app ──'
             /usr/bin/lsappinfo front 2>&1 || true
-            echo '── ManagedClient / mdmclient / profiles log (last 5m) ──'
-            sudo /usr/bin/log show --last 5m --style compact --predicate \(Self.shQuote(predicate)) \
-              2>&1 | /usr/bin/tail -c 12000 || true
+            echo '── ManagedClient / mdmclient / profiles log (last 5m, info+debug) ──'
+            # `--info --debug` is not optional here. Without them `log show` emits only Default-level
+            # messages, and a live run captured the top-level failure —
+            #   Error Domain=ConfigProfilePluginDomain Code=-323 "The certificate could not be
+            #   verified (authentication error)."
+            # — without the payload-level lines that say WHICH certificate failed, which is the one
+            # thing needed to act on it. The tail is widened to match the extra volume.
+            sudo /usr/bin/log show --last 5m --info --debug --style compact \
+              --predicate \(Self.shQuote(predicate)) 2>&1 | /usr/bin/tail -c 40000 || true
+            echo '── profile-install errors only ──'
+            sudo /usr/bin/log show --last 5m --info --debug --style compact \
+              --predicate \(Self.shQuote(predicate)) 2>&1 \
+              | /usr/bin/grep -iE 'error|fail|denied|invalid|verif|cert|payload|scep|identity' \
+              | /usr/bin/tail -c 20000 || true
             """
         guard let result = try? await runMDMGuest(target, command: command) else {
             recorder?.note("[\(label)] guest MDM state: probe could not run")
@@ -1111,7 +1130,52 @@ extension MacVMEngine {
             fi
             /usr/bin/curl -sS -o /dev/null -m 15 \(checkIn) >/dev/null 2>&1 && TLS=1
             /usr/bin/curl -sS -k -o /dev/null -m 15 \(checkIn) >/dev/null 2>&1 && REACH=1
-            printf 'PREFLIGHT reach=%s profile=%s ssl=%s tls=%s\\n' "$REACH" "$PROF" "$SSL" "$TLS"
+            # Does THIS guest's importer accept the staged device identity? `security import` drives
+            # SecItemImport — the same CDSA-backed API /usr/libexec/mdmclient links (`nm -u`) and
+            # therefore the one that decides whether the profile installs. Its absence is why a
+            # PKCS#12 with modern crypto blocked enrollment for eleven runs behind an opaque
+            # "The certificate could not be verified (authentication error)": nothing host-side or
+            # guest-side ever ran the identity through the importer the guest actually uses. A throwaway
+            # keychain under /tmp keeps this out of the login and System keychains.
+            IDENT=skip; IMPORT=
+            P12="$(/usr/bin/mktemp /tmp/nucleic-ident-XXXXXX 2>/dev/null || true)"
+            if [ -n "$P12" ]; then
+              IDX=
+              for i in 0 1 2 3 4 5; do
+                T="$(/usr/bin/plutil -extract "PayloadContent.$i.PayloadType" raw -o - \\
+                  \(profilePath) 2>/dev/null || true)"
+                if [ "$T" = "com.apple.security.pkcs12" ]; then IDX="$i"; break; fi
+              done
+              if [ -n "$IDX" ]; then
+                IDPW="$(/usr/bin/plutil -extract "PayloadContent.$IDX.Password" raw -o - \\
+                  \(profilePath) 2>/dev/null || true)"
+                if /usr/bin/plutil -extract "PayloadContent.$IDX.PayloadContent" raw -o - \\
+                     \(profilePath) 2>/dev/null | /usr/bin/base64 -D -o "$P12" 2>/dev/null \\
+                   && [ -s "$P12" ]; then
+                  KC="$P12.keychain"
+                  /usr/bin/security create-keychain -p nucleic-probe "$KC" >/dev/null 2>&1
+                  IMPORT="$(/usr/bin/security import "$P12" -k "$KC" -P "$IDPW" -A -x 2>&1)"
+                  case "$IMPORT" in
+                    *"identity imported"*) IDENT=ok ;;
+                    # A certificate with no key means an unencrypted key bag: the importer drops the
+                    # key, so IdentityCertificateUUID would resolve to nothing.
+                    *"certificate imported"*) IDENT=certonly ;;
+                    *) IDENT=fail ;;
+                  esac
+                  /usr/bin/security delete-keychain "$KC" >/dev/null 2>&1
+                fi
+              fi
+              /bin/rm -f "$P12" 2>/dev/null
+            fi
+            printf 'PREFLIGHT reach=%s profile=%s ssl=%s tls=%s identity=%s\\n' \\
+              "$REACH" "$PROF" "$SSL" "$TLS" "$IDENT"
+            if [ "$IDENT" != ok ] && [ "$IDENT" != skip ]; then
+              echo '── security import (SecItemImport, the importer mdmclient uses) ──'
+              echo "$IMPORT"
+              echo '   -25264 = errSecPkcs12VerifyFailure: the MacData is not SHA-1.'
+              echo '   "Unknown format in import": the key bag is not an RFC 7292 v1 PBE.'
+              echo '   Either one installs as ConfigProfilePluginDomain -323.'
+            fi
             if [ "$REACH" != 1 ] || [ "$PROF" = 0 ]; then
               echo '── verify-cert -p ssl ──'
               /usr/bin/security verify-cert -c \(caPath) -p ssl 2>&1
@@ -1145,6 +1209,15 @@ extension MacVMEngine {
         guard output.contains("PREFLIGHT reach=1 profile=plist")
             || output.contains("PREFLIGHT reach=1 profile=cms")
         else {
+            throw MDMOrchestrationError.preflightFailed(
+                Self.boundedGuestOutput(stdout: result.stdout, stderr: result.stderr))
+        }
+        // `identity=` IS a gate, unlike `ssl`/`tls`, because it measures the guest's own verdict on the
+        // exact bytes the profile carries, using the exact API the install path uses. `fail`/`certonly`
+        // mean the install is going to end in -323 five GUI-driven minutes from now, so stop here and
+        // say why. `skip` (the payload could not be extracted — e.g. a CMS-signed profile) stays
+        // advisory: an unprobeable profile is not evidence of a broken one.
+        guard !output.contains("identity=fail"), !output.contains("identity=certonly") else {
             throw MDMOrchestrationError.preflightFailed(
                 Self.boundedGuestOutput(stdout: result.stdout, stderr: result.stderr))
         }
