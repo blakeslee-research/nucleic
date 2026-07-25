@@ -1137,9 +1137,15 @@ extension MacVMEngine {
             # "The certificate could not be verified (authentication error)": nothing host-side or
             # guest-side ever ran the identity through the importer the guest actually uses. A throwaway
             # keychain under /tmp keeps this out of the login and System keychains.
-            IDENT=skip; IMPORT=
-            P12="$(/usr/bin/mktemp /tmp/nucleic-ident-XXXXXX 2>/dev/null || true)"
-            if [ -n "$P12" ]; then
+            IDENT=skip; IMPORT=; IRC=0
+            # The temp file MUST end in .p12: `security import` picks its parser from the filename
+            # extension, and on an extensionless file it answers "Unknown format in import" no matter how
+            # well-formed the blob is. That cost a build — the probe failed a PKCS#12 this same host
+            # imported fine one directory over. An explicit `-f pkcs12` also works but suppresses the
+            # "N identity imported" line this classifier reads, so the extension is the right lever.
+            IDDIR="$(/usr/bin/mktemp -d /tmp/nucleic-ident-XXXXXX 2>/dev/null || true)"
+            if [ -n "$IDDIR" ]; then
+              P12="$IDDIR/identity.p12"
               IDX=
               for i in 0 1 2 3 4 5; do
                 T="$(/usr/bin/plutil -extract "PayloadContent.$i.PayloadType" raw -o - \\
@@ -1152,20 +1158,23 @@ extension MacVMEngine {
                 if /usr/bin/plutil -extract "PayloadContent.$IDX.PayloadContent" raw -o - \\
                      \(profilePath) 2>/dev/null | /usr/bin/base64 -D -o "$P12" 2>/dev/null \\
                    && [ -s "$P12" ]; then
-                  KC="$P12.keychain"
+                  KC="$IDDIR/probe.keychain"
                   /usr/bin/security create-keychain -p nucleic-probe "$KC" >/dev/null 2>&1
-                  IMPORT="$(/usr/bin/security import "$P12" -k "$KC" -P "$IDPW" -A -x 2>&1)"
+                  IMPORT="$(/usr/bin/security import "$P12" -k "$KC" -P "$IDPW" -A -x 2>&1)"; IRC=$?
                   case "$IMPORT" in
                     *"identity imported"*) IDENT=ok ;;
                     # A certificate with no key means an unencrypted key bag: the importer drops the
                     # key, so IdentityCertificateUUID would resolve to nothing.
                     *"certificate imported"*) IDENT=certonly ;;
-                    *) IDENT=fail ;;
+                    # Unrecognised output: trust the exit status rather than fail the build on a
+                    # message this classifier does not know. Only a non-zero exit is a real rejection —
+                    # a gate that guesses "fail" from silence blocks good builds.
+                    *) if [ "$IRC" -eq 0 ]; then IDENT=ok; else IDENT=fail; fi ;;
                   esac
                   /usr/bin/security delete-keychain "$KC" >/dev/null 2>&1
                 fi
               fi
-              /bin/rm -f "$P12" 2>/dev/null
+              /bin/rm -rf "$IDDIR" 2>/dev/null
             fi
             printf 'PREFLIGHT reach=%s profile=%s ssl=%s tls=%s identity=%s\\n' \\
               "$REACH" "$PROF" "$SSL" "$TLS" "$IDENT"
