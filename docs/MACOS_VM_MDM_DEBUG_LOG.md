@@ -55,7 +55,8 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | — | (design) fixed-resolution click math | Latent: works only at 1920×1200 | Derive geometry from the captured frame |
 | — | (design) CLI trust sheet can't be focused at all | Root CLI dialog never becomes key | Deliver CA as a profile via System Settings (superseded) |
 | 14 | Root CA profile installs, pass still stalls | Two: the loop only asked "am I done?" on `.unknown`, which an installed row never reaches; **and** a manually installed root has not been auto-trusted for TLS since Ventura | Poll the guest every frame; move trust to the minimal-agent boot |
-| 15 | Boot 1 stops with `CA=0` | `authorizationdb write … allow` **silently no-ops** on macOS 27 — read back, the rule is unchanged | Write `/Library/Security/Trust Settings/Admin.plist` directly (current) |
+| 15 | Boot 1 stops with `CA=0` | `authorizationdb write … allow` **silently no-ops** on macOS 27 — read back, the rule is unchanged | Write `/Library/Security/Trust Settings/Admin.plist` directly |
+| 16 | Boot 1 freezes at "trying add-trusted-cert anyway" | `add-trusted-cert` blocks on its SecurityAgent sheet; closing stdin does nothing (it is a GUI dialog, not a terminal read) | Command removed for good + every `security` call bounded (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -326,6 +327,28 @@ hadn't landed, so it is still unknown whether root alone satisfies the `k-of-n 1
 unconditionally (with stdin closed, so a prompt fails fast rather than wedging the boot as the old
 enroll script did), and the ladder no longer gates any attempt on the previous one's success.
 
+### Run 16 — `add-trusted-cert` wedges the boot, for the third time
+
+Run 15's fix made the trust command run *unconditionally* (previously it was skipped when the
+authorization relaxation failed), on the reasoning that the rule is `k-of-n 1` and root might satisfy
+it on its own. It does not. The build stopped dead with the progress line frozen at
+
+```
+right NOT relaxed (write no-opped); trying add-trusted-cert anyway
+```
+
+`security add-trusted-cert` blocked on its SecurityAgent sheet until the 900 s boot timeout. Closing
+stdin — which run 15 added specifically to prevent this — does nothing, because the sheet is a **GUI
+authorization dialog**, not a terminal read.
+
+That is the third time this one command has wedged the build (runs 2, 3, 16). It is now removed, and a
+unit test fails the build if it or `authorizationdb` reappears in the bootstrap. **The general rule
+that came out of this: nothing in the provisioning bootstrap may be able to block indefinitely.** The
+guest has no way to answer a prompt, so an unbounded command converts a diagnosable failure into a
+silent fifteen-minute stall. Every `security` invocation now runs under a `run_bounded` deadline, and
+the emitted script is linted with `bash -n` from a unit test — a mis-escaped continuation in a Swift
+multi-line string otherwise costs a full boot to discover.
+
 ### Current change — trust as a file, since no API will do it
 
 With every authorization-gated route closed, the remaining one is the file the API would have written:
@@ -349,8 +372,8 @@ dumps `plutil -p` of the installed file alongside `dump-trust-settings -d` when 
   it directly: `CA=1`, or `CA=0` with `plutil -p` of the installed file and `dump-trust-settings -d`
   beside it. A wrong key name looks identical to no file at all, which is why the layout is unit-
   pinned and why the failure path dumps the file back.
-- **Does `add-trusted-cert` succeed as root without the relaxation?** Untested — run 15 skipped it.
-  Now always attempted, so the next run reports it either way.
+- ~~Does `add-trusted-cert` succeed as root without the relaxation?~~ **Answered by run 16: no — it
+  hangs on its authorization sheet.** The command is removed and test-guarded against return.
 - If both fail, the local-CA approach is exhausted: every route to trusting our own root on macOS 27
   will have been closed, and the answer becomes a **publicly trusted certificate for a real DNS name**
   (ACME through `cloud/nucleic-edge`, pinned to the vmnet gateway in `/etc/hosts` exactly as now) —

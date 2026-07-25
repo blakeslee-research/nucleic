@@ -365,63 +365,78 @@ extension MacVMEngine {
         # on: `authorizationdb write` itself needs `system.right.write`, so it can silently no-op and
         # leave the prompt exactly where it was — the most likely reason an earlier attempt at this
         # route was recorded as "does not work".
-        # The attempts are ordered cheapest-first and NONE of them gates the next: each runs, then the
-        # guest's own `verify-cert -p ssl` decides whether to stop. Exit statuses are not trusted here
-        # — `add-trusted-cert` can return 0 while the setting it wrote is not the one TLS consults.
+        # `security add-trusted-cert` is NEVER called here, and must not be re-added. It raises a
+        # SecurityAgent authorization sheet that has now wedged this build three separate times. The
+        # sheet is a GUI dialog raised by a root CLI with no GUI app: it never becomes key, so it
+        # cannot be driven, and it is not a terminal read, so redirecting stdin does not dismiss it.
+        # The command simply blocks until the whole boot times out. Relaxing the gating right first
+        # does not help either — `security authorizationdb write com.apple.trust-settings.admin allow`
+        # silently no-ops on macOS 27 (a live run read the rule straight back and found it unchanged).
+        #
+        # What is left is the file the API would have written. `/Library/Security/Trust Settings` is
+        # root-owned and carries no SIP `restricted` flag, and trustd reads the admin trust domain from
+        # there — so a plain `cp` establishes the same trust while calling no authorization-gated API
+        # at all, and `cp`/`chown`/`chmod` cannot prompt.
         CA_CERT="$SHARE/\(minimalAgentCACertName)"
         CA_TRUST_PLIST="$SHARE/\(minimalAgentTrustSettingsName)"
         ADMIN_TRUST="/Library/Security/Trust Settings/Admin.plist"
         CA=0
 
+        # Hard deadline for anything that could conceivably block. macOS ships no timeout(1), and this
+        # boot has no way to answer a prompt, so an unbounded command turns a diagnosable failure into
+        # a silent 15-minute stall. Every `security` invocation below goes through this.
+        run_bounded() {
+          SECS="$1"; shift
+          "$@" &
+          BPID=$!
+          WAITED=0
+          while kill -0 "$BPID" 2>/dev/null; do
+            if [ "$WAITED" -ge "$SECS" ]; then
+              kill -9 "$BPID" 2>/dev/null || true
+              # sudo does not forward the kill to its child, and the only `security` this boot runs is
+              # the one we just gave up on.
+              sudo /usr/bin/killall -9 security 2>/dev/null || true
+              echo "  ⚠ timed out after ${SECS}s (likely an unanswerable prompt): $*"
+              return 124
+            fi
+            /bin/sleep 1
+            WAITED=$((WAITED + 1))
+          done
+          wait "$BPID"
+        }
+
+        # Deliberately unredirected: verify-cert's own words are the most useful line in this log when
+        # trust does not land, and a `>/dev/null` here would also swallow run_bounded's timeout notice.
         ca_verified() {
           sudo /usr/bin/killall trustd 2>/dev/null || true
           /bin/sleep 2
-          sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl >/dev/null 2>&1
+          run_bounded 30 sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl 2>&1
         }
 
-        if [ ! -f "$CA_CERT" ]; then
-          echo "✗ CA trust: $CA_CERT was never staged."
+        if [ ! -f "$CA_CERT" ] || [ ! -f "$CA_TRUST_PLIST" ]; then
+          echo "✗ CA trust: the CA root and/or its trust-settings file were never staged."
         else
-          # (1) The documented API path. Try to relax the authorization right first — on macOS 27 that
-          # write silently no-ops (a live run read the rule straight back and got the original
-          # `[entitled, authenticate-admin]`), so the result is only logged, never depended on. The
-          # trust command then runs REGARDLESS of whether the relaxation landed: the rule is `k-of-n 1`,
-          # so it is worth learning whether root alone happens to satisfy it. stdin is closed so a
-          # prompt fails fast instead of wedging this boot the way the old enroll script did.
-          echo "── (1) authorizationdb + add-trusted-cert ──"
-          sudo /usr/bin/security authorizationdb write com.apple.trust-settings.admin allow 2>&1 || true
-          RULE="$(sudo /usr/bin/security authorizationdb read com.apple.trust-settings.admin 2>/dev/null)"
-          if printf '%s' "$RULE" | /usr/bin/grep -q '<string>allow</string>'; then
-            echo "  right relaxed for this boot"
-          else
-            echo "  right NOT relaxed (write no-opped); trying add-trusted-cert anyway"
-          fi
-          sudo /usr/bin/security add-trusted-cert -d -r trustRoot \\
-            -k /Library/Keychains/System.keychain "$CA_CERT" </dev/null 2>&1 || true
-          # Restore the right whether or not anything landed: the base is cloned into every session, so
-          # a permanently weakened guest is not an acceptable cost of provisioning.
-          sudo /usr/bin/security authorizationdb remove com.apple.trust-settings.admin >/dev/null 2>&1 || true
-          if ca_verified; then CA=1; echo "  ✓ trusted via add-trusted-cert"; fi
+          # The certificate itself still has to live in a keychain trustd searches — the trust entry
+          # references it by fingerprint and does not carry it. `add-certificates` only imports (it
+          # sets no trust), which is the part that historically does not prompt; it is bounded anyway,
+          # and a timeout here is reported rather than fatal, because the file write below is the step
+          # that actually establishes trust.
+          echo "── importing the CA into the System keychain (no trust change) ──"
+          run_bounded 60 sudo /usr/bin/security add-certificates \\
+            -k /Library/Keychains/System.keychain "$CA_CERT" 2>&1 || true
 
-          # (2) Write the trust domain as a FILE. `/Library/Security/Trust Settings` is root-owned and
-          # carries no SIP `restricted` flag, and trustd reads the admin domain from there — so this
-          # establishes the same trust without calling the authorization-gated API at all. Paired with
-          # `add-certificates`, which imports into the System keychain without prompting.
-          if [ "$CA" -ne 1 ] && [ -f "$CA_TRUST_PLIST" ]; then
-            echo "── (2) direct admin trust-settings write ──"
-            sudo /usr/bin/security add-certificates -k /Library/Keychains/System.keychain "$CA_CERT" 2>&1 || true
-            sudo /bin/mkdir -p "$(dirname "$ADMIN_TRUST")" 2>&1 || true
-            if [ -f "$ADMIN_TRUST" ]; then
-              echo "  NOTE: an Admin.plist already exists and is being replaced; prior admin trust"
-              echo "  settings (there should be none on a fresh base) would be lost."
-            fi
-            sudo /bin/cp "$CA_TRUST_PLIST" "$ADMIN_TRUST" 2>&1 || true
-            sudo /usr/sbin/chown root:wheel "$ADMIN_TRUST" 2>&1 || true
-            # 0644, not 0600: trustd does not run as root, and trust settings are public information
-            # (certificates plus a trust flag) — an unreadable file would simply be ignored.
-            sudo /bin/chmod 0644 "$ADMIN_TRUST" 2>&1 || true
-            if ca_verified; then CA=1; echo "  ✓ trusted via $ADMIN_TRUST"; fi
+          echo "── writing the admin trust domain directly ──"
+          sudo /bin/mkdir -p "$(dirname "$ADMIN_TRUST")" 2>&1 || true
+          if [ -f "$ADMIN_TRUST" ]; then
+            echo "  NOTE: an Admin.plist already exists and is being replaced; prior admin trust"
+            echo "  settings (there should be none on a fresh base) would be lost."
           fi
+          sudo /bin/cp "$CA_TRUST_PLIST" "$ADMIN_TRUST" 2>&1 || true
+          sudo /usr/sbin/chown root:wheel "$ADMIN_TRUST" 2>&1 || true
+          # 0644, not 0600: trustd does not run as root, and trust settings are public information
+          # (certificates plus a trust flag) — an unreadable file would simply be ignored.
+          sudo /bin/chmod 0644 "$ADMIN_TRUST" 2>&1 || true
+          if ca_verified; then CA=1; fi
         fi
 
         if [ "$CA" -eq 1 ]; then
@@ -429,16 +444,14 @@ extension MacVMEngine {
         elif [ -f "$CA_CERT" ]; then
           # Distinguish "no trust at all" from "trusted, but not for SSL" — the latter is the Ventura
           # symptom and needs a different fix from the former.
-          if sudo /usr/bin/security verify-cert -c "$CA_CERT" -p basic >/dev/null 2>&1; then
+          if run_bounded 30 sudo /usr/bin/security verify-cert -c "$CA_CERT" -p basic 2>&1; then
             echo "✗ CA trust: the root verifies for BASIC but NOT for SSL — an SSL-scoped trust"
             echo "  setting is missing, not the trust record itself."
           else
             echo "✗ CA trust: the root does not verify at all; no admin-domain trust was recorded."
           fi
-          echo "── security verify-cert -p ssl ──"
-          sudo /usr/bin/security verify-cert -c "$CA_CERT" -p ssl 2>&1 || true
           echo "── security dump-trust-settings -d ──"
-          sudo /usr/bin/security dump-trust-settings -d 2>&1 || true
+          run_bounded 30 sudo /usr/bin/security dump-trust-settings -d 2>&1 || true
           echo "── $ADMIN_TRUST ──"
           sudo /bin/ls -l "$ADMIN_TRUST" 2>&1 || true
           sudo /usr/bin/plutil -p "$ADMIN_TRUST" 2>&1 | /usr/bin/head -40 || true
