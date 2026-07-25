@@ -612,8 +612,16 @@ extension MacVMEngine {
         await captureGuestMDMState(target: target, recorder: recorder, label: "profile-installed")
         step("drove System Settings enrollment approval")
 
-        // Wait for the device's post-TokenUpdate poll to drain the queue (no APNs).
-        let drained = await waitForDrain(controller: controller, timeout: approvalTimeout)
+        // Drain the queue. There is no APNs in this environment, so NOTHING will tell the device to
+        // fetch commands unless we ask it to: a live run reached `Authenticate` (signed, over pinned
+        // TLS, 200 OK) and then sat here for the full five minutes with both InstallProfile commands
+        // still queued, because `TokenUpdate` never followed and the device never polled `/server`.
+        // Mode B (`pushProfiles`) already nudges for exactly this reason; Mode A — the path that
+        // queues the policy profiles at enrollment time — never did, and waited passively instead.
+        let drained = await waitForDrain(
+            controller: controller, timeout: approvalTimeout,
+            nudge: { [weak self] in await self?.nudgeMDMCheckIn(target: target) ?? "" },
+            note: { recorder?.note($0) })
         guard drained else {
             let pending = await controller.queue.pendingCount
             recorder?.note("drain timed out with \(pending) command(s) still queued")
@@ -939,10 +947,31 @@ extension MacVMEngine {
     }
 
     /// Poll the queue until it drains or the deadline passes.
-    private func waitForDrain(controller: MDMServerController, timeout: TimeInterval) async -> Bool {
+    /// Poll the queue until it drains or the deadline passes, optionally **nudging** the guest to check
+    /// in on a cadence while it stays non-empty.
+    ///
+    /// The nudge is not an optimisation: with no APNs the device has nothing to tell it a command is
+    /// waiting, so a purely passive wait can only succeed if the device happens to poll on its own.
+    /// The first nudge fires immediately rather than after `nudgeEvery`, because by the time we get here
+    /// the device has already finished the check-in it was going to do unprompted.
+    private func waitForDrain(
+        controller: MDMServerController, timeout: TimeInterval,
+        nudge: (() async -> String)? = nil,
+        nudgeEvery: TimeInterval = MacVMEngine.drainNudgeSeconds,
+        note: ((String) -> Void)? = nil
+    ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        var nextNudge = Date()
+        var nudges = 0
         while Date() < deadline {
             if await controller.queue.isDrained { return true }
+            if let nudge, Date() >= nextNudge {
+                nextNudge = Date().addingTimeInterval(nudgeEvery)
+                nudges += 1
+                let pending = await controller.queue.pendingCount
+                let outcome = await nudge()
+                note?("drain nudge \(nudges) (\(pending) queued): \(outcome)")
+            }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
         return await controller.queue.isDrained
@@ -983,6 +1012,11 @@ extension MacVMEngine {
     /// guest exec per ~0.5 s for no benefit; a few seconds is well inside the time an install takes,
     /// and the `.installed` screen short-circuits the wait when the pixels suggest we are already done.
     static let completionPollSeconds: TimeInterval = 3
+
+    /// How often to nudge an enrolled-but-idle device into checking in while commands are still queued.
+    /// With no APNs, the nudge is the only thing that makes the device fetch them. Kept well above the
+    /// cost of `profiles renew` + a daemon kickstart so a slow check-in isn't cut off by the next nudge.
+    static let drainNudgeSeconds: TimeInterval = 25
 
     /// Whether to (re)act on a control that is still showing: at most `maxControlClicks` times, and
     /// never twice inside `reClickDelaySeconds`. Mutates the caller's counters.
@@ -1051,7 +1085,10 @@ extension MacVMEngine {
             + "OR process == \"profiles\" OR process == \"ManagedClient\" "
             + "OR process == \"System Settings\" OR process == \"ProfileHelper\" "
             + "OR process == \"ProfilesSettingsExt\" OR process == \"securityd\" "
-            + "OR process == \"trustd\""
+            // `apsd` owns the APNs registration whose token `TokenUpdate` carries. Without it in the
+            // predicate, "why did the device never send TokenUpdate?" is unanswerable from the capture —
+            // which is exactly where the first drain-timeout investigation ran out of evidence.
+            + "OR process == \"trustd\" OR process == \"apsd\""
         let command = """
             echo '── profiles status -type enrollment ──'
             /usr/bin/profiles status -type enrollment 2>&1 || true
