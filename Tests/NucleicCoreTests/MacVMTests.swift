@@ -1831,6 +1831,46 @@ import Testing
             in: [(text: "Nucleic MDM Enrollment", box: row)]) == .openEnrollmentProfile(row))
     }
 
+    /// The failure alert must be recognized, and must win over every other rule — it sits on top of
+    /// the Device Management pane, so the row underneath still matches. A live run showed this exact
+    /// alert while the loop kept working against the dead screen and then reported a generic timeout,
+    /// discarding the one frame that named the fault.
+    @Test func uamdmClassifierRecognizesTheInstallFailureAlert() {
+        let row = CGRect(x: 0.2, y: 0.4, width: 0.3, height: 0.05)
+        let alert: [(text: String, box: CGRect)] = [
+            (text: "System Settings", box: .zero),
+            (text: "Device Management", box: .zero),
+            (text: "Nucleic MDM Enrollment", box: row),  // still visible behind the alert
+            (text: "Profile installation failed.", box: .zero),
+            (text: "The certificate could not be verified", box: .zero),
+            (text: "(authentication error).", box: .zero),
+            (text: "OK", box: .zero),
+        ]
+        guard case .installFailed(let screen) = MacVMEngine.uamdmApprovalAction(in: alert) else {
+            Issue.record("an install-failure alert must classify as .installFailed")
+            return
+        }
+        // The recognized text is carried out so the error names what was on screen.
+        #expect(screen.localizedCaseInsensitiveContains("could not be verified"))
+
+        // Wording variants seen across macOS versions.
+        for line in ["Profile Installation Failed", "failed to install the profile"] {
+            let action = MacVMEngine.uamdmApprovalAction(in: [
+                (text: "Nucleic MDM Enrollment", box: row), (text: line, box: .zero),
+            ])
+            #expect(MacVMEngine.stateLabel(action) == "install-failed", "missed: \(line)")
+        }
+
+        // And it must not fire on the healthy screens, or every run would abort immediately.
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrollment", box: row),
+            (text: "Profile not installed. Double-click to review.", box: .zero),
+        ]) == .openEnrollmentProfile(row))
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrollment", box: row), (text: "3 settings", box: .zero),
+        ]) == .installed)
+    }
+
     /// Regression, from a live run that classified twenty consecutive frames as `.installed` while the
     /// row on them read "Profile not installed. Double-click to review" — so the loop never clicked it
     /// and the enrollment never started. The `.installed` hint had been matching the bare substring
