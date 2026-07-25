@@ -1316,6 +1316,18 @@ extension MacVMEngine {
                     acted = true
                     let point = Self.clickPoint(forNormalizedBox: box, in: frame)
                     recorder?.note("click Enroll/Install at (\(point.x), \(point.y))")
+                    // TWO clicks, for the same reason `.authenticate` below uses two: the review sheet
+                    // can come up without being key, and the first click on a non-key window is spent
+                    // activating it rather than pressing the button under it. A single click made this
+                    // step "work if lucky" — it landed once, then a later run sat on the sheet through
+                    // nine clicks over four minutes with the pointer on the right pixel (the Enroll box
+                    // was located correctly every frame; the press just never reached the button).
+                    // Both clicks target the same box, so the extra one cannot hit another control, and
+                    // if the first did press Enroll the sheet is gone before the second is sent.
+                    await surface.send(
+                        name: target.name,
+                        .click(x: point.x, y: point.y, button: .left, count: 1))
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
                     await surface.send(
                         name: target.name,
                         .click(x: point.x, y: point.y, button: .left, count: 1))
