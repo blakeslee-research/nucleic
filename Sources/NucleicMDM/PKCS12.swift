@@ -9,16 +9,45 @@ import _CryptoExtras
 /// serializer, so this is hand-rolled DER:
 ///
 ///   • **cert bag** — the device leaf, plaintext (a `certBag` inside a `data` SafeContents);
-///   • **shrouded key bag** — the RSA private key as an `EncryptedPrivateKeyInfo` using **PBES2**
-///     (PBKDF2-HMAC-SHA256 → AES-256-CBC), the modern scheme macOS 27 imports without the legacy
-///     3DES/PKCS#12-KDF path;
-///   • **MAC** — a `MacData` over the AuthenticatedSafe, HMAC-SHA-256 keyed by the **PKCS#12 v1 KDF**
-///     (RFC 7292 App. B, the one place the old KDF is unavoidable).
+///   • **shrouded key bag** — the RSA private key as an `EncryptedPrivateKeyInfo` using the RFC 7292
+///     v1 scheme **`pbeWithSHAAnd3-KeyTripleDES-CBC`** (PKCS#12 KDF/SHA-1 → 3DES-EDE-CBC);
+///   • **MAC** — a `MacData` over the AuthenticatedSafe, **HMAC-SHA-1** keyed by the same PKCS#12 v1
+///     KDF (RFC 7292 App. B.2, `id = 3`).
 ///
-/// The output is byte-verifiable on-host: `openssl pkcs12 -info -in x.p12 -passin pass:…` and
-/// `security import x.p12 -P …` both accept it (the P0 spike does exactly this).
+/// ## Why the obsolete algorithms are mandatory here
+///
+/// This encoder emitted modern crypto (PBES2 / PBKDF2-HMAC-SHA256 / AES-256-CBC, SHA-256 `MacData`)
+/// for eleven runs, and every enrollment failed with
+/// `ConfigProfilePluginDomain -323 "The certificate could not be verified (authentication error)."`
+///
+/// macOS's configuration-profile certificate plugin imports identities through **`SecItemImport`**,
+/// the legacy CDSA-backed API — `nm -u /usr/libexec/mdmclient` and `ManagedClient` list
+/// `_SecItemImport` and *not* `SecPKCS12Import`. Measured on macOS 27.0 against the exact bytes from a
+/// failing run:
+///
+/// | `MacData` | shrouded key bag        | `SecItemImport`                       | `SecPKCS12Import` |
+/// |-----------|-------------------------|---------------------------------------|-------------------|
+/// | SHA-256   | PBES2/AES-256 (old code)| `-25264` errSecPkcs12VerifyFailure    | ok                |
+/// | SHA-256   | PBE-SHA1-3DES           | `-25264` errSecPkcs12VerifyFailure    | —                 |
+/// | SHA-1     | PBES2/AES-256           | "Unknown format in import"            | ok                |
+/// | **SHA-1** | **PBE-SHA1-3DES**       | **ok — 1 identity**                   | ok                |
+/// | SHA-1     | *unencrypted* keyBag    | ok — 1 **certificate**, key dropped   | —                 |
+///
+/// So both must change together, and a plain (unencrypted) key bag is not an escape hatch: the
+/// importer silently drops the key and yields a bare certificate, which would leave the MDM payload's
+/// `IdentityCertificateUUID` resolving to no identity. The cert bag may stay plaintext.
+///
+/// Of the v1 PBE algorithms, 3DES is the only one a stock OpenSSL 3 can also read back — RC4 and RC2
+/// need the legacy provider, which would make our own interop test unrunnable. Hence `TripleDES`.
+///
+/// Nothing is lost by using a broken cipher: the import password ships in cleartext in the same
+/// `.mobileconfig` (`Password`), so this layer is a format requirement, not a security control.
+///
+/// The output is byte-verifiable on-host: `openssl pkcs12 -info -nodes` parses it and recovers the
+/// key, and `SecItemImport`/`SecPKCS12Import` both return an identity (`PKCS12Tests` asserts all three
+/// — the `SecItemImport` assertion is the gate whose absence let `-323` survive eleven runs).
 public enum PKCS12 {
-    // OIDs (RFC 7292 / RFC 8018 / NIST).
+    // OIDs (RFC 7292 / NIST).
     private enum OID {
         static let data = "1.2.840.113549.1.7.1"
         static let pkcs8ShroudedKeyBag = "1.2.840.113549.1.12.10.1.2"
@@ -26,11 +55,9 @@ public enum PKCS12 {
         static let x509Certificate = "1.2.840.113549.1.9.22.1"
         static let localKeyID = "1.2.840.113549.1.9.21"
         static let friendlyName = "1.2.840.113549.1.9.20"
-        static let pbes2 = "1.2.840.113549.1.5.13"
-        static let pbkdf2 = "1.2.840.113549.1.5.12"
-        static let hmacWithSHA256 = "1.2.840.113549.2.9"
-        static let aes256CBC = "2.16.840.1.101.3.4.1.42"
-        static let sha256 = "2.16.840.1.101.3.4.2.1"
+        /// RFC 7292 App. C: PKCS#12 KDF/SHA-1 → 24-byte 3DES key (`id = 1`) + 8-byte IV (`id = 2`).
+        static let pbeWithSHAAnd3KeyTripleDESCBC = "1.2.840.113549.1.12.1.3"
+        static let sha1 = "1.3.14.3.2.26"
     }
 
     public enum PKCS12Error: Error, CustomStringConvertible {
@@ -45,7 +72,8 @@ public enum PKCS12 {
     ///   - privateKey: its RSA private key (PKCS#8 DER is shrouded).
     ///   - password: the import password (also placed in the profile's `Password` key).
     ///   - iterations: KDF/MAC iteration count.
-    ///   - randomBytes: injectable RNG for salts/IV (tests pass a deterministic source).
+    ///   - randomBytes: injectable RNG for the two salts (tests pass a deterministic source). The
+    ///     cipher IV is *derived* from the key-bag salt, not random — that is what the v1 PBE spec says.
     public static func export(
         certificate: Certificate,
         privateKey: _RSA.Signing.PrivateKey,
@@ -69,11 +97,11 @@ public enum PKCS12 {
         let certSafeContents = DERBuilder.sequence([certBag])
         let certContentInfo = dataContentInfo(certSafeContents)
 
-        // --- shrouded key bag (PBES2) ---
+        // --- shrouded key bag (RFC 7292 v1 PBE: 3DES) ---
         // The shrouded bag wraps a PKCS#8 PrivateKeyInfo (swift-crypto's plain `derRepresentation`
         // and PEM are PKCS#1, so use the explicit PKCS#8 accessor).
         let pkcs8 = Array(privateKey.pkcs8DERRepresentation)
-        let epki = try encryptPKCS8(
+        let epki = try shroudPKCS8(
             pkcs8, password: password, iterations: iterations, randomBytes: randomBytes)
         let keyBag = safeBag(
             bagID: OID.pkcs8ShroudedKeyBag, bagValue: epki, localKeyID: localKeyID,
@@ -85,14 +113,18 @@ public enum PKCS12 {
         let authSafe = DERBuilder.sequence([certContentInfo, keyContentInfo])
 
         // --- MacData over the AuthenticatedSafe bytes ---
+        // HMAC-SHA-1, not SHA-256: `SecItemImport` verifies the MAC first and rejects a SHA-256 one
+        // with errSecPkcs12VerifyFailure (-25264), which the profile plugin reports as -323. The input
+        // is the complete AuthenticatedSafe TLV — i.e. the contents of the OCTET STRING that
+        // `dataContentInfo` wraps below (RFC 7292 §4), verified byte-for-byte against openssl.
         let macSalt = randomBytes(8)
-        let macKey = pkcs12KDFSHA256(
-            password: password, salt: macSalt, id: 3, iterations: iterations, keyLength: 32)
+        let macKey = pkcs12KDF(
+            password: password, salt: macSalt, id: 3, iterations: iterations, keyLength: 20)
         let mac = Array(
-            HMAC<SHA256>.authenticationCode(
+            HMAC<Insecure.SHA1>.authenticationCode(
                 for: authSafe, using: SymmetricKey(data: macKey)))
         let digestInfo = DERBuilder.sequence([
-            DERBuilder.sequence([DERBuilder.oid(OID.sha256), DERBuilder.null()]),
+            DERBuilder.sequence([DERBuilder.oid(OID.sha1), DERBuilder.null()]),
             DERBuilder.octetString(mac),
         ])
         let macData = DERBuilder.sequence([
@@ -138,39 +170,36 @@ public enum PKCS12 {
         ])
     }
 
-    /// Encrypt PKCS#8 bytes into an `EncryptedPrivateKeyInfo` using PBES2 (PBKDF2-HMAC-SHA256 +
-    /// AES-256-CBC).
-    private static func encryptPKCS8(
+    /// Shroud PKCS#8 bytes into an `EncryptedPrivateKeyInfo` using the RFC 7292 v1 scheme
+    /// `pbeWithSHAAnd3-KeyTripleDES-CBC`: the PKCS#12 KDF (SHA-1) derives the 24-byte 3DES key with
+    /// `id = 1` and the 8-byte CBC IV with `id = 2` from the *same* salt and iteration count.
+    ///
+    /// Not PBES2 — see the type's doc comment: `SecItemImport` answers a PBES2/AES-256 key bag with
+    /// "Unknown format in import" (measured; other PBES2 ciphers were not tried, since the v1 scheme
+    /// is what the importer documents support for).
+    private static func shroudPKCS8(
         _ pkcs8: [UInt8], password: String, iterations: Int, randomBytes: (Int) -> [UInt8]
     ) throws -> [UInt8] {
-        let salt = randomBytes(16)
-        let iv = randomBytes(16)
-        let derived: SymmetricKey
+        // 8 bytes is what openssl and Apple's own exporter emit for a v1 PBE salt.
+        let salt = randomBytes(8)
+        let key = pkcs12KDF(
+            password: password, salt: salt, id: 1, iterations: iterations, keyLength: 24)
+        let iv = pkcs12KDF(
+            password: password, salt: salt, id: 2, iterations: iterations, keyLength: 8)
+        let ciphertext: [UInt8]
         do {
-            // PKCS#12 conventionally uses a modest iteration count (openssl's default is 2048); the
-            // unchecked entry point lets us pick it (the checked one floors at 210k).
-            derived = try KDF.Insecure.PBKDF2.deriveKey(
-                from: Array(password.utf8), salt: salt, using: .sha256,
-                outputByteCount: 32, unsafeUncheckedRounds: iterations)
-        } catch { throw PKCS12Error.crypto("PBKDF2: \(error)") }
-        let ciphertext: Data
-        do {
-            ciphertext = try AES._CBC.encrypt(
-                pkcs8, using: derived, iv: try AES._CBC.IV(ivBytes: iv))
-        } catch { throw PKCS12Error.crypto("AES-CBC: \(error)") }
+            ciphertext = try TripleDES.encryptCBC(pkcs8, key: key, iv: iv)
+        } catch { throw PKCS12Error.crypto("3DES-CBC: \(error)") }
 
-        // PBKDF2-params ::= SEQUENCE { salt OCTET STRING, iterationCount INTEGER, prf }
-        let prf = DERBuilder.sequence([DERBuilder.oid(OID.hmacWithSHA256), DERBuilder.null()])
-        let pbkdf2Params = DERBuilder.sequence([
-            DERBuilder.octetString(salt), DERBuilder.integer(iterations), prf,
+        // pkcs-12PbeParams ::= SEQUENCE { salt OCTET STRING, iterations INTEGER }
+        let pbeParams = DERBuilder.sequence([
+            DERBuilder.octetString(salt), DERBuilder.integer(iterations),
         ])
-        let keyDerivationFunc = DERBuilder.sequence([DERBuilder.oid(OID.pbkdf2), pbkdf2Params])
-        // encryptionScheme AES-256-CBC { OID, IV OCTET STRING }
-        let encScheme = DERBuilder.sequence([DERBuilder.oid(OID.aes256CBC), DERBuilder.octetString(iv)])
-        let pbes2Params = DERBuilder.sequence([keyDerivationFunc, encScheme])
-        let algID = DERBuilder.sequence([DERBuilder.oid(OID.pbes2), pbes2Params])
+        let algID = DERBuilder.sequence([
+            DERBuilder.oid(OID.pbeWithSHAAnd3KeyTripleDESCBC), pbeParams,
+        ])
         // EncryptedPrivateKeyInfo ::= SEQUENCE { algID, encryptedData OCTET STRING }
-        return DERBuilder.sequence([algID, DERBuilder.octetString(Array(ciphertext))])
+        return DERBuilder.sequence([algID, DERBuilder.octetString(ciphertext)])
     }
 
     /// A BMPString (UTF-16BE) TLV — PKCS#12 friendly names use tag 0x1E.
@@ -186,14 +215,20 @@ public enum PKCS12 {
         }
     }
 
-    // MARK: - PKCS#12 v1 KDF (RFC 7292 Appendix B.2) for the MAC key
+    // MARK: - PKCS#12 v1 KDF (RFC 7292 Appendix B.2)
 
-    /// Derive `keyLength` bytes per the PKCS#12 KDF with SHA-256 (u=32, v=64). `id` = 3 for MAC key.
-    /// The password is the BMPString encoding **including** the trailing 0x0000 terminator.
-    static func pkcs12KDFSHA256(
+    /// Derive `keyLength` bytes per the PKCS#12 KDF with **SHA-1** (u=20, v=64) — the only hash the
+    /// v1 PBE algorithms and `SecItemImport` accept. `id` selects the purpose: 1 = cipher key,
+    /// 2 = cipher IV, 3 = MAC key. The password is the BMPString encoding **including** the trailing
+    /// 0x0000 terminator.
+    ///
+    /// Verified against openssl: for a `pbeWithSHAAnd3-KeyTripleDES-CBC` bag written by
+    /// `openssl pkcs12 -export -legacy`, `id = 1`/`id = 2` reproduce the key and IV that decrypt it,
+    /// and `id = 3` reproduces its stored `MacData` HMAC exactly.
+    static func pkcs12KDF(
         password: String, salt: [UInt8], id: UInt8, iterations: Int, keyLength: Int
     ) -> [UInt8] {
-        let u = 32, v = 64
+        let u = 20, v = 64  // SHA-1 digest and block sizes
         // BMP password with a two-byte null terminator.
         var pwd: [UInt8] = []
         for scalar in password.unicodeScalars {
@@ -210,8 +245,8 @@ public enum PKCS12 {
         var result: [UInt8] = []
         let blocks = (keyLength + u - 1) / u
         for _ in 0..<blocks {
-            var A = Array(SHA256.hash(data: D + I))
-            for _ in 1..<max(iterations, 1) { A = Array(SHA256.hash(data: A)) }
+            var A = Array(Insecure.SHA1.hash(data: D + I))
+            for _ in 1..<max(iterations, 1) { A = Array(Insecure.SHA1.hash(data: A)) }
             result.append(contentsOf: A)
 
             // B = A expanded to v bytes.

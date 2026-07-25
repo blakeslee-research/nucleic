@@ -1,8 +1,9 @@
 import Foundation
 import SwiftASN1
 
-/// A tiny DER assembly helper over `DER.Serializer`, used to hand-build the PKCS#12 (RFC 7292) and
-/// PBES2 (RFC 8018) structures swift-certificates does not provide. Each function returns a complete
+/// A tiny DER assembly helper over `DER.Serializer`, used to hand-build the PKCS#12 (RFC 7292)
+/// structures — bags, attributes and the v1 PBE `AlgorithmIdentifier` — that swift-certificates does
+/// not provide. Each function returns a complete
 /// TLV byte array so callers compose structures by nesting raw children — the one shape
 /// `DER.Serializer` + `serializeRawBytes` makes clean.
 enum DERBuilder {

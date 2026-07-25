@@ -6,13 +6,21 @@ golden-base build complete unattended. The design and the current specification 
 what was tried, what each live run revealed, what was fixed, and — deliberately called out — what was
 tried and turned out to be **wrong**.
 
-**Status at last entry:** **the local CA is finished.** All five routes to trusting a self-issued root
-on macOS 27 have been tried and closed by live evidence (see the table under run 18): both profile
-deliveries, the authorization-database relaxation, `add-trusted-cert`, and a hand-written admin trust
-domain — the last ignored even across a full reboot. Everything *else* in the pipeline is now proven
-healthy: boot 1 completes, the `mdm.nucleic.internal` pin resolves, the guest reaches the server, and
-the server answers a `--insecure` probe with a correct 400. The single remaining fault is that the
-guest will not trust our CA, and the remaining fix is a certificate from a CA it already trusts.
+**Status at last entry:** **`-323` was never a CA-trust problem.** Run 22 traced it to our own
+PKCS#12: macOS's configuration-profile certificate plugin imports identities through `SecItemImport`
+(legacy CDSA — `nm -u /usr/libexec/mdmclient` lists `_SecItemImport`, not `SecPKCS12Import`), and that
+importer accepts only the RFC 7292 v1 algorithms. `PKCS12.swift` was emitting PBES2/AES-256 with a
+SHA-256 MAC, so the identity payload failed to parse and the plugin reported the generic certificate
+error. It is fixed (`pbeWithSHAAnd3-KeyTripleDES-CBC` + SHA-1 MAC) and gated by tests.
+
+The five closed CA-trust routes under run 18 remain factually correct and worth keeping, but the
+conclusion drawn from them — "the remaining fix is a certificate from a CA it already trusts" — was
+**wrong**, and it cost several runs plus a planned ACME/public-CA detour. Certificate *pinning*
+(`ServerURLPinningCertificateUUIDs`) is Apple's documented mechanism for exactly this situation and
+never needed the system trust store. Everything else in the pipeline is proven healthy: boot 1
+completes, the `mdm.nucleic.internal` pin resolves, the guest reaches the server, the GUI automation
+drives the enrollment sheet and the admin password lands. **Pinning and the no-APNs `TokenUpdate`
+drain are still unexercised** — nothing has yet reached a check-in — so those are the next unknowns.
 
 ---
 
@@ -61,7 +69,9 @@ rather than evidence, and the live guest contradicted them. Those are the revers
 | 17 | `Admin.plist` written correctly, still `CSSMERR_TP_NOT_TRUSTED` | Either trustd only reads trust settings at start-up (stale verdict), or the path is legacy on macOS 27 | Report `CAFILE` separately from `CA`; let boot 2's pre-flight decide |
 | 18 | Pre-flight `ssl=0 cms=1 tls=0` on a **fresh boot** | The path is legacy: macOS 27 ignores a hand-written `Admin.plist` even across a reboot. Local-CA trust is exhausted | Stop needing system trust — pin the CA in the profile |
 | 19 | Row never clicked; manual install → "certificate could not be verified" | Two: the `.installed` hint matched " setting" inside **"System Settings"**; and the profile's own CMS signature chains to an untrusted CA (no connection was ever made, so not TLS) | Whole-line subtitle match + "not installed" veto; stage the profile **unsigned** |
-| 20 | `PREFLIGHT cms=0` — never reached the install | Self-inflicted: run 19 unsigned the profile but the gate still required `security cms -D`, which cannot decode a plain plist | Accept plist **or** cms; pin the coupling with a `plutil -lint` test; hold the guest on failure by default (current) |
+| 20 | `PREFLIGHT cms=0` — never reached the install | Self-inflicted: run 19 unsigned the profile but the gate still required `security cms -D`, which cannot decode a plain plist | Accept plist **or** cms; pin the coupling with a `plutil -lint` test; hold the guest on failure by default |
+| 21 | GUI fully worked, then `ConfigProfilePluginDomain -323` with **no connection ever made** | Not yet known — but proven to be payload validation, so not TLS, not pinning, not the CMS signature (the profile was unsigned and failed identically) | Capture `log show --info --debug`; classify `.installFailed` first; preserve staged artifacts |
+| 22 | (no new run — run 21's artifacts + host experiments) | **Our PKCS#12.** The profile plugin imports via legacy `SecItemImport`, which rejects a SHA-256 `MacData` (`-25264`) and a PBES2 key bag; only `SecPKCS12Import` — the one API we had ever tested against — accepts them | Emit `pbeWithSHAAnd3-KeyTripleDES-CBC` + SHA-1 MAC; assert **both** importers in tests; probe the identity in the pre-flight; widen the log predicate (current) |
 
 Run numbers are approximate to the screenshots shared; the reversals (#9, #10, and the profile-root
 attempt) are the important cautionary entries.
@@ -634,29 +644,96 @@ the existing base — minutes, not the ~15 a rebuild costs — and it is reachab
 **Settings ▸ Virtual Machines ▸ ⋯ ▸ Re-run MDM enrollment pass**. Boot 1 already succeeds, so the base
 satisfies its preconditions.
 
+### Run 22 — the answer: our PKCS#12 used algorithms Apple's profile importer cannot read
+
+No new guest run. Run 21's own artifacts (`run-enroll-a68d06cb`) plus host-side experiments were
+enough, because the question "*which* payload?" turned out to be answerable without another boot.
+
+**What run 21's evidence already ruled in.** The GUI worked (`password landed in field=true`), macOS
+authenticated the admin, then rejected the profile 1.0 s later at 21:49:18.996 — and
+`mdm-server-debug.log` shows *no* connection between the pre-flight probe at 21:48:15 and the
+post-failure probe at 21:49:34. So the rejection is payload validation, before any network contact.
+That excludes the check-in TLS, pinning, and the CA's trust status in one stroke.
+
+**The mechanism.** macOS's configuration-profile certificate plugin does not use the modern importer:
+
+```
+nm -u /usr/libexec/mdmclient                          → _SecItemImport
+nm -u .../ManagedClient.app/Contents/MacOS/ManagedClient → _SecItemImport
+```
+
+`SecItemImport` is the legacy CDSA-backed API. (Apple DTS, forum thread 810723: *"In macOS 15 we
+updated the system to work with modern PKCS#12 crypto algorithms"* — that landed in `SecPKCS12Import`;
+of the older path, *"it tends to use CDSA code paths, which means it misses out on a lot of the new
+stuff."*) Measured on macOS 27.0 against the exact bytes staged by run 21:
+
+| `MacData` | shrouded key bag         | `SecItemImport`                      | `SecPKCS12Import` |
+|-----------|--------------------------|--------------------------------------|-------------------|
+| SHA-256   | PBES2/AES-256 (**ours**) | **`-25264` errSecPkcs12VerifyFailure** | ok              |
+| SHA-256   | PBE-SHA1-3DES            | `-25264` errSecPkcs12VerifyFailure   | —                 |
+| SHA-1     | PBES2/AES-256            | "Unknown format in import"           | ok                |
+| **SHA-1** | **PBE-SHA1-3DES**        | **ok — 1 identity**                  | ok                |
+| SHA-1     | *unencrypted* key bag    | ok — 1 **certificate**, key dropped  | —                 |
+
+Independent corroboration: trailofbits/algo#14483 reports this exact `-323` string on a root-CA +
+PKCS#12 profile with `CSSM Exception: -25264 MAC verification failed during PKCS12 import` in the same
+log; their fix was adding `-legacy` to `openssl pkcs12`.
+
+**Why eleven runs missed it.** The only Apple API this codebase ever pointed at `PKCS12.export` output
+was `SecPKCS12Import`, in `MDMTLSIdentity.serverIdentity()` — for the *server TLS* identity, not the
+device one. It accepts modern crypto, so `mdm-server-debug.log` line #11,
+`sec_identity_t created (PKCS#12 round-trip through SecPKCS12Import ok)`, was a genuine green light
+for the wrong importer. The device p12 was never parsed by any Apple API host-side, and the pre-flight
+had no identity probe at all. Compounding it, the guest-state log predicate named `System Settings` but
+not `ProfilesSettingsExt`/`ProfileHelper`/`securityd`/`trustd`, so the CSSM line that names the cause
+was filtered out — the `-323` line survived only because ProfilesSettingsExt happens to log under the
+ManagedClient subsystem.
+
+**Fixed.**
+
+- `PKCS12.swift`: shrouded key bag → `pbeWithSHAAnd3-KeyTripleDES-CBC` (PKCS#12 KDF/SHA-1, `id=1` key /
+  `id=2` IV), `MacData` → HMAC-SHA-1 (`id=3`). Cert bag stays plaintext — measured as sufficient. An
+  unencrypted key bag is *not* an escape hatch: the importer drops the key and yields a bare
+  certificate, which would leave `IdentityCertificateUUID` resolving to no identity.
+- New `TripleDES.swift`: swift-crypto ships no 3DES. Of the v1 PBE algorithms only 3DES can also be
+  read back by a stock OpenSSL 3 (RC4/RC2 need the legacy provider), which is what keeps our own
+  interop test runnable. Pinned by the two FIPS 46-3 known-answer vectors.
+- `PKCS12Tests`: KDF known answers cross-checked against openssl's own `MacData` and key/IV; the wire
+  OIDs asserted directly (and PBES2/SHA-256 asserted *absent*); `openssl pkcs12 -info -nodes` must
+  recover the private key; and — the gate whose absence caused all of this — **both** Apple importers
+  must return a full identity.
+- `preflightEnrollment`: extracts the staged payload with `plutil` and runs it through
+  `security import` into a throwaway keychain, reporting `identity=ok|certonly|fail|skip`. `fail` and
+  `certonly` are **gates**: they turn a five-minute GUI failure ending in an opaque alert into an
+  instant, named one. `skip` (unextractable, e.g. a CMS-signed profile) stays advisory.
+- The guest-state log predicate gained `ProfileHelper`, `ProfilesSettingsExt`, `securityd`, `trustd`.
+
+**Not yet verified end to end.** The `profiles install` bisection on a live macOS 27 guest could not be
+run — the base image was mid-reprovision — so the proof is at the importer level (through the exact
+symbol `mdmclient` links) rather than through the plugin itself. The next real run is the test.
+
 ## Open questions for the next run
 
 - ~~Does trustd honour a hand-written `Admin.plist` after a reboot?~~ **Answered by run 18: no.**
 - ~~Does `add-trusted-cert` succeed as root without the relaxation?~~ **Answered by run 16: no — it
   hangs on its authorization sheet.** The command is removed and test-guarded against return.
-- **Which payload's certificate does macOS refuse to verify?** The single open question. The verbose
-  ManagedClient capture should name it. The candidates, and what each would imply:
-  - the **`com.apple.security.pkcs12` identity** — installing a pre-baked identity whose chain ends at
-    an untrusted anchor. If so, the documented alternative is a `com.apple.security.scep` payload plus
-    a `/scep` endpoint, which is how real MDMs issue an identity from a private CA (deferred at
-    `docs/MACOS_VM_MDM.md` §"Identity mechanism" precisely because it is ~2000 lines of ASN.1).
-  - the **`com.apple.security.root` payload** — macOS refusing to install a root from a profile in
-    this context at all.
-  - the **`com.apple.mdm` payload** validating `IdentityCertificateUUID` against a trusted anchor.
-
-  Do not guess between these. The log will say.
+- ~~**Which payload's certificate does macOS refuse to verify?**~~ **Answered by run 22: the
+  `com.apple.security.pkcs12` identity** — but for none of the three reasons listed here. It was not a
+  chain-trust question at all: `SecItemImport` could not *parse* the blob, because the `MacData` was
+  SHA-256 and the key bag was PBES2. Note that all three candidates presupposed a trust failure, which
+  is why enumerating them did not help; what finally settled it was asking which *API* does the import
+  (`nm -u`) and then running the real bytes through it. `com.apple.security.scep` remains deferred and
+  is **not** needed — the pre-baked identity is fine once it is encoded in a format Apple can read.
 - Pinning is still unexercised — nothing has reached a check-in — so it remains neither proven nor
   disproven.
 - If pinning does not work, the fallback is a publicly trusted certificate for a real name (ACME
   through `cloud/nucleic-edge`) — but note `.internal` could not be used for that, since no public CA
   issues for a private-use TLD, so the MDM name would have to move to a real zone.
-- ~~Does the profile's own CMS signature matter?~~ **Answered by run 19: yes, and it was fatal.** The
-  profile is now unsigned. Watch for it installing after a "Not Signed" warning rather than failing.
+- ~~Does the profile's own CMS signature matter?~~ **No.** Run 19 concluded "yes, and it was fatal";
+  run 21 refuted that (the profile was unsigned and failed identically, `profile=plist`), and run 22
+  found the real cause. Unsigned is the ordinary case: macOS flags "Not Signed" and installs. Apple
+  documents signing as optional and even permits a self-signed signer, so this line of inquiry is
+  closed — it was a wrong inference kept as an answer for two runs.
 - With trust established, does the enrollment profile install in **one** approval (no CA phase)?
 - With the pointer-settle fix, does `landed=true` hold consistently for the profile-install password
   sheet?
