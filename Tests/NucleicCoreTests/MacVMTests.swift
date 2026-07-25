@@ -1801,26 +1801,21 @@ import Testing
     /// re-clicked its row, exhausted the click budget, and then idled to its deadline.
     @Test func uamdmClassifierReadsTheMacOS27InstalledRow() {
         let row = CGRect(x: 0.2, y: 0.4, width: 0.3, height: 0.05)
-        #expect(MacVMEngine.uamdmApprovalAction(
-            in: [
-                (text: "Nucleic MDM Root CA", box: row),
-                (text: "1 setting", box: .zero),
-            ],
-            profile: .root) == .installed)
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Nucleic MDM Enrollment", box: row),
+            (text: "1 setting", box: .zero),
+        ]) == .installed)
         // Plural, and with the surrounding pane chrome the real screen carries.
-        #expect(MacVMEngine.uamdmApprovalAction(
-            in: [
-                (text: "Device Management", box: .zero),
-                (text: "Work or School Account", box: .zero),
-                (text: "Nucleic MDM Enrollment", box: row),
-                (text: "3 settings", box: .zero),
-            ],
-            profile: .enrollment) == .installed)
+        #expect(MacVMEngine.uamdmApprovalAction(in: [
+            (text: "Device Management", box: .zero),
+            (text: "Work or School Account", box: .zero),
+            (text: "Nucleic MDM Enrollment", box: row),
+            (text: "3 settings", box: .zero),
+        ]) == .installed)
         // A row with no settings subtitle is still just a row to open — the hint must not fire on the
         // pending/downloaded state, which is the one the loop genuinely has to click.
         #expect(MacVMEngine.uamdmApprovalAction(
-            in: [(text: "Nucleic MDM Root CA", box: row)],
-            profile: .root) == .openEnrollmentProfile(row))
+            in: [(text: "Nucleic MDM Enrollment", box: row)]) == .openEnrollmentProfile(row))
     }
 
     @Test func uamdmPasswordFieldIsClickedAtItsBoxCenter() {

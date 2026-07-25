@@ -22,11 +22,11 @@
 #      (how the engine runs commands) can see node/npm/python/xcodebuild. .zprofile/.zshrc are NOT
 #      sourced by those shells; /etc/zshenv always is.
 #   6. Warms the iOS simulator.
-#   7. COMPUTER USE (GUI automation): installs cliclick at /usr/local/bin, enables auto-login for the
-#      agent (so a headless boot has an Aqua session), pre-grants Screen Recording + Accessibility
-#      in the SYSTEM TCC.db so screencapture/cliclick work unattended (needs SIP off — see Phase 7),
-#      and installs the NATIVE IN-GUEST AGENT (NucleicVMAgent.app + its LaunchAgent + TCC grants)
-#      when the app is staged alongside this script — see docs/MACOS_VM_NATIVE_AGENT.md.
+#   7. COMPUTER USE: installs cliclick at /usr/local/bin and enables auto-login for the agent (so a
+#      headless boot has an Aqua session), and installs the NATIVE IN-GUEST AGENT (NucleicVMAgent.app
+#      + its LaunchAgent) when the app is staged alongside this script — see
+#      docs/MACOS_VM_NATIVE_AGENT.md. It grants NO TCC: the default computer-use path is host-side
+#      virtual IO (framebuffer + virtual HID), which needs nothing from the guest, and SIP stays on.
 #   8. Shuts the guest DOWN cleanly so the base can be cloned.
 #
 # Run it as the `agent` user (it will `sudo` for the system-level bits). It's idempotent — safe to
@@ -507,91 +507,24 @@ else
   fi
 fi
 
-# ── 7c: pre-grant TCC (Screen Recording + Accessibility) ──────────────────────────────────────────
-# This is the hard part, and we're honest about it. The two grants we need:
+# ── 7c: TCC for the in-guest computer-use fallbacks — NOT DONE HERE ───────────────────────────────
+# Nothing is granted in this phase, and nothing needs to be for ordinary computer use.
 #
-#   • kTCCServiceScreenCapture  for /usr/sbin/screencapture   (so `screencapture -x` isn't black)
-#   • kTCCServiceAccessibility  for /usr/local/bin/cliclick   (so cliclick can post events)
+# The DEFAULT computer-use path is host-side virtual IO (docs/MACOS_VM.md §12.2): the host captures
+# the guest's framebuffer from its VZVirtualMachineView and injects synthesized NSEvents into the
+# guest's virtual HID. That is ordinary virtual hardware, so the guest grants NOTHING — no TCC, no
+# SIP. Screen Recording and Accessibility matter only to the LEGACY in-guest fallbacks
+# (`screencapture`/`cliclick`, §12.4) and to the OPTIONAL semantic AX agent (§12.5).
 #
-# Both live in the SYSTEM TCC db at /Library/Application Support/com.apple.TCC/TCC.db (NOT the per-user
-# ~/Library one — Screen Recording & Accessibility are system-scoped).
+# This phase used to detect SIP and, when it was off, sqlite3-INSERT those grants into the system
+# TCC.db. That branch never executed: SIP is a hard invariant of this base and `csrutil disable` was
+# only ever reachable from a recoveryOS window that no longer exists. It is removed rather than left
+# as a dead conditional that reads like a supported option.
 #
-# HONEST REALITY about unattended granting:
-#   • `tccutil` CANNOT grant — it only RESETs. There is no supported CLI to *add* a TCC grant.
-#   • PPPC/MDM profiles can pre-approve Accessibility, but can NEVER silently grant Screen Recording
-#     (Apple deliberately forces a manual user click for kTCCServiceScreenCapture — a PPPC payload for
-#     it only PRE-CONFIGURES the toggle, it does not turn it on).
-#   • The ONLY unattended path is: SIP DISABLED in the guest, then a direct sqlite3 INSERT into the
-#     system TCC.db. SIP protects that db from writes; with SIP on, the INSERT is denied.
-#
-# And `csrutil disable` is a ONE-TIME MANUAL step: it must run from recoveryOS, which has NO SSH and
-# no scripting hook — a human boots the BASE VM into recoveryOS once and runs `csrutil disable`. So
-# below we DETECT whether SIP is off; if it's on we print exactly what to do and SKIP gracefully
-# (never failing the whole provisioner over it).
-echo "  ▸ [7c] Pre-granting TCC (Screen Recording + Accessibility) in the system TCC.db …"
-
-SIP_OFF=0
-if csrutil status 2>/dev/null | grep -qiE 'disabled|System Integrity Protection status: disabled'; then
-  SIP_OFF=1
-fi
-
-if [ "$SIP_OFF" -ne 1 ]; then
-  echo "    ⚠ SIP is ENABLED — cannot write the system TCC.db, so computer-use TCC grants are SKIPPED."
-  echo "      This is a ONE-TIME MANUAL step (recoveryOS has no SSH, so it can't be scripted):"
-  echo "        1. Fully shut down this guest."
-  echo "        2. Boot the BASE VM into recoveryOS (hold the power button / Options at boot in the"
-  echo "           VZ window), open Terminal, and run:   csrutil disable"
-  echo "        3. Reboot back into macOS and RE-RUN this provisioner — it will then grant TCC here."
-  echo "      (Screen Recording in particular has NO other unattended grant path — PPPC/MDM can't do"
-  echo "       it, and tccutil can only reset, never add.)" >&2
-else
-  echo "    ✓ SIP is disabled — writing TCC grants directly into the system TCC.db."
-
-  TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
-
-  # grant_tcc <service> <abs-binary-path>: build the binary's code-signing designated requirement,
-  # compile it to a csreq blob, and INSERT (or REPLACE) a fully NAMED-COLUMN row allowing that
-  # service for that client path. We ALWAYS name columns because macOS keeps adding columns to
-  # `access` across releases (26 added several) — a positional INSERT breaks on the next OS. The
-  # csreq is OS-build-specific, so it's (re)generated here per build rather than hardcoded.
-  #
-  #   client_type = 1  → the client is identified by ABSOLUTE PATH (0 would be a bundle id)
-  #   auth_value  = 2  → ALLOWED (0 denied, 1 unknown, 2 allowed, 3 limited)
-  #   auth_reason = 4  → system set / MDM-style (a plausible provenance for a pre-grant)
-  #   auth_version= 1  → current row schema version
-  #   flags       = 0
-  grant_tcc() {  # $1=service  $2=abs-binary-path
-    local req hexreq
-    # Extract the designated requirement; on some platform binaries this yields nothing usable.
-    req=$(codesign -d -r- "$2" 2>&1 | sed -n 's/^designated => //p' || true)
-    if [ -n "$req" ] && echo "$req" | csreq -r- -b /tmp/csreq.bin 2>/dev/null; then
-      hexreq="X'$(xxd -p /tmp/csreq.bin | tr -d '\n')'"
-      echo "      • $1 ← $2  (with code requirement)"
-    else
-      # FALLBACK: /usr/sbin/screencapture is a platform binary whose `codesign -d -r-` can come back
-      # empty/unusable. A NULL csreq still allows by PATH on many builds — TCC matches client_type=1
-      # rows on the client path alone when csreq is NULL. Less strict, but it unblocks the grant.
-      hexreq="NULL"
-      echo "      • $1 ← $2  (csreq NULL fallback — no usable designated requirement)"
-    fi
-    sudo sqlite3 "$TCC_DB" \
-      "INSERT OR REPLACE INTO access
-       (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
-       VALUES('$1','$2',1,2,4,1,$hexreq,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));"
-  }
-
-  grant_tcc kTCCServiceScreenCapture /usr/sbin/screencapture
-  grant_tcc kTCCServiceAccessibility /usr/local/bin/cliclick
-
-  # Bounce tccd so it reloads the db and the fresh grants take effect without a reboot.
-  sudo killall tccd 2>/dev/null || true
-  rm -f /tmp/csreq.bin 2>/dev/null || true
-
-  echo "    ✓ TCC grants written. Current computer-use rows:"
-  sudo sqlite3 "$TCC_DB" \
-    "SELECT service,client,auth_value FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility');" \
-    2>/dev/null | sed 's/^/      /' || true
-fi
+# If the semantic AX agent is wanted later, the supported route under SIP-on is an MDM PPPC payload
+# granting kTCCServiceAccessibility (Apple permits that one; it can never silently grant Screen
+# Recording). That belongs with the other MDM policy profiles, not here.
+echo "  ▸ [7c] TCC pre-grants: skipped by design (host-side computer use needs none; SIP stays on)."
 
 # ── 7d: the NATIVE IN-GUEST AGENT (NucleicVMAgent.app + LaunchAgent + TCC) ────────────────────────
 # The preferred computer-use path (docs/MACOS_VM_NATIVE_AGENT.md): a small signed .app, run as a
@@ -663,77 +596,17 @@ PLIST
   sudo chmod 644 "$AGENT_LA_PLIST"
   echo "    ✓ LaunchAgent at $AGENT_LA_PLIST (Aqua session, RunAtLoad, KeepAlive)."
 
-  # TCC: the agent needs THREE grants (docs/MACOS_VM_NATIVE_AGENT.md §11), each a separate service
-  # row, keyed by BUNDLE ID (client_type=0) + the app's designated-requirement csreq blob:
-  #   • kTCCServiceAccessibility — AXUIElement observe/control (AXIsProcessTrusted)
-  #   • kTCCServicePostEvent     — CGEvent input synthesis (a DISTINCT row from Accessibility)
-  #   • kTCCServiceScreenCapture — ScreenCaptureKit
-  # Same SIP-off reality as 7c: with SIP on, the system TCC.db is not writable — skip gracefully.
-  if [ "$SIP_OFF" -ne 1 ]; then
-    echo "    ⚠ SIP is ENABLED — the agent's TCC grants are SKIPPED (see 7c for the one-time"
-    echo "      recoveryOS 'csrutil disable' step, then re-run this provisioner)." >&2
-  else
-    TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
-    AGENT_HEXREQ="NULL"
-    # `|| true`: an unsigned/odd bundle makes codesign exit nonzero, which under pipefail would
-    # abort the whole run; an empty AGENT_REQ already degrades gracefully to csreq NULL below.
-    AGENT_REQ=$(codesign -d -r- "$AGENT_APP_DEST" 2>&1 | sed -n 's/^designated => //p' || true)
-    if [ -n "$AGENT_REQ" ] && echo "$AGENT_REQ" | csreq -r- -b /tmp/csreq-vmagent.bin 2>/dev/null; then
-      AGENT_HEXREQ="X'$(xxd -p /tmp/csreq-vmagent.bin | tr -d '\n')'"
-    else
-      echo "      ⚠ no usable designated requirement (ad-hoc signed?) — writing csreq NULL rows."
-      echo "        NOTE an ad-hoc identity changes every rebuild; sign with a stable identity" >&2
-      echo "        (scripts/build-vm-agent.sh + NUCLEIC_VMAGENT_SIGN_IDENTITY) for durable grants." >&2
-    fi
-    for svc in kTCCServiceAccessibility kTCCServicePostEvent kTCCServiceScreenCapture; do
-      echo "      • $svc ← $AGENT_BUNDLE_ID"
-      sudo sqlite3 "$TCC_DB" \
-        "INSERT OR REPLACE INTO access
-         (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
-         VALUES('$svc','$AGENT_BUNDLE_ID',0,2,4,1,$AGENT_HEXREQ,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));"
-    done
-    # A FOURTH grant, in the AGENT USER's TCC.db — kTCCServiceSystemPolicyNetworkVolumes is a
-    # per-user service, not a system one. The virtiofs workspace share mounts as a NETWORK VOLUME,
-    # and the first exec'd child that touches it raises an INVISIBLE per-user consent prompt
-    # attributed to the agent (tccd: responsible_path=NucleicVMAgent.app). Nobody sees that dialog
-    # in headless use, so every share-touching `mac_vm_exec` blocked until the host's 30-minute
-    # timeout — the "exec never returns" hang (diagnosed 2026-07-23; clicking Allow on the VM
-    # screen un-wedged a live clone instantly). Pre-granting it here is what lets a fresh clone
-    # touch the repo share immediately. The db exists once the account has logged in (auto-login
-    # ran during this base build); a failed write degrades to a loud warning, not a broken base.
-    AGENT_HOME_DIR="$(dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-    AGENT_HOME_DIR="${AGENT_HOME_DIR:-/Users/$AGENT_USER}"
-    USER_TCC_DB="$AGENT_HOME_DIR/Library/Application Support/com.apple.TCC/TCC.db"
-    echo "      • kTCCServiceSystemPolicyNetworkVolumes ← $AGENT_BUNDLE_ID (user TCC.db)"
-    if sudo sqlite3 "$USER_TCC_DB" \
-      "INSERT OR REPLACE INTO access
-       (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
-       VALUES('kTCCServiceSystemPolicyNetworkVolumes','$AGENT_BUNDLE_ID',0,2,4,1,$AGENT_HEXREQ,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));" 2>/dev/null; then
-      :
-    else
-      echo "      ⚠ could not write the user-db network-volumes grant ($USER_TCC_DB) —" >&2
-      echo "        share-touching execs will BLOCK on an invisible consent prompt until it is" >&2
-      echo "        granted once by hand on the VM screen (System Settings → Privacy → Network Volumes)." >&2
-    fi
-    rm -f /tmp/csreq-vmagent.bin 2>/dev/null || true
-    # tccd must reload the db, and the agent must RESTART to pick the grants up (Screen Recording
-    # in particular is only read at process start).
-    sudo killall tccd 2>/dev/null || true
-    AGENT_UID="$(id -u "$AGENT_USER")"
-    sudo launchctl bootout "gui/$AGENT_UID/$AGENT_BUNDLE_ID" 2>/dev/null || true
-    sudo launchctl bootstrap "gui/$AGENT_UID" "$AGENT_LA_PLIST" 2>/dev/null || \
-      echo "      (LaunchAgent will start on next login/boot — no live Aqua session to bootstrap into.)"
-    echo "    ✓ agent TCC grants written; agent (re)started. Log: /tmp/nucleic-vmagent.log"
-  fi
+  # No TCC rows are written for the agent here, for the reason given in 7c: the system TCC.db is not
+  # writable with SIP on, and SIP stays on. The agent's vsock exec channel — which is what
+  # provisioning and `mac_vm_exec` actually use — needs no TCC at all. Its AX/screen-capture ops do,
+  # and they stay unavailable until an MDM PPPC payload grants Accessibility.
 fi
 
 echo ""
-echo "  ── Computer use needs ALL THREE of the above (cliclick + auto-login + TCC) ─────────────────"
-echo "  If screenshots come back BLACK or clicks NO-OP after this base is live, check, in the guest:"
-echo "    • SIP is disabled:            csrutil status"
-echo "    • TCC rows exist & allowed:   sudo sqlite3 \"/Library/Application Support/com.apple.TCC/TCC.db\" \\"
-echo "                                    \"SELECT service,client,auth_value FROM access;\""
+echo "  ── Computer use runs HOST-SIDE (framebuffer + virtual HID) and needs nothing from the guest ──"
+echo "  If the in-guest agent is unreachable after this base is live, check, in the guest:"
 echo "    • agent is auto-logged-in:    an Aqua/desktop session is active (not the login window)"
+echo "    • agent is running:           tail /tmp/nucleic-vmagent.log"
 echo "    • native agent alive (7d):    cat /tmp/nucleic-vmagent.log — should show 'starting on"
 echo "                                  vsock port 2035' and readiness true×3 (if the app was staged)"
 echo "  ──────────────────────────────────────────────────────────────────────────────────────────────"

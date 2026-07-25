@@ -421,9 +421,6 @@ public actor MacVMManager {
     public func baseImageOSVersion() async -> String? { nil }
     public func baseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }
     public func linuxBaseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }
-    public func baseBundleRootPath() async -> String? { nil }
-    public func beginBaseRecovery() async throws -> String { throw LinuxUnsupported() }
-    public func endBaseRecovery() async {}
     public func setSurfaceHost(_ host: any MacVMSurfaceHost) async {}
     public func setEvictionPolicy(_ ranker: @escaping @Sendable ([String]) async -> [String]) async {}
     public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {

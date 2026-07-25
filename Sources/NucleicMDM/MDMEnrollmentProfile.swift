@@ -33,69 +33,6 @@ public enum MDMEnrollmentProfile {
         }
     }
 
-    /// Payload UUIDs for the standalone root-CA profile.
-    public struct RootUUIDs: Sendable {
-        public var profile: UUID
-        public var root: UUID
-        public init(profile: UUID = UUID(), root: UUID = UUID()) {
-            self.profile = profile
-            self.root = root
-        }
-    }
-
-    /// The CA root delivered as its **own** configuration profile, installed through System Settings
-    /// *before* the enrollment profile (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md).
-    ///
-    /// This is the ordinary interactive way to trust an internal CA on macOS, and it replaces
-    /// `security add-trusted-cert` — whose SecurityAgent sheet is raised by a root CLI with no GUI app,
-    /// never becomes key, and could not be driven (five consecutive attempts typed into nothing). The
-    /// profile-install sheet, by contrast, belongs to System Settings and is already proven driveable.
-    ///
-    /// It also sidesteps the chicken-and-egg that sank the earlier attempt to carry the root *inside*
-    /// the enrollment profile: there, the root was still being installed while the very payloads that
-    /// depended on it were validated. As a separate, earlier install the root is fully in place and
-    /// trusted before the enrollment profile is even opened.
-    ///
-    /// Deliberately **unsigned**: signing it with the CA it delivers would be circular, since the guest
-    /// cannot verify that signature until this profile has been installed.
-    public static func makeRootProfile(
-        caCertificateDER: Data,
-        organization: String = "Nucleic",
-        uuids: RootUUIDs = RootUUIDs(),
-        profileIdentifier: String = "xyz.blakeslee.nucleic.mdm.ca"
-    ) throws -> Data {
-        let rootPayload: [String: Any] = [
-            "PayloadType": "com.apple.security.root",
-            "PayloadVersion": 1,
-            "PayloadIdentifier": "\(profileIdentifier).root",
-            "PayloadUUID": uuids.root.uuidString,
-            "PayloadDisplayName": "Nucleic MDM Root CA",
-            "PayloadCertificateFileName": "nucleic-mdm-ca.cer",
-            "PayloadContent": caCertificateDER,
-        ]
-        let profile: [String: Any] = [
-            "PayloadType": "Configuration",
-            "PayloadVersion": 1,
-            "PayloadIdentifier": profileIdentifier,
-            "PayloadUUID": uuids.profile.uuidString,
-            // The row text the computer-use surface looks for in Device Management.
-            "PayloadDisplayName": rootProfileDisplayName,
-            "PayloadDescription":
-                "Installs the local Nucleic MDM certificate authority so this guest trusts the "
-                + "Nucleic MDM server before enrolling.",
-            "PayloadOrganization": organization,
-            "PayloadScope": "System",
-            "PayloadRemovalDisallowed": false,
-            "PayloadContent": [rootPayload],
-        ]
-        return try MDMPlist.serialize(profile)
-    }
-
-    /// Display names as they appear in System Settings ▸ Device Management. The surface matches rows on
-    /// these, so they are part of the contract between the profile and the automation.
-    public static let rootProfileDisplayName = "Nucleic MDM Root CA"
-    public static let enrollmentProfileDisplayName = "Nucleic MDM Enrollment"
-
     /// Produce the enrollment profile as XML plist data.
     ///
     /// - Parameters:

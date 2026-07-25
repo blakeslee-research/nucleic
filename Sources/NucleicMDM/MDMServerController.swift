@@ -21,21 +21,15 @@ public struct MDMServerController: Sendable {
     public let queue: MDMCommandQueue
 
     /// Staged-artifact filenames (shared by the generator here and the enroll script).
+    ///
+    /// There is deliberately no standalone root-CA profile here. Installing one by hand cannot make
+    /// the guest trust the CA — a manually installed profile's root has not been auto-trusted for TLS
+    /// since macOS Ventura — so it was removed along with the flow that opened it. Trust is written to
+    /// the admin domain during the minimal-agent boot instead.
     public enum Artifact {
         public static let caCert = "nucleic-mdm-ca.cer"
-        /// The CA root as its own installable profile. **Not staged and not part of the enrollment
-        /// flow** — a manually installed profile's root has not been auto-trusted for TLS since macOS
-        /// Ventura, so this could never bootstrap the trust it was introduced to provide. Retained
-        /// only for hand diagnosis of a guest's profile UI.
-        public static let rootProfile = "nucleic-mdm-ca.mobileconfig"
         public static let profile = "nucleic-mdm-enroll.mobileconfig"
         public static let enrollScript = "mdm-enroll.sh"
-        /// Written by the enroll script's detached trust+open block when it finishes; carries
-        /// `trust_rc=<n>`. The host reads it to confirm the CA-trust step completed (and with what
-        /// status) after the surface has answered its prompt.
-        public static let enrollDoneSentinel = "mdm-enroll.done"
-        /// stdout/stderr of that detached block, kept on the share for diagnostics.
-        public static let enrollBackgroundLog = "mdm-enroll.bg.log"
     }
 
     /// Create a controller with a fresh CA + identity (base build). Reuse ``init(ca:config:…)`` with a
@@ -138,20 +132,6 @@ public struct MDMServerController: Sendable {
     }
 
     // MARK: - Artifacts
-
-    /// The CA root as a standalone, installable configuration profile. Unsigned by necessity: signing
-    /// it with the CA it carries would be circular.
-    ///
-    /// **Not used by enrollment.** Installing this by hand puts the certificate in the System keychain
-    /// but leaves its SSL trust unset on macOS Ventura and later, so it cannot bootstrap the check-in
-    /// TLS or the enrollment profile's signature — the job it was added for. Kept as a diagnostic
-    /// artifact only; real trust comes from the minimal-agent boot's admin-domain trust write.
-    public func rootProfile(uuids: MDMEnrollmentProfile.RootUUIDs = MDMEnrollmentProfile.RootUUIDs())
-        throws -> Data
-    {
-        try MDMEnrollmentProfile.makeRootProfile(
-            caCertificateDER: caCertificateDER(), organization: config.organization, uuids: uuids)
-    }
 
     /// The enrollment profile as a plain XML plist (unsigned) — the inspectable form.
     public func unsignedEnrollmentProfile(

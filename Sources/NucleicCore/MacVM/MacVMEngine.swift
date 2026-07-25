@@ -211,10 +211,6 @@ public actor MacVMEngine {
     /// into Settings — which resets the view-local build flags but not this actor state. Set alongside
     /// ``baseBuilding`` at each build's start and cleared in its `defer`.
     var baseBuildGuest: GuestOS?
-    /// True while the base is booted writable for a **Recovery** session (`csrutil disable`), set via
-    /// ``beginBaseRecovery()``/``endBaseRecovery()``. Both flags block cutting a fresh session clone
-    /// from the base, since cloning reads the base disk that would then be mid-write.
-    var baseRecoveryActive = false
     /// True while the base is booted writable to **inject user apps** into its `/Applications`
     /// (``installAppsIntoBase(appPaths:)`` — the "add an app without a full rebuild" path). Like the
     /// build/Recovery flags it must block cutting a fresh clone while the base disk is mid-write.
@@ -248,7 +244,7 @@ public actor MacVMEngine {
         // live-mutating disk.
         if !heldDiagnosticInstances.isEmpty { return true }
         #endif
-        return baseBuilding || baseRecoveryActive || baseAppInstalling
+        return baseBuilding || baseAppInstalling
     }
 
     /// Host-side computer-use surface (VZVirtualMachineView framebuffer capture + HID injection),

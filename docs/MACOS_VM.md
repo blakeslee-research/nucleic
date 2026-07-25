@@ -725,17 +725,24 @@ guest TCC at all. TCC matters only when you opt into the **semantic AX agent**
 (`MacVMSettings.axAgentEnabled`) — the in-guest `NucleicVMAgent` that adds Accessibility control by
 reading/driving the guest with Apple's frameworks *inside* the VM, so it needs the guest's TCC grants.
 
-On the supported **macOS 27** flow this is fully automated: the one-click declarative base build
-(`MacVMEngine+Provision27.swift`) writes the AX permission grants **automatically** during
-provisioning — **no manual SIP toggle, no `csrutil`, no recoveryOS pass**. The grants live in the
-**system** db `/Library/Application Support/com.apple.TCC/TCC.db`; provisioning writes them
-(named-column, `auth_value=2` allowed) and bounces `tccd`, then records `axAgentReady` in
-`bundle.json`'s `MacVMBaseStatus` (`accountProvisioned`, `provisioned`, `agentInstalled`,
-`sipDisabled`, `axAgentReady`).
+**Provisioning does NOT grant these, and cannot.** This section previously claimed the macOS 27
+declarative build writes them automatically "no manual SIP toggle, no `csrutil`, no recoveryOS pass".
+That was never true in practice: the writes were gated on SIP being *disabled*, `csrutil disable` is
+reachable only from recoveryOS, and the recoveryOS entry point was unreachable code — so the branch
+never executed and `axAgentReady` was permanently `false`. The gate, the dead recoveryOS plumbing, and
+the SIP-conditional writes have all been removed (`scripts/provision-macos-guest.sh` Phase 7c/7d)
+rather than left as a conditional that reads like a supported option.
 
-If AX ops fail on a live base, check (in the guest) that the TCC rows exist and are allowed
-(`sudo sqlite3 "…/TCC.db" "SELECT service,client,auth_value FROM access;"`) and that `agent` is
-auto-logged-in (an Aqua session, not the login window).
+**SIP stays enabled on the base. That is a hard invariant, not a default.** The AX agent's grants
+therefore have exactly one supported route: an MDM PPPC payload
+(`com.apple.TCC.configuration-profile-policy`) granting `kTCCServiceAccessibility`, delivered
+alongside the other policy profiles once enrollment works. Apple permits that service; it can never
+silently grant `kTCCServiceScreenCapture`, which is why the AX agent's screen-capture ops stay
+unavailable — and why they don't matter for default computer use, which reads the framebuffer
+host-side (§12.2).
+
+`sipDisabled` and `axAgentReady` survive in `bundle.json`'s `MacVMBaseStatus` as recorded state, but
+both are now always `false`; nothing branches on them.
 
 ---
 
