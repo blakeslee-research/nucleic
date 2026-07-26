@@ -193,6 +193,11 @@ MACVM_RES="$CONTENTS/Resources/macvm"
 VMAGENT_OUT="$ROOT/dist/.vmagent"
 mkdir -p "$MACVM_RES"
 cp "$ROOT/scripts/provision-macos-guest.sh" "$MACVM_RES/"
+# Lane B (docs/MACOS_VM_POLICY_ALTERNATIVE.md): the datastore policy-grants script the base build runs
+# over vsock during its transient SIP-off boot. Bundled like the provisioner so the shipped app needs
+# no source checkout at runtime.
+cp "$ROOT/scripts/macvm-policy-grants.sh" "$MACVM_RES/"
+# The MDM policy profiles remain bundled for the Lane A (nucleic.macvm.policyLane=mdm) fallback.
 cp "$ROOT/scripts/macos-notification-fix/nucleic-vmagent-fda.mobileconfig" "$MACVM_RES/"
 cp "$ROOT/scripts/macos-notification-fix/nucleic-suppress-notifications.mobileconfig" "$MACVM_RES/"
 if NUCLEIC_VMAGENT_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-vm-agent.sh" "$VMAGENT_OUT" >/dev/null 2>&1 \

@@ -31,9 +31,19 @@ extension MacVMEngine {
 
     /// Metadata half of the recipe gate. The following production-shaped probe supplies the
     /// functional half; both must pass before a base can be marked current.
-    static func baseStatusReadyForRecipe(_ status: MacVMBaseStatus) -> Bool {
-        status.installed && status.accountProvisioned && status.provisioned
-            && status.agentInstalled && status.mdmEnrolled && status.profilesInstalled
+    ///
+    /// Lane-aware (docs/MACOS_VM_POLICY_ALTERNATIVE.md): the datastore lane (Lane B, default) requires
+    /// the verified TCC grants (``MacVMBaseStatus/policyGrantsVerified``); the MDM lane (Lane A) keeps
+    /// the enrollment + profile invariant it always had.
+    static func baseStatusReadyForRecipe(
+        _ status: MacVMBaseStatus, lane: MacVMPolicyLane = .datastore
+    ) -> Bool {
+        let common = status.installed && status.accountProvisioned && status.provisioned
+            && status.agentInstalled
+        switch lane {
+        case .datastore: return common && status.policyGrantsVerified
+        case .mdm: return common && status.mdmEnrolled && status.profilesInstalled
+        }
     }
 }
 

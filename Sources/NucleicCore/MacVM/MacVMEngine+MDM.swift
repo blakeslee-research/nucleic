@@ -19,6 +19,16 @@ private enum MDMGuestTarget: Sendable {
         #endif
         }
     }
+
+    #if arch(arm64)
+    /// The direct maintenance instance behind a Mode A base target, if any. Mode A can power-cycle it
+    /// to trigger the login-time MDM sync; a Mode B `.registered` live clone has no such handle (and
+    /// must not be rebooted out from under a user's session).
+    var maintenanceInstance: MacVMInstance? {
+        if case .instance(let instance, _) = self { return instance }
+        return nil
+    }
+    #endif
 }
 
 // Host-side orchestration for the Nucleic MDM plane (docs/MACOS_VM_MDM.md §4). These are the reusable
@@ -386,6 +396,10 @@ extension MacVMEngine {
         case drainTimedOut(pending: Int)
         case preflightFailed(String)
         case profileInstallRejected(String)
+        /// The host cannot read the guest's screen at all, so no GUI approval is possible. Raised
+        /// **before** the approval loop by its self-test rather than after a five-minute timeout that
+        /// blamed the guest.
+        case textRecognitionUnavailable(String)
         public var description: String {
             switch self {
             case .guestCommandFailed(let s): return "MDM guest step failed: \(s)"
@@ -408,6 +422,11 @@ extension MacVMEngine {
                 return "macOS rejected the enrollment profile at install time. On-screen: \(screen). "
                     + "The ManagedClient log in this attempt's diagnostics names the failing "
                     + "validation step."
+            case .textRecognitionUnavailable(let detail):
+                return "the host cannot read the guest's screen, so the MDM approval cannot be "
+                    + "driven: \(detail). Every step of this pass (opening the profile, pressing "
+                    + "Enroll, answering the password sheet) is driven by recognizing text in the "
+                    + "framebuffer, so this is fatal rather than degraded."
             case .preflightFailed(let detail):
                 return "MDM pre-flight failed — the guest cannot complete this enrollment "
                     + "(reach=server reachable at all [required], profile=staged profile parses as "
@@ -527,6 +546,36 @@ extension MacVMEngine {
         else { return nil }
         let value = text as String
         return value.isEmpty ? nil : value
+    }
+
+    /// The **compiled** designated-requirement blob TCC stores in `access.csreq`, read straight from the
+    /// staged code object — the Lane B (docs/MACOS_VM_POLICY_ALTERNATIVE.md) sibling of
+    /// ``designatedRequirement(forAgentAt:)``. Same `SecStaticCode` → `SecRequirement` chain that the
+    /// PPPC rewrite uses for the requirement *string*, but ending in `SecRequirementCopyData` for the
+    /// binary blob a direct `TCC.db` row needs (a PPPC profile takes the string; a TCC row takes this).
+    ///
+    /// So a Developer-ID and an ad-hoc dev build both authorize the binary actually installed —
+    /// identical to the current template rewrite. `nil` when the app has no derivable requirement (an
+    /// unsigned/ad-hoc build without a stable identity); the caller then writes a `csreq`-NULL row,
+    /// which TCC still honors by bundle id alone on current builds, and logs the durability caveat.
+    static func designatedRequirementData(forAgentAt app: URL) -> Data? {
+        let flags = SecCSFlags(rawValue: 0)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, flags, &staticCode) == errSecSuccess,
+              let staticCode
+        else { return nil }
+
+        var requirement: SecRequirement?
+        guard SecCodeCopyDesignatedRequirement(staticCode, flags, &requirement) == errSecSuccess,
+              let requirement
+        else { return nil }
+
+        var data: CFData?
+        guard SecRequirementCopyData(requirement, flags, &data) == errSecSuccess,
+              let data
+        else { return nil }
+        let blob = data as Data
+        return blob.isEmpty ? nil : blob
     }
 
     /// Load the exact policy payloads to queue during Mode A enrollment, bound to the actual agent.
@@ -731,16 +780,17 @@ extension MacVMEngine {
         await captureGuestMDMState(target: target, recorder: recorder, label: "profile-installed")
         step("drove System Settings enrollment approval")
 
-        // Drain the queue. There is no APNs in this environment, so NOTHING will tell the device to
-        // fetch commands unless we ask it to: a live run reached `Authenticate` (signed, over pinned
-        // TLS, 200 OK) and then sat here for the full five minutes with both InstallProfile commands
-        // still queued, because `TokenUpdate` never followed and the device never polled `/server`.
-        // Mode B (`pushProfiles`) already nudges for exactly this reason; Mode A — the path that
-        // queues the policy profiles at enrollment time — never did, and waited passively instead.
-        let drained = await waitForDrain(
-            controller: controller, timeout: approvalTimeout,
-            nudge: { [weak self] in await self?.nudgeMDMCheckIn(target: target) ?? "" },
-            note: { recorder?.note($0) })
+        // Drain the queue WITHOUT APNs. `TokenUpdate` never arrives on macOS 27 (apsd cannot obtain a
+        // push token in a VZ guest — see docs/APPLE_FEEDBACK_APNS_VM.md), so the device never polls
+        // `/server` on its own. The old approach — kickstart the already-running daemon on a cadence —
+        // is a proven no-op (a running on-demand daemon ignores `kickstart`). Instead escalate through
+        // triggers that actually make an enrolled, tokenless guest connect: a cold daemon start, then a
+        // reboot into the auto-login session (macOS runs a login-time Idle/Acknowledged sync against
+        // the MDM server with no push — Apple, "Managing devices and users in macOS"). The server stays
+        // listening across the reboot (its `defer`-stop is scoped to this whole function).
+        let drained = await drainQueueForModeA(
+            target: target, controller: controller, recorder: recorder,
+            drainTimeout: Self.drainRebootDrainSeconds)
         guard drained else {
             let pending = await controller.queue.pendingCount
             recorder?.note("drain timed out with \(pending) command(s) still queued")
@@ -819,11 +869,12 @@ extension MacVMEngine {
         }
         step("re-pinned \(controller.config.serverDNSName) to the guest gateway")
 
-        let nudge = await nudgeMDMCheckIn(target: target)
-        guard nudge.hasPrefix("ok via") else {
-            throw MDMOrchestrationError.guestCommandFailed(nudge)
-        }
-        step("mdmclient nudge: \(nudge)")
+        // Mode B addresses a live session clone, which must not be rebooted out from under a user, so
+        // the only lever here is a cold mdmclient start (the reboot escalation is Mode A's). Its own
+        // status is advisory — the drain wait below is the authority — so a non-clean start is not a
+        // hard failure on its own.
+        let nudge = await coldStartMDMClient(target: target)
+        step("mdmclient cold start: \(nudge)")
 
         let drained = await waitForDrain(controller: controller, timeout: timeout)
         guard drained else {
@@ -983,37 +1034,70 @@ extension MacVMEngine {
         return text.isEmpty ? "CA-trust probe produced no output" : text
     }
 
-    /// Nudge `mdmclient` to poll for commands. There is no single documented trigger, so try a small
-    /// candidate list and report which (if any) returned cleanly — the §8.2 spike narrows this to the
-    /// one stable trigger on macOS 27.
-    private func nudgeMDMCheckIn(target: MDMGuestTarget) async -> String {
-        let candidates = [
-            // `kickstart` WITHOUT -k first: the daemon is on-demand and usually NOT running, and `-k`
-            // means "kill the running instance before restarting", so it fails outright on a stopped
-            // service. Twelve consecutive nudges reported "no candidate succeeded" for this reason.
-            "sudo launchctl kickstart system/com.apple.mdmclient.daemon",
-            // Then the restart form, for the case where it IS already running.
-            "sudo launchctl kickstart -k system/com.apple.mdmclient.daemon",
-            // Kept last and no longer described as a check-in trigger: on macOS 27 `profiles help`
-            // defines `renew` as "renew configuration profile installed certificate", not re-enroll,
-            // and it exits non-zero on a non-DEP device. It is here only because it is harmless.
-            "sudo profiles renew -type enrollment",
-        ]
-        var attempts: [String] = []
-        for cmd in candidates {
-            guard let result = try? await runMDMGuest(target, command: cmd) else {
-                attempts.append("`\(cmd)` → could not run")
-                continue
-            }
-            if result.exitCode == 0 { return "ok via `\(cmd)`" }
-            // Report WHY, per candidate. The previous version swallowed every message and said only
-            // "no candidate succeeded", which turned a fixable argument bug into four runs of mystery.
-            let why = (result.stdout + result.stderr)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "\n", with: " ⏎ ")
-            attempts.append("`\(cmd)` → exit \(result.exitCode)\(why.isEmpty ? "" : ": \(why)")")
+    /// Cold-start the on-demand `mdmclient` daemon so a freshly-started instance checks in and polls
+    /// `/server`. Restart it if it is already running (`kickstart -k`), otherwise start it from stopped
+    /// (plain `kickstart` — `-k` errors on a service that isn't running). A live run
+    /// (`run-push-e3d6a047`) proved a cold start makes an enrolled, tokenless guest drain its queue,
+    /// whereas a `kickstart` of the *already-running* post-enrollment daemon is a no-op — which is why
+    /// nudging on a cadence right after enrollment moved nothing. The status is advisory; the drain
+    /// wait is the authority.
+    private func coldStartMDMClient(target: MDMGuestTarget) async -> String {
+        let command =
+            "sudo /bin/launchctl kickstart -k system/com.apple.mdmclient.daemon 2>/dev/null "
+            + "|| sudo /bin/launchctl kickstart system/com.apple.mdmclient.daemon"
+        guard let result = try? await runMDMGuest(target, command: command) else {
+            return "could not run"
         }
-        return "no mdmclient trigger succeeded — " + attempts.joined(separator: "; ")
+        let text = (result.stdout + result.stderr)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\n", with: " ⏎ ")
+        return result.exitCode == 0
+            ? "ok" : "exit \(result.exitCode)\(text.isEmpty ? "" : ": \(text)")"
+    }
+
+    /// Drain the queued policy commands for Mode A (base enrollment) with no APNs, escalating through
+    /// triggers of increasing cost, each strictly more forceful than the last:
+    ///  1. a brief passive wait — the device occasionally polls on its own right after enrollment;
+    ///  2. a cold `mdmclient` start — the proven trigger, cheap, no reboot;
+    ///  3. a guest reboot — the auto-login session runs a login-time Idle sync against the (still
+    ///     listening) server, which is Apple's documented push-free drain.
+    /// Returns as soon as the queue drains; a `false` return means every trigger was exhausted.
+    private func drainQueueForModeA(
+        target: MDMGuestTarget, controller: MDMServerController,
+        recorder: MDMDiagnosticsRecorder?, drainTimeout: TimeInterval
+    ) async -> Bool {
+        func note(_ line: String) { recorder?.note(line) }
+
+        note("drain: waiting up to \(Int(Self.drainQuietSeconds))s for a natural post-enrollment check-in")
+        if await waitForDrain(controller: controller, timeout: Self.drainQuietSeconds) {
+            note("drain: queue drained with no intervention")
+            return true
+        }
+
+        let cold = await coldStartMDMClient(target: target)
+        note("drain: mdmclient cold start (\(cold)); waiting up to \(Int(Self.drainColdStartSeconds))s")
+        if await waitForDrain(controller: controller, timeout: Self.drainColdStartSeconds) {
+            note("drain: queue drained after the mdmclient cold start")
+            return true
+        }
+
+        #if arch(arm64)
+        if let instance = target.maintenanceInstance {
+            note("drain: rebooting the guest to trigger the login-time MDM sync")
+            do {
+                await shutdownBaseGuest(instance)
+                try await instance.start()
+                try await awaitAgentReady(onInstance: instance, label: target.name)
+            } catch {
+                note("drain: reboot/agent-ready failed: \(error)")
+                return await controller.queue.isDrained
+            }
+            note("drain: guest back up; waiting up to \(Int(drainTimeout))s for the login-sync drain")
+            return await waitForDrain(controller: controller, timeout: drainTimeout)
+        }
+        #endif
+        note("drain: no maintenance instance to reboot; giving up")
+        return await controller.queue.isDrained
     }
 
     /// Return required top-level profile identifiers absent from the guest's machine-level profile
@@ -1080,32 +1164,15 @@ extension MacVMEngine {
         return statuses.count
     }
 
-    /// Poll the queue until it drains or the deadline passes.
-    /// Poll the queue until it drains or the deadline passes, optionally **nudging** the guest to check
-    /// in on a cadence while it stays non-empty.
-    ///
-    /// The nudge is not an optimisation: with no APNs the device has nothing to tell it a command is
-    /// waiting, so a purely passive wait can only succeed if the device happens to poll on its own.
-    /// The first nudge fires immediately rather than after `nudgeEvery`, because by the time we get here
-    /// the device has already finished the check-in it was going to do unprompted.
+    /// Poll the queue until it drains or the deadline passes. The trigger that makes the guest connect
+    /// is applied by the caller (``drainQueueForModeA`` / the Mode B cold start) before entering this
+    /// wait; here we only observe the queue.
     private func waitForDrain(
-        controller: MDMServerController, timeout: TimeInterval,
-        nudge: (() async -> String)? = nil,
-        nudgeEvery: TimeInterval = MacVMEngine.drainNudgeSeconds,
-        note: ((String) -> Void)? = nil
+        controller: MDMServerController, timeout: TimeInterval
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        var nextNudge = Date()
-        var nudges = 0
         while Date() < deadline {
             if await controller.queue.isDrained { return true }
-            if let nudge, Date() >= nextNudge {
-                nextNudge = Date().addingTimeInterval(nudgeEvery)
-                nudges += 1
-                let pending = await controller.queue.pendingCount
-                let outcome = await nudge()
-                note?("drain nudge \(nudges) (\(pending) queued): \(outcome)")
-            }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
         return await controller.queue.isDrained
@@ -1147,10 +1214,13 @@ extension MacVMEngine {
     /// and the `.installed` screen short-circuits the wait when the pixels suggest we are already done.
     static let completionPollSeconds: TimeInterval = 3
 
-    /// How often to nudge an enrolled-but-idle device into checking in while commands are still queued.
-    /// With no APNs, the nudge is the only thing that makes the device fetch them. Kept well above the
-    /// cost of `profiles renew` + a daemon kickstart so a slow check-in isn't cut off by the next nudge.
-    static let drainNudgeSeconds: TimeInterval = 25
+    /// Mode A drain windows (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md D.2), escalating in cost:
+    /// a short passive wait for a natural post-enrollment check-in; a longer wait after the cheap
+    /// cold-daemon start; and the authoritative window after the reboot's login-time sync, which must
+    /// cover a cold boot, auto-login, and the guest's Idle/Acknowledged exchange for every command.
+    static let drainQuietSeconds: TimeInterval = 90
+    static let drainColdStartSeconds: TimeInterval = 150
+    static let drainRebootDrainSeconds: TimeInterval = 420
 
     /// Whether to (re)act on a control that is still showing: at most `maxControlClicks` times, and
     /// never twice inside `reClickDelaySeconds`. Mutates the caller's counters.
@@ -1410,9 +1480,25 @@ extension MacVMEngine {
         isComplete: @escaping () async -> Bool
     ) async throws {
         let password = try resolveAgentPassword()
+
+        // Prove the recognizer works in THIS process before anything depends on it, and warm Vision's
+        // models while the clock is not running. Every action this loop takes is downstream of OCR, so
+        // a recognizer that cannot run makes the whole pass a five-minute no-op that then blames the
+        // guest — which is exactly what a live run did. Checked BEFORE the deadline is taken: the cold
+        // model load is measured in tens of seconds and must not come out of the approval budget.
+        if let failure = await Self.verifyTextRecognition() {
+            recorder?.note("text recognition self-test FAILED: \(failure)")
+            throw MDMOrchestrationError.textRecognitionUnavailable(failure)
+        }
+        recorder?.note("text recognition self-test passed (Vision models warm)")
+
         let deadline = Date().addingTimeInterval(approvalTimeout)
 
         var lastCapture: Data?
+        /// Frames that produced real capture bytes but no recognized text — the signature of a broken
+        /// recognizer rather than a blank screen, and the difference the final message must state.
+        var capturedButUnread = 0
+        var lastRecognitionFailure: String?
         var lastLines: [(text: String, box: CGRect)] = []
         var rowClicks = 0, installClicks = 0
         var lastRowClickAt: Date?, lastInstallClickAt: Date?
@@ -1436,8 +1522,16 @@ extension MacVMEngine {
                 continue
             }
             lastCapture = capture
-            let lines = await Self.recognizeTextLines(
+            let recognition = await Self.recognizeTextLines(
                 inCapture: capture, lexicon: Self.approvalLexicon)
+            let lines = recognition.lines
+            if let failure = recognition.failure, failure != lastRecognitionFailure {
+                // Once per distinct failure, not once per frame: a broken recognizer would otherwise
+                // write hundreds of identical lines and bury everything else in the transcript.
+                lastRecognitionFailure = failure
+                recorder?.note("text recognition failure: \(failure)")
+            }
+            if lines.isEmpty { capturedButUnread += 1 }
             lastLines = lines
             let action = Self.uamdmApprovalAction(in: lines, profile: profile)
             // Once the ENROLLMENT UI (profile row / review sheet / installed) has appeared, stop
@@ -1552,7 +1646,10 @@ extension MacVMEngine {
                     if let check = await surface.captureForRecognition(name: target.name) {
                         let after = await Self.recognizeTextLines(
                             inCapture: check, lexicon: Self.approvalLexicon)
-                        landed = Self.passwordFieldBox(in: after) == nil
+                        // A recognition FAILURE must not read as "the placeholder is gone" — that
+                        // would submit into a field we never confirmed was filled.
+                        landed = after.failure == nil && !after.lines.isEmpty
+                            && Self.passwordFieldBox(in: after.lines) == nil
                     }
                     recorder?.note(
                         "\"\(sheet)\" attempt \(attempts + 1): password landed in field=\(landed)")
@@ -1613,19 +1710,40 @@ extension MacVMEngine {
             try? await Task.sleep(nanoseconds: acted ? 900_000_000 : 400_000_000)
         }
 
-        // Distinguish "the framebuffer never rendered" from "the screen rendered and we didn't know
-        // it": they have opposite fixes, and until now both surfaced as the same sentence.
+        // Three different faults used to share one sentence, and it named the wrong one. "Recognized
+        // nothing" was reported as *"the guest framebuffer appears blank"* — but a run that hit it had
+        // captured 566 sharp, text-filled screenshots; the recognizer was what had failed. Blaming the
+        // framebuffer sent the investigation to the capture path, which was working.
+        //
+        // So the three are now separated by what the run actually observed: no capture at all, capture
+        // bytes that no text could be read from, or a screen that was read and not understood.
         let blind = recorder?.onlyBlankFrames(atLeast: 4) ?? false
-        let reason = blind
-            ? "every approval capture recognized no text — the guest framebuffer appears blank to the "
-                + "host surface rather than showing an unrecognized screen"
-            : "expected Device Management approval state was not reached "
-                + "(password sheets answered: "
-                + (authAttempts.isEmpty
-                    ? "none"
-                    : authAttempts.sorted { $0.key < $1.key }
-                        .map { "\($0.key)×\($0.value)" }.joined(separator: ", "))
-                + ")"
+        let reason: String
+        if blind, capturedButUnread > 0 {
+            let measured: String = lastCapture
+                .flatMap { Self.imageSize(ofCapture: $0) }
+                .map { " (\(Int($0.width))×\(Int($0.height))px)" } ?? ""
+            let attribution: String
+            if let failure = lastRecognitionFailure {
+                attribution = " — \(failure)"
+            } else {
+                attribution = " — it reported no error, so the frames may genuinely be blank; "
+                    + "compare frame-*.jpg here, which are the exact bytes it was given"
+            }
+            reason = "text recognition read nothing from \(capturedButUnread) captured frame(s) "
+                + "that did contain image data\(measured). The framebuffer is being captured; the "
+                + "RECOGNIZER is the failing part\(attribution)"
+        } else if blind {
+            reason = "every approval capture came back empty — the guest framebuffer appears blank "
+                + "to the host surface rather than showing an unrecognized screen"
+        } else {
+            let answered: String = authAttempts.isEmpty
+                ? "none"
+                : authAttempts.sorted { $0.key < $1.key }
+                    .map { "\($0.key)×\($0.value)" }.joined(separator: ", ")
+            reason = "expected Device Management approval state was not reached "
+                + "(password sheets answered: \(answered))"
+        }
         let diagnostic = await recordMDMApprovalDiagnostic(
             bundle: bundle, target: target, capture: lastCapture, lines: lastLines,
             reason: reason, recorder: recorder)

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 import os
@@ -161,30 +162,136 @@ extension MacVMEngine {
     /// it was meant to prevent ("Password" → "Peseword") happened anyway. Correction plus the flow's
     /// own vocabulary is the configuration that fixes both, and the caller's matching is fuzzy in any
     /// case (``MacVMEngine/ocrFold(_:)``), so neither side depends on an exact spelling.
+    /// One recognition pass: the lines read, and — when the recognizer itself failed — why.
+    ///
+    /// `failure` exists because its absence cost a live run and a whole investigation. `perform` was
+    /// called as `try? handler.perform(...)`, so a recognizer that could not run at all was
+    /// indistinguishable from a screen with no text on it. The loop classified 566 consecutive frames
+    /// of a perfectly sharp screenshot as `.unknown`, cycled Settings panes for five minutes, and then
+    /// reported *"the guest framebuffer appears blank"* — blaming the one component that was working.
+    /// A failure that cannot be seen gets diagnosed as something else.
+    struct TextRecognition: Sendable {
+        var lines: [(text: String, box: CGRect)] = []
+        /// `nil` when recognition ran. Non-`nil` names what went wrong, for the transcript.
+        var failure: String?
+    }
+
     nonisolated static func recognizeTextLines(
         inCapture data: Data, lexicon: Set<String> = []
-    ) async -> [(text: String, box: CGRect)] {
+    ) async -> TextRecognition {
         #if canImport(Vision)
-        let raw = await Task.detached(priority: .userInitiated) { () -> [(String, CGRect)] in
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["en-US"]
-            request.usesLanguageCorrection = true
-            request.customWords = lexicon.sorted()
-            let candidates = recognitionCandidateCount
-            let handler = VNImageRequestHandler(data: data)
-            guard (try? handler.perform([request])) != nil else { return [] }
-            return (request.results ?? []).compactMap { observation in
-                let readings = observation.topCandidates(candidates).map(\.string)
-                guard let text = MacVMEngine.bestCandidate(among: readings, lexicon: lexicon)
-                else { return nil }
-                return (text, observation.boundingBox)
+        return await Task.detached(priority: .userInitiated) { () -> TextRecognition in
+            // Decode explicitly rather than handing Vision the encoded bytes. `VNImageRequestHandler`
+            // accepts `Data`, but then a decode failure and a recognition failure surface as the same
+            // opaque throw — and ImageIO is already proven to work in this process (the same capture's
+            // dimensions are read through it for the transcript). One decode, one error to attribute.
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else {
+                return TextRecognition(
+                    failure: "the capture (\(data.count) bytes) could not be decoded as an image")
             }
+            let handler = VNImageRequestHandler(cgImage: image)
+
+            func read(level: VNRequestTextRecognitionLevel) throws -> [(String, CGRect)] {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = level
+                request.recognitionLanguages = ["en-US"]
+                // Correction is only safe alongside this flow's own vocabulary; see `approvalLexicon`.
+                request.usesLanguageCorrection = true
+                request.customWords = lexicon.sorted()
+                try handler.perform([request])
+                return (request.results ?? []).compactMap { observation in
+                    let readings = observation.topCandidates(recognitionCandidateCount).map(\.string)
+                    guard let text = MacVMEngine.bestCandidate(among: readings, lexicon: lexicon)
+                    else { return nil }
+                    return (text, observation.boundingBox)
+                }
+            }
+
+            // `.accurate` is the one we want; `.fast` is a different code path in Vision and is worth
+            // one attempt before concluding that recognition is unavailable — a degraded reading of
+            // the Enroll button beats five minutes of `.unknown`.
+            do {
+                let raw = try read(level: .accurate)
+                if !raw.isEmpty { return TextRecognition(lines: raw.map { (text: $0.0, box: $0.1) }) }
+            } catch {
+                do {
+                    let raw = try read(level: .fast)
+                    return TextRecognition(
+                        lines: raw.map { (text: $0.0, box: $0.1) },
+                        failure: raw.isEmpty
+                            ? "accurate recognition failed (\(error)) and fast recognition read nothing"
+                            : nil)
+                } catch let fastError {
+                    return TextRecognition(
+                        failure: "text recognition failed: accurate=\(error); fast=\(fastError)")
+                }
+            }
+            // Ran cleanly and read nothing. Legitimate on a genuinely empty screen, so not a failure.
+            return TextRecognition()
         }.value
-        return raw.map { (text: $0.0, box: $0.1) }
         #else
-        return []
+        return TextRecognition(failure: "Vision is not available in this build")
         #endif
+    }
+
+    /// Prove — before the approval loop depends on it — that text recognition actually works **in this
+    /// process**, and pay Vision's one-time model load while nothing is on the clock. Returns `nil` when
+    /// recognition is healthy, otherwise the reason to fail with.
+    ///
+    /// Both halves are load-bearing. A live run showed the recognizer returning nothing for every
+    /// frame while the framebuffer was fine, which is only diagnosable if something asserts the
+    /// recognizer works on input whose answer is already known. And the first `.accurate` request in a
+    /// process with cold Vision models took **45 seconds** on this machine — inside a loop that
+    /// captures every 500 ms against a 300 s deadline, that alone can consume a sixth of the budget
+    /// before the first frame is ever classified. Doing it here means the loop starts warm.
+    static func verifyTextRecognition() async -> String? {
+        let probeWords = ["Nucleic", "Enroll", "Password"]
+        guard let capture = syntheticTextCapture(probeWords) else {
+            return nil  // Could not build a probe; never fail the build on the self-test's own tooling.
+        }
+        let recognition = await recognizeTextLines(inCapture: capture, lexicon: approvalLexicon)
+        if let failure = recognition.failure { return failure }
+        let joined = recognition.lines.map(\.text).joined(separator: " ")
+        guard probeWords.allSatisfy({ fuzzyContains(joined, $0) }) else {
+            return "text recognition ran but could not read a synthetic image containing "
+                + probeWords.joined(separator: ", ") + " — it read: "
+                + (joined.isEmpty ? "<nothing>" : joined)
+        }
+        return nil
+    }
+
+    /// Render `words` as large dark text on a light background and encode it like a capture. Used only
+    /// by ``verifyTextRecognition()``; deliberately synthesized rather than shipped as a fixture so the
+    /// probe cannot drift from the code that reads it.
+    static func syntheticTextCapture(_ words: [String]) -> Data? {
+        let width = 1200, height = 400
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
+        else { return nil }
+        context.setFillColor(CGColor(red: 0.96, green: 0.96, blue: 0.96, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 44, nil)
+        for (index, word) in words.enumerated() {
+            let attributed = NSAttributedString(
+                string: word,
+                attributes: [
+                    .font: font, .foregroundColor: CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1),
+                ])
+            context.textPosition = CGPoint(x: 60, y: height - 90 - (index * 90))
+            CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+        }
+        guard let image = context.makeImage() else { return nil }
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            out, "public.jpeg" as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return out as Data
     }
 
     /// Choose one reading from Vision's ranked alternates: the first one with the most `lexicon` words
