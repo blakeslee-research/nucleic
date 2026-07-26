@@ -185,12 +185,15 @@ extension MacVMEngine {
         defer { baseMaintenance = nil }
 
         // 1. Recovery → csrutil disable.
+        hostLog("Lane B step 1/4: booting Recovery to disable SIP")
         baseProgress = MacVMBaseProgress(phase: .disablingSIP, fraction: nil)
         try await toggleSIPViaRecovery(bundle: bundle, disable: true)
 
         // 2. Normal boot → write the grants SIP-off, then read them back.
+        hostLog("Lane B step 2/4: normal boot, writing TCC grants over vsock")
         baseProgress = MacVMBaseProgress(phase: .writingGrants, fraction: nil)
         let wrote = try await runPolicyGrants(bundle: bundle, verifyOnly: false)
+        hostLog("Lane B step 2/4 read-back: \(wrote.summary)")
         guard wrote.sipDisabled == true else {
             throw MacVMError.provisionFailed(
                 "the guest booted with SIP still ENABLED after the Recovery `csrutil disable` step, so "
@@ -207,13 +210,16 @@ extension MacVMEngine {
             "Lane B grants written SIP-off: \(wrote.summary, privacy: .public)")
 
         // 3. Recovery → csrutil enable (the sealed base must ship SIP-on).
+        hostLog("Lane B step 3/4: booting Recovery to re-enable SIP")
         baseProgress = MacVMBaseProgress(phase: .reenablingSIP, fraction: nil)
         try await toggleSIPViaRecovery(bundle: bundle, disable: false)
 
         // 4. Normal boot → confirm the grants SURVIVED re-enabling SIP. This is Lane B's one
         //    load-bearing assumption (Risk 1); it is verified here, not assumed.
+        hostLog("Lane B step 4/4: normal boot, verifying grants survived SIP re-enable")
         baseProgress = MacVMBaseProgress(phase: .verifyingPolicy, fraction: nil)
         let verified = try await runPolicyGrants(bundle: bundle, verifyOnly: true)
+        hostLog("Lane B step 4/4 read-back: \(verified.summary)")
         guard verified.sipDisabled == false else {
             throw MacVMError.provisionFailed(
                 "the guest booted with SIP still DISABLED after the Recovery `csrutil enable` step — "
@@ -264,7 +270,9 @@ extension MacVMEngine {
             await surface.setObserverVisible(name: Self.baseRecoverySurfaceName, visible: true)
         }
         do {
+            hostLog("Recovery boot: navigating to Terminal to run `\(command)`")
             try await openRecoveryTerminalAndRun(surface: surface, command: command)
+            hostLog("Recovery boot: `\(command)` typed; waiting for the guest to power off")
             await surface.detach(name: Self.baseRecoverySurfaceName)
             // The typed `shutdown -h now` powers recoveryOS off; wait for it, force-stopping on overrun.
             await instance.awaitStopped(timeout: 240)
@@ -529,8 +537,10 @@ extension MacVMEngine {
                 name: Self.basePolicyGrantsSurfaceName, visible: true)
         }
         do {
+            hostLog("policy-grants \(verifyOnly ? "verify" : "write") boot: waiting for the agent vsock ping")
             try await awaitAgentReady(
                 onInstance: instance, label: Self.basePolicyGrantsSurfaceName)
+            hostLog("policy-grants \(verifyOnly ? "verify" : "write") boot: agent answered ✓")
             baseMaintenance = MacVMMaintenanceInfo(
                 name: Self.basePolicyGrantsSurfaceName, os: .macOS,
                 activity: verifyOnly ? "Verifying policy grants…" : "Writing policy grants…",
