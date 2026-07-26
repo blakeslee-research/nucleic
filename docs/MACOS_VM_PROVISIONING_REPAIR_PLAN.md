@@ -983,20 +983,33 @@ consecutively, then once end to end through `buildBaseImage`.
      `launchctl kickstart` of the *stopped* `com.apple.mdmclient.daemon` → `Idle` poll 2 m 13 s
      later → both `InstallProfile`s delivered, **Acknowledged, and verified installed**. The held
      base guest already carries both policy profiles.
-5. **Why BAA keygen fails.** The leading hypothesis is a **macOS 27 beta 4 VZ-guest
-   incompatibility**: apsd now requires a SEP-backed BAA identity before dialing couriers, and the
-   guest's virtual-SEP keystore cannot mint one (`sepk kid=0`, `errSecInteractionNotAllowed`) even
-   with the host-side `AppleVirtualPlatformIdentity` plugin attached. (Precedent for VM-identity
-   breakage in betas: the 26.1 serial/identity bugs, fixed in 26.2.) The alternative — Apple's
-   documented identity rotation when two VMs share a `VZMacMachineIdentifier` concurrently — was
-   **ruled out for the observed runs** (2026-07-26): the operator confirms exactly one macOS VM per
-   test, and the only other live VZ process during the failing runs was a *Linux* guest, which has
-   no Mac machine identifier. The rotation rule remains a real fleet-level hazard for concurrently
-   running session clones (they share the base's MID), which is what D.3 defends against — it is
-   just not what broke these runs.
-   Actions: file Apple feedback with the BAA log lines; retest apsd on each new beta; note that
-   fresh per-clone `MachineIdentifier`s are NOT an option — the install is personalized to the base
-   ECID and won't boot under a new one (VirtualBuddy #238).
+5. **Why BAA keygen fails — the mechanism, after the deep dig (2026-07-26).** Three facts compose:
+   - **VZ guests categorically cannot mint SEP-resident keys, on every macOS version.** The Sequoia+
+     "identity derived from the host's Secure Enclave" feature is an attestation identity blob
+     delivered via an exclave (the `AppleVirtualPlatformIdentity` plugin) for Apple-Account flows —
+     it is *not* a virtual SEP, and `kSecAttrTokenIDSecureEnclave` keygen stays unavailable
+     (khronokernel: the VP kexts stub SEP attestation with errors; Eclectic Light on Sequoia/Tahoe
+     VMs). So MobileActivation's "reference key" creation fails in *any* VZ guest — nothing Nucleic
+     did causes `sepk kid=0 / errSecInteractionNotAllowed`. (The same error chain even appears
+     sporadically on physical Macs — Apple forums thread 758028, macOS 14.5 ADE — so it is a
+     keystore-refusal signature, not a VM oddity.)
+   - **macOS ≤26 apsd did not require that key.** Tahoe (26.0/26.2) VZ guests have full working
+     iCloud — which rides on APNs — despite the identical SEP limitation. The courier identity there
+     comes from the classic Albert-provisioned client certificate.
+   - **macOS 27 beta 4 apsd consults `APSBAAClientIdentityProvider` and refuses to connect without
+     it** ("identity to connect? NO → Told not to connect after fetching server bag"). The symbol
+     has zero public mentions — this identity path is new in 27 (or newly mandatory, possibly
+     server-bag-gated), and our failure appears to be **unreported**.
+   Everything else was individually exonerated: solo macOS VM confirmed (the second VZ process was
+   a Linux guest — no Mac machine identifier, so no identity rotation), valid serial, healthy
+   networking, identity plugin attached, and the account comes from Apple's own
+   `VZMacGuestProvisioningOptions` (which feeds Setup Assistant's first-user flow; no public link
+   exists between SecureToken/ownership gaps and -25308). The concurrent-duplicate-MID rotation
+   rule remains a latent fleet hazard for session clones — D.3's concern — but did not cause this.
+   Actions: file Apple Feedback/DTS with the BAA chain and a minimal repro (D.7) — Apple fixed both
+   adjacent 27-era VM radars (163294564 serials, 179068335 installer); retest each beta; fresh
+   per-clone `MachineIdentifier`s remain a non-option (install is personalized to the base ECID,
+   VirtualBuddy #238).
 
 ## Workstreams
 
@@ -1024,6 +1037,17 @@ consecutively, then once end to end through `buildBaseImage`.
 - [ ] D.6 **Docs:** §2.4 corrected (done); close debug-log open question with these facts (done);
       strike the debug log's parting suggestion to GUI-install the policy profiles — PPPC and
       notification-settings payloads are inert unless MDM-delivered, so that fallback never worked.
+- [ ] D.7 **Minimal repro + in-guest confirmation (closes the residual doubt).** Two cheap
+      experiments, both independent of the app's held state:
+      1. *Near-pristine guest:* fresh IPSW install into a temp bundle, started with only Apple's
+         `VZMacGuestProvisioningOptions` and `enablesRemoteLogin = true`; ssh in and run
+         `sudo apsctl status` (production block), `log stream` on `com.apple.apsd` +
+         `mobileactivationd`, `sysadminctl -secureTokenStatus <user>`, and
+         `diskutil apfs listUsers /`. The BAA failure reproducing on a guest Nucleic never scripted
+         is the definitive "it's macOS, not us" — and the artifact IS the Apple Feedback repro.
+      2. *Current base (after release):* same ladder, plus confirm the account's
+         SecureToken/ownership state — closing the last "our provisioning" suspect empirically
+         rather than by argument.
 
 ## Rollout
 
