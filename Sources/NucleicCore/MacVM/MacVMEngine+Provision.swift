@@ -207,10 +207,11 @@ extension MacVMEngine {
         // PPPC/notification profiles. Either way a partial/failed pass is fatal: the recipe stamp is
         // withheld and the base is left retry-stale. (docs/MACOS_VM_POLICY_ALTERNATIVE.md.)
         let policyLane = MacVMSettings.policyLane
-        baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
         switch policyLane {
         case .datastore:
             do {
+                // policyGrantsPass reports its own fine-grained phases (disabling SIP → writing grants
+                // → re-enabling SIP → verifying), so the settings checklist shows each step.
                 try await policyGrantsPass(bundle: bundle)
                 status.policyGrantsVerified = true
                 status.axAgentReady = true      // Lane B grants Accessibility + Screen Recording + PostEvent
@@ -224,6 +225,7 @@ extension MacVMEngine {
                         + "rebuild.")
             }
         case .mdm:
+            baseProgress = MacVMBaseProgress(phase: .applyingPolicy, fraction: nil)
             do {
                 let outcome = try await mdmPolicyPass(bundle: bundle)
                 guard let verifiedStatus = Self.baseStatus(byApplying: outcome, to: status) else {
@@ -271,19 +273,21 @@ extension MacVMEngine {
                     + "incomplete or unreachable. Check the build monitor/provision log and rebuild.")
         }
 
-        // The old consent click is not allowed to rescue a broken MDM policy. Trigger the exact
-        // production-shaped custom mount and require it to succeed immediately; a prompt is failure.
-        baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
+        // The old consent click is not allowed to rescue a broken policy. Boot the finished base and
+        // require the exact production-shaped custom mount, nash, and an exec round-trip to succeed
+        // immediately; a prompt or a dead exec surface is failure.
+        baseProgress = MacVMBaseProgress(phase: .verifyingReadiness, fraction: nil)
         do {
             try await networkVolumesConsentPass(bundle: bundle)
         } catch {
             baseProgress = nil
             throw MacVMError.provisionFailed(
-                "MDM policy was installed, but the production-shaped network-volume readiness probe "
-                    + "failed without interactive fallback: \(error) The recipe stamp was withheld.")
+                "the base's policy was installed, but the production-shaped network-volume readiness "
+                    + "probe failed without interactive fallback: \(error) The recipe stamp was withheld.")
         }
         // The MDM lane additionally requires the persisted host MDM identity on disk; the datastore
         // lane has no such artifact — its invariant is the verified TCC grants (checked above).
+        baseProgress = MacVMBaseProgress(phase: .sealing, fraction: nil)
         guard Self.baseStatusReadyForRecipe(status, lane: policyLane),
               policyLane == .datastore
                 || FileManager.default.fileExists(atPath: bundle.mdmStateURL.path)
@@ -834,7 +838,9 @@ extension MacVMEngine {
             surface: surface, name: surfaceName, phase: activePhase,
             startedURL: startedURL, statusURL: statusURL, logURL: logURL)
 
-        baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
+        // Stay on the provisioning row while the toolchain boot powers off; the real finalize stages
+        // (readiness verification + sealing) come after this pass returns to provisionAndFinalize.
+        baseProgress = MacVMBaseProgress(phase: activePhase, fraction: nil)
         await surface.detach(name: surfaceName)
         await instance.awaitStopped(timeout: 120)  // the bootstrap powers off when done
 

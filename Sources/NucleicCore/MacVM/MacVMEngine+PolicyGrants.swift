@@ -185,9 +185,11 @@ extension MacVMEngine {
         defer { baseMaintenance = nil }
 
         // 1. Recovery → csrutil disable.
+        baseProgress = MacVMBaseProgress(phase: .disablingSIP, fraction: nil)
         try await toggleSIPViaRecovery(bundle: bundle, disable: true)
 
         // 2. Normal boot → write the grants SIP-off, then read them back.
+        baseProgress = MacVMBaseProgress(phase: .writingGrants, fraction: nil)
         let wrote = try await runPolicyGrants(bundle: bundle, verifyOnly: false)
         guard wrote.sipDisabled == true else {
             throw MacVMError.provisionFailed(
@@ -205,10 +207,12 @@ extension MacVMEngine {
             "Lane B grants written SIP-off: \(wrote.summary, privacy: .public)")
 
         // 3. Recovery → csrutil enable (the sealed base must ship SIP-on).
+        baseProgress = MacVMBaseProgress(phase: .reenablingSIP, fraction: nil)
         try await toggleSIPViaRecovery(bundle: bundle, disable: false)
 
         // 4. Normal boot → confirm the grants SURVIVED re-enabling SIP. This is Lane B's one
         //    load-bearing assumption (Risk 1); it is verified here, not assumed.
+        baseProgress = MacVMBaseProgress(phase: .verifyingPolicy, fraction: nil)
         let verified = try await runPolicyGrants(bundle: bundle, verifyOnly: true)
         guard verified.sipDisabled == false else {
             throw MacVMError.provisionFailed(
@@ -239,7 +243,8 @@ extension MacVMEngine {
         let command = disable ? "csrutil disable" : "csrutil enable"
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseRecoverySurfaceName, os: .macOS,
-            activity: disable ? "Disabling SIP in Recovery…" : "Re-enabling SIP in Recovery…",
+            activity: disable
+                ? "Preparing to grant base permissions…" : "Securing the base image…",
             booting: true)
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
@@ -354,9 +359,23 @@ extension MacVMEngine {
                 await surface.send(
                     name: Self.baseRecoverySurfaceName,
                     .click(x: label.x, y: iconY, button: .left, count: 1))
-                await pause(1.2)  // the "Continue" button appears once Options is selected
-                if let cont = firstBox(await lines(), ["Continue"]) { await click(cont) }
-                await pause(6.0)  // recoveryOS takes a while to come up after Continue
+                // The "Continue" button fades in a beat after Options is selected — POLL for it rather
+                // than checking one frame, since a single OCR miss (or a not-yet-rendered button) would
+                // otherwise leave the picker up and stall. Click it as soon as it reads.
+                var clickedContinue = false
+                for _ in 0..<8 {
+                    await pause(0.8)
+                    if let cont = firstBox(await lines(), ["Continue"]) {
+                        await click(cont)
+                        clickedContinue = true
+                        break
+                    }
+                }
+                if clickedContinue {
+                    await pause(6.0)  // recoveryOS takes a while to come up after Continue
+                }
+                // If Continue never appeared, fall through and re-OCR: the outer loop re-selects Options
+                // and tries again rather than pressing Return (which would boot the normal disk).
                 continue
             }
 

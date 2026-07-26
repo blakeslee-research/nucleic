@@ -320,12 +320,14 @@ extension MacVMEngine {
 
 #if arch(arm64)
 extension MacVMEngine {
-    /// Boot the base with a throwaway production-shaped share, verify policy/access/readiness, and
-    /// power off. There is deliberately no interactive fallback: a broken MDM payload is fatal.
+    /// Boot the finished base with a throwaway production-shaped share and verify the whole production
+    /// path — Network Volumes file access, nash, and an exec round-trip — then power off. There is
+    /// deliberately no interactive fallback: a base whose baked-in policy didn't take is fatal (the
+    /// recipe stamp is withheld) regardless of which lane delivered it.
     func networkVolumesConsentPass(bundle: MacVMBundle) async throws {
         guard let surface = surfaceHost else {
             throw MacVMError.provisionFailed(
-                "the network-volumes consent pass needs the app's display surface (not available in "
+                "the network-volumes readiness pass needs the app's display surface (not available in "
                     + "this headless context)")
         }
         // Publish the final policy/readiness pass in the Control panel and clear it on every exit.
@@ -349,33 +351,65 @@ extension MacVMEngine {
         // click loop never ran, and the recipe was stamped on a guest that still prompted for real
         // work.) Read-write, like the real workspace share.
         let mount = Self.consentProbeMount(hostDirectory: shareDir.path)
-        let config = try Self.makeConfiguration(
-            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
-            mac: Self.randomMAC(), mounts: [mount])
-        let instance = MacVMInstance(configuration: config, label: Self.baseConsentSurfaceName)
-        do {
-            try await instance.start()
-        } catch {
-            throw MacVMError.provisionFailed(
-                "could not boot the base for its permission pass: \(error)")
+
+        // Boot the finished base and wait for its in-guest agent — RETRYING once with a fresh reboot.
+        // A base that has just been through a big toolchain install plus several reboots occasionally
+        // comes up on one boot WITHOUT finishing auto-login, so the Aqua-only agent never runs and the
+        // vsock ping times out. That is a one-time transient far more often than a real break, and this
+        // is the last gate of a ~40-minute build, so a single reboot self-heal is worth far more than
+        // failing the whole build (the same "reboot → the login session comes back" the MDM drain uses).
+        var instance: MacVMInstance!
+        var agentError: Error?
+        var ready = false
+        for attempt in 1...2 {
+            let config = try Self.makeConfiguration(
+                bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+                mac: Self.randomMAC(), mounts: [mount])
+            instance = MacVMInstance(configuration: config, label: Self.baseConsentSurfaceName)
+            do {
+                try await instance.start()
+            } catch {
+                throw MacVMError.provisionFailed(
+                    "could not boot the base for its readiness pass: \(error)")
+            }
+            await surface.attach(
+                name: Self.baseConsentSurfaceName,
+                virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+            do {
+                try await awaitAgentReady(
+                    onInstance: instance, label: Self.baseConsentSurfaceName)
+                ready = true
+                break
+            } catch {
+                agentError = error
+                await surface.detach(name: Self.baseConsentSurfaceName)
+                await instance.stop()
+                if attempt < 2 {
+                    consentLog.error(
+                        """
+                        readiness boot 1: the in-guest agent did not answer (likely a one-time \
+                        auto-login miss) — rebooting the base once and retrying
+                        """)
+                }
+            }
         }
-        await surface.attach(
-            name: Self.baseConsentSurfaceName,
-            virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        guard ready else {
+            throw agentError ?? MacVMError.agentUnavailable(
+                "the base's in-guest agent never became reachable across two readiness boots")
+        }
+
         do {
-            try await awaitAgentReady(
-                onInstance: instance, label: Self.baseConsentSurfaceName)
             baseMaintenance = MacVMMaintenanceInfo(
                 name: Self.baseConsentSurfaceName, os: .macOS,
                 activity: "Verifying VM file access…", booting: false)
-            // Trigger one bounded custom-mount touch, but NEVER click a dialog. A successful MDM
-            // acknowledgement with a non-functional PPPC payload must fail here, visibly.
+            // Trigger one bounded custom-mount touch, but NEVER click a dialog. A base whose Network
+            // Volumes grant didn't actually take must fail here, visibly.
             guard try await shareTouchGranted(instance: instance, hostPath: shareDir.path) else {
                 consentLog.error(
                     "network-volumes access NOT ready: production-shaped share touch still blocked")
                 throw MacVMError.provisionFailed(
-                    "the MDM Network Volumes policy did not authorize the production-shaped mount; "
-                        + "no interactive fallback exists")
+                    "the base's Network Volumes permission did not authorize the production-shaped "
+                        + "mount; no interactive fallback exists")
             }
             // Error level so it PERSISTS in the unified log (info/debug are memory-only and were
             // absent exactly when this pass needed diagnosing).
