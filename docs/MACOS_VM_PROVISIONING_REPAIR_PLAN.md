@@ -1017,12 +1017,14 @@ consecutively, then once end to end through `buildBaseImage`.
       (`revalidateBaseMDMPolicy`). The enrolled base takes `.update` → `pushProfiles` — the exact
       path that already succeeded. Expect apsd to keep failing (see 5) — the drain does not need it;
       capture the apsd/BAA lines anyway as the evidence bundle for the Apple feedback report.
-- [ ] D.2 **Make the Mode A drain deterministic:** in `enrollBaseInMDM`, replace the 25 s nudge
-      cadence with: (1) ~90 s quiet wait after `Authenticate` (let any natural sequence finish);
-      (2) **reboot the guest with the server still up**, await agent ready (auto-login fires the
-      login sync); (3) wait up to a new `drainTimeout` (default ≥ 420 s, decoupled from
-      `approvalTimeout`). Delete `nudgeMDMCheckIn`'s cadence wiring; keep a single cold-start
-      kickstart as the Mode B nudge, with reboot as its fallback.
+- [x] D.2 **Make the Mode A drain deterministic** — done (`MacVMEngine+MDM.swift`). `enrollBaseInMDM`
+      now calls `drainQueueForModeA`, which escalates: (1) 90 s quiet wait for a natural check-in;
+      (2) `coldStartMDMClient` (`launchctl kickstart -k … || kickstart …`) + 150 s wait — the proven
+      cheap trigger; (3) **reboot the guest with the server still listening** (`shutdownBaseGuest` →
+      `instance.start()` → `awaitAgentReady`), whose auto-login runs the login-time Idle sync, then a
+      420 s `drainRebootDrainSeconds` wait. `nudgeMDMCheckIn` and the `waitForDrain` nudge cadence are
+      deleted; `waitForDrain` is now a pure poll. Mode B (`pushProfiles`) uses a single
+      `coldStartMDMClient` (a live clone must not be rebooted under a user). Builds clean.
 - [ ] D.3 **Solo-run invariant:** the MDM pass (and any base-mutating boot) refuses to start — with a
       named error — while another macOS VM is live, so the base can never boot onto a rotated
       identity mid-build.
