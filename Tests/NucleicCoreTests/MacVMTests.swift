@@ -1,6 +1,10 @@
+import CoreGraphics
+import CoreText
 import Foundation
+import ImageIO
 import NucleicProtocol
 import Testing
+import UniformTypeIdentifiers
 
 @testable import NucleicCore
 
@@ -1830,6 +1834,94 @@ import Testing
         #expect(click.y == 468)
         // A 2× recognition capture recognizes the SAME normalized box; the click must not move.
         #expect(click == MacVMEngine.clickPoint(forNormalizedBox: box))
+    }
+
+    /// Render `lines` as dark text on a light background at the surface's capture size and encode it
+    /// the way a capture is encoded. Synthesized rather than checked in as a fixture so the test needs
+    /// no binary asset and stays legible about what it is asserting.
+    static func syntheticCapture(
+        _ lines: [String], width: Int = 1920, height: Int = 1200
+    ) -> Data? {
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
+        else { return nil }
+        context.setFillColor(CGColor(red: 0.96, green: 0.96, blue: 0.96, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 40, nil)
+        for (index, line) in lines.enumerated() {
+            let attributed = NSAttributedString(
+                string: line,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1),
+                ])
+            context.textPosition = CGPoint(x: 120, y: height - 200 - (index * 90))
+            CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+        }
+        guard let image = context.makeImage() else { return nil }
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            out, UTType.jpeg.identifier as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return out as Data
+    }
+
+    /// The recognizer must actually recognize. Everything else in this file tests what the classifier
+    /// does with recognized lines — nothing asserted that any line ever comes back, and that is exactly
+    /// where a live run failed: Vision returned nothing for 566 consecutive frames of a perfectly sharp
+    /// screenshot, `try?` discarded the reason, and the loop dutifully classified every frame
+    /// `.unknown` and cycled Settings panes until its deadline. An end-to-end assertion over the real
+    /// entry point is the cheap check that would have caught it before a 40-minute base build did.
+    @Test func recognizerActuallyReadsTextFromACapture() async throws {
+        let capture = try #require(
+            Self.syntheticCapture(["Nucleic MDM Enrollment", "Enroll", "Password"]),
+            "could not synthesize a capture to recognize")
+        let recognition = await MacVMEngine.recognizeTextLines(
+            inCapture: capture, lexicon: MacVMEngine.approvalLexicon)
+        #expect(recognition.failure == nil, "recognizer reported: \(recognition.failure ?? "")")
+        #expect(!recognition.lines.isEmpty, "the recognizer returned no observations at all")
+        let joined = recognition.lines.map(\.text).joined(separator: " ")
+        #expect(MacVMEngine.fuzzyContains(joined, "Enrollment"))
+        #expect(MacVMEngine.fuzzyContains(joined, "Enroll"))
+        // And the whole pipeline, not just the recognizer: these lines must drive a real action.
+        #expect(
+            MacVMEngine.stateLabel(MacVMEngine.uamdmApprovalAction(in: recognition.lines))
+                == "install")
+    }
+
+    /// The gate that turns "five silent minutes then blame the guest" into an instant, named failure.
+    /// It must pass on a healthy host — if this ever fails, the approval loop could not have worked.
+    @Test func textRecognitionSelfTestPassesOnAHealthyHost() async {
+        #expect(await MacVMEngine.verifyTextRecognition() == nil)
+    }
+
+    /// A recognizer failure must be *reported*, never silently returned as "no text on screen" — the
+    /// conflation that made a broken recognizer look like a blank framebuffer for a whole run.
+    @Test func recognizerReportsFailureRatherThanReadingAsAnEmptyScreen() async {
+        let notAnImage = Data("this is not an image".utf8)
+        let recognition = await MacVMEngine.recognizeTextLines(inCapture: notAnImage)
+        #expect(recognition.lines.isEmpty)
+        #expect(recognition.failure != nil, "an undecodable capture must report why, not read as empty")
+    }
+
+    /// Recognition boxes must be usable as clicks: normalized, inside the frame, and landing inside
+    /// the surface's input space after conversion — whatever resolution the capture was.
+    @Test func recognizedBoxesConvertToClicksInsideTheInputSpace() async throws {
+        let capture = try #require(Self.syntheticCapture(["Nucleic MDM Enrollment", "Enroll"]))
+        let lines = await MacVMEngine.recognizeTextLines(inCapture: capture).lines
+        try #require(!lines.isEmpty)
+        for line in lines {
+            #expect(line.box.minX >= 0 && line.box.maxX <= 1)
+            #expect(line.box.minY >= 0 && line.box.maxY <= 1)
+            let point = MacVMEngine.clickPoint(
+                forNormalizedBox: line.box, in: MacVMEngine.surfaceInputSize)
+            #expect(point.x >= 0 && point.x <= Int(MacVMEngine.surfaceInputSize.width))
+            #expect(point.y >= 0 && point.y <= Int(MacVMEngine.surfaceInputSize.height))
+        }
     }
 
     @Test func passwordFieldFuzzyMatchAndEditDistanceBounds() {

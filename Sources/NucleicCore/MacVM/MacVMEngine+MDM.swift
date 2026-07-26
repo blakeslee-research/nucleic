@@ -386,6 +386,10 @@ extension MacVMEngine {
         case drainTimedOut(pending: Int)
         case preflightFailed(String)
         case profileInstallRejected(String)
+        /// The host cannot read the guest's screen at all, so no GUI approval is possible. Raised
+        /// **before** the approval loop by its self-test rather than after a five-minute timeout that
+        /// blamed the guest.
+        case textRecognitionUnavailable(String)
         public var description: String {
             switch self {
             case .guestCommandFailed(let s): return "MDM guest step failed: \(s)"
@@ -408,6 +412,11 @@ extension MacVMEngine {
                 return "macOS rejected the enrollment profile at install time. On-screen: \(screen). "
                     + "The ManagedClient log in this attempt's diagnostics names the failing "
                     + "validation step."
+            case .textRecognitionUnavailable(let detail):
+                return "the host cannot read the guest's screen, so the MDM approval cannot be "
+                    + "driven: \(detail). Every step of this pass (opening the profile, pressing "
+                    + "Enroll, answering the password sheet) is driven by recognizing text in the "
+                    + "framebuffer, so this is fatal rather than degraded."
             case .preflightFailed(let detail):
                 return "MDM pre-flight failed — the guest cannot complete this enrollment "
                     + "(reach=server reachable at all [required], profile=staged profile parses as "
@@ -1410,9 +1419,25 @@ extension MacVMEngine {
         isComplete: @escaping () async -> Bool
     ) async throws {
         let password = try resolveAgentPassword()
+
+        // Prove the recognizer works in THIS process before anything depends on it, and warm Vision's
+        // models while the clock is not running. Every action this loop takes is downstream of OCR, so
+        // a recognizer that cannot run makes the whole pass a five-minute no-op that then blames the
+        // guest — which is exactly what a live run did. Checked BEFORE the deadline is taken: the cold
+        // model load is measured in tens of seconds and must not come out of the approval budget.
+        if let failure = await Self.verifyTextRecognition() {
+            recorder?.note("text recognition self-test FAILED: \(failure)")
+            throw MDMOrchestrationError.textRecognitionUnavailable(failure)
+        }
+        recorder?.note("text recognition self-test passed (Vision models warm)")
+
         let deadline = Date().addingTimeInterval(approvalTimeout)
 
         var lastCapture: Data?
+        /// Frames that produced real capture bytes but no recognized text — the signature of a broken
+        /// recognizer rather than a blank screen, and the difference the final message must state.
+        var capturedButUnread = 0
+        var lastRecognitionFailure: String?
         var lastLines: [(text: String, box: CGRect)] = []
         var rowClicks = 0, installClicks = 0
         var lastRowClickAt: Date?, lastInstallClickAt: Date?
@@ -1436,8 +1461,16 @@ extension MacVMEngine {
                 continue
             }
             lastCapture = capture
-            let lines = await Self.recognizeTextLines(
+            let recognition = await Self.recognizeTextLines(
                 inCapture: capture, lexicon: Self.approvalLexicon)
+            let lines = recognition.lines
+            if let failure = recognition.failure, failure != lastRecognitionFailure {
+                // Once per distinct failure, not once per frame: a broken recognizer would otherwise
+                // write hundreds of identical lines and bury everything else in the transcript.
+                lastRecognitionFailure = failure
+                recorder?.note("text recognition failure: \(failure)")
+            }
+            if lines.isEmpty { capturedButUnread += 1 }
             lastLines = lines
             let action = Self.uamdmApprovalAction(in: lines, profile: profile)
             // Once the ENROLLMENT UI (profile row / review sheet / installed) has appeared, stop
@@ -1552,7 +1585,10 @@ extension MacVMEngine {
                     if let check = await surface.captureForRecognition(name: target.name) {
                         let after = await Self.recognizeTextLines(
                             inCapture: check, lexicon: Self.approvalLexicon)
-                        landed = Self.passwordFieldBox(in: after) == nil
+                        // A recognition FAILURE must not read as "the placeholder is gone" — that
+                        // would submit into a field we never confirmed was filled.
+                        landed = after.failure == nil && !after.lines.isEmpty
+                            && Self.passwordFieldBox(in: after.lines) == nil
                     }
                     recorder?.note(
                         "\"\(sheet)\" attempt \(attempts + 1): password landed in field=\(landed)")
@@ -1613,19 +1649,40 @@ extension MacVMEngine {
             try? await Task.sleep(nanoseconds: acted ? 900_000_000 : 400_000_000)
         }
 
-        // Distinguish "the framebuffer never rendered" from "the screen rendered and we didn't know
-        // it": they have opposite fixes, and until now both surfaced as the same sentence.
+        // Three different faults used to share one sentence, and it named the wrong one. "Recognized
+        // nothing" was reported as *"the guest framebuffer appears blank"* — but a run that hit it had
+        // captured 566 sharp, text-filled screenshots; the recognizer was what had failed. Blaming the
+        // framebuffer sent the investigation to the capture path, which was working.
+        //
+        // So the three are now separated by what the run actually observed: no capture at all, capture
+        // bytes that no text could be read from, or a screen that was read and not understood.
         let blind = recorder?.onlyBlankFrames(atLeast: 4) ?? false
-        let reason = blind
-            ? "every approval capture recognized no text — the guest framebuffer appears blank to the "
-                + "host surface rather than showing an unrecognized screen"
-            : "expected Device Management approval state was not reached "
-                + "(password sheets answered: "
-                + (authAttempts.isEmpty
-                    ? "none"
-                    : authAttempts.sorted { $0.key < $1.key }
-                        .map { "\($0.key)×\($0.value)" }.joined(separator: ", "))
-                + ")"
+        let reason: String
+        if blind, capturedButUnread > 0 {
+            let measured: String = lastCapture
+                .flatMap { Self.imageSize(ofCapture: $0) }
+                .map { " (\(Int($0.width))×\(Int($0.height))px)" } ?? ""
+            let attribution: String
+            if let failure = lastRecognitionFailure {
+                attribution = " — \(failure)"
+            } else {
+                attribution = " — it reported no error, so the frames may genuinely be blank; "
+                    + "compare frame-*.jpg here, which are the exact bytes it was given"
+            }
+            reason = "text recognition read nothing from \(capturedButUnread) captured frame(s) "
+                + "that did contain image data\(measured). The framebuffer is being captured; the "
+                + "RECOGNIZER is the failing part\(attribution)"
+        } else if blind {
+            reason = "every approval capture came back empty — the guest framebuffer appears blank "
+                + "to the host surface rather than showing an unrecognized screen"
+        } else {
+            let answered: String = authAttempts.isEmpty
+                ? "none"
+                : authAttempts.sorted { $0.key < $1.key }
+                    .map { "\($0.key)×\($0.value)" }.joined(separator: ", ")
+            reason = "expected Device Management approval state was not reached "
+                + "(password sheets answered: \(answered))"
+        }
         let diagnostic = await recordMDMApprovalDiagnostic(
             bundle: bundle, target: target, capture: lastCapture, lines: lastLines,
             reason: reason, recorder: recorder)
