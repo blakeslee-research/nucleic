@@ -232,7 +232,26 @@ public struct MacVMBaseProgress: Sendable, Equatable {
         case provisioning
         /// Baking the native `NucleicVMAgent.app` (+ LaunchAgent + TCC grants) into the base.
         case installingAgent
+        // ── The base-policy / finalize sub-stages (docs/MACOS_VM_POLICY_ALTERNATIVE.md). These split
+        //    what used to be one opaque "Finalizing the base image" step into the specific things that
+        //    actually happen, so the settings checklist shows real progress through the Lane B
+        //    Recovery/TCC dance and the seal. macOS-only; the Linux build keeps using `finalizing`.
+        /// Lane B step 1: boot to Recovery and `csrutil disable`.
+        case disablingSIP
+        /// Lane B step 2: write the agent's TCC grants into the system datastore (SIP off).
+        case writingGrants
+        /// Lane B step 3: boot to Recovery and `csrutil enable`.
+        case reenablingSIP
+        /// Lane B step 4: confirm the grants survived re-enabling SIP.
+        case verifyingPolicy
+        /// Lane A: enroll the local MDM and install its policy profiles.
+        case applyingPolicy
+        /// Boot the finished base and prove it mounts the workspace, runs nash, and execs.
+        case verifyingReadiness
+        /// Power the guest off cleanly and stamp the recipe so the base can be cloned.
+        case sealing
         /// Reading back readiness + shutting the guest down cleanly so the base can be cloned.
+        /// Retained for the Linux build (and older callers); the macOS flow uses the sub-stages above.
         case finalizing
         case ready
     }
@@ -269,6 +288,13 @@ public struct MacVMBaseProgress: Sendable, Equatable {
         case (.provisioning, .macOS): return "Installing the dev toolchain (Xcode, simulators, node, python)"
         case (.provisioning, .linux): return "Installing the narOS desktop + toolchain"
         case (.installingAgent, _): return "Installing the in-guest agent + computer-use permissions"
+        case (.disablingSIP, _): return "Disabling System Integrity Protection (macOS Recovery)"
+        case (.writingGrants, _): return "Granting base permissions (file, network, screen recording)"
+        case (.reenablingSIP, _): return "Re-enabling System Integrity Protection (macOS Recovery)"
+        case (.verifyingPolicy, _): return "Verifying the permission grants survived"
+        case (.applyingPolicy, _): return "Enrolling MDM and installing policy profiles"
+        case (.verifyingReadiness, _): return "Verifying the base boots, mounts, and builds"
+        case (.sealing, _): return "Sealing the base image"
         case (.finalizing, _): return "Finalizing the base image"
         case (.ready, .macOS): return "Base macOS image ready"
         case (.ready, .linux): return "Base narOS image ready"

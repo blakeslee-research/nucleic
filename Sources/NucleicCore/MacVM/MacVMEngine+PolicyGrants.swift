@@ -185,9 +185,11 @@ extension MacVMEngine {
         defer { baseMaintenance = nil }
 
         // 1. Recovery → csrutil disable.
+        baseProgress = MacVMBaseProgress(phase: .disablingSIP, fraction: nil)
         try await toggleSIPViaRecovery(bundle: bundle, disable: true)
 
         // 2. Normal boot → write the grants SIP-off, then read them back.
+        baseProgress = MacVMBaseProgress(phase: .writingGrants, fraction: nil)
         let wrote = try await runPolicyGrants(bundle: bundle, verifyOnly: false)
         guard wrote.sipDisabled == true else {
             throw MacVMError.provisionFailed(
@@ -205,10 +207,12 @@ extension MacVMEngine {
             "Lane B grants written SIP-off: \(wrote.summary, privacy: .public)")
 
         // 3. Recovery → csrutil enable (the sealed base must ship SIP-on).
+        baseProgress = MacVMBaseProgress(phase: .reenablingSIP, fraction: nil)
         try await toggleSIPViaRecovery(bundle: bundle, disable: false)
 
         // 4. Normal boot → confirm the grants SURVIVED re-enabling SIP. This is Lane B's one
         //    load-bearing assumption (Risk 1); it is verified here, not assumed.
+        baseProgress = MacVMBaseProgress(phase: .verifyingPolicy, fraction: nil)
         let verified = try await runPolicyGrants(bundle: bundle, verifyOnly: true)
         guard verified.sipDisabled == false else {
             throw MacVMError.provisionFailed(
