@@ -175,9 +175,12 @@ extension MacVMEngine {
         carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws {
         var status = base
+        startBuildHostLog(bundle: bundle, label: "macOS provision (lane=\(MacVMSettings.policyLane))")
+        defer { hostLog("── provisionAndFinalize returned ──"); buildLogURL = nil }
 
         // Phase 1: create/reuse the account and land only the control plane needed by Mode A. No
         // protected custom mount or heavyweight network/toolchain work occurs before MDM policy.
+        hostLog("Phase 1: installing the minimal exec agent (declarativeFirstBoot=\(declarativeFirstBoot))")
         baseProgress = MacVMBaseProgress(
             phase: declarativeFirstBoot ? .firstBootSetup : .installingAgent, fraction: nil)
         let minimal: ProvisionResult
@@ -185,10 +188,12 @@ extension MacVMEngine {
             minimal = try await installMinimalAgent(
                 bundle: bundle, declarativeFirstBoot: declarativeFirstBoot)
         } catch {
+            hostLog("Phase 1 FAILED: \(error)")
             baseProgress = nil
             throw MacVMError.provisionFailed(
                 "the minimal exec-agent pass failed before MDM enrollment: \(error)")
         }
+        hostLog("Phase 1 OK: account+agent installed (sipDisabled=\(minimal.sipDisabled))")
         status.accountProvisioned = minimal.provisioned
         status.agentInstalled = minimal.agentInstalled
         status.sipDisabled = minimal.sipDisabled
@@ -207,17 +212,20 @@ extension MacVMEngine {
         // PPPC/notification profiles. Either way a partial/failed pass is fatal: the recipe stamp is
         // withheld and the base is left retry-stale. (docs/MACOS_VM_POLICY_ALTERNATIVE.md.)
         let policyLane = MacVMSettings.policyLane
+        hostLog("Phase 2: applying base policy (lane=\(policyLane))")
         switch policyLane {
         case .datastore:
             do {
                 // policyGrantsPass reports its own fine-grained phases (disabling SIP → writing grants
                 // → re-enabling SIP → verifying), so the settings checklist shows each step.
-                try await policyGrantsPass(bundle: bundle)
+                let readback = try await policyGrantsPass(bundle: bundle)
+                hostLog("Phase 2 OK (Lane B): \(readback.summary)")
                 status.policyGrantsVerified = true
                 status.axAgentReady = true      // Lane B grants Accessibility + Screen Recording + PostEvent
                 status.sipDisabled = false       // re-enabled before the base is sealed
                 writeBaseStatus(bundle, status)
             } catch {
+                hostLog("Phase 2 FAILED (Lane B): \(error)")
                 baseProgress = nil
                 throw MacVMError.provisionFailed(
                     "Lane B datastore policy grants failed: \(error). The recipe stamp was withheld; "
@@ -247,6 +255,7 @@ extension MacVMEngine {
 
         // Phase 3: only after policy exists, run the full toolchain/apps/packages provisioner. This
         // second HID boot is no longer the account-creation boot, so never replay declarative setup.
+        hostLog("Phase 3: running the full toolchain provisioner (HID boot)")
         baseProgress = MacVMBaseProgress(phase: .provisioning, fraction: nil)
         let result: ProvisionResult
         do {
@@ -254,9 +263,13 @@ extension MacVMEngine {
                 bundle: bundle,
                 carryAppPaths: carryAppPaths, carryPackageIDs: carryPackageIDs)
         } catch {
+            hostLog("Phase 3 FAILED: \(error)")
             baseProgress = nil
             throw MacVMError.provisionFailed(String(describing: error))
         }
+        hostLog(
+            "Phase 3 OK: provisioned=\(result.provisioned) agent=\(result.agentInstalled) "
+                + "sipDisabled=\(result.sipDisabled)")
         status.provisioned = result.provisioned
         status.agentInstalled = result.agentInstalled
         status.sipDisabled = result.sipDisabled
@@ -276,15 +289,18 @@ extension MacVMEngine {
         // The old consent click is not allowed to rescue a broken policy. Boot the finished base and
         // require the exact production-shaped custom mount, nash, and an exec round-trip to succeed
         // immediately; a prompt or a dead exec surface is failure.
+        hostLog("Phase 4: booting the finished base to verify readiness (mount + nash + exec)")
         baseProgress = MacVMBaseProgress(phase: .verifyingReadiness, fraction: nil)
         do {
             try await networkVolumesConsentPass(bundle: bundle)
         } catch {
+            hostLog("Phase 4 FAILED (readiness): \(error)")
             baseProgress = nil
             throw MacVMError.provisionFailed(
                 "the base's policy was installed, but the production-shaped network-volume readiness "
                     + "probe failed without interactive fallback: \(error) The recipe stamp was withheld.")
         }
+        hostLog("Phase 4 OK: base readiness verified")
         // The MDM lane additionally requires the persisted host MDM identity on disk; the datastore
         // lane has no such artifact — its invariant is the verified TCC grants (checked above).
         baseProgress = MacVMBaseProgress(phase: .sealing, fraction: nil)
@@ -299,6 +315,7 @@ extension MacVMEngine {
         }
         status.provisioningRecipe = Self.macOSProvisioningRecipe
         writeBaseStatus(bundle, status)
+        hostLog("SEALED: recipe v\(Self.macOSProvisioningRecipe) stamped — base is ready")
         baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
     }
 
