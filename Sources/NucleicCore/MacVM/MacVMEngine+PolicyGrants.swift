@@ -1,0 +1,485 @@
+import CoreGraphics
+import Foundation
+import os
+
+#if arch(arm64)
+import Virtualization
+#endif
+
+private let policyLog = Logger(subsystem: "com.nucleic", category: "macvm.policygrants")
+
+// MARK: - Lane B — deterministic datastore policy grants under transient SIP-off
+//
+// docs/MACOS_VM_POLICY_ALTERNATIVE.md. Instead of enrolling the base in a local MDM to deliver a PPPC
+// profile (Lane A — broken on macOS 27 by the apsd/APNs regression, and dependent on OCR-driven
+// enrollment approval), Lane B grants everything by writing the system's own datastores directly:
+//
+//   1. Recovery boot → `csrutil disable`     (host drives recoveryOS Terminal via the display surface)
+//   2. Normal boot   → write the agent's TCC rows into the system TCC.db + disable notification sources,
+//                      then read them back    (deterministic, over the vsock exec channel; no OCR)
+//   3. Recovery boot → `csrutil enable`
+//   4. Normal boot   → confirm the rows SURVIVED re-enabling SIP  (Lane B's load-bearing assumption)
+//
+// Every step's success is asked of the GUEST (a `csrutil status` line, a `TCC.db` read-back), never of
+// the screen — the recovery HID is only how the one fixed `csrutil` command is typed. The sealed base
+// ships SIP-ON with the grants baked in. Strictly more capable than Lane A: a TCC row can grant Screen
+// Recording, which no MDM PPPC payload can ever grant silently.
+extension MacVMEngine {
+    /// Surface/VM label for the SIP-off datastore write + read-back boots.
+    public static let basePolicyGrantsSurfaceName = "base-policy-grants"
+    /// Surface/VM label for the recoveryOS `csrutil` toggle boots.
+    public static let baseRecoverySurfaceName = "base-recovery"
+
+    /// The exact TCC services Lane B writes for the agent bundle id, and the read-back gate asserts.
+    /// FDA + Network Volumes remove the "Data Access Blocked" banner and the virtioFS custom-mount
+    /// prompt (the "mac_vm_exec never returns" hang); Screen Recording is the one grant no MDM PPPC
+    /// payload can silently deliver; Accessibility + PostEvent are the semantic AX agent's control +
+    /// input. Kept in lockstep with `scripts/macvm-policy-grants.sh`'s `SERVICES`.
+    static let policyGrantServices = [
+        "kTCCServiceSystemPolicyAllFiles",
+        "kTCCServiceSystemPolicyNetworkVolumes",
+        "kTCCServiceScreenCapture",
+        "kTCCServiceAccessibility",
+        "kTCCServicePostEvent",
+    ]
+
+    /// Vocabulary for the recoveryOS OCR pass — the labels the loop must find to reach Terminal, plus
+    /// the ones it must recognize to advance a language / user-selection screen. Single words (Vision
+    /// matches `customWords` at the word stage), lowercased like ``approvalLexicon``.
+    static let recoveryLexicon: Set<String> = [
+        "recovery", "utilities", "terminal", "options", "continue", "reinstall", "macos",
+        "disk", "utility", "restore", "safari", "language", "select", "user", "password",
+        "administrator", "admin", "agent", "next", "unlock",
+    ]
+
+    /// The bundled `scripts/macvm-policy-grants.sh` (packaged under `Resources/macvm/`), or, for a
+    /// dev/SwiftPM run, the copy in the source tree. Mirrors ``resolveProvisionScript()``.
+    func resolvePolicyGrantsScript() -> URL? {
+        if let bundled = Bundle.main.resourceURL?
+            .appendingPathComponent("macvm/macvm-policy-grants.sh"),
+            FileManager.default.fileExists(atPath: bundled.path)
+        {
+            return bundled
+        }
+        return Self.devRepoRoot()?.appendingPathComponent("scripts/macvm-policy-grants.sh")
+    }
+
+    // MARK: - Pure helpers (unit-tested)
+
+    /// Compose the vsock `remoteBody` that runs `macvm-policy-grants.sh` in the guest without staging a
+    /// file or mounting a share (which would itself trip the Network Volumes prompt this is granting):
+    /// the whole script arrives base64'd on stdin and is piped into `sudo bash`, with parameters passed
+    /// as `sudo`-set environment variables — so nothing sensitive rides a command line, and the script
+    /// body is never word-split.
+    ///
+    /// `csreqHex` is the agent's compiled designated-requirement blob as hex (from
+    /// ``designatedRequirementData(forAgentAt:)``), or `nil` for an ad-hoc build with no requirement —
+    /// then the rows are written with `csreq` NULL and `requireCsreq` must be false.
+    static func policyGrantsRemoteBody(
+        scriptBase64: String, csreqHex: String?, requireCsreq: Bool, user: String, verifyOnly: Bool
+    ) -> String {
+        let hex = csreqHex ?? ""
+        let env =
+            "NUCLEIC_VMAGENT_CSREQ_HEX=\(shQuote(hex)) "
+            + "NUCLEIC_REQUIRE_CSREQ=\(requireCsreq ? "1" : "0") "
+            + "NUCLEIC_POLICY_GRANTS_VERIFY_ONLY=\(verifyOnly ? "1" : "0") "
+            + "NUCLEIC_AGENT_USER=\(shQuote(user))"
+        return "printf %s \(shQuote(scriptBase64)) | /usr/bin/base64 --decode "
+            + "| /usr/bin/sudo \(env) /bin/bash"
+    }
+
+    /// What the guest reported back from `macvm-policy-grants.sh` — parsed from its stdout markers,
+    /// never its exit code (a partial failure must name the row that broke).
+    struct PolicyGrantsReadback: Sendable, Equatable {
+        /// From the `SIP=` marker: `true` = SIP disabled this boot, `false` = enabled, `nil` = not reported.
+        var sipDisabled: Bool?
+        /// service → (auth_value string, whether its `csreq` blob is non-null).
+        var grants: [String: GrantRow] = [:]
+        /// The script's own verdict (`POLICY_GRANTS_OK`).
+        var ok = false
+        /// The reason string after `POLICY_GRANTS_FAIL:` when not OK.
+        var failReason: String?
+        /// notification-source label → state (`disabled`/`present`/…) — logged, never gated.
+        var notif: [String: String] = [:]
+
+        struct GrantRow: Sendable, Equatable {
+            var auth: String
+            var hasCsreq: Bool
+        }
+
+        /// A compact one-line summary for the log/error.
+        var summary: String {
+            let rows = grants.keys.sorted().map { key -> String in
+                let row = grants[key]!
+                return "\(key)=\(row.auth)\(row.hasCsreq ? "+req" : "")"
+            }
+            return "sip=\(sipDisabled.map(String.init) ?? "?") ok=\(ok) [\(rows.joined(separator: " "))]"
+        }
+    }
+
+    /// Parse the machine-readable markers `macvm-policy-grants.sh` writes to stdout.
+    static func parsePolicyGrantsMarkers(_ output: String) -> PolicyGrantsReadback {
+        var result = PolicyGrantsReadback()
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("SIP=") {
+                result.sipDisabled = (String(line.dropFirst(4)) == "1")
+            } else if line.hasPrefix("GRANT ") {
+                // GRANT <service> auth=<n> csreq=<0|1>
+                let parts = line.split(separator: " ").map(String.init)
+                guard parts.count >= 4 else { continue }
+                let service = parts[1]
+                var auth = "none"
+                var hasCsreq = false
+                for token in parts.dropFirst(2) {
+                    let kv = token.split(separator: "=", maxSplits: 1).map(String.init)
+                    guard kv.count == 2 else { continue }
+                    switch kv[0] {
+                    case "auth": auth = kv[1]
+                    case "csreq": hasCsreq = (kv[1] == "1")
+                    default: break
+                    }
+                }
+                result.grants[service] = .init(auth: auth, hasCsreq: hasCsreq)
+            } else if line.hasPrefix("NOTIF ") {
+                let kv = String(line.dropFirst(6)).split(separator: "=", maxSplits: 1).map(String.init)
+                if kv.count == 2 { result.notif[kv[0]] = kv[1] }
+            } else if line == "POLICY_GRANTS_OK" {
+                result.ok = true
+            } else if line.hasPrefix("POLICY_GRANTS_FAIL") {
+                result.ok = false
+                if let colon = line.firstIndex(of: ":") {
+                    result.failReason = String(line[line.index(after: colon)...])
+                        .trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        return result
+    }
+}
+
+#if arch(arm64)
+extension MacVMEngine {
+    /// Lane B end-to-end (docs/MACOS_VM_POLICY_ALTERNATIVE.md): disable SIP in Recovery, write + verify
+    /// the datastore grants SIP-off, re-enable SIP, and confirm the grants survived. Every leg is
+    /// fail-closed: a `csrutil` toggle that didn't take, a row that didn't land, or a grant that didn't
+    /// survive SIP re-enable throws, so the recipe stamp is withheld and the base is left retry-stale.
+    /// Returns the final (SIP-on) read-back for the caller's log.
+    @discardableResult
+    func policyGrantsPass(bundle: MacVMBundle) async throws -> PolicyGrantsReadback {
+        guard surfaceHost != nil else {
+            throw MacVMError.provisionFailed(
+                "the Lane B policy-grants pass needs the app's display surface to drive recoveryOS "
+                    + "(not available in this headless context)")
+        }
+        guard #available(macOS 13.0, *) else {
+            throw MacVMError.provisionFailed(
+                "Lane B needs the macOS 13+ Recovery boot option (VZMacOSVirtualMachineStartOptions."
+                    + "startUpFromMacOSRecovery); use the MDM lane on older hosts")
+        }
+        baseMaintenance = MacVMMaintenanceInfo(
+            name: Self.basePolicyGrantsSurfaceName, os: .macOS,
+            activity: "Applying policy grants…", booting: true)
+        defer { baseMaintenance = nil }
+
+        // 1. Recovery → csrutil disable.
+        try await toggleSIPViaRecovery(bundle: bundle, disable: true)
+
+        // 2. Normal boot → write the grants SIP-off, then read them back.
+        let wrote = try await runPolicyGrants(bundle: bundle, verifyOnly: false)
+        guard wrote.sipDisabled == true else {
+            throw MacVMError.provisionFailed(
+                "the guest booted with SIP still ENABLED after the Recovery `csrutil disable` step, so "
+                    + "the system TCC.db write was refused. The recoveryOS toggle did not take (a spike "
+                    + "risk on macOS 27 VMs — docs/MACOS_VM_POLICY_ALTERNATIVE.md, Risk 2). Read-back: "
+                    + wrote.summary)
+        }
+        guard wrote.ok else {
+            throw MacVMError.provisionFailed(
+                "the datastore policy grants were not all written under SIP-off: "
+                    + (wrote.failReason ?? wrote.summary))
+        }
+        policyLog.error(
+            "Lane B grants written SIP-off: \(wrote.summary, privacy: .public)")
+
+        // 3. Recovery → csrutil enable (the sealed base must ship SIP-on).
+        try await toggleSIPViaRecovery(bundle: bundle, disable: false)
+
+        // 4. Normal boot → confirm the grants SURVIVED re-enabling SIP. This is Lane B's one
+        //    load-bearing assumption (Risk 1); it is verified here, not assumed.
+        let verified = try await runPolicyGrants(bundle: bundle, verifyOnly: true)
+        guard verified.sipDisabled == false else {
+            throw MacVMError.provisionFailed(
+                "the guest booted with SIP still DISABLED after the Recovery `csrutil enable` step — "
+                    + "the sealed base would ship SIP-off. Refusing to stamp. Read-back: "
+                    + verified.summary)
+        }
+        guard verified.ok else {
+            throw MacVMError.provisionFailed(
+                "the datastore policy grants did NOT survive re-enabling SIP — Lane B's load-bearing "
+                    + "assumption failed on this guest (docs/MACOS_VM_POLICY_ALTERNATIVE.md, Risk 1): "
+                    + (verified.failReason ?? verified.summary))
+        }
+        policyLog.error(
+            "Lane B grants verified under SIP-on: \(verified.summary, privacy: .public)")
+        return verified
+    }
+
+    /// Boot the writable base into recoveryOS and run one fixed `csrutil` command through Recovery's
+    /// Terminal via the display surface, then halt so the host controls the next (normal) boot. There is
+    /// no vsock agent in recoveryOS, so this leg is necessarily HID/OCR-driven; its success is confirmed
+    /// on the following normal boot (the `SIP=` read-back), not from the screen.
+    @available(macOS 13.0, *)
+    private func toggleSIPViaRecovery(bundle: MacVMBundle, disable: Bool) async throws {
+        guard let surface = surfaceHost else {
+            throw MacVMError.provisionFailed("the Recovery SIP toggle needs the display surface")
+        }
+        let command = disable ? "csrutil disable" : "csrutil enable"
+        baseMaintenance = MacVMMaintenanceInfo(
+            name: Self.baseRecoverySurfaceName, os: .macOS,
+            activity: disable ? "Disabling SIP in Recovery…" : "Re-enabling SIP in Recovery…",
+            booting: true)
+        let config = try Self.makeConfiguration(
+            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            mac: Self.randomMAC(), mounts: [])
+        let instance = MacVMInstance(configuration: config, label: Self.baseRecoverySurfaceName)
+        do {
+            try await instance.startInRecovery()
+        } catch {
+            throw MacVMError.provisionFailed(
+                "could not boot the base into macOS Recovery for the `\(command)` step: \(error)")
+        }
+        await surface.attach(
+            name: Self.baseRecoverySurfaceName,
+            virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        // Recovery is the pass most worth watching when it misbehaves; honor the observer request.
+        if baseObserverRequested {
+            await surface.setObserverVisible(name: Self.baseRecoverySurfaceName, visible: true)
+        }
+        do {
+            try await openRecoveryTerminalAndRun(surface: surface, command: command)
+            await surface.detach(name: Self.baseRecoverySurfaceName)
+            // The typed `shutdown -h now` powers recoveryOS off; wait for it, force-stopping on overrun.
+            await instance.awaitStopped(timeout: 240)
+        } catch {
+            await surface.detach(name: Self.baseRecoverySurfaceName)
+            await instance.stop()
+            throw error
+        }
+    }
+
+    /// Drive recoveryOS's GUI to open Terminal and run `command`, then `shutdown -h now`. Structured as
+    /// a bounded OCR loop that advances whatever recovery screen is up (language / user-auth / the main
+    /// Recovery window) until Terminal is open, then types the fixed command. Throws if Terminal never
+    /// opens before the deadline — the caller treats that as a failed toggle (fail-closed).
+    @available(macOS 13.0, *)
+    private func openRecoveryTerminalAndRun(
+        surface: any MacVMSurfaceHost, command: String, timeout: TimeInterval = 300
+    ) async throws {
+        func pause(_ seconds: Double) async {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
+        func lines() async -> [(text: String, box: CGRect)] {
+            guard let capture = await surface.captureForRecognition(name: Self.baseRecoverySurfaceName)
+            else { return [] }
+            return await Self.recognizeTextLines(
+                inCapture: capture, lexicon: Self.recoveryLexicon).lines
+        }
+        // Move-settle-click: the pointer move is its own event with a settle before the button-down, the
+        // click-race fix the MDM approval loop learned. Coordinates are the fixed 1920×1200 input space.
+        func click(_ box: CGRect) async {
+            let point = Self.clickPoint(forNormalizedBox: box)
+            await surface.send(name: Self.baseRecoverySurfaceName, .move(x: point.x, y: point.y))
+            await pause(0.2)
+            await surface.send(
+                name: Self.baseRecoverySurfaceName,
+                .click(x: point.x, y: point.y, button: .left, count: 1))
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        let agentPassword = try? resolveAgentPassword()
+        var answeredAuth = false
+        // Recovery presents the desktop a beat after boot; let it settle before the first OCR.
+        await pause(12)
+
+        while Date() < deadline {
+            let recognized = await lines()
+
+            // (a) Terminal reachable? Open Utilities → Terminal, then run the command.
+            if let utilities = recognized.first(where: { Self.fuzzyEquals($0.text, "Utilities") }) {
+                await click(utilities.box)
+                await pause(1.0)
+                let menu = await lines()
+                if let terminal = menu.first(where: { Self.fuzzyEquals($0.text, "Terminal") }) {
+                    await click(terminal.box)
+                    await pause(3.5)  // Terminal cold-launch in recoveryOS
+                    await runInRecoveryTerminal(
+                        surface: surface, command: command, agentPassword: agentPassword)
+                    return
+                }
+                // The menu didn't reveal Terminal — dismiss and retry from the top.
+                await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "esc"))
+                await pause(0.8)
+                continue
+            }
+
+            // (b) A user-auth / password screen gates entry to Recovery on some configs. Answer it once
+            //     with the agent password (best-effort); the field placeholder is fuzzily located.
+            if !answeredAuth, let password = agentPassword,
+               let field = Self.passwordFieldBox(in: recognized)
+            {
+                await click(field)
+                await pause(0.4)
+                await surface.send(name: Self.baseRecoverySurfaceName, .text(password))
+                await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "return"))
+                answeredAuth = true
+                await pause(2.5)
+                continue
+            }
+
+            // (c) A "Continue" button (language / welcome). Click it if visible, else press Return to
+            //     accept the default-highlighted choice and advance.
+            if let cont = recognized.first(where: { Self.fuzzyEquals($0.text, "Continue") }) {
+                await click(cont.box)
+            } else {
+                await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "return"))
+            }
+            await pause(2.0)
+        }
+        throw MacVMError.provisionFailed(
+            "could not reach recoveryOS Terminal to run `\(command)` within \(Int(timeout))s "
+                + "(the fully-automated Recovery navigation did not find the Utilities → Terminal path)")
+    }
+
+    /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer a possible admin
+    /// auth sheet, then halt. Kept separate so the typing sequence is one readable unit.
+    @available(macOS 13.0, *)
+    private func runInRecoveryTerminal(
+        surface: any MacVMSurfaceHost, command: String, agentPassword: String?
+    ) async {
+        func pause(_ seconds: Double) async {
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
+        let name = Self.baseRecoverySurfaceName
+        // Focus the Terminal window (center) — recoveryOS opens it foreground, but a click makes sure.
+        await surface.send(name: name, .click(x: 960, y: 600, button: .left, count: 1))
+        await pause(0.6)
+        // A dropped-first-keystroke guard (as in `typeBootstrapLaunch`): a throwaway space absorbs it,
+        // and the real command leads with a space so a still-dropped key costs the space, not `csrutil`.
+        await surface.send(name: name, .text(" "))
+        await pause(0.4)
+        await surface.send(name: name, .text(" \(command)"))
+        await surface.send(name: name, .key(chord: "return"))
+        await pause(3.0)
+        // `csrutil` may raise an admin authorization sheet on some configs; answer it best-effort.
+        if let password = agentPassword {
+            let recognized = await Self.recognizeTextLines(
+                inCapture: await surface.captureForRecognition(name: name) ?? Data(),
+                lexicon: Self.recoveryLexicon).lines
+            if let field = Self.passwordFieldBox(in: recognized) {
+                let point = Self.clickPoint(forNormalizedBox: field)
+                await surface.send(name: name, .move(x: point.x, y: point.y))
+                await pause(0.2)
+                await surface.send(name: name, .click(x: point.x, y: point.y, button: .left, count: 1))
+                await pause(0.3)
+                await surface.send(name: name, .text(password))
+                await surface.send(name: name, .key(chord: "return"))
+                await pause(2.0)
+            }
+        }
+        // Halt recoveryOS so the host owns the next (normal) boot; the toggle persists in NVRAM.
+        await surface.send(name: name, .text(" shutdown -h now"))
+        await surface.send(name: name, .key(chord: "return"))
+        await pause(2.0)
+    }
+
+    /// Boot the base normally (SIP off after step 1, or on after step 3), run
+    /// `macvm-policy-grants.sh` over the vsock exec channel, and return the parsed read-back. No share
+    /// is mounted, so the run itself can't trip the Network Volumes prompt it grants. Powers the guest
+    /// off cleanly on the way out. `verifyOnly` skips the writes and only re-reads (step 4).
+    private func runPolicyGrants(
+        bundle: MacVMBundle, verifyOnly: Bool
+    ) async throws -> PolicyGrantsReadback {
+        guard let surface = surfaceHost else {
+            throw MacVMError.provisionFailed("the policy-grants write pass needs the display surface")
+        }
+        guard let scriptURL = resolvePolicyGrantsScript() else {
+            throw MacVMError.provisionFailed(
+                "the bundled scripts/macvm-policy-grants.sh could not be located")
+        }
+        let scriptBase64 = try Data(contentsOf: scriptURL).base64EncodedString()
+        // Derive the agent's compiled code-requirement blob from the EXACT staged app, so the row is
+        // pinned to the signature actually installed (Developer-ID or ad-hoc dev build alike). A build
+        // without a derivable requirement writes csreq-NULL rows and cannot require them.
+        var csreqHex: String?
+        if let app = resolveVMAgentApp(),
+           let blob = Self.designatedRequirementData(forAgentAt: app)
+        {
+            csreqHex = blob.map { String(format: "%02x", $0) }.joined()
+        } else if !verifyOnly {
+            policyLog.error(
+                """
+                no derivable designated requirement for the staged VM agent — writing csreq-NULL TCC \
+                rows (allowed by bundle id on current builds, but not pinned to the signature; sign the \
+                agent with a stable identity for durable grants)
+                """)
+        }
+        let body = Self.policyGrantsRemoteBody(
+            scriptBase64: scriptBase64, csreqHex: csreqHex,
+            requireCsreq: csreqHex != nil, user: MacVMSettings.sshUser, verifyOnly: verifyOnly)
+
+        baseMaintenance = MacVMMaintenanceInfo(
+            name: Self.basePolicyGrantsSurfaceName, os: .macOS,
+            activity: verifyOnly ? "Verifying policy grants…" : "Writing policy grants…",
+            booting: true)
+        let config = try Self.makeConfiguration(
+            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            mac: Self.randomMAC(), mounts: [])
+        let instance = MacVMInstance(
+            configuration: config, label: Self.basePolicyGrantsSurfaceName)
+        do {
+            try await instance.start()
+        } catch {
+            throw MacVMError.provisionFailed(
+                "could not boot the base for the policy-grants \(verifyOnly ? "verify" : "write") "
+                    + "pass: \(error)")
+        }
+        await surface.attach(
+            name: Self.basePolicyGrantsSurfaceName,
+            virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
+        if baseObserverRequested {
+            await surface.setObserverVisible(
+                name: Self.basePolicyGrantsSurfaceName, visible: true)
+        }
+        do {
+            try await awaitAgentReady(
+                onInstance: instance, label: Self.basePolicyGrantsSurfaceName)
+            baseMaintenance = MacVMMaintenanceInfo(
+                name: Self.basePolicyGrantsSurfaceName, os: .macOS,
+                activity: verifyOnly ? "Verifying policy grants…" : "Writing policy grants…",
+                booting: false)
+            let channel = try await openExecChannel(
+                instance: instance, label: Self.basePolicyGrantsSurfaceName,
+                workdir: nil, env: [:], remoteBody: body)
+            async let outText = Self.drainLines(channel.stdoutLines)
+            async let errText = Self.drainLines(channel.stderrLines)
+            let outcome = await Self.awaitExit(channel, timeoutNanos: 120 * 1_000_000_000)
+            let stdout = await outText
+            let stderr = await errText
+            guard case .exited = outcome else {
+                throw MacVMError.provisionFailed(
+                    "the policy-grants script never returned within 120s"
+                        + (stderr.isEmpty ? "" : " (stderr: \(stderr.suffix(300)))"))
+            }
+            let readback = Self.parsePolicyGrantsMarkers(stdout)
+            await surface.detach(name: Self.basePolicyGrantsSurfaceName)
+            await shutdownBaseGuest(instance)
+            return readback
+        } catch {
+            await surface.detach(name: Self.basePolicyGrantsSurfaceName)
+            await instance.stop()
+            throw error
+        }
+    }
+}
+#endif

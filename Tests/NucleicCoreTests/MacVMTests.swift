@@ -1103,23 +1103,121 @@ import UniformTypeIdentifiers
         #expect(!script.contains("SKIPPING. The in-guest agent will run commands under /bin/zsh"))
         #expect(script.contains("/etc/profile.d/nucleic-nash-path.sh"))  // PATH for `nash -l`
 
-        // The provisioner writes NO TCC rows, and must not start again. It used to sqlite3-INSERT
-        // them — including the kTCCServiceSystemPolicyNetworkVolumes grant that fixes the
-        // "mac_vm_exec never returns" hang — but every one of those writes was gated on SIP being
-        // DISABLED, and SIP is a hard invariant of this base. The gate never opened: `csrutil
-        // disable` was reachable only from a recoveryOS window that was itself unreachable code, so
-        // the branch never executed in any build. It read like a working lane and was not one.
-        // Network Volumes now comes from the MDM PPPC profile, which is why the MDM pass is
-        // mandatory and fail-closed.
+        // This TOOLCHAIN provisioner writes NO TCC rows and touches SIP not at all. Under Lane B
+        // (docs/MACOS_VM_POLICY_ALTERNATIVE.md) the datastore grants ARE written under transient
+        // SIP-off — but by a SEPARATE, dedicated pass (scripts/macvm-policy-grants.sh, run over vsock
+        // in its own Recovery-toggled boot), which finishes and re-enables SIP BEFORE this script
+        // runs. Keeping the write out of this script keeps the two concerns cleanly split: this one is
+        // the SIP-on toolchain pass, and it must never itself sqlite3-INSERT into TCC.db or run
+        // `csrutil`. (The Lane B write lives in macvm-policy-grants.sh, tested separately below.)
         //
-        // Checked against EXECUTABLE lines only — the script keeps a comment explaining why each of
-        // these is gone, and that record is worth more than a whole-file substring match.
+        // Checked against EXECUTABLE lines only — the script keeps a comment explaining where the
+        // grants come from, and that record is worth more than a whole-file substring match.
         for line in script.split(separator: "\n") {
             let code = line.drop(while: { $0 == " " })
             guard !code.hasPrefix("#") else { continue }
             for banned in ["kTCCServiceSystemPolicy", "TCC.db", "csrutil", "SIP_OFF"] {
-                #expect(!code.contains(banned), "SIP-off TCC lane must stay removed: \(code)")
+                #expect(!code.contains(banned), "the toolchain provisioner must stay TCC/SIP-free: \(code)")
             }
+        }
+    }
+
+    // MARK: - Lane B — datastore policy grants (MacVMEngine+PolicyGrants)
+
+    /// The Lane B guest script grants exactly the five services keyed to the agent bundle id, writes
+    /// them into the SYSTEM TCC.db, disables the notification SOURCES (not the alerts), and reads
+    /// everything back — docs/MACOS_VM_POLICY_ALTERNATIVE.md.
+    @Test func policyGrantsScriptWritesTheFiveServicesKeyedByBundleID() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/macvm-policy-grants.sh"),
+            encoding: .utf8)
+        for service in MacVMEngine.policyGrantServices {
+            #expect(script.contains(service), "policy-grants script must grant \(service)")
+        }
+        // Keyed by BUNDLE ID (client_type 0 = allowed by bundle id), ALLOWED (auth_value 2), into the
+        // SYSTEM TCC.db, always with NAMED columns (the schema gains columns across OS releases).
+        #expect(script.contains("xyz.blakeslee.nucleic.vmagent"))
+        #expect(script.contains("/Library/Application Support/com.apple.TCC/TCC.db"))
+        #expect(script.contains("INSERT OR REPLACE INTO access"))
+        #expect(script.contains(",0,2,3,1,"))  // client_type,auth_value,auth_reason,auth_version
+        // Read-back asserts auth_value AND csreq presence per service, then a single verdict marker.
+        #expect(script.contains("SELECT auth_value FROM access"))
+        #expect(script.contains("csreq IS NOT NULL"))
+        #expect(script.contains("POLICY_GRANTS_OK"))
+        // Notification SOURCES disabled surgically (docs' preferred path), never a blanket DND.
+        #expect(script.contains("com.apple.tipsd"))
+        #expect(script.contains("com.apple.BTMNotificationAgent"))
+        #expect(script.contains("launchctl disable"))
+        #expect(!script.lowercased().contains("do not disturb"))
+    }
+
+    /// The vsock invocation pipes the base64'd script over stdin into `sudo bash` and passes its
+    /// parameters as sudo-set env — so the script body and nothing sensitive ride the command line.
+    @Test func policyGrantsRemoteBodyPipesScriptViaStdinWithEnv() {
+        let body = MacVMEngine.policyGrantsRemoteBody(
+            scriptBase64: "QUJD", csreqHex: "deadbeef", requireCsreq: true, user: "agent",
+            verifyOnly: false)
+        #expect(body.contains("printf %s 'QUJD'"))
+        #expect(body.contains("/usr/bin/base64 --decode"))
+        #expect(body.contains("/usr/bin/sudo"))
+        #expect(body.contains("/bin/bash"))
+        #expect(body.contains("NUCLEIC_VMAGENT_CSREQ_HEX='deadbeef'"))
+        #expect(body.contains("NUCLEIC_REQUIRE_CSREQ=1"))
+        #expect(body.contains("NUCLEIC_POLICY_GRANTS_VERIFY_ONLY=0"))
+        #expect(body.contains("NUCLEIC_AGENT_USER='agent'"))
+        // The script body itself never appears on the argv the guest agent runs.
+        #expect(!body.contains("INSERT OR REPLACE"))
+
+        let verify = MacVMEngine.policyGrantsRemoteBody(
+            scriptBase64: "QUJD", csreqHex: nil, requireCsreq: false, user: "agent", verifyOnly: true)
+        #expect(verify.contains("NUCLEIC_VMAGENT_CSREQ_HEX=''"))   // no blob → NULL rows
+        #expect(verify.contains("NUCLEIC_REQUIRE_CSREQ=0"))
+        #expect(verify.contains("NUCLEIC_POLICY_GRANTS_VERIFY_ONLY=1"))
+    }
+
+    /// The marker parser reads the guest's SIP state, per-service grants, and verdict from stdout —
+    /// never the exit code, so a partial failure names the row that broke.
+    @Test func parsePolicyGrantsMarkersReadsGrantsAndVerdict() {
+        let ok = """
+        SIP=1
+        GRANT kTCCServiceSystemPolicyAllFiles auth=2 csreq=1
+        GRANT kTCCServiceSystemPolicyNetworkVolumes auth=2 csreq=1
+        GRANT kTCCServiceScreenCapture auth=2 csreq=1
+        GRANT kTCCServiceAccessibility auth=2 csreq=1
+        GRANT kTCCServicePostEvent auth=2 csreq=0
+        NOTIF com.apple.tipsd=disabled
+        POLICY_GRANTS_OK
+        """
+        let readback = MacVMEngine.parsePolicyGrantsMarkers(ok)
+        #expect(readback.sipDisabled == true)
+        #expect(readback.ok)
+        #expect(readback.grants.count == 5)
+        #expect(readback.grants["kTCCServiceScreenCapture"]?.auth == "2")
+        #expect(readback.grants["kTCCServiceScreenCapture"]?.hasCsreq == true)
+        #expect(readback.grants["kTCCServicePostEvent"]?.hasCsreq == false)
+        #expect(readback.notif["com.apple.tipsd"] == "disabled")
+
+        let failed = """
+        SIP=0
+        GRANT kTCCServiceScreenCapture auth=none csreq=0
+        POLICY_GRANTS_FAIL: kTCCServiceScreenCapture(auth=none)
+        """
+        let bad = MacVMEngine.parsePolicyGrantsMarkers(failed)
+        #expect(bad.sipDisabled == false)
+        #expect(!bad.ok)
+        #expect(bad.failReason?.contains("kTCCServiceScreenCapture") == true)
+    }
+
+    @Test func policyLaneDefaultsToDatastore() async {
+        let suite = UserDefaults(suiteName: "macvm-lane-\(UUID().uuidString)")!
+        await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.policyLane == .datastore)          // Lane B is the default
+            suite.set("mdm", forKey: MacVMSettings.policyLaneKey)
+            #expect(MacVMSettings.policyLane == .mdm)
+            suite.set("bogus", forKey: MacVMSettings.policyLaneKey)
+            #expect(MacVMSettings.policyLane == .datastore)          // unknown → default, never wedges
         }
     }
 
@@ -1542,14 +1640,34 @@ import UniformTypeIdentifiers
         #expect(MacVMEngine.baseStatus(byApplying: .init(
             enrolled: true, profilesInstalled: 1, log: []), to: base) == nil)
 
+        // The MDM lane's recipe gate turns on enrollment + profiles.
         var ready = updated!
         ready.provisioned = true
-        #expect(MacVMEngine.baseStatusReadyForRecipe(ready))
+        #expect(MacVMEngine.baseStatusReadyForRecipe(ready, lane: .mdm))
         ready.mdmEnrolled = false
-        #expect(!MacVMEngine.baseStatusReadyForRecipe(ready))
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(ready, lane: .mdm))
         ready.mdmEnrolled = true
         ready.profilesInstalled = false
-        #expect(!MacVMEngine.baseStatusReadyForRecipe(ready))
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(ready, lane: .mdm))
+    }
+
+    @Test func datastoreLaneRecipeGateTurnsOnVerifiedGrants() {
+        // Lane B (the default lane) gates the recipe on `policyGrantsVerified`, independent of any MDM
+        // enrollment state (docs/MACOS_VM_POLICY_ALTERNATIVE.md).
+        var status = MacVMBaseStatus(
+            installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true)
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(status))                    // default = .datastore
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(status, lane: .datastore))
+        status.policyGrantsVerified = true
+        #expect(MacVMEngine.baseStatusReadyForRecipe(status))
+        #expect(MacVMEngine.baseStatusReadyForRecipe(status, lane: .datastore))
+        // Verified grants do NOT satisfy the MDM lane, and MDM enrollment does NOT satisfy Lane B.
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(status, lane: .mdm))
+        var mdm = MacVMBaseStatus(
+            installed: true, accountProvisioned: true, provisioned: true, agentInstalled: true,
+            mdmEnrolled: true, profilesInstalled: true)
+        #expect(!MacVMEngine.baseStatusReadyForRecipe(mdm, lane: .datastore))
+        #expect(MacVMEngine.baseStatusReadyForRecipe(mdm, lane: .mdm))
     }
 
     @Test func mdmGatewayAcceptsOneOrdinaryIPv4AddressOnly() {
@@ -2289,7 +2407,8 @@ import UniformTypeIdentifiers
     /// vsock-only); Linux bakes its agent during the provision build, so `provisioned` is the signal.
     @Test func baseUsabilityRequiresTheControlPlaneAndMDMPolicy() {
         func status(
-            provisioned: Bool, agent: Bool, mdm: Bool = false, profiles: Bool = false
+            provisioned: Bool, agent: Bool, mdm: Bool = false, profiles: Bool = false,
+            grants: Bool = false
         ) -> MacVMBaseStatus {
             var s = MacVMBaseStatus()
             s.installed = true
@@ -2298,19 +2417,29 @@ import UniformTypeIdentifiers
             s.agentInstalled = agent
             s.mdmEnrolled = mdm
             s.profilesInstalled = profiles
+            s.policyGrantsVerified = grants
             return s
         }
+        // A Lane A (MDM) base is usable with enrollment + profiles…
         #expect(MacVMEngine.baseIsUsable(status(
             provisioned: true, agent: true, mdm: true, profiles: true), os: .macOS))
         #expect(!MacVMEngine.baseIsUsable(status(
             provisioned: true, agent: true, mdm: false, profiles: true), os: .macOS))
         #expect(!MacVMEngine.baseIsUsable(status(
             provisioned: true, agent: true, mdm: true, profiles: false), os: .macOS))
+        // …and a Lane B base is usable with verified datastore grants and no MDM state at all.
+        #expect(MacVMEngine.baseIsUsable(status(
+            provisioned: true, agent: true, grants: true), os: .macOS))
+        // Neither lane's policy landed → not usable.
+        #expect(!MacVMEngine.baseIsUsable(status(provisioned: true, agent: true), os: .macOS))
+        // The in-guest agent is still required regardless of lane.
         #expect(!MacVMEngine.baseIsUsable(status(
             provisioned: true, agent: false, mdm: true, profiles: true), os: .macOS))
+        #expect(!MacVMEngine.baseIsUsable(status(
+            provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 8)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 9)
     }
 
     /// Clone-time admission duplicates the recipe-v8 publication invariant: neither an agentless

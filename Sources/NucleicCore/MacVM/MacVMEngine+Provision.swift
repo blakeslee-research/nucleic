@@ -201,25 +201,46 @@ extension MacVMEngine {
                     + "run and the base was not published")
         }
 
-        // Phase 2: Mode A is a mandatory readiness invariant. Enroll a clean base or update an
-        // existing enrollment, then require acknowledgements plus the exact guest profile inventory.
+        // Phase 2: deliver the base's baked-in policy. Lane B (datastore, default) writes the grants
+        // straight into the system TCC.db under a transient SIP-off Recovery toggle and confirms they
+        // survive re-enabling SIP; Lane A (MDM) enrolls in the local User-Approved MDM and installs the
+        // PPPC/notification profiles. Either way a partial/failed pass is fatal: the recipe stamp is
+        // withheld and the base is left retry-stale. (docs/MACOS_VM_POLICY_ALTERNATIVE.md.)
+        let policyLane = MacVMSettings.policyLane
         baseProgress = MacVMBaseProgress(phase: .finalizing, fraction: nil)
-        do {
-            let outcome = try await mdmPolicyPass(bundle: bundle)
-            guard let verifiedStatus = Self.baseStatus(byApplying: outcome, to: status) else {
+        switch policyLane {
+        case .datastore:
+            do {
+                try await policyGrantsPass(bundle: bundle)
+                status.policyGrantsVerified = true
+                status.axAgentReady = true      // Lane B grants Accessibility + Screen Recording + PostEvent
+                status.sipDisabled = false       // re-enabled before the base is sealed
+                writeBaseStatus(bundle, status)
+            } catch {
+                baseProgress = nil
                 throw MacVMError.provisionFailed(
-                    "MDM returned incomplete state (enrolled=\(outcome.enrolled), "
-                        + "profiles=\(outcome.profilesInstalled)/"
-                        + "\(Self.builtInMDMPolicyProfileNames.count))")
+                    "Lane B datastore policy grants failed: \(error). The recipe stamp was withheld; "
+                        + "fix the cause (or set nucleic.macvm.policyLane=mdm to use the MDM lane) and "
+                        + "rebuild.")
             }
-            status = verifiedStatus
-            writeBaseStatus(bundle, status)
-        } catch {
-            baseProgress = nil
-            throw MacVMError.provisionFailed(
-                "mandatory MDM enrollment/policy verification failed: \(error). The recipe stamp "
-                    + "was withheld; inspect the base's Diagnostics/MDM bundle, if present, before "
-                    + "retrying.")
+        case .mdm:
+            do {
+                let outcome = try await mdmPolicyPass(bundle: bundle)
+                guard let verifiedStatus = Self.baseStatus(byApplying: outcome, to: status) else {
+                    throw MacVMError.provisionFailed(
+                        "MDM returned incomplete state (enrolled=\(outcome.enrolled), "
+                            + "profiles=\(outcome.profilesInstalled)/"
+                            + "\(Self.builtInMDMPolicyProfileNames.count))")
+                }
+                status = verifiedStatus
+                writeBaseStatus(bundle, status)
+            } catch {
+                baseProgress = nil
+                throw MacVMError.provisionFailed(
+                    "mandatory MDM enrollment/policy verification failed: \(error). The recipe stamp "
+                        + "was withheld; inspect the base's Diagnostics/MDM bundle, if present, before "
+                        + "retrying.")
+            }
         }
 
         // Phase 3: only after policy exists, run the full toolchain/apps/packages provisioner. This
@@ -237,7 +258,9 @@ extension MacVMEngine {
         status.provisioned = result.provisioned
         status.agentInstalled = result.agentInstalled
         status.sipDisabled = result.sipDisabled
-        status.axAgentReady = result.axAgentReady
+        // The toolchain pass runs with SIP on (Lane B re-enabled it in Phase 2), so its own SIP-off AX
+        // probe reads false — but the AX grants ARE in place if Lane B verified them, so preserve that.
+        status.axAgentReady = result.axAgentReady || status.policyGrantsVerified
         status.installedAppPaths = result.installedAppPaths
         status.installedPackageIDs = result.installedPackageIDs
         writeBaseStatus(bundle, status)
@@ -259,12 +282,15 @@ extension MacVMEngine {
                 "MDM policy was installed, but the production-shaped network-volume readiness probe "
                     + "failed without interactive fallback: \(error) The recipe stamp was withheld.")
         }
-        guard Self.baseStatusReadyForRecipe(status),
-              FileManager.default.fileExists(atPath: bundle.mdmStateURL.path)
+        // The MDM lane additionally requires the persisted host MDM identity on disk; the datastore
+        // lane has no such artifact — its invariant is the verified TCC grants (checked above).
+        guard Self.baseStatusReadyForRecipe(status, lane: policyLane),
+              policyLane == .datastore
+                || FileManager.default.fileExists(atPath: bundle.mdmStateURL.path)
         else {
             baseProgress = nil
             throw MacVMError.provisionFailed(
-                "the base passed its functional probe but its persisted agent/MDM/toolchain status "
+                "the base passed its functional probe but its persisted agent/policy/toolchain status "
                     + "or host MDM identity is incomplete; refusing to stamp the recipe")
         }
         status.provisioningRecipe = Self.macOSProvisioningRecipe

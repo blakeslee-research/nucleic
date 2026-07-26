@@ -6,6 +6,34 @@ by apsd/APNs (see `docs/APPLE_FEEDBACK_APNS_VM.md` and the repair plan's third i
 document plans a policy-delivery path that does **not** depend on MDM, APNs, or OCR-driven GUI
 navigation.
 
+## Status: implemented (provisioning recipe v9, the default lane)
+
+Lane B is now the **default** base-build policy lane. Where it lands:
+
+- **Settings.** `MacVMSettings.policyLane` (`nucleic.macvm.policyLane`) selects the lane; it defaults
+  to `.datastore` (Lane B). `defaults write <app-domain> nucleic.macvm.policyLane -string mdm` falls
+  back to Lane A, whose whole subsystem (`NucleicMDM`, the CA/queue/HTTPS server, the OCR approval
+  loop) is retained behind that flag.
+- **The pass.** `MacVMEngine.policyGrantsPass` (`MacVMEngine+PolicyGrants.swift`) runs the four-boot
+  state machine below. It replaces `mdmPolicyPass` as Phase 2 of `provisionAndFinalize`.
+  - Recovery boot uses the new `MacVMInstance.startInRecovery()`
+    (`VZMacOSVirtualMachineStartOptions.startUpFromMacOSRecovery`); the fixed `csrutil` command is
+    typed through the display surface by a bounded OCR loop (reusing the MDM loop's Vision + fuzzy
+    matchers). Success is confirmed by the *next* normal boot's in-guest `csrutil status`, never by the
+    screen.
+  - The writes + read-back run over the **vsock exec channel** (no share mount, so the run itself
+    can't trip the Network Volumes prompt it grants) via `scripts/macvm-policy-grants.sh`, base64'd on
+    stdin with the csreq blob passed as a `sudo` env var.
+  - The `csreq` blob comes from `designatedRequirementData(forAgentAt:)` —
+    `SecRequirementCopyData` on the same `SecRequirement` the PPPC rewrite already derives.
+- **Gating.** `MacVMBaseStatus.policyGrantsVerified` is the new invariant; `baseStatusReadyForRecipe`
+  and `baseIsUsable` are lane-aware. The recipe stamp bumps to **v9**, forcing every v8 base through
+  the datastore lane.
+- **Spikes.** The two load-bearing risks below are *checked at build time*, not assumed: the pass
+  fails closed if `csrutil disable`/`enable` didn't take (the `SIP=` read-back) or if a grant did not
+  survive re-enabling SIP (the SIP-on read-back — Risk 1). Both still want a first confirmed run on
+  real macOS 27 hardware; until then Lane A remains one `defaults write` away.
+
 ## What the base actually needs granted
 
 | Need | Why | Silently grantable? |
