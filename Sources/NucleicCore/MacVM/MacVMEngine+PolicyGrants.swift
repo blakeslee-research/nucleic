@@ -243,7 +243,8 @@ extension MacVMEngine {
         let command = disable ? "csrutil disable" : "csrutil enable"
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseRecoverySurfaceName, os: .macOS,
-            activity: disable ? "Disabling SIP in Recovery…" : "Re-enabling SIP in Recovery…",
+            activity: disable
+                ? "Preparing to grant base permissions…" : "Securing the base image…",
             booting: true)
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
