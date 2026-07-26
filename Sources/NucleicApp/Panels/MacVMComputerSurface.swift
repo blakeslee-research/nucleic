@@ -327,6 +327,43 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         }
     }
 
+    /// Composite the surface's view on a real display so its framebuffer actually renders (recent
+    /// guests don't drive the Metal layer for a truly off-screen window — `cacheDisplay` then returns
+    /// blank), but keep it **invisible**: fully transparent, click-through, unkeyable. No VM window
+    /// appears and the guest can't take the user's input. Used for recoveryOS OCR, where there is no
+    /// in-guest agent to capture through. `enabled: false` sends it back to the parked off-screen state.
+    func setHeadlessRendering(name: String, enabled: Bool) async {
+        guard enabled else {
+            if let e = entries[name] { e.window.alphaValue = 1 }
+            lockOffScreen(name)
+            return
+        }
+        guard let e = await activate(name) else { return }
+        let w = e.window
+        w.isKeyable = false
+        e.view.capturesSystemKeys = false
+        w.ignoresMouseEvents = true
+        // Not "pinned off-screen": that flag both re-parks the window off any display AND lets the idle
+        // reaper release it. We want the opposite — stay on a display, and stay alive through the long
+        // recovery-navigation pauses.
+        w.pinnedOffScreen = false
+        w.alphaValue = 0                       // composited (so it renders) but shows nothing
+        w.styleMask = [.borderless]
+        w.setContentSize(offScreenContentSize(for: w))
+        // On a real display so the WindowServer composites it, and ABOVE other windows so it can't be
+        // occlusion-culled (an occluded window stops rendering) — safe because it's fully transparent
+        // and ignores mouse events, so nothing is visible and clicks pass straight through.
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            w.setFrameOrigin(screen.frame.origin)
+        } else {
+            w.setFrameOrigin(.zero)
+        }
+        w.level = .floating
+        w.orderFrontRegardless()               // never makes it key (isKeyable == false)
+        w.makeFirstResponder(e.view)
+        markUsed(name)
+    }
+
     /// Return a surface's window to the invisible, native-size, borderless HID/capture configuration and
     /// lock it back down so it can never again become key or capture the user's keyboard while the agent
     /// drives. Shared by the "Hide the monitor" path (`setWindowOnScreen(visible: false)`) and the
@@ -338,6 +375,8 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         w.isKeyable = false
         w.ignoresMouseEvents = true
         w.pinnedOffScreen = true
+        w.alphaValue = 1  // undo any headless-render transparency before re-parking
+        w.level = .normal
         e.view.capturesSystemKeys = false
         w.orderOut(nil)
         w.styleMask = [.borderless]
