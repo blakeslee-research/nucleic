@@ -271,7 +271,8 @@ extension MacVMEngine {
         }
         do {
             hostLog("Recovery boot: navigating to Terminal to run `\(command)`")
-            try await openRecoveryTerminalAndRun(surface: surface, command: command)
+            try await openRecoveryTerminalAndRun(
+                surface: surface, command: command, bundle: bundle)
             hostLog("Recovery boot: `\(command)` typed; waiting for the guest to power off")
             await surface.detach(name: Self.baseRecoverySurfaceName)
             // The typed `shutdown -h now` powers recoveryOS off; wait for it, force-stopping on overrun.
@@ -289,8 +290,17 @@ extension MacVMEngine {
     /// opens before the deadline — the caller treats that as a failed toggle (fail-closed).
     @available(macOS 13.0, *)
     private func openRecoveryTerminalAndRun(
-        surface: any MacVMSurfaceHost, command: String, timeout: TimeInterval = 300
+        surface: any MacVMSurfaceHost, command: String, bundle: MacVMBundle,
+        timeout: TimeInterval = 300
     ) async throws {
+        // A per-toggle diagnostics dir on the HOST: recovery has no vsock agent, so a stuck navigation
+        // gives no other evidence. We log what OCR reads each time the screen changes, and save
+        // framebuffer frames periodically + on timeout — so one failed run shows exactly which recovery
+        // screen it got stuck on and what text it could read there.
+        let label = command.contains("disable") ? "disable" : "enable"
+        let diagDir = bundle.provisioningDiagnosticsURL.appendingPathComponent(
+            "recovery-\(label)-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
         func pause(_ seconds: Double) async {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
@@ -319,12 +329,27 @@ extension MacVMEngine {
         let user = MacVMSettings.sshUser
         var selectedUser = false
         var answeredAuth = false
+        var lastLoggedText = ""
+        var frameSaves = 0
+        var nextFrameSave = Date()  // save a frame roughly every 30s so we see the stuck screen
         // Recovery presents its first screen a beat after boot; let it settle before the first OCR.
         await pause(12)
 
         while Date() < deadline {
             let recognized = await lines()
             let joined = recognized.map(\.text).joined(separator: " ")
+            // Trace what OCR actually reads, but only when it changes (so the log isn't spammed). This
+            // is the single most useful signal for a stuck nav: it names the screen we're looking at.
+            if joined != lastLoggedText {
+                lastLoggedText = joined
+                let shown = joined.isEmpty ? "<no text recognized>" : String(joined.prefix(200))
+                hostLog("recovery(\(label)) screen reads: \(shown)")
+            }
+            if Date() >= nextFrameSave {
+                nextFrameSave = Date().addingTimeInterval(30)
+                _ = await saveRecoveryFrame(surface: surface, into: diagDir, index: frameSaves)
+                frameSaves += 1
+            }
             // The MAIN Recovery window's center list ("Restore From Time Machine", "Reinstall macOS",
             // "Disk Utility"). Activating any of it — a click on its "Continue" button, or a Return —
             // opens a modal that BLOCKS the Utilities menu we actually need (the default selection,
@@ -410,10 +435,31 @@ extension MacVMEngine {
             }
             await pause(2.0)
         }
+        // Timed out — grab a few final frames of the stuck screen for the host, then fail closed.
+        _ = await saveRecoveryFrame(surface: surface, into: diagDir, index: 900)
+        await pause(2.0)
+        _ = await saveRecoveryFrame(surface: surface, into: diagDir, index: 901)
+        hostLog(
+            "recovery(\(label)) TIMED OUT after \(Int(timeout))s; last OCR text: "
+                + (lastLoggedText.isEmpty ? "<none>" : String(lastLoggedText.prefix(200)))
+                + "; frames → \(diagDir.path)")
         throw MacVMError.provisionFailed(
             "could not reach recoveryOS Terminal to run `\(command)` within \(Int(timeout))s "
                 + "(the fully-automated Recovery navigation did not get past the startup picker / "
-                + "Utilities → Terminal path)")
+                + "Utilities → Terminal path). Host-side frames of the stuck screen: \(diagDir.path)")
+    }
+
+    /// Save one non-empty framebuffer grab of the recovery boot into `dir`. A real actor method (not a
+    /// nested closure) so the actor owns its `FileManager` use across the capture suspension.
+    private func saveRecoveryFrame(
+        surface: any MacVMSurfaceHost, into dir: URL, index: Int
+    ) async -> Bool {
+        guard let jpeg = await surface.capture(name: Self.baseRecoverySurfaceName), !jpeg.isEmpty
+        else { return false }
+        let url = dir.appendingPathComponent(String(format: "recovery-%03d.jpg", index))
+        guard (try? jpeg.write(to: url)) != nil else { return false }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return true
     }
 
     /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer its `[y/n]`
