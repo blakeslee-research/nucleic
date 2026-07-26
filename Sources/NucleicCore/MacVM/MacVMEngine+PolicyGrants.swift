@@ -265,12 +265,16 @@ extension MacVMEngine {
         await surface.attach(
             name: Self.baseRecoverySurfaceName,
             virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
-        // Force the surface ON-SCREEN for the whole recovery pass — this is REQUIRED, not cosmetic.
-        // recoveryOS has no vsock/agent, so the only navigation channel is reading the framebuffer; and
-        // on this guest an OFF-SCREEN VZ view returns blank/stale grabs, so with the monitor closed OCR
-        // reads nothing and every selector misses. Rendering the view on-screen is what makes the
-        // captures contain real pixels. (Detach at the end takes the window back down.)
-        await surface.setObserverVisible(name: Self.baseRecoverySurfaceName, visible: true)
+        // recoveryOS has no vsock/agent, so the only navigation channel is reading the framebuffer — and
+        // on this guest a truly OFF-SCREEN VZ view returns blank grabs, so OCR reads nothing and every
+        // selector misses. The view must be composited on a display to render, but that does NOT require
+        // a visible window: render it INVISIBLY (fully transparent + click-through). If the operator
+        // explicitly opened the diagnostic monitor, honor that and show it for real instead.
+        if baseObserverRequested {
+            await surface.setObserverVisible(name: Self.baseRecoverySurfaceName, visible: true)
+        } else {
+            await surface.setHeadlessRendering(name: Self.baseRecoverySurfaceName, enabled: true)
+        }
         do {
             hostLog("Recovery boot: navigating to Terminal to run `\(command)`")
             try await openRecoveryTerminalAndRun(
