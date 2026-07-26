@@ -502,15 +502,29 @@ extension MacVMEngine {
         await pause(0.4)
         // One line, leading space (so a dropped key costs the space, not the command): clear the screen
         // then dump identity, SIP, whether the agent process is alive, and the tail of its log.
+        // The definitive probe: try to EXEC the agent binary directly (a `perl alarm` bounds it to 3s).
+        // Its own output tells us instantly which failure this is — "starting on vsock port…" means the
+        // binary runs and it's a launchd/plist problem; nothing + "Killed: 9" means a pre-main kill
+        // (code signature / dyld); a dyld line names a missing library. Then the launchd exit fields
+        // (state/runs/last exit/reason) the previous capture cut off, plus codesign/spctl/log tail.
         let diag =
-            " clear; echo '== NUCLEIC DIAG =='; whoami; id -un; csrutil status 2>&1; "
-            + "echo '-- agent proc --'; ps -axo pid,stat,command | grep -i NucleicVMAgent | grep -v grep; "
-            + "echo '-- launchd --'; launchctl print gui/$(id -u)/xyz.blakeslee.nucleic.vmagent 2>&1 | head -25; "
-            + "echo '-- agent log --'; tail -40 /tmp/nucleic-vmagent.log 2>&1"
+            " clear; echo '== DIAG =='; csrutil status 2>&1; "
+            + "echo '-- DIRECT RUN 3s --'; "
+            + "perl -e 'alarm 3; exec @ARGV' "
+            + "/Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent 2>&1 | head -5; "
+            + "echo '-- CODESIGN --'; codesign -v /Applications/NucleicVMAgent.app 2>&1 | tail -1; "
+            + "echo '-- SPCTL --'; spctl -a -t exec /Applications/NucleicVMAgent.app 2>&1 | head -1; "
+            + "echo '-- LAUNCHD --'; "
+            + "launchctl print gui/$(id -u)/xyz.blakeslee.nucleic.vmagent 2>&1 "
+            + "| grep -iE 'state =|runs =|last exit|reason'; "
+            + "echo '-- MOUNTS --'; mount | grep -iE 'virtiofs|Shared' | head -2; "
+            + "echo '-- LOGTAIL --'; tail -2 /tmp/nucleic-vmagent.log 2>&1; echo '== END =='"
         await surface.send(name: name, .text(diag))
         await surface.send(name: name, .key(chord: "return"))
-        await pause(3.0)
+        await pause(4.0)
         saved += await grabConsentFrames(surface: surface, into: dir, label: "agentlog")
+        await pause(3.0)
+        saved += await grabConsentFrames(surface: surface, into: dir, label: "agentlog2")
 
         return saved > 0 ? dir : nil
     }
