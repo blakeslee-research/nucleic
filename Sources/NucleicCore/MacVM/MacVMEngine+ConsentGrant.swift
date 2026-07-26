@@ -361,6 +361,7 @@ extension MacVMEngine {
         var instance: MacVMInstance!
         var agentError: Error?
         var ready = false
+        var diagnosticsDir: URL?
         for attempt in 1...2 {
             let config = try Self.makeConfiguration(
                 bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
@@ -372,6 +373,7 @@ extension MacVMEngine {
                 throw MacVMError.provisionFailed(
                     "could not boot the base for its readiness pass: \(error)")
             }
+            hostLog("readiness boot \(attempt)/2: guest started; waiting up to 300s for the agent vsock ping")
             await surface.attach(
                 name: Self.baseConsentSurfaceName,
                 virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
@@ -379,23 +381,38 @@ extension MacVMEngine {
                 try await awaitAgentReady(
                     onInstance: instance, label: Self.baseConsentSurfaceName)
                 ready = true
+                hostLog("readiness boot \(attempt)/2: agent answered ✓")
                 break
             } catch {
                 agentError = error
+                hostLog("readiness boot \(attempt)/2: agent DID NOT answer — \(error)")
+                // The agent is unreachable, so nothing IN the guest can hand us evidence — but the host
+                // can grab the guest's framebuffer directly (no agent, no share write, no TCC prompt).
+                // Persist it OUTSIDE the throwaway boot, under the base's Diagnostics dir, so we can see
+                // what the guest was actually showing (login window? a stuck/blank desktop? a dialog?).
+                if let dir = await captureConsentFailureFrames(
+                    surface: surface, bundle: bundle, attempt: attempt)
+                {
+                    diagnosticsDir = dir
+                    hostLog("readiness boot \(attempt)/2: saved framebuffer diagnostics → \(dir.path)")
+                } else {
+                    hostLog("readiness boot \(attempt)/2: framebuffer capture unavailable")
+                }
                 await surface.detach(name: Self.baseConsentSurfaceName)
                 await instance.stop()
                 if attempt < 2 {
-                    consentLog.error(
-                        """
-                        readiness boot 1: the in-guest agent did not answer (likely a one-time \
-                        auto-login miss) — rebooting the base once and retrying
-                        """)
+                    consentLog.error("readiness boot 1: agent unanswered — rebooting the base once and retrying")
                 }
             }
         }
         guard ready else {
-            throw agentError ?? MacVMError.agentUnavailable(
-                "the base's in-guest agent never became reachable across two readiness boots")
+            let where_ = diagnosticsDir.map { "; a host-side screenshot of the stuck boot was saved to \($0.path)" } ?? ""
+            consentLog.error(
+                "base readiness FAILED: agent unreachable across two boots\(where_, privacy: .public)")
+            throw MacVMError.agentUnavailable(
+                (agentError.map { String(describing: $0) }
+                    ?? "the base's in-guest agent never became reachable across two readiness boots")
+                    + where_)
         }
 
         do {
@@ -438,6 +455,85 @@ extension MacVMEngine {
             await instance.stop()
             throw error
         }
+    }
+
+    /// Grab host-side framebuffer frames of the readiness boot and persist them under the base's
+    /// Diagnostics dir. Used only when the in-guest agent is unreachable — the framebuffer is the one
+    /// piece of evidence obtainable with NO guest cooperation (no agent, no share write, no TCC
+    /// prompt), and it lives OUTSIDE the throwaway boot so it survives for inspection on the host.
+    ///
+    /// Two passes:
+    ///  1. `screen-before-*.jpg` — the raw state (is it the login window? a stuck/blank desktop? a
+    ///     dialog?), which alone disambiguates "auto-login broke" from "agent broke".
+    ///  2. `screen-agentlog-*.jpg` — if a desktop is up, HID-drive Terminal to print the agent's own
+    ///     `/tmp/nucleic-vmagent.log` plus a little system state ON SCREEN, and capture that. This
+    ///     surfaces the guest-internal reason the vsock server never came up (a crash, a missing
+    ///     launch, a bad signature) as an image on the host, with no share/network-volume write.
+    ///
+    /// A macOS guest can transiently return a blank grab, so each pass takes several frames a beat
+    /// apart and keeps whichever aren't empty. Returns the directory it wrote (nil if nothing saved).
+    private func captureConsentFailureFrames(
+        surface: any MacVMSurfaceHost, bundle: MacVMBundle, attempt: Int
+    ) async -> URL? {
+        let fm = FileManager.default
+        let dir = bundle.provisioningDiagnosticsURL.appendingPathComponent(
+            "consent-agent-unreachable-boot\(attempt)-\(UUID().uuidString.lowercased())",
+            isDirectory: true)
+        guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+            return nil
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let name = Self.baseConsentSurfaceName
+        func pause(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
+
+        var saved = await grabConsentFrames(surface: surface, into: dir, label: "before")
+
+        // Print the guest's own agent log on screen and capture it. Best-effort: if there's no desktop
+        // (login window), these keystrokes go nowhere and the "before" frames already tell that story.
+        await surface.send(name: name, .key(chord: "esc"))
+        await pause(0.6)
+        await surface.send(name: name, .key(chord: "cmd+space"))
+        await pause(1.2)
+        await surface.send(name: name, .text("Terminal"))
+        await pause(1.0)
+        await surface.send(name: name, .key(chord: "return"))
+        await pause(4.0)
+        await surface.send(name: name, .text(" "))  // absorb a dropped first keystroke
+        await pause(0.4)
+        // One line, leading space (so a dropped key costs the space, not the command): clear the screen
+        // then dump identity, SIP, whether the agent process is alive, and the tail of its log.
+        let diag =
+            " clear; echo '== NUCLEIC DIAG =='; whoami; id -un; csrutil status 2>&1; "
+            + "echo '-- agent proc --'; ps -axo pid,stat,command | grep -i NucleicVMAgent | grep -v grep; "
+            + "echo '-- launchd --'; launchctl print gui/$(id -u)/xyz.blakeslee.nucleic.vmagent 2>&1 | head -25; "
+            + "echo '-- agent log --'; tail -40 /tmp/nucleic-vmagent.log 2>&1"
+        await surface.send(name: name, .text(diag))
+        await surface.send(name: name, .key(chord: "return"))
+        await pause(3.0)
+        saved += await grabConsentFrames(surface: surface, into: dir, label: "agentlog")
+
+        return saved > 0 ? dir : nil
+    }
+
+    /// Save up to three non-empty framebuffer grabs of the readiness boot into `dir`, a beat apart (a
+    /// macOS guest can transiently return a blank frame). Returns how many were written. A real method
+    /// (not a nested closure) so the actor owns its `FileManager` use across the capture suspensions.
+    private func grabConsentFrames(
+        surface: any MacVMSurfaceHost, into dir: URL, label: String
+    ) async -> Int {
+        let fm = FileManager.default
+        var saved = 0
+        for frame in 0..<3 {
+            if frame > 0 { try? await Task.sleep(nanoseconds: 2_500_000_000) }
+            guard let jpeg = await surface.capture(name: Self.baseConsentSurfaceName), !jpeg.isEmpty
+            else { continue }
+            let url = dir.appendingPathComponent("screen-\(label)-\(frame).jpg")
+            if (try? jpeg.write(to: url)) != nil {
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                saved += 1
+            }
+        }
+        return saved
     }
 
     /// Bounded, agent-attributed, **production-shaped** share touch: run the very same

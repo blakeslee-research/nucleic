@@ -219,6 +219,43 @@ public actor MacVMEngine {
     /// when the provisioning surface attaches, and toggled live via ``setBaseProvisionObserver(visible:)``.
     var baseObserverRequested = false
 
+    /// Where the current base build appends its **host-side** step log (`nil` outside a build). A base
+    /// build is a ~40-minute, multi-boot sequence whose only durable record was the unified log; this
+    /// file persists a timestamped, human-readable trace on the host — every phase, every boot, every
+    /// agent probe, the policy-grant read-back, framebuffer captures, and errors — so a failed run can
+    /// be diagnosed from ONE build instead of re-running. Set at the start of ``provisionAndFinalize``.
+    var buildLogURL: URL?
+
+    /// Append one timestamped line to the current build's host-side log (``buildLogURL``), and mirror it
+    /// to the unified log. A no-op (unified log only) when no build log is set. Best-effort: a logging
+    /// failure never disturbs the build.
+    func hostLog(_ message: String) {
+        macvmLog.info("\(message, privacy: .public)")
+        guard let url = buildLogURL else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        guard let line = "\(stamp)  \(message)\n".data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: line)
+        } else {
+            try? line.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Point ``buildLogURL`` at a fresh, timestamped file under the base's Diagnostics dir and write a
+    /// header. Called at the start of a base build so the whole multi-boot sequence lands in one file.
+    func startBuildHostLog(bundle: MacVMBundle, label: String) {
+        let dir = bundle.provisioningDiagnosticsURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "-")
+        let url = dir.appendingPathComponent("build-\(stamp).log")
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        buildLogURL = url
+        hostLog("── base build host log started (\(label)) → \(url.path) ──")
+    }
+
     /// The system-managed base-image VM currently booted for maintenance (injecting user apps without
     /// a full rebuild), surfaced to the Control panel's VM section so the running base is visible
     /// alongside the per-session guests. `nil` in the steady state. Actor-guarded; read via
