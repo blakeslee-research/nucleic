@@ -359,23 +359,14 @@ extension MacVMEngine {
                 await surface.send(
                     name: Self.baseRecoverySurfaceName,
                     .click(x: label.x, y: iconY, button: .left, count: 1))
-                // The "Continue" button fades in a beat after Options is selected — POLL for it rather
-                // than checking one frame, since a single OCR miss (or a not-yet-rendered button) would
-                // otherwise leave the picker up and stall. Click it as soon as it reads.
-                var clickedContinue = false
-                for _ in 0..<8 {
-                    await pause(0.8)
-                    if let cont = firstBox(await lines(), ["Continue"]) {
-                        await click(cont)
-                        clickedContinue = true
-                        break
-                    }
-                }
-                if clickedContinue {
-                    await pause(6.0)  // recoveryOS takes a while to come up after Continue
-                }
-                // If Continue never appeared, fall through and re-OCR: the outer loop re-selects Options
-                // and tries again rather than pressing Return (which would boot the normal disk).
+                await pause(1.0)
+                // Options is now the SELECTED item, so Return activates it and enters recoveryOS. This
+                // is safe precisely because we've just selected Options — Return only ever boots the
+                // "default" selection, which is now Options, not the normal system disk. (Clicking the
+                // "Continue" button that appears below the icon proved unreliable via OCR/coords, so we
+                // drive it from the keyboard instead.)
+                await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "return"))
+                await pause(6.0)  // recoveryOS takes a while to come up after Options is confirmed
                 continue
             }
 

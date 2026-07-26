@@ -7,28 +7,47 @@ import VMAgentCore
 extension ConnectionHandler {
     /// `ping` — capability negotiation: protocol version, displays, and TCC readiness, so the host
     /// can distinguish "agent present" from "agent present but not authorized" (§5).
+    ///
+    /// `version` is the host's HARD gate for "agent reachable" (`awaitAgentReady`), and the display +
+    /// TCC-readiness calls below (`CGGetActiveDisplayList`, `AXIsProcessTrusted`,
+    /// `CGPreflightScreenCaptureAccess`, …) all talk to the WindowServer / tccd, which can be slow to
+    /// answer while the Aqua session is still coming up — most visibly on the first heavy boot after the
+    /// toolchain install, once the agent actually holds Screen Recording / Accessibility grants. So the
+    /// version is returned even if those stall: they're gathered on a background thread bounded by a
+    /// short deadline, and a ping that beats them replies with the version alone (a later ping fills in
+    /// readiness). Without this bound, a slow WindowServer could hang every ping and leave the agent
+    /// looking unreachable for the host's whole deadline even though the desktop is up.
     func opPing() -> [String: Any] {
-        var displayIDs = [CGDirectDisplayID](repeating: 0, count: 8)
-        var displayCount: UInt32 = 0
-        CGGetActiveDisplayList(UInt32(displayIDs.count), &displayIDs, &displayCount)
-        let displays: [[String: Any]] = (0..<Int(displayCount)).map { i in
-            let id = displayIDs[i]
-            return [
-                "id": Int(id),
-                "width": CGDisplayPixelsWide(id),
-                "height": CGDisplayPixelsHigh(id),
-                "main": CGDisplayIsMain(id) != 0,
+        var extras: [String: Any] = [:]
+        let ready = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            var displayIDs = [CGDirectDisplayID](repeating: 0, count: 8)
+            var displayCount: UInt32 = 0
+            CGGetActiveDisplayList(UInt32(displayIDs.count), &displayIDs, &displayCount)
+            let displays: [[String: Any]] = (0..<Int(displayCount)).map { i in
+                let id = displayIDs[i]
+                return [
+                    "id": Int(id),
+                    "width": CGDisplayPixelsWide(id),
+                    "height": CGDisplayPixelsHigh(id),
+                    "main": CGDisplayIsMain(id) != 0,
+                ]
+            }
+            extras = [
+                "displays": displays,
+                "readiness": [
+                    "accessibility": AXIsProcessTrusted(),
+                    "screenRecording": CGPreflightScreenCaptureAccess(),
+                    "postEvent": CGPreflightPostEventAccess(),
+                ],
             ]
+            ready.signal()
         }
-        return AgentReply.ok([
-            "version": AgentWire.version,
-            "displays": displays,
-            "readiness": [
-                "accessibility": AXIsProcessTrusted(),
-                "screenRecording": CGPreflightScreenCaptureAccess(),
-                "postEvent": CGPreflightPostEventAccess(),
-            ],
-        ])
+        var reply: [String: Any] = ["version": AgentWire.version]
+        if ready.wait(timeout: .now() + 2) == .success {
+            reply.merge(extras) { current, _ in current }
+        }
+        return AgentReply.ok(reply)
     }
 
     /// `cursor_position` — the pointer's current screen location (top-left-origin pixels).
