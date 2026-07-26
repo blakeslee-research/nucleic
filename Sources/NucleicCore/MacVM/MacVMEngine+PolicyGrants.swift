@@ -311,34 +311,42 @@ extension MacVMEngine {
 
         while Date() < deadline {
             let recognized = await lines()
+            let joined = recognized.map(\.text).joined(separator: " ")
+            // The MAIN Recovery window's center list ("Restore From Time Machine", "Reinstall macOS",
+            // "Disk Utility"). Activating any of it — a click on its "Continue" button, or a Return —
+            // opens a modal that BLOCKS the Utilities menu we actually need (the default selection,
+            // "Restore From Time Machine", is exactly the trap). Detect it so we never do that.
+            let inRecoveryWindow = ["Restore", "Reinstall", "Disk Utility", "Time Machine"]
+                .contains { Self.fuzzyContains(joined, $0) }
 
-            // (a) Already inside recoveryOS: the Utilities menu is up → open Terminal, run the command.
+            // (a) Inside recoveryOS: open Terminal from the MENU BAR — Utilities ▸ Terminal. This is the
+            //     ONLY correct way in; the center list must never be activated. Checked first, so a frame
+            //     that reads the menu bar wins over the center-window guard below.
             if let utilities = firstBox(recognized, ["Utilities"]) {
                 await click(utilities)
-                await pause(1.0)
-                let menu = await lines()
-                if let terminal = firstBox(menu, ["Terminal"]) {
+                await pause(1.2)  // let the menu drop before re-reading it
+                if let terminal = firstBox(await lines(), ["Terminal"]) {
                     await click(terminal)
                     await pause(3.5)  // Terminal cold-launch in recoveryOS
                     await runInRecoveryTerminal(
                         surface: surface, command: command, agentPassword: agentPassword)
                     return
                 }
-                // The menu didn't reveal Terminal — dismiss and retry from the top.
+                // Menu didn't reveal Terminal (OCR/timing miss) — close it and retry from the top.
                 await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "esc"))
                 await pause(0.8)
                 continue
             }
 
-            // (b) The Apple-silicon STARTUP PICKER (the screen `startUpFromMacOSRecovery` actually lands
-            //     on: "Macintosh HD" + "Options"). Enter recoveryOS by DOUBLE-CLICKING "Options" — a
-            //     single click only selects it. Critically, we must NEVER press Return here: the default
-            //     selection is the normal system disk, so a blind Return would boot it (SIP unchanged)
-            //     and drop us straight out of Recovery. Options disappears once we're in, so this stops
-            //     firing on its own.
+            // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). SELECT the Options icon
+            //     with a single click — that reveals a "Continue" button — then click CONTINUE to enter
+            //     recoveryOS. A double-click on the icon does NOT enter; Continue is the real control.
+            //     Never press Return here — the default selection is the normal system disk.
             if let options = firstBox(recognized, ["Options"]) {
-                await click(options, count: 2)
-                await pause(6.0)  // recoveryOS takes a while to come up after Options
+                await click(options)
+                await pause(1.2)  // the "Continue" button appears once Options is selected
+                if let cont = firstBox(await lines(), ["Continue"]) { await click(cont) }
+                await pause(6.0)  // recoveryOS takes a while to come up after Continue
                 continue
             }
 
@@ -353,8 +361,7 @@ extension MacVMEngine {
                 continue
             }
 
-            // (d) A password sheet. Answer it once with the agent password (best-effort); the field
-            //     placeholder is fuzzily located.
+            // (d) A password SHEET (GUI). Answer it once with the agent password; field fuzzily located.
             if !answeredAuth, let password = agentPassword,
                let field = Self.passwordFieldBox(in: recognized)
             {
@@ -367,12 +374,12 @@ extension MacVMEngine {
                 continue
             }
 
-            // (e) A Continue / Next button (a language or welcome pane). Click it explicitly — no blind
-            //     Return, which on the startup picker (b) would boot the normal disk.
-            if let cont = firstBox(recognized, ["Continue", "Next"]) {
+            // (e) A language / welcome pane's Continue / Next — but ONLY when we're NOT in the main
+            //     Recovery window (where "Continue" activates the blocking center selection) and NOT on
+            //     the picker (handled above). Otherwise just wait and re-OCR — never a blind Return.
+            if !inRecoveryWindow, let cont = firstBox(recognized, ["Continue", "Next"]) {
                 await click(cont)
             }
-            // Otherwise a loading/transition frame with nothing actionable — just wait and re-OCR.
             await pause(2.0)
         }
         throw MacVMError.provisionFailed(
@@ -401,22 +408,27 @@ extension MacVMEngine {
         await surface.send(name: name, .text(" \(command)"))
         await surface.send(name: name, .key(chord: "return"))
         await pause(3.0)
-        // `csrutil` may raise an admin authorization sheet on some configs; answer it best-effort.
+        // `csrutil disable`/`enable` prints a confirmation line and waits for a "y" before it applies
+        // the change. Answer it. Typed unconditionally: if a given config didn't prompt, the stray "y"
+        // is just an unknown shell command — harmless — and the change already took.
+        await surface.send(name: name, .text("y"))
+        await surface.send(name: name, .key(chord: "return"))
+        await pause(3.0)
+        // Some configs then require in-terminal admin authentication ("Enter password for user …").
+        // Answer it best-effort if a password prompt is on screen; if not, the typed text would be a
+        // junk command, so this is gated on actually seeing a prompt.
         if let password = agentPassword {
             let recognized = await Self.recognizeTextLines(
                 inCapture: await surface.captureForRecognition(name: name) ?? Data(),
                 lexicon: Self.recoveryLexicon).lines
-            if let field = Self.passwordFieldBox(in: recognized) {
-                let point = Self.clickPoint(forNormalizedBox: field)
-                await surface.send(name: name, .move(x: point.x, y: point.y))
-                await pause(0.2)
-                await surface.send(name: name, .click(x: point.x, y: point.y, button: .left, count: 1))
-                await pause(0.3)
+            let joined = recognized.map(\.text).joined(separator: " ")
+            if Self.fuzzyContains(joined, "password") {
                 await surface.send(name: name, .text(password))
                 await surface.send(name: name, .key(chord: "return"))
                 await pause(2.0)
             }
         }
+        await pause(1.0)
         // Halt recoveryOS so the host owns the next (normal) boot; the toggle persists in NVRAM.
         await surface.send(name: name, .text(" shutdown -h now"))
         await surface.send(name: name, .key(chord: "return"))
