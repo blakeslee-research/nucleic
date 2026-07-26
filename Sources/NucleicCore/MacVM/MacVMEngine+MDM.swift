@@ -548,6 +548,36 @@ extension MacVMEngine {
         return value.isEmpty ? nil : value
     }
 
+    /// The **compiled** designated-requirement blob TCC stores in `access.csreq`, read straight from the
+    /// staged code object — the Lane B (docs/MACOS_VM_POLICY_ALTERNATIVE.md) sibling of
+    /// ``designatedRequirement(forAgentAt:)``. Same `SecStaticCode` → `SecRequirement` chain that the
+    /// PPPC rewrite uses for the requirement *string*, but ending in `SecRequirementCopyData` for the
+    /// binary blob a direct `TCC.db` row needs (a PPPC profile takes the string; a TCC row takes this).
+    ///
+    /// So a Developer-ID and an ad-hoc dev build both authorize the binary actually installed —
+    /// identical to the current template rewrite. `nil` when the app has no derivable requirement (an
+    /// unsigned/ad-hoc build without a stable identity); the caller then writes a `csreq`-NULL row,
+    /// which TCC still honors by bundle id alone on current builds, and logs the durability caveat.
+    static func designatedRequirementData(forAgentAt app: URL) -> Data? {
+        let flags = SecCSFlags(rawValue: 0)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, flags, &staticCode) == errSecSuccess,
+              let staticCode
+        else { return nil }
+
+        var requirement: SecRequirement?
+        guard SecCodeCopyDesignatedRequirement(staticCode, flags, &requirement) == errSecSuccess,
+              let requirement
+        else { return nil }
+
+        var data: CFData?
+        guard SecRequirementCopyData(requirement, flags, &data) == errSecSuccess,
+              let data
+        else { return nil }
+        let blob = data as Data
+        return blob.isEmpty ? nil : blob
+    }
+
     /// Load the exact policy payloads to queue during Mode A enrollment, bound to the actual agent.
     func resolveBuiltInMDMPolicyProfiles() throws -> [Data] {
         guard let urls = Self.builtInMDMPolicyProfileURLs(

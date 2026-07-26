@@ -50,7 +50,14 @@ extension MacVMEngine {
     //     User-Approved MDM enrollment + exact policy verification, then the full toolchain pass.
     //     The final production-shaped Network Volumes probe is validation-only and cannot click a
     //     consent fallback. Force every v7 base through the new enrollment/readiness invariant.
-    public static let macOSProvisioningRecipe = 8
+    // v9: Lane B (docs/MACOS_VM_POLICY_ALTERNATIVE.md) replaces MDM as the DEFAULT policy lane. Phase 2
+    //     now boots to Recovery to `csrutil disable`, writes the agent's FDA / Network Volumes / Screen
+    //     Recording / Accessibility / PostEvent rows straight into the system TCC.db (keyed to the
+    //     agent's compiled designated requirement), re-enables SIP, and confirms the grants survived —
+    //     no MDM, no APNs, no OCR-for-privileges. The recipe gate now requires `policyGrantsVerified`.
+    //     (Lane A/MDM remains available behind `nucleic.macvm.policyLane=mdm`.) Force every v8 base
+    //     through the datastore lane.
+    public static let macOSProvisioningRecipe = 9
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
@@ -76,8 +83,13 @@ extension MacVMEngine {
     static func baseIsUsable(_ status: MacVMBaseStatus, os: GuestOS) -> Bool {
         switch os {
         case .macOS:
-            return status.provisioned && status.agentInstalled && status.mdmEnrolled
-                && status.profilesInstalled
+            // Either policy lane satisfies usability (docs/MACOS_VM_POLICY_ALTERNATIVE.md): a Lane B
+            // base has verified datastore grants; a Lane A base has MDM enrollment + profiles. A base
+            // built under either lane must not be treated as unusable just because the app's current
+            // default lane differs from the one it was built with.
+            return status.provisioned && status.agentInstalled
+                && (status.policyGrantsVerified
+                    || (status.mdmEnrolled && status.profilesInstalled))
         case .linux: return status.provisioned
         }
     }
@@ -117,8 +129,11 @@ extension MacVMEngine {
         // A recipe stamp — matching or absent — proves nothing for an unusable base: a failed pass
         // must be retried regardless, or every clone boots unreachable and sits at "Booting…" until
         // the vsock deadline.
+        // A Lane A (MDM) base additionally needs its persisted host MDM identity on disk; a Lane B
+        // (datastore) base, identified by its verified grants, has no such artifact.
         let usable = Self.baseIsUsable(status, os: os)
-            && (os != .macOS || FileManager.default.fileExists(atPath: bundle.mdmStateURL.path))
+            && (os != .macOS || status.policyGrantsVerified
+                || FileManager.default.fileExists(atPath: bundle.mdmStateURL.path))
 
         // Grandfather a pre-tracking base: record the current recipe, don't reprovision. Only for a
         // usable base — grandfathering a half-provisioned one (e.g. a fresh install whose provisioning

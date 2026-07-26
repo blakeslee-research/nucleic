@@ -302,6 +302,12 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     /// The MDM-delivered configuration profiles (FDA PPPC + notification suppression) are installed in
     /// the sealed base, so every clone inherits them with SIP on.
     public var profilesInstalled: Bool
+    /// **Lane B** (docs/MACOS_VM_POLICY_ALTERNATIVE.md): the datastore policy grants were written into
+    /// the system `TCC.db` under transient SIP-off and **verified present with SIP re-enabled** — the
+    /// FDA / Network Volumes / Screen Recording / Accessibility / PostEvent rows a clone inherits with
+    /// SIP on. This is the Lane B analogue of ``mdmEnrolled`` + ``profilesInstalled`` and is what the
+    /// recipe gate requires for a datastore-lane base.
+    public var policyGrantsVerified: Bool
     /// Installed guest OS version / build, for display + host-compatibility checks (a macOS version
     /// like `26.0`, or an Ubuntu release like `24.04`).
     public var osVersion: String?
@@ -342,7 +348,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS,
         provisioningRecipe: Int? = nil, installedAppPaths: [String] = [],
         installedPackageIDs: [String] = [], mdmEnrolled: Bool = false,
-        profilesInstalled: Bool = false
+        profilesInstalled: Bool = false, policyGrantsVerified: Bool = false
     ) {
         self.installed = installed
         self.accountProvisioned = accountProvisioned
@@ -358,6 +364,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         self.installedPackageIDs = installedPackageIDs
         self.mdmEnrolled = mdmEnrolled
         self.profilesInstalled = profilesInstalled
+        self.policyGrantsVerified = policyGrantsVerified
     }
 
     /// Parse from a decoded `bundle.json` dictionary, defaulting any keys an older base predates.
@@ -377,7 +384,8 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             installedAppPaths: json["installedAppPaths"] as? [String] ?? [],
             installedPackageIDs: json["installedPackageIDs"] as? [String] ?? [],
             mdmEnrolled: json["mdmEnrolled"] as? Bool ?? false,
-            profilesInstalled: json["profilesInstalled"] as? Bool ?? false)
+            profilesInstalled: json["profilesInstalled"] as? Bool ?? false,
+            policyGrantsVerified: json["policyGrantsVerified"] as? Bool ?? false)
     }
 
     /// Serialize back to the `bundle.json` dictionary shape (JSON-safe values only).
@@ -395,6 +403,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
         if !installedPackageIDs.isEmpty { d["installedPackageIDs"] = installedPackageIDs }
         if mdmEnrolled { d["mdmEnrolled"] = mdmEnrolled }
         if profilesInstalled { d["profilesInstalled"] = profilesInstalled }
+        if policyGrantsVerified { d["policyGrantsVerified"] = policyGrantsVerified }
         return d
     }
 

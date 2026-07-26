@@ -507,24 +507,25 @@ else
   fi
 fi
 
-# ── 7c: TCC for the in-guest computer-use fallbacks — NOT DONE HERE ───────────────────────────────
-# Nothing is granted in this phase, and nothing needs to be for ordinary computer use.
+# ── 7c: TCC pre-grants — NOT DONE IN THIS SCRIPT (Lane B owns them, in a separate boot) ────────────
+# This toolchain provisioner deliberately writes NO TCC rows and touches SIP not at all — and the
+# guard test in Tests/NucleicCoreTests/MacVMTests.swift enforces that (no `TCC.db` / `csrutil` /
+# `kTCCServiceSystemPolicy` in its executable lines).
 #
 # The DEFAULT computer-use path is host-side virtual IO (docs/MACOS_VM.md §12.2): the host captures
 # the guest's framebuffer from its VZVirtualMachineView and injects synthesized NSEvents into the
 # guest's virtual HID. That is ordinary virtual hardware, so the guest grants NOTHING — no TCC, no
-# SIP. Screen Recording and Accessibility matter only to the LEGACY in-guest fallbacks
-# (`screencapture`/`cliclick`, §12.4) and to the OPTIONAL semantic AX agent (§12.5).
+# SIP — for ordinary computer use.
 #
-# This phase used to detect SIP and, when it was off, sqlite3-INSERT those grants into the system
-# TCC.db. That branch never executed: SIP is a hard invariant of this base and `csrutil disable` was
-# only ever reachable from a recoveryOS window that no longer exists. It is removed rather than left
-# as a dead conditional that reads like a supported option.
-#
-# If the semantic AX agent is wanted later, the supported route under SIP-on is an MDM PPPC payload
-# granting kTCCServiceAccessibility (Apple permits that one; it can never silently grant Screen
-# Recording). That belongs with the other MDM policy profiles, not here.
-echo "  ▸ [7c] TCC pre-grants: skipped by design (host-side computer use needs none; SIP stays on)."
+# The other grants the base bakes in — Full Disk Access, Network Volumes, Screen Recording,
+# Accessibility, PostEvent — are delivered by **Lane B** (docs/MACOS_VM_POLICY_ALTERNATIVE.md), NOT
+# here. The engine runs a dedicated pass BEFORE this toolchain boot: it boots the base to recoveryOS
+# to `csrutil disable`, writes those rows straight into the system TCC.db keyed to the agent's compiled
+# designated requirement (scripts/macvm-policy-grants.sh, run over vsock), then re-enables SIP and
+# confirms the rows survived. So by the time this script runs, SIP is back ON and the grants are
+# already baked in — nothing for this phase to do. (Lane A/MDM, behind nucleic.macvm.policyLane=mdm,
+# delivers FDA/Network Volumes via a PPPC profile instead; it can never grant Screen Recording.)
+echo "  ▸ [7c] TCC pre-grants: handled by the Lane B policy-grants pass, not this toolchain script."
 
 # ── 7d: the NATIVE IN-GUEST AGENT (NucleicVMAgent.app + LaunchAgent + TCC) ────────────────────────
 # The preferred computer-use path (docs/MACOS_VM_NATIVE_AGENT.md): a small signed .app, run as a

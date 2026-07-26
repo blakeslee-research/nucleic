@@ -75,6 +75,24 @@ extension MacVMInstance {
         }
     }
 
+    /// Start the guest **into macOS Recovery** (`startUpFromMacOSRecovery`) instead of the normal
+    /// system volume — the Lane B (docs/MACOS_VM_POLICY_ALTERNATIVE.md) entry point for toggling SIP.
+    /// recoveryOS is where `csrutil disable`/`enable` must run; the host then drives Recovery's Terminal
+    /// through the display surface (there is no vsock agent in recoveryOS). Runs on the VM queue like
+    /// every VZ call; a start failure surfaces as a thrown error.
+    @available(macOS 13.0, *)
+    func startInRecovery() async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                let options = VZMacOSVirtualMachineStartOptions()
+                options.startUpFromMacOSRecovery = true
+                vm.start(options: options) { error in
+                    if let error { cont.resume(throwing: error) } else { cont.resume() }
+                }
+            }
+        }
+    }
+
     /// Wait (bounded) for the guest to power itself off after an in-guest `shutdown -h`, then
     /// force-stop if it's still up — the base publish needs a quiesced disk either way.
     func awaitStopped(timeout: TimeInterval) async {

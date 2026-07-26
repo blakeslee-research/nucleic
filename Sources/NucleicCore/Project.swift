@@ -733,6 +733,21 @@ public enum HostShellSettings {
     public static var legacyShell: Bool { defaults.bool(forKey: legacyShellKey) }
 }
 
+/// How the base build grants the guest its baked-in policy (TCC file/screen access + notification
+/// suppression) — the "lane" in docs/MACOS_VM_POLICY_ALTERNATIVE.md.
+///
+/// - ``datastore`` (**Lane B, default**): boot to Recovery to `csrutil disable`, write the grants
+///   straight into the system `TCC.db` (keyed to the agent's designated code requirement), re-enable
+///   SIP, and confirm the rows survived. No MDM, no APNs, no OCR-for-privileges. The sealed base ships
+///   SIP-on with the grants baked in, and this lane is the only one that can grant Screen Recording.
+/// - ``mdm`` (**Lane A**): the legacy User-Approved local-MDM enrollment that delivers a PPPC + a
+///   notification-suppression profile. Kept behind this flag for a base build on a guest where the
+///   Recovery `csrutil` toggle isn't viable, or for future Declarative Device Management.
+public enum MacVMPolicyLane: String, Sendable, CaseIterable {
+    case datastore
+    case mdm
+}
+
 /// App-wide settings for the **macOS-guest VM** service (Apple `Virtualization` framework) — the
 /// Mac-native sibling of ``ContainerServiceSettings``. Where the Linux container gives agents the
 /// cross-platform toolchain, a macOS VM gives them a real, isolated Mac (Xcode, the simulators,
@@ -942,6 +957,20 @@ public enum MacVMSettings {
     /// Set the key to `false` explicitly to restore the tear-down behaviour.
     public static var holdBaseOnMDMFailure: Bool {
         defaults.object(forKey: holdBaseOnMDMFailureKey) as? Bool ?? true
+    }
+
+    /// Which policy-delivery **lane** a base build uses (docs/MACOS_VM_POLICY_ALTERNATIVE.md). Defaults
+    /// to ``MacVMPolicyLane/datastore`` (Lane B — transient SIP-off `TCC.db` writes), which is offline,
+    /// deterministic, and the only lane that can grant Screen Recording. Set to `mdm` to fall back to
+    /// the legacy User-Approved local-MDM enrollment (Lane A) — e.g. on a guest where the Recovery
+    /// `csrutil` toggle isn't viable. Set with
+    /// `defaults write <app-domain> nucleic.macvm.policyLane -string mdm`.
+    public static let policyLaneKey = "nucleic.macvm.policyLane"
+
+    /// The configured policy lane, defaulting to Lane B (datastore). An unrecognized string reads as
+    /// the default rather than throwing, so a stray value can never wedge a base build.
+    public static var policyLane: MacVMPolicyLane {
+        (defaults.string(forKey: policyLaneKey)).flatMap(MacVMPolicyLane.init(rawValue:)) ?? .datastore
     }
 
     /// Absolute host paths to user-provided `.app` bundles to bake into the base image's
