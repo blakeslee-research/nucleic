@@ -338,12 +338,22 @@ extension MacVMEngine {
                 continue
             }
 
-            // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). SELECT the Options icon
-            //     with a single click — that reveals a "Continue" button — then click CONTINUE to enter
-            //     recoveryOS. A double-click on the icon does NOT enter; Continue is the real control.
-            //     Never press Return here — the default selection is the normal system disk.
+            // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). SELECT the Options item
+            //     with a single click — that reveals a "Continue" button below it — then click CONTINUE
+            //     to enter recoveryOS. Two subtleties learned live:
+            //       • OCR finds the "Options" TEXT LABEL, but the clickable item is the GEAR ICON just
+            //         ABOVE it; clicking the label does not reliably select the item. So click ~70px
+            //         above the label center, onto the icon.
+            //       • Never press Return here — the default selection is the normal system disk, which a
+            //         Return would boot (SIP unchanged, dropping us out of Recovery).
             if let options = firstBox(recognized, ["Options"]) {
-                await click(options)
+                let label = Self.clickPoint(forNormalizedBox: options)
+                let iconY = max(0, label.y - 70)  // the gear icon sits above its text label
+                await surface.send(name: Self.baseRecoverySurfaceName, .move(x: label.x, y: iconY))
+                await pause(0.2)
+                await surface.send(
+                    name: Self.baseRecoverySurfaceName,
+                    .click(x: label.x, y: iconY, button: .left, count: 1))
                 await pause(1.2)  // the "Continue" button appears once Options is selected
                 if let cont = firstBox(await lines(), ["Continue"]) { await click(cont) }
                 await pause(6.0)  // recoveryOS takes a while to come up after Continue
@@ -388,8 +398,9 @@ extension MacVMEngine {
                 + "Utilities → Terminal path)")
     }
 
-    /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer a possible admin
-    /// auth sheet, then halt. Kept separate so the typing sequence is one readable unit.
+    /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer its `[y/n]`
+    /// confirmation and its command-line `getpass` admin-password prompt, then halt. Kept separate so
+    /// the typing sequence is one readable unit.
     @available(macOS 13.0, *)
     private func runInRecoveryTerminal(
         surface: any MacVMSurfaceHost, command: String, agentPassword: String?
@@ -397,36 +408,50 @@ extension MacVMEngine {
         func pause(_ seconds: Double) async {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
+        func screenText() async -> String {
+            let recognized = await Self.recognizeTextLines(
+                inCapture: await surface.captureForRecognition(name: name) ?? Data(),
+                lexicon: Self.recoveryLexicon).lines
+            return recognized.map(\.text).joined(separator: " ")
+        }
         let name = Self.baseRecoverySurfaceName
         // Focus the Terminal window (center) — recoveryOS opens it foreground, but a click makes sure.
         await surface.send(name: name, .click(x: 960, y: 600, button: .left, count: 1))
         await pause(0.6)
-        // A dropped-first-keystroke guard (as in `typeBootstrapLaunch`): a throwaway space absorbs it,
-        // and the real command leads with a space so a still-dropped key costs the space, not `csrutil`.
-        await surface.send(name: name, .text(" "))
-        await pause(0.4)
-        await surface.send(name: name, .text(" \(command)"))
-        await surface.send(name: name, .key(chord: "return"))
-        await pause(3.0)
-        // `csrutil disable`/`enable` prints a confirmation line and waits for a "y" before it applies
-        // the change. Answer it. Typed unconditionally: if a given config didn't prompt, the stray "y"
-        // is just an unknown shell command — harmless — and the change already took.
-        await surface.send(name: name, .text("y"))
-        await surface.send(name: name, .key(chord: "return"))
-        await pause(3.0)
-        // Some configs then require in-terminal admin authentication ("Enter password for user …").
-        // Answer it best-effort if a password prompt is on screen; if not, the typed text would be a
-        // junk command, so this is gated on actually seeing a prompt.
-        if let password = agentPassword {
-            let recognized = await Self.recognizeTextLines(
-                inCapture: await surface.captureForRecognition(name: name) ?? Data(),
-                lexicon: Self.recoveryLexicon).lines
-            let joined = recognized.map(\.text).joined(separator: " ")
-            if Self.fuzzyContains(joined, "password") {
+
+        // Run csrutil up to twice: a mistyped `getpass` answer prints "failed to set credential" /
+        // "Sorry, try again" and returns to the shell, where re-running the command is safe. A dropped
+        // keystroke into getpass is the likely cause of a wrong password, and the retry types clean.
+        for _ in 1...2 {
+            // A dropped-first-keystroke guard (as in `typeBootstrapLaunch`): a throwaway space absorbs a
+            // dropped key, and the real command leads with a space so a still-dropped key costs the
+            // space, not the `c` of `csrutil`.
+            await surface.send(name: name, .text(" "))
+            await pause(0.4)
+            await surface.send(name: name, .text(" \(command)"))
+            await surface.send(name: name, .key(chord: "return"))
+            await pause(3.0)
+            // `csrutil` prints a confirmation line and waits for "y" before applying the change.
+            await surface.send(name: name, .text("y"))
+            await surface.send(name: name, .key(chord: "return"))
+            await pause(3.0)
+            // It then prompts (getpass, at the command line) for an admin/volume-owner password. Answer
+            // it. getpass reads with NO echo but in canonical mode, so a leading Backspace is a harmless
+            // no-op on the empty buffer that ABSORBS a dropped first keystroke — without it, a dropped
+            // key silently shortens the password, which reads back as a wrong password ("failed to set
+            // credential"). Typed even absent a detected prompt: recoveryOS csrutil always asks, and a
+            // stray line is just an unknown command.
+            if let password = agentPassword {
+                await surface.send(name: name, .key(chord: "delete"))
+                await pause(0.3)
                 await surface.send(name: name, .text(password))
                 await surface.send(name: name, .key(chord: "return"))
-                await pause(2.0)
+                await pause(3.0)
             }
+            let screen = await screenText()
+            let failed = ["failed", "failure", "try again", "incorrect", "not authorized"]
+                .contains { Self.fuzzyContains(screen, $0) }
+            if !failed { break }  // no visible failure → assume it took (the next boot's read-back confirms)
         }
         await pause(1.0)
         // Halt recoveryOS so the host owns the next (normal) boot; the toggle persists in NVRAM.
