@@ -320,9 +320,12 @@ import UniformTypeIdentifiers
     // MARK: - Base progress labels
 
     @Test func baseProgressLabelsAreDistinctAndNonEmpty() {
+        // Every phase — including the Lane B finalize sub-stages that split the old opaque
+        // "Finalizing the base image" — must have a distinct, non-empty checklist label.
         let phases: [MacVMBaseProgress.Phase] = [
             .downloadingRestoreImage, .installing, .firstBootSetup, .provisioning,
-            .installingAgent, .finalizing, .ready,
+            .installingAgent, .disablingSIP, .writingGrants, .reenablingSIP, .verifyingPolicy,
+            .applyingPolicy, .verifyingReadiness, .sealing, .finalizing, .ready,
         ]
         let labels = phases.map { MacVMBaseProgress(phase: $0).label }
         #expect(Set(labels).count == labels.count)
