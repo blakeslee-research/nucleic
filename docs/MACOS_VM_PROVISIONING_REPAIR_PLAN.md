@@ -950,6 +950,81 @@ Host-side (`NucleicCoreTests`, needs an approved macOS run):
 Live macOS 27: the P2 checklist above, run through the `mdm-spike` loop (0.6) until it passes twice
 consecutively, then once end to end through `buildBaseImage`.
 
+---
+
+# Queue-drain repair (third investigation)
+
+**Opened:** 2026-07-26
+**Symptom:** enrollment completes (`Authenticate` signed + 200 OK, User Approved), then the two queued
+`InstallProfile` commands never drain: no `TokenUpdate`, no `/server` poll, timeout at queue-drain.
+
+## Diagnosis (evidence, not inference)
+
+1. **Why there is no `TokenUpdate`:** apsd never obtains a push token because it never dials a courier.
+   The guest log (`run-enroll-968ae158`, ~line 1217) names the gate: `APSBAAClientIdentityProvider
+   failed to obtain a BAA cert` ← MobileActivation `"Failed to create reference key"` ←
+   `errSecInteractionNotAllowed`, `<sepk:* kid=0000000000000000>: unable to generate key`, then
+   `"Told not to connect after fetching server bag"`. macOS 27's apsd requires a SEP-backed **BAA
+   client identity** before opening a socket; SEP keygen fails in the guest, so apsd deliberately
+   stays offline — zero packets to 17/8, a rising failure counter, and no error surfaced anywhere
+   louder than debug logging. Networking was never the problem.
+2. **Why the nudges were inert:** `launchctl kickstart` on an already-running on-demand daemon is a
+   no-op; `profiles renew -type enrollment` is ADE-only (repurposed on macOS 27); `mdmclient` query
+   verbs answer locally. Twelve "successful" nudges in `run-enroll-22d72c27` produced zero
+   connections. There is no supported command that makes an enrolled Mac poll on demand.
+3. **The design premise was false.** "`mdmclient` polls immediately after `TokenUpdate`, so pre-queued
+   commands drain with no APNs" (old §2.4) is not the protocol: the command channel drains on a
+   push — or on the two triggers below. (§2.4 is corrected in `docs/MACOS_VM_MDM.md`.)
+4. **Two drain triggers need no APNs and no push certificate:**
+   - **Login-time sync** (Apple-documented): at login, `mdmclient` blocks on an
+     `Idle`/`Acknowledged`/`Error` exchange with the server. The guest auto-logs-in ⇒ a **reboot
+     with the server still listening** is a supported, deterministic drain.
+   - **Cold daemon start** (proven live, `run-push-e3d6a047` 2026-07-26 00:15–00:17): one
+     `launchctl kickstart` of the *stopped* `com.apple.mdmclient.daemon` → `Idle` poll 2 m 13 s
+     later → both `InstallProfile`s delivered, **Acknowledged, and verified installed**. The held
+     base guest already carries both policy profiles.
+5. **Why BAA keygen fails.** The leading hypothesis is a **macOS 27 beta 4 VZ-guest
+   incompatibility**: apsd now requires a SEP-backed BAA identity before dialing couriers, and the
+   guest's virtual-SEP keystore cannot mint one (`sepk kid=0`, `errSecInteractionNotAllowed`) even
+   with the host-side `AppleVirtualPlatformIdentity` plugin attached. (Precedent for VM-identity
+   breakage in betas: the 26.1 serial/identity bugs, fixed in 26.2.) The alternative — Apple's
+   documented identity rotation when two VMs share a `VZMacMachineIdentifier` concurrently — was
+   **ruled out for the observed runs** (2026-07-26): the operator confirms exactly one macOS VM per
+   test, and the only other live VZ process during the failing runs was a *Linux* guest, which has
+   no Mac machine identifier. The rotation rule remains a real fleet-level hazard for concurrently
+   running session clones (they share the base's MID), which is what D.3 defends against — it is
+   just not what broke these runs.
+   Actions: file Apple feedback with the BAA log lines; retest apsd on each new beta; note that
+   fresh per-clone `MachineIdentifier`s are NOT an option — the install is personalized to the base
+   ECID and won't boot under a new one (VirtualBuddy #238).
+
+## Workstreams
+
+- [ ] D.1 **Unblock now:** release the held diagnostic guest, then re-run the MDM pass
+      (`revalidateBaseMDMPolicy`). The enrolled base takes `.update` → `pushProfiles` — the exact
+      path that already succeeded. Expect apsd to keep failing (see 5) — the drain does not need it;
+      capture the apsd/BAA lines anyway as the evidence bundle for the Apple feedback report.
+- [ ] D.2 **Make the Mode A drain deterministic:** in `enrollBaseInMDM`, replace the 25 s nudge
+      cadence with: (1) ~90 s quiet wait after `Authenticate` (let any natural sequence finish);
+      (2) **reboot the guest with the server still up**, await agent ready (auto-login fires the
+      login sync); (3) wait up to a new `drainTimeout` (default ≥ 420 s, decoupled from
+      `approvalTimeout`). Delete `nudgeMDMCheckIn`'s cadence wiring; keep a single cold-start
+      kickstart as the Mode B nudge, with reboot as its fallback.
+- [ ] D.3 **Solo-run invariant:** the MDM pass (and any base-mutating boot) refuses to start — with a
+      named error — while another macOS VM is live, so the base can never boot onto a rotated
+      identity mid-build.
+- [ ] D.4 **Diagnose-by-default:** add `mobileactivationd` to the guest-log predicate; on drain
+      failure, surface the apsd BAA/courier lines in the failure message instead of a bare
+      "N still queued".
+- [ ] D.5 **Deferred / optional APNs restoration:** if D.1 shows 5(b), file Apple feedback and retest
+      each beta; a macOS 26 IPSW pin (`restoreImagePath`) is the fallback lever if 27 stays broken.
+      A real push certificate (mdmcert.download; Topic must then come from the cert) is needed only
+      if Apple-initiated push ever becomes a requirement — the reboot/cold-start triggers make it
+      unnecessary for both Mode A and Mode B today.
+- [ ] D.6 **Docs:** §2.4 corrected (done); close debug-log open question with these facts (done);
+      strike the debug log's parting suggestion to GUI-install the policy profiles — PPPC and
+      notification-settings payloads are inert unless MDM-delivered, so that fallback never worked.
+
 ## Rollout
 
 No on-disk format changes, so the provisioning recipe stays at **v8** and existing bases need no

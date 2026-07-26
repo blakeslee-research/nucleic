@@ -123,23 +123,34 @@ them for Screen Recording.
    prerequisites rather than trust: can the guest reach the server at all
    (`curl -k`), and does the staged profile decode. It reports the system-trust
    verdict too, but an `ssl=0` is expected and is not a failure.
-4. **APNs is the one hard Apple gate — and we can mostly sidestep it.** Normally a
-   server wakes `mdmclient` to poll by pushing through Apple's APNs, which needs an
-   Apple **MDM push certificate** (vendor-gated). But:
-   - **At enrollment**, `mdmclient` performs an immediate command poll after
-     `TokenUpdate`. A server that has the profile-install commands *queued before
-     enrollment finishes* delivers them in that initial burst **with no APNs at
-     all**. This covers the entire build-time use case.
-   - **Post-enrollment (live clone) commands** need a trigger. Instead of APNs,
-     Nucleic uses its **existing vsock control plane** to tell the in-guest
-     agent to nudge `mdmclient` to check in (see §4). *This is a key spike to
-     validate (§8).* Only if that proves unreliable do we need a real APNs cert.
-   - Note the guest still needs **outbound internet to APNs** (port 5223/443)
-     during enrollment: `mdmclient` fetches a device push token for the payload's
-     Topic as part of `TokenUpdate`, even though our server never pushes. vmnet
-     NAT provides this. The Topic is just a `com.apple.mgmt.External.<uuid>`
-     string; the device does not validate that anyone owns it — only *sending*
-     pushes requires the cert we don't have.
+4. **APNs is the one hard Apple gate — and the drain triggers that actually work
+   without it are now known.** *(Corrected 2026-07-26 — the original premise here,
+   "`mdmclient` performs an immediate command poll after `TokenUpdate`, so
+   pre-queued commands drain in an initial burst with no APNs at all", is
+   **false**: Apple's protocol drains the command channel on a push, and the
+   NanoMDM/MicroMDM record shows queued commands sit until one arrives. Worse, in
+   VZ guests on macOS 27 beta 4 `TokenUpdate` itself never happens, because apsd
+   requires a SEP-backed BAA client identity before dialing couriers and that
+   keygen fails in the guest — see the debug log's third investigation.)* What is
+   actually available with no push certificate:
+   - **The login-time sync.** Apple documents (Managing devices and users in
+     macOS) that during login `mdmclient` blocks on an `Idle`/`Acknowledged`/
+     `Error` sequence against the server — a device-initiated drain, no push.
+     The guest auto-logs-in, so **rebooting the enrolled guest while the server
+     stays listening** is a supported drain trigger. This covers Mode A.
+   - **A cold `mdmclient` daemon start.** Proven live (`run-push-e3d6a047`):
+     `launchctl kickstart` of the *stopped* daemon on an enrolled guest produced
+     an `Idle` poll ~2 min later that drained and acknowledged both queued
+     `InstallProfile`s — with no push token in existence. A kickstart of an
+     already-running daemon is a no-op, which is why nudging on a cadence right
+     after enrollment did nothing.
+   - **What can never work:** `profiles renew -type enrollment` (ADE-only /
+     repurposed on macOS 27), `mdmclient` query verbs (answer locally), and any
+     expectation that the device polls spontaneously after `Authenticate`.
+   - A real APNs push additionally requires an MDM push certificate
+     (mdmcert.download → identity.apple.com; the Topic then must be the cert's
+     UID, not our random `com.apple.mgmt.External.<uuid>`) *and* a working apsd.
+     Both are optional so long as the reboot/cold-start triggers hold.
 5. **Cloned identity — decided: one shared logical device.** Every session clone
    is a block-level copy of one sealed base, so all clones share the base's MDM
    enrollment identity/cert. The server treats them as one logical device:

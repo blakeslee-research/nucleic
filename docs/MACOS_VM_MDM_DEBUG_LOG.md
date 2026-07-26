@@ -21,7 +21,10 @@ with `mdmclient` completing a TLS handshake against our private-CA server and se
 **The one remaining fault** is the no-APNs command drain: `Authenticate` arrives, `TokenUpdate` never
 follows, the device never polls `/server`, and the two queued policy profiles (PPPC/FDA + notification
 suppression) time out still queued. Mode A never nudged; Mode B always did. Fixed in run 25's change;
-whether nudging alone suffices is the open question.
+whether nudging alone suffices is the open question. **Answered 2026-07-26 (final entry below): nudging
+a running daemon can never suffice; the drain works via a cold daemon start or the login-time sync, and
+the missing `TokenUpdate` traces to apsd's BAA/SEP identity failing in the VZ guest. See the
+"Queue-drain repair (third investigation)" section of `docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md`.**
 
 **The approval loop was reading nothing at all.** Three consecutive runs recorded 485/553/566 frames
 with `<nothing recognized>` on every one, while the saved frames are sharp, fully legible screenshots
@@ -910,4 +913,39 @@ into `waitForDrain` on a 25 s cadence — the same lever Mode B has always used.
   is explained, and the question becomes whether macOS will serve commands with no push token at all.
 - If it will not, do **not** reach for APNs. The two policy profiles are ordinary configuration
   profiles; they can be installed the same GUI way the enrollment profile now is, with the MDM channel
-  used only for what genuinely needs it.
+  used only for what genuinely needs it. **← WRONG, struck 2026-07-26: PPPC and
+  `com.apple.notificationsettings` payloads are silently ignored unless *delivered by* an enrolled
+  MDM (this file's own §2.1 in `docs/MACOS_VM_MDM.md`). A GUI install of these two profiles can never
+  work; the MDM channel is the only delivery path with SIP on.**
+
+### The drain, answered — apsd's BAA identity, and the two triggers that work (2026-07-26)
+
+Third investigation, run entirely from the existing evidence plus documentation research; no new
+build was burned. Three findings close this file's last open question:
+
+- **Why `TokenUpdate` never comes.** The run-25-era capture (`run-enroll-968ae158`, ~line 1217) had
+  already recorded apsd's own explanation, unread: `APSBAAClientIdentityProvider failed to obtain a
+  BAA cert` ← MobileActivation `"Failed to create reference key"` ← `errSecInteractionNotAllowed`,
+  `<sepk:* kid=0000000000000000>: unable to generate key` → `"Told not to connect after fetching
+  server bag"`. macOS 27's apsd requires a SEP-backed attestation identity before it will open a
+  courier socket, and that keygen fails in the VZ guest — so it *chooses* not to connect: zero
+  packets, a rising `Consecutive failures` counter, and nothing above debug severity. Every
+  network-side diagnosis (reachability, 5223, the bag fetch, certificate chains) was chasing a
+  socket apsd never intended to open. Two candidate causes, discriminated by one solo run — see the
+  repair plan's third-investigation section (concurrent same-`MachineIdentifier` VMs force an
+  identity rotation per Apple's docs; or a 27 b4 AppleVirtualPlatform regression).
+- **The nudges were no-ops, not failures.** `launchctl kickstart` on a *running* on-demand daemon
+  does nothing, and immediately post-enrollment the daemon is always running — which is why twelve
+  "ok" nudges moved nothing. `profiles renew -type enrollment` is ADE-only. There is no on-demand
+  poll verb; the protocol drains on a push or on the triggers below.
+- **The queue drains without APNs — proven, twice over.** (1) `run-push-e3d6a047` (00:15–00:17):
+  one kickstart of the *stopped* daemon on the enrolled guest → `Idle` poll to `/server` 2 m 13 s
+  later → both `InstallProfile`s delivered, Acknowledged, and verified installed. The held base
+  guest carries both policy profiles now. (2) Apple documents a login-time blocking
+  `Idle`/`Acknowledged`/`Error` sync — the guest auto-logs-in, so a **reboot with the server still
+  listening** is a supported, deterministic drain trigger for Mode A.
+
+The fix plan (repair plan, workstreams D.1–D.6): re-run the pass solo against the already-enrolled
+base (it takes the `.update` → `pushProfiles` path that just succeeded), replace the nudge cadence
+with quiet-wait → reboot → longer `drainTimeout`, enforce a no-other-VMs invariant during the MDM
+pass, and surface apsd/BAA state on any future drain failure.
