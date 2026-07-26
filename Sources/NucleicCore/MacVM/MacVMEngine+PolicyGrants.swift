@@ -50,6 +50,8 @@ extension MacVMEngine {
         "recovery", "utilities", "terminal", "options", "continue", "reinstall", "macos",
         "disk", "utility", "restore", "safari", "language", "select", "user", "password",
         "administrator", "admin", "agent", "next", "unlock",
+        // The Apple-silicon startup picker `startUpFromMacOSRecovery` lands on.
+        "macintosh", "hd", "shut", "down", "restart", "startup",
     ]
 
     /// The bundled `scripts/macvm-policy-grants.sh` (packaged under `Resources/macvm/`), or, for a
@@ -287,31 +289,36 @@ extension MacVMEngine {
         }
         // Move-settle-click: the pointer move is its own event with a settle before the button-down, the
         // click-race fix the MDM approval loop learned. Coordinates are the fixed 1920×1200 input space.
-        func click(_ box: CGRect) async {
+        func click(_ box: CGRect, count: Int = 1) async {
             let point = Self.clickPoint(forNormalizedBox: box)
             await surface.send(name: Self.baseRecoverySurfaceName, .move(x: point.x, y: point.y))
             await pause(0.2)
             await surface.send(
                 name: Self.baseRecoverySurfaceName,
-                .click(x: point.x, y: point.y, button: .left, count: 1))
+                .click(x: point.x, y: point.y, button: .left, count: count))
+        }
+        func firstBox(_ recognized: [(text: String, box: CGRect)], _ labels: [String]) -> CGRect? {
+            recognized.first(where: { row in labels.contains { Self.fuzzyEquals(row.text, $0) } })?.box
         }
 
         let deadline = Date().addingTimeInterval(timeout)
         let agentPassword = try? resolveAgentPassword()
+        let user = MacVMSettings.sshUser
+        var selectedUser = false
         var answeredAuth = false
-        // Recovery presents the desktop a beat after boot; let it settle before the first OCR.
+        // Recovery presents its first screen a beat after boot; let it settle before the first OCR.
         await pause(12)
 
         while Date() < deadline {
             let recognized = await lines()
 
-            // (a) Terminal reachable? Open Utilities → Terminal, then run the command.
-            if let utilities = recognized.first(where: { Self.fuzzyEquals($0.text, "Utilities") }) {
-                await click(utilities.box)
+            // (a) Already inside recoveryOS: the Utilities menu is up → open Terminal, run the command.
+            if let utilities = firstBox(recognized, ["Utilities"]) {
+                await click(utilities)
                 await pause(1.0)
                 let menu = await lines()
-                if let terminal = menu.first(where: { Self.fuzzyEquals($0.text, "Terminal") }) {
-                    await click(terminal.box)
+                if let terminal = firstBox(menu, ["Terminal"]) {
+                    await click(terminal)
                     await pause(3.5)  // Terminal cold-launch in recoveryOS
                     await runInRecoveryTerminal(
                         surface: surface, command: command, agentPassword: agentPassword)
@@ -323,8 +330,31 @@ extension MacVMEngine {
                 continue
             }
 
-            // (b) A user-auth / password screen gates entry to Recovery on some configs. Answer it once
-            //     with the agent password (best-effort); the field placeholder is fuzzily located.
+            // (b) The Apple-silicon STARTUP PICKER (the screen `startUpFromMacOSRecovery` actually lands
+            //     on: "Macintosh HD" + "Options"). Enter recoveryOS by DOUBLE-CLICKING "Options" — a
+            //     single click only selects it. Critically, we must NEVER press Return here: the default
+            //     selection is the normal system disk, so a blind Return would boot it (SIP unchanged)
+            //     and drop us straight out of Recovery. Options disappears once we're in, so this stops
+            //     firing on its own.
+            if let options = firstBox(recognized, ["Options"]) {
+                await click(options, count: 2)
+                await pause(6.0)  // recoveryOS takes a while to come up after Options
+                continue
+            }
+
+            // (c) "Select a user you know the password for": pick the agent account, then advance with
+            //     the Next/Continue button if one follows the selection.
+            if !selectedUser, let userRow = firstBox(recognized, [user]) {
+                await click(userRow)
+                await pause(0.8)
+                if let next = firstBox(await lines(), ["Next", "Continue"]) { await click(next) }
+                selectedUser = true
+                await pause(2.0)
+                continue
+            }
+
+            // (d) A password sheet. Answer it once with the agent password (best-effort); the field
+            //     placeholder is fuzzily located.
             if !answeredAuth, let password = agentPassword,
                let field = Self.passwordFieldBox(in: recognized)
             {
@@ -337,18 +367,18 @@ extension MacVMEngine {
                 continue
             }
 
-            // (c) A "Continue" button (language / welcome). Click it if visible, else press Return to
-            //     accept the default-highlighted choice and advance.
-            if let cont = recognized.first(where: { Self.fuzzyEquals($0.text, "Continue") }) {
-                await click(cont.box)
-            } else {
-                await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "return"))
+            // (e) A Continue / Next button (a language or welcome pane). Click it explicitly — no blind
+            //     Return, which on the startup picker (b) would boot the normal disk.
+            if let cont = firstBox(recognized, ["Continue", "Next"]) {
+                await click(cont)
             }
+            // Otherwise a loading/transition frame with nothing actionable — just wait and re-OCR.
             await pause(2.0)
         }
         throw MacVMError.provisionFailed(
             "could not reach recoveryOS Terminal to run `\(command)` within \(Int(timeout))s "
-                + "(the fully-automated Recovery navigation did not find the Utilities → Terminal path)")
+                + "(the fully-automated Recovery navigation did not get past the startup picker / "
+                + "Utilities → Terminal path)")
     }
 
     /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer a possible admin
