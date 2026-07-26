@@ -265,10 +265,12 @@ extension MacVMEngine {
         await surface.attach(
             name: Self.baseRecoverySurfaceName,
             virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
-        // Recovery is the pass most worth watching when it misbehaves; honor the observer request.
-        if baseObserverRequested {
-            await surface.setObserverVisible(name: Self.baseRecoverySurfaceName, visible: true)
-        }
+        // Force the surface ON-SCREEN for the whole recovery pass — this is REQUIRED, not cosmetic.
+        // recoveryOS has no vsock/agent, so the only navigation channel is reading the framebuffer; and
+        // on this guest an OFF-SCREEN VZ view returns blank/stale grabs, so with the monitor closed OCR
+        // reads nothing and every selector misses. Rendering the view on-screen is what makes the
+        // captures contain real pixels. (Detach at the end takes the window back down.)
+        await surface.setObserverVisible(name: Self.baseRecoverySurfaceName, visible: true)
         do {
             hostLog("Recovery boot: navigating to Terminal to run `\(command)`")
             try await openRecoveryTerminalAndRun(
@@ -376,28 +378,17 @@ extension MacVMEngine {
                 continue
             }
 
-            // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). SELECT the Options item
-            //     with a single click — that reveals a "Continue" button below it — then click CONTINUE
-            //     to enter recoveryOS. Two subtleties learned live:
-            //       • OCR finds the "Options" TEXT LABEL, but the clickable item is the GEAR ICON just
-            //         ABOVE it; clicking the label does not reliably select the item. So click ~70px
-            //         above the label center, onto the icon.
-            //       • Never press Return here — the default selection is the normal system disk, which a
-            //         Return would boot (SIP unchanged, dropping us out of Recovery).
-            if let options = firstBox(recognized, ["Options"]) {
-                let label = Self.clickPoint(forNormalizedBox: options)
-                let iconY = max(0, label.y - 70)  // the gear icon sits above its text label
-                await surface.send(name: Self.baseRecoverySurfaceName, .move(x: label.x, y: iconY))
-                await pause(0.2)
-                await surface.send(
-                    name: Self.baseRecoverySurfaceName,
-                    .click(x: label.x, y: iconY, button: .left, count: 1))
-                await pause(1.0)
-                // Options is now the SELECTED item, so Return activates it and enters recoveryOS. This
-                // is safe precisely because we've just selected Options — Return only ever boots the
-                // "default" selection, which is now Options, not the normal system disk. (Clicking the
-                // "Continue" button that appears below the icon proved unreliable via OCR/coords, so we
-                // drive it from the keyboard instead.)
+            // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). Detected by OCR, but
+            //     SELECTED by KEYBOARD — no gear-icon coordinate guess, no "Continue"-button hunt, both
+            //     of which proved fragile. "Options" is always the RIGHTMOST item, so arrow all the way
+            //     right (extra presses are no-ops once it's the rightmost selection) to land on it, then
+            //     Return to enter recoveryOS. Arrowing to Options FIRST is what makes the Return safe:
+            //     it never boots the default system disk.
+            if firstBox(recognized, ["Options"]) != nil {
+                for _ in 0..<4 {
+                    await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "right"))
+                    await pause(0.3)
+                }
                 await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "return"))
                 await pause(6.0)  // recoveryOS takes a while to come up after Options is confirmed
                 continue
