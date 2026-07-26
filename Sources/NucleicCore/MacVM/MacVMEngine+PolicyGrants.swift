@@ -329,6 +329,38 @@ extension MacVMEngine {
         func firstBox(_ recognized: [(text: String, box: CGRect)], _ labels: [String]) -> CGRect? {
             recognized.first(where: { row in labels.contains { Self.fuzzyEquals(row.text, $0) } })?.box
         }
+        // A click POINT for a menu label — robust to Vision merging a whole menu bar into ONE line
+        // ("Recovery File Edit Utilities Window"). First try a line that IS the label (its box center);
+        // else find a line that CONTAINS the label and estimate the label's x by its character offset
+        // within that line's box. This is what makes "Utilities"/"Terminal" clickable whether Vision
+        // splits the menu into per-item boxes (some frames) or merges it (others).
+        func pointForLabel(_ recognized: [(text: String, box: CGRect)], _ label: String)
+            -> (x: Int, y: Int)?
+        {
+            if let box = firstBox(recognized, [label]) {
+                return Self.clickPoint(forNormalizedBox: box)
+            }
+            let target = Self.ocrFold(label)
+            guard !target.isEmpty else { return nil }
+            for row in recognized {
+                let folded = Self.ocrFold(row.text)
+                guard let r = folded.range(of: target) else { continue }
+                let startOffset = folded.distance(from: folded.startIndex, to: r.lowerBound)
+                let midChar = Double(startOffset) + Double(target.count) / 2.0
+                let frac = midChar / Double(max(folded.count, 1))
+                let x = Int((row.box.minX + CGFloat(frac) * row.box.width) * 1920)
+                let y = Int((1 - row.box.midY) * 1200)
+                return (x, max(0, y))
+            }
+            return nil
+        }
+        func clickPoint(_ point: (x: Int, y: Int)) async {
+            await surface.send(name: Self.baseRecoverySurfaceName, .move(x: point.x, y: point.y))
+            await pause(0.2)
+            await surface.send(
+                name: Self.baseRecoverySurfaceName,
+                .click(x: point.x, y: point.y, button: .left, count: 1))
+        }
 
         let deadline = Date().addingTimeInterval(timeout)
         let agentPassword = try? resolveAgentPassword()
@@ -365,12 +397,13 @@ extension MacVMEngine {
 
             // (a) Inside recoveryOS: open Terminal from the MENU BAR — Utilities ▸ Terminal. This is the
             //     ONLY correct way in; the center list must never be activated. Checked first, so a frame
-            //     that reads the menu bar wins over the center-window guard below.
-            if let utilities = firstBox(recognized, ["Utilities"]) {
-                await click(utilities)
+            //     that reads the menu bar wins over the center-window guard below. `pointForLabel` finds
+            //     "Utilities" even when Vision merges the whole menu bar into one line.
+            if let utilities = pointForLabel(recognized, "Utilities") {
+                await clickPoint(utilities)
                 await pause(1.2)  // let the menu drop before re-reading it
-                if let terminal = firstBox(await lines(), ["Terminal"]) {
-                    await click(terminal)
+                if let terminal = pointForLabel(await lines(), "Terminal") {
+                    await clickPoint(terminal)
                     await pause(3.5)  // Terminal cold-launch in recoveryOS
                     await runInRecoveryTerminal(
                         surface: surface, command: command, agentPassword: agentPassword)
@@ -388,7 +421,11 @@ extension MacVMEngine {
             //     right (extra presses are no-ops once it's the rightmost selection) to land on it, then
             //     Return to enter recoveryOS. Arrowing to Options FIRST is what makes the Return safe:
             //     it never boots the default system disk.
-            if firstBox(recognized, ["Options"]) != nil {
+            // Detected by CONTAINMENT (Vision often merges "Macintosh HD Options" into one line, so a
+            // whole-line match misses it) — and driven by keyboard, so we only need to know we're here,
+            // not the exact box. The center-window guard below ensures this can't fire in the Recovery
+            // window (which has no "Options").
+            if !inRecoveryWindow, Self.fuzzyContains(joined, "Options") {
                 for _ in 0..<4 {
                     await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "right"))
                     await pause(0.3)
