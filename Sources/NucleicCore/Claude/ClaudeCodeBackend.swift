@@ -283,6 +283,13 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var linuxVMComputerAllowed = false
     /// Name of the Linux VM the current session booted (for the `finished` callback).
     private var activeLinuxVMName: String?
+    /// Background poller that keeps the Nash Viewer current while a VM is running (docs/NASH.md
+    /// §6.2). Started the first time this session activates a VM; cancelled on ``shutdown()``.
+    private var vmShellDrainTask: Task<Void, Never>?
+    /// How often the poller drains a running VM's nash spool. nash flushes to the spool every 500 ms,
+    /// so a 1 s poll keeps the viewer within about a second of the guest without making the drain
+    /// chatty (an empty spool answers immediately).
+    static let vmShellDrainIntervalNanos: UInt64 = 1_000_000_000
     /// The throwaway containers this session created via `linux_container`, keyed by logical name,
     /// so `list` can enumerate them and `exec` can re-ensure one that idle-stopped between calls.
     private var agentContainerSpecs: [String: ContainerSpec] = [:]
@@ -665,6 +672,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Kill any armed `nucleic_monitor` watches (their processes are owned by this actor, not the
         // CLI, so they'd otherwise outlive the session as orphans).
         await teardownMonitors()
+        // Stop the VM nash-spool poller (docs/NASH.md §6.2). Before the `handle` guard below, which
+        // returns early for a session with no live CLI process — the task must not outlive either.
+        vmShellDrainTask?.cancel()
+        vmShellDrainTask = nil
         // Release this backend's OWN approval server — its loopback TCP listener (host runs) or
         // its per-session control socket (per-session containers), which would otherwise linger
         // on disk after the session ends. Never the registry's shared server (`runServer` on a
@@ -2221,7 +2232,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             // First call boots the VM (a fresh clone can take a couple of minutes); later calls reuse it.
             let (name, _) = try await manager.ensureRunning(spec)
-            activeMacVMName = name
+            markActiveVM(name: name, isLinux: false)
             defer { Task { await manager.finished(name: name) } }  // re-arm the idle timer after the turn
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
@@ -2276,14 +2287,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             // VM already reads as running, so capture it now to tell a resume from a plain reuse.
             let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
-            activeMacVMName = name
+            markActiveVM(name: name, isLinux: false)
             defer { Task { await manager.finished(name: name) } }
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
                 manager: manager, name: name)
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
-                ref: call.ref, value: call.value,
+                ref: call.ref, value: call.value, url: call.url,
                 scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)
@@ -2332,7 +2343,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // VM already reads as running, so capture it now to tell a resume from a plain reuse.
             let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
-            if isLinux { activeLinuxVMName = name } else { activeMacVMName = name }
+            markActiveVM(name: name, isLinux: isLinux)
             defer { Task { await manager.finished(name: name) } }
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: kind,
@@ -2346,7 +2357,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 do {
                     let (image, summary) = try await manager.performComputerAction(
                         name: name, action: step.action, x: step.x, y: step.y, text: step.text,
-                        ref: step.ref, value: step.value,
+                        ref: step.ref, value: step.value, url: step.url,
                         scrollDirection: step.scrollDirection, scrollAmount: step.scrollAmount,
                         durationMs: step.durationMs)
                     raw.append((index, step.action, summary, image, false))
@@ -2407,7 +2418,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // VM already reads as running, so capture it now to tell a resume from a plain reuse.
             let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
-            activeMacVMName = name
+            markActiveVM(name: name, isLinux: false)
             defer { Task { await manager.finished(name: name) } }
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
@@ -2478,7 +2489,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
             runningName = name
-            activeMacVMName = name
+            markActiveVM(name: name, isLinux: false)
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "macOS",
                 manager: manager, name: name)
@@ -2606,7 +2617,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     nativeType: nil)
             }
             let (name, _) = try await manager.ensureRunning(spec)
-            activeLinuxVMName = name
+            markActiveVM(name: name, isLinux: true)
             defer { Task { await manager.finished(name: name) } }
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux",
@@ -2650,6 +2661,56 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Record which VM this session just activated and make sure the background drain poller is
+    /// running. Every site that boots/reuses a VM goes through here, so the poller starts on the
+    /// first VM touch of the session regardless of which tool (exec, computer, computer-batch) got
+    /// there first — including the GUI paths, whose emissions have no exec behind them to drain them.
+    private func markActiveVM(name: String, isLinux: Bool) {
+        if isLinux { activeLinuxVMName = name } else { activeMacVMName = name }
+        startVMShellDrainPoller()
+    }
+
+    /// Start the background poller that drains nash's spool from this session's running VMs
+    /// (docs/NASH.md §6.2). Idempotent — the first VM activation starts it and it then runs for the
+    /// life of the session.
+    ///
+    /// The post-exec drains in the `*_vm_exec` handlers stay as the correctness anchor (they
+    /// guarantee a drain the instant a command finishes); this poller exists for everything those
+    /// can't reach. nash spools continuously, but a drain only happened when an exec *returned* — so
+    /// a long build's events stayed invisible until it finished, and anything emitted with no exec
+    /// behind it (boot, readiness, provisioning, `*_vm_computer` GUI actions, background processes,
+    /// the tail of a turn) sat in the spool until some later exec happened to sweep it up, which also
+    /// mis-attributed it to whichever exec did the sweeping.
+    private func startVMShellDrainPoller() {
+        guard vmShellDrainTask == nil else { return }
+        vmShellDrainTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: ClaudeCodeBackend.vmShellDrainIntervalNanos)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                await self.drainActiveVMShellEvents()
+            }
+        }
+    }
+
+    /// Drain whichever of this session's VMs are actually running, attributing each guest's batches
+    /// to its own environment. Skips a **paused** VM: a suspended guest has no agent to answer, and
+    /// the drain deliberately does not touch the manager's idle bookkeeping, so polling never keeps a
+    /// VM awake or fights the idle-suspend timer.
+    private func drainActiveVMShellEvents() async {
+        guard let manager = macVMManager else { return }
+        var targets: [(name: String, environment: NashEnvironment)] = []
+        if let name = activeMacVMName { targets.append((name, .macVM(name: name))) }
+        if let name = activeLinuxVMName { targets.append((name, .linuxVM(name: name))) }
+        for target in targets {
+            // A suspended VM reads as running, so both checks are needed to tell it from a live one.
+            guard await manager.isRunning(name: target.name) else { continue }
+            let paused = await manager.isPaused(name: target.name)
+            guard !paused else { continue }
+            await drainVMShellEvents(vmName: target.name, environment: target.environment)
+        }
+    }
+
     /// Perform one `linux_vm_computer` action against this session's Linux VM and return the
     /// post-action screenshot. Boots/reuses the SAME VM `linux_vm_exec` uses. Not per-action gated —
     /// exposure is the opt-in boundary (the blast radius is the agent's own disposable VM).
@@ -2679,14 +2740,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             // VM already reads as running, so capture it now to tell a resume from a plain reuse.
             let wasPaused = await manager.isPaused(name: vmName)
             let (name, _) = try await manager.ensureRunning(spec)
-            activeLinuxVMName = name
+            markActiveVM(name: name, isLinux: true)
             defer { Task { await manager.finished(name: name) } }
             await announceVMOpened(
                 wasRunning: alreadyRunning, wasPaused: wasPaused, label: "Linux",
                 manager: manager, name: name)
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
-                ref: call.ref, value: call.value,
+                ref: call.ref, value: call.value, url: call.url,
                 scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)

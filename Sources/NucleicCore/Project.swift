@@ -838,6 +838,10 @@ public enum MacVMSettings {
     public static let vmQueueTimeoutSecondsKey = "nucleic.macvm.queueTimeoutSeconds"
     /// The in-guest account Nucleic SSHes in as (baked into the base by provisioning).
     public static let sshUserKey = "nucleic.macvm.sshUser"
+    /// How long (seconds) a chat may sit in the **Done** state before its guest VMs are stopped *and
+    /// their on-disk clones deleted* — the full reclaim, not the reversible suspend that Done triggers
+    /// immediately. See ``defaultDoneReapGraceSeconds``.
+    public static let doneReapGraceSecondsKey = "nucleic.macvm.doneReapGraceSeconds"
 
     public static let defaultVMCPUs = 4
     /// macOS guests want more than a Linux container: 8 GiB keeps Xcode/simulator responsive.
@@ -850,6 +854,11 @@ public enum MacVMSettings {
     /// rather than stalling the tool call indefinitely.
     public static let defaultVMQueueTimeoutSeconds = 180
     public static let defaultSSHUser = "agent"
+    /// Five minutes (see ``doneReapGraceSecondsKey``). A Done chat's guest is *suspended* the instant it
+    /// completes, which already frees its RAM and concurrency slot; this grace covers the remaining cost —
+    /// the tens of GB its clone holds on disk. Long enough that the common "one more thing" follow-up
+    /// still thaws the same guest, short enough that a fan-out of finished chats can't fill the disk.
+    public static let defaultDoneReapGraceSeconds = 300
 
     /// Whether the macOS-VM service is enabled app-wide.
     public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
@@ -1059,6 +1068,9 @@ public enum MacVMSettings {
     }
     public static var vmQueueTimeoutSeconds: Int {
         resource(vmQueueTimeoutSecondsKey, default: defaultVMQueueTimeoutSeconds)
+    }
+    public static var doneReapGraceSeconds: Int {
+        resource(doneReapGraceSecondsKey, default: defaultDoneReapGraceSeconds)
     }
 
     // MARK: - Linux guests

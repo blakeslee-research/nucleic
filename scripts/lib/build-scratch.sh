@@ -66,11 +66,24 @@ case "$resolved" in
 esac
 
 # A custom-tagged macOS share is mounted directly at the original workdir. Find any enclosing
-# virtiofs mount point from mount(8)'s "<source> on <path> (virtiofs, ...)" output. Process
+# virtiofs mount point from mount(8)'s "<source> on <path> (<fstype>, ...)" output. Process
 # substitution keeps the flag in this shell rather than a pipeline subshell.
+#
+# The type field is NOT spelled consistently: the guest reports "AppleVirtIOFS" (device
+# "virtio-fs"), while other seeds/hosts print a plain "virtiofs". Matching only the lowercase
+# literal left the guest undetected, so SwiftPM kept its scratch tree in the shared checkout and
+# Sparkle's binary-target extraction failed on virtiofs. Compare the parenthesised type field
+# case-insensitively against every spelling instead.
 while IFS= read -r line; do
-  case "$line" in
-    *" (virtiofs"*)
+  # Options are the LAST parenthesised group, so strip to the final "(" — a mount point
+  # containing "(" can't shift the field. The "(" MUST be backslash-escaped: unescaped, a
+  # shell with extglob enabled reads "*(" as the start of an extglob group instead of a
+  # literal, and the strip silently no-ops.
+  fstype="${line##*\(}"
+  fstype="${fstype%%,*}"
+  fstype="${fstype%\)}"
+  case "$(printf '%s' "$fstype" | tr '[:upper:]' '[:lower:]')" in
+    virtiofs | virtio-fs | applevirtiofs)
       mountpoint="${line#* on }"
       mountpoint="${mountpoint% (*}"
       case "$resolved/" in

@@ -427,6 +427,36 @@ import UniformTypeIdentifiers
                 == ["/one/Foo.app", "/three/Bar.app"])
     }
 
+    @Test func preferredHostXcodePicksStableOverBetaAndNeedsXcodebuild() {
+        // A full Xcode is identified by the `xcodebuild` the Command Line Tools don't ship — that
+        // binary is the only supported Metal-toolchain installer, so a candidate without it is useless.
+        let has: (String) -> Bool = { path in
+            path.hasPrefix("/Applications/Xcode.app") || path.hasPrefix("/Applications/Xcode-beta.app")
+        }
+        #expect(MacVMEngine.preferredHostXcode(exists: has) == "/Applications/Xcode.app")
+        // Only the beta installed → the beta; stable is preferred only when it's really there.
+        #expect(
+            MacVMEngine.preferredHostXcode(exists: { $0.hasPrefix("/Applications/Xcode-beta.app") })
+                == "/Applications/Xcode-beta.app")
+        // A bare bundle with no xcodebuild (a CLT-only host, or a stub) is not a full Xcode.
+        #expect(MacVMEngine.preferredHostXcode(exists: { _ in false }) == nil)
+    }
+
+    @Test func addingHostXcodeAppendsUnlessTheOperatorStagedTheirOwn() {
+        // The host Xcode rides along with the operator's picks so every clone can compile Metal.
+        #expect(
+            MacVMEngine.addingHostXcode(["/Applications/Foo.app"], hostXcode: "/Applications/Xcode.app")
+                == ["/Applications/Foo.app", "/Applications/Xcode.app"])
+        // An operator-staged Xcode wins — never two Xcodes in one /Applications.
+        #expect(
+            MacVMEngine.addingHostXcode(
+                ["/Volumes/x/Xcode-beta.app"], hostXcode: "/Applications/Xcode.app")
+                == ["/Volumes/x/Xcode-beta.app"])
+        // No host Xcode ⇒ the staged set is untouched (the base builds, just without `metal`).
+        #expect(MacVMEngine.addingHostXcode(["/Applications/Foo.app"], hostXcode: nil)
+            == ["/Applications/Foo.app"])
+    }
+
     @Test func pendingBaseCarryPersistsSetAndClears() async throws {
         let suite = UserDefaults(suiteName: "macvm-carry-\(UUID().uuidString)")!
         await ContainerServiceSettings.withDefaults(suite) {
@@ -508,6 +538,45 @@ import UniformTypeIdentifiers
         #expect(MacVMEngine.scrollDeltas(direction: "up", amount: 5) == (0, 5))
         #expect(MacVMEngine.scrollDeltas(direction: "left", amount: 2) == (2, 0))
         #expect(MacVMEngine.scrollDeltas(direction: "right", amount: 2) == (-2, 0))
+    }
+
+    @Test func scrollTicksSplitTheGestureIntoSmallNotches() {
+        // A gesture is delivered as a STREAM of small notches: apps with smooth scrolling animate per
+        // event and coalesce anything arriving mid-animation, so one outsized event scrolls ~one notch.
+        let down = MacVMEngine.scrollTicks(dx: 0, dy: -10)
+        #expect(down.count == 5)
+        #expect(down.allSatisfy { abs($0.dy) <= MacVMEngine.scrollLinesPerTick })
+        #expect(down.allSatisfy { $0.dy < 0 })  // sign preserved: still scrolling down
+
+        // Pacing must never change the requested distance — the notches sum back to the total.
+        for (dx, dy) in [(0, -30), (0, 30), (7, 0), (-7, 0), (0, -1), (3, -3)] {
+            let ticks = MacVMEngine.scrollTicks(dx: dx, dy: dy)
+            #expect(ticks.reduce(0) { $0 + $1.dx } == dx, "dx \(dx) must be preserved")
+            #expect(ticks.reduce(0) { $0 + $1.dy } == dy, "dy \(dy) must be preserved")
+            #expect(ticks.allSatisfy {
+                abs($0.dx) <= MacVMEngine.scrollLinesPerTick
+                    && abs($0.dy) <= MacVMEngine.scrollLinesPerTick
+            })
+        }
+
+        // An odd amount keeps a short final notch rather than rounding the distance away.
+        #expect(MacVMEngine.scrollTicks(dx: 0, dy: -3).map(\.dy) == [-2, -1])
+        // A single line is one notch, and nothing to scroll is no events at all.
+        #expect(MacVMEngine.scrollTicks(dx: 0, dy: 1).count == 1)
+        #expect(MacVMEngine.scrollTicks(dx: 0, dy: 0).isEmpty)
+    }
+
+    @Test func scrollPacingStaysInsideTheActionTimeout() {
+        // The paced stream plus the pointer settle and the post-scroll animation waits must fit the
+        // per-action deadline, or the biggest allowed scroll reports a spurious timeout. Worst case is
+        // the maximum amount, and the verify path can send the gesture TWICE.
+        let notches = MacVMEngine.scrollTicks(dx: 0, dy: -30).count
+        let gestureSeconds = Double(notches * MacVMEngine.scrollTickIntervalMillis) / 1000
+        let settleSeconds = Double(MacVMEngine.scrollAnimationSettleNanos) / 1_000_000_000
+        #expect(gestureSeconds * 2 + settleSeconds * 2
+            < MacVMEngine.surfaceComputerActionTimeoutSeconds)
+        // Below ~30 ms notches coalesce again in an animating app, which is the bug being fixed.
+        #expect(MacVMEngine.scrollTickIntervalMillis >= 30)
     }
 
     @Test func actionNeedsSettleGatesOnlyInputActions() {
@@ -627,11 +696,12 @@ import UniformTypeIdentifiers
     /// because `NucleicProtocol` also exports a `SessionSummary` (the wire type).
     private func summary(
         id: String, status: SessionStatus, lastUser: Date?, updated: Date,
-        archived: Bool = false, hostID: String? = nil
+        archived: Bool = false, hostID: String? = nil, disposition: TurnDisposition? = nil
     ) -> NucleicCore.SessionSummary {
         let session = Session(
             id: SessionID(rawValue: id), projectID: ProjectID(rawValue: "p"), backend: .claudeCode,
             title: "t", status: status, transcriptPath: "/tmp/t", archived: archived,
+            lastTurnDisposition: disposition,
             lastUserMessageAt: lastUser, createdAt: updated, updatedAt: updated)
         var s = NucleicCore.SessionSummary(session, pendingApprovalCount: 0)
         s.hostID = hostID
@@ -775,7 +845,62 @@ import UniformTypeIdentifiers
         #expect(ids.isEmpty)
     }
 
+    // MARK: - Done reap (launch-time half: a chat that was Done when the app quit)
 
+    @Test func longDoneRequiresBothTheDoneStateAndTheFullGrace() {
+        let doneAt = Date(timeIntervalSince1970: 10_000)
+        let grace = TimeInterval(MacVMSettings.defaultDoneReapGraceSeconds)
+        let done = summary(
+            id: "AAAAAAAA", status: .awaitingInput, lastUser: doneAt, updated: doneAt,
+            disposition: .completed)
+
+        // Inside the grace window the clone is kept — this is the follow-up the grace exists for.
+        #expect(!AppStore.isLongDone(done.id, summaries: [done], now: doneAt + grace - 1))
+        // At the boundary and past it, it's reapable. (`>=`, so an exact-grace age counts.)
+        #expect(AppStore.isLongDone(done.id, summaries: [done], now: doneAt + grace))
+        #expect(AppStore.isLongDone(done.id, summaries: [done], now: doneAt + grace * 10))
+    }
+
+    @Test func longDoneSparesEveryChatThatIsNotActuallyDone() {
+        let at = Date(timeIntervalSince1970: 10_000)
+        let later = at + TimeInterval(MacVMSettings.defaultDoneReapGraceSeconds) * 10
+        // Long-idle but NOT done: awaiting input because the agent asked a question, mid-turn, or
+        // never classified. Age alone must never reap a guest — only age *in Done*.
+        let asked = summary(
+            id: "AAAAAAAA", status: .awaitingInput, lastUser: at, updated: at,
+            disposition: .awaitingInput)
+        let running = summary(id: "BBBBBBBB", status: .running, lastUser: at, updated: at)
+        let unclassified = summary(id: "CCCCCCCC", status: .awaitingInput, lastUser: at, updated: at)
+        let waiting = summary(
+            id: "DDDDDDDD", status: .awaitingInput, lastUser: at, updated: at,
+            disposition: .waitingBackground)  // armed a monitor — waiting, not done
+        let all = [asked, running, unclassified, waiting]
+        for s in all {
+            #expect(!AppStore.isLongDone(s.id, summaries: all, now: later))
+        }
+        // A chat with no summary at all (not yet hydrated) is never reaped on a guess.
+        #expect(!AppStore.isLongDone(SessionID(rawValue: "EEEEEEEE"), summaries: all, now: later))
+    }
+
+    @Test func longDoneCountsAFinishedRunAsDone() {
+        // `.finished` is Done without any disposition — a non-interactive run that simply ended. It
+        // holds a clone exactly like a classified interactive chat, so it must reap on the same clock.
+        let at = Date(timeIntervalSince1970: 10_000)
+        let grace = TimeInterval(MacVMSettings.defaultDoneReapGraceSeconds)
+        let finished = summary(id: "AAAAAAAA", status: .finished, lastUser: at, updated: at)
+        #expect(!AppStore.isLongDone(finished.id, summaries: [finished], now: at + grace - 1))
+        #expect(AppStore.isLongDone(finished.id, summaries: [finished], now: at + grace))
+    }
+
+    @Test func doneReapGraceIsFiveMinutesAndOverridable() async throws {
+        #expect(MacVMSettings.defaultDoneReapGraceSeconds == 300)  // the 5 minutes the policy promises
+        let suite = UserDefaults(suiteName: "macvm-test-\(UUID().uuidString)")!
+        await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.doneReapGraceSeconds == 300)
+            suite.set(30, forKey: MacVMSettings.doneReapGraceSecondsKey)
+            #expect(MacVMSettings.doneReapGraceSeconds == 30)
+        }
+    }
 
     // MARK: - Guidance
 
@@ -832,28 +957,46 @@ import UniformTypeIdentifiers
     }
 
     @Test func vmLifecycleGuidanceInstructsProactiveFreeingUnderTheCap() {
-        // Both control blocks must push the agent to free its own VM the moment it goes idle — VMs
-        // are hard-capped across agents, so an idle VM starves the pool. "Idle" includes mid-turn
-        // gaps (reading files, container work), not just the end of a stretch of VM work, so both
-        // blocks say so explicitly. The cap number is threaded in, not hardcoded, so the prose stays
-        // truthful when the user overrides `maxConcurrentVMs`.
+        // The macOS control block must push the agent to free its own VM the moment it stops using
+        // it — macOS guests are hard-capped across agents, so an idle one starves the pool. "Idle"
+        // includes mid-turn gaps (reading files, container work), not just the end of a stretch of
+        // VM work, so the block says so explicitly. The cap number is threaded in, not hardcoded, so
+        // the prose stays truthful when the user overrides `maxConcurrentVMs`.
         let mac = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 2)
         #expect(mac.contains("at most 2 can run concurrently"))
-        #expect(mac.contains("NEVER leave a VM running that you are not actively using"))
-        #expect(mac.contains("`suspend` it the moment it goes idle"))
+        #expect(mac.contains("You MUST free your VM the moment you are no longer ACTIVELY using it"))
         #expect(mac.contains("even if that is in the middle of the very turn you booted it in"))
         #expect(mac.contains("free the slot before them and resume after"))
         // A non-default cap flows through verbatim.
         let macFour = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 4)
         #expect(macFour.contains("at most 4 can run concurrently"))
+    }
+
+    @Test func macVMUseGuidanceCarriesTheFreeWhenIdleDuty() {
+        // The duty rides on the exec and computer-use blocks too, not just the lifecycle block — the
+        // agent decides to *use* the VM there, and that's where it needs to know it owns freeing it.
+        let exec = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: false)
+        #expect(exec.contains(
+            "the moment you are no longer ACTIVELY using the VM you MUST free it with "
+                + "`mac_vm_control`"))
+        let computer = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: false, allowMacVMComputer: true)
+        #expect(computer.contains("the moment you stop ACTIVELY driving the screen, free the VM"))
+    }
+
+    @Test func linuxVMLifecycleGuidanceClaimsNoConcurrencyCap() {
+        // `maxConcurrentVMs` is a macOS-guest ceiling; Linux guests don't share it. The Linux block
+        // must not borrow the macOS scarcity prose — that would be false and would buy nothing but
+        // suspend/resume churn — while still asking for ordinary RAM courtesy.
         let linux = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2)
-        #expect(linux.contains("at most 2 VMs run concurrently"))
-        #expect(linux.contains("NEVER leave one running that you aren't actively using"))
-        #expect(linux.contains("`suspend` it the moment it goes idle"))
-        #expect(linux.contains("even mid-turn, between two steps of the same task"))
+        #expect(linux.contains("Unlike macOS VMs, Linux VMs are NOT capped across agents"))
+        #expect(!linux.contains("at most 2 VMs run concurrently"))
+        #expect(!linux.contains("NEVER leave one running"))
+        #expect(linux.contains("give the host its RAM back"))
     }
 
     // MARK: - Computer-use command builders
@@ -920,16 +1063,92 @@ import UniformTypeIdentifiers
         #expect(MacVMEngine.launchAppCommand("Xcode").hasSuffix("/usr/bin/open -a 'Xcode'"))
     }
 
+    @Test func launchAppCommandAppendsQuotedURL() {
+        // The URL rides along as the document to open — quoted, so a query string can't split the
+        // command or inject one.
+        #expect(
+            MacVMEngine.launchAppCommand("Safari", url: "https://example.com/a?b=1&c=2")
+                .hasSuffix("/usr/bin/open -a 'Safari' 'https://example.com/a?b=1&c=2'"))
+        #expect(
+            MacVMEngine.launchAppCommand("Safari", url: "https://x/'; rm -rf /; echo '")
+                .contains(#"'https://x/'\''; rm -rf /; echo '\'''"#))
+        // No URL (or an empty one) leaves the plain launch untouched.
+        #expect(MacVMEngine.launchAppCommand("Safari", url: nil).hasSuffix("-a 'Safari'"))
+        #expect(MacVMEngine.launchAppCommand("Safari", url: "").hasSuffix("-a 'Safari'"))
+    }
+
     // MARK: - `open_browser` shortcut
 
     @Test func knownBrowsersCoverChromeAndFirefox() {
         let keys = Set(MacVMEngine.knownBrowsers.map(\.key))
         #expect(keys.isSuperset(of: ["chrome", "firefox", "safari", "edge"]))
         let chrome = MacVMEngine.knownBrowsers.first { $0.key == "chrome" }
-        #expect(chrome?.macApp == "Google Chrome")
+        // "chrome" resolves to Chrome for Testing first on macOS (what the base installs), falling back
+        // to a stock Chrome; on the arm64 Linux base it resolves to Debian's chromium, which needs
+        // accessibility forced on for ax_* to see inside it.
+        #expect(chrome?.macApps.first == "Google Chrome for Testing")
+        #expect(chrome?.macApps.contains("Google Chrome") == true)
+        #expect(chrome?.linuxBins.first == "chromium")
         #expect(chrome?.linuxBins.contains("google-chrome") == true)
+        #expect(chrome?.linuxArgs.contains("--force-renderer-accessibility") == true)
         // Safari is macOS-only, so it isn't offered on Linux (empty binary list).
         #expect(MacVMEngine.knownBrowsers.first { $0.key == "safari" }?.linuxBins.isEmpty == true)
+    }
+
+    @Test func macBrowserFallbackChainKeepsEveryBranchInTheGUISession() {
+        let cmd = MacVMEngine.launchAppCommand(
+            ["Google Chrome for Testing", "Google Chrome"], url: "https://example.com")
+        // Both branches must carry their OWN `launchctl asuser`: a `||` inside a single wrap would be
+        // parsed by the outer shell, dropping the fallback into launchd's Background domain where a GUI
+        // app can't open a window.
+        let branches = cmd.components(separatedBy: " || ")
+        #expect(branches.count == 2)
+        #expect(branches.allSatisfy { $0.hasPrefix("launchctl asuser $(id -u) ") })
+        #expect(branches[0].contains("'Google Chrome for Testing'"))
+        #expect(branches[1].contains("'Google Chrome'"))
+        #expect(branches.allSatisfy { $0.contains("'https://example.com'") })
+        // A single-app list stays the plain one-shot form (no chain).
+        #expect(!MacVMEngine.launchAppCommand(["Safari"]).contains("||"))
+    }
+
+    @Test func linuxBrowserLaunchPassesFlagsBeforeTheURL() throws {
+        let cmd = MacVMEngine.linuxLaunchBinaryCommand(
+            candidates: ["chromium"], url: "https://example.com",
+            args: ["--force-renderer-accessibility"])
+        // The URL is positional, so the flag has to precede it — otherwise Chromium takes the flag as a
+        // second document to open.
+        let flag = try #require(cmd.range(of: "--force-renderer-accessibility"))
+        let page = try #require(cmd.range(of: "https://example.com"))
+        #expect(flag.upperBound < page.lowerBound)
+        // No args is unchanged from the old single-argument form.
+        #expect(!MacVMEngine.linuxLaunchBinaryCommand(candidates: ["firefox"])
+            .contains("--force-renderer-accessibility"))
+    }
+
+    @Test func normalizedBrowserURLFillsInTheScheme() {
+        // Nothing to open: the browser lands on its own start page.
+        #expect(MacVMEngine.normalizedBrowserURL(nil) == nil)
+        #expect(MacVMEngine.normalizedBrowserURL("   ") == nil)
+        // An explicit scheme is the agent's call, whatever it is.
+        #expect(MacVMEngine.normalizedBrowserURL(" https://example.com ") == "https://example.com")
+        #expect(MacVMEngine.normalizedBrowserURL("file:///tmp/a.html") == "file:///tmp/a.html")
+        #expect(MacVMEngine.normalizedBrowserURL("about:blank") == "about:blank")
+        // Scheme-less: loopback is a dev server (http), everything else gets https.
+        #expect(MacVMEngine.normalizedBrowserURL("localhost:3000") == "http://localhost:3000")
+        #expect(MacVMEngine.normalizedBrowserURL("127.0.0.1:8080/app") == "http://127.0.0.1:8080/app")
+        #expect(MacVMEngine.normalizedBrowserURL("example.com/x") == "https://example.com/x")
+        // A path on a non-loopback host doesn't get read as a port/host mix-up.
+        #expect(MacVMEngine.normalizedBrowserURL("example.com/localhost") == "https://example.com/localhost")
+    }
+
+    @Test func linuxLaunchBinaryCommandAppendsQuotedURL() {
+        let cmd = MacVMEngine.linuxLaunchBinaryCommand(
+            candidates: ["firefox"], url: "http://localhost:3000")
+        #expect(cmd.contains("\"$b\" 'http://localhost:3000' >/dev/null"))
+        // No URL keeps the bare launch (no stray argument before the redirect).
+        #expect(
+            MacVMEngine.linuxLaunchBinaryCommand(candidates: ["firefox"])
+                .contains("\"$b\" >/dev/null"))
     }
 
     @Test func linuxLaunchBinaryCommandDropsToDesktopUserAndDetaches() {
@@ -1296,6 +1515,23 @@ import UniformTypeIdentifiers
         #expect(commonPackagesInstalled.upperBound < metalDownloaded.lowerBound)
     }
 
+    @Test func macOSGuestProvisionerVerifiesMetalByCompilingAProbe() throws {
+        // "Downloaded" isn't "installed": `-downloadComponent` can exit 0 with an unusable toolchain,
+        // so the provisioner must resolve `metal` through xcrun and actually compile something — after
+        // the download, or it would be proving the wrong thing.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        let metalDownloaded = try #require(
+            script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
+        let probeCompiled = try #require(script.range(of: "probe.metal", options: .backwards))
+        #expect(metalDownloaded.upperBound < probeCompiled.lowerBound)
+        #expect(script.contains("--find metal"))
+    }
+
     @Test func randomPasswordIsHexAndLongEnough() {
         let a = MacVMEngine.randomPassword()
         let b = MacVMEngine.randomPassword()
@@ -1545,41 +1781,35 @@ import UniformTypeIdentifiers
 
     // MARK: - Common packages (MacVMPackage)
 
-    @Test func chromeCatalogEntryIsInstallableXcodeIsPlaceholder() {
-        // Chrome is a real, automatable install; Xcode is present but grayed-out scaffolding for now.
-        #expect(MacVMPackage.chrome.isInstallable)
-        #expect(MacVMPackage.chrome.installScript != nil)
+    @Test func catalogHoldsOnlyOptionalExtrasNotChrome() {
+        // Chrome is NOT a catalog entry: every base installs Chrome for Testing unconditionally in
+        // provision-macos-guest.sh, so there is nothing to opt into.
+        #expect(MacVMPackage.named("chrome") == nil)
+        #expect(!MacVMPackage.catalog.contains { $0.id == "chrome" })
+        // Xcode is present but grayed-out scaffolding for now.
         #expect(MacVMPackage.xcode.available == false)
         #expect(MacVMPackage.xcode.isInstallable == false)
         #expect(MacVMPackage.xcode.unavailableNote != nil)  // the UI shows a "why" next to the row
-        #expect(MacVMPackage.named("chrome") == MacVMPackage.chrome)
+        #expect(MacVMPackage.named("xcode") == MacVMPackage.xcode)
         #expect(MacVMPackage.named("nope") == nil)
     }
 
-    @Test func installShellCoversOnlyInstallableIDsAndEmitsMarkers() throws {
-        // Unknown and unavailable ids are dropped; an all-unusable set yields nil so callers skip the
-        // guest round-trip entirely.
+    @Test func installShellSkipsUnknownAndUnavailableIDs() throws {
+        // Unknown and unavailable ids are dropped, and an all-unusable set yields nil so callers skip
+        // the guest round-trip entirely. Every id lands there today — the catalog's only entry (xcode)
+        // is an unavailable placeholder — so the composer currently returns nil for everything.
         #expect(MacVMPackage.installShell(forIDs: []) == nil)
         #expect(MacVMPackage.installShell(forIDs: ["xcode", "bogus"]) == nil)
-
-        let shell = try #require(MacVMPackage.installShell(forIDs: ["chrome", "xcode"]))
-        #expect(shell.contains("Google Chrome"))
-        #expect(shell.contains("googlechrome.dmg"))
-        // Each package runs in its own set -e subshell and prints the success marker with its id.
-        #expect(shell.contains("set -e"))
-        #expect(shell.contains("\(MacVMPackage.okMarker) chrome"))
-        // Xcode has no install script, so it must not appear as an install step.
-        #expect(!shell.contains("\(MacVMPackage.okMarker) xcode"))
+        #expect(MacVMPackage.installShell(forIDs: ["chrome"]) == nil)
     }
 
     @Test func installedIDsParsesOnlyMarkedPackages() {
-        let output = """
-        ▸ Installing Google Chrome …
-          ↓ downloading Google Chrome …
-          ✓ Google Chrome installed.
-        \(MacVMPackage.okMarker) chrome
-        """
-        #expect(MacVMPackage.installedIDs(fromOutput: output) == ["chrome"])
+        // Parsing is catalog-scoped: a marker for a catalog id is reported, one for a non-entry (chrome
+        // is no longer a package) is not, so a stale selection can't fake an install.
+        #expect(MacVMPackage.installedIDs(
+            fromOutput: "\(MacVMPackage.okMarker) xcode") == ["xcode"])
+        #expect(MacVMPackage.installedIDs(
+            fromOutput: "\(MacVMPackage.okMarker) chrome").isEmpty)
         #expect(MacVMPackage.installedIDs(fromOutput: "nothing here").isEmpty)
     }
 
@@ -1587,9 +1817,10 @@ import UniformTypeIdentifiers
         let suite = UserDefaults(suiteName: "macvm-pkgs-\(UUID().uuidString)")!
         await ContainerServiceSettings.withDefaults(suite) {
             #expect(MacVMSettings.selectedPackageIDs.isEmpty)
-            // A grayed-out (xcode) or unknown id can never be selected — only installable ids survive.
+            // A grayed-out (xcode), retired (chrome) or unknown id can never be selected — only
+            // installable ids survive, so a selection persisted by an older build is dropped on read.
             MacVMSettings.setSelectedPackageIDs(["chrome", "xcode", "bogus"])
-            #expect(MacVMSettings.selectedPackageIDs == ["chrome"])
+            #expect(MacVMSettings.selectedPackageIDs.isEmpty)
         }
     }
 
@@ -2442,7 +2673,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 10)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 11)
     }
 
     /// Clone-time admission duplicates the recipe-v8 publication invariant: neither an agentless

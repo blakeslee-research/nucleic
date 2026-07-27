@@ -365,7 +365,7 @@ public actor MacVMManager {
 
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
-        ref: String? = nil, value: String? = nil,
+        ref: String? = nil, value: String? = nil, url: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         throw LinuxUnsupported()
@@ -388,6 +388,9 @@ public actor MacVMManager {
     public func holdForBackgroundWait(_ session: SessionID) {}
     public func releaseBackgroundWait(_ session: SessionID) {}
     public func suspendIfIdle(_ session: SessionID) async {}
+    public func scheduleDoneReap(
+        _ session: SessionID, stillDone: @escaping @Sendable () async -> Bool
+    ) {}
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? { nil }
     public func restart(_ session: SessionID) async {}
     public func stop(name: String) async {}

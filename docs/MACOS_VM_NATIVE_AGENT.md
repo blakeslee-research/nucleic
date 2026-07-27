@@ -171,7 +171,7 @@ UI elements are opaque `ref` strings the agent assigns (§6.2).
 | `drag` | `fromX,fromY,toX,toY` | `{ok}` | CGEvent |
 | `type` | `text` | `{ok}` | CGEvent keyboard |
 | `key` | `chord:"cmd+s"` | `{ok}` | CGEvent + flags |
-| `scroll` | `dx`, `dy` | `{ok}` | CGEvent scroll wheel (**real scroll**, unlike the cliclick arrow-key hack) |
+| `scroll` | `dx`, `dy`, `x?`, `y?` | `{ok}` | CGEvent scroll wheel (**real scroll**, unlike the cliclick arrow-key hack). `dx`/`dy` are the gesture TOTAL, delivered as a paced stream of 2-line notches the way hardware reports one — a single outsized event is coalesced down to ~one notch by any app that animates its scrolling. `x`/`y` move the pointer first: a wheel event routes by pointer position, not by coordinate |
 | `launch_app` | `name` | `{ok}` | `NSWorkspace.openApplication` |
 
 A `node` is:

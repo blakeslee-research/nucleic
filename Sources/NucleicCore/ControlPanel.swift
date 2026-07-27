@@ -304,6 +304,13 @@ public enum ControlVMStatus: Sendable, Equatable {
     case suspended(toDisk: Bool)
     /// Thawing back from a suspend right now (resume in flight) — shown as "Resuming…".
     case resuming
+
+    /// Whether the guest is frozen (CPU stopped). `resuming` is deliberately *not* suspended: it's on
+    /// its way back to live, so it sorts and reads with the active guests.
+    public var isSuspended: Bool {
+        if case .suspended = self { return true }
+        return false
+    }
 }
 
 public struct ControlVMEntry: Identifiable, Sendable, Equatable {

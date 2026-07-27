@@ -170,23 +170,62 @@ final class PanelLayoutStore {
         }
     }
 
-    /// Move (or insert) `drag` into `slot`. A palette drag (`instanceID == nil`)
-    /// inserts a new panel; an existing-panel drag is pulled from wherever it was
-    /// first, then inserted, so dragging within the same slot reorders it.
+    /// Move (or insert) `drag` into `slot` at `index` (appending when `index` is nil).
+    /// A palette drag (`instanceID == nil`) inserts a new panel; an existing-panel drag
+    /// is pulled from wherever it was first, then inserted, so dragging within the same
+    /// slot reorders it.
     func drop(_ drag: PanelDrag, into slot: PanelSlot, at index: Int? = nil) {
         var moving = PanelInstance(kind: drag.kind)
+        var target = index
         if let id = drag.instanceID {
             for s in PanelSlot.allCases {
                 if let existing = working.instances(in: s).first(where: { $0.id == id }) {
                     moving = existing
                 }
             }
+            // `index` was measured against the destination slot as it looks *now*, with
+            // the dragged pane still in it. Pulling that pane out shifts everything after
+            // it up one, so an in-slot move to a later position has to come up with them —
+            // otherwise dragging a pane one place down lands it two places down, and
+            // dropping it back where it started nudges it forward.
+            if let t = target,
+                let from = working.instances(in: slot).firstIndex(where: { $0.id == id }),
+                from < t {
+                target = t - 1
+            }
             // Remove from all slots before re-inserting.
             for s in PanelSlot.allCases { modify(s) { $0.removeAll { $0.id == id } } }
         }
         modify(slot) { items in
-            let i = min(max(index ?? items.count, 0), items.count)
+            let i = min(max(target ?? items.count, 0), items.count)
             items.insert(moving, at: i)
+        }
+    }
+
+    /// The placed pane with this id, in whichever slot holds it.
+    func instance(_ instanceID: UUID) -> PanelInstance? {
+        for s in PanelSlot.allCases {
+            if let hit = working.instances(in: s).first(where: { $0.id == instanceID }) { return hit }
+        }
+        return nil
+    }
+
+    /// Send a placed pane to the end of `slot`. The menu equivalent of dragging it
+    /// across, so the pane header's "Move to" commands — and anyone driving the app by
+    /// keyboard or VoiceOver — can reach every position a drag can.
+    func move(_ instanceID: UUID, to slot: PanelSlot) {
+        guard let kind = instance(instanceID)?.kind else { return }
+        drop(PanelDrag(instanceID: instanceID, kind: kind), into: slot)
+    }
+
+    /// Nudge a pane one place earlier or later within the slot it already occupies.
+    func shift(_ instanceID: UUID, by delta: Int) {
+        guard let slot = slot(of: instanceID) else { return }
+        modify(slot) { items in
+            guard let from = items.firstIndex(where: { $0.id == instanceID }) else { return }
+            let to = min(max(from + delta, 0), items.count - 1)
+            guard to != from else { return }
+            items.insert(items.remove(at: from), at: to)
         }
     }
 

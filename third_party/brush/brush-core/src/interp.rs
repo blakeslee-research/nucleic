@@ -41,6 +41,12 @@ pub struct ExecutionParameters {
     // `gate::ExecStart` for post-run read-back (docs/NASH.md §5.2). Empty unless
     // observation is active and the command has redirects.
     pub(crate) nash_redirects: Vec<crate::gate::RedirectRecord>,
+    // nash: the pipeline stage the command being built belongs to, stamped onto
+    // its `gate::ExecStart` so the observer can name the stages either side of a
+    // pipe link (docs/NASH.md §5.1). Inherited by nested commands — a command
+    // inside a stage's subshell or brace group belongs to that same stage — and
+    // overwritten only when a nested pipeline starts its own.
+    pub(crate) nash_pipeline: Option<crate::gate::PipelineSlot>,
 }
 
 impl ExecutionParameters {
@@ -488,19 +494,23 @@ async fn spawn_pipeline_processes(
     let mut spawn_results = VecDeque::new();
     let mut process_group_id: Option<i32> = None;
 
+    // nash: when observation is active, one id per multi-stage pipeline correlates
+    // both its tapped links and the exec events of the stages either side of them
+    // (docs/NASH.md §5.3). `None` on the unobserved fast path and for a lone
+    // command, where there is no link to tap and nothing to correlate.
+    let nash_pipeline_id = if pipeline_len > 1 && crate::gate::is_active() {
+        Some(crate::gate::next_pipeline_id())
+    } else {
+        None
+    };
+
     // Create pipes to use between commands, but only bother doing so if there's more than one
     // command.
     if pipeline_len > 1 {
-        // nash: when observation is active, interpose a tee on each link so the
-        // bytes flowing `a | b` are captured (docs/NASH.md §5.3). Off otherwise —
-        // no extra pipe/thread on the unobserved fast path.
-        let nash_pipeline_id = if crate::gate::is_active() {
-            Some(crate::gate::next_pipeline_id())
-        } else {
-            None
-        };
         for link in 0..(pipeline_len - 1) {
             if let Some(pipeline_id) = nash_pipeline_id {
+                // nash: interpose a tee on the link so the bytes flowing `a | b` are
+                // captured (docs/NASH.md §5.3).
                 // Producer writes `a_write`; a copier moves bytes to `b_write`;
                 // consumer reads `b_read`. Slots stay identical to the untapped
                 // case, so the pop-ordering below is unchanged.
@@ -508,7 +518,17 @@ async fn spawn_pipeline_processes(
                 let (b_read, b_write) = std::io::pipe()?;
                 // Link `link` connects producer stage (len-2-link) → consumer (len-1-link).
                 let from_index = pipeline_len - 2 - link;
-                nash_spawn_pipe_tee(a_read, b_write, pipeline_id, from_index, from_index + 1);
+                // Name both ends from their AST *here*, where the stage is unambiguous. Deriving
+                // the name later from exec events cannot distinguish which command inside a
+                // compound stage owned the pipe, and cannot name either end until it exits.
+                nash_spawn_pipe_tee(
+                    a_read,
+                    b_write,
+                    pipeline_id,
+                    from_index,
+                    nash_stage_text(pipeline, from_index),
+                    nash_stage_text(pipeline, from_index + 1),
+                );
                 pipe_readers.push(Some(openfiles::OpenFile::PipeReader(b_read)));
                 pipe_writers.push(Some(openfiles::OpenFile::PipeWriter(a_write)));
                 continue;
@@ -538,6 +558,17 @@ async fn spawn_pipeline_processes(
 
         // Set up parameters appropriate for this command.
         let mut cmd_params = params.clone();
+
+        // nash: stamp this stage's slot so its exec event can be joined to the links
+        // either side of it. Only when this pipeline is itself tapped — a lone command
+        // must keep any slot inherited from the stage that contains it.
+        if let Some(id) = nash_pipeline_id {
+            cmd_params.nash_pipeline = Some(crate::gate::PipelineSlot {
+                id,
+                index: current_pipeline_index,
+                len: pipeline_len,
+            });
+        }
 
         // Install pipes.
         if let Some(Some(reader)) = pipe_readers.pop() {
@@ -1943,17 +1974,45 @@ pub(crate) async fn setup_redirect(
 // nash: bounded prefix captured per pipe link before reporting (docs/NASH.md §5.3).
 const NASH_PIPE_CAPTURE_CAP: usize = 64 * 1024;
 
+// nash: longest stage label carried on a pipe event. A stage can be an entire `while` loop, and
+// this rides on every link of every pipeline — one of the highest-volume kinds nash emits.
+const NASH_STAGE_TEXT_CAP: usize = 200;
+
+// nash: the pipeline stage at `index`, rendered back to shell syntax to label a pipe link
+// (docs/NASH.md §5.3).
+//
+// Collapsing and capping happen here rather than in the observer because this is a *label*, and
+// only brush-core has the AST to render one; redaction still happens observer-side with every
+// other outbound string. `Display` re-renders the parsed command, so the result is the stage as
+// parsed rather than byte-identical source — which is what a one-line label wants anyway.
+fn nash_stage_text(pipeline: &ast::Pipeline, index: usize) -> String {
+    let Some(command) = pipeline.seq.get(index) else {
+        return String::new();
+    };
+    // A compound stage renders multi-line; a label has one line.
+    let collapsed = command.to_string();
+    let mut text = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > NASH_STAGE_TEXT_CAP {
+        text = text.chars().take(NASH_STAGE_TEXT_CAP).collect::<String>();
+        text.push('…');
+    }
+    text
+}
+
 // nash: spawn a copier that moves bytes from `src` (producer's output) to `dst`
 // (consumer's input), mirroring a bounded prefix, then reports the link to the
 // gate (docs/NASH.md §5.3). The synchronous copy preserves pipe backpressure;
 // EOF on `src` or EPIPE on `dst` (consumer gone, e.g. `yes | head`) ends it and
 // closes `dst` so the consumer sees EOF.
+// `to_index` is always `from_index + 1` — a link joins adjacent stages — so it is derived rather
+// than passed; `from_text`/`to_text` are the two stages already rendered by `nash_stage_text`.
 fn nash_spawn_pipe_tee(
     mut src: std::io::PipeReader,
     mut dst: std::io::PipeWriter,
     pipeline_id: u64,
     from_index: usize,
-    to_index: usize,
+    from_text: String,
+    to_text: String,
 ) {
     std::thread::Builder::new()
         .name("nash-pipe-tee".into())
@@ -1992,7 +2051,9 @@ fn nash_spawn_pipe_tee(
             crate::gate::gate().on_pipe(crate::gate::PipeEvent {
                 pipeline_id,
                 from_index,
-                to_index,
+                to_index: from_index + 1,
+                from_text,
+                to_text,
                 total_bytes: total,
                 captured,
                 truncated,

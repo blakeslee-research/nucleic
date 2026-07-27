@@ -2,7 +2,10 @@ import Foundation
 import NucleicProtocol
 
 /// Presentation for Nucleic's own sandbox-escape tools — the macOS/Linux VM pair, their
-/// computer-use siblings, and `linux_container`.
+/// computer-use siblings, and `linux_container` — plus the shell tool, whose wire name is
+/// still Claude Code's `Bash` but which runs nash (the Nucleic agent shell, see `docs/NASH.md`)
+/// on every surface we control. The rename lives here rather than at the match sites so the
+/// wire vocabulary stays exactly what the backends emit and only the *presentation* moves.
 ///
 /// These arrive over MCP under their wire names (`mcp__nucleic__mac_vm_exec`, …), which is
 /// what the transcript and the working-row would otherwise print verbatim: a double-underscored
@@ -39,6 +42,9 @@ public enum SandboxToolDisplay {
     /// to the tool name unchanged.
     public static func label(for toolName: String) -> String? {
         switch bareName(toolName) {
+        // The wire name is Claude Code's, but the shell behind it is nash.
+        case "Bash":                                            "Nash"
+        case "BashOutput":                                      "Nash output"
         case MCPApprovalServer.macVMExecToolName:               "macOS VM"
         case MCPApprovalServer.macVMControlToolName:            "macOS VM"
         case MCPApprovalServer.macVMComputerToolName,
@@ -201,8 +207,13 @@ public enum SandboxToolDisplay {
             return arg("text").map { "\(verb) “\(clip(singleLine($0)))”" } ?? verb
         case "key":
             return arg("text").map { "\(verb) \(clip($0))" } ?? verb
-        case "launch_app", "open_browser":
+        case "launch_app":
             return arg("text").map { "\(verb) \(clip($0))" } ?? verb
+        // The starting page is the informative half of an `open_browser` with a `url` — "open chrome"
+        // says far less than the address it lands on.
+        case "open_browser":
+            let target = arg("url") ?? arg("text")
+            return target.map { "\(verb) \(clip($0))" } ?? verb
         case "scroll":
             let direction = arg("scroll_direction")
             let amount = step["scroll_amount"]?.intValue.map { String($0) }

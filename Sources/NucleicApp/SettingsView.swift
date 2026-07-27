@@ -902,6 +902,13 @@ private struct MacVMSettingsTab: View {
     /// itself (e.g. the latest Chrome), plus the same import/copy actions as "Included apps". Entries
     /// the platform can't automate yet (``MacVMPackage/available`` == false) show grayed out with a
     /// note, so the UI advertises what's coming without letting it be selected.
+    /// Whether the catalog holds anything the operator can actually select and install. False while
+    /// every entry is an unavailable placeholder, which is the state today (Chrome moved out of the
+    /// catalog — every base installs Chrome for Testing unconditionally — leaving only the Xcode row).
+    static var hasInstallablePackages: Bool {
+        MacVMPackage.catalog.contains(where: \.isInstallable)
+    }
+
     @ViewBuilder private var commonPackagesControls: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Common packages")
@@ -913,21 +920,26 @@ private struct MacVMSettingsTab: View {
                 commonPackageRow(pkg)
             }
 
-            HStack {
-                if let baseStatus, baseStatus.installed {
-                    Button {
-                        Task { await addPackagesToBase() }
-                    } label: {
-                        Label(
-                            addingPackagesToBase ? "Importing…" : "Import",
-                            systemImage: "square.and.arrow.down.on.square")
+            // Every entry is a "coming soon" placeholder today, so there is nothing to install and the
+            // actions below would render permanently disabled — hide them rather than show dead controls.
+            if Self.hasInstallablePackages {
+                HStack {
+                    if let baseStatus, baseStatus.installed {
+                        Button {
+                            Task { await addPackagesToBase() }
+                        } label: {
+                            Label(
+                                addingPackagesToBase ? "Importing…" : "Import",
+                                systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(
+                            addingPackagesToBase || building || deleting || selectedPackageIDs.isEmpty)
                     }
-                    .disabled(addingPackagesToBase || building || deleting || selectedPackageIDs.isEmpty)
-                }
-                if !selectedPackageIDs.isEmpty {
-                    Spacer()
-                    Text("^[\(selectedPackageIDs.count) package](inflect: true) selected")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if !selectedPackageIDs.isEmpty {
+                        Spacer()
+                        Text("^[\(selectedPackageIDs.count) package](inflect: true) selected")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -938,7 +950,7 @@ private struct MacVMSettingsTab: View {
             Text(packageAddStatus).font(.caption).foregroundStyle(.secondary)
         }
 
-        if !runningVMs.isEmpty {
+        if Self.hasInstallablePackages, !runningVMs.isEmpty {
             Button {
                 Task { await pushPackagesToRunningVMs() }
             } label: {
@@ -2672,7 +2684,7 @@ private struct IntelligenceSettingsTab: View {
                 Toggle("Summarize tool calls with AI", isOn: $summarizeToolCalls)
                 if summarizeToolCalls {
                     Picker("AI summarizes", selection: $toolSummaryScopeRaw) {
-                        Text("Bash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
+                        Text("Nash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
                         Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
                     }
                 }

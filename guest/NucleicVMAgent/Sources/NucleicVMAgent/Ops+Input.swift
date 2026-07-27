@@ -135,20 +135,58 @@ extension ConnectionHandler {
         return AgentReply.ok()
     }
 
-    /// `scroll` — a REAL wheel event (dy > 0 scrolls content up, dx > 0 scrolls left, in lines),
-    /// unlike the SSH path's arrow-key approximation.
+    /// `scroll` — REAL wheel events (dy > 0 scrolls content up, dx > 0 scrolls left, in lines), unlike
+    /// the SSH path's arrow-key approximation. `dx`/`dy` are the gesture TOTAL; the optional `x`/`y`
+    /// name the point to scroll over.
+    ///
+    /// Delivered as a paced stream of small notches, the way hardware reports one. Apps with smooth
+    /// scrolling animate per event and coalesce whatever lands mid-animation, so posting the whole
+    /// delta as a single event scrolled about one notch's worth and silently dropped the rest.
     func opScroll(_ request: [String: Any]) -> [String: Any] {
         guard canPostEvents else { return AgentReply.err(Self.postEventDenied) }
         let dy = max(-40, min(intField(request, "dy") ?? 0, 40))
         let dx = max(-40, min(intField(request, "dx") ?? 0, 40))
         guard dx != 0 || dy != 0 else { return AgentReply.err("scroll requires dx and/or dy") }
-        guard
-            let event = CGEvent(
-                scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
-                wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0)
-        else { return AgentReply.err("could not create the scroll event") }
-        event.post(tap: .cghidEventTap)
+        // A wheel event carries no coordinates: macOS routes it to the window/view under the POINTER.
+        // Move there first when the caller named a point, or the scroll lands on whatever was last
+        // clicked instead of the intended pane.
+        if let x = intField(request, "x"), let y = intField(request, "y") {
+            post(mouse: .mouseMoved, at: CGPoint(x: x, y: y), button: .left)
+            usleep(60_000)
+        }
+        for (index, tick) in Self.scrollTicks(dx: dx, dy: dy).enumerated() {
+            if index > 0 { usleep(Self.scrollTickIntervalMicros) }
+            guard
+                let event = CGEvent(
+                    scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                    wheel1: Int32(tick.dy), wheel2: Int32(tick.dx), wheel3: 0)
+            else { return AgentReply.err("could not create the scroll event") }
+            event.post(tap: .cghidEventTap)
+        }
         return AgentReply.ok()
+    }
+
+    /// Lines per wheel notch and the gap between them. Mirrors the host's
+    /// `MacVMEngine.scrollLinesPerTick` / `scrollTickIntervalMillis` (the guest package can't import
+    /// NucleicCore, the same reason `KeyMap` is duplicated) — keep the two in step.
+    static let scrollLinesPerTick = 2
+    static let scrollTickIntervalMicros: UInt32 = 45_000  // 45 ms
+
+    /// Split a gesture total into per-notch deltas, each at most ``scrollLinesPerTick``, preserving
+    /// sign and summing back to `(dx, dy)`.
+    static func scrollTicks(dx: Int, dy: Int) -> [(dx: Int, dy: Int)] {
+        let per = max(1, scrollLinesPerTick)
+        let steps = max((abs(dx) + per - 1) / per, (abs(dy) + per - 1) / per)
+        var ticks: [(dx: Int, dy: Int)] = []
+        var (remainingX, remainingY) = (dx, dy)
+        for _ in 0..<max(0, steps) {
+            let stepX = remainingX >= 0 ? min(remainingX, per) : max(remainingX, -per)
+            let stepY = remainingY >= 0 ? min(remainingY, per) : max(remainingY, -per)
+            ticks.append((dx: stepX, dy: stepY))
+            remainingX -= stepX
+            remainingY -= stepY
+        }
+        return ticks
     }
 
     private func post(mouse type: CGEventType, at position: CGPoint, button: CGMouseButton) {

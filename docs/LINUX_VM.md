@@ -167,6 +167,14 @@ session's own disposable Linux VM. Advertised (and pre-allowed) whenever the Lin
 `MCPApprovalServer.VMControlCall`/`VMControlReply` and `ClaudeCodeBackend.performVMControl` with the
 macOS tool — see [MACOS_VM.md §8.3](MACOS_VM.md) for the full op table and rationale.
 
+One deliberate divergence: the prose. `maxConcurrentVMs` is a **macOS-guest** ceiling (macOS itself
+limits simultaneous macOS guests — [MACOS_VM.md §10.1](MACOS_VM.md)), and Linux guests don't share
+it. So the macOS tools carry `MCPApprovalServer.macVMFreeWhenIdleNotice` — a MANDATORY "free the VM
+the moment you stop actively using it" duty, since one agent parking an idle macOS VM blocks every
+other agent's boot — while `linux_vm_control` says the opposite out loud ("NOT capped the way macOS
+VMs are"). Borrowing the macOS scarcity prose here would be false and would buy nothing but
+suspend/resume churn.
+
 ## Settings
 
 `MacVMSettings` (in `Project.swift`), all off/pinned by default:

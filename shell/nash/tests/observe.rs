@@ -467,6 +467,199 @@ fn pipe_links_captured_with_indices() {
     assert_eq!(decode_preview(link1), "1:a\n2:b\n3:c\n");
 }
 
+/// Each stage's exec event carries the slot that joins it to the links either side, so a viewer
+/// can name a link's producer and consumer (`printf … | grep …`) instead of showing bare indices.
+#[test]
+fn pipeline_stages_carry_their_slot_on_exec() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "printf 'a\\nb\\n' | grep -n . | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        ["printf", "grep", "cat"]
+            .iter()
+            .all(|c| find(evs, "exec", |e| &e["argv"][0] == c).is_some())
+            && evs.iter().any(|e| e["kind"] == "pipe")
+    });
+
+    let slot = |cmd: &str| {
+        find(&events, "exec", |e| &e["argv"][0] == cmd)
+            .unwrap_or_else(|| panic!("{cmd} exec event missing"))["pipeline"]
+            .clone()
+    };
+    for (cmd, index) in [("printf", 0), ("grep", 1), ("cat", 2)] {
+        assert_eq!(slot(cmd)["index"], index, "{cmd} is stage {index}");
+        assert_eq!(slot(cmd)["len"], 3, "{cmd} sees a three-stage pipeline");
+    }
+    // The stages and the links they connect share one id — that join is the whole point.
+    let pipeline_id = slot("printf")["id"].clone();
+    assert!(pipeline_id.is_number());
+    assert_eq!(slot("grep")["id"], pipeline_id);
+    assert_eq!(slot("cat")["id"], pipeline_id);
+    let pipe = find(&events, "pipe", |_| true).expect("pipe event");
+    assert_eq!(pipe["pipelineId"], pipeline_id);
+}
+
+/// A standalone command has no slot at all, so the field stays absent rather than reporting a
+/// meaningless stage 0 of 1.
+#[test]
+fn standalone_command_carries_no_pipeline_slot() {
+    let sink = Sink::start();
+    assert_eq!(run_nash(&sink, "echo alone").code(), Some(0));
+
+    let events = sink.events_until(|evs| find(evs, "exec", |e| e["argv"][0] == "echo").is_some());
+    let echo = find(&events, "exec", |e| e["argv"][0] == "echo").expect("echo exec event");
+    assert!(echo.get("pipeline").is_none(), "no pipeline field on a lone command");
+}
+
+/// A command substitution runs during a stage's *expansion*, before the stage's own command, so
+/// it must not claim the stage — otherwise `grep "$(printf x)" … | wc -l` reports `printf x` as
+/// what produced the piped bytes.
+#[test]
+fn command_substitution_does_not_claim_its_stage() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "grep \"$(printf a)\" /etc/hostname | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        find(evs, "exec", |e| e["argv"][0] == "grep").is_some()
+            && find(evs, "exec", |e| e["argv"][0] == "cat").is_some()
+    });
+    let printf = find(&events, "exec", |e| e["argv"][0] == "printf").expect("printf exec event");
+    assert!(
+        printf.get("pipeline").is_none(),
+        "the substituted command is an argument to stage 0, not stage 0"
+    );
+    let grep = find(&events, "exec", |e| e["argv"][0] == "grep").expect("grep exec event");
+    assert_eq!(grep["pipeline"]["index"], 0, "grep is what stage 0 actually ran");
+}
+
+/// A stage that is a compound command attributes the commands *inside* it to that same stage —
+/// they really are what that stage ran — while a nested pipeline takes over with its own id.
+#[test]
+fn nested_commands_inherit_their_enclosing_stage() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "{ echo one; echo two; } | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        find(evs, "exec", |e| e["argv"][1] == "two").is_some()
+            && find(evs, "exec", |e| e["argv"][0] == "cat").is_some()
+    });
+    for arg in ["one", "two"] {
+        let ev = find(&events, "exec", |e| e["argv"][1] == arg).expect("echo exec event");
+        assert_eq!(ev["pipeline"]["index"], 0, "`echo {arg}` runs inside stage 0");
+    }
+    let cat = find(&events, "exec", |e| e["argv"][0] == "cat").expect("cat exec event");
+    assert_eq!(cat["pipeline"]["index"], 1);
+}
+
+/// Each link names the commands either side of it, rendered from their AST at spawn. This is what
+/// makes `curl … | sh` legible; deriving it from exec events cannot, because a compound stage emits
+/// one exec per command inside it and none of them says which owned the pipe.
+#[test]
+fn pipe_links_carry_their_stage_text() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "printf 'a\\nb\\n' | grep -v a | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| evs.iter().filter(|e| e["kind"] == "pipe").count() >= 2);
+    let pipes: Vec<_> = events.iter().filter(|e| e["kind"] == "pipe").collect();
+    let link0 = pipes.iter().find(|e| e["fromIndex"] == 0).expect("link 0->1");
+    // Quoting is preserved as written, and a stage's redirections are part of the stage.
+    assert_eq!(link0["fromText"], "printf 'a\\nb\\n'");
+    assert_eq!(link0["toText"], "grep -v a");
+    let link1 = pipes.iter().find(|e| e["fromIndex"] == 1).expect("link 1->2");
+    assert_eq!(link1["fromText"], "grep -v a");
+    assert_eq!(link1["toText"], "cat > /dev/null");
+}
+
+/// The case exec-derived naming cannot get right: the stage is a compound command, so several exec
+/// events share its slot and none of them is "the" stage.
+#[test]
+fn compound_stage_is_named_as_a_whole() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "{ echo one; echo two; } | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "pipe"));
+    let pipe = find(&events, "pipe", |_| true).expect("pipe event");
+    let from = pipe["fromText"].as_str().unwrap();
+    assert!(from.contains("echo one"), "names the whole stage, got {from:?}");
+    assert!(from.contains("echo two"), "names the whole stage, got {from:?}");
+    assert_eq!(pipe["toText"], "cat > /dev/null");
+}
+
+/// Stage text is source, so it can carry a literal credential exactly as argv can. It goes through
+/// the same in-guest masking as every other outbound string (docs/NASH.md §5.4).
+#[test]
+fn stage_text_is_redacted() {
+    let sink = Sink::start();
+    let status = run_nash(
+        &sink,
+        "echo 'Bearer ghp_abcdefghijklmnopqrstuvwxyz012345' | cat > /dev/null",
+    );
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "pipe"));
+    let pipe = find(&events, "pipe", |_| true).expect("pipe event");
+    let from = pipe["fromText"].as_str().unwrap();
+    assert!(!from.contains("ghp_abcdefghij"), "credential must not survive: {from:?}");
+    assert!(from.contains("redacted"), "and must be visibly masked: {from:?}");
+}
+
+/// A credential that straddles the stage-label cap must still be masked. The cap runs in brush-core
+/// and appends `…` to the surviving text; glued onto the final token, that marker used to disqualify
+/// it from the redactor's high-entropy branch and walk a truncated secret out of the guest.
+#[test]
+fn stage_text_redacts_a_secret_split_by_the_cap() {
+    let sink = Sink::start();
+    // Land the key astride the 200-char cap with enough of it left to still look high-entropy:
+    // `echo -d <pad> -d ` is 164 chars, so 36 of the key's 40 survive and pick up the `…`.
+    let secret = "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY01";
+    let pad = "a".repeat(152);
+    // `PASTTHECAP` sits wholly beyond 200 chars, so its absence proves the cap actually fired —
+    // the `…` marker cannot prove it here, since redacting the straddling token consumes it.
+    let status = run_nash(
+        &sink,
+        &format!("echo -d {pad} -d {secret} PASTTHECAP | cat > /dev/null"),
+    );
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "pipe"));
+    let pipe = find(&events, "pipe", |_| true).expect("pipe event");
+    let from = pipe["fromText"].as_str().unwrap();
+    assert!(
+        !from.contains("PASTTHECAP"),
+        "the label must actually have been capped for this to test anything: {from:?}"
+    );
+    assert!(
+        !from.contains(&secret[..32]),
+        "a credential split by the cap must not survive: {from:?}"
+    );
+    assert!(from.contains("redacted"), "and must be visibly masked: {from:?}");
+}
+
+/// A stage can be an entire loop body; the label is one line and bounded, because it rides on every
+/// link of every pipeline.
+#[test]
+fn stage_text_is_single_line_and_capped() {
+    let sink = Sink::start();
+    let long = "x".repeat(400);
+    let status = run_nash(
+        &sink,
+        &format!("while read l; do echo \"$l{long}\"; done < /etc/hostname | cat > /dev/null"),
+    );
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "pipe"));
+    let pipe = find(&events, "pipe", |_| true).expect("pipe event");
+    let from = pipe["fromText"].as_str().unwrap();
+    assert!(!from.contains('\n'), "a label is one line: {from:?}");
+    assert!(from.chars().count() <= 201, "capped, got {} chars", from.chars().count());
+    assert!(from.ends_with('…'), "and marked as elided: {from:?}");
+}
+
 #[test]
 fn pipe_sigpipe_consumer_exits_early() {
     // `yes | head` — the consumer closes after N lines; the producer must get

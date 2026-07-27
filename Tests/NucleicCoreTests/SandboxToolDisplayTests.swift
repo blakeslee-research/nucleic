@@ -25,10 +25,20 @@ struct SandboxToolDisplayTests {
     /// Tools outside this file's remit fall through to nil so their callers keep the existing
     /// generic rendering — this is the guard against the pretty path swallowing everything.
     @Test func unrelatedToolsFallThrough() {
-        #expect(SandboxToolDisplay.label(for: "Bash") == nil)
+        #expect(SandboxToolDisplay.label(for: "Read") == nil)
         #expect(SandboxToolDisplay.gerund(for: "Read") == nil)
         #expect(SandboxToolDisplay.icon(for: "mcp__nucleic__host_exec") == nil)
         #expect(SandboxToolDisplay.detail(for: "Bash", input: .object(["command": .string("ls")])) == nil)
+    }
+
+    /// The shell tool keeps Claude Code's `Bash` wire name — every matcher in the app still
+    /// switches on it — but the shell it actually runs is nash, so the *label* is the one place
+    /// that rename happens. `detail` stays nil above: the transcript's own `case "Bash"` body
+    /// rendering owns that row, and this file must not start competing for it.
+    @Test func shellToolReadsAsNash() {
+        #expect(SandboxToolDisplay.label(for: "Bash") == "Nash")
+        #expect(SandboxToolDisplay.label(for: "BashOutput") == "Nash output")
+        #expect(SandboxToolDisplay.gateLabel(for: "Bash") == "Nash")
     }
 
     /// The working-row line names where the work is happening, and distinguishes the two OSes —
@@ -47,7 +57,7 @@ struct SandboxToolDisplayTests {
         #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__mac_vm_exec") == "macOS VM")
         #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__host_exec") == "host_exec")
         #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__check_conflict") == "check_conflict")
-        #expect(SandboxToolDisplay.gateLabel(for: "Bash") == "Bash")
+        #expect(SandboxToolDisplay.gateLabel(for: "Read") == "Read")
     }
 
     // MARK: - Bodies
@@ -84,6 +94,12 @@ struct SandboxToolDisplayTests {
         // `ax_` means nothing to a reader, so the accessibility verbs expand rather than pass through.
         #expect(detail(.object(["action": .string("ax_dump")])) == "accessibility dump")
         #expect(detail(.object(["action": .string("ax_press"), "ref": .string("btn-7")])) == "press btn-7")
+        // `open_browser` shows where it lands: the URL when there is one, the browser otherwise.
+        #expect(detail(.object(["action": .string("open_browser"), "text": .string("chrome")]))
+            == "open browser chrome")
+        #expect(detail(.object(["action": .string("open_browser"), "text": .string("chrome"),
+                                "url": .string("http://localhost:3000")]))
+            == "open browser http://localhost:3000")
     }
 
     /// A click whose coordinates are missing still names the action rather than going blank.

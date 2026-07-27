@@ -228,14 +228,18 @@ public actor MCPApprovalServer {
         public let y: Int?
         /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`),
         /// `launch_app` (an application name), `open_browser` (a short browser name like `chrome` or
-        /// `firefox`), or `ax_press` (an optional AX action name to perform instead of the default
-        /// `AXPress`, e.g. `AXShowMenu`).
+        /// `firefox`; the page to start on goes in `url`), or `ax_press` (an optional AX action name to
+        /// perform instead of the default `AXPress`, e.g. `AXShowMenu`).
         public let text: String?
         /// For the `ax_*` element actions: the element handle from the last `ax_dump`/`ax_element_at`.
         public let ref: String?
         /// For `ax_set_value`: the value to write into the element.
         public let value: String?
-        /// For `scroll`: `up`/`down`/`left`/`right` and a click/step amount.
+        /// For `open_browser`: the page to start on (e.g. `https://example.com`, `localhost:3000`).
+        /// Omitted opens the browser's own start page.
+        public let url: String?
+        /// For `scroll`: `up`/`down`/`left`/`right` and a line amount (delivered as paced wheel notches;
+        /// `x`/`y`, when given, aim the gesture — a wheel routes to whatever the pointer is over).
         public let scrollDirection: String?
         public let scrollAmount: Int?
         /// For `wait`: milliseconds to pause before the screenshot (e.g. let a window open).
@@ -243,7 +247,7 @@ public actor MCPApprovalServer {
 
         public init(
             action: String, x: Int? = nil, y: Int? = nil, text: String? = nil,
-            ref: String? = nil, value: String? = nil,
+            ref: String? = nil, value: String? = nil, url: String? = nil,
             scrollDirection: String? = nil, scrollAmount: Int? = nil, durationMs: Int? = nil
         ) {
             self.action = action
@@ -252,6 +256,7 @@ public actor MCPApprovalServer {
             self.text = text
             self.ref = ref
             self.value = value
+            self.url = url
             self.scrollDirection = scrollDirection
             self.scrollAmount = scrollAmount
             self.durationMs = durationMs
@@ -622,8 +627,12 @@ public actor MCPApprovalServer {
     /// shims and the (retired) bash tracer.
     public struct ShellReportCall: Sendable, Equatable {
         public enum Kind: Sendable, Equatable {
-            /// A simple command that ran (external, builtin, or function).
-            case exec(argv: [String], cwd: String, exitCode: Int, durationMs: Int?)
+            /// A simple command that ran (external, builtin, or function). `pipeline` is present
+            /// only when it ran as a stage of `a | b | c`, and shares its id with that pipeline's
+            /// `pipe` events so the two can be joined (docs/NASH.md §5.1).
+            case exec(
+                argv: [String], cwd: String, exitCode: Int, durationMs: Int?,
+                pipeline: NashPipelineSlot?)
             /// A successful `cd`.
             case cd(from: String, to: String)
             /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
@@ -638,10 +647,13 @@ public actor MCPApprovalServer {
             /// redacted base64 preview.
             case cmdsub(bytes: Int, truncated: Bool, hash: String, previewB64: String)
             /// Data crossing one pipe link `a | b` (docs/NASH.md §5.3): the pipeline id, the
-            /// producing/consuming stage indices, total `bytes`, and a bounded, redacted preview.
+            /// producing/consuming stage indices and their source text, total `bytes`, and a
+            /// bounded, redacted preview. `fromText`/`toText` are rendered from the AST at spawn,
+            /// so they name a compound stage correctly and arrive with the link itself; they are
+            /// empty only for a batch from a nash that predates them.
             case pipe(
-                pipelineID: Int, fromIndex: Int, toIndex: Int, bytes: Int, truncated: Bool,
-                hash: String, previewB64: String)
+                pipelineID: Int, fromIndex: Int, toIndex: Int, fromText: String, toText: String,
+                bytes: Int, truncated: Bool, hash: String, previewB64: String)
             /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
             case fallback(reason: String, input: String)
             /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
@@ -652,16 +664,22 @@ public actor MCPApprovalServer {
         /// Emitter attribution from the batch envelope. Nil is backward-compatible and means the
         /// session's own agent unless the ingestion site (for example a VM spool drain) overrides it.
         public let environment: NashEnvironment?
+        /// The emitting nash process (`shellId` on the batch envelope). Scopes that process's
+        /// pipeline counter, which restarts at 1 in every shell — see ``NashPipelineKey``.
+        public let shellID: String?
         public init(
-            kind: Kind, sessionID: String?, environment: NashEnvironment? = nil
+            kind: Kind, sessionID: String?, environment: NashEnvironment? = nil,
+            shellID: String? = nil
         ) {
             self.kind = kind
             self.sessionID = sessionID
             self.environment = environment
+            self.shellID = shellID
         }
 
         public func attributed(to environment: NashEnvironment) -> ShellReportCall {
-            ShellReportCall(kind: kind, sessionID: sessionID, environment: environment)
+            ShellReportCall(
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
         }
     }
 
@@ -757,6 +775,18 @@ public actor MCPApprovalServer {
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
     /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
+    /// Appended to EVERY macOS-VM tool description. Concurrent macOS guests are hard-capped by macOS
+    /// itself (``MacVMSettings/maxConcurrentVMs``), so one agent parking an idle VM starves every
+    /// other agent's boot — that cap is why this notice rides on the tools that *use* the VM, not
+    /// just on `mac_vm_control`. Linux VMs carry no such cap and deliberately omit it.
+    public static let macVMFreeWhenIdleNotice =
+        "MANDATORY — concurrent macOS VMs are hard-capped across ALL agents, and one you leave "
+        + "running blocks every other agent (and your own later work) from booting one. The moment "
+        + "you are no longer ACTIVELY using this VM you MUST free it with `mac_vm_control` — even "
+        + "mid-turn, between two steps of the same task, before you read files, think, edit code, or "
+        + "run container work: `suspend` when you'll need it again (it saves all state to disk and "
+        + "frees the slot), `stop` when the in-VM state is disposable, `kill` when you're done with "
+        + "it entirely. Never leave an idle macOS VM running."
     public static let macVMExecToolName = "mac_vm_exec"
     /// Fully-qualified name — pre-allowed like `host_exec` so the call reaches our handler directly
     /// (the handler is the sole gate). Only advertised when a handler is registered.
@@ -1477,12 +1507,22 @@ public actor MCPApprovalServer {
     }
 
     /// The `tools/list` entry for a VM lifecycle tool (`mac_vm_control` / `linux_vm_control`) — the two
-    /// differ only by name and the guest-OS word in the prose, so they share one schema builder.
-    /// `sibling` is the exec tool that boots the VM, named so the agent knows what it's controlling.
+    /// differ only by name, the guest-OS word in the prose, and whether the guest is capped, so they
+    /// share one schema builder. `sibling` is the exec tool that boots the VM, named so the agent
+    /// knows what it's controlling. `capped` is true only for macOS: macOS itself limits concurrent
+    /// guests (``MacVMSettings/maxConcurrentVMs``), so an idle macOS VM starves other agents and MUST
+    /// be freed. Linux VMs have no such ceiling, so their entry asks only for ordinary RAM courtesy —
+    /// claiming a cap there would be false and would push needless suspend/resume churn.
     private static func vmControlToolSchema(
-        name: String, osLabel: String, sibling: String
+        name: String, osLabel: String, sibling: String, capped: Bool
     ) -> JSONValue {
-        .object([
+        let lifecycleDuty = capped
+            ? macVMFreeWhenIdleNotice + " It's also torn down for you at session end."
+            : "\(osLabel) VMs are NOT capped the way macOS VMs are, so there is no slot to race for "
+                + "— you may leave this one running across a task. Still, `suspend` or `stop` one "
+                + "you're done with to give the host its RAM back. It's also torn down for you at "
+                + "session end."
+        return .object([
             "name": .string(name),
             "description": .string(
                 "Manage the lifecycle of THIS session's isolated \(osLabel) VM — the one `\(sibling)` "
@@ -1496,11 +1536,7 @@ public actor MCPApprovalServer {
                     + "VM holds); `kill` powers it off AND deletes its disk clone (the next command "
                     + "boots a fresh one — you lose any state you built up inside it). These ops act only "
                     + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
-                    + "Concurrent VMs are hard-capped across ALL agents, so free your slot the moment "
-                    + "the VM goes idle — even mid-turn, between two steps of the same task: `suspend` "
-                    + "whenever you'll need it again (it keeps all state, however long you stay away), "
-                    + "`stop` only if the in-VM state is disposable — don't leave a VM running idle and "
-                    + "blocking other agents. It's also torn down for you at session end."),
+                    + lifecycleDuty),
             "inputSchema": .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -2048,7 +2084,8 @@ public actor MCPApprovalServer {
                                 + "single shell `command` (combine build + run, e.g. \"xcodebuild "
                                 + "-scheme App test\"), plus `reason`: why this needs the macOS VM "
                                 + "specifically. Returns {exit_code, stdout, stderr}. Every call needs "
-                                + "explicit user approval and is NEVER auto-approved."),
+                                + "explicit user approval and is NEVER auto-approved. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2078,7 +2115,8 @@ public actor MCPApprovalServer {
                                 + "notifications clear immediately and it relaunches clean. Takes no "
                                 + "arguments. Acts only on your own disposable VM, so it needs NO approval. "
                                 + "Returns {exit_code, stdout, stderr}. After calling it, take a fresh "
-                                + "`mac_vm_computer` screenshot to confirm the view is clear."),
+                                + "`mac_vm_computer` screenshot to confirm the view is clear. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([:]),
@@ -2104,10 +2142,15 @@ public actor MCPApprovalServer {
                                 + "`mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y` (from the "
                                 + "current cursor); `type` the literal `text`; `key` a chord in `text` "
                                 + "(e.g. \"cmd+s\", \"return\", \"tab\", \"cmd+shift+4\"); `scroll` with "
-                                + "`scroll_direction`+`scroll_amount`; `launch_app` the app named in "
+                                + "`scroll_direction`+`scroll_amount`, plus `x`,`y` to aim it at a "
+                                + "specific pane (a scroll goes to whatever the pointer is over, so "
+                                + "aim it when the window has more than one scrollable area); "
+                                + "`launch_app` the app named in "
                                 + "`text` (e.g. \"Safari\", \"Xcode\"); `open_browser` a browser named "
                                 + "in `text` (\"chrome\", \"firefox\", \"safari\", \"edge\"; default "
-                                + "safari) — a predictable shortcut that finds and opens it, then waits "
+                                + "safari), optionally straight to the page in `url` (e.g. "
+                                + "\"localhost:3000\" — scheme-less loopback gets http, anything else "
+                                + "https) — a predictable shortcut that finds and opens it, then waits "
                                 + "for its window; `cursor_position`; `wait` "
                                 + "`duration_ms` (let a window open). SEMANTIC actions (preferred when "
                                 + "available — they act on controls by identity, not coordinates, and "
@@ -2129,7 +2172,7 @@ public actor MCPApprovalServer {
                                 + "don't hold back or ask permission for changes inside it. Prefer "
                                 + "`mac_vm_exec` for headless "
                                 + "build/test commands; use this when you need to look at or operate the "
-                                + "screen."),
+                                + "screen. " + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2151,6 +2194,10 @@ public actor MCPApprovalServer {
                                             + "`launch_app`, a browser name for `open_browser` "
                                             + "(chrome/firefox/safari/edge), or an AX action name for "
                                             + "`ax_press` (default AXPress)."),
+                                ]),
+                                "url": .object([
+                                    "type": .string("string"),
+                                    "description": .string(Self.openBrowserURLDescription),
                                 ]),
                                 "ref": .object([
                                     "type": .string("string"),
@@ -2183,7 +2230,8 @@ public actor MCPApprovalServer {
                                 + "clicking each close button, or click → type → press return to fill a "
                                 + "field. Pass `steps`: an array where each element has the SAME fields as "
                                 + "a single `mac_vm_computer` action (`action` plus its `x`,`y`,`text`,"
-                                + "`ref`,`value`,`scroll_direction`,`scroll_amount`,`duration_ms`), "
+                                + "`url`,`ref`,`value`,`scroll_direction`,`scroll_amount`,"
+                                + "`duration_ms`), "
                                 + "including the semantic `ax_*` verbs. The steps run top-to-bottom against "
                                 + "this session's VM, which is booted/reused once. By default the run stops "
                                 + "at the first failing step (`stop_on_error`, default true) and only a "
@@ -2194,7 +2242,8 @@ public actor MCPApprovalServer {
                                 + "order. Like `mac_vm_computer` this runs in the VM sandbox and is NOT "
                                 + "per-action approval-gated. Prefer the single-action `mac_vm_computer` "
                                 + "when you need to SEE the result before deciding the next action; use "
-                                + "this when the plan is already known."),
+                                + "this when the plan is already known. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": Self.computerBatchInputSchema(
                             actionEnumDescription:
                                 "One of: screenshot, left_click, right_click, double_click, mouse_move, "
@@ -2230,7 +2279,8 @@ public actor MCPApprovalServer {
                                 + "rather than you doing it. Returns {completed, note}: `completed` is "
                                 + "whether the user says they did it, `note` is any message they left — "
                                 + "read both, then continue (re-screenshot the VM to confirm state). Every "
-                                + "call needs explicit user consent and is NEVER auto-approved."),
+                                + "call needs explicit user consent and is NEVER auto-approved. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2303,10 +2353,14 @@ public actor MCPApprovalServer {
                                 + "Actions: `screenshot`; `left_click`/`right_click`/`double_click` at "
                                 + "`x`,`y`; `mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y`; `type` "
                                 + "the literal `text`; `key` a chord in `text` (e.g. \"ctrl+s\", \"return\", "
-                                + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`; `launch_app` "
+                                + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`, plus "
+                                + "`x`,`y` to aim it at a specific pane (a scroll goes to whatever the "
+                                + "pointer is over); `launch_app` "
                                 + "the binary named in `text`; `open_browser` a browser named in `text` "
-                                + "(\"firefox\" or \"chrome\"; default firefox — Firefox ships in the "
-                                + "base) — a predictable shortcut that finds and opens it in the desktop "
+                                + "(\"firefox\" or \"chrome\"; default firefox — both Firefox and "
+                                + "Chromium ship in the base), optionally straight to the page in `url` (e.g. "
+                                + "\"localhost:3000\" — scheme-less loopback gets http, anything else "
+                                + "https) — a predictable shortcut that finds and opens it in the desktop "
                                 + "session, then waits for its window; `cursor_position`; `wait` "
                                 + "`duration_ms`. The "
                                 + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
@@ -2335,6 +2389,10 @@ public actor MCPApprovalServer {
                                             + "`launch_app`, or a browser name for `open_browser` "
                                             + "(firefox/chrome)."),
                                 ]),
+                                "url": .object([
+                                    "type": .string("string"),
+                                    "description": .string(Self.openBrowserURLDescription),
+                                ]),
                                 "scroll_direction": .object(["type": .string("string")]),
                                 "scroll_amount": .object(["type": .string("integer")]),
                                 "duration_ms": .object(["type": .string("integer")]),
@@ -2355,8 +2413,9 @@ public actor MCPApprovalServer {
                                 + "once instead of spending a turn per action (e.g. close several windows, "
                                 + "or click → type → press return to fill a field). Pass `steps`: an array "
                                 + "where each element has the SAME fields as a single `linux_vm_computer` "
-                                + "action (`action` plus `x`,`y`,`text`,`scroll_direction`,`scroll_amount`,"
-                                + "`duration_ms`). The steps run top-to-bottom against this session's VM, "
+                                + "action (`action` plus `x`,`y`,`text`,`url`,`scroll_direction`,"
+                                + "`scroll_amount`,`duration_ms`). The steps run top-to-bottom against "
+                                + "this session's VM, "
                                 + "which is booted/reused once. By default the run stops at the first "
                                 + "failing step (`stop_on_error`, default true) and only a single "
                                 + "screenshot of the FINAL state is returned; set `screenshot_each_step` "
@@ -2750,13 +2809,13 @@ public actor MCPApprovalServer {
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
                     name: Self.macVMControlToolName, osLabel: "macOS",
-                    sibling: Self.macVMExecToolName))
+                    sibling: Self.macVMExecToolName, capped: true))
             }
             // Only advertise linux_vm_control when this session can use the Linux VM.
             if linuxVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
                     name: Self.linuxVMControlToolName, osLabel: "Linux",
-                    sibling: Self.linuxVMExecToolName))
+                    sibling: Self.linuxVMExecToolName, capped: false))
             }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
@@ -2851,6 +2910,7 @@ public actor MCPApprovalServer {
                     text: arguments?["text"]?.stringValue,
                     ref: arguments?["ref"]?.stringValue,
                     value: arguments?["value"]?.stringValue,
+                    url: arguments?["url"]?.stringValue,
                     scrollDirection: arguments?["scroll_direction"]?.stringValue,
                     scrollAmount: arguments?["scroll_amount"]?.intValue,
                     durationMs: arguments?["duration_ms"]?.intValue)
@@ -2921,6 +2981,7 @@ public actor MCPApprovalServer {
                     text: arguments?["text"]?.stringValue,
                     ref: arguments?["ref"]?.stringValue,
                     value: arguments?["value"]?.stringValue,
+                    url: arguments?["url"]?.stringValue,
                     scrollDirection: arguments?["scroll_direction"]?.stringValue,
                     scrollAmount: arguments?["scroll_amount"]?.intValue,
                     durationMs: arguments?["duration_ms"]?.intValue)
@@ -3214,6 +3275,16 @@ public actor MCPApprovalServer {
         return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
     }
 
+    /// Most stages any one pipeline is credited with. Real pipelines are a handful of stages; this
+    /// exists only so a corrupt or hostile batch can't hand the viewer a stage count it will try to
+    /// build a row for.
+    static let maxPipelineStages = 256
+
+    /// A pipe link's stage index, forced into `0...maxPipelineStages`.
+    static func clampStageIndex(_ raw: Int?) -> Int {
+        min(max(raw ?? 0, 0), maxPipelineStages)
+    }
+
     /// Decode a nash `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
     /// entry, skipping any event whose `kind` is unknown or whose required fields are absent.
     static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
@@ -3223,15 +3294,30 @@ public actor MCPApprovalServer {
             kind: message["environmentKind"]?.stringValue,
             id: message["environmentId"]?.stringValue,
             label: message["environmentLabel"]?.stringValue)
+        let shellID = message["shellId"]?.stringValue
         return (message["events"]?.arrayValue ?? []).compactMap { event in
             let kind: ShellReportCall.Kind
             switch event["kind"]?.stringValue {
             case "exec":
+                // `pipeline` is absent for a standalone command — the overwhelming majority — so a
+                // missing object means "not in a pipeline", not a malformed event.
+                let pipeline = event["pipeline"].flatMap { slot -> NashPipelineSlot? in
+                    guard let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
+                        let length = slot["len"]?.intValue,
+                        // A stage index must fall inside its own pipeline. These bound loops and
+                        // arithmetic in the viewer, so a nonsensical slot is dropped here rather
+                        // than trusted downstream — a negative `len` reached a SwiftUI range and
+                        // trapped. Dropping the slot costs only the stage's pipeline attribution.
+                        length > 0, length <= maxPipelineStages, index >= 0, index < length
+                    else { return nil }
+                    return NashPipelineSlot(id: id, index: index, length: length)
+                }
                 kind = .exec(
                     argv: (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue },
                     cwd: event["cwd"]?.stringValue ?? "",
                     exitCode: event["exitCode"]?.intValue ?? 0,
-                    durationMs: event["durationMs"]?.intValue)
+                    durationMs: event["durationMs"]?.intValue,
+                    pipeline: pipeline)
             case "cd":
                 kind = .cd(
                     from: event["from"]?.stringValue ?? "",
@@ -3258,8 +3344,13 @@ public actor MCPApprovalServer {
             case "pipe":
                 kind = .pipe(
                     pipelineID: event["pipelineId"]?.intValue ?? 0,
-                    fromIndex: event["fromIndex"]?.intValue ?? 0,
-                    toIndex: event["toIndex"]?.intValue ?? 0,
+                    // Clamped for the same reason as the exec slot: these indices size a view's
+                    // stage list and get `+ 1`'d for display, so unbounded wire values are an
+                    // out-of-memory and an overflow waiting to happen.
+                    fromIndex: Self.clampStageIndex(event["fromIndex"]?.intValue),
+                    toIndex: Self.clampStageIndex(event["toIndex"]?.intValue),
+                    fromText: event["fromText"]?.stringValue ?? "",
+                    toText: event["toText"]?.stringValue ?? "",
                     bytes: event["bytes"]?.intValue ?? 0,
                     truncated: event["truncated"]?.boolValue ?? false,
                     hash: event["hash"]?.stringValue ?? "",
@@ -3273,7 +3364,8 @@ public actor MCPApprovalServer {
             default:
                 return nil
             }
-            return ShellReportCall(kind: kind, sessionID: sessionID, environment: environment)
+            return ShellReportCall(
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
         }
     }
 
@@ -3369,6 +3461,14 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// The `url` field's schema description — identical on macOS and Linux, single-action and batch, so
+    /// the agent reads the same contract wherever it meets `open_browser`.
+    static let openBrowserURLDescription =
+        "For `open_browser`: the page to start on (e.g. \"https://example.com\", \"localhost:3000\", a "
+        + "file:// path). Opens it directly instead of making you drive the address bar; if the browser "
+        + "is already running it lands in a new tab. A scheme-less URL gets http:// for localhost and "
+        + "https:// otherwise. Omit to open the browser's own start page."
+
     /// The JSON Schema for a `*_computer_batch` tool: a `steps` array whose element schema mirrors the
     /// single-action `*_computer` tool, plus the batch-run options. `actionEnumDescription`/
     /// `textDescription` differ between macOS and Linux; `includeAX` adds the semantic-action fields
@@ -3386,6 +3486,10 @@ public actor MCPApprovalServer {
             "text": .object([
                 "type": .string("string"),
                 "description": .string(textDescription),
+            ]),
+            "url": .object([
+                "type": .string("string"),
+                "description": .string(openBrowserURLDescription),
             ]),
             "scroll_direction": .object(["type": .string("string")]),
             "scroll_amount": .object(["type": .string("integer")]),
@@ -3452,6 +3556,7 @@ public actor MCPApprovalServer {
                 text: element["text"]?.stringValue,
                 ref: element["ref"]?.stringValue,
                 value: element["value"]?.stringValue,
+                url: element["url"]?.stringValue,
                 scrollDirection: element["scroll_direction"]?.stringValue,
                 scrollAmount: element["scroll_amount"]?.intValue,
                 durationMs: element["duration_ms"]?.intValue)

@@ -666,12 +666,84 @@ if [ -d "$USER_APPS_DIR" ]; then
 fi
 
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
+# ── Phase 7⅝: Chrome for Testing (default browser target) → /Applications ───────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# Every base gets **Chrome for Testing** — this is not an operator opt-in. It is what the `chrome`
+# key of `open_browser` / the computer-use browser target resolves to (see `knownBrowsers` in
+# Sources/NucleicCore/MacVM/MacVMEngine+Computer.swift).
+#
+# Chrome for Testing rather than stock Chrome because CfT is a *pinned* build with auto-update
+# machinery stripped out: a disposable clone can't have Chrome silently updating (or nagging) under
+# an agent mid-session, and a run is reproducible against a known version. Downloads are public and
+# unauthenticated, so the guest fetches it unattended over its NAT network.
+#
+# Best effort throughout: under `set -e` every step is guarded so a network hiccup logs and moves on
+# rather than aborting the base build.
+echo "▸ [7⅝/8] Installing Chrome for Testing (the 'chrome' browser target) …"
+case "$(uname -m)" in
+  arm64) CFT_PLATFORM="mac-arm64" ;;
+  *)     CFT_PLATFORM="mac-x64" ;;
+esac
+CFT_APP="Google Chrome for Testing.app"
+if CFT_VERSION="$(run_timeout 120 curl -fsSL --retry 3 \
+      https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE 2>/dev/null)" \
+   && [ -n "$CFT_VERSION" ]; then
+  CFT_TMP="$(mktemp -d)"
+  CFT_URL="https://storage.googleapis.com/chrome-for-testing-public/$CFT_VERSION/$CFT_PLATFORM/chrome-$CFT_PLATFORM.zip"
+  echo "  ↓ downloading Chrome for Testing $CFT_VERSION ($CFT_PLATFORM) …"
+  if run_timeout 900 curl -fL --retry 3 -o "$CFT_TMP/chrome.zip" "$CFT_URL" \
+     && run_timeout 300 /usr/bin/ditto -x -k "$CFT_TMP/chrome.zip" "$CFT_TMP/x" 2>/dev/null; then
+    # `ditto -x -k` (not `unzip`) so the bundle's internal symlinks + exec bits survive extraction —
+    # an unzipped Chrome framework is subtly broken and won't launch.
+    if [ -d "$CFT_TMP/x/chrome-$CFT_PLATFORM/$CFT_APP" ]; then
+      sudo rm -rf "/Applications/$CFT_APP"
+      if sudo cp -R "$CFT_TMP/x/chrome-$CFT_PLATFORM/$CFT_APP" "/Applications/$CFT_APP"; then
+        sudo xattr -dr com.apple.quarantine "/Applications/$CFT_APP" 2>/dev/null || true
+        # Register with LaunchServices so `open -a "Google Chrome for Testing"` resolves immediately,
+        # without waiting for the periodic /Applications rescan.
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+          -f "/Applications/$CFT_APP" >/dev/null 2>&1 || true
+        echo "  ✓ Chrome for Testing $CFT_VERSION installed."
+      else
+        echo "  ⚠ could not copy $CFT_APP into /Applications (continuing)." >&2
+      fi
+    else
+      echo "  ⚠ $CFT_APP not found in the downloaded archive (continuing)." >&2
+    fi
+  else
+    echo "  ⚠ Chrome for Testing download/extract failed (continuing)." >&2
+  fi
+  rm -rf "$CFT_TMP"
+else
+  echo "  ⚠ could not resolve the latest Chrome for Testing version (continuing)." >&2
+fi
+
+# Pre-complete first-run so a computer-use clone opens straight to a usable window instead of the
+# welcome tab + "make Chrome your default" / import / sign-in prompts. The "First Run" sentinel in the
+# user-data dir tells Chromium first-run already happened, so it skips that flow; the seeded
+# Default/Preferences keeps the recurring "make default" bubble off and marks a clean prior exit (no
+# "restore pages?" bubble). Seeds ONLY setup state — sign-in stays available for tasks that need it.
+# CfT keeps its profile under "Google/Chrome for Testing", NOT the stock "Google/Chrome".
+CFT_DIR="$AGENT_HOME/Library/Application Support/Google/Chrome for Testing"
+if mkdir -p "$CFT_DIR/Default" 2>/dev/null; then
+  touch "$CFT_DIR/First Run" 2>/dev/null || true
+  cat > "$CFT_DIR/Default/Preferences" <<'PREFS' 2>/dev/null || true
+{"browser":{"check_default_browser":false,"has_seen_welcome_page":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}
+PREFS
+  sudo chown -R "$AGENT_USER":staff "$AGENT_HOME/Library/Application Support/Google" 2>/dev/null || true
+  echo "  ✓ Chrome for Testing first-run pre-completed for $AGENT_HOME."
+else
+  echo "  ⚠ could not seed Chrome for Testing first-run state under $AGENT_HOME (continuing)." >&2
+fi
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
 # ── Phase 7¾: common packages (operator-selected) → install ─────────────────────────────────────────
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # When the operator opts into any "Common packages" in Settings, the host stages a generated
 # `install-packages.sh` (from Sources/NucleicCore/MacVM/MacVMPackage.swift) into the provisioning
-# share; each package fetches + installs itself into the guest (e.g. the latest Google Chrome, over
-# the guest's NAT network — provisioning has network up by this point). Best effort + idempotent: no
+# share; each package fetches + installs itself into the guest over the guest's NAT network —
+# provisioning has network up by this point. (Chrome is NOT one of these: every base installs Chrome
+# for Testing unconditionally in Phase 7⅝.) Best effort + idempotent: no
 # staged installer (a hands-on run, or nothing selected) just skips this. Runs as `agent` (admin, so
 # /Applications is writable) — the same script the after-the-fact vsock path runs into a live guest.
 PKG_INSTALLER="$PROVISION_SHARE/install-packages.sh"
@@ -684,16 +756,23 @@ fi
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # ── Phase 7⅞: FULL Xcode first-launch + Metal toolchain (bake into the base, not per-run) ───────────
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
-# If the operator baked a FULL Xcode into the base (staged as an "Included app" in Phase 7½, or dropped
-# in by a common package), finish its one-time setup HERE so every disposable session clone is born
+# Every base gets a FULL Xcode: the host's own /Applications/Xcode[-beta].app is staged automatically
+# alongside the operator's "Included apps" (MacVMEngine+Provision.swift → `addingHostXcode`) and lands
+# in Phase 7½. This phase finishes its one-time setup so every disposable session clone is born
 # build-ready. Without this, the first agent turn that builds a full-Xcode / Metal target pays for the
 # first-launch component install AND the Metal toolchain download itself — on EVERY clone, since clones
 # are thrown away. That's the "Xcode[-beta] needs its first-launch component install, then retry the
 # Metal toolchain download" churn this phase eliminates.
 #
+# It is also the ONLY way this guest can have a `metal` compiler at all. The Command Line Tools ship no
+# `xcodebuild`, so `-downloadComponent MetalToolchain` — Apple's only supported Metal installer — is
+# unreachable without a full Xcode; and even with the toolchain asset installed, `xcrun` refuses to
+# resolve `metal` unless a full Xcode is the selected developer dir. Hence the verification at the end:
+# a base that can't compile a shader should say so HERE, not inside some agent's build an hour later.
+#
 # Runs AFTER Phase 7½/7¾ (that's when Xcode.app lands) and is fully guarded + idempotent: no full Xcode
-# in /Applications ⇒ skip silently (CLT-only bases are unaffected). `run_timeout` bounds each step so a
-# wedged download can't stall the base build; failures never abort provisioning.
+# in /Applications ⇒ warn and skip (the base stays usable, just Metal-less). `run_timeout` bounds each
+# step so a wedged download can't stall the base build; failures never abort provisioning.
 echo "▸ [7⅞/8] Finalizing full Xcode (first-launch components + Metal toolchain), if present …"
 # Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
 # (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
@@ -704,7 +783,12 @@ for cand in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/X
 done
 
 if [ -z "$XCODE_APP" ]; then
-  echo "  (no full Xcode in /Applications — skipping; the CLT-only base is unaffected.)"
+  # The host had no /Applications/Xcode[-beta].app to stage (or the copy failed). Everything else in
+  # this base still works — but nothing in it can compile a `.metal` file, so say so plainly rather
+  # than letting an agent discover it mid-build.
+  echo "  ⚠ no full Xcode in /Applications — this base has NO 'metal' compiler." >&2
+  echo "    (Install Xcode on the HOST, in /Applications, and rebuild the base image; the Command" >&2
+  echo "     Line Tools alone can neither install nor resolve the Metal toolchain.)" >&2
 else
   XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
   echo "  ▸ Using $XCODE_APP"
@@ -739,6 +823,24 @@ else
     else
       echo "    ⚠ Metal toolchain download failed/timed out — the first agent build may re-attempt it." >&2
     fi
+  fi
+  # VERIFY, don't assume. `-downloadComponent` can exit 0 while `metal` still isn't usable, and the
+  # failure would otherwise surface an hour later inside an agent's build. Resolve the tool the way a
+  # build system does (`xcrun`) and actually compile a trivial kernel — that's the only proof the
+  # toolchain is really installed and matched to this Xcode.
+  METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+  if [ -z "$METAL_BIN" ]; then
+    echo "    ✗ 'metal' is STILL unresolvable via xcrun — this base cannot compile shaders." >&2
+  else
+    METAL_PROBE="$(mktemp -d)"
+    printf '#include <metal_stdlib>\nkernel void nucleic_probe() {}\n' > "$METAL_PROBE/probe.metal"
+    if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx metal \
+         -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air" 2>/dev/null; then
+      echo "    ✓ metal verified — $METAL_BIN compiled a probe kernel."
+    else
+      echo "    ✗ 'metal' resolves ($METAL_BIN) but failed to compile a trivial kernel." >&2
+    fi
+    rm -rf "$METAL_PROBE"
   fi
 fi
 

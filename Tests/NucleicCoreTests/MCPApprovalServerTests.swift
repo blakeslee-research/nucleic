@@ -380,6 +380,50 @@ import Testing
         ]))
     }
 
+    @Test func everyMacVMToolTellsTheAgentToFreeTheVMWhenIdle() async throws {
+        // macOS guests are hard-capped (`MacVMSettings.maxConcurrentVMs`), so an agent parking an
+        // idle VM starves every other agent's boot. The duty therefore rides on EVERY macOS-VM tool
+        // description — the agent must see it wherever it touches the VM, not only if it happens to
+        // read `mac_vm_control`. Linux VMs have no such cap, so their tools must NOT carry it.
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let runtime = ClaudeCodeBackend(
+            containerManager: ContainerManager(), macVMManager: MacVMManager())
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "vm-idle-duty"), worktree: "/repo",
+            prompt: AgentInput(parts: []), allowHostExec: true, allowMacVMExec: true,
+            allowMacVMComputer: true, allowLinuxVMExec: true, allowLinuxVMComputer: true,
+            allowAgentContainers: true)
+        await runtime.registerPlatformTools(on: server, token: "idle-duty", run: run)
+
+        let listed = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
+            port: port, token: "idle-duty")
+        var descriptions: [String: String] = [:]
+        for tool in listed.body?["result"]?["tools"]?.arrayValue ?? [] {
+            guard let name = tool["name"]?.stringValue,
+                let description = tool["description"]?.stringValue
+            else { continue }
+            descriptions[name] = description
+        }
+        let notice = MCPApprovalServer.macVMFreeWhenIdleNotice
+        for name in [
+            "mac_vm_exec", "mac_vm_computer", "mac_vm_computer_batch", "mac_vm_control",
+            "mac_vm_clear_notifications", "mac_vm_request_operator",
+        ] {
+            #expect(descriptions[name]?.contains(notice) == true, "\(name) omits the free-when-idle duty")
+        }
+        for name in [
+            "linux_vm_exec", "linux_vm_computer", "linux_vm_computer_batch", "linux_vm_control",
+        ] {
+            #expect(descriptions[name]?.contains(notice) == false, "\(name) borrowed the macOS cap prose")
+        }
+        // The Linux lifecycle tool says the opposite out loud, so the agent doesn't infer the cap.
+        #expect(descriptions["linux_vm_control"]?.contains("NOT capped the way macOS VMs are") == true)
+    }
+
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
@@ -1439,7 +1483,77 @@ import Testing
         #expect(calls[0].environment == NashEnvironment.container(name: "scratch-build"))
         #expect(
             calls[0].kind
-                == .exec(argv: ["grep", "-n", "todo"], cwd: "/workspace", exitCode: 1, durationMs: 12))
+                == .exec(
+                    argv: ["grep", "-n", "todo"], cwd: "/workspace", exitCode: 1, durationMs: 12,
+                    pipeline: nil))
+    }
+
+    /// A stage of `a | b | c` carries the slot that joins its exec event to the pipeline's `pipe`
+    /// events, and the batch's `shellId` scopes the per-process pipeline counter.
+    @Test func decodesExecPipelineSlotAndShellID() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("exec"), "argv": .array([.string("sh")]),
+                    "cwd": .string("/workspace"), "exitCode": .number(0),
+                    "pipeline": .object([
+                        "id": .number(4), "index": .number(1), "len": .number(2),
+                    ]),
+                ])
+            ]))
+        #expect(calls.count == 1)
+        #expect(calls[0].shellID == "ab-12")
+        #expect(
+            calls[0].kind
+                == .exec(
+                    argv: ["sh"], cwd: "/workspace", exitCode: 0, durationMs: nil,
+                    pipeline: NashPipelineSlot(id: 4, index: 1, length: 2)))
+    }
+
+    /// A malformed or absent slot means "not in a pipeline" — the case for almost every command —
+    /// and must never cost the whole exec event.
+    ///
+    /// These numbers bound loops and get `+ 1`'d in the viewer, so nonsense is dropped here rather
+    /// than trusted downstream: a negative `len` reached a SwiftUI `Range` and trapped the app.
+    @Test func execSurvivesAMalformedPipelineSlot() throws {
+        func slot(_ fields: [String: JSONValue]) -> MCPApprovalServer.ShellReportCall.Kind? {
+            MCPApprovalServer.parseShellBatch(
+                batch([
+                    .object([
+                        "kind": .string("exec"), "argv": .array([.string("ls")]),
+                        "cwd": .string("/"), "exitCode": .number(0),
+                        "pipeline": .object(fields),
+                    ])
+                ])
+            ).first?.kind
+        }
+        let unattributed = MCPApprovalServer.ShellReportCall.Kind.exec(
+            argv: ["ls"], cwd: "/", exitCode: 0, durationMs: nil, pipeline: nil)
+
+        #expect(slot(["id": .number(4)]) == unattributed)  // no index/len
+        #expect(slot(["id": .number(4), "index": .number(0), "len": .number(-1)]) == unattributed)
+        #expect(slot(["id": .number(4), "index": .number(-1), "len": .number(2)]) == unattributed)
+        // A stage must fall inside its own pipeline, and no pipeline is 100k stages long.
+        #expect(slot(["id": .number(4), "index": .number(5), "len": .number(2)]) == unattributed)
+        #expect(slot(["id": .number(4), "index": .number(0), "len": .number(100_000)]) == unattributed)
+    }
+
+    /// Pipe link indices size the viewer's stage list, so they are clamped rather than trusted.
+    @Test func clampsPipeStageIndices() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("pipe"), "pipelineId": .number(1),
+                    "fromIndex": .number(-3), "toIndex": .number(5_000_000),
+                    "bytes": .number(0), "previewB64": .string(""),
+                ])
+            ]))
+        #expect(
+            calls.first?.kind
+                == .pipe(
+                    pipelineID: 1, fromIndex: 0, toIndex: MCPApprovalServer.maxPipelineStages,
+                    fromText: "", toText: "", bytes: 0, truncated: false, hash: "",
+                    previewB64: ""))
     }
 
     @Test func acceptsLegacyBatchWithoutEmitterAttribution() {
@@ -1532,8 +1646,27 @@ import Testing
         #expect(
             calls[0].kind
                 == .pipe(
-                    pipelineID: 7, fromIndex: 0, toIndex: 1, bytes: 6, truncated: false,
-                    hash: "abc123", previewB64: "YQpiCmMK"))
+                    pipelineID: 7, fromIndex: 0, toIndex: 1, fromText: "", toText: "",
+                    bytes: 6, truncated: false, hash: "abc123", previewB64: "YQpiCmMK"))
+    }
+
+    /// A link carries the commands either side of it, rendered from their AST at spawn — the only
+    /// way to name a compound stage, since its exec events can't say which one owned the pipe.
+    @Test func decodesPipeStageText() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("pipe"), "pipelineId": .number(1),
+                    "fromIndex": .number(0), "toIndex": .number(1),
+                    "fromText": .string("{ echo one; echo two }"), "toText": .string("cat"),
+                    "bytes": .number(8), "previewB64": .string(""),
+                ])
+            ]))
+        #expect(
+            calls.first?.kind
+                == .pipe(
+                    pipelineID: 1, fromIndex: 0, toIndex: 1, fromText: "{ echo one; echo two }",
+                    toText: "cat", bytes: 8, truncated: false, hash: "", previewB64: ""))
     }
 
     @Test func skipsUnknownKindsAndRejectsNonBatch() throws {
@@ -1546,7 +1679,9 @@ import Testing
                 ]),
             ]))
         #expect(mixed.count == 1)
-        #expect(mixed[0].kind == .exec(argv: ["true"], cwd: "/", exitCode: 0, durationMs: nil))
+        #expect(
+            mixed[0].kind
+                == .exec(argv: ["true"], cwd: "/", exitCode: 0, durationMs: nil, pipeline: nil))
 
         let notBatch = MCPApprovalServer.parseShellBatch(
             .object(["type": .string("command-batch"), "events": .array([])]))
@@ -1579,7 +1714,9 @@ import Testing
         #expect(calls.count == 2)
         #expect(
             calls[0].kind
-                == .exec(argv: ["git", "status"], cwd: "/workspace", exitCode: 0, durationMs: nil))
+                == .exec(
+                    argv: ["git", "status"], cwd: "/workspace", exitCode: 0, durationMs: nil,
+                    pipeline: nil))
         #expect(calls[1].kind == .cd(from: "/workspace", to: "/tmp"))
     }
 

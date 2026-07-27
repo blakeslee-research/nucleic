@@ -63,7 +63,13 @@ extension MacVMEngine {
     //     agent silently never launched on later boots. Fixed: bootout the agent first, copy with
     //     `ditto` (bundle-aware), and verify with `codesign -v`. Every v9 base was built with the
     //     broken copy, so force them all to reprovision onto the valid-bundle install.
-    public static let macOSProvisioningRecipe = 10
+    // v11: every base now bakes in the HOST's full Xcode (`addingHostXcode`, staged with the operator's
+    //      "Included apps"), so clones ship a working `metal`. A CLT-only guest cannot have one at all:
+    //      the Command Line Tools ship no `xcodebuild`, so Apple's only supported Metal installer
+    //      (`-downloadComponent MetalToolchain`) is unreachable, and `xcrun` won't resolve `metal`
+    //      unless a full Xcode is the selected developer dir. Provisioner Phase 7⅞ now also VERIFIES
+    //      the result by compiling a probe kernel. Every v10 base is Metal-less, so force them all.
+    public static let macOSProvisioningRecipe = 11
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

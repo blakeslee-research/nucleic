@@ -105,7 +105,11 @@ public enum MacVMSurfaceInput: Sendable {
     case click(x: Int, y: Int, button: Button, count: Int)
     /// Press at `from`, move to `to`, release (a left-button drag).
     case drag(fromX: Int, fromY: Int, toX: Int, toY: Int)
-    /// Scroll wheel by line deltas at `(x, y)` (positive `dy` scrolls up, negative down).
+    /// Scroll by line deltas over `(x, y)` (positive `dy` scrolls up, negative down). `dx`/`dy` are the
+    /// gesture TOTAL: the surface moves the guest pointer to `(x, y)` — a wheel event routes by pointer
+    /// position, not by coordinate — then delivers the distance as a paced stream of small wheel
+    /// notches, because apps with smooth scrolling coalesce away everything but the first notch of a
+    /// single outsized event (see `MacVMEngine.scrollLinesPerTick`).
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
     /// A chord like `cmd+s`, `return`, `cmd+shift+4`.
     case key(chord: String)

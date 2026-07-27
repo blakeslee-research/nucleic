@@ -22,6 +22,24 @@ pub struct ExecStart {
     /// nash: the redirections applied to this command (docs/NASH.md §5.2). The
     /// observer reads back the affected byte range after the command completes.
     pub redirects: Vec<RedirectRecord>,
+    /// nash: the pipeline stage this command occupies, when it runs as part of
+    /// `a | b | c` (docs/NASH.md §5.1). `None` for a standalone command.
+    pub pipeline: Option<PipelineSlot>,
+}
+
+/// Where a command sits in the pipeline it belongs to (docs/NASH.md §5.1).
+///
+/// Shares its `id` with the [`PipeEvent`]s of the same pipeline, which is what
+/// lets an observer name the commands either side of a link (`curl … | sh`)
+/// instead of reporting bare stage indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineSlot {
+    /// Correlates this stage with the pipeline's links; see [`PipeEvent::pipeline_id`].
+    pub id: u64,
+    /// Zero-based position of this stage within the pipeline.
+    pub index: usize,
+    /// Total number of stages in the pipeline.
+    pub len: usize,
 }
 
 /// How a redirection's data is captured after the command runs (docs/NASH.md §5.2).
@@ -73,6 +91,18 @@ pub struct PipeEvent {
     pub from_index: usize,
     /// Zero-based index of the consuming stage.
     pub to_index: usize,
+    /// The producing stage as written, rendered from its AST at spawn time.
+    ///
+    /// Carried on the link itself so an observer never has to *infer* which command fed a pipe
+    /// from the exec events around it: a stage that is a compound command (`{ a; b; } | c`) emits
+    /// one exec per command inside it, and none of them says which owned the pipe. Rendering the
+    /// stage answers it outright — and does so at spawn, before the producer has even exited.
+    ///
+    /// It is also the *pre-expansion* text, so `curl -H "Bearer $TOKEN" | sh` names the stage with
+    /// `$TOKEN` rather than the expanded secret an argv-derived name would carry.
+    pub from_text: String,
+    /// The consuming stage as written. See [`PipeEvent::from_text`].
+    pub to_text: String,
     /// Total bytes that crossed the link.
     pub total_bytes: u64,
     /// A bounded prefix of the bytes (observer applies its own caps/redaction).

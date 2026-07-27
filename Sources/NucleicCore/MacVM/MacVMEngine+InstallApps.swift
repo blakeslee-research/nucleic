@@ -50,6 +50,35 @@ extension MacVMEngine {
         return out
     }
 
+    /// Where a FULL Xcode lives on the host, most-preferred first. Stable before beta: both build a
+    /// macOS-27 guest fine, and the stable one is the less surprising thing to bake in.
+    static let hostXcodeSearchPaths = ["/Applications/Xcode.app", "/Applications/Xcode-beta.app"]
+
+    /// The first path in `candidates` that is a real full Xcode — i.e. carries an `xcodebuild`, which
+    /// the Command Line Tools do **not** ship at all. That binary is the whole point: it's the only
+    /// supported installer for the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`),
+    /// and the Metal compiler only resolves through `xcrun` when a full Xcode is the selected developer
+    /// dir — so a CLT-only guest can neither install nor use `metal`.
+    static func preferredHostXcode(
+        _ candidates: [String] = hostXcodeSearchPaths,
+        exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> String? {
+        candidates.first { exists("\($0)/Contents/Developer/usr/bin/xcodebuild") }
+    }
+
+    /// Append the host's full Xcode to the `.app` bundles being baked into the base, so every session
+    /// clone is born able to compile Metal (see ``preferredHostXcode(_:exists:)`` and the provisioner's
+    /// Phase 7⅞). No host Xcode ⇒ unchanged, and an operator who already staged an `Xcode*.app` of
+    /// their own wins — we never stage a second Xcode alongside theirs.
+    static func addingHostXcode(_ staged: [String], hostXcode: String?) -> [String] {
+        guard let hostXcode else { return staged }
+        let alreadyStaged = staged.contains { path in
+            let leaf = URL(fileURLWithPath: path).lastPathComponent
+            return leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app")
+        }
+        return alreadyStaged ? staged : staged + [hostXcode]
+    }
+
     /// Fold app host paths just injected into `bundle` at runtime (``installAppsIntoBase``) into its
     /// recorded ``MacVMBaseStatus/installedAppPaths``, so a later from-scratch rebuild that replaces
     /// this base carries them forward. Union preserves the existing order; new paths append.
@@ -308,9 +337,22 @@ extension MacVMEngine {
     /// ask the guest to `shutdown -h` via the agent account's password, then wait for it to stop,
     /// force-stopping only if it overruns. Best effort — a torn disk is the thing we're avoiding.
     /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    ///
+    /// This is the last shutdown before the base is cloned, so it also **quits Terminal and clears its
+    /// saved window state** first. The base is built by HID-driving Terminal (`typeBootstrapLaunch`),
+    /// and macOS's window restoration otherwise saves that Terminal window into the sealed image and
+    /// reopens it on every clone boot — cluttering the desktop we screenshot. Killing Terminal (no
+    /// AppleEvents/TCC needed) and removing its `savedState`, with restoration pinned off, seals a
+    /// clean desktop. Runs as the agent user over vsock, so it never touches this exec's own process.
     func shutdownBaseGuest(_ instance: MacVMInstance) async {
         if let password = try? resolveAgentPassword() {
-            let body = "printf '%s\\n' \(Self.shQuote(password)) | /usr/bin/sudo -S -k /sbin/shutdown -h now"
+            let cleanup =
+                "/usr/bin/defaults write com.apple.Terminal NSQuitAlwaysKeepsWindows -bool false 2>/dev/null || true; "
+                + "/usr/bin/defaults write com.apple.loginwindow TALLogoutSavesState -bool false 2>/dev/null || true; "
+                + "/usr/bin/killall Terminal 2>/dev/null || true; /bin/sleep 1; "
+                + "/bin/rm -rf \"$HOME/Library/Saved Application State/com.apple.Terminal.savedState\" 2>/dev/null || true; "
+            let body = cleanup
+                + "printf '%s\\n' \(Self.shQuote(password)) | /usr/bin/sudo -S -k /sbin/shutdown -h now"
             // Fire-and-forget: the connection dies as the guest powers down, so don't await an exit.
             if let channel = try? await openExecChannel(
                 instance: instance, label: "base", workdir: nil, env: [:], remoteBody: body)

@@ -382,7 +382,10 @@ public actor SessionController {
             that never exits is killed after a timeout and you get its partial output plus a note back \
             (rather than an infinite hang). Like host_exec, calling the tool \
             IS how you request approval; pass a `reason` explaining why the task needs the macOS \
-            toolchain. The first call boots the VM (a minute or two); later calls reuse it.
+            toolchain. The first call boots the VM (a minute or two); later calls reuse it. \
+            MANDATORY: the moment you are no longer ACTIVELY using the VM you MUST free it with \
+            `mac_vm_control` (`suspend` to keep its state, `stop`/`kill` if you don't need it) — \
+            macOS VMs are hard-capped across all agents, so never leave one idle.
             """ : ""
         let computer = allowMacVMComputer ? "\n\n" + """
             You can also SEE and OPERATE the macOS VM's screen with the `mac_vm_computer` tool — use \
@@ -423,7 +426,9 @@ public actor SessionController {
             slides in and obstructs part of the screen — covering a control you need or hiding what \
             you're reading — call `mac_vm_clear_notifications` to dismiss the on-screen notifications \
             (it kills the guest's NotificationCenter, which relaunches clean); it takes no arguments \
-            and needs no approval, then re-screenshot.
+            and needs no approval, then re-screenshot. And the same MANDATORY rule applies to \
+            computer-use: the moment you stop ACTIVELY driving the screen, free the VM with \
+            `mac_vm_control` rather than leaving it idle.
             """ : ""
         // macOS-VM lifecycle: exposed whenever the macOS VM is usable (exec or computer-use), so the
         // agent can free resources or reset the VM it booted without ending the session. VMs are a
@@ -436,12 +441,14 @@ public actor SessionController {
             **frees its slot** so another VM can boot in its place, and `resume` restores it from that \
             saved state (the next VM command auto-resumes too); `restart` reboots it in place to reclaim \
             RAM; `kill` deletes its disk clone so the next VM command boots a fresh one. These act \
-            only on your own disposable VM, so they need NO approval. IMPORTANT — VMs are a scarce, \
-            hard-capped resource: at most \(maxConcurrentVMs) can run concurrently across ALL agents, \
-            so a VM you leave running idle blocks other agents (and your own later work) from booting \
-            one, and a fresh boot fails outright once the cap is hit. NEVER leave a VM running that \
-            you are not actively using — `suspend` it the moment it goes idle, even if that is in \
-            the middle of the very turn you booted it in. Do not hold it "just in case" while you \
+            only on your own disposable VM, so they need NO approval. IMPORTANT — macOS VMs are a \
+            scarce, hard-capped resource: at most \(maxConcurrentVMs) can run concurrently across ALL \
+            agents, so a VM you leave running idle blocks other agents (and your own later work) from \
+            booting one, and a fresh boot fails outright once the cap is hit. You MUST free your VM \
+            the moment you are no longer ACTIVELY using it — `suspend` it as soon as it goes idle, \
+            even if that is in \
+            the middle of the very turn you booted it in, and `kill` it once you're finished with it \
+            for good. Do not hold it "just in case" while you \
             read files, think, edit code, or run container work: those steps don't touch the Mac, so \
             free the slot before them and resume after. Suspend is the default: it saves the VM's full \
             state to disk, keeps all of it, and — unlike a plain freeze — frees the slot so another VM \
@@ -501,19 +508,19 @@ public actor SessionController {
             control per-step screenshots, settle delay, and failure handling).
             """ : ""
         // Linux-VM lifecycle: the Linux sibling of `mac_vm_control`, exposed whenever the Linux VM is
-        // usable (exec or computer-use).
+        // usable (exec or computer-use). Deliberately NOT under the macOS scarcity rule —
+        // `maxConcurrentVMs` is a macOS-guest ceiling (`MacVMSettings`, see docs/MACOS_VM.md §10.1)
+        // that Linux guests don't share, so telling the agent to race for a slot here would be false
+        // and would buy nothing but suspend/resume churn.
         let linuxVMControl = (allowLinuxVMExec || allowLinuxVMComputer) ? "\n\n" + """
             You can manage that Linux VM's lifecycle with `linux_vm_control` — the sibling of \
             `mac_vm_control`, same ops (`status`, `stop`, `suspend`, `resume`, `restart`, `kill`) \
-            acting on your own disposable Linux VM, no approval needed. The same scarcity rule \
-            applies: at most \(maxConcurrentVMs) VMs run concurrently across all agents, so NEVER \
-            leave one running that you aren't actively using. `suspend` it the moment it goes idle — \
-            even mid-turn, between two steps of the same task, while you read files or run container \
-            work — rather than holding it "just in case". That's the default: it saves the VM's state \
-            to disk and frees the slot for another VM, keeping everything. Then `resume` it (or just \
-            issue any VM command, which auto-resumes) when you come back — it restores from disk, a bit \
-            slower than a plain thaw but lossless. Reach for `stop` only when you're done for a long while and want the \
-            RAM back. It's torn down for you at session end; `restart`/`kill` reset it mid-session.
+            acting on your own disposable Linux VM, no approval needed. Unlike macOS VMs, Linux VMs \
+            are NOT capped across agents, so there is no slot to free and you can leave this one \
+            running across a task without starving anyone. Still, when you're done with it for a \
+            while, `suspend` it (saves its full state to disk; `resume`, or any VM command, brings it \
+            back exactly where it left off) or `stop` it to give the host its RAM back. It's torn \
+            down for you at session end; `restart`/`kill` reset it mid-session.
             """ : ""
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.

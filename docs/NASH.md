@@ -437,7 +437,8 @@ the *real* fd — semantics (seekability, `O_APPEND` atomicity, `fstat` identity
 - record `{operator, path, mode, sizeBefore}` at setup;
 - after the command completes, record `sizeAfter` and read back the affected range
   (for `>`: `0..min(size, CAP)`; for `>>`: `sizeBefore..sizeBefore+CAP`; for `<`: head of
-  the file), attaching `bytes`, `truncated`, `sha256`, and a `preview` (first `CAP` bytes,
+  the file), attaching `bytes`, `truncated`, `hash` (FNV-1a, not a cryptographic digest — this is a
+  cheap did-these-bytes-repeat marker, not an integrity claim), and a `preview` (first `CAP` bytes,
   base64) to the event.
 - `CAP` default 64 KiB per redirection, configurable; binary data detected and previewed
   as hex head. Special files (`/dev/null`, `/dev/tty`, sockets, device nodes) are
@@ -457,9 +458,22 @@ never buffers unboundedly); if the tee task dies, the copy loop degrades to a ra
 
 ### 5.3 Pipe tees and command substitution
 
-`a | b` reports one `pipe` event per link: `{pipelineId, fromIndex, toIndex, bytes,
-truncated, preview, sha256}` via mechanism (b). This surfaces what the transcript never
-shows today — the intermediate data between stages (`curl … | sh` becomes *visible*).
+`a | b` reports one `pipe` event per link: `{pipelineId, fromIndex, toIndex, fromText,
+toText, bytes, truncated, preview, hash}` via mechanism (b). This surfaces what the
+transcript never shows today — the intermediate data between stages (`curl … | sh`
+becomes *visible*).
+
+`fromText`/`toText` name the commands either side of the link, rendered from their AST
+when the tee is spawned. They are carried on the link rather than inferred from the
+stages' `exec` events for two reasons: a stage that is a compound command
+(`{ a; b; } | c`) emits one exec per command inside it and none of them says which owned
+the pipe, and a link is reported the moment its producer closes — which can beat that
+producer's own exec event to the host. Rendering the stage answers both outright. The
+text is *pre-expansion*, so `curl -H "Bearer $TOKEN" | sh` names the stage with `$TOKEN`
+rather than the expanded secret an argv-derived name would carry; it is whitespace-
+collapsed and capped (200 chars) in brush-core, then redacted with every other outbound
+string in `nash-observe` (§5.4). Exec events additionally carry
+`pipeline: {id, index, len}` (§5.1), which is what supplies each stage's exit code.
 
 **Command substitution is captured; plain stdio is not** (locked decision). `$(…)` and
 backtick results are invisible to the agent transcript yet routinely carry decisions —
@@ -517,9 +531,10 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
       "pipeline": null, "nesting": {"depth": 0, "kind": "top"} },
     { "kind": "redirect", "seq": 2, "cmdSeq": 1, "op": ">>",
       "target": {"path": "/workspace/out.log"}, "mode": "append",
-      "bytes": 1832, "truncated": false, "sha256": "…", "previewB64": "…" },
+      "bytes": 1832, "truncated": false, "hash": "…", "previewB64": "…" },
     { "kind": "pipe", "seq": 3, "pipelineId": "p1", "fromIndex": 0, "toIndex": 1,
-      "bytes": 90210, "truncated": true, "previewB64": "…", "sha256": "…" },
+      "fromText": "curl -sL https://x.sh", "toText": "sh",
+      "bytes": 90210, "truncated": true, "previewB64": "…", "hash": "…" },
     { "kind": "cd", "seq": 4, "from": "/workspace", "to": "/workspace/app" },
     { "kind": "cmdsub", "seq": 5, "cmdSeq": 6, "bytes": 41, "truncated": false,
       "previewB64": "…" },

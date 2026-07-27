@@ -427,8 +427,8 @@ manager already owns. One `op`:
 | --- | --- |
 | `status` | Read-only: reports `running` / `suspended` / `stopped` (disk clone present) / `absent`. |
 | `stop` | Power off, keep the disk clone (frees host RAM; the next VM command reboots it). |
-| `suspend` | Pause/freeze in place (`VZVirtualMachine.pause` — keeps RAM, halts CPU). |
-| `resume` | Thaw a suspended guest (`VZVirtualMachine.resume`). Reuse (`ensureRunning`) also auto-resumes, so `suspend` is transparent to a later exec. |
+| `suspend` | Pause, save the runtime state to disk, power off — frees the guest's RAM **and its slot** (falls back to a RAM-pause if the save can't be made). |
+| `resume` | Restore a suspended guest from its saved state. Reuse (`ensureRunning`) also auto-resumes, so `suspend` is transparent to a later exec. |
 | `restart` | Stop → reboot in place (reclaims the RAM a long-running VM holds). |
 | `kill` | Stop **and** delete the disk clone (the next VM command boots a fresh one). |
 
@@ -439,6 +439,18 @@ advertised (and pre-allowed) whenever the session can use the macOS VM at all, i
 **or** `allowMacVMComputer`. The Linux VM has an identical sibling, `linux_vm_control` (see
 [LINUX_VM.md](LINUX_VM.md)); both share `MCPApprovalServer.VMControlCall`/`VMControlReply` and
 `ClaudeCodeBackend.performVMControl`.
+
+**The free-when-idle duty.** Because concurrent macOS guests are hard-capped (`maxConcurrentVMs`,
+§10.1), an agent that parks an idle VM blocks every *other* agent's boot — so the duty to free it is
+stated as MANDATORY, and `MCPApprovalServer.macVMFreeWhenIdleNotice` is appended to **every** macOS-VM
+tool description (`mac_vm_exec`, `mac_vm_computer`, `mac_vm_computer_batch`,
+`mac_vm_clear_notifications`, `mac_vm_request_operator`, `mac_vm_control`), not just the lifecycle
+tool: the agent has to see it wherever it touches the VM, not only if it happens to read
+`mac_vm_control`. It says: the moment you stop *actively* using the VM — including mid-turn, before
+reading files or running container work — `suspend` (need it again), `stop` (state is disposable), or
+`kill` (done with it). `SessionController.sandboxBuildGuidance` repeats it in the system prompt. The
+Linux tools deliberately carry the *opposite* wording, since Linux guests are uncapped
+([LINUX_VM.md](LINUX_VM.md) §Lifecycle control).
 
 ---
 
@@ -462,19 +474,28 @@ advertised (and pre-allowed) whenever the session can use the macOS VM at all, i
 
 ### 9.1 Baking in apps & common packages
 
-Two ways to customize what every session clone ships with, both surfaced under Settings → "macOS
-virtual machines":
+Every base unconditionally gets the Homebrew dev toolchain (`provision-macos-guest.sh` §4), the host's
+**full Xcode**, and **Chrome
+for Testing** (§7⅝) — the latter is what the `chrome` browser target resolves to for computer-use
+(`knownBrowsers`, §12). Chrome for Testing rather than stock Chrome because it is a *pinned* build with
+auto-update stripped out, so a disposable clone can't have Chrome updating (or nagging) under an agent
+mid-session, and a run is reproducible against a known version. Neither is an operator choice, so
+neither has a Settings control.
+
+On top of that, two ways to customize what every session clone ships with, both surfaced under
+Settings → "macOS virtual machines":
 
 - **Included apps** (`bundledAppPaths`) — local `.app` bundles the *operator supplies*. The engine
   stages each into the provisioning share's `user-apps/` and the provisioner copies them into the
   guest's `/Applications` (`provision-macos-guest.sh` §7½).
-- **Common packages** (`selectedPackages`) — curated, well-known tools the *guest fetches and installs
-  itself* (`MacVMPackage.catalog`). Currently **Google Chrome** (latest stable, a public universal DMG,
-  fully unattended) and **Xcode** (a grayed-out placeholder — a macOS 27 guest needs an Apple-ID-gated
-  Xcode *beta* that can't be fetched unattended, so it's scaffolding for a future automatable path).
-  `MacVMPackage.installShell(forIDs:)` is the single source of truth for the guest-side install shell:
-  the engine writes it into the share as `install-packages.sh`, which the provisioner runs
-  (`provision-macos-guest.sh` §7¾).
+- **Common packages** (`selectedPackages`) — curated, well-known *optional* tools the guest fetches and
+  installs itself (`MacVMPackage.catalog`). Currently only **Xcode**, and it's grayed out because
+  Xcode is no longer optional: Apple gates its download behind an Apple ID, so the base build copies
+  the *host's* `/Applications/Xcode[-beta].app` in instead (see "Xcode and the Metal compiler" below).
+  `MacVMPackage.installShell(forIDs:)` is the single source
+  of truth for the guest-side install shell: the engine writes it into the share as
+  `install-packages.sh`, which the provisioner runs (`provision-macos-guest.sh` §7¾). With no
+  installable entry in the catalog today that composer returns `nil`, so the step is skipped.
 
 Both also install **after the fact** without a full rebuild, via the same Settings controls:
 `MacVMEngine.installApps…` / `installPackages…` (`MacVMEngine+InstallApps.swift` /
@@ -492,6 +513,30 @@ old base survives the update automatically even if it's since been dropped from 
 (e.g. its source bundle moved, so `bundledAppPaths` filtered it out). Best-effort: a carried app whose
 source `.app` no longer exists on the host is skipped, exactly as at first install.
 
+### 9.2 Xcode and the Metal compiler
+
+Every base bakes in the **host's own full Xcode**. `MacVMEngine.preferredHostXcode()` picks
+`/Applications/Xcode.app`, else `Xcode-beta.app` (identified by the `xcodebuild` inside it), and
+`addingHostXcode` appends it to the staged "Included apps" — unless the operator already staged an
+`Xcode*.app` of their own, who wins. It is deliberately **not** recorded in `installedAppPaths`: it's
+re-derived from the host on every build rather than an operator choice to carry forward.
+
+This is what gives a guest a `metal` compiler, and there is no alternative:
+
+- The Command Line Tools ship **no `xcodebuild` at all** (`/Library/Developer/CommandLineTools/usr/bin/`
+  has none), so `xcodebuild -downloadComponent MetalToolchain` — Apple's only supported Metal installer
+  since Xcode 16 — is unreachable in a CLT-only guest.
+- Even where the toolchain asset *is* installed, `DEVELOPER_DIR=…/CommandLineTools xcrun -f metal`
+  answers *"unable to find utility metal"*. The compiler resolves only when a full Xcode is the
+  selected developer dir, so removing Xcode after the download would take `metal` with it.
+
+`provision-macos-guest.sh` §7⅞ then finishes the job once per *base* rather than once per clone:
+`xcode-select` onto it, `-license accept`, `-runFirstLaunch`, `-downloadComponent MetalToolchain`
+(falling back to `-downloadPlatform macOS`), and finally a **verification** — resolve `metal` through
+`xcrun` and compile a probe kernel, because `-downloadComponent` can exit 0 with an unusable toolchain.
+A host with no Xcode in `/Applications` still yields a working base; §7⅞ warns that it has no `metal`.
+Budget roughly **6 GB** of base disk for this (Xcode ≈ 3.6 GB, the Metal toolchain asset ≈ 2.5 GB).
+
 ---
 
 ## 10. Lifecycle
@@ -507,13 +552,26 @@ Lifecycle mirrors the container manager ([RUNTIME_ARCHITECTURE](RUNTIME_ARCHITEC
   timer; `finished` marks it done and re-arms it. When the timer fires with no turn in flight, the VM
   is **stopped** (freeing its several GB of host RAM) but the on-disk clone is **kept**, so the next
   turn reboots it without re-installing. Default idle timeout 900 s.
+- **Done → suspend, then reap.** When a chat reaches **Done**, `AppStore.suspendVMIfCompleted` first
+  `suspendIfIdle`s its guests — instant and reversible, freeing their RAM *and* their concurrency slot
+  while a follow-up still thaws them transparently — and then arms the **Done reap**
+  (`MacVMManager.scheduleDoneReap`). If the chat is still Done `MacVMSettings.doneReapGraceSeconds`
+  (**300 s**) later, the reap stops each guest and **deletes its clone**, reclaiming the disk too.
+  Without it a suspended clone lived forever: launch reconcile keeps every live session's clone, and
+  the idle timer deliberately spares a disk-suspended guest so resume keeps working. The reap
+  re-checks Done when it *fires*, not just when armed, so a follow-up turn that never touches a VM
+  can't have its guest deleted underneath it; `ensureRunning` and a background-wait pin cancel it
+  outright. Container parity: `releaseSandboxIfCompleted` removes a Done chat's container immediately
+  — a container costs seconds to recreate, a guest clone costs a cold boot, hence the grace.
 - **Teardown.** `teardown(session)` stops the VM and deletes its clone bundle
   (`instances/<name>/`); `restart(session)` stops-then-reboots in place to reclaim RAM (skipped while
   a turn is in flight).
 - **Launch reconcile.** On launch `reconcile(activeSessions:)` → `reconcileDisk(keepNames:)` GCs
   stale clone bundles, keeping only the active sessions'. Daemonless, so this is pure on-disk GC (no
   running VM survives the process). Wired from `AppStore` at startup alongside the container
-  reconcile.
+  reconcile. It is also the **restart half of the Done reap**: `AppStore.isLongDone` drops any chat
+  that has been Done longer than the grace from the VM keep-list, so quitting during the grace window
+  doesn't grant its clone permanent amnesty (every later launch would otherwise re-keep it).
 - **Anti-nap.** While at least one VM is live **or the base is busy** (a build / provision / Recovery /
   app-injection pass — `baseIsBusy`), `MacVMEngine` holds a `ProcessInfo.beginActivity` assertion
   (`.userInitiatedAllowingIdleSystemSleep`, `.suddenTerminationDisabled`, `.automaticTerminationDisabled`)
@@ -572,14 +630,39 @@ One tool, an `action` discriminator:
 - `left_click` / `right_click` / `double_click` at `x,y`.
 - `mouse_move` to `x,y`; `left_click_drag` from the current point to `x,y`.
 - `type` — type a UTF-8 string; `key` — press a chord like `cmd+s` or `cmd+shift+4`.
-- `scroll` — **approximated via arrow keys** (see the note below); there's no pixel-precise scroll
-  primitive in the input path, so a scroll maps to repeated arrow-key presses in the intended
-  direction. Treat it as coarse.
+- `scroll` — `scroll_direction` + `scroll_amount` (lines), optionally aimed with `x,y`. A real wheel
+  gesture on the surface and native-agent paths; only the last-resort SSH/cliclick fallback
+  approximates it with arrow keys (see the note below).
+
+  The amount is the gesture TOTAL and is delivered as a **paced stream of ~2-line notches**
+  (`MacVMEngine.scrollTicks`, `scrollLinesPerTick`, `scrollTickIntervalMillis`) rather than one event,
+  because an app with smooth scrolling starts a short animation per wheel event and coalesces whatever
+  arrives mid-flight — so a single outsized event scrolled about one notch's worth and silently
+  dropped the rest. That was the "scrolling isn't consistently picked up" failure.
+
+  Two more things a scroll needs and a click doesn't. A wheel event carries **no coordinates** — the
+  guest routes it to whatever view its own pointer is over — so the pointer is moved to the target
+  (`x,y` when given, else the last known cursor) *before* the notches, or the scroll lands on whatever
+  was last clicked. And because a swallowed scroll is invisible (an unchanged screenshot looks the same
+  as "already at the bottom"), the surface path waits out a typical scroll animation
+  (`scrollAnimationSettleNanos`), checks whether the framebuffer moved at all, re-sends the gesture
+  once if it didn't, and otherwise says so in the summary instead of silently returning a stale-looking
+  frame.
 - `launch_app` — bring up an app by name (`open -a`).
 - `open_browser` — a shortcut over `launch_app`: open a well-known browser by short name (`chrome`,
   `firefox`, `safari`, `edge`; default `safari`), resolving the right `.app`/binary per guest OS so the
-  agent needn't know install paths, then waiting for its window before the screenshot. On the Linux
-  base only `firefox` ships preinstalled. See `MacVMEngine.knownBrowsers`.
+  agent needn't know install paths, then waiting for its window before the screenshot. `chrome` means
+  **Chrome for Testing** on macOS (§9.1) and Debian's **chromium** on the Linux base — Google publishes
+  Chrome for Testing for linux64 (x86_64) only and the Linux guest is arm64, so there is no arm64 CfT
+  build to bake; chromium is the same engine built natively. Both `firefox` and `chrome` ship
+  preinstalled on the Linux base; `safari` and `edge` are macOS-only there.
+  See `MacVMEngine.knownBrowsers`.
+  An optional `url` is the page to start on — passed to the browser as its first document (`open -a
+  <app> <url>` on macOS, an argv on Linux), so the agent lands on the page instead of driving the
+  address bar, and a second call with the browser already up opens a new tab. `MacVMEngine`
+  `.normalizedBrowserURL` fills in a missing scheme: `http://` for the loopback host (a dev server on
+  the guest — `localhost:3000` does what it looks like) and `https://` for anything else. Omit it to
+  get the browser's own start page.
 - `cursor_position` — read back where the pointer is.
 - `wait` — sleep briefly to let the UI settle between actions.
 
@@ -787,9 +870,9 @@ both are now always `false`; nothing branches on them.
    dominant Xcode case is VM-local. Mitigation if it bites: redirect SwiftPM's `--scratch-path` to a
    VM-local dir, or route `mac_vm_exec` through the existing host-command concurrency gate
    ([HOST_EXEC_CONCURRENCY](HOST_EXEC_CONCURRENCY.md)) for shared-trunk sessions. 🟡
-8. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). With the native
-   agent present, `scroll` is a real CGEvent wheel event; without it, scrolling is coarse and
-   content-dependent (works for lists and text views, less so for canvases). 🟡
+8. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). The surface and
+   native-agent paths send real, paced wheel events; only the last-resort cliclick fallback is coarse
+   and content-dependent there (works for lists and text views, less so for canvases). 🟡
 
 ---
 

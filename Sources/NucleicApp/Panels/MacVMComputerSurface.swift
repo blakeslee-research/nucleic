@@ -525,8 +525,29 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
                 window: window)
             cursors[name] = CGPoint(x: toX, y: toY)
 
-        case let .scroll(_, _, dx, dy):
-            postScroll(dx: dx, dy: dy, view: view)
+        case let .scroll(x, y, dx, dy):
+            // 1. Put the guest's pointer over the target. A wheel event carries no coordinates of its
+            // own — neither VZ nor the guest window server takes them from the event — so the guest
+            // delivers the scroll to whatever view its OWN pointer is over. Without this, a scroll after
+            // clicking in a sidebar scrolled the sidebar. Skipped when the pointer is already there, so
+            // the common case pays no pointer settle and no spurious hover.
+            if cursors[name] != CGPoint(x: x, y: y) {
+                await postMouseSequence(
+                    [.init(type: .mouseMoved, point: guestPoint(x, y, in: view))], window: window)
+                try? await Task.sleep(for: .milliseconds(pointerSettleMillis))
+                cursors[name] = CGPoint(x: x, y: y)
+            }
+            // 2. Deliver the distance as a paced stream of small notches rather than one big delta.
+            // Apps with smooth scrolling animate per event and coalesce anything that arrives mid-flight,
+            // so a single 30-line event moved about one notch — see `MacVMEngine.scrollLinesPerTick`.
+            var firstTick = true
+            for tick in MacVMEngine.scrollTicks(dx: dx, dy: dy) {
+                if !firstTick {
+                    try? await Task.sleep(for: .milliseconds(MacVMEngine.scrollTickIntervalMillis))
+                }
+                firstTick = false
+                postScroll(dx: tick.dx, dy: tick.dy, view: view)
+            }
 
         case let .key(chord):
             if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, view: view, name: name) }
@@ -615,6 +636,8 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         if posted { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
+    /// Deliver ONE wheel notch. Callers pace a gesture across several of these (see `.scroll` above);
+    /// this must not be handed a whole gesture's delta in one call.
     private func postScroll(dx: Int, dy: Int, view: NSView) {
         // NSEvent has no scroll constructor; build a line-unit scroll CGEvent and wrap it (we deliver
         // it to the view directly, never posting it to the system, so no accessibility grant needed).

@@ -43,6 +43,10 @@ enum Event {
         cwd: String,
         exit_code: i32,
         duration_ms: u64,
+        /// Present only for a command running as a stage of `a | b | c`; omitted
+        /// otherwise so a standalone command's event keeps its old shape.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pipeline: Option<PipelineRef>,
     },
     #[serde(rename = "cd", rename_all = "camelCase")]
     Cd { seq: u64, ts: u64, from: String, to: String },
@@ -89,6 +93,11 @@ enum Event {
         pipeline_id: u64,
         from_index: u64,
         to_index: u64,
+        /// The commands either side of this link, as written — brush-core renders them from the
+        /// AST at spawn, so they name a compound stage correctly and arrive with the very first
+        /// link rather than waiting on the stages to exit.
+        from_text: String,
+        to_text: String,
         bytes: u64,
         truncated: bool,
         hash: String,
@@ -96,6 +105,27 @@ enum Event {
     },
     #[serde(rename = "dropped", rename_all = "camelCase")]
     Dropped { seq: u64, ts: u64, count: u64 },
+}
+
+/// The pipeline stage an exec event belongs to (docs/NASH.md §5.1). `id` is the same
+/// counter the `pipe` events carry, so the host can name the commands either side of
+/// a link instead of showing bare stage indices.
+#[derive(Serialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+struct PipelineRef {
+    id: u64,
+    index: u64,
+    len: u64,
+}
+
+impl From<brush_core::gate::PipelineSlot> for PipelineRef {
+    fn from(slot: brush_core::gate::PipelineSlot) -> Self {
+        Self {
+            id: slot.id,
+            index: slot.index as u64,
+            len: slot.len as u64,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -190,6 +220,7 @@ struct PendingExec {
     cwd: PathBuf,
     started: Instant,
     redirects: Vec<brush_core::gate::RedirectRecord>,
+    pipeline: Option<brush_core::gate::PipelineSlot>,
 }
 
 struct Observer {
@@ -285,7 +316,11 @@ fn redact(text: &str) -> String {
 }
 
 fn looks_secret(word: &str) -> bool {
-    let w = word.trim_matches(|c: char| c == '"' || c == '\'' || c == ',');
+    // `…` is trimmed alongside the quoting because brush-core appends it when it caps a pipeline
+    // stage label (docs/NASH.md §5.3). Glued onto the final token with no separator, it otherwise
+    // failed the charset test below and walked a truncated credential straight past the entropy
+    // branch — a secret that happened to straddle the cap left the guest in the clear.
+    let w = word.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == '…');
     // Common token prefixes (GitHub PATs, Slack, Stripe, AWS, OpenAI/Anthropic, …).
     const PREFIXES: [&str; 10] =
         ["ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "sk-", "AKIA", "ASIA", "AIza"];
@@ -368,6 +403,7 @@ impl brush_core::gate::Gate for RecordingGate {
                         cwd: ev.cwd,
                         started: Instant::now(),
                         redirects: ev.redirects,
+                        pipeline: ev.pipeline,
                     },
                 );
             }
@@ -433,6 +469,7 @@ impl brush_core::gate::Gate for RecordingGate {
                 cwd: cwd_str,
                 exit_code: ev.exit_code,
                 duration_ms: u64::try_from(pending.started.elapsed().as_millis()).unwrap_or(0),
+                pipeline: pending.pipeline.map(PipelineRef::from),
             });
 
             // Data-flow read-back for this command's redirects (docs/NASH.md §5.2).
@@ -495,6 +532,10 @@ impl brush_core::gate::Gate for RecordingGate {
                 pipeline_id: ev.pipeline_id,
                 from_index: ev.from_index as u64,
                 to_index: ev.to_index as u64,
+                // Stage text is source, so it can carry a literal credential the same way argv
+                // can — every outbound string goes through the same masking (docs/NASH.md §5.4).
+                from_text: redact(&ev.from_text),
+                to_text: redact(&ev.to_text),
                 bytes: ev.total_bytes,
                 truncated: ev.truncated || ev.captured.len() > capped,
                 // Hash over the captured prefix (the full stream isn't buffered).

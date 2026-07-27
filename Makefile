@@ -20,13 +20,14 @@
 # if ever necessary, e.g. `make dev BUILDSYS='--build-system native'`.
 # dev is a debug build; canary/beta/rc/stable are release-optimized.
 
-# SwiftPM/SwiftBuild bake the repo's ABSOLUTE path into .build/, but the same trunk is
-# reachable at different paths depending on where the build runs (host: /Users/…; the
-# per-session macOS VM: /Volumes/My Shared Files/…). A single shared .build/ gets poisoned
-# by whichever mount built last. scripts/lib/build-scratch.sh gives each mount its own
-# scratch tree: nothing extra on the host (default .build/), a `--scratch-path` redirect
-# onto the VM's local disk when building from the /Volumes share. See BUILD.md
-# "Cross-environment builds". Appended to every swift build/run/test below.
+# The per-session macOS VM mounts this trunk over virtiofs at the SAME absolute /Users/… path
+# as the host, so both environments share one physical .build/. Driving every object file
+# through virtiofs is far slower than the guest's own disk, and SwiftPM's binary-target
+# extraction needs filesystem operations virtiofs does not provide (Sparkle's xcframework
+# fails to unpack there). scripts/lib/build-scratch.sh gives each mount its own scratch tree:
+# nothing extra on the host (default .build/), a `--scratch-path` redirect onto the VM's local
+# disk when building from the share. See BUILD.md "Cross-environment builds". Appended to
+# every swift build/run/test below.
 SCRATCH := $(shell bash ./scripts/lib/build-scratch.sh)
 
 BUILDSYS :=
