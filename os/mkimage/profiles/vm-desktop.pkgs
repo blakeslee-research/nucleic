@@ -44,9 +44,17 @@ dconf-cli
 python3-gi
 gir1.2-atspi-2.0
 
-# Reference browser for computer-use / the semantic agent. Debian ships a real Firefox deb
+# Reference browsers for computer-use / the semantic agent. Debian ships a real Firefox deb
 # (unlike Ubuntu's snap shim), so no Mozilla-apt dance is needed — firefox-esr from forky.
+#
+# chromium is the Linux "chrome" target (MacVMEngine+Computer.swift `knownBrowsers`). It is NOT
+# Chrome for Testing, which the macOS base installs: Google publishes CfT for linux64 (x86_64)
+# only, and this rootfs is arm64-only (the guest runs on Virtualization.framework), so there is no
+# arm64 CfT build to bake. Debian's chromium is the same Blink/V8 engine built natively for arm64,
+# so `open_browser "chrome"` resolves to a real Chromium on both guests. Launched with
+# --force-renderer-accessibility so its AT-SPI tree is populated for ax_* (see naros-desktop-config).
 firefox-esr
+chromium
 fonts-dejavu-core
 
 # Modest dev toolchain, mirroring the guest it replaces (agents also exec/build in the VM).

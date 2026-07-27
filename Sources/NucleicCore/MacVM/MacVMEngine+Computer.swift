@@ -706,6 +706,24 @@ extension MacVMEngine {
         return asuser(command)
     }
 
+    /// Launch the first of `apps` that `open -a` can actually resolve, optionally at `url`. Used for the
+    /// browser shortcut, where one key maps to a preferred `.app` plus fallbacks (e.g. "Google Chrome
+    /// for Testing" then stock "Google Chrome"); `open -a` fails with a non-zero exit when the named app
+    /// isn't installed, so a `||` chain lands on whichever one this guest carries.
+    static func launchAppCommand(_ apps: [String], url: String? = nil) -> String {
+        guard let first = apps.first else { return asuser("true") }
+        guard apps.count > 1 else { return launchAppCommand(first, url: url) }
+        let urlArg = (url?.isEmpty == false) ? " \(shQuote(url!))" : ""
+        // Each branch is separately `asuser`-wrapped rather than chaining inside one wrap: `asuser` is a
+        // bare `launchctl asuser $(id -u) …` prefix, not an `sh -c`, so a `||` INSIDE it would be parsed
+        // by the outer shell and the fallback would run in launchd's Background domain — the very thing
+        // the wrapper exists to avoid. `launchctl asuser` exits with the spawned process's status, so
+        // the `||` still chains correctly across the wrapped branches.
+        return apps
+            .map { asuser("\(openPath) -a \(shQuote($0))\(urlArg)") }
+            .joined(separator: " || ")
+    }
+
     // MARK: - `open_browser` shortcut
 
     /// The autologin desktop account on the Linux base (see `guest/linux-base/provision`). GUI apps
@@ -713,23 +731,41 @@ extension MacVMEngine {
     static let linuxDesktopUser = "nucleic"
 
     /// Well-known browsers the `open_browser` shortcut resolves, so the agent can open one by a short,
-    /// stable name instead of guessing the exact app or binary. `macApp` is the macOS `.app` name;
-    /// `linuxBins` are the Linux executables to try in order (first on `PATH` wins). An empty
-    /// `linuxBins` means the browser isn't offered on Linux (e.g. Safari is macOS-only).
+    /// stable name instead of guessing the exact app or binary. `macApps` are the macOS `.app` names to
+    /// try in order (first one `open -a` can launch wins); `linuxBins` are the Linux executables to try
+    /// in order (first on `PATH` wins). An empty `linuxBins` means the browser isn't offered on Linux
+    /// (e.g. Safari is macOS-only). `linuxArgs` are extra flags every launch of that browser gets.
     struct KnownBrowser: Sendable {
         let key: String
-        let macApp: String
+        let macApps: [String]
         let linuxBins: [String]
+        let linuxArgs: [String]
+
+        init(key: String, macApps: [String], linuxBins: [String], linuxArgs: [String] = []) {
+            self.key = key
+            self.macApps = macApps
+            self.linuxBins = linuxBins
+            self.linuxArgs = linuxArgs
+        }
     }
 
+    /// The `chrome` key resolves to **Chrome for Testing** on both guests — a pinned, non-auto-updating
+    /// Chrome build, so an agent's run isn't perturbed mid-session by a background update. The macOS
+    /// base installs the real thing (`Google Chrome for Testing.app`, see `provision-macos-guest.sh`);
+    /// the arm64-only Linux base bakes Debian's `chromium` instead, because Google publishes CfT for
+    /// linux64 (x86_64) only. Stock `Google Chrome` / `google-chrome` stay in the lists as fallbacks for
+    /// guests that happen to carry one (e.g. an operator-staged app on an older base).
     static let knownBrowsers: [KnownBrowser] = [
-        KnownBrowser(key: "safari", macApp: "Safari", linuxBins: []),
+        KnownBrowser(key: "safari", macApps: ["Safari"], linuxBins: []),
         KnownBrowser(
-            key: "chrome", macApp: "Google Chrome",
-            linuxBins: ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]),
-        KnownBrowser(key: "firefox", macApp: "Firefox", linuxBins: ["firefox", "firefox-esr"]),
+            key: "chrome", macApps: ["Google Chrome for Testing", "Google Chrome"],
+            linuxBins: ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"],
+            // Chromium builds its AT-SPI tree lazily and reads as empty until an AT attaches, so force
+            // it on at launch — otherwise `ax_dump` sees a bare window with no contents.
+            linuxArgs: ["--force-renderer-accessibility"]),
+        KnownBrowser(key: "firefox", macApps: ["Firefox"], linuxBins: ["firefox", "firefox-esr"]),
         KnownBrowser(
-            key: "edge", macApp: "Microsoft Edge",
+            key: "edge", macApps: ["Microsoft Edge"],
             linuxBins: ["microsoft-edge", "microsoft-edge-stable"]),
     ]
 
@@ -775,13 +811,15 @@ extension MacVMEngine {
             guard !browser.linuxBins.isEmpty else {
                 return (
                     nil,
-                    "\(browser.key) isn't available on the Linux VM (only Firefox ships in the base). "
-                        + "Use open_browser with \"firefox\", or install another browser first."
+                    "\(browser.key) isn't available on the Linux VM (it ships Firefox and Chromium). "
+                        + "Use open_browser with \"firefox\" or \"chrome\", or install another browser "
+                        + "first."
                 )
             }
-            command = Self.linuxLaunchBinaryCommand(candidates: browser.linuxBins, url: startURL)
+            command = Self.linuxLaunchBinaryCommand(
+                candidates: browser.linuxBins, url: startURL, args: browser.linuxArgs)
         } else {
-            command = Self.launchAppCommand(browser.macApp, url: startURL)
+            command = Self.launchAppCommand(browser.macApps, url: startURL)
         }
         _ = try? await run(name: name, command: command, workdir: nil)
         // A browser cold-starts slower than the screen-affecting HID actions, so wait before capturing
@@ -804,12 +842,17 @@ extension MacVMEngine {
     /// optionally passing `url` as its argument (every browser here takes a starting URL that way). The
     /// exec agent runs as root, but the GNOME/Mutter Wayland desktop belongs to the autologin
     /// `nucleic` user, so drop to that account with its session runtime dir + Wayland/X/D-Bus env and
-    /// detach (`setsid`, backgrounded) so the launcher returns immediately. Emits `no browser found`
-    /// on stderr and a non-zero exit when nothing matches.
-    static func linuxLaunchBinaryCommand(candidates: [String], url: String? = nil) -> String {
+    /// detach (`setsid`, backgrounded) so the launcher returns immediately. `args` are extra flags the
+    /// binary always gets (e.g. Chromium's `--force-renderer-accessibility`), passed before `url` since
+    /// the URL is positional. Emits `no browser found` on stderr and a non-zero exit when nothing
+    /// matches.
+    static func linuxLaunchBinaryCommand(
+        candidates: [String], url: String? = nil, args: [String] = []
+    ) -> String {
         let user = shQuote(linuxDesktopUser)
         let picks = candidates.map { shQuote($0) }.joined(separator: " ")
-        let arg = (url.map { $0.isEmpty ? "" : " \(shQuote($0))" }) ?? ""
+        let flags = args.map { " \(shQuote($0))" }.joined()
+        let arg = flags + ((url.map { $0.isEmpty ? "" : " \(shQuote($0))" }) ?? "")
         return "for b in \(picks); do "
             + "if command -v \"$b\" >/dev/null 2>&1; then "
             + "uid=$(id -u \(user)); "

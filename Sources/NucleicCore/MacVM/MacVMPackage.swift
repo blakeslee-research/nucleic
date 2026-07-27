@@ -5,8 +5,11 @@ import Foundation
 ///
 /// This is the sibling of "Included apps": *Included apps* bakes in local `.app` bundles the user
 /// supplies, whereas a *common package* is a well-known tool the **guest fetches and installs itself**
-/// during provisioning — e.g. the latest Google Chrome, pulled from Google's public DMG over the
-/// guest's NAT network.
+/// during provisioning, over the guest's NAT network.
+///
+/// Note this catalog is for **optional** extras only. Software every base gets unconditionally is not
+/// modelled here — it is a plain phase in `scripts/provision-macos-guest.sh` (the Homebrew toolchain,
+/// and Chrome for Testing, which is the `chrome` browser target for computer-use).
 ///
 /// The catalog is intentionally small and curated. Each entry carries the exact guest-side shell that
 /// installs it, so ONE source of truth drives both paths:
@@ -41,7 +44,10 @@ public struct MacVMPackage: Identifiable, Sendable, Hashable {
 
 extension MacVMPackage {
     /// The curated catalog surfaced in Settings, in display order.
-    public static let catalog: [MacVMPackage] = [chrome, xcode]
+    ///
+    /// Chrome is deliberately absent: every base now installs **Chrome for Testing** unconditionally
+    /// (`scripts/provision-macos-guest.sh`), so it is no longer something to opt into.
+    public static let catalog: [MacVMPackage] = [xcode]
 
     /// Look up a catalog entry by id.
     public static func named(_ id: String) -> MacVMPackage? { catalog.first { $0.id == id } }
@@ -50,54 +56,6 @@ extension MacVMPackage {
     /// landed (the per-package subshell is best-effort — a failure is logged, not fatal — so the exit
     /// code alone can't report this).
     static let okMarker = "__NUCLEIC_PKG_OK__"
-
-    /// Latest stable **Google Chrome** — a public, unauthenticated *universal* DMG, so the guest fetches
-    /// and installs it fully unattended. Mounts the DMG, copies `Google Chrome.app` into `/Applications`
-    /// (replacing any existing copy), and strips quarantine so it launches without a Gatekeeper prompt.
-    public static let chrome = MacVMPackage(
-        id: "chrome",
-        name: "Google Chrome",
-        summary: "",
-        available: true,
-        unavailableNote: nil,
-        installScript: """
-        DEST=/Applications
-        CHROME_URL='https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg'
-        TMP="$(mktemp -d)"
-        MNT="$TMP/mnt"
-        cleanup() { /usr/bin/hdiutil detach -quiet "$MNT" >/dev/null 2>&1 || true; /bin/rm -rf "$TMP"; }
-        trap cleanup EXIT
-        echo "  ↓ downloading Google Chrome …"
-        /usr/bin/curl -fL --retry 3 -o "$TMP/googlechrome.dmg" "$CHROME_URL"
-        /bin/mkdir -p "$MNT"
-        /usr/bin/hdiutil attach -nobrowse -quiet -noverify -mountpoint "$MNT" "$TMP/googlechrome.dmg"
-        /bin/rm -rf "$DEST/Google Chrome.app"
-        /bin/cp -R "$MNT/Google Chrome.app" "$DEST/"
-        /usr/bin/xattr -dr com.apple.quarantine "$DEST/Google Chrome.app" 2>/dev/null || true
-        echo "  ✓ Google Chrome installed."
-        # Pre-complete Chrome's first-run so a computer-use clone opens straight to a usable window
-        # instead of the "Welcome to Chrome" tab + "make Chrome your default" / import / sign-in prompts.
-        # The presence of the "First Run" sentinel in the user-data dir tells Chromium first-run already
-        # happened, so it skips that whole flow; the seeded Default/Preferences then keeps the recurring
-        # "make default" bubble off and marks a clean prior exit (no "restore pages?" bubble on first
-        # launch). Seeds ONLY the setup state — sign-in stays available for tasks that need it. Targets
-        # the GUI user's home ($HOME under provisioning/vsock exec; console-user fallback if run as root)
-        # so it lands in the profile the agent actually drives. Best effort: never fail the install here.
-        CHROME_HOME="${HOME:-}"
-        case "$CHROME_HOME" in
-          ""|/var/root|/) CHROME_HOME="/Users/$(/usr/bin/stat -f%Su /dev/console 2>/dev/null)";;
-        esac
-        CHROME_DIR="$CHROME_HOME/Library/Application Support/Google/Chrome"
-        if /bin/mkdir -p "$CHROME_DIR/Default" 2>/dev/null; then
-          /usr/bin/touch "$CHROME_DIR/First Run" 2>/dev/null || true
-          /bin/cat > "$CHROME_DIR/Default/Preferences" <<'PREFS' 2>/dev/null || true
-        {"browser":{"check_default_browser":false,"has_seen_welcome_page":true},"profile":{"exit_type":"Normal","exited_cleanly":true}}
-        PREFS
-          echo "  ✓ Chrome first-run pre-completed for $CHROME_HOME."
-        else
-          echo "  ⚠ could not seed Chrome first-run state under $CHROME_HOME (continuing)." >&2
-        fi
-        """)
 
     /// Full **Xcode** + iOS simulators. **Placeholder for now** (`available: false`): a macOS 27 guest
     /// requires an Xcode *beta*, whose download is Apple-ID-gated and so can't be fetched unattended.

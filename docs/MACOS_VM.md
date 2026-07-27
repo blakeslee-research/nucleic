@@ -462,19 +462,26 @@ advertised (and pre-allowed) whenever the session can use the macOS VM at all, i
 
 ### 9.1 Baking in apps & common packages
 
-Two ways to customize what every session clone ships with, both surfaced under Settings → "macOS
-virtual machines":
+Every base unconditionally gets the Homebrew dev toolchain (`provision-macos-guest.sh` §4) and **Chrome
+for Testing** (§7⅝) — the latter is what the `chrome` browser target resolves to for computer-use
+(`knownBrowsers`, §12). Chrome for Testing rather than stock Chrome because it is a *pinned* build with
+auto-update stripped out, so a disposable clone can't have Chrome updating (or nagging) under an agent
+mid-session, and a run is reproducible against a known version. Neither is an operator choice, so
+neither has a Settings control.
+
+On top of that, two ways to customize what every session clone ships with, both surfaced under
+Settings → "macOS virtual machines":
 
 - **Included apps** (`bundledAppPaths`) — local `.app` bundles the *operator supplies*. The engine
   stages each into the provisioning share's `user-apps/` and the provisioner copies them into the
   guest's `/Applications` (`provision-macos-guest.sh` §7½).
-- **Common packages** (`selectedPackages`) — curated, well-known tools the *guest fetches and installs
-  itself* (`MacVMPackage.catalog`). Currently **Google Chrome** (latest stable, a public universal DMG,
-  fully unattended) and **Xcode** (a grayed-out placeholder — a macOS 27 guest needs an Apple-ID-gated
-  Xcode *beta* that can't be fetched unattended, so it's scaffolding for a future automatable path).
-  `MacVMPackage.installShell(forIDs:)` is the single source of truth for the guest-side install shell:
-  the engine writes it into the share as `install-packages.sh`, which the provisioner runs
-  (`provision-macos-guest.sh` §7¾).
+- **Common packages** (`selectedPackages`) — curated, well-known *optional* tools the guest fetches and
+  installs itself (`MacVMPackage.catalog`). Currently only **Xcode**, a grayed-out placeholder — a
+  macOS 27 guest needs an Apple-ID-gated Xcode *beta* that can't be fetched unattended, so it's
+  scaffolding for a future automatable path. `MacVMPackage.installShell(forIDs:)` is the single source
+  of truth for the guest-side install shell: the engine writes it into the share as
+  `install-packages.sh`, which the provisioner runs (`provision-macos-guest.sh` §7¾). With no
+  installable entry in the catalog today that composer returns `nil`, so the step is skipped.
 
 Both also install **after the fact** without a full rebuild, via the same Settings controls:
 `MacVMEngine.installApps…` / `installPackages…` (`MacVMEngine+InstallApps.swift` /
@@ -593,8 +600,12 @@ One tool, an `action` discriminator:
 - `launch_app` — bring up an app by name (`open -a`).
 - `open_browser` — a shortcut over `launch_app`: open a well-known browser by short name (`chrome`,
   `firefox`, `safari`, `edge`; default `safari`), resolving the right `.app`/binary per guest OS so the
-  agent needn't know install paths, then waiting for its window before the screenshot. On the Linux
-  base only `firefox` ships preinstalled. See `MacVMEngine.knownBrowsers`.
+  agent needn't know install paths, then waiting for its window before the screenshot. `chrome` means
+  **Chrome for Testing** on macOS (§9.1) and Debian's **chromium** on the Linux base — Google publishes
+  Chrome for Testing for linux64 (x86_64) only and the Linux guest is arm64, so there is no arm64 CfT
+  build to bake; chromium is the same engine built natively. Both `firefox` and `chrome` ship
+  preinstalled on the Linux base; `safari` and `edge` are macOS-only there.
+  See `MacVMEngine.knownBrowsers`.
   An optional `url` is the page to start on — passed to the browser as its first document (`open -a
   <app> <url>` on macOS, an argv on Linux), so the agent lands on the page instead of driving the
   address bar, and a second call with the browser already up opens a new tab. `MacVMEngine`

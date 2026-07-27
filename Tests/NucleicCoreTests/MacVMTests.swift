@@ -979,10 +979,46 @@ import UniformTypeIdentifiers
         let keys = Set(MacVMEngine.knownBrowsers.map(\.key))
         #expect(keys.isSuperset(of: ["chrome", "firefox", "safari", "edge"]))
         let chrome = MacVMEngine.knownBrowsers.first { $0.key == "chrome" }
-        #expect(chrome?.macApp == "Google Chrome")
+        // "chrome" resolves to Chrome for Testing first on macOS (what the base installs), falling back
+        // to a stock Chrome; on the arm64 Linux base it resolves to Debian's chromium, which needs
+        // accessibility forced on for ax_* to see inside it.
+        #expect(chrome?.macApps.first == "Google Chrome for Testing")
+        #expect(chrome?.macApps.contains("Google Chrome") == true)
+        #expect(chrome?.linuxBins.first == "chromium")
         #expect(chrome?.linuxBins.contains("google-chrome") == true)
+        #expect(chrome?.linuxArgs.contains("--force-renderer-accessibility") == true)
         // Safari is macOS-only, so it isn't offered on Linux (empty binary list).
         #expect(MacVMEngine.knownBrowsers.first { $0.key == "safari" }?.linuxBins.isEmpty == true)
+    }
+
+    @Test func macBrowserFallbackChainKeepsEveryBranchInTheGUISession() {
+        let cmd = MacVMEngine.launchAppCommand(
+            ["Google Chrome for Testing", "Google Chrome"], url: "https://example.com")
+        // Both branches must carry their OWN `launchctl asuser`: a `||` inside a single wrap would be
+        // parsed by the outer shell, dropping the fallback into launchd's Background domain where a GUI
+        // app can't open a window.
+        let branches = cmd.components(separatedBy: " || ")
+        #expect(branches.count == 2)
+        #expect(branches.allSatisfy { $0.hasPrefix("launchctl asuser $(id -u) ") })
+        #expect(branches[0].contains("'Google Chrome for Testing'"))
+        #expect(branches[1].contains("'Google Chrome'"))
+        #expect(branches.allSatisfy { $0.contains("'https://example.com'") })
+        // A single-app list stays the plain one-shot form (no chain).
+        #expect(!MacVMEngine.launchAppCommand(["Safari"]).contains("||"))
+    }
+
+    @Test func linuxBrowserLaunchPassesFlagsBeforeTheURL() throws {
+        let cmd = MacVMEngine.linuxLaunchBinaryCommand(
+            candidates: ["chromium"], url: "https://example.com",
+            args: ["--force-renderer-accessibility"])
+        // The URL is positional, so the flag has to precede it — otherwise Chromium takes the flag as a
+        // second document to open.
+        let flag = try #require(cmd.range(of: "--force-renderer-accessibility"))
+        let page = try #require(cmd.range(of: "https://example.com"))
+        #expect(flag.upperBound < page.lowerBound)
+        // No args is unchanged from the old single-argument form.
+        #expect(!MacVMEngine.linuxLaunchBinaryCommand(candidates: ["firefox"])
+            .contains("--force-renderer-accessibility"))
     }
 
     @Test func normalizedBrowserURLFillsInTheScheme() {
@@ -1624,41 +1660,35 @@ import UniformTypeIdentifiers
 
     // MARK: - Common packages (MacVMPackage)
 
-    @Test func chromeCatalogEntryIsInstallableXcodeIsPlaceholder() {
-        // Chrome is a real, automatable install; Xcode is present but grayed-out scaffolding for now.
-        #expect(MacVMPackage.chrome.isInstallable)
-        #expect(MacVMPackage.chrome.installScript != nil)
+    @Test func catalogHoldsOnlyOptionalExtrasNotChrome() {
+        // Chrome is NOT a catalog entry: every base installs Chrome for Testing unconditionally in
+        // provision-macos-guest.sh, so there is nothing to opt into.
+        #expect(MacVMPackage.named("chrome") == nil)
+        #expect(!MacVMPackage.catalog.contains { $0.id == "chrome" })
+        // Xcode is present but grayed-out scaffolding for now.
         #expect(MacVMPackage.xcode.available == false)
         #expect(MacVMPackage.xcode.isInstallable == false)
         #expect(MacVMPackage.xcode.unavailableNote != nil)  // the UI shows a "why" next to the row
-        #expect(MacVMPackage.named("chrome") == MacVMPackage.chrome)
+        #expect(MacVMPackage.named("xcode") == MacVMPackage.xcode)
         #expect(MacVMPackage.named("nope") == nil)
     }
 
-    @Test func installShellCoversOnlyInstallableIDsAndEmitsMarkers() throws {
-        // Unknown and unavailable ids are dropped; an all-unusable set yields nil so callers skip the
-        // guest round-trip entirely.
+    @Test func installShellSkipsUnknownAndUnavailableIDs() throws {
+        // Unknown and unavailable ids are dropped, and an all-unusable set yields nil so callers skip
+        // the guest round-trip entirely. Every id lands there today — the catalog's only entry (xcode)
+        // is an unavailable placeholder — so the composer currently returns nil for everything.
         #expect(MacVMPackage.installShell(forIDs: []) == nil)
         #expect(MacVMPackage.installShell(forIDs: ["xcode", "bogus"]) == nil)
-
-        let shell = try #require(MacVMPackage.installShell(forIDs: ["chrome", "xcode"]))
-        #expect(shell.contains("Google Chrome"))
-        #expect(shell.contains("googlechrome.dmg"))
-        // Each package runs in its own set -e subshell and prints the success marker with its id.
-        #expect(shell.contains("set -e"))
-        #expect(shell.contains("\(MacVMPackage.okMarker) chrome"))
-        // Xcode has no install script, so it must not appear as an install step.
-        #expect(!shell.contains("\(MacVMPackage.okMarker) xcode"))
+        #expect(MacVMPackage.installShell(forIDs: ["chrome"]) == nil)
     }
 
     @Test func installedIDsParsesOnlyMarkedPackages() {
-        let output = """
-        ▸ Installing Google Chrome …
-          ↓ downloading Google Chrome …
-          ✓ Google Chrome installed.
-        \(MacVMPackage.okMarker) chrome
-        """
-        #expect(MacVMPackage.installedIDs(fromOutput: output) == ["chrome"])
+        // Parsing is catalog-scoped: a marker for a catalog id is reported, one for a non-entry (chrome
+        // is no longer a package) is not, so a stale selection can't fake an install.
+        #expect(MacVMPackage.installedIDs(
+            fromOutput: "\(MacVMPackage.okMarker) xcode") == ["xcode"])
+        #expect(MacVMPackage.installedIDs(
+            fromOutput: "\(MacVMPackage.okMarker) chrome").isEmpty)
         #expect(MacVMPackage.installedIDs(fromOutput: "nothing here").isEmpty)
     }
 
@@ -1666,9 +1696,10 @@ import UniformTypeIdentifiers
         let suite = UserDefaults(suiteName: "macvm-pkgs-\(UUID().uuidString)")!
         await ContainerServiceSettings.withDefaults(suite) {
             #expect(MacVMSettings.selectedPackageIDs.isEmpty)
-            // A grayed-out (xcode) or unknown id can never be selected — only installable ids survive.
+            // A grayed-out (xcode), retired (chrome) or unknown id can never be selected — only
+            // installable ids survive, so a selection persisted by an older build is dropped on read.
             MacVMSettings.setSelectedPackageIDs(["chrome", "xcode", "bogus"])
-            #expect(MacVMSettings.selectedPackageIDs == ["chrome"])
+            #expect(MacVMSettings.selectedPackageIDs.isEmpty)
         }
     }
 
