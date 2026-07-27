@@ -84,6 +84,12 @@ struct SandboxToolDisplayTests {
         // `ax_` means nothing to a reader, so the accessibility verbs expand rather than pass through.
         #expect(detail(.object(["action": .string("ax_dump")])) == "accessibility dump")
         #expect(detail(.object(["action": .string("ax_press"), "ref": .string("btn-7")])) == "press btn-7")
+        // `open_browser` shows where it lands: the URL when there is one, the browser otherwise.
+        #expect(detail(.object(["action": .string("open_browser"), "text": .string("chrome")]))
+            == "open browser chrome")
+        #expect(detail(.object(["action": .string("open_browser"), "text": .string("chrome"),
+                                "url": .string("http://localhost:3000")]))
+            == "open browser http://localhost:3000")
     }
 
     /// A click whose coordinates are missing still names the action rather than going blank.

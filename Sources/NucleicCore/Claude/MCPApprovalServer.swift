@@ -228,13 +228,16 @@ public actor MCPApprovalServer {
         public let y: Int?
         /// Payload for `type` (literal text), `key` (a chord like `cmd+s`, `return`, `tab`),
         /// `launch_app` (an application name), `open_browser` (a short browser name like `chrome` or
-        /// `firefox`), or `ax_press` (an optional AX action name to perform instead of the default
-        /// `AXPress`, e.g. `AXShowMenu`).
+        /// `firefox`; the page to start on goes in `url`), or `ax_press` (an optional AX action name to
+        /// perform instead of the default `AXPress`, e.g. `AXShowMenu`).
         public let text: String?
         /// For the `ax_*` element actions: the element handle from the last `ax_dump`/`ax_element_at`.
         public let ref: String?
         /// For `ax_set_value`: the value to write into the element.
         public let value: String?
+        /// For `open_browser`: the page to start on (e.g. `https://example.com`, `localhost:3000`).
+        /// Omitted opens the browser's own start page.
+        public let url: String?
         /// For `scroll`: `up`/`down`/`left`/`right` and a click/step amount.
         public let scrollDirection: String?
         public let scrollAmount: Int?
@@ -243,7 +246,7 @@ public actor MCPApprovalServer {
 
         public init(
             action: String, x: Int? = nil, y: Int? = nil, text: String? = nil,
-            ref: String? = nil, value: String? = nil,
+            ref: String? = nil, value: String? = nil, url: String? = nil,
             scrollDirection: String? = nil, scrollAmount: Int? = nil, durationMs: Int? = nil
         ) {
             self.action = action
@@ -252,6 +255,7 @@ public actor MCPApprovalServer {
             self.text = text
             self.ref = ref
             self.value = value
+            self.url = url
             self.scrollDirection = scrollDirection
             self.scrollAmount = scrollAmount
             self.durationMs = durationMs
@@ -2107,7 +2111,9 @@ public actor MCPApprovalServer {
                                 + "`scroll_direction`+`scroll_amount`; `launch_app` the app named in "
                                 + "`text` (e.g. \"Safari\", \"Xcode\"); `open_browser` a browser named "
                                 + "in `text` (\"chrome\", \"firefox\", \"safari\", \"edge\"; default "
-                                + "safari) — a predictable shortcut that finds and opens it, then waits "
+                                + "safari), optionally straight to the page in `url` (e.g. "
+                                + "\"localhost:3000\" — scheme-less loopback gets http, anything else "
+                                + "https) — a predictable shortcut that finds and opens it, then waits "
                                 + "for its window; `cursor_position`; `wait` "
                                 + "`duration_ms` (let a window open). SEMANTIC actions (preferred when "
                                 + "available — they act on controls by identity, not coordinates, and "
@@ -2152,6 +2158,10 @@ public actor MCPApprovalServer {
                                             + "(chrome/firefox/safari/edge), or an AX action name for "
                                             + "`ax_press` (default AXPress)."),
                                 ]),
+                                "url": .object([
+                                    "type": .string("string"),
+                                    "description": .string(Self.openBrowserURLDescription),
+                                ]),
                                 "ref": .object([
                                     "type": .string("string"),
                                     "description": .string(
@@ -2183,7 +2193,8 @@ public actor MCPApprovalServer {
                                 + "clicking each close button, or click → type → press return to fill a "
                                 + "field. Pass `steps`: an array where each element has the SAME fields as "
                                 + "a single `mac_vm_computer` action (`action` plus its `x`,`y`,`text`,"
-                                + "`ref`,`value`,`scroll_direction`,`scroll_amount`,`duration_ms`), "
+                                + "`url`,`ref`,`value`,`scroll_direction`,`scroll_amount`,"
+                                + "`duration_ms`), "
                                 + "including the semantic `ax_*` verbs. The steps run top-to-bottom against "
                                 + "this session's VM, which is booted/reused once. By default the run stops "
                                 + "at the first failing step (`stop_on_error`, default true) and only a "
@@ -2306,7 +2317,9 @@ public actor MCPApprovalServer {
                                 + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`; `launch_app` "
                                 + "the binary named in `text`; `open_browser` a browser named in `text` "
                                 + "(\"firefox\" or \"chrome\"; default firefox — Firefox ships in the "
-                                + "base) — a predictable shortcut that finds and opens it in the desktop "
+                                + "base), optionally straight to the page in `url` (e.g. "
+                                + "\"localhost:3000\" — scheme-less loopback gets http, anything else "
+                                + "https) — a predictable shortcut that finds and opens it in the desktop "
                                 + "session, then waits for its window; `cursor_position`; `wait` "
                                 + "`duration_ms`. The "
                                 + "semantic `ax_*` actions are macOS-only and unavailable here — use pixel "
@@ -2335,6 +2348,10 @@ public actor MCPApprovalServer {
                                             + "`launch_app`, or a browser name for `open_browser` "
                                             + "(firefox/chrome)."),
                                 ]),
+                                "url": .object([
+                                    "type": .string("string"),
+                                    "description": .string(Self.openBrowserURLDescription),
+                                ]),
                                 "scroll_direction": .object(["type": .string("string")]),
                                 "scroll_amount": .object(["type": .string("integer")]),
                                 "duration_ms": .object(["type": .string("integer")]),
@@ -2355,8 +2372,9 @@ public actor MCPApprovalServer {
                                 + "once instead of spending a turn per action (e.g. close several windows, "
                                 + "or click → type → press return to fill a field). Pass `steps`: an array "
                                 + "where each element has the SAME fields as a single `linux_vm_computer` "
-                                + "action (`action` plus `x`,`y`,`text`,`scroll_direction`,`scroll_amount`,"
-                                + "`duration_ms`). The steps run top-to-bottom against this session's VM, "
+                                + "action (`action` plus `x`,`y`,`text`,`url`,`scroll_direction`,"
+                                + "`scroll_amount`,`duration_ms`). The steps run top-to-bottom against "
+                                + "this session's VM, "
                                 + "which is booted/reused once. By default the run stops at the first "
                                 + "failing step (`stop_on_error`, default true) and only a single "
                                 + "screenshot of the FINAL state is returned; set `screenshot_each_step` "
@@ -2851,6 +2869,7 @@ public actor MCPApprovalServer {
                     text: arguments?["text"]?.stringValue,
                     ref: arguments?["ref"]?.stringValue,
                     value: arguments?["value"]?.stringValue,
+                    url: arguments?["url"]?.stringValue,
                     scrollDirection: arguments?["scroll_direction"]?.stringValue,
                     scrollAmount: arguments?["scroll_amount"]?.intValue,
                     durationMs: arguments?["duration_ms"]?.intValue)
@@ -2921,6 +2940,7 @@ public actor MCPApprovalServer {
                     text: arguments?["text"]?.stringValue,
                     ref: arguments?["ref"]?.stringValue,
                     value: arguments?["value"]?.stringValue,
+                    url: arguments?["url"]?.stringValue,
                     scrollDirection: arguments?["scroll_direction"]?.stringValue,
                     scrollAmount: arguments?["scroll_amount"]?.intValue,
                     durationMs: arguments?["duration_ms"]?.intValue)
@@ -3369,6 +3389,14 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// The `url` field's schema description — identical on macOS and Linux, single-action and batch, so
+    /// the agent reads the same contract wherever it meets `open_browser`.
+    static let openBrowserURLDescription =
+        "For `open_browser`: the page to start on (e.g. \"https://example.com\", \"localhost:3000\", a "
+        + "file:// path). Opens it directly instead of making you drive the address bar; if the browser "
+        + "is already running it lands in a new tab. A scheme-less URL gets http:// for localhost and "
+        + "https:// otherwise. Omit to open the browser's own start page."
+
     /// The JSON Schema for a `*_computer_batch` tool: a `steps` array whose element schema mirrors the
     /// single-action `*_computer` tool, plus the batch-run options. `actionEnumDescription`/
     /// `textDescription` differ between macOS and Linux; `includeAX` adds the semantic-action fields
@@ -3386,6 +3414,10 @@ public actor MCPApprovalServer {
             "text": .object([
                 "type": .string("string"),
                 "description": .string(textDescription),
+            ]),
+            "url": .object([
+                "type": .string("string"),
+                "description": .string(openBrowserURLDescription),
             ]),
             "scroll_direction": .object(["type": .string("string")]),
             "scroll_amount": .object(["type": .string("integer")]),
@@ -3452,6 +3484,7 @@ public actor MCPApprovalServer {
                 text: element["text"]?.stringValue,
                 ref: element["ref"]?.stringValue,
                 value: element["value"]?.stringValue,
+                url: element["url"]?.stringValue,
                 scrollDirection: element["scroll_direction"]?.stringValue,
                 scrollAmount: element["scroll_amount"]?.intValue,
                 durationMs: element["duration_ms"]?.intValue)

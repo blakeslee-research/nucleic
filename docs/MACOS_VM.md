@@ -580,6 +580,12 @@ One tool, an `action` discriminator:
   `firefox`, `safari`, `edge`; default `safari`), resolving the right `.app`/binary per guest OS so the
   agent needn't know install paths, then waiting for its window before the screenshot. On the Linux
   base only `firefox` ships preinstalled. See `MacVMEngine.knownBrowsers`.
+  An optional `url` is the page to start on — passed to the browser as its first document (`open -a
+  <app> <url>` on macOS, an argv on Linux), so the agent lands on the page instead of driving the
+  address bar, and a second call with the browser already up opens a new tab. `MacVMEngine`
+  `.normalizedBrowserURL` fills in a missing scheme: `http://` for the loopback host (a dev server on
+  the guest — `localhost:3000` does what it looks like) and `https://` for anything else. Omit it to
+  get the browser's own start page.
 - `cursor_position` — read back where the pointer is.
 - `wait` — sleep briefly to let the UI settle between actions.
 

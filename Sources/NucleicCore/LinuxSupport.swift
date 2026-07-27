@@ -365,7 +365,7 @@ public actor MacVMManager {
 
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
-        ref: String? = nil, value: String? = nil,
+        ref: String? = nil, value: String? = nil, url: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         throw LinuxUnsupported()

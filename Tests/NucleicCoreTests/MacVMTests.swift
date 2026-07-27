@@ -920,6 +920,20 @@ import UniformTypeIdentifiers
         #expect(MacVMEngine.launchAppCommand("Xcode").hasSuffix("/usr/bin/open -a 'Xcode'"))
     }
 
+    @Test func launchAppCommandAppendsQuotedURL() {
+        // The URL rides along as the document to open — quoted, so a query string can't split the
+        // command or inject one.
+        #expect(
+            MacVMEngine.launchAppCommand("Safari", url: "https://example.com/a?b=1&c=2")
+                .hasSuffix("/usr/bin/open -a 'Safari' 'https://example.com/a?b=1&c=2'"))
+        #expect(
+            MacVMEngine.launchAppCommand("Safari", url: "https://x/'; rm -rf /; echo '")
+                .contains(#"'https://x/'\''; rm -rf /; echo '\'''"#))
+        // No URL (or an empty one) leaves the plain launch untouched.
+        #expect(MacVMEngine.launchAppCommand("Safari", url: nil).hasSuffix("-a 'Safari'"))
+        #expect(MacVMEngine.launchAppCommand("Safari", url: "").hasSuffix("-a 'Safari'"))
+    }
+
     // MARK: - `open_browser` shortcut
 
     @Test func knownBrowsersCoverChromeAndFirefox() {
@@ -930,6 +944,32 @@ import UniformTypeIdentifiers
         #expect(chrome?.linuxBins.contains("google-chrome") == true)
         // Safari is macOS-only, so it isn't offered on Linux (empty binary list).
         #expect(MacVMEngine.knownBrowsers.first { $0.key == "safari" }?.linuxBins.isEmpty == true)
+    }
+
+    @Test func normalizedBrowserURLFillsInTheScheme() {
+        // Nothing to open: the browser lands on its own start page.
+        #expect(MacVMEngine.normalizedBrowserURL(nil) == nil)
+        #expect(MacVMEngine.normalizedBrowserURL("   ") == nil)
+        // An explicit scheme is the agent's call, whatever it is.
+        #expect(MacVMEngine.normalizedBrowserURL(" https://example.com ") == "https://example.com")
+        #expect(MacVMEngine.normalizedBrowserURL("file:///tmp/a.html") == "file:///tmp/a.html")
+        #expect(MacVMEngine.normalizedBrowserURL("about:blank") == "about:blank")
+        // Scheme-less: loopback is a dev server (http), everything else gets https.
+        #expect(MacVMEngine.normalizedBrowserURL("localhost:3000") == "http://localhost:3000")
+        #expect(MacVMEngine.normalizedBrowserURL("127.0.0.1:8080/app") == "http://127.0.0.1:8080/app")
+        #expect(MacVMEngine.normalizedBrowserURL("example.com/x") == "https://example.com/x")
+        // A path on a non-loopback host doesn't get read as a port/host mix-up.
+        #expect(MacVMEngine.normalizedBrowserURL("example.com/localhost") == "https://example.com/localhost")
+    }
+
+    @Test func linuxLaunchBinaryCommandAppendsQuotedURL() {
+        let cmd = MacVMEngine.linuxLaunchBinaryCommand(
+            candidates: ["firefox"], url: "http://localhost:3000")
+        #expect(cmd.contains("\"$b\" 'http://localhost:3000' >/dev/null"))
+        // No URL keeps the bare launch (no stray argument before the redirect).
+        #expect(
+            MacVMEngine.linuxLaunchBinaryCommand(candidates: ["firefox"])
+                .contains("\"$b\" >/dev/null"))
     }
 
     @Test func linuxLaunchBinaryCommandDropsToDesktopUserAndDetaches() {

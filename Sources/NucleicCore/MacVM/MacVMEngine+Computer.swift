@@ -111,15 +111,17 @@ extension MacVMEngine {
     ///      vsock-exec `screencapture`/`cliclick` path.
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
-        ref: String? = nil, value: String? = nil,
+        ref: String? = nil, value: String? = nil, url: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
-        // Shortcut: open a well-known browser by short name (chrome/firefox/safari/edge). Launch is a
-        // shell op with no HID analogue, so it resolves the right per-OS app/binary and runs over the
-        // vsock exec channel regardless of which capture path this VM uses — a predictable way to get a
-        // browser on screen without the agent knowing install paths.
+        // Shortcut: open a well-known browser by short name (chrome/firefox/safari/edge), optionally
+        // straight to a starting `url`. Launch is a shell op with no HID analogue, so it resolves the
+        // right per-OS app/binary and runs over the vsock exec channel regardless of which capture path
+        // this VM uses — a predictable way to get a browser on screen without the agent knowing install
+        // paths (or having to type into the address bar).
         if action == "open_browser" {
-            return await performOpenBrowser(name: name, requested: text, durationMs: durationMs)
+            return await performOpenBrowser(
+                name: name, requested: text, url: url, durationMs: durationMs)
         }
         if Self.axActions.contains(action) {
             // Linux: route to the in-guest **AT-SPI semantic agent** (docs/LINUX_VM_SEMANTIC_AGENT.md)
@@ -593,8 +595,12 @@ extension MacVMEngine {
         return asuser("\(cliclickPath) \(presses)")
     }
 
-    static func launchAppCommand(_ app: String) -> String {
-        asuser("\(openPath) -a \(shQuote(app))")
+    /// `open -a <app> [url]` — a trailing URL is handed to the app as its document to open, which for a
+    /// browser means "start on this page" (and, when the browser is already up, "open it in a new tab").
+    static func launchAppCommand(_ app: String, url: String? = nil) -> String {
+        var command = "\(openPath) -a \(shQuote(app))"
+        if let url, !url.isEmpty { command += " \(shQuote(url))" }
+        return asuser(command)
     }
 
     // MARK: - `open_browser` shortcut
@@ -624,13 +630,34 @@ extension MacVMEngine {
             linuxBins: ["microsoft-edge", "microsoft-edge-stable"]),
     ]
 
-    /// Launch a well-known browser in the guest's GUI session, then return a screenshot once its window
-    /// has had a moment to appear. `requested` is a short name (chrome/firefox/safari/edge); empty
-    /// falls back to the guest's stock browser (Safari on macOS, Firefox on the Linux base). An
-    /// unrecognized name — or one not available on this guest — comes back as actionable text so the
-    /// agent can retry with a supported option.
+    /// Normalize an agent-supplied starting URL into something a browser will actually load. Returns
+    /// nil for empty/whitespace input (open the browser at its own start page). A string that already
+    /// carries a scheme is passed through as written; a scheme-less one gets `http://` when it points at
+    /// the loopback host (a dev server on the guest, which almost never speaks TLS) and `https://`
+    /// otherwise, so the agent can pass `localhost:3000` or `example.com` and get what it meant.
+    static func normalizedBrowserURL(_ raw: String?) -> String? {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Any explicit scheme — https:, file:, about:blank, data:, chrome://… — is the agent's call.
+        if trimmed.contains("://") || trimmed.hasPrefix("about:") || trimmed.hasPrefix("data:") {
+            return trimmed
+        }
+        let authority = trimmed.split(separator: "/", maxSplits: 1).first.map(String.init) ?? trimmed
+        let host = (authority.split(separator: ":").first.map(String.init) ?? authority).lowercased()
+        let loopback = ["localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"]
+        return (loopback.contains(host) ? "http://" : "https://") + trimmed
+    }
+
+    /// Launch a well-known browser in the guest's GUI session — optionally straight to a starting `url`
+    /// — then return a screenshot once its window has had a moment to appear. `requested` is a short
+    /// name (chrome/firefox/safari/edge); empty falls back to the guest's stock browser (Safari on
+    /// macOS, Firefox on the Linux base). `url` is normalized by ``normalizedBrowserURL(_:)`` and handed
+    /// to the browser as its first document, so the agent lands on the page instead of having to drive
+    /// the address bar; omitting it opens the browser's own start page. An unrecognized name — or one
+    /// not available on this guest — comes back as actionable text so the agent can retry with a
+    /// supported option.
     func performOpenBrowser(
-        name: String, requested: String?, durationMs: Int?
+        name: String, requested: String?, url: String? = nil, durationMs: Int?
     ) async -> (imageBase64: String?, summary: String) {
         let isLinux = live[name]?.os == .linux
         let raw = (requested ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -639,6 +666,7 @@ extension MacVMEngine {
             let options = Self.knownBrowsers.map(\.key).joined(separator: ", ")
             return (nil, "Unknown browser '\(key)'. Supported: \(options).")
         }
+        let startURL = Self.normalizedBrowserURL(url)
         let command: String
         if isLinux {
             guard !browser.linuxBins.isEmpty else {
@@ -648,9 +676,9 @@ extension MacVMEngine {
                         + "Use open_browser with \"firefox\", or install another browser first."
                 )
             }
-            command = Self.linuxLaunchBinaryCommand(candidates: browser.linuxBins)
+            command = Self.linuxLaunchBinaryCommand(candidates: browser.linuxBins, url: startURL)
         } else {
-            command = Self.launchAppCommand(browser.macApp)
+            command = Self.launchAppCommand(browser.macApp, url: startURL)
         }
         _ = try? await run(name: name, command: command, workdir: nil)
         // A browser cold-starts slower than the screen-affecting HID actions, so wait before capturing
@@ -664,26 +692,28 @@ extension MacVMEngine {
             scrollDirection: nil, scrollAmount: nil, durationMs: nil)
         return (
             shot?.imageBase64,
-            "Opened \(browser.key); here's the screen now. (It may still be loading — `wait` then "
-                + "`screenshot` if the window isn't up yet.)"
+            "Opened \(browser.key)\(startURL.map { " at \($0)" } ?? ""); here's the screen now. (It may "
+                + "still be loading — `wait` then `screenshot` if the window isn't up yet.)"
         )
     }
 
-    /// Launch the first available GUI binary from `candidates` in the Linux VM's desktop session. The
+    /// Launch the first available GUI binary from `candidates` in the Linux VM's desktop session,
+    /// optionally passing `url` as its argument (every browser here takes a starting URL that way). The
     /// exec agent runs as root, but the GNOME/Mutter Wayland desktop belongs to the autologin
     /// `nucleic` user, so drop to that account with its session runtime dir + Wayland/X/D-Bus env and
     /// detach (`setsid`, backgrounded) so the launcher returns immediately. Emits `no browser found`
     /// on stderr and a non-zero exit when nothing matches.
-    static func linuxLaunchBinaryCommand(candidates: [String]) -> String {
+    static func linuxLaunchBinaryCommand(candidates: [String], url: String? = nil) -> String {
         let user = shQuote(linuxDesktopUser)
         let picks = candidates.map { shQuote($0) }.joined(separator: " ")
+        let arg = (url.map { $0.isEmpty ? "" : " \(shQuote($0))" }) ?? ""
         return "for b in \(picks); do "
             + "if command -v \"$b\" >/dev/null 2>&1; then "
             + "uid=$(id -u \(user)); "
             + "setsid runuser -u \(user) -- env "
             + "XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 "
             + "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus "
-            + "\"$b\" >/dev/null 2>&1 & exit 0; fi; done; "
+            + "\"$b\"\(arg) >/dev/null 2>&1 & exit 0; fi; done; "
             + "echo 'no browser found' >&2; exit 1"
     }
 

@@ -2283,7 +2283,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 manager: manager, name: name)
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
-                ref: call.ref, value: call.value,
+                ref: call.ref, value: call.value, url: call.url,
                 scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)
@@ -2346,7 +2346,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 do {
                     let (image, summary) = try await manager.performComputerAction(
                         name: name, action: step.action, x: step.x, y: step.y, text: step.text,
-                        ref: step.ref, value: step.value,
+                        ref: step.ref, value: step.value, url: step.url,
                         scrollDirection: step.scrollDirection, scrollAmount: step.scrollAmount,
                         durationMs: step.durationMs)
                     raw.append((index, step.action, summary, image, false))
@@ -2686,7 +2686,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 manager: manager, name: name)
             let (image, summary) = try await manager.performComputerAction(
                 name: name, action: call.action, x: call.x, y: call.y, text: call.text,
-                ref: call.ref, value: call.value,
+                ref: call.ref, value: call.value, url: call.url,
                 scrollDirection: call.scrollDirection, scrollAmount: call.scrollAmount,
                 durationMs: call.durationMs)
             return .ok(text: summary, imageBase64: image)

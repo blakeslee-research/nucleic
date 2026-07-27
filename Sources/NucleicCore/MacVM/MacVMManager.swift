@@ -216,11 +216,11 @@ public actor MacVMManager {
 
     /// Perform one computer-use action (screenshot / click / type / ax_dump / ax_press / …) in the
     /// named VM and return the post-action screenshot (base64 JPEG) + a summary (the
-    /// `mac_vm_computer` tool path). `ref`/`value` feed the AX-semantic actions (native agent).
-    /// No lifecycle effect.
+    /// `mac_vm_computer` tool path). `ref`/`value` feed the AX-semantic actions (native agent); `url` is
+    /// the optional starting page for `open_browser`. No lifecycle effect.
     public func performComputerAction(
         name: String, action: String, x: Int?, y: Int?, text: String?,
-        ref: String? = nil, value: String? = nil,
+        ref: String? = nil, value: String? = nil, url: String? = nil,
         scrollDirection: String?, scrollAmount: Int?, durationMs: Int?
     ) async throws -> (imageBase64: String?, summary: String) {
         // A computer-use action drives the screen directly, so suppress the background overlay while one
@@ -234,7 +234,7 @@ public actor MacVMManager {
             lastComputerActiveAt[name] = Date()
         }
         return try await engine.performComputerAction(
-            name: name, action: action, x: x, y: y, text: text, ref: ref, value: value,
+            name: name, action: action, x: x, y: y, text: text, ref: ref, value: value, url: url,
             scrollDirection: scrollDirection, scrollAmount: scrollAmount, durationMs: durationMs)
     }
 

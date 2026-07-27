@@ -201,8 +201,13 @@ public enum SandboxToolDisplay {
             return arg("text").map { "\(verb) “\(clip(singleLine($0)))”" } ?? verb
         case "key":
             return arg("text").map { "\(verb) \(clip($0))" } ?? verb
-        case "launch_app", "open_browser":
+        case "launch_app":
             return arg("text").map { "\(verb) \(clip($0))" } ?? verb
+        // The starting page is the informative half of an `open_browser` with a `url` — "open chrome"
+        // says far less than the address it lands on.
+        case "open_browser":
+            let target = arg("url") ?? arg("text")
+            return target.map { "\(verb) \(clip($0))" } ?? verb
         case "scroll":
             let direction = arg("scroll_direction")
             let amount = step["scroll_amount"]?.intValue.map { String($0) }
