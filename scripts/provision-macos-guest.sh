@@ -756,16 +756,23 @@ fi
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # ── Phase 7⅞: FULL Xcode first-launch + Metal toolchain (bake into the base, not per-run) ───────────
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
-# If the operator baked a FULL Xcode into the base (staged as an "Included app" in Phase 7½, or dropped
-# in by a common package), finish its one-time setup HERE so every disposable session clone is born
+# Every base gets a FULL Xcode: the host's own /Applications/Xcode[-beta].app is staged automatically
+# alongside the operator's "Included apps" (MacVMEngine+Provision.swift → `addingHostXcode`) and lands
+# in Phase 7½. This phase finishes its one-time setup so every disposable session clone is born
 # build-ready. Without this, the first agent turn that builds a full-Xcode / Metal target pays for the
 # first-launch component install AND the Metal toolchain download itself — on EVERY clone, since clones
 # are thrown away. That's the "Xcode[-beta] needs its first-launch component install, then retry the
 # Metal toolchain download" churn this phase eliminates.
 #
+# It is also the ONLY way this guest can have a `metal` compiler at all. The Command Line Tools ship no
+# `xcodebuild`, so `-downloadComponent MetalToolchain` — Apple's only supported Metal installer — is
+# unreachable without a full Xcode; and even with the toolchain asset installed, `xcrun` refuses to
+# resolve `metal` unless a full Xcode is the selected developer dir. Hence the verification at the end:
+# a base that can't compile a shader should say so HERE, not inside some agent's build an hour later.
+#
 # Runs AFTER Phase 7½/7¾ (that's when Xcode.app lands) and is fully guarded + idempotent: no full Xcode
-# in /Applications ⇒ skip silently (CLT-only bases are unaffected). `run_timeout` bounds each step so a
-# wedged download can't stall the base build; failures never abort provisioning.
+# in /Applications ⇒ warn and skip (the base stays usable, just Metal-less). `run_timeout` bounds each
+# step so a wedged download can't stall the base build; failures never abort provisioning.
 echo "▸ [7⅞/8] Finalizing full Xcode (first-launch components + Metal toolchain), if present …"
 # Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
 # (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
@@ -776,7 +783,12 @@ for cand in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/X
 done
 
 if [ -z "$XCODE_APP" ]; then
-  echo "  (no full Xcode in /Applications — skipping; the CLT-only base is unaffected.)"
+  # The host had no /Applications/Xcode[-beta].app to stage (or the copy failed). Everything else in
+  # this base still works — but nothing in it can compile a `.metal` file, so say so plainly rather
+  # than letting an agent discover it mid-build.
+  echo "  ⚠ no full Xcode in /Applications — this base has NO 'metal' compiler." >&2
+  echo "    (Install Xcode on the HOST, in /Applications, and rebuild the base image; the Command" >&2
+  echo "     Line Tools alone can neither install nor resolve the Metal toolchain.)" >&2
 else
   XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
   echo "  ▸ Using $XCODE_APP"
@@ -811,6 +823,24 @@ else
     else
       echo "    ⚠ Metal toolchain download failed/timed out — the first agent build may re-attempt it." >&2
     fi
+  fi
+  # VERIFY, don't assume. `-downloadComponent` can exit 0 while `metal` still isn't usable, and the
+  # failure would otherwise surface an hour later inside an agent's build. Resolve the tool the way a
+  # build system does (`xcrun`) and actually compile a trivial kernel — that's the only proof the
+  # toolchain is really installed and matched to this Xcode.
+  METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+  if [ -z "$METAL_BIN" ]; then
+    echo "    ✗ 'metal' is STILL unresolvable via xcrun — this base cannot compile shaders." >&2
+  else
+    METAL_PROBE="$(mktemp -d)"
+    printf '#include <metal_stdlib>\nkernel void nucleic_probe() {}\n' > "$METAL_PROBE/probe.metal"
+    if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx metal \
+         -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air" 2>/dev/null; then
+      echo "    ✓ metal verified — $METAL_BIN compiled a probe kernel."
+    else
+      echo "    ✗ 'metal' resolves ($METAL_BIN) but failed to compile a trivial kernel." >&2
+    fi
+    rm -rf "$METAL_PROBE"
   fi
 fi
 

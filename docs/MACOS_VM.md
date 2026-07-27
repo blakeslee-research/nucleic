@@ -462,7 +462,8 @@ advertised (and pre-allowed) whenever the session can use the macOS VM at all, i
 
 ### 9.1 Baking in apps & common packages
 
-Every base unconditionally gets the Homebrew dev toolchain (`provision-macos-guest.sh` §4) and **Chrome
+Every base unconditionally gets the Homebrew dev toolchain (`provision-macos-guest.sh` §4), the host's
+**full Xcode**, and **Chrome
 for Testing** (§7⅝) — the latter is what the `chrome` browser target resolves to for computer-use
 (`knownBrowsers`, §12). Chrome for Testing rather than stock Chrome because it is a *pinned* build with
 auto-update stripped out, so a disposable clone can't have Chrome updating (or nagging) under an agent
@@ -476,9 +477,10 @@ Settings → "macOS virtual machines":
   stages each into the provisioning share's `user-apps/` and the provisioner copies them into the
   guest's `/Applications` (`provision-macos-guest.sh` §7½).
 - **Common packages** (`selectedPackages`) — curated, well-known *optional* tools the guest fetches and
-  installs itself (`MacVMPackage.catalog`). Currently only **Xcode**, a grayed-out placeholder — a
-  macOS 27 guest needs an Apple-ID-gated Xcode *beta* that can't be fetched unattended, so it's
-  scaffolding for a future automatable path. `MacVMPackage.installShell(forIDs:)` is the single source
+  installs itself (`MacVMPackage.catalog`). Currently only **Xcode**, and it's grayed out because
+  Xcode is no longer optional: Apple gates its download behind an Apple ID, so the base build copies
+  the *host's* `/Applications/Xcode[-beta].app` in instead (see "Xcode and the Metal compiler" below).
+  `MacVMPackage.installShell(forIDs:)` is the single source
   of truth for the guest-side install shell: the engine writes it into the share as
   `install-packages.sh`, which the provisioner runs (`provision-macos-guest.sh` §7¾). With no
   installable entry in the catalog today that composer returns `nil`, so the step is skipped.
@@ -498,6 +500,30 @@ stages the **union** of the live Settings selection and the carried set. So an a
 old base survives the update automatically even if it's since been dropped from the "Included apps" list
 (e.g. its source bundle moved, so `bundledAppPaths` filtered it out). Best-effort: a carried app whose
 source `.app` no longer exists on the host is skipped, exactly as at first install.
+
+### 9.2 Xcode and the Metal compiler
+
+Every base bakes in the **host's own full Xcode**. `MacVMEngine.preferredHostXcode()` picks
+`/Applications/Xcode.app`, else `Xcode-beta.app` (identified by the `xcodebuild` inside it), and
+`addingHostXcode` appends it to the staged "Included apps" — unless the operator already staged an
+`Xcode*.app` of their own, who wins. It is deliberately **not** recorded in `installedAppPaths`: it's
+re-derived from the host on every build rather than an operator choice to carry forward.
+
+This is what gives a guest a `metal` compiler, and there is no alternative:
+
+- The Command Line Tools ship **no `xcodebuild` at all** (`/Library/Developer/CommandLineTools/usr/bin/`
+  has none), so `xcodebuild -downloadComponent MetalToolchain` — Apple's only supported Metal installer
+  since Xcode 16 — is unreachable in a CLT-only guest.
+- Even where the toolchain asset *is* installed, `DEVELOPER_DIR=…/CommandLineTools xcrun -f metal`
+  answers *"unable to find utility metal"*. The compiler resolves only when a full Xcode is the
+  selected developer dir, so removing Xcode after the download would take `metal` with it.
+
+`provision-macos-guest.sh` §7⅞ then finishes the job once per *base* rather than once per clone:
+`xcode-select` onto it, `-license accept`, `-runFirstLaunch`, `-downloadComponent MetalToolchain`
+(falling back to `-downloadPlatform macOS`), and finally a **verification** — resolve `metal` through
+`xcrun` and compile a probe kernel, because `-downloadComponent` can exit 0 with an unusable toolchain.
+A host with no Xcode in `/Applications` still yields a working base; §7⅞ warns that it has no `metal`.
+Budget roughly **6 GB** of base disk for this (Xcode ≈ 3.6 GB, the Metal toolchain asset ≈ 2.5 GB).
 
 ---
 

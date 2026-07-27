@@ -427,6 +427,36 @@ import UniformTypeIdentifiers
                 == ["/one/Foo.app", "/three/Bar.app"])
     }
 
+    @Test func preferredHostXcodePicksStableOverBetaAndNeedsXcodebuild() {
+        // A full Xcode is identified by the `xcodebuild` the Command Line Tools don't ship — that
+        // binary is the only supported Metal-toolchain installer, so a candidate without it is useless.
+        let has: (String) -> Bool = { path in
+            path.hasPrefix("/Applications/Xcode.app") || path.hasPrefix("/Applications/Xcode-beta.app")
+        }
+        #expect(MacVMEngine.preferredHostXcode(exists: has) == "/Applications/Xcode.app")
+        // Only the beta installed → the beta; stable is preferred only when it's really there.
+        #expect(
+            MacVMEngine.preferredHostXcode(exists: { $0.hasPrefix("/Applications/Xcode-beta.app") })
+                == "/Applications/Xcode-beta.app")
+        // A bare bundle with no xcodebuild (a CLT-only host, or a stub) is not a full Xcode.
+        #expect(MacVMEngine.preferredHostXcode(exists: { _ in false }) == nil)
+    }
+
+    @Test func addingHostXcodeAppendsUnlessTheOperatorStagedTheirOwn() {
+        // The host Xcode rides along with the operator's picks so every clone can compile Metal.
+        #expect(
+            MacVMEngine.addingHostXcode(["/Applications/Foo.app"], hostXcode: "/Applications/Xcode.app")
+                == ["/Applications/Foo.app", "/Applications/Xcode.app"])
+        // An operator-staged Xcode wins — never two Xcodes in one /Applications.
+        #expect(
+            MacVMEngine.addingHostXcode(
+                ["/Volumes/x/Xcode-beta.app"], hostXcode: "/Applications/Xcode.app")
+                == ["/Volumes/x/Xcode-beta.app"])
+        // No host Xcode ⇒ the staged set is untouched (the base builds, just without `metal`).
+        #expect(MacVMEngine.addingHostXcode(["/Applications/Foo.app"], hostXcode: nil)
+            == ["/Applications/Foo.app"])
+    }
+
     @Test func pendingBaseCarryPersistsSetAndClears() async throws {
         let suite = UserDefaults(suiteName: "macvm-carry-\(UUID().uuidString)")!
         await ContainerServiceSettings.withDefaults(suite) {
@@ -1409,6 +1439,23 @@ import UniformTypeIdentifiers
 
         #expect(includedAppsInstalled.upperBound < metalDownloaded.lowerBound)
         #expect(commonPackagesInstalled.upperBound < metalDownloaded.lowerBound)
+    }
+
+    @Test func macOSGuestProvisionerVerifiesMetalByCompilingAProbe() throws {
+        // "Downloaded" isn't "installed": `-downloadComponent` can exit 0 with an unusable toolchain,
+        // so the provisioner must resolve `metal` through xcrun and actually compile something — after
+        // the download, or it would be proving the wrong thing.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        let metalDownloaded = try #require(
+            script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
+        let probeCompiled = try #require(script.range(of: "probe.metal", options: .backwards))
+        #expect(metalDownloaded.upperBound < probeCompiled.lowerBound)
+        #expect(script.contains("--find metal"))
     }
 
     @Test func randomPasswordIsHexAndLongEnough() {
@@ -2552,7 +2599,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 10)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 11)
     }
 
     /// Clone-time admission duplicates the recipe-v8 publication invariant: neither an agentless

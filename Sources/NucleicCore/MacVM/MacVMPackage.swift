@@ -57,16 +57,18 @@ extension MacVMPackage {
     /// code alone can't report this).
     static let okMarker = "__NUCLEIC_PKG_OK__"
 
-    /// Full **Xcode** + iOS simulators. **Placeholder for now** (`available: false`): a macOS 27 guest
-    /// requires an Xcode *beta*, whose download is Apple-ID-gated and so can't be fetched unattended.
-    /// Shown disabled until a supported, automatable path exists — the scaffolding is here so wiring it
-    /// up later is a one-line flip plus an install script.
+    /// Full **Xcode** + iOS simulators. Not a *package* — nothing to opt into and nothing to download:
+    /// Xcode's own download is Apple-ID-gated, so instead the base build copies the HOST's
+    /// `/Applications/Xcode[-beta].app` into every base automatically (`MacVMEngine.addingHostXcode`),
+    /// which is also what gives the guest a `metal` compiler. Kept in the catalog, disabled, so the
+    /// Settings list explains where Xcode comes from rather than leaving its absence a mystery.
     public static let xcode = MacVMPackage(
         id: "xcode",
         name: "Xcode",
-        summary: "Full Xcode with the iOS simulators.",
+        summary: "Full Xcode with the iOS simulators and the Metal toolchain.",
         available: false,
-        unavailableNote: "Coming soon — macOS 27 guests currently require an Apple-ID-gated Xcode beta.",
+        unavailableNote:
+            "Installed automatically — the base image copies the Mac's own Xcode from /Applications.",
         installScript: nil)
 
     /// Build the combined guest-side shell that installs every **installable** package whose id is in

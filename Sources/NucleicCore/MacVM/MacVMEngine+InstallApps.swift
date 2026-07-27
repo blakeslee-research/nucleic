@@ -50,6 +50,35 @@ extension MacVMEngine {
         return out
     }
 
+    /// Where a FULL Xcode lives on the host, most-preferred first. Stable before beta: both build a
+    /// macOS-27 guest fine, and the stable one is the less surprising thing to bake in.
+    static let hostXcodeSearchPaths = ["/Applications/Xcode.app", "/Applications/Xcode-beta.app"]
+
+    /// The first path in `candidates` that is a real full Xcode — i.e. carries an `xcodebuild`, which
+    /// the Command Line Tools do **not** ship at all. That binary is the whole point: it's the only
+    /// supported installer for the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`),
+    /// and the Metal compiler only resolves through `xcrun` when a full Xcode is the selected developer
+    /// dir — so a CLT-only guest can neither install nor use `metal`.
+    static func preferredHostXcode(
+        _ candidates: [String] = hostXcodeSearchPaths,
+        exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> String? {
+        candidates.first { exists("\($0)/Contents/Developer/usr/bin/xcodebuild") }
+    }
+
+    /// Append the host's full Xcode to the `.app` bundles being baked into the base, so every session
+    /// clone is born able to compile Metal (see ``preferredHostXcode(_:exists:)`` and the provisioner's
+    /// Phase 7⅞). No host Xcode ⇒ unchanged, and an operator who already staged an `Xcode*.app` of
+    /// their own wins — we never stage a second Xcode alongside theirs.
+    static func addingHostXcode(_ staged: [String], hostXcode: String?) -> [String] {
+        guard let hostXcode else { return staged }
+        let alreadyStaged = staged.contains { path in
+            let leaf = URL(fileURLWithPath: path).lastPathComponent
+            return leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app")
+        }
+        return alreadyStaged ? staged : staged + [hostXcode]
+    }
+
     /// Fold app host paths just injected into `bundle` at runtime (``installAppsIntoBase``) into its
     /// recorded ``MacVMBaseStatus/installedAppPaths``, so a later from-scratch rebuild that replaces
     /// this base carries them forward. Union preserves the existing order; new paths append.

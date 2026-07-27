@@ -780,10 +780,18 @@ extension MacVMEngine {
         // deduped by leaf name so a carried path and a settings path for the same app don't double-stage.
         let userApps = Self.dedupedByLeaf(
             Self.existingAppBundles(Self.orderedUnion(MacVMSettings.bundledAppPaths, carryAppPaths)))
-        if !userApps.isEmpty {
+        // Bake the host's FULL Xcode in too, unasked — it is the ONLY way a guest can have a `metal`
+        // compiler. The Command Line Tools ship no `xcodebuild` (so `-downloadComponent MetalToolchain`,
+        // the only supported Metal installer, is unreachable) and `xcrun` can't resolve `metal` unless a
+        // full Xcode is the selected developer dir, so a CLT-only clone simply cannot build a shader.
+        // Not recorded in `installedAppPaths`: this is re-derived from the host on every build rather
+        // than an operator choice to carry forward, so a host that later loses Xcode honestly yields a
+        // base without one. No host Xcode ⇒ nothing added, and the provisioner skips Phase 7⅞ loudly.
+        let stagedApps = Self.addingHostXcode(userApps, hostXcode: Self.preferredHostXcode())
+        if !stagedApps.isEmpty {
             let userAppsDir = stageDir.appendingPathComponent("user-apps", isDirectory: true)
             try? fm.createDirectory(at: userAppsDir, withIntermediateDirectories: true)
-            for path in userApps {
+            for path in stagedApps {
                 let src = URL(fileURLWithPath: path)
                 try? fm.copyItem(
                     at: src, to: userAppsDir.appendingPathComponent(src.lastPathComponent))
