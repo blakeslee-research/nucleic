@@ -139,6 +139,22 @@ public actor ContainerEngine {
     var live: [String: LiveContainer] = [:]
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.
     var lastSpec: [String: ContainerSpec] = [:]
+    /// Cold starts currently in flight, keyed by container name. A start is a long, suspension-rich
+    /// operation (image pull, unpack, rootfs clone, VM boot) and `live[name]` is only published at
+    /// the very end — so without this, two turns racing to start the SAME container (the norm for a
+    /// shared control container: every session's turn calls `ensureRunning`) each run the whole
+    /// create path. The loser then failed on the rootfs clone with "an item with the same name
+    /// already exists" (NSFileWriteFileExistsError), and even when it didn't, the two starts fought
+    /// over one interface allocation and one `live` slot — leaking a VM the engine could no longer
+    /// stop. Second and later callers join the first start's task instead.
+    private var starting: [String: Task<(name: String, hostGateway: String), Error>] = [:]
+    /// True while any cold start is in flight — the disk GC uses it to leave in-progress clone
+    /// staging files alone.
+    var isStarting: Bool { !starting.isEmpty }
+    /// Image pull+unpacks currently in flight, keyed by image ref — the same coalescing one level
+    /// down, for the case ``starting`` can't cover: two *differently named* containers coming up
+    /// cold on the same image would otherwise each download and unpack it into the one shared cache.
+    var pulling: [String: Task<URL, Error>] = [:]
 
     /// Held while at least one VM is live, to keep the host app from being App-Napped, automatically
     /// terminated, or suddenly killed while a container is running. The packaged app opts into
@@ -510,6 +526,9 @@ public actor ContainerEngine {
     /// container's view of the Mac, for routing the approval MCP server). Idempotent: a container
     /// already live in the registry is returned as-is; otherwise it is created from a clone of the
     /// cached provisioned rootfs, started, and (when freshly cloned) seeded.
+    ///
+    /// Concurrency: the cold-start path is coalesced per name (see ``starting``) — callers racing to
+    /// start the same container all await the one start rather than each running the create path.
     public func ensureRunning(_ spec: ContainerSpec) async throws
         -> (name: String, hostGateway: String)
     {
@@ -517,7 +536,26 @@ public actor ContainerEngine {
         if let existing = live[spec.name] {
             return (spec.name, existing.gateway)
         }
+        // Join an already-running start for this name instead of racing it. A failed start is not
+        // cached: the joiner sees the same error, and the next `ensureRunning` starts fresh.
+        if let inFlight = starting[spec.name] {
+            return try await inFlight.value
+        }
+        // The task clears its own slot as it finishes (rather than the caller doing it on return),
+        // so a caller that's cancelled mid-join can't drop the entry while the start is still
+        // running — which would let the next caller kick off a second, racing start.
+        let task = Task<(name: String, hostGateway: String), Error> {
+            defer { starting[spec.name] = nil }
+            return try await performStart(spec)
+        }
+        starting[spec.name] = task
+        return try await task.value
+    }
 
+    /// The actual cold-start path — only ever entered once per name at a time, via ``ensureRunning``.
+    private func performStart(_ spec: ContainerSpec) async throws
+        -> (name: String, hostGateway: String)
+    {
         let vmm = try await sharedVMM()
         let (rootfs, freshlyCloned, needsSeed) = try await instanceRootfs(for: spec)
         let (iface, gateway) = try makeInterface(for: spec.name)

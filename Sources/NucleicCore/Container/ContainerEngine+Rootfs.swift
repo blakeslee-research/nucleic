@@ -93,15 +93,32 @@ extension ContainerEngine {
     {
         try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
         let instanceURL = instanceRootfsURL(for: spec.name)
-        if FileManager.default.fileExists(atPath: instanceURL.path) {
+        func reuse() -> (Containerization.Mount, Bool, Bool) {
             let staleSeed = recordedSeedRecipe(for: spec.name) != Self.seedRecipe
             return (
                 Containerization.Mount.block(format: "ext4", source: instanceURL.path, destination: "/"),
                 false, staleSeed)
         }
+        if FileManager.default.fileExists(atPath: instanceURL.path) { return reuse() }
         let cacheURL = try await ensureCachedRootfs(imageRef: spec.image)
+        // Re-check after the pull: `ensureCachedRootfs` suspends for as long as a download takes
+        // (minutes on a first run or an image update's re-pull), so the clone must not assume the
+        // destination is still absent — a clone that appeared meanwhile is reused, not collided with.
+        if FileManager.default.fileExists(atPath: instanceURL.path) { return reuse() }
         let base = Containerization.Mount.block(format: "ext4", source: cacheURL.path, destination: "/")
-        let cloned = try base.clone(to: instanceURL.path)
+        // Copy to a temp sibling and publish with a rename, so a copy interrupted midway (app quit,
+        // disk full) leaves no truncated `.ext4` behind for the next launch to reuse as a good clone.
+        let tmpURL = instancesDir.appendingPathComponent(".clone-\(UUID().uuidString).partial")
+        try? FileManager.default.removeItem(at: tmpURL)
+        do {
+            _ = try base.clone(to: tmpURL.path)
+            try FileManager.default.moveItem(at: tmpURL, to: instanceURL)
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw error
+        }
+        let cloned = Containerization.Mount.block(
+            format: "ext4", source: instanceURL.path, destination: "/")
         return (cloned, true, true)
     }
 
@@ -111,7 +128,22 @@ extension ContainerEngine {
     /// image — the default `nucleic-sandbox` (built in CI, pushed to a registry) and any custom
     /// bring-your-own ref alike — is simply pulled and unpacked. There is no on-device provisioning:
     /// the toolchain + Claude Code live in the published image, so users need no build tools.
+    ///
+    /// Coalesced per ref (see ``pulling``): concurrent cold starts on the same image share one
+    /// pull+unpack rather than each downloading it into the same cache file.
     private func ensureCachedRootfs(imageRef: String) async throws -> URL {
+        if let inFlight = pulling[imageRef] { return try await inFlight.value }
+        // Slot cleared by the task itself, so a cancelled joiner can't free it mid-pull. See the
+        // same shape in `ensureRunning`.
+        let task = Task<URL, Error> {
+            defer { pulling[imageRef] = nil }
+            return try await pullAndUnpackRootfs(imageRef: imageRef)
+        }
+        pulling[imageRef] = task
+        return try await task.value
+    }
+
+    private func pullAndUnpackRootfs(imageRef: String) async throws -> URL {
         let cacheURL = rootfsCacheURL(for: imageRef)
         if FileManager.default.fileExists(atPath: cacheURL.path) {
             // Auto-update on request: with the setting on, a freshly-requested sandbox picks up a
@@ -236,13 +268,31 @@ extension ContainerEngine {
         if let clones = try? FileManager.default.contentsOfDirectory(
             at: instancesDir, includingPropertiesForKeys: nil)
         {
-            for clone in clones where clone.pathExtension == "ext4" {
+            for clone in clones {
+                // A `.clone-…partial` is a copy that never got renamed into place (the app quit
+                // mid-clone) — garbage, unless a start is in flight right now and it's that copy.
+                if clone.lastPathComponent.hasPrefix(".clone-") {
+                    guard !isStarting else { continue }
+                    try? FileManager.default.removeItem(at: clone)
+                    continue
+                }
+                guard clone.pathExtension == "ext4" else { continue }
                 let name = clone.deletingPathExtension().lastPathComponent
                 guard ContainerManager.ownsContainer(named: name) else { continue }  // not our channel
                 if !keepNames.contains(name) {
                     try? FileManager.default.removeItem(at: clone)
                     try? FileManager.default.removeItem(at: instanceSeedRecipeURL(for: name))
                 }
+            }
+        }
+        // Same for an interrupted image pull's temp file, which no prefix/family check below matches
+        // — skipped entirely while a pull is in flight, since one of them would be its staging file.
+        if pulling.isEmpty,
+            let staged = try? FileManager.default.contentsOfDirectory(
+                at: rootfsDir, includingPropertiesForKeys: nil)
+        {
+            for file in staged where file.lastPathComponent.hasPrefix(".pull-") {
+                try? FileManager.default.removeItem(at: file)
             }
         }
         await pruneObsoleteRootfs()
