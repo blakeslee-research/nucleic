@@ -200,19 +200,6 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
             }
         }
 
-        public var systemImage: String {
-            switch self {
-            case .exec: "terminal"
-            case .cd: "folder"
-            case .export: "equal.square"
-            case .redirect: "doc.text"
-            case .cmdsub: "curlybraces"
-            case .pipe: "arrow.right.circle"
-            case .fallback: "exclamationmark.triangle"
-            case .dropped: "exclamationmark.octagon"
-            }
-        }
-
         /// Whether nash intercepted actual bytes for this kind — the kinds whose rows carry a
         /// payload worth opening.
         public var carriesPayload: Bool { group == .dataFlow }

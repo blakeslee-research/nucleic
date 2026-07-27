@@ -109,23 +109,15 @@ struct NashViewerPanel: View {
 
     // MARK: - Controls
 
+    /// One row, not two: the search field flexes into whatever the menus leave, which is the same
+    /// space a second row would have cost the list.
     private func controls(_ tallies: Tallies, total: Int, visible: [NashEvent]) -> some View {
-        VStack(spacing: 5) {
-            HStack(spacing: 8) {
-                emitterMenu(tallies, total: total)
-                kindMenu(tallies, total: total)
-                Spacer(minLength: 0)
-                Button { follow.toggle() } label: {
-                    Image(systemName: follow ? "pause.circle" : "play.circle").font(.system(size: 11))
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(follow ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.accent))
-                .help(follow ? "Pause auto-scroll" : "Follow new emissions")
-                overflowMenu(visible)
-            }
+        HStack(spacing: 6) {
+            emitterMenu(tallies, total: total)
+            kindMenu(tallies, total: total)
             HStack(spacing: 4) {
                 Image(systemName: "magnifyingglass").font(.system(size: 9)).foregroundStyle(.tertiary)
-                TextField("Search commands, paths, payloads", text: $query)
+                TextField("Search", text: $query)
                     .textFieldStyle(.plain)
                     .font(.caption)
                 if !query.isEmpty {
@@ -136,13 +128,20 @@ struct NashViewerPanel: View {
                     .foregroundStyle(.tertiary)
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
             .background(AppTheme.surface, in: .rect(cornerRadius: 5))
             .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            Button { follow.toggle() } label: {
+                Image(systemName: follow ? "pause.circle" : "play.circle").font(.system(size: 11))
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(follow ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.accent))
+            .help(follow ? "Pause auto-scroll" : "Follow new emissions")
+            overflowMenu(visible)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
     }
 
     /// Which environment's nash emitted the row. Only offered when the session has more than one —
@@ -285,6 +284,7 @@ struct NashViewerPanel: View {
                         NashEventRow(
                             event: event,
                             pipeStages: stages(for: event),
+                            worktreeRoot: session?.worktreePath,
                             showsEnvironment: environments.count > 1 && environmentFilter == nil,
                             isExpanded: expanded.contains(event.id),
                             toggle: { toggle(event) })
