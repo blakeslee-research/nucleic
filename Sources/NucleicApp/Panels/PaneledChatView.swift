@@ -1,7 +1,6 @@
 import AppKit
 import NucleicCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Wraps the chat (`SessionDetailView`) in a paneling system: the chat is always
 /// centered, with an optional left column, right column, and a row below it. Panels
@@ -29,11 +28,16 @@ struct PaneledChatView: View {
     @State private var layoutNameDraft = ""
     @State private var managingLayouts = false
 
-    /// The in-flight drag, shared with every pane header and drop target below.
+    /// The in-flight drag, shared with every pane header and region below.
     @State private var drag = PanelDragState()
-    /// Measured size of each region's stack, so a drop location can be turned into an
-    /// insertion index (and the insertion bar placed at it) without per-pane geometry.
-    @State private var stackSizes: [PanelSlot: CGSize] = [:]
+    /// Each region's frame in the paneling root's coordinate space. This is what a drag
+    /// is hit-tested against: the drag is a plain gesture (see `PanelDragState`), so the
+    /// regions do no hit-testing of their own — the root resolves the cursor to a slot
+    /// and an index itself.
+    @State private var regionFrames: [PanelSlot: CGRect] = [:]
+    /// The whole paneling area, for the edge bands that let a pane be dropped into a
+    /// region that is currently empty (and therefore only a hairline wide).
+    @State private var rootSize: CGSize = .zero
 
     /// Thickness of an empty region's drop rail, and of a resize handle.
     private let railThickness: CGFloat = 12
@@ -110,15 +114,22 @@ struct PaneledChatView: View {
 
     var body: some View {
         GeometryReader { geo in
-            HStack(spacing: 0) {
-                leftRegion(container: geo.size)
-                centerStack(container: geo.size)
-                rightRegion(container: geo.size)
+            ZStack(alignment: .topLeading) {
+                HStack(spacing: 0) {
+                    leftRegion(container: geo.size)
+                    centerStack(container: geo.size)
+                    rightRegion(container: geo.size)
+                }
+                // Keyed on the arrangement alone, so adding, closing, reordering and
+                // re-slotting a pane all spring — while a divider drag, which changes only
+                // the region sizes, keeps tracking the cursor frame-for-frame.
+                .animation(PanelMotion.layout(reduceMotion), value: layout.arrangement)
+                dragPreview
             }
-            // Keyed on the arrangement alone, so adding, closing, reordering and
-            // re-slotting a pane all spring — while a divider drag, which changes only
-            // the region sizes, keeps tracking the cursor frame-for-frame.
-            .animation(PanelMotion.layout(reduceMotion), value: layout.arrangement)
+            // The one space a panel drag is measured in: the gesture on a pane header, the
+            // region frames it is tested against, and the floating preview all use it.
+            .coordinateSpace(.named(PanelDragState.rootSpace))
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { rootSize = $0 }
         }
         .environment(drag)
         .toolbar { ToolbarItem { panelsMenu } }
@@ -213,15 +224,8 @@ struct PaneledChatView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(DetailSurface(layer: .inner))
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { stackSizes[slot] = $0 }
-        .overlay { insertionBar(slot, axis: axis, count: items.count) }
-        .onDrop(
-            of: [.nucleicPanel],
-            delegate: PanelStackDrop(
-                slot: slot, axis: axis, count: items.count,
-                extent: extent(stackSizes[slot] ?? .zero, along: axis),
-                state: drag,
-                apply: { payload, index in panels.drop(payload, into: slot, at: index) }))
+        .measureRegion(slot, into: $regionFrames)
+        .overlay { insertionBar(slot, axis: axis) }
     }
 
     @ViewBuilder
@@ -232,7 +236,8 @@ struct PaneledChatView: View {
                 instance: instance, session: session,
                 headerStyle: .prominent,
                 headerSubtitle: subtitle(for: instance.kind),
-                headerAccessory: headerAccessory(for: instance.kind)
+                headerAccessory: headerAccessory(for: instance.kind),
+                resolveTarget: { [resolver] in resolver.target(at: $0) }
             ) {
                 panels.remove(instance.id)
             }
@@ -241,7 +246,54 @@ struct PaneledChatView: View {
         }
     }
 
+    // MARK: - Drag targeting
+
+    /// The pure resolver the drag is hit-tested against, built from the geometry measured
+    /// this pass. See `PanelDropResolver` for the rules.
+    private var resolver: PanelDropResolver {
+        PanelDropResolver(
+            regionFrames: regionFrames,
+            rootSize: rootSize,
+            counts: Dictionary(
+                uniqueKeysWithValues: PanelSlot.allCases.map { ($0, layout.instances(in: $0).count) }))
+    }
+
     // MARK: - Drop feedback
+
+    /// The pane under the cursor while it's being dragged.
+    ///
+    /// Deliberately a stand-in rather than the live pane: a second `TerminalPanel` would
+    /// spawn a second shell and a second `VMMonitorPanel` a second video stream, so the
+    /// preview reproduces the pane's *chrome* — its real title and status line, its real
+    /// proportions — over an empty body. Sized down to fit a small box so it never covers
+    /// the insertion bar it is being aimed at.
+    @ViewBuilder
+    private var dragPreview: some View {
+        if let lift = drag.lift {
+            let size = previewSize(for: lift.paneSize)
+            PanelDragPreview(kind: lift.payload.kind, subtitle: lift.subtitle, size: size)
+                // The cursor sits just inside the preview's upper-left, the way a system
+                // drag image hangs off the pointer, rather than at its centre — which
+                // would bury whatever is underneath.
+                .position(x: lift.point.x + size.width * 0.18,
+                          y: lift.point.y + size.height * 0.26)
+                // A touch of lag behind the cursor is what gives the pane weight; any more
+                // and it reads as dropped frames.
+                .animation(.interactiveSpring(response: 0.11, dampingFraction: 0.86),
+                           value: lift.point)
+                .transition(.scale(scale: 0.88).combined(with: .opacity))
+                .allowsHitTesting(false)
+        }
+    }
+
+    /// Fit the pane's real proportions into a small box, with a floor so a very thin pane
+    /// still has room for its two header lines.
+    private func previewSize(for paneSize: CGSize) -> CGSize {
+        let box = CGSize(width: 300, height: 220)
+        let scale = min(box.width / max(paneSize.width, 1), box.height / max(paneSize.height, 1), 1)
+        return CGSize(width: max(170, paneSize.width * scale),
+                      height: max(112, paneSize.height * scale))
+    }
 
     /// The bar marking where a dropped pane will land, plus a wash over the region that
     /// will receive it.
@@ -249,14 +301,10 @@ struct PaneledChatView: View {
     /// Always mounted, and merely transparent when this region isn't the target, so
     /// sliding the cursor from one insertion point to the next *moves* the bar instead
     /// of blinking a second one into existence somewhere else.
-    private func insertionBar(_ slot: PanelSlot, axis: Axis, count: Int) -> some View {
+    private func insertionBar(_ slot: PanelSlot, axis: Axis) -> some View {
         let active = drag.target?.slot == slot
-        let span = extent(stackSizes[slot] ?? .zero, along: axis)
-        // Panes in a stack all carry `maxWidth/maxHeight: .infinity`, so the region is
-        // divided into `count` equal parts and index N's boundary is simply N parts down.
-        let unit = count > 0 ? span / CGFloat(count) : 0
-        let offset = (CGFloat(drag.target?.index ?? 0) * unit)
-            .clamped(to: 0 ... max(0, span - insertionBarThickness))
+        let offset = resolver.barOffset(
+            for: drag.target?.index ?? 0, in: slot, barThickness: insertionBarThickness)
         return ZStack(alignment: axis == .vertical ? .top : .leading) {
             palette.accent.opacity(0.10)
             Capsule()
@@ -273,17 +321,12 @@ struct PaneledChatView: View {
         .animation(PanelMotion.indicator(reduceMotion), value: drag.target)
     }
 
-    private func extent(_ size: CGSize, along axis: Axis) -> CGFloat {
-        axis == .vertical ? size.height : size.width
-    }
-
-    /// A thin strip along an empty region's edge: a drop target that highlights when
-    /// a panel is dragged over it. Clicking it offers the same add menu as the
-    /// toolbar, so panels are reachable without a drag too.
+    /// A thin strip along an empty region's edge: it lights up when a panel is dragged
+    /// toward that edge. Clicking it offers the same add menu as the toolbar, so panels
+    /// are reachable without a drag too.
     private func edgeRail(_ slot: PanelSlot) -> some View {
-        EdgeRail(slot: slot, thickness: railThickness,
-                 onAdd: { panels.add($0, to: slot) },
-                 onDrop: { panels.drop($0, into: slot) })
+        EdgeRail(slot: slot, thickness: railThickness, onAdd: { panels.add($0, to: slot) })
+            .measureRegion(slot, into: $regionFrames)
     }
 
     // MARK: - Sizing
@@ -362,62 +405,66 @@ struct PaneledChatView: View {
     }
 }
 
-// MARK: - Positional drop
+// MARK: - Region measurement
 
-/// Turns a pointer position inside a region's stack into an insertion index, publishes
-/// it so the bar can follow the cursor, and applies it on release.
-///
-/// This is a full `DropDelegate` rather than the simpler `dropDestination` the region
-/// used to carry because only a delegate is told where the pointer is *during* the
-/// drag. `dropDestination` reports a plain "targeted" flag and the location only at the
-/// moment of the drop — enough to place a pane, but not enough to show the user where
-/// it is going before they commit.
-private struct PanelStackDrop: DropDelegate {
-    let slot: PanelSlot
-    let axis: Axis
-    let count: Int
-    let extent: CGFloat
-    let state: PanelDragState
-    let apply: (PanelDrag, Int) -> Void
-
-    func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [.nucleicPanel])
+extension View {
+    /// Publish this region's frame in the paneling root's coordinate space, so the root can
+    /// hit-test a drag against it.
+    fileprivate func measureRegion(
+        _ slot: PanelSlot, into frames: Binding<[PanelSlot: CGRect]>
+    ) -> some View {
+        onGeometryChange(for: CGRect.self) {
+            $0.frame(in: .named(PanelDragState.rootSpace))
+        } action: {
+            frames.wrappedValue[slot] = $0
+        }
     }
+}
 
-    func dropEntered(info: DropInfo) {
-        state.target = PanelDropTarget(slot: slot, index: index(at: info.location))
-    }
+// MARK: - Drag preview
 
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        state.target = PanelDropTarget(slot: slot, index: index(at: info.location))
-        return DropProposal(operation: .move)
-    }
+/// The pane that follows the cursor during a drag: the real header — icon, title, status
+/// line — over an empty body, at the pane's own proportions, lifted off the window with a
+/// shadow and outlined in the accent so it reads as "in the air".
+private struct PanelDragPreview: View {
+    let kind: PanelKind
+    let subtitle: String?
+    let size: CGSize
 
-    func dropExited(info: DropInfo) {
-        // Only clear a target this region owns: the neighbouring region's `dropEntered`
-        // may already have claimed it, and order between the two isn't guaranteed.
-        if state.target?.slot == slot { state.target = nil }
-    }
+    @Environment(\.appPalette) private var palette
 
-    func performDrop(info: DropInfo) -> Bool {
-        // The payload is known synchronously — the pane header recorded it as the drag
-        // began — so there is no async item-provider load between release and landing,
-        // and the arrangement changes in the same frame the mouse comes up.
-        guard let payload = state.dragging else { return false }
-        let target = index(at: info.location)
-        state.end()
-        apply(payload, target)
-        return true
-    }
+    private let corner: CGFloat = 10
 
-    /// The index a pane released at `location` should take. Boundaries sit at pane
-    /// midpoints — the usual "insert before or after whichever pane you're over" rule —
-    /// which is why the halves round outward to 0 and `count`.
-    private func index(at location: CGPoint) -> Int {
-        guard count > 0, extent > 0 else { return 0 }
-        let position = axis == .vertical ? location.y : location.x
-        let raw = (position / extent) * CGFloat(count)
-        return Int((raw + 0.5).rounded(.down)).clamped(to: 0 ... count)
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(kind.title).font(.headline)
+                    Text(subtitle ?? " ")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: kind.systemImage)
+                    .font(.headline).foregroundStyle(.secondary)
+            }
+            .padding(10)
+            Divider()
+            AppTheme.background
+                .overlay {
+                    Image(systemName: kind.systemImage)
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary.opacity(0.3))
+                }
+        }
+        .frame(width: size.width, height: size.height)
+        .background(AppTheme.surface)
+        .clipShape(.rect(cornerRadius: corner))
+        .overlay {
+            RoundedRectangle(cornerRadius: corner)
+                .strokeBorder(palette.accent.opacity(0.75), lineWidth: 1.5)
+        }
+        .shadow(color: .black.opacity(0.4), radius: 18, y: 10)
+        .opacity(0.95)
     }
 }
 
@@ -428,20 +475,21 @@ private struct PanelStackDrop: DropDelegate {
 /// when it reveals a short line (vertical on the side columns, horizontal on the
 /// bottom row) and tints — so the chat reads as flush to the window edge
 /// rather than boxed in by gutters. Clicking offers the same add menu as the
-/// toolbar; it's also a drop target.
+/// toolbar; a pane dragged toward its edge lands here.
 private struct EdgeRail: View {
     let slot: PanelSlot
     let thickness: CGFloat
     let onAdd: (PanelKind) -> Void
-    let onDrop: (PanelDrag) -> Void
 
-    @State private var targeted = false
     @State private var hovering = false
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(PanelDragState.self) private var drag
 
     private var isVerticalStrip: Bool { slot != .bottom }
+    /// The drag would land here on release. Resolved by the paneling root against the
+    /// window's edge bands, not by this 12pt strip — nobody can aim at a hairline.
+    private var targeted: Bool { drag.target?.slot == slot }
     private var active: Bool { targeted || hovering }
     /// A drag is in flight somewhere in the window. Every empty rail leans out and
     /// brightens a little, so the regions a pane *could* go to are visible before the
@@ -490,12 +538,6 @@ private struct EdgeRail: View {
                height: isVerticalStrip ? nil : width)
         .onHover { hovering = $0 }
         .help("Drop a panel here, or click to add one")
-        .dropDestination(for: PanelDrag.self) { drags, _ in
-            guard let payload = drags.first ?? drag.dragging else { return false }
-            drag.end()
-            onDrop(payload)
-            return true
-        } isTargeted: { targeted = $0 }
         .animation(PanelMotion.lift(reduceMotion), value: [active, armed])
     }
 }
