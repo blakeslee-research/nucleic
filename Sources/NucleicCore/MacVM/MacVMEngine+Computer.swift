@@ -64,6 +64,11 @@ extension MacVMEngine {
     /// Fixed settle for the vsock capture paths (agent / shell), where re-grabbing to detect a change is
     /// too expensive to poll — one delay long enough to clear the common repaint latency, then capture.
     static let settleFixedNanos: UInt64 = 250_000_000  // 250 ms
+    /// EXTRA settle after a scroll, on top of the usual change-wait. An app with smooth scrolling
+    /// animates to the new offset over a few hundred milliseconds, and the adaptive wait returns at the
+    /// FIRST changed frame — the animation's opening frame, which reads as "the scroll barely moved".
+    /// Waiting out a typical animation first means the screenshot shows where the content landed.
+    static let scrollAnimationSettleNanos: UInt64 = 300_000_000  // 300 ms
 
     /// Whether `action` injects input and so needs a repaint settle before the post-action grab.
     /// `screenshot` has nothing to settle, `cursor_position` returns text, and `wait` manages its own
@@ -83,17 +88,26 @@ extension MacVMEngine {
     /// return at the floor (never worse than a fixed delay). Falls back to a plain grab with no
     /// reference frame.
     func settledSurfaceCapture(name: String, before: Data?) async -> String? {
+        await settledSurfaceFrame(name: name, before: before).frame?.base64EncodedString()
+    }
+
+    /// ``settledSurfaceCapture`` as raw JPEG plus **whether the framebuffer actually changed** within
+    /// the cap. The `changed` flag is what lets the scroll path tell "the guest ignored my wheel event"
+    /// apart from "it scrolled" — an unchanged frame is the signature of a swallowed scroll (or of a
+    /// view already pinned at its end stop). With no reference frame there is nothing to compare, so
+    /// `changed` is reported `true` (assume the action landed rather than retrying blindly).
+    func settledSurfaceFrame(name: String, before: Data?) async -> (frame: Data?, changed: Bool) {
         try? await Task.sleep(nanoseconds: Self.settleFloorNanos)
-        guard let before else { return await captureSurfaceBase64(name: name) }
+        guard let before else { return (await captureSurfaceData(name: name), true) }
         var waited = Self.settleFloorNanos
         var latest = await captureSurfaceData(name: name)
         while waited < Self.settleCapNanos {
-            if let latest, latest != before { return latest.base64EncodedString() }
+            if let latest, latest != before { return (latest, true) }
             try? await Task.sleep(nanoseconds: Self.settlePollIntervalNanos)
             waited += Self.settlePollIntervalNanos
             latest = await captureSurfaceData(name: name)
         }
-        return (latest ?? before).base64EncodedString()
+        return (latest ?? before, false)
     }
 
     /// Perform one computer-use action in the named guest and return the post-action screenshot
@@ -234,10 +248,18 @@ extension MacVMEngine {
         case "scroll":
             let (dx, dy) = Self.scrollDeltas(
                 direction: scrollDirection ?? "down", amount: max(1, min(scrollAmount ?? 3, 30)))
-            let pos = await surfaceCursorBounded(name: name) ?? Point(x: 960, y: 600)
-            guard await sendSurfaceInputBounded(
-                name: name, .scroll(x: pos.x, y: pos.y, dx: dx, dy: dy))
-            else { return surfaceActionTimedOut(action) }
+            // Where to scroll: the caller's point when it named one (so a specific pane can be
+            // targeted), else the last known pointer, else the screen centre. The surface moves the
+            // guest pointer there first — a wheel event carries no coordinates of its own, so the guest
+            // routes it to whatever view the pointer happens to be over.
+            var pos = x.flatMap { px in y.map { Point(x: px, y: $0) } }
+            if pos == nil { pos = await surfaceCursorBounded(name: name) }
+            let target = pos ?? Point(x: 960, y: 600)
+            let scroll = MacVMSurfaceInput.scroll(x: target.x, y: target.y, dx: dx, dy: dy)
+            guard await sendSurfaceInputBounded(name: name, scroll) else {
+                return surfaceActionTimedOut(action)
+            }
+            return await scrollResult(name: name, before: before, retry: scroll)
 
         case "launch_app":
             guard let app = text, !app.isEmpty else {
@@ -274,6 +296,48 @@ extension MacVMEngine {
             nil,
             "The action ran, but the host-side framebuffer capture returned no image or timed out."
         )
+    }
+
+    /// Capture the result of a surface scroll, re-sending the gesture ONCE if nothing moved.
+    ///
+    /// Even paced, a scroll is the one gesture a guest can legitimately swallow whole: the app may have
+    /// been mid-animation, still latching the gesture to a target view, or busy when the notches
+    /// arrived. Every other action lands or doesn't, but a dropped scroll is invisible — the agent gets
+    /// an unchanged screenshot and cannot tell "ignored" from "already at the bottom". So: wait out a
+    /// typical smooth-scroll animation, then check whether the framebuffer moved at all; if not, send
+    /// the same gesture again (a repeated scroll is idempotent-ish — worst case the view moves twice as
+    /// far, versus not at all). If it still hasn't moved, say so in the summary, which is the honest
+    /// answer and tells the agent to stop retrying and look for a different target.
+    private func scrollResult(
+        name: String, before: Data?, retry: MacVMSurfaceInput
+    ) async -> (imageBase64: String?, summary: String) {
+        try? await Task.sleep(nanoseconds: Self.scrollAnimationSettleNanos)
+        var settled = await withTimeout(Self.surfaceComputerActionTimeoutSeconds) { [self] in
+            await settledSurfaceFrame(name: name, before: before)
+        }
+        if settled?.changed == false {
+            guard await sendSurfaceInputBounded(name: name, retry) else {
+                return surfaceActionTimedOut("scroll")
+            }
+            try? await Task.sleep(nanoseconds: Self.scrollAnimationSettleNanos)
+            settled = await withTimeout(Self.surfaceComputerActionTimeoutSeconds) { [self] in
+                await settledSurfaceFrame(name: name, before: before)
+            }
+        }
+        guard let settled, let frame = settled.frame else {
+            return (
+                nil,
+                "The scroll ran, but the host-side framebuffer capture returned no image or timed out."
+            )
+        }
+        var summary = screenSummary(for: "scroll", name: name)
+        if !settled.changed {
+            summary += " NOTE: the screen did not change, across two attempts — the view is likely "
+                + "already at its end stop, or the pointer is not over a scrollable area. Do not just "
+                + "retry: click into the pane you mean to scroll first (or pass `x`,`y` to aim the "
+                + "scroll at it), or check whether this content scrolls at all."
+        }
+        return (frame.base64EncodedString(), summary)
     }
 
     /// Send one surface input without letting an unresponsive AppKit/Virtualization call pin the MCP
@@ -381,7 +445,8 @@ extension MacVMEngine {
     }
 
     /// Map a scroll direction + line amount to `(dx, dy)` wheel deltas (positive dy = up, positive
-    /// dx = left), for the surface's `scrollWheel` synthesis.
+    /// dx = left), for the surface's `scrollWheel` synthesis. This is the TOTAL for the gesture; it is
+    /// delivered as a paced stream of ``scrollTicks``, never as one event.
     static func scrollDeltas(direction: String, amount: Int) -> (Int, Int) {
         switch direction.lowercased() {
         case "up": return (0, amount)
@@ -389,6 +454,44 @@ extension MacVMEngine {
         case "right": return (-amount, 0)
         default: return (0, -amount)  // down
         }
+    }
+
+    // MARK: - Scroll pacing (a wheel is a STREAM of small notches, not one big delta)
+
+    /// Lines per synthesized wheel notch. Real hardware — a wheel or a trackpad — reports a stream of
+    /// small deltas, and apps with smooth scrolling are built for exactly that: each event starts a
+    /// short animation, and whatever arrives while one is in flight is coalesced into it. So a single
+    /// outsized event (the old behaviour: the whole `scroll_amount` in one 30-line event) animates
+    /// about one notch's worth and the rest is discarded — the scroll "didn't take", or moved a
+    /// fraction of what was asked, depending on the app. Two lines is roughly one physical notch.
+    public static let scrollLinesPerTick = 2
+    /// Gap between notches. Long enough that the guest delivers each wheel report separately and an
+    /// animating app finishes consuming the previous one (below ~30 ms they coalesce again, which is
+    /// the bug this fixes); short enough that a full 30-line scroll stays well inside
+    /// ``surfaceComputerActionTimeoutSeconds``.
+    public static let scrollTickIntervalMillis = 45
+
+    /// Split a total signed line delta into the per-notch deltas to deliver in sequence, each at most
+    /// ``scrollLinesPerTick`` and preserving sign. The ticks always sum back to `(dx, dy)`, so pacing
+    /// changes the delivery shape, never the requested distance.
+    public static func scrollTicks(dx: Int, dy: Int) -> [(dx: Int, dy: Int)] {
+        let per = max(1, scrollLinesPerTick)
+        let count = max(divideRoundingUp(abs(dx), per), divideRoundingUp(abs(dy), per))
+        guard count > 0 else { return [] }
+        var ticks: [(dx: Int, dy: Int)] = []
+        var (remainingX, remainingY) = (dx, dy)
+        for _ in 0..<count {
+            let stepX = remainingX >= 0 ? min(remainingX, per) : max(remainingX, -per)
+            let stepY = remainingY >= 0 ? min(remainingY, per) : max(remainingY, -per)
+            ticks.append((dx: stepX, dy: stepY))
+            remainingX -= stepX
+            remainingY -= stepY
+        }
+        return ticks
+    }
+
+    private static func divideRoundingUp(_ value: Int, _ divisor: Int) -> Int {
+        (value + divisor - 1) / divisor
     }
 
     /// The `launchctl asuser` + screencapture/cliclick implementation, driven over the **vsock exec

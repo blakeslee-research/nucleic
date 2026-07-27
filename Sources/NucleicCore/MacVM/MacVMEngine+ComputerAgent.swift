@@ -70,9 +70,16 @@ extension MacVMEngine {
                 let amount = max(1, min(scrollAmount ?? 3, 30))
                 let (dx, dy) = Self.scrollDelta(
                     direction: scrollDirection ?? "down", amount: amount)
-                _ = try await client.request(
-                    op: "scroll",
-                    fields: ["dx": .number(Double(dx)), "dy": .number(Double(dy))])
+                // The agent paces the total into wheel notches itself, and moves the guest pointer to
+                // `x`,`y` first when given (a wheel event routes by pointer, not by coordinate).
+                var fields: [String: JSONValue] = [
+                    "dx": .number(Double(dx)), "dy": .number(Double(dy)),
+                ]
+                if let x, let y {
+                    fields["x"] = .number(Double(x))
+                    fields["y"] = .number(Double(y))
+                }
+                _ = try await client.request(op: "scroll", fields: fields)
 
             case "launch_app":
                 guard let app = text, !app.isEmpty else { return nil }

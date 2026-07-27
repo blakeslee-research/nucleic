@@ -510,6 +510,45 @@ import UniformTypeIdentifiers
         #expect(MacVMEngine.scrollDeltas(direction: "right", amount: 2) == (-2, 0))
     }
 
+    @Test func scrollTicksSplitTheGestureIntoSmallNotches() {
+        // A gesture is delivered as a STREAM of small notches: apps with smooth scrolling animate per
+        // event and coalesce anything arriving mid-animation, so one outsized event scrolls ~one notch.
+        let down = MacVMEngine.scrollTicks(dx: 0, dy: -10)
+        #expect(down.count == 5)
+        #expect(down.allSatisfy { abs($0.dy) <= MacVMEngine.scrollLinesPerTick })
+        #expect(down.allSatisfy { $0.dy < 0 })  // sign preserved: still scrolling down
+
+        // Pacing must never change the requested distance — the notches sum back to the total.
+        for (dx, dy) in [(0, -30), (0, 30), (7, 0), (-7, 0), (0, -1), (3, -3)] {
+            let ticks = MacVMEngine.scrollTicks(dx: dx, dy: dy)
+            #expect(ticks.reduce(0) { $0 + $1.dx } == dx, "dx \(dx) must be preserved")
+            #expect(ticks.reduce(0) { $0 + $1.dy } == dy, "dy \(dy) must be preserved")
+            #expect(ticks.allSatisfy {
+                abs($0.dx) <= MacVMEngine.scrollLinesPerTick
+                    && abs($0.dy) <= MacVMEngine.scrollLinesPerTick
+            })
+        }
+
+        // An odd amount keeps a short final notch rather than rounding the distance away.
+        #expect(MacVMEngine.scrollTicks(dx: 0, dy: -3).map(\.dy) == [-2, -1])
+        // A single line is one notch, and nothing to scroll is no events at all.
+        #expect(MacVMEngine.scrollTicks(dx: 0, dy: 1).count == 1)
+        #expect(MacVMEngine.scrollTicks(dx: 0, dy: 0).isEmpty)
+    }
+
+    @Test func scrollPacingStaysInsideTheActionTimeout() {
+        // The paced stream plus the pointer settle and the post-scroll animation waits must fit the
+        // per-action deadline, or the biggest allowed scroll reports a spurious timeout. Worst case is
+        // the maximum amount, and the verify path can send the gesture TWICE.
+        let notches = MacVMEngine.scrollTicks(dx: 0, dy: -30).count
+        let gestureSeconds = Double(notches * MacVMEngine.scrollTickIntervalMillis) / 1000
+        let settleSeconds = Double(MacVMEngine.scrollAnimationSettleNanos) / 1_000_000_000
+        #expect(gestureSeconds * 2 + settleSeconds * 2
+            < MacVMEngine.surfaceComputerActionTimeoutSeconds)
+        // Below ~30 ms notches coalesce again in an animating app, which is the bug being fixed.
+        #expect(MacVMEngine.scrollTickIntervalMillis >= 30)
+    }
+
     @Test func actionNeedsSettleGatesOnlyInputActions() {
         // Input actions repaint asynchronously, so they wait for the guest to settle before capture.
         for action in ["left_click", "right_click", "double_click", "mouse_move", "left_click_drag",

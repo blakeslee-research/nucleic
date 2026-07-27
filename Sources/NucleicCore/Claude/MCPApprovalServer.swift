@@ -238,7 +238,8 @@ public actor MCPApprovalServer {
         /// For `open_browser`: the page to start on (e.g. `https://example.com`, `localhost:3000`).
         /// Omitted opens the browser's own start page.
         public let url: String?
-        /// For `scroll`: `up`/`down`/`left`/`right` and a click/step amount.
+        /// For `scroll`: `up`/`down`/`left`/`right` and a line amount (delivered as paced wheel notches;
+        /// `x`/`y`, when given, aim the gesture — a wheel routes to whatever the pointer is over).
         public let scrollDirection: String?
         public let scrollAmount: Int?
         /// For `wait`: milliseconds to pause before the screenshot (e.g. let a window open).
@@ -2108,7 +2109,10 @@ public actor MCPApprovalServer {
                                 + "`mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y` (from the "
                                 + "current cursor); `type` the literal `text`; `key` a chord in `text` "
                                 + "(e.g. \"cmd+s\", \"return\", \"tab\", \"cmd+shift+4\"); `scroll` with "
-                                + "`scroll_direction`+`scroll_amount`; `launch_app` the app named in "
+                                + "`scroll_direction`+`scroll_amount`, plus `x`,`y` to aim it at a "
+                                + "specific pane (a scroll goes to whatever the pointer is over, so "
+                                + "aim it when the window has more than one scrollable area); "
+                                + "`launch_app` the app named in "
                                 + "`text` (e.g. \"Safari\", \"Xcode\"); `open_browser` a browser named "
                                 + "in `text` (\"chrome\", \"firefox\", \"safari\", \"edge\"; default "
                                 + "safari), optionally straight to the page in `url` (e.g. "
@@ -2314,7 +2318,9 @@ public actor MCPApprovalServer {
                                 + "Actions: `screenshot`; `left_click`/`right_click`/`double_click` at "
                                 + "`x`,`y`; `mouse_move` to `x`,`y`; `left_click_drag` to `x`,`y`; `type` "
                                 + "the literal `text`; `key` a chord in `text` (e.g. \"ctrl+s\", \"return\", "
-                                + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`; `launch_app` "
+                                + "\"tab\"); `scroll` with `scroll_direction`+`scroll_amount`, plus "
+                                + "`x`,`y` to aim it at a specific pane (a scroll goes to whatever the "
+                                + "pointer is over); `launch_app` "
                                 + "the binary named in `text`; `open_browser` a browser named in `text` "
                                 + "(\"firefox\" or \"chrome\"; default firefox — Firefox ships in the "
                                 + "base), optionally straight to the page in `url` (e.g. "

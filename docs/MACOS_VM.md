@@ -572,9 +572,24 @@ One tool, an `action` discriminator:
 - `left_click` / `right_click` / `double_click` at `x,y`.
 - `mouse_move` to `x,y`; `left_click_drag` from the current point to `x,y`.
 - `type` — type a UTF-8 string; `key` — press a chord like `cmd+s` or `cmd+shift+4`.
-- `scroll` — **approximated via arrow keys** (see the note below); there's no pixel-precise scroll
-  primitive in the input path, so a scroll maps to repeated arrow-key presses in the intended
-  direction. Treat it as coarse.
+- `scroll` — `scroll_direction` + `scroll_amount` (lines), optionally aimed with `x,y`. A real wheel
+  gesture on the surface and native-agent paths; only the last-resort SSH/cliclick fallback
+  approximates it with arrow keys (see the note below).
+
+  The amount is the gesture TOTAL and is delivered as a **paced stream of ~2-line notches**
+  (`MacVMEngine.scrollTicks`, `scrollLinesPerTick`, `scrollTickIntervalMillis`) rather than one event,
+  because an app with smooth scrolling starts a short animation per wheel event and coalesces whatever
+  arrives mid-flight — so a single outsized event scrolled about one notch's worth and silently
+  dropped the rest. That was the "scrolling isn't consistently picked up" failure.
+
+  Two more things a scroll needs and a click doesn't. A wheel event carries **no coordinates** — the
+  guest routes it to whatever view its own pointer is over — so the pointer is moved to the target
+  (`x,y` when given, else the last known cursor) *before* the notches, or the scroll lands on whatever
+  was last clicked. And because a swallowed scroll is invisible (an unchanged screenshot looks the same
+  as "already at the bottom"), the surface path waits out a typical scroll animation
+  (`scrollAnimationSettleNanos`), checks whether the framebuffer moved at all, re-sends the gesture
+  once if it didn't, and otherwise says so in the summary instead of silently returning a stale-looking
+  frame.
 - `launch_app` — bring up an app by name (`open -a`).
 - `open_browser` — a shortcut over `launch_app`: open a well-known browser by short name (`chrome`,
   `firefox`, `safari`, `edge`; default `safari`), resolving the right `.app`/binary per guest OS so the
@@ -793,9 +808,9 @@ both are now always `false`; nothing branches on them.
    dominant Xcode case is VM-local. Mitigation if it bites: redirect SwiftPM's `--scratch-path` to a
    VM-local dir, or route `mac_vm_exec` through the existing host-command concurrency gate
    ([HOST_EXEC_CONCURRENCY](HOST_EXEC_CONCURRENCY.md)) for shared-trunk sessions. 🟡
-8. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). With the native
-   agent present, `scroll` is a real CGEvent wheel event; without it, scrolling is coarse and
-   content-dependent (works for lists and text views, less so for canvases). 🟡
+8. **`scroll` is approximated with arrow keys on the SSH fallback path** (§12.1). The surface and
+   native-agent paths send real, paced wheel events; only the last-resort cliclick fallback is coarse
+   and content-dependent there (works for lists and text views, less so for canvases). 🟡
 
 ---
 

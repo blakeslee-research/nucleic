@@ -103,8 +103,19 @@ final class SpikeSurface: MacVMSurfaceHost {
             postMouse(.leftMouseDragged, at: to, window: window, view: view)
             postMouse(.leftMouseUp, at: to, window: window, view: view)
             e.cursor = CGPoint(x: toX, y: toY)
-        case let .scroll(_, _, dx, dy):
-            postScroll(dx: dx, dy: dy, view: view)
+        case let .scroll(x, y, dx, dy):
+            // Mirrors the real surface (`MacVMComputerSurface`): point the guest's pointer at the
+            // target (a wheel event routes by pointer, not by coordinate), then deliver the distance as
+            // paced notches — one outsized event gets coalesced to ~one notch by an app that animates
+            // its scrolling. Kept in step so a spike run reproduces production scroll behaviour.
+            postMouse(.mouseMoved, at: guestPoint(x, y), window: window, view: view)
+            e.cursor = CGPoint(x: x, y: y)
+            for (index, tick) in MacVMEngine.scrollTicks(dx: dx, dy: dy).enumerated() {
+                if index > 0 {
+                    try? await Task.sleep(for: .milliseconds(MacVMEngine.scrollTickIntervalMillis))
+                }
+                postScroll(dx: tick.dx, dy: tick.dy, view: view)
+            }
         case let .key(chord):
             if let s = MacVMKeyMap.stroke(forChord: chord) { postStroke(s, window: window, view: view) }
         case let .text(text):
