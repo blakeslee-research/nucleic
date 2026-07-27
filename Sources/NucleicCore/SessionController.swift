@@ -1752,6 +1752,22 @@ public actor SessionController {
         return try await worktreeManager.unmergedFiles(of: worktree, into: parentTarget(project))
     }
 
+    /// Blob shas for `paths` on this session's **parent** ref — the landed check's "has the parent
+    /// itself moved?" input (LOCKING §4.4). Absent from the map ⇒ the path isn't in the parent.
+    public func parentBlobSHAs(_ paths: [String]) async throws -> [String: String] {
+        guard let worktreeManager, let worktree, let project else { return [:] }
+        return try await worktreeManager.blobSHAs(
+            of: worktree, ref: parentTarget(project), paths: paths)
+    }
+
+    /// A multi-step git operation in progress in this session's worktree (rebase/merge/
+    /// cherry-pick/revert), or nil when settled. Mid-operation the working tree is transient and
+    /// must not drive lock release (LOCKING §4.4).
+    public func worktreeOperationInProgress() async throws -> String? {
+        guard let worktreeManager, let worktree else { return nil }
+        return try await worktreeManager.operationInProgress(of: worktree)
+    }
+
     /// The branch this session merges into when it ships — the resolved ship destination
     /// (`Session.shipDestination`): the per-session override, then the project's autoship
     /// branch, else the legacy default (`parentRef` / project default branch). Distinct from

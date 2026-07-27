@@ -165,6 +165,12 @@ public protocol WorktreeManaging: Sendable {
     func status(of worktree: Worktree) async throws -> WorktreeStatus
     func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
     func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String]
+    /// Blob shas for `paths` in `ref` (absent path ⇒ absent key) — the landed check's
+    /// "did the parent move?" input (LOCKING §4.4).
+    func blobSHAs(of worktree: Worktree, ref: GitRef, paths: [String]) async throws -> [String: String]
+    /// A multi-step git operation in progress in `worktree` (rebase/merge/cherry-pick/revert),
+    /// during which the working tree must not drive lock release.
+    func operationInProgress(of worktree: Worktree) async throws -> String?
     func updateFromParent(_ worktree: Worktree, parentRef: GitRef, requestedFiles: [String]) async throws -> ParentUpdate
     func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?, onSigned: (@Sendable (String) async -> Void)?) async throws -> IntegrationResult
@@ -426,6 +432,73 @@ public actor GitWorktreeManager: WorktreeManaging {
         differing.formUnion(untracked)  // untracked files have no counterpart in target
 
         return changed.intersection(differing).sorted()
+    }
+
+    /// Blob shas for `paths` as they exist in `ref` — the "has the parent itself moved?" input to
+    /// the landed check (LOCKING §4.4). A path absent from `ref` is simply absent from the result.
+    /// One `ls-tree` per call, so a holder's whole held set costs a single process.
+    public func blobSHAs(
+        of worktree: Worktree, ref: GitRef, paths: [String]
+    ) async throws -> [String: String] {
+        guard !paths.isEmpty else { return [:] }
+        // `-z` so paths with spaces/newlines survive intact (and no C-quoting to unescape).
+        let out = try await git.checked(
+            ["-c", "core.quotePath=false", "ls-tree", "-z", ref.value, "--"] + paths,
+            in: worktree.path)
+        var shas: [String: String] = [:]
+        for entry in out.split(separator: "\0") {
+            // "<mode> <type> <sha>\t<path>"
+            let halves = entry.split(separator: "\t", maxSplits: 1)
+            guard halves.count == 2 else { continue }
+            let meta = halves[0].split(separator: " ")
+            guard meta.count >= 3 else { continue }
+            shas[String(halves[1])] = String(meta[2])
+        }
+        return shas
+    }
+
+    /// The multi-step git operation currently in progress in `worktree` (`"rebase"`, `"merge"`,
+    /// `"cherry-pick"`, `"revert"`), or nil when the tree is settled.
+    ///
+    /// These states are transient and the working tree is *not* authoritative during them — a
+    /// rebase checks the target out before replaying, so mid-flight every path the session
+    /// changed transiently matches the parent. Lock release must not act on that snapshot
+    /// (LOCKING §4.4).
+    /// Resolved with plain file reads, deliberately **not** `git rev-parse` — this runs for every
+    /// holder on every reconcile pass, and a subprocess per holder per tick is real cost on the
+    /// hot path (the rest of the pass is lazy and usually spawns nothing).
+    public func operationInProgress(of worktree: Worktree) async throws -> String? {
+        // A linked worktree's `.git` is a FILE containing `gitdir: <path>`, and that per-worktree
+        // dir — not the shared repo root — is where its in-progress state lives.
+        let dotGit = (worktree.path as NSString).appendingPathComponent(".git")
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dotGit, isDirectory: &isDirectory) else {
+            return nil
+        }
+        var gitDir = dotGit
+        if !isDirectory.boolValue {
+            guard let contents = try? String(contentsOfFile: dotGit, encoding: .utf8),
+                let line = contents.split(separator: "\n").first(where: {
+                    $0.hasPrefix("gitdir:")
+                })
+            else { return nil }
+            let pointer = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+            gitDir = pointer.hasPrefix("/")
+                ? pointer
+                : (worktree.path as NSString).appendingPathComponent(pointer)
+        }
+        guard !gitDir.isEmpty else { return nil }
+        let markers: [(String, String)] = [
+            ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
+            ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+        ]
+        for (file, name) in markers
+        where FileManager.default.fileExists(
+            atPath: (gitDir as NSString).appendingPathComponent(file)) {
+            return name
+        }
+        return nil
     }
 
     private func diffStat(of worktree: Worktree) async throws -> DiffStat {
