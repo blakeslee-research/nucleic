@@ -1532,6 +1532,35 @@ import UniformTypeIdentifiers
         #expect(script.contains("--find metal"))
     }
 
+    /// A copied-in Xcode is unusable until its license is accepted by root, and an agent exec has no
+    /// TTY to answer the prompt in — so the provisioner must accept it during the base build, verify
+    /// the acceptance the way a build does, and fall back to driving the interactive prompt with its
+    /// confirmations pre-fed rather than trusting `-license accept`'s exit code.
+    @Test func macOSGuestProvisionerAcceptsTheXcodeLicenseBeforeBuildingAnything() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        // Non-interactive verb first, then the interactive `xcodebuild -license` with "agree" fed in.
+        let accept = try #require(
+            script.range(of: "\"$XCODE_DEVDIR/usr/bin/xcodebuild\" -license accept"))
+        let interactive = try #require(
+            script.range(of: "printf 'q\\nagree\\nagree\\ny\\n'", options: .backwards))
+        #expect(accept.upperBound < interactive.lowerBound)
+        #expect(script.contains("sudo \"$XCODE_DEVDIR/usr/bin/xcodebuild\" -license >/dev/null"))
+        // Verified functionally (what a build hits), not by exit code…
+        #expect(script.contains("xcode_license_ok()"))
+        // …and everything happens before the Metal download, which needs a licensed xcodebuild.
+        let metal = try #require(
+            script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
+        #expect(interactive.upperBound < metal.lowerBound)
+        // Further confirmations: no taskgated auth panel on the first debug/test run.
+        #expect(script.contains("DevToolsSecurity -enable"))
+        #expect(script.contains("-t user _developer"))
+    }
+
     @Test func randomPasswordIsHexAndLongEnough() {
         let a = MacVMEngine.randomPassword()
         let b = MacVMEngine.randomPassword()
@@ -2673,7 +2702,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 11)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 12)
     }
 
     /// Clone-time admission duplicates the recipe-v8 publication invariant: neither an agentless
