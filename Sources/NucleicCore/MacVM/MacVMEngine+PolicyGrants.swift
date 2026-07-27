@@ -265,13 +265,20 @@ extension MacVMEngine {
         await surface.attach(
             name: Self.baseRecoverySurfaceName,
             virtualMachine: UncheckedSendableBox(value: instance.vm as AnyObject))
-        // Recovery is the pass most worth watching when it misbehaves; honor the observer request.
+        // recoveryOS has no vsock/agent, so the only navigation channel is reading the framebuffer — and
+        // on this guest a truly OFF-SCREEN VZ view returns blank grabs, so OCR reads nothing and every
+        // selector misses. The view must be composited on a display to render, but that does NOT require
+        // a visible window: render it INVISIBLY (fully transparent + click-through). If the operator
+        // explicitly opened the diagnostic monitor, honor that and show it for real instead.
         if baseObserverRequested {
             await surface.setObserverVisible(name: Self.baseRecoverySurfaceName, visible: true)
+        } else {
+            await surface.setHeadlessRendering(name: Self.baseRecoverySurfaceName, enabled: true)
         }
         do {
             hostLog("Recovery boot: navigating to Terminal to run `\(command)`")
-            try await openRecoveryTerminalAndRun(surface: surface, command: command)
+            try await openRecoveryTerminalAndRun(
+                surface: surface, command: command, bundle: bundle)
             hostLog("Recovery boot: `\(command)` typed; waiting for the guest to power off")
             await surface.detach(name: Self.baseRecoverySurfaceName)
             // The typed `shutdown -h now` powers recoveryOS off; wait for it, force-stopping on overrun.
@@ -289,8 +296,17 @@ extension MacVMEngine {
     /// opens before the deadline — the caller treats that as a failed toggle (fail-closed).
     @available(macOS 13.0, *)
     private func openRecoveryTerminalAndRun(
-        surface: any MacVMSurfaceHost, command: String, timeout: TimeInterval = 300
+        surface: any MacVMSurfaceHost, command: String, bundle: MacVMBundle,
+        timeout: TimeInterval = 300
     ) async throws {
+        // A per-toggle diagnostics dir on the HOST: recovery has no vsock agent, so a stuck navigation
+        // gives no other evidence. We log what OCR reads each time the screen changes, and save
+        // framebuffer frames periodically + on timeout — so one failed run shows exactly which recovery
+        // screen it got stuck on and what text it could read there.
+        let label = command.contains("disable") ? "disable" : "enable"
+        let diagDir = bundle.provisioningDiagnosticsURL.appendingPathComponent(
+            "recovery-\(label)-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
         func pause(_ seconds: Double) async {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
@@ -313,18 +329,65 @@ extension MacVMEngine {
         func firstBox(_ recognized: [(text: String, box: CGRect)], _ labels: [String]) -> CGRect? {
             recognized.first(where: { row in labels.contains { Self.fuzzyEquals(row.text, $0) } })?.box
         }
+        // A click POINT for a menu label — robust to Vision merging a whole menu bar into ONE line
+        // ("Recovery File Edit Utilities Window"). First try a line that IS the label (its box center);
+        // else find a line that CONTAINS the label and estimate the label's x by its character offset
+        // within that line's box. This is what makes "Utilities"/"Terminal" clickable whether Vision
+        // splits the menu into per-item boxes (some frames) or merges it (others).
+        func pointForLabel(_ recognized: [(text: String, box: CGRect)], _ label: String)
+            -> (x: Int, y: Int)?
+        {
+            if let box = firstBox(recognized, [label]) {
+                return Self.clickPoint(forNormalizedBox: box)
+            }
+            let target = Self.ocrFold(label)
+            guard !target.isEmpty else { return nil }
+            for row in recognized {
+                let folded = Self.ocrFold(row.text)
+                guard let r = folded.range(of: target) else { continue }
+                let startOffset = folded.distance(from: folded.startIndex, to: r.lowerBound)
+                let midChar = Double(startOffset) + Double(target.count) / 2.0
+                let frac = midChar / Double(max(folded.count, 1))
+                let x = Int((row.box.minX + CGFloat(frac) * row.box.width) * 1920)
+                let y = Int((1 - row.box.midY) * 1200)
+                return (x, max(0, y))
+            }
+            return nil
+        }
+        func clickPoint(_ point: (x: Int, y: Int)) async {
+            await surface.send(name: Self.baseRecoverySurfaceName, .move(x: point.x, y: point.y))
+            await pause(0.2)
+            await surface.send(
+                name: Self.baseRecoverySurfaceName,
+                .click(x: point.x, y: point.y, button: .left, count: 1))
+        }
 
         let deadline = Date().addingTimeInterval(timeout)
         let agentPassword = try? resolveAgentPassword()
         let user = MacVMSettings.sshUser
         var selectedUser = false
         var answeredAuth = false
+        var lastLoggedText = ""
+        var frameSaves = 0
+        var nextFrameSave = Date()  // save a frame roughly every 30s so we see the stuck screen
         // Recovery presents its first screen a beat after boot; let it settle before the first OCR.
         await pause(12)
 
         while Date() < deadline {
             let recognized = await lines()
             let joined = recognized.map(\.text).joined(separator: " ")
+            // Trace what OCR actually reads, but only when it changes (so the log isn't spammed). This
+            // is the single most useful signal for a stuck nav: it names the screen we're looking at.
+            if joined != lastLoggedText {
+                lastLoggedText = joined
+                let shown = joined.isEmpty ? "<no text recognized>" : String(joined.prefix(200))
+                hostLog("recovery(\(label)) screen reads: \(shown)")
+            }
+            if Date() >= nextFrameSave {
+                nextFrameSave = Date().addingTimeInterval(30)
+                _ = await saveRecoveryFrame(surface: surface, into: diagDir, index: frameSaves)
+                frameSaves += 1
+            }
             // The MAIN Recovery window's center list ("Restore From Time Machine", "Reinstall macOS",
             // "Disk Utility"). Activating any of it — a click on its "Continue" button, or a Return —
             // opens a modal that BLOCKS the Utilities menu we actually need (the default selection,
@@ -334,12 +397,13 @@ extension MacVMEngine {
 
             // (a) Inside recoveryOS: open Terminal from the MENU BAR — Utilities ▸ Terminal. This is the
             //     ONLY correct way in; the center list must never be activated. Checked first, so a frame
-            //     that reads the menu bar wins over the center-window guard below.
-            if let utilities = firstBox(recognized, ["Utilities"]) {
-                await click(utilities)
+            //     that reads the menu bar wins over the center-window guard below. `pointForLabel` finds
+            //     "Utilities" even when Vision merges the whole menu bar into one line.
+            if let utilities = pointForLabel(recognized, "Utilities") {
+                await clickPoint(utilities)
                 await pause(1.2)  // let the menu drop before re-reading it
-                if let terminal = firstBox(await lines(), ["Terminal"]) {
-                    await click(terminal)
+                if let terminal = pointForLabel(await lines(), "Terminal") {
+                    await clickPoint(terminal)
                     await pause(3.5)  // Terminal cold-launch in recoveryOS
                     await runInRecoveryTerminal(
                         surface: surface, command: command, agentPassword: agentPassword)
@@ -351,28 +415,21 @@ extension MacVMEngine {
                 continue
             }
 
-            // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). SELECT the Options item
-            //     with a single click — that reveals a "Continue" button below it — then click CONTINUE
-            //     to enter recoveryOS. Two subtleties learned live:
-            //       • OCR finds the "Options" TEXT LABEL, but the clickable item is the GEAR ICON just
-            //         ABOVE it; clicking the label does not reliably select the item. So click ~70px
-            //         above the label center, onto the icon.
-            //       • Never press Return here — the default selection is the normal system disk, which a
-            //         Return would boot (SIP unchanged, dropping us out of Recovery).
-            if let options = firstBox(recognized, ["Options"]) {
-                let label = Self.clickPoint(forNormalizedBox: options)
-                let iconY = max(0, label.y - 70)  // the gear icon sits above its text label
-                await surface.send(name: Self.baseRecoverySurfaceName, .move(x: label.x, y: iconY))
-                await pause(0.2)
-                await surface.send(
-                    name: Self.baseRecoverySurfaceName,
-                    .click(x: label.x, y: iconY, button: .left, count: 1))
-                await pause(1.0)
-                // Options is now the SELECTED item, so Return activates it and enters recoveryOS. This
-                // is safe precisely because we've just selected Options — Return only ever boots the
-                // "default" selection, which is now Options, not the normal system disk. (Clicking the
-                // "Continue" button that appears below the icon proved unreliable via OCR/coords, so we
-                // drive it from the keyboard instead.)
+            // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). Detected by OCR, but
+            //     SELECTED by KEYBOARD — no gear-icon coordinate guess, no "Continue"-button hunt, both
+            //     of which proved fragile. "Options" is always the RIGHTMOST item, so arrow all the way
+            //     right (extra presses are no-ops once it's the rightmost selection) to land on it, then
+            //     Return to enter recoveryOS. Arrowing to Options FIRST is what makes the Return safe:
+            //     it never boots the default system disk.
+            // Detected by CONTAINMENT (Vision often merges "Macintosh HD Options" into one line, so a
+            // whole-line match misses it) — and driven by keyboard, so we only need to know we're here,
+            // not the exact box. The center-window guard below ensures this can't fire in the Recovery
+            // window (which has no "Options").
+            if !inRecoveryWindow, Self.fuzzyContains(joined, "Options") {
+                for _ in 0..<4 {
+                    await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "right"))
+                    await pause(0.3)
+                }
                 await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "return"))
                 await pause(6.0)  // recoveryOS takes a while to come up after Options is confirmed
                 continue
@@ -410,10 +467,31 @@ extension MacVMEngine {
             }
             await pause(2.0)
         }
+        // Timed out — grab a few final frames of the stuck screen for the host, then fail closed.
+        _ = await saveRecoveryFrame(surface: surface, into: diagDir, index: 900)
+        await pause(2.0)
+        _ = await saveRecoveryFrame(surface: surface, into: diagDir, index: 901)
+        hostLog(
+            "recovery(\(label)) TIMED OUT after \(Int(timeout))s; last OCR text: "
+                + (lastLoggedText.isEmpty ? "<none>" : String(lastLoggedText.prefix(200)))
+                + "; frames → \(diagDir.path)")
         throw MacVMError.provisionFailed(
             "could not reach recoveryOS Terminal to run `\(command)` within \(Int(timeout))s "
                 + "(the fully-automated Recovery navigation did not get past the startup picker / "
-                + "Utilities → Terminal path)")
+                + "Utilities → Terminal path). Host-side frames of the stuck screen: \(diagDir.path)")
+    }
+
+    /// Save one non-empty framebuffer grab of the recovery boot into `dir`. A real actor method (not a
+    /// nested closure) so the actor owns its `FileManager` use across the capture suspension.
+    private func saveRecoveryFrame(
+        surface: any MacVMSurfaceHost, into dir: URL, index: Int
+    ) async -> Bool {
+        guard let jpeg = await surface.capture(name: Self.baseRecoverySurfaceName), !jpeg.isEmpty
+        else { return false }
+        let url = dir.appendingPathComponent(String(format: "recovery-%03d.jpg", index))
+        guard (try? jpeg.write(to: url)) != nil else { return false }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return true
     }
 
     /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer its `[y/n]`

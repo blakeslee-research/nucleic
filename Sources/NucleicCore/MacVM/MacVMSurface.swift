@@ -56,6 +56,16 @@ public protocol MacVMSurfaceHost: AnyObject, Sendable {
     /// titled for the "the agent asked you to take the wheel" hand-off (`mac_vm_request_operator`), so
     /// the user can click and type straight into the guest. Default: no-op.
     func presentOperatorAssist(name: String, visible: Bool) async
+
+    /// Render the surface for host-side capture WITHOUT showing any window (`enabled: true`), or stop
+    /// (`enabled: false`). On recent macOS guests a **truly off-screen** VZ view's Metal layer isn't
+    /// driven, so programmatic framebuffer grabs come back blank — the view must be composited on a
+    /// real display to render. Normal computer-use sidesteps this with the in-guest agent's capture,
+    /// but recoveryOS has no agent, so its OCR navigation needs the framebuffer. This composites the
+    /// view on a display so it renders, but **invisibly** (fully transparent + click-through), so no VM
+    /// window appears and the guest never takes the user's keyboard/mouse. Default: no-op (falls back
+    /// to whatever off-screen rendering the platform provides).
+    func setHeadlessRendering(name: String, enabled: Bool) async
 }
 
 extension MacVMSurfaceHost {
@@ -65,6 +75,8 @@ extension MacVMSurfaceHost {
     public func setObserverVisible(name: String, visible: Bool) async {}
     /// Surfaces without an on-screen viewer inherit a no-op.
     public func presentOperatorAssist(name: String, visible: Bool) async {}
+    /// Surfaces with no invisible-render path inherit a no-op (rely on plain off-screen rendering).
+    public func setHeadlessRendering(name: String, enabled: Bool) async {}
 }
 
 extension Notification.Name {

@@ -555,11 +555,39 @@ if [ -z "$AGENT_APP_SRC" ]; then
   echo "      macOS 26 guest whose screenshots are blank). To add it: on the host run"
   echo "      scripts/build-vm-agent.sh, stage its dist/* next to this script, and re-run."
 else
-  # Install the app (a fresh copy every run — the bundle is tiny) and strip any quarantine xattr.
+  # STOP the running agent before replacing its bundle. It's a KeepAlive LaunchAgent, so on an
+  # auto-login session it is live during this pass — and if it (or launchd's KeepAlive respawn) races
+  # the `rm -rf`/copy, the result is a MALFORMED bundle: `codesign` reports "bundle format
+  # unrecognized, invalid, or unsuitable" and launchd then refuses to spawn it (EX_CONFIG / spawn
+  # failed), so the in-guest agent never comes up on the next boot. (The minimal exec-agent pass boots
+  # it out first for exactly this reason; the full pass must too.)
+  AGENT_UID="$(id -u "$AGENT_USER" 2>/dev/null || id -u)"
+  sudo /bin/launchctl bootout "gui/$AGENT_UID/$AGENT_BUNDLE_ID" 2>/dev/null || true
+  /bin/launchctl bootout "gui/$AGENT_UID/$AGENT_BUNDLE_ID" 2>/dev/null || true
+  sleep 1
+
+  # Copy the bundle with `ditto`, not `cp -R`: ditto is bundle-aware and reliably preserves an .app's
+  # structure + code signature (cp -R can mangle a bundle copied off a virtiofs share), then strip any
+  # quarantine xattr.
   sudo rm -rf "$AGENT_APP_DEST"
-  sudo cp -R "$AGENT_APP_SRC" "$AGENT_APP_DEST"
+  sudo /usr/bin/ditto "$AGENT_APP_SRC" "$AGENT_APP_DEST"
   sudo xattr -dr com.apple.quarantine "$AGENT_APP_DEST" 2>/dev/null || true
-  echo "    ✓ installed $AGENT_APP_DEST (from $AGENT_APP_SRC)."
+
+  # VERIFY the installed bundle before trusting it — an invalid bundle here is the difference between a
+  # working base and a clone whose agent silently never launches. One bounded re-copy on failure.
+  if ! sudo /usr/bin/codesign -v "$AGENT_APP_DEST" 2>/dev/null; then
+    echo "    ⚠ installed agent bundle failed codesign verification — re-copying with ditto …" >&2
+    sudo rm -rf "$AGENT_APP_DEST"
+    sudo /usr/bin/ditto "$AGENT_APP_SRC" "$AGENT_APP_DEST"
+    sudo xattr -dr com.apple.quarantine "$AGENT_APP_DEST" 2>/dev/null || true
+  fi
+  if sudo /usr/bin/codesign -v "$AGENT_APP_DEST" 2>/dev/null; then
+    echo "    ✓ installed $AGENT_APP_DEST (from $AGENT_APP_SRC; codesign valid)."
+  else
+    echo "    ✗ agent bundle at $AGENT_APP_DEST is INVALID (codesign rejects it) — the in-guest agent" >&2
+    echo "      will not launch. Details:" >&2
+    sudo /usr/bin/codesign -vvv "$AGENT_APP_DEST" 2>&1 | sed 's/^/        /' >&2 || true
+  fi
 
   # LaunchAgent: Aqua-session-only, RunAtLoad + KeepAlive (staged copy preferred, generated else).
   AGENT_LA_SRC="$(dirname "$AGENT_APP_SRC")/xyz.blakeslee.nucleic.vmagent.plist"

@@ -57,7 +57,13 @@ extension MacVMEngine {
     //     no MDM, no APNs, no OCR-for-privileges. The recipe gate now requires `policyGrantsVerified`.
     //     (Lane A/MDM remains available behind `nucleic.macvm.policyLane=mdm`.) Force every v8 base
     //     through the datastore lane.
-    public static let macOSProvisioningRecipe = 9
+    // v10: provisioner Phase 7d installed the in-guest agent with `cp -R` WITHOUT first stopping the
+    //     running KeepAlive LaunchAgent, so launchd's respawn raced the copy and left a MALFORMED
+    //     bundle (`codesign`: "bundle format unrecognized"; launchd: EX_CONFIG / spawn failed) — the
+    //     agent silently never launched on later boots. Fixed: bootout the agent first, copy with
+    //     `ditto` (bundle-aware), and verify with `codesign -v`. Every v9 base was built with the
+    //     broken copy, so force them all to reprovision onto the valid-bundle install.
+    public static let macOSProvisioningRecipe = 10
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
