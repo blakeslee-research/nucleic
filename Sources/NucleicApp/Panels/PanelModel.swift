@@ -108,6 +108,14 @@ struct PanelLayout: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    /// The identity and order of every placed pane, slot by slot — the value the panel
+    /// animations key on. Region sizes are deliberately *not* part of it: a divider drag
+    /// fires many changes a second and has to track the cursor exactly, while an
+    /// add / remove / move should spring into place.
+    var arrangement: [[UUID]] {
+        PanelSlot.allCases.map { instances(in: $0).map(\.id) }
+    }
+
     /// The same layout, but anonymized into a fresh working copy (new ids) so saved
     /// layouts and the live working arrangement never alias each other's `id`.
     func asWorkingCopy() -> PanelLayout {
