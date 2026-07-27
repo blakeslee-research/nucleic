@@ -2684,7 +2684,7 @@ private struct IntelligenceSettingsTab: View {
                 Toggle("Summarize tool calls with AI", isOn: $summarizeToolCalls)
                 if summarizeToolCalls {
                     Picker("AI summarizes", selection: $toolSummaryScopeRaw) {
-                        Text("Bash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
+                        Text("Nash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
                         Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
                     }
                 }
