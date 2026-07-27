@@ -110,7 +110,7 @@ clean_icloud_dupes() {
 clean_icloud_dupes
 
 # Per-mount scratch dir so a build from the VM share doesn't poison the host's .build/
-# (and vice versa). Empty on the host; a --scratch-path redirect on the /Volumes share.
+# (and vice versa). Empty on the host; a --scratch-path redirect on the virtiofs share.
 # Must be passed to BOTH the build and the --show-bin-path query so they agree. See
 # scripts/lib/build-scratch.sh and BUILD.md "Cross-environment builds".
 SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
