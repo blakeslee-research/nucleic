@@ -4739,7 +4739,11 @@ public final class AppStore: ConflictArbiter {
     ) async {
         guard await controller.hasWorktree else { return }
         guard let unmerged = try? await controller.unmergedFiles() else { return }
-        let alreadyDiffering = Set(candidates).intersection(unmerged)
+        // Directory-aware, matching `heldPathDisposition` — a declared *area* (or a path inside a
+        // submodule) is diverging when git reports anything overlapping it, never by string equality.
+        let alreadyDiffering = Set(candidates).filter { candidate in
+            unmerged.contains { ConflictDetector.pathsOverlap(candidate, $0) }
+        }
         guard !alreadyDiffering.isEmpty else { return }
         // Stamp each with the parent's current blob, so a later "no longer differs" can be told
         // apart from a discard/stash that reverted to that same blob (LOCKING §4.4).
@@ -4787,20 +4791,36 @@ public final class AppStore: ConflictArbiter {
             materialized = materialized.filter { held.contains($0.key) }  // prune to the live set
             materializedLockWork[sessionID] = materialized.isEmpty ? nil : materialized
         }
+        // Does a held path still have unmerged work under (or at) it? Matched by directory-aware
+        // OVERLAP, not string equality, because the two sides speak different vocabularies:
+        //
+        // - A held path can be a DIRECTORY (`check_conflict` invites "files/areas"), and the lock
+        //   table blocks siblings on it via the same overlap rule — but `git --name-only` never
+        //   emits a directory, so exact subtraction always classified it as nothing-to-protect and
+        //   freed it while files under it were unmerged.
+        // - Conversely git reports a SUBMODULE as its gitlink (`sub`), never `sub/foo.txt`, so an
+        //   exact match never fired for a lock on a file inside one.
+        //
+        // `pathsOverlap` is componentwise, so `src` still never matches `src2/x` (Conflict.swift).
+        func diverges(_ heldPath: String) -> Bool {
+            unmerged.contains { ConflictDetector.pathsOverlap(heldPath, $0) }
+        }
         // Arm: any held path observed diverging now, stamped with the parent's blob at this moment.
-        let newlyDiffering = unmerged.intersection(held).filter { materialized[$0] == nil }
+        let newlyDiffering = held.filter { materialized[$0] == nil && diverges($0) }
         if !newlyDiffering.isEmpty {
             let blobs = try await controller.parentBlobSHAs(Array(newlyDiffering))
             for path in newlyDiffering {
+                // A directory resolves to its TREE sha, which is exactly the right thing: it moves
+                // when anything beneath it moves.
                 materialized[path] = blobs[path] ?? Self.absentFromParent
             }
         }
         var result = HeldPathDisposition()
-        result.neverWritten = held.subtracting(materialized.keys).subtracting(unmerged)
+        result.neverWritten = held.filter { materialized[$0] == nil && !diverges($0) }
         // Candidates: materialized, still held, no longer differing. Landed only if the PARENT is
         // what moved — otherwise the worktree was reset/restored/stashed back onto the parent's
         // own unchanged content and nothing landed at all.
-        let settled = held.intersection(materialized.keys).subtracting(unmerged)
+        let settled = held.filter { materialized[$0] != nil && !diverges($0) }
         if !settled.isEmpty {
             let parentNow = try await controller.parentBlobSHAs(Array(settled))
             for path in settled {

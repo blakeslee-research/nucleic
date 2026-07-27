@@ -423,6 +423,34 @@ A lock releases when its file's work has **landed in the parent**, by any path:
    *Active* uncommitted edits to a locked file also still differ from the parent ⇒ the session
    legitimately keeps holding its own in-flight file (this is "active work," not "residue").
 
+   **Held paths and git paths are matched by OVERLAP, not equality (2026-07-27).** Acquisition
+   already blocks siblings with `ConflictDetector.pathsOverlap` (directory-aware), but release
+   compared held paths to `git --name-only` output by exact string, and the two speak different
+   vocabularies:
+
+   - A held path may be a **directory** — `check_conflict` invites "files/areas" — and git never
+     emits a directory, so an area lock was always classified as nothing-to-protect and freed
+     while files under it were unmerged.
+   - Git reports a **submodule** as its gitlink (`sub`), never `sub/foo.txt`, so a lock on a file
+     inside one never matched either.
+
+   Both directions are fixed by asking "does any unmerged path overlap this held path?".
+   `pathsOverlap` is componentwise, so `src` still never matches `src2/x`. A directory's
+   parent-side blob resolves to its **tree** sha, which moves when anything beneath it moves — so
+   the §4.4.2 parent-moved test works unchanged for areas.
+
+   The footprint diffs also run **`--no-renames`** (`GitWorktreeManager.unmergedFiles`): with
+   detection on, `--name-only` prints only a rename's *destination*, so a session that edited
+   `Old.swift` and then `git mv`'d it dropped `Old.swift` from the set, and its lock was freed
+   while that deletion was unmerged. Without detection git reports delete + add and both paths
+   stay accounted for. The set is only ever larger, which is the safe direction here.
+
+   **Known gap — case-only mismatch.** `normalize`/`pathsOverlap` are case-sensitive, so on a
+   case-insensitive filesystem an agent that spells a path `sources/foo.swift` takes a lock that
+   never matches git's `Sources/Foo.swift`. That is a *mutual-exclusion* hole (two sessions can
+   hold "the same" file and not block each other), not a premature release, and fixing it means
+   changing acquisition semantics — tracked separately.
+
 3. **Lifecycle.** An archived or *finished* holder releases everything (`releaseAll`), preserving
    today's behavior that "a finished/put-away session holds nothing."
 
@@ -758,6 +786,8 @@ diff/UI and as the basis of `hasLanded`, not as the lock authority.
 | Unrelated untracked file appears | Unaffected | Per-file check ignores it |
 | Agent `git stash`es / `reset --hard`s / reverts the edit | **Held** by the poll, reaped at turn end | Content matches the parent but the parent never moved — not a landing (§4.4.2) |
 | Rebase/merge/cherry-pick in progress in the worktree | **Held** | Transient tree — release never acts mid-operation (§4.4.2) |
+| Lock on a directory/area, unmerged file under it | **Held** | Overlap match, not string equality (§4.4.2) |
+| Session `git mv`s a file it edited | **Held** (both paths) | `--no-renames`, so the source path stays visible (§4.4.2) |
 | Session archived / finished | Released (all) | Lifecycle |
 | Session errored / interrupted (resumable), work unmerged | **Held** | Resumable terminal — content check only (§4.4.3) |
 | Session errored / interrupted, then idle past the archive clock | Released (all) | Lifecycle backstop |

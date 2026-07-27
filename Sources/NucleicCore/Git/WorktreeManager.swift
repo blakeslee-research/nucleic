@@ -412,12 +412,21 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// merge/squash/rebase: the content gate (`differing`) releases squashes/rebases at the
     /// moment they land, and the moving merge base releases ancestry-preserving merges even
     /// after `target` advances.
+    ///
+    /// **`--no-renames` is deliberate** (LOCKING §4.4). With rename detection on, `--name-only`
+    /// prints only a rename's *destination*, so a session that edited `Old.swift` and then
+    /// `git mv`'d it dropped `Old.swift` from this set — and a lock held on that path was read as
+    /// landed while the deletion was still unmerged, freeing it for a sibling to recreate. Without
+    /// detection git reports the pair as a delete plus an add, so both paths stay accounted for.
+    /// The set is only ever *larger* this way, which is the safe direction for everything built on
+    /// it: locks are held rather than dropped, and the autoship footprint is a non-empty check.
+    /// (`diff(of:)` keeps `--find-renames` — there a rename is a thing to *display*, not to hold.)
     public func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String] {
         let sinceMergeBase = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames",
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames",
              "\(target.value)...HEAD", "--"], in: worktree.path)
         let uncommitted = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", "HEAD", "--"],
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "HEAD", "--"],
             in: worktree.path)
         let untracked = Set(try await untrackedPaths(in: worktree.path))
         var changed = Set(sinceMergeBase.split(separator: "\n").map(String.init))
@@ -426,7 +435,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         guard !changed.isEmpty else { return [] }
 
         let vsTarget = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--find-renames", target.value, "--"],
+            ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", target.value, "--"],
             in: worktree.path)
         var differing = Set(vsTarget.split(separator: "\n").map(String.init))
         differing.formUnion(untracked)  // untracked files have no counterpart in target

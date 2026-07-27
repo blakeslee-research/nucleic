@@ -314,4 +314,97 @@ struct LockLifecycleLeakTests {
             await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"],
             "INTEGRITY VIOLATION: a peer claimed a local session id and then released its lock.")
     }
+
+    /// Regression: a lock on a DIRECTORY must be held while unmerged work sits under it.
+    ///
+    /// `check_conflict` invites "files/areas", and the lock table blocks siblings on a directory
+    /// via `pathsOverlap` — but `git --name-only` never emits a directory, so the release side's
+    /// exact-string subtraction always classified it as nothing-to-protect and freed it, while the
+    /// files beneath it were still unmerged.
+    @Test func directoryLockIsHeldWhileWorkUnderItIsUnmerged() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == doer }?.status == .awaitingInput }
+        store.openSessionID = doer
+        await waitFor { store.openSession?.id == doer && store.openSession?.worktreePath != nil }
+        let worktree = try #require(store.openSession?.worktreePath)
+
+        // The agent declares an AREA and writes a file inside it — genuinely unmerged work.
+        try repo.write("Sources/Feature/impl.swift", "let x = 1\n", in: worktree)
+        #expect(await store.arbitrate(
+            sessionID: doer, task: "build the feature", files: ["Sources/Feature"]).resolution
+            == .proceed)
+        #expect(await store.lockQueueSnapshot().files.map(\.path) == ["Sources/Feature"])
+
+        // Many poll passes, plus the turn-end sweep, must all leave it held.
+        try? await Task.sleep(for: .milliseconds(300))
+        await store.releaseCompletedSessionLocks(doer)
+        #expect(
+            await store.lockQueueSnapshot().files.map(\.path) == ["Sources/Feature"],
+            "INTEGRITY VIOLATION: a directory lock was freed while unmerged work sat under it.")
+    }
+
+    /// Regression: renaming an edited file must not read as that file having landed.
+    ///
+    /// The footprint diffs ran with `--find-renames`, and `--name-only` prints only a rename's
+    /// *destination* — so once git detected the rename the source path vanished from the unmerged
+    /// set entirely, and the turn-end sweep freed its lock while the deletion was still unmerged,
+    /// letting a sibling recreate the path.
+    ///
+    /// The file is deliberately long and the edit deliberately small: rename detection is a
+    /// similarity heuristic, so a short file rewritten wholesale is reported as delete+add and the
+    /// hole never opens. This is the shape that actually reproduces it.
+    @Test func renamingAnEditedFileDoesNotReleaseTheSourcePathLock() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        // A file that exists in the parent, long enough that a one-line edit leaves it ~95%
+        // similar — so `--find-renames` really does detect the rename below.
+        let body = (1...40).map { "let line\($0) = \($0)\n" }.joined()
+        try repo.write("Old.swift", body)
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "add Old.swift"])
+
+        let doer = try await store.createSession(in: project, title: "doer", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == doer }?.status == .awaitingInput }
+        store.openSessionID = doer
+        await waitFor { store.openSession?.id == doer && store.openSession?.worktreePath != nil }
+        let worktree = try #require(store.openSession?.worktreePath)
+        try await repo.run(["merge", "--no-edit", "main"], in: worktree)
+
+        // The agent edits one line of Old.swift and takes the lock on it.
+        try repo.write("Old.swift", body.replacingOccurrences(of: "let line7 = 7", with: "let line7 = 700"), in: worktree)
+        #expect(await store.arbitrate(
+            sessionID: doer, task: "edit", files: ["Old.swift"]).resolution == .proceed)
+        await waitForAsync { await store.lockQueueSnapshot().files.contains { $0.path == "Old.swift" } }
+        try await repo.run(["add", "-A"], in: worktree)
+        try await repo.run(["commit", "-m", "edit line 7"], in: worktree)
+
+        // Then it renames the file. Nothing has merged upward — main still has Old.swift.
+        try await repo.run(["mv", "Old.swift", "New.swift"], in: worktree)
+        try await repo.run(["commit", "-m", "rename"], in: worktree)
+        // Sanity: git really does collapse this to a single rename, which is what hid the source
+        // path. If this stops holding the test would pass for the wrong reason.
+        let detected = try await repo.git.checked(
+            ["diff", "--name-only", "--find-renames", "main...HEAD", "--"], in: worktree)
+        #expect(!detected.contains("Old.swift"))
+        #expect(detected.contains("New.swift"))
+
+        // Both release paths must keep the source path locked: its deletion hasn't landed.
+        await store.observeGitOp(sessionID: doer, argv: ["commit", "-m", "rename"], exitCode: 0)
+        try? await Task.sleep(for: .milliseconds(200))
+        await store.releaseCompletedSessionLocks(doer)
+        #expect(
+            await store.lockQueueSnapshot().files.contains { $0.path == "Old.swift" },
+            "INTEGRITY VIOLATION: renaming an edited file released the source path's lock while its deletion was unmerged.")
+    }
 }
