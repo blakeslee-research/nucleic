@@ -1594,6 +1594,40 @@ import Testing
         #expect(calls[3].kind == .dropped(count: 7))
     }
 
+    /// `policy` events (docs/NASH.md §4.3) are how a bypass attempt reaches the feed: an agent
+    /// that sets nash's old kill switch in its own environment gets an `ignored` row instead of a
+    /// shell that quietly stopped reporting. The `honored` twin records the operator break-glass.
+    @Test func decodesPolicyEvents() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("policy"), "seq": .number(1), "ts": .number(1),
+                    "lever": .string("NUCLEIC_NASH_DISABLE"), "value": .string("1"),
+                    "action": .string("ignored"), "note": .string("read only from the policy file"),
+                ]),
+                .object([
+                    "kind": .string("policy"), "seq": .number(2), "ts": .number(2),
+                    "lever": .string("disable"), "value": .string("1"),
+                    "action": .string("honored"), "note": .string("operator break-glass"),
+                ]),
+                // A lever with no name renders nothing a viewer could act on.
+                .object([
+                    "kind": .string("policy"), "seq": .number(3), "ts": .number(3),
+                    "value": .string("1"),
+                ]),
+            ]))
+        #expect(calls.count == 2)
+        #expect(
+            calls[0].kind
+                == .policy(
+                    lever: "NUCLEIC_NASH_DISABLE", value: "1", action: "ignored",
+                    note: "read only from the policy file"))
+        #expect(
+            calls[1].kind
+                == .policy(
+                    lever: "disable", value: "1", action: "honored", note: "operator break-glass"))
+    }
+
     @Test func decodesDataFlowEvents() throws {
         let calls = MCPApprovalServer.parseShellBatch(
             batch([

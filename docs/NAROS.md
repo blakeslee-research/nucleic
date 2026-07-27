@@ -36,8 +36,9 @@ is swapped: `ProjectSandbox.defaultImage` → `ghcr.io/abkslm/naros-agent:26.07`
 (NAROS_BRIDGE=1; sleep-loop fallback for non-narOS images), the bridge probe fast-paths
 on `ID=naros` + agent/runner VARIANT_ID, seeded passwd entries get nash where present,
 and the **`legacyShell` rollback lever** is live
-(`ContainerServiceSettings.legacyShell`: execs prefer `bash.real` + every hook env
-carries `NUCLEIC_NASH_DISABLE=1`). Also fixed: the base rootfs no longer keeps the
+(`ContainerServiceSettings.legacyShell`: execs prefer `bash.real` + the seeded
+`/etc/nucleic/nash.conf` carries `disable=1` — NASH.md §4.3, which moved the lever off the
+agent-writable environment). Also fixed: the base rootfs no longer keeps the
 build-time `copy://` pool in sources.list (runtime `apt update` was broken). Validated
 locally: package layer builds, full Swift build green, ContainerSandboxTests 38/38 (new:
 argv lever, hook-env lever, uid lockstep, pin). **Sequencing caution: the app's default
@@ -242,7 +243,7 @@ Nucleic components become real Debian packages, built in CI from in-repo sources
 | Package | Contents | Source |
 | --- | --- | --- |
 | `nash` | `/usr/local/bin/nash` (static musl, per-arch) | `shell/nash` (existing build) |
-| `nash-default-shell` | The NASH.md §7.1 divert block as maintainer scripts: divert `bash`/`dash`/`sh` → `.real`, symlink to nash, set `NUCLEIC_REAL_BASH`; `prerm` cleanly reverts. Depends: `nash` | new |
+| `nash-default-shell` | The NASH.md §7.1 divert block as maintainer scripts: divert `bash`/`dash`/`sh` → `.real`, symlink to nash; ships the root-owned `/etc/nucleic/nash.conf` operator policy (NASH.md §4.3) — no `NUCLEIC_REAL_BASH` export, since an env lever is one the agent can rewrite; `prerm` cleanly reverts. Depends: `nash` | new |
 | `naros-init` | PID-1 supervisor (§5) | new crate, `shell/naros-init` |
 | `naros` (CLI) | `naros info/version` introspection tool (§6.3); may ship as a multi-call binary with naros-init | new |
 | `naros-identity` | `uname(2)` release-tag interposer + `/etc/ld.so.preload` registration and the `/lib/modules` alias unit (§2.3) — the one artifact in `os/` that is a dynamic glibc `.so`, since it must interpose glibc processes | `os/src/naros-identity` |
@@ -561,7 +562,7 @@ the hypothetical `nucleic-sandbox:v8` — there is no separate v8.
 | Risk | Mitigation |
 | --- | --- |
 | trixie base bump breaks agent workflows (tool versions, python 3.13, gcc 14) | Corpus replay + parity sweep run *in the new image* before any pin flip; `edge` dogfood week; rollback = repoint one image pin (old v7 image remains published) |
-| Two risky changes ride one release (base bump + nash forcing) | Deliberate (one migration, locked); mitigated by nash's independent M0–M2 validation, the `NUCLEIC_NASH_DISABLE` / `legacyShell` levers isolating shell regressions from image regressions, and v7 rollback isolating the rest |
+| Two risky changes ride one release (base bump + nash forcing) | Deliberate (one migration, locked); mitigated by nash's independent M0–M2 validation, the policy-file kill switch / `legacyShell` levers (NASH.md §4.3) isolating shell regressions from image regressions, and v7 rollback isolating the rest |
 | Desktop flavor rides Debian testing (forky) to force GNOME 50 | Snapshot pinning freezes each release (testing churn only enters at a deliberate re-pin); the forky pocket is confined to the desktop VM flavor — containers/headless stay trixie; N5 acceptance = semantic-agent parity vs the Ubuntu guest; the pinned Ubuntu image remains a published rollback until N5 exits |
 | GNOME 50 not fully migrated in forky at pin time (or a freeze stalls it) | Fallback pocket (§7.4): CI rebuilds the missing GNOME 50 packages from experimental/Ubuntu sources into `naros-desktop`; scope limited to the delta and retired once forky catches up |
 | apt signing key compromise / repo hygiene | Key in CI secrets only, scoped publish credentials, key rotation drill in N6; images pin the key via `naros-keyring` so a repo hijack alone can't inject packages |

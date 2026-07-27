@@ -5577,6 +5577,11 @@ public final class AppStore: ConflictArbiter {
         case .dropped(let count):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
+        case .policy(let lever, let value, let action, _):
+            // A refused lever is an agent trying to switch off the layer recording it (docs/NASH.md
+            // §4.3), so this logs at `error` — it is the one kind here that is never routine.
+            commandLog.error(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=policy action=\(action, privacy: .public) lever=\(lever, privacy: .public) value=\(value, privacy: .public)")
         }
     }
 

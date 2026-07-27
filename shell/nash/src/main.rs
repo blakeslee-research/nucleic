@@ -1,26 +1,53 @@
 //! nash — the Nucleic agent shell (see docs/NASH.md).
 //!
-//! A thin binary around the vendored brush fork: installs the `nash-observe`
-//! recording gate (when `NUCLEIC_SHELL_*` config is present), registers the
-//! exit-time event flush, applies the compat fallback for `-c` input brush
-//! cannot parse, and otherwise defers entirely to brush's bash-compatible CLI.
+//! A thin binary around the vendored brush fork: loads the trusted operator policy
+//! (`policy`), installs the `nash-observe` recording gate (when `NUCLEIC_SHELL_*`
+//! config is present, or unconditionally under a `require_observation` policy),
+//! registers the exit-time event flush, applies the compat fallback for `-c` input
+//! brush cannot parse, and otherwise defers entirely to brush's bash-compatible CLI.
 
 use std::os::unix::process::CommandExt;
+
+mod policy;
 
 fn main() {
     // docs/NASH.md §2: let scripts/tests detect they are running under nash.
     // SAFETY: called before any other threads exist.
     unsafe { std::env::set_var("NUCLEIC_NASH", "1") };
 
-    // Kill switch (docs/NASH.md §4.1): behave as the real bash, verbatim argv.
-    if std::env::var("NUCLEIC_NASH_DISABLE").as_deref() == Ok("1") {
-        exec_real_bash();
-        // exec failed; fall through and run as nash rather than break the command.
-    }
+    // Operator levers come from the trusted policy file, never from the environment
+    // the observed process controls (docs/NASH.md §4.3).
+    let policy = policy::Policy::load();
 
-    let observing = nash_observe::install_from_env();
+    // Observation is installed *before* the levers are acted on, so that a bypass
+    // attempt and an operator break-glass both leave a row in the feed rather than a
+    // silence. Under `require_observation` this cannot be turned off from the env.
+    let observing =
+        nash_observe::install_from_env(policy.require_observation, &policy.fallback_spool());
     if observing {
         brush_shell::entry::set_exit_hook(Box::new(nash_observe::flush_sync));
+        for rejected in &policy.rejected {
+            nash_observe::report_policy(
+                &rejected.lever, &rejected.value, "ignored", &rejected.note);
+        }
+        if let Some(reason) = &policy.untrusted {
+            nash_observe::report_policy(
+                "policy-file", policy::POLICY_PATH, "ignored",
+                &format!("policy file not trusted ({reason}); operator levers unavailable"));
+        }
+    }
+
+    // Kill switch (docs/NASH.md §4.1): behave as the real bash, verbatim argv. Only
+    // the trusted policy can set this.
+    if policy.disable {
+        if observing {
+            nash_observe::report_policy(
+                "disable", "1", "honored",
+                "operator break-glass: re-execing the real bash, unobserved from here");
+            nash_observe::flush_sync();
+        }
+        exec_real_bash(&policy);
+        // exec failed; fall through and run as nash rather than break the command.
     }
 
     // Compat fallback (docs/NASH.md §4.1): if brush can't parse `-c` input
@@ -31,7 +58,7 @@ fn main() {
             if observing {
                 nash_observe::report_fallback(&format!("parse-error: {parse_err}"), &command);
             }
-            exec_real_bash();
+            exec_real_bash(&policy);
             // exec failed (no real bash available): let brush surface its own
             // parse error so the user sees a real diagnostic.
         }
@@ -85,13 +112,12 @@ fn try_parse(command: &str) -> Result<(), String> {
 
 /// Replaces this process with the preserved real bash, keeping argv intact.
 /// Returns only if every candidate exec fails.
-fn exec_real_bash() {
-    let mut candidates: Vec<String> = Vec::new();
-    if let Ok(explicit) = std::env::var("NUCLEIC_REAL_BASH") {
-        candidates.push(explicit);
-    }
-    candidates.push("/usr/bin/bash.real".into());
-    candidates.push("/bin/bash".into());
+///
+/// The target comes from the trusted policy (or the compiled-in defaults) — never
+/// from `NUCLEIC_REAL_BASH`, which would let the observed process choose what nash
+/// re-execs into (docs/NASH.md §4.3).
+fn exec_real_bash(policy: &policy::Policy) {
+    let candidates = policy.real_bash_candidates();
 
     let self_path = std::env::current_exe().ok();
     let args: Vec<String> = std::env::args().skip(1).collect();

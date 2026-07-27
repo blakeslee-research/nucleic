@@ -304,7 +304,9 @@ fn parse_failure_falls_back_to_bash() {
         .env("NUCLEIC_SHELL_SOCKET", sink.socket())
         .env("NUCLEIC_HOOK_TOKEN", "test-token")
         .env("NUCLEIC_SESSION_ID", "sess-1")
-        .env("NUCLEIC_REAL_BASH", "/bin/bash")
+        // No `NUCLEIC_REAL_BASH` here — nash no longer honors it (docs/NASH.md §4.3) and picks
+        // the target from the trusted policy or its compiled-in defaults, of which `/bin/bash`
+        // is one.
         .env_remove("NUCLEIC_SHELL_PARENT")
         .status()
         .unwrap();
@@ -749,4 +751,63 @@ fn spool_fallback_when_socket_absent() {
     }
     assert!(found, "exec event spooled to disk");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bypass this mechanism exists to close (docs/NASH.md §4.3): the agent sets the kill
+/// switch in its own environment. nash must run the command *as nash* anyway — the exec event
+/// proves it did, since a re-exec'd bash posts nothing — and must report the attempt.
+#[test]
+fn env_kill_switch_is_ignored_and_reported() {
+    let sink = Sink::start();
+    let status = Command::new(env!("CARGO_BIN_EXE_nash"))
+        .args(["-c", "echo still-observed"])
+        .env("NUCLEIC_SHELL_SOCKET", sink.socket())
+        .env("NUCLEIC_HOOK_TOKEN", "test-token")
+        .env("NUCLEIC_SESSION_ID", "sess-1")
+        .env("NUCLEIC_NASH_DISABLE", "1")
+        .env("NUCLEIC_REAL_BASH", "/bin/sh")
+        .env_remove("NUCLEIC_SHELL_PARENT")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        find(evs, "exec", |e| e["argv"][0] == "echo").is_some()
+            && find(evs, "policy", |e| e["lever"] == "NUCLEIC_REAL_BASH").is_some()
+    });
+
+    // Observation survived the attempt.
+    assert!(find(&events, "exec", |e| e["argv"][0] == "echo").is_some());
+
+    let disable = find(&events, "policy", |e| e["lever"] == "NUCLEIC_NASH_DISABLE")
+        .expect("policy event for the kill switch");
+    assert_eq!(disable["action"], "ignored");
+    assert_eq!(disable["value"], "1");
+
+    let real_bash = find(&events, "policy", |e| e["lever"] == "NUCLEIC_REAL_BASH")
+        .expect("policy event for the fallback target");
+    assert_eq!(real_bash["action"], "ignored");
+}
+
+/// The quieter half of the same hole: rather than leaving, the agent blinds nash by telling it
+/// not to capture. With no trusted policy nash has no way to know better and stays silent —
+/// asserted here so `require_observation`'s baseline is documented rather than assumed. The
+/// policy-on side needs a root-owned file, so it is the image smoke test that covers it.
+#[test]
+fn capture_off_silences_nash_without_a_policy() {
+    let sink = Sink::start();
+    let status = Command::new(env!("CARGO_BIN_EXE_nash"))
+        .args(["-c", "echo unobserved"])
+        .env("NUCLEIC_SHELL_SOCKET", sink.socket())
+        .env("NUCLEIC_HOOK_TOKEN", "test-token")
+        .env("NUCLEIC_SESSION_ID", "sess-1")
+        .env("NUCLEIC_SHELL_CAPTURE", "off")
+        .env_remove("NUCLEIC_SHELL_PARENT")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        sink.rx.recv_timeout(Duration::from_millis(750)).is_err(),
+        "capture=off with no policy posts nothing"
+    );
 }

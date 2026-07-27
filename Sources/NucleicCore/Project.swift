@@ -111,8 +111,8 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     ///
     /// **Rollback levers**, strongest first: repoint this pin to ``legacyImage`` (image-level
     /// rollback — the v7 image stays published); or set `ContainerServiceSettings.legacyShell`
-    /// (shell-level only: execs use the preserved real bash and nash is bypassed via
-    /// `NUCLEIC_NASH_DISABLE`, no image change). A per-project override (`ProjectSandbox.image`)
+    /// (shell-level only: execs use the preserved real bash and the seeded nash policy carries
+    /// `disable=1`, no image change). A per-project override (`ProjectSandbox.image`)
     /// rolls back one project.
     ///
     /// Two runtime escape hatches avoid waiting for an app release when only the CLIs need refreshing:
@@ -588,8 +588,10 @@ public enum ContainerServiceSettings {
     /// The nash **rollback lever** (docs/NASH.md M3 / docs/NAROS.md N2). narOS images force nash as
     /// the container's default shell (`/bin/sh`/`/bin/bash` diverted at image build); with this ON,
     /// containerized execs run under the preserved real shell instead: `agentShellArgv` stops
-    /// preferring nash, and every hook env carries `NUCLEIC_NASH_DISABLE=1`, which makes any nash
-    /// still reached through the divert immediately re-exec the preserved `bash.real` (nash's M1
+    /// preferring nash, and the container's seeded nash policy carries `disable=1` (docs/NASH.md
+    /// §4.3 — the lever moved off the agent-writable environment onto a root-owned file, and is
+    /// part of the seed recipe stamp so a flip re-seeds reused containers), which makes any nash
+    /// still reached through the divert immediately re-exec the preserved `bash.real` (nash's
     /// kill switch) — so shell-level regressions are isolatable from image regressions without
     /// re-pulling an image. Default off. Takes effect for agent turns started after the change.
     public static let legacyShellKey = "nucleic.container.legacyShell"
@@ -727,8 +729,9 @@ public enum HostShellSettings {
     }
 
     /// The single revert-everything lever (NASH.md §9.6), mirroring the container's
-    /// `nucleic.container.legacyShell`: every host site back on `/bin/zsh -lc`, and host hook env
-    /// carries `NUCLEIC_NASH_DISABLE=1` so even a stray nash re-execs the fallback shell.
+    /// `nucleic.container.legacyShell`: every host site back on `/bin/zsh -lc`. Nothing is injected
+    /// into the spawn env to enforce it — `hostShellArgv` simply picks zsh, since nash's own kill
+    /// switch is a root-owned policy file now, not an env var (docs/NASH.md §4.3).
     public static let legacyShellKey = "nucleic.host.legacyShell"
     public static var legacyShell: Bool { defaults.bool(forKey: legacyShellKey) }
 }

@@ -143,6 +143,9 @@ extension NashEvent.Kind {
         case .exec, .cd, .export: palette.neutral
         case .fallback: palette.attention
         case .dropped: palette.danger
+        // A refused lever is the strongest signal in this feed — something tried to switch its own
+        // observation off — so it takes the danger accent rather than the softer attention one.
+        case .policy: palette.danger
         }
     }
 }
@@ -300,6 +303,7 @@ struct NashEventRow: View {
         case .pipe: "|"
         case .fallback: "!"
         case .dropped: "✕"
+        case .policy: "⊘"
         }
     }
 
@@ -364,6 +368,12 @@ struct NashEventRow: View {
                 .font(.caption).foregroundStyle(palette.attention).lineLimit(1)
         case .dropped(let count):
             Text("\(count) event\(count == 1 ? "" : "s") dropped under back-pressure")
+                .font(.caption).foregroundStyle(palette.danger).lineLimit(1)
+        case .policy(let lever, let value, let action, _):
+            Text(
+                action == "honored"
+                    ? "operator lever \(lever)=\(value)"
+                    : "refused \(lever)=\(value) from the environment")
                 .font(.caption).foregroundStyle(palette.danger).lineLimit(1)
         }
     }
@@ -447,6 +457,9 @@ struct NashEventRow: View {
             return [("reason", reason)] + (input.isEmpty ? [] : [("input", input)])
         case .dropped(let count):
             return [("dropped", "\(count)")]
+        case .policy(let lever, let value, let action, let note):
+            return [("lever", lever), ("value", value), ("action", action)]
+                + (note.isEmpty ? [] : [("note", note)])
         }
     }
 

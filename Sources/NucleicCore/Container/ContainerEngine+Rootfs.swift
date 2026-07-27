@@ -63,19 +63,31 @@ extension ContainerEngine {
     /// command interceptor (``CommandInterceptor/installScript()``). A relaunch then re-seeds reused
     /// clones so they get the new shims instead of keeping the old ones. (The image toolchain itself is
     /// versioned separately by the image tag — see `ProjectSandbox.defaultImage`.)
-    static let seedRecipe = 1
+    ///
+    /// `2` adds nash's trusted policy file (docs/NASH.md §4.3).
+    static let seedRecipe = 2
 
-    /// Read the recipe a reused clone was seeded under, or `nil` if never recorded (pre-tracking or
-    /// never seeded).
-    private func recordedSeedRecipe(for name: String) -> Int? {
-        guard let text = try? String(contentsOf: instanceSeedRecipeURL(for: name), encoding: .utf8)
-        else { return nil }
-        return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
+    /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
+    /// rollback lever, which the nash policy file carries: since the lever no longer travels as an
+    /// (agent-writable) env var, flipping it has to invalidate a reused clone's seed so the next
+    /// start rewrites the file. Without this, the emergency lever would only reach containers
+    /// created after the flip.
+    static var seedRecipeStamp: String {
+        "\(seedRecipe)" + (ContainerServiceSettings.legacyShell ? "+legacyShell" : "")
     }
 
-    /// Record the current ``seedRecipe`` for `name` after a (re)seed. Best-effort.
+    /// Read the recipe stamp a reused clone was seeded under, or `nil` if never recorded
+    /// (pre-tracking or never seeded).
+    private func recordedSeedRecipe(for name: String) -> String? {
+        guard let text = try? String(contentsOf: instanceSeedRecipeURL(for: name), encoding: .utf8)
+        else { return nil }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Record the current ``seedRecipeStamp`` for `name` after a (re)seed. Best-effort.
     func recordSeedRecipe(for name: String) {
-        try? String(Self.seedRecipe).write(
+        try? Self.seedRecipeStamp.write(
             to: instanceSeedRecipeURL(for: name), atomically: true, encoding: .utf8)
     }
 
@@ -94,7 +106,7 @@ extension ContainerEngine {
         try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
         let instanceURL = instanceRootfsURL(for: spec.name)
         func reuse() -> (Containerization.Mount, Bool, Bool) {
-            let staleSeed = recordedSeedRecipe(for: spec.name) != Self.seedRecipe
+            let staleSeed = recordedSeedRecipe(for: spec.name) != Self.seedRecipeStamp
             return (
                 Containerization.Mount.block(format: "ext4", source: instanceURL.path, destination: "/"),
                 false, staleSeed)
@@ -210,6 +222,12 @@ extension ContainerEngine {
     /// shims and the command interceptor ahead of the real binaries on PATH. Best-effort.
     func seed(_ spec: ContainerSpec, in container: LinuxContainer) async {
         var script = "git config --system --add safe.directory '*' 2>/dev/null || true"
+        // nash's trusted operator policy (docs/NASH.md §4.3), written from the one place in the
+        // container's life that runs as root. Unconditional: every image Nucleic starts may end up
+        // running nash (narOS bakes it; older images get it seeded), and the file is inert where it
+        // doesn't. narOS also bakes a copy, so a container started outside this seed path is still
+        // covered; this write refreshes it with the current lever state.
+        script += "; " + CommandInterceptor.nashPolicyInstallScript() + " || true"
         if let uid = spec.runAsUID {
             // narOS images bake the `agent` user (uid `ContainerSpec.narosAgentUID` — the default
             // single-user-Mac host uid), so on the default path getent hits and nothing is

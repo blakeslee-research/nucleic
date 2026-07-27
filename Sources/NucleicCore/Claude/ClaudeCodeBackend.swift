@@ -1096,7 +1096,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // agent's `/bin/sh` IS nash (forced by the base image's divert), so point the
                 // shell observation env at this run's loopback approval server — exec/data-flow
                 // events reach the feed exactly as a containerized run's do (docs/NASH.md §6.2,
-                // §7.3), including the `legacyShell` lever's `NUCLEIC_NASH_DISABLE=1`. The git/gh
+                // §7.3). The `legacyShell` lever reaches nash through the trusted policy file
+                // rather than this env, which no longer carries a kill switch (§4.3). The git/gh
                 // hook vars ride along inertly (no shims on this surface; real git ignores them)
                 // and the bash tracer stays off — its trace script is container-seeded and absent
                 // here. On every other host (macOS, non-narOS Linux) this branch is skipped and

@@ -144,6 +144,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
         case pipe
         case fallback
         case dropped
+        case policy
 
         /// How the filter menu groups the kinds. The split is what an operator is actually looking
         /// for: the data nash intercepted, the shell state it watched change, or a problem with the
@@ -166,7 +167,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
             switch self {
             case .redirect, .cmdsub, .pipe: .dataFlow
             case .exec, .cd, .export: .shell
-            case .fallback, .dropped: .problems
+            case .fallback, .dropped, .policy: .problems
             }
         }
 
@@ -182,6 +183,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
             case .pipe: "Pipes"
             case .fallback: "Bash fallbacks"
             case .dropped: "Dropped events"
+            case .policy: "Shell policy"
             }
         }
 
@@ -197,6 +199,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
             case .pipe: "pipe"
             case .fallback: "bash"
             case .dropped: "lost"
+            case .policy: "policy"
             }
         }
 
@@ -221,6 +224,10 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
         case pipe(pipelineID: Int, fromIndex: Int, toIndex: Int, fromText: String, toText: String)
         case fallback(reason: String, input: String)
         case dropped(count: Int)
+        /// An operator lever nash saw (docs/NASH.md §4.3). `action` is `ignored` for one that came
+        /// from the environment — the agent's own writable channel — and `honored` for one the
+        /// trusted policy file set.
+        case policy(lever: String, value: String, action: String, note: String)
     }
 
     /// Monotonic per-launch sequence — the stable row identity (`at` collides within a batch,
@@ -497,6 +504,14 @@ public final class NashEventLog {
             return event(
                 .dropped, "dropped \(count) event\(count == 1 ? "" : "s") under back-pressure",
                 details: .dropped(count: count))
+        case .policy(let lever, let value, let action, let note):
+            // The summary leads with the verb because that is the fact an operator scanning the
+            // feed needs: "ignored NUCLEIC_NASH_DISABLE=1" is a command that tried to switch its
+            // own observation off, and it should read that way at a glance.
+            let assignment = value.isEmpty ? lever : "\(lever)=\(value)"
+            return event(
+                .policy, "\(action) \(assignment)", detail: note.isEmpty ? nil : note,
+                details: .policy(lever: lever, value: value, action: action, note: note))
         }
     }
 

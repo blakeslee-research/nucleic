@@ -656,6 +656,13 @@ public actor MCPApprovalServer {
                 bytes: Int, truncated: Bool, hash: String, previewB64: String)
             /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
             case fallback(reason: String, input: String)
+            /// An operator lever nash was asked to act on (docs/NASH.md §4.3). `action` is
+            /// `ignored` when the lever arrived through the environment — which the observed
+            /// process writes, so nash refuses it — and `honored` when the trusted policy file set
+            /// it. The `ignored` rows are the interesting ones: they are an agent's attempt to turn
+            /// off the layer watching it, and they exist so that attempt shows up as a row instead
+            /// of as a shell that quietly stopped reporting.
+            case policy(lever: String, value: String, action: String, note: String)
             /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
             case dropped(count: Int)
         }
@@ -3359,6 +3366,15 @@ public actor MCPApprovalServer {
                 kind = .fallback(
                     reason: event["reason"]?.stringValue ?? "",
                     input: event["input"]?.stringValue ?? "")
+            case "policy":
+                // A lever with no name says nothing a viewer could act on; drop it rather than
+                // render an empty row.
+                guard let lever = event["lever"]?.stringValue, !lever.isEmpty else { return nil }
+                kind = .policy(
+                    lever: lever,
+                    value: event["value"]?.stringValue ?? "",
+                    action: event["action"]?.stringValue ?? "ignored",
+                    note: event["note"]?.stringValue ?? "")
             case "dropped":
                 kind = .dropped(count: event["count"]?.intValue ?? 0)
             default:

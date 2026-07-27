@@ -59,17 +59,21 @@ public final class ExecSession {
     /// is no zsh fallback and no per-request override: a guest without nash installed refuses the
     /// exec (`nil` — the caller replies with an actionable `spawnError`) rather than silently
     /// degrading the observability boundary to zsh; provisioning hard-requires nash for exactly
-    /// that reason. The one exception is `NUCLEIC_NASH_DISABLE=1` in the agent's own environment —
-    /// the §4.1 operator break-glass for a compat emergency, set inside the guest, never reachable
-    /// from the host request. When nash runs, the returned env adds the spool config (NASH.md §6.2)
+    /// that reason. The one exception is the §4.1 operator break-glass — `disable=1` in the trusted
+    /// policy file (``NashPolicy/path``), which an operator writes with `sudo` inside the guest.
+    /// It used to be `NUCLEIC_NASH_DISABLE=1` in the agent daemon's environment; that channel is
+    /// gone on purpose (docs/NASH.md §4.3), because nash itself no longer honors the variable and
+    /// leaving it here would mean the top-level shell degraded while every shell it spawned kept
+    /// observing. When nash runs, the returned env adds the spool config (NASH.md §6.2)
     /// so the command's events land where the `shell-events` drain looks. Pure given its inputs;
-    /// the file-system probe is injectable for tests.
+    /// the file-system probes are injectable for tests.
     public static func shellInvocation(
         command: String, nashPath: String,
         environment: [String: String],
-        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
+        policyDisablesNash: () -> Bool = { NashPolicy.load().disable }
     ) -> (path: String, args: [String], environment: [String: String])? {
-        if environment["NUCLEIC_NASH_DISABLE"] == "1" {
+        if policyDisablesNash() {
             return ("/bin/zsh", ["-c", command], environment)
         }
         guard isExecutable(nashPath) else { return nil }

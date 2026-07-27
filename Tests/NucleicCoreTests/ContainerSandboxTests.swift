@@ -547,11 +547,12 @@ struct ContainerSandboxTests {
         #expect(on["NUCLEIC_HOOK_TOKEN"] == "tok")
     }
 
-    /// nash shell observation is always wired into the hook env (docs/NASH.md §6.2), and the
-    /// `legacyShell` rollback lever (NASH.md M3 / NAROS.md N2) injects `NUCLEIC_NASH_DISABLE=1`
-    /// so a diverted `/bin/sh` (nash, in narOS images) re-execs the preserved real bash for
-    /// every shell the agent spawns.
-    @Test func hookEnvWiresShellObservationAndLegacyShellLever() {
+    /// nash shell observation is always wired into the hook env (docs/NASH.md §6.2). The
+    /// `legacyShell` rollback lever is **not** here any more: it used to ride as
+    /// `NUCLEIC_NASH_DISABLE=1`, which put nash's kill switch in the agent's own environment
+    /// (§4.3). It now travels in the root-owned policy file the seed writes, so the hook env must
+    /// stay clean of it whichever way the setting is thrown.
+    @Test func hookEnvWiresShellObservationAndCarriesNoKillSwitch() {
         let id = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
 
         let env = CommandInterceptor.hookEnv(
@@ -568,9 +569,52 @@ struct ContainerSandboxTests {
         #expect(scratch["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] == "scratch-build")
 
         ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
+        defer {
+            ContainerServiceSettings.defaults.removeObject(
+                forKey: ContainerServiceSettings.legacyShellKey)
+        }
         let legacy = CommandInterceptor.hookEnv(
             host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: false)
-        #expect(legacy["NUCLEIC_NASH_DISABLE"] == "1")
+        // Even with the lever ON, the kill switch never enters the agent's environment — an agent
+        // that can read it can set it, and setting it is the bypass §4.3 closed.
+        #expect(legacy["NUCLEIC_NASH_DISABLE"] == nil)
+        // It rides in the trusted policy instead.
+        #expect(CommandInterceptor.nashPolicySource().contains("disable=1"))
+    }
+
+    /// nash's trusted operator policy (docs/NASH.md §4.3) — the channel that replaced the env
+    /// levers. What matters is that the seed writes it as **root-owned and not group/other
+    /// writable**, since that ownership is the entire reason nash trusts a line in it, and that
+    /// `require_observation` is on so a shell whose transport env was stripped still spools.
+    @Test func nashPolicyIsSeededRootOwnedAndRequiresObservation() {
+        let observing = CommandInterceptor.nashPolicySource(legacyShell: false)
+        #expect(observing.contains("require_observation=1"))
+        #expect(observing.contains("real_bash=\(CommandInterceptor.realBashPath)"))
+        #expect(observing.contains("disable=0"))
+
+        #expect(CommandInterceptor.nashPolicySource(legacyShell: true).contains("disable=1"))
+
+        let script = CommandInterceptor.nashPolicyInstallScript(legacyShell: false)
+        #expect(script.contains(CommandInterceptor.nashPolicyPath))
+        #expect(script.contains("chown 0:0 \(CommandInterceptor.nashPolicyPath)"))
+        #expect(script.contains("chmod 0644 \(CommandInterceptor.nashPolicyPath)"))
+        // The body travels base64-encoded, so no shell-quoting layer can mangle a policy line.
+        #expect(script.contains("base64 -d"))
+    }
+
+    /// Flipping `legacyShell` has to reach containers that already exist. The lever used to be an
+    /// env var computed per exec; now it is seeded content, so the recipe stamp carries it and a
+    /// reused clone re-seeds on the next start instead of keeping a stale policy file.
+    @Test func seedRecipeStampTracksTheLegacyShellLever() {
+        ContainerServiceSettings.defaults.removeObject(
+            forKey: ContainerServiceSettings.legacyShellKey)
+        let plain = ContainerEngine.seedRecipeStamp
+        ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
+        defer {
+            ContainerServiceSettings.defaults.removeObject(
+                forKey: ContainerServiceSettings.legacyShellKey)
+        }
+        #expect(ContainerEngine.seedRecipeStamp != plain)
     }
 
     /// Nucleic's own containerized exec argv (docs/NASH.md §7.2): prefer nash when the image has

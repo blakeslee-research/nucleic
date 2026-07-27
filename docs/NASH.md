@@ -6,7 +6,7 @@
 §7.2 Swift swap is in — `Project.swift` pin → `naros-agent:26.07`, exec argv/passwd
 prefer nash, the §7.6 probe gained the `ID=naros` fast path, and the `legacyShell`
 rollback lever is live (`ContainerServiceSettings.legacyShell` → execs use the
-preserved `bash.real` and every hook env carries `NUCLEIC_NASH_DISABLE=1`). Still open
+preserved `bash.real` and the seeded policy file carries `disable=1` — §4.3). Still open
 before the forcing is *shipped*: the M3 gate set — ≥99% corpus parity replayed
 **in-image**, <3% overhead, one clean dogfood week, zero unresolved fallback
 regressions. **Runner surface (§7.3) implemented via narOS N3**: `nucleic-runner`
@@ -44,8 +44,8 @@ override.** The macOS guest agent
 **`/usr/local/bin/nash -lc`**; a guest without nash **refuses the exec** with an actionable
 `spawnError` (rebuild the base) rather than degrading to zsh, and provisioning correspondingly
 hard-fails when no nash binary is staged. The only exception is the in-guest operator break-glass
-`NUCLEIC_NASH_DISABLE=1` (§4.1) — environment, not wire; the wire's former `shell:"zsh"` escape
-hatch is removed. *Incident note (2026-07-22/23): a `mac_vm_exec` "never returns" hang was briefly
+(§4.1) — `disable=1` in the root-owned policy file (§4.3), not wire and no longer environment;
+the wire's former `shell:"zsh"` escape hatch is removed. *Incident note (2026-07-22/23): a `mac_vm_exec` "never returns" hang was briefly
 mis-attributed to darwin nash. The real cause was an invisible per-user
 `kTCCServiceSystemPolicyNetworkVolumes` consent prompt against the agent bundle — the virtiofs
 workspace share counts as a network volume, so the first share-touching child blocked until the
@@ -152,7 +152,7 @@ trait is live in brush-core (allow-all, verdict-shaped, §4.2 as locked);
 `nash-observe` emits exec/cd/export-names/fallback/dropped events with
 near-live batching over unix-socket HTTP → TCP → JSONL spool; the `-c`
 parse-failure fallback re-execs preserved real bash after posting a `fallback`
-event; `NUCLEIC_NASH_DISABLE=1` kill switch works. Verified: 8/8 end-to-end
+event; the kill switch works (an env var at M2; the §4.3 policy file since). Verified: 8/8 end-to-end
 observation tests (`shell/nash/tests/observe.rs`), corpus 100% with capture
 off AND on, brush compat suite unchanged vs baseline (1684/6/377/38 —
 environmental failures only). M1 (Swift half) also complete: `/shell-event`
@@ -266,9 +266,14 @@ structure; §7.7 feeds it), [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md) (tr
   features (highlighting, completion) are stripped from the build.
 - A security boundary **in v1**. nash ships as an *observability* layer; enforcement stays
   where it is today (approval server, `HostExecPolicy`, PreToolUse hooks). A determined
-  command can still `exec /usr/bin/dash.real`; we record that it did. The hook API is
-  deliberately verdict-shaped so enforcement can be activated later without re-patching the
-  fork (§4.2), but that activation is out of scope for this plan's milestones.
+  command can still `exec /usr/bin/dash.real` — or, with the sandbox's passwordless `sudo`,
+  edit nash's own policy file; we record that it did. The hook API is deliberately
+  verdict-shaped so enforcement can be activated later without re-patching the fork (§4.2),
+  but that activation is out of scope for this plan's milestones.
+  **This is not a licence for opt-out levers**: §4.3 draws the line at levers *nash itself
+  reads*, which must come from a channel the observed process does not own. "Not a security
+  boundary" means we don't claim to stop a determined agent; it never meant handing one an
+  env var that turns the shell's observation off in a word.
 
 ---
 
@@ -356,13 +361,14 @@ docs/NASH.md                  # this doc
   - `NUCLEIC_HOOK_TOKEN`, `NUCLEIC_SESSION_ID` — existing auth/session vars
   - `NUCLEIC_SHELL_SPOOL` — spool dir for offline batches (default
     `/var/spool/nucleic-nash`)
-  - `NUCLEIC_SHELL_CAPTURE` — `off | meta | tap` (default `tap`; see §5)
-  - `NUCLEIC_NASH_DISABLE=1` — kill switch: immediately `exec` the real bash
-    (`NUCLEIC_REAL_BASH`, default `/usr/bin/bash.real`, falling back to `/bin/bash`)
-    with identical argv. This is the "get out of jail" lever for compat emergencies.
-  - `NUCLEIC_FALLBACK_SHELL` — the re-exec target for the §4.1 parse-failure path,
-    defaulting to the real bash on Linux and `/bin/zsh` on macOS, where bash is not what
-    the surrounding commands were written against (§7.5, §7.7.6)
+  - `NUCLEIC_SHELL_CAPTURE` — `off | meta | tap` (default `tap`; see §5). Under a
+    `require_observation` policy (§4.3) `off` from the environment is refused.
+- Reads its **levers** from the trusted policy file, never from the environment (§4.3):
+  the kill switch (`disable=1` — immediately `exec` the real bash with identical argv,
+  the "get out of jail" lever for compat emergencies) and that exec's target
+  (`real_bash`, default `/usr/bin/bash.real` falling back to `/bin/bash`).
+  `NUCLEIC_NASH_DISABLE` / `NUCLEIC_REAL_BASH` / `NUCLEIC_FALLBACK_SHELL` in the
+  environment are **ignored and reported** as `policy` events.
 - **Parse-failure fallback**: if brush-parser rejects input that looks like valid bash
   (parse error on `-c` input or a sourced file), nash emits a `fallback` event and re-execs
   the real bash with the same argv, so the agent's command still succeeds. This converts
@@ -407,6 +413,56 @@ Call sites (file names from brush-core `main`):
 The `Gate` default impl is allow-all/no-op, so the vendored fork remains mergeable with
 upstream and even upstreamable (a generic hook/gate API is a plausible upstream
 contribution, which would shrink our fork to zero).
+
+### 4.3 The trusted policy file (operator levers are not environment)
+
+**The rule: nash's levers are read from a root-owned file, never from the environment.**
+
+The environment is the agent's. It writes its own command line, `export`s at will, and has
+passwordless `sudo` in the sandbox. So for as long as the kill switch was
+`NUCLEIC_NASH_DISABLE=1`, the layer whose entire job is to watch the agent's commands could
+be switched off *by one of those commands* — and silently, since the switch was read before
+observation was installed and emitted nothing. Three variants of the same hole existed:
+
+| Bypass | What it did |
+| --- | --- |
+| `NUCLEIC_NASH_DISABLE=1 <cmd>` | exec'd the real bash, no event |
+| `NUCLEIC_REAL_BASH=<path>` | chose what nash re-execs into, for the kill switch *and* the parse-failure fallback |
+| `NUCLEIC_SHELL_CAPTURE=off`, or `env -u NUCLEIC_SHELL_HOOK_URL …` | left nash running as an ordinary shell that reported nothing — the quietest of the three |
+
+The levers now live in **`/etc/nucleic/nash.conf`** (macOS guests:
+`/Library/Application Support/Nucleic/nash.conf`), a `key=value` file nash honors only when
+it is a regular file (not a symlink), owned by uid 0, and not group/other-writable. A file
+that fails any of those is ignored and reported. It is `0644`, not `0600` — nash runs as the
+agent uid and must read it — so this is a trust boundary on **writes**, and the file holds no
+secret.
+
+| Key | Meaning |
+| --- | --- |
+| `disable=1` | the §4.1 break-glass: `exec` the real bash with identical argv |
+| `real_bash=<path>` | exec target for the break-glass and the parse-failure fallback |
+| `require_observation=1` | observation may not be turned off by the observed process: `NUCLEIC_SHELL_CAPTURE=off` from the environment is refused, and a shell that finds no transport configured spools to `/var/spool/nucleic-nash` for the drain (§6.2) instead of running silent |
+
+Who writes it: narOS bakes it (`nash-default-shell`), and `ContainerEngine.seed` rewrites it
+as root at container start, carrying `ContainerServiceSettings.legacyShell` into `disable`.
+Because that lever no longer travels as an env var, it is part of the **seed recipe stamp** —
+flipping it invalidates a reused clone's seed so the next start rewrites the file, which is
+what keeps the emergency lever reaching containers that already exist. The macOS VM guest
+agent reads the same file for its own shell choice (`ExecSession.shellInvocation`), so the
+daemon and every shell below it cannot disagree about whether observation is on.
+
+**The `policy` event.** Every lever nash sees becomes a feed row rather than a silence:
+`action: "ignored"` for one that came through the environment (with the lever name and value,
+so the attempt is legible), `action: "honored"` for one the trusted file set — including the
+break-glass itself, flushed before nash execs away, so "this shell went dark deliberately at
+10:04" is a row and not an absence of rows.
+
+**What this is and isn't.** It is a bar, not a wall, and §1's non-goal stands: the agent has
+`sudo`, so it can still edit this file, `exec /usr/bin/bash.real` directly, or run its work
+under `python3 -c`. What it can no longer do is go dark by accident, or by typing one
+variable, without leaving a record. Closing the rest means moving the boundary outside the
+sandbox — dropping the sudoers drop-in, root-only `.real` binaries, or exec auditing in the
+container runtime — which is a separate decision with its own cost to agent workflows.
 
 ---
 
@@ -502,8 +558,10 @@ double event volume for no new signal.
 Observation must never break work. Concretely: no hook may propagate an error into command
 execution; transport is fire-and-forget with short timeouts (inherit the shims' 1.5–2 s
 budget) and disk spool fallback; panics in `nash-observe` are caught at the hook boundary;
-and the kill switch (`NUCLEIC_NASH_DISABLE`) plus the preserved real bash mean any
-regression has a one-env-var mitigation while we fix forward.
+and the kill switch (`disable=1` in the trusted policy, §4.3) plus the preserved real bash
+mean any regression has a one-line mitigation while we fix forward. That the switch is now a
+root-owned file rather than an env var costs the operator a `sudo` and buys the property that
+the observed process cannot pull it.
 
 ---
 
@@ -596,7 +654,9 @@ RUN chmod 0755 /usr/local/bin/nash \
  && ln -sf /usr/local/bin/nash /bin/bash \
  && ln -sf /usr/local/bin/nash /bin/sh \
  && ln -sf /usr/local/bin/nash /bin/dash
-ENV SHELL=/usr/local/bin/nash NUCLEIC_REAL_BASH=/usr/bin/bash.real
+ENV SHELL=/usr/local/bin/nash
+# The fallback target is a §4.3 policy key (`real_bash`), never an ENV — an env lever is
+# one the agent can rewrite. /etc/nucleic/nash.conf ships in the same package.
 ```
 
 (Debian merged-usr: `/bin/sh` symlink handling verified in M0; `dpkg-divert` keeps apt
@@ -634,7 +694,7 @@ its sessions are **host runs** (`RunSpec.container = nil` — the container is t
 so no `ContainerSpec` seeding and no shims, and the containerized `hookEnv` merge never
 fires. Delivered instead: `CommandInterceptor.hostIsNarOS` (`/etc/os-release` `ID=naros`)
 keys a host-run variant in `ClaudeCodeBackend` — the report routes register and `hookEnv`
-(tracer off; `legacyShell` → `NUCLEIC_NASH_DISABLE=1` still honored) merges into the host
+(tracer off; `legacyShell` now reaches nash through the §4.3 policy file) merges into the host
 spawn env, pointed at the run's loopback approval server. nash exec/data-flow events reach
 the feed as on any surface, and the §9.4 argv convergence (`observeShellEvent` → git/gh
 ops) substitutes for the absent shims. Codex/Grok host runs start no approval server
@@ -676,8 +736,9 @@ zsh-isms, and macOS system shell cannot be diverted (SIP). Plan:
   the former `shell:"zsh"` escape hatch is removed — and a nash-less guest refuses the exec with an
   actionable `spawnError` rather than degrading. The agent account's login shell is also set to nash
   via `dscl` during provisioning. In-shell zsh-ism compat rides §4.1's own doctrine
-  (`NUCLEIC_FALLBACK_SHELL` defaults to `/bin/zsh` on macOS for the parse-failure re-exec), and
-  `NUCLEIC_NASH_DISABLE=1` remains the in-guest operator break-glass.
+  (the policy's `real_bash` defaults to `/bin/zsh` on macOS for the parse-failure re-exec), and
+  `disable=1` in the guest's `/Library/Application Support/Nucleic/nash.conf` (§4.3) remains the
+  in-guest operator break-glass.
 - The §10.6 darwin gate runs (differential harness + dogfood metric) remain owed as validation debt
   against this now-live surface.
 
@@ -778,8 +839,9 @@ narOS host-run branch (`ClaudeCodeBackend.swift:1066-1072`) is the exact pattern
 
 `hookEnv` is then reused as-is with `commandTracing: false` — the git/gh keys ride along
 inertly (no shims on the host; real git ignores them), `NUCLEIC_SESSION_ID` gives attribution,
-`NUCLEIC_HOOK_TOKEN` authenticates, and the `legacyShell` lever's `NUCLEIC_NASH_DISABLE=1`
-keeps working. Only `shellCapture` differs (§7.7.4).
+`NUCLEIC_HOOK_TOKEN` authenticates, and the `legacyShell` lever keeps working — via
+`hostShellArgv` picking zsh, since the lever no longer rides in this env (§4.3). Only
+`shellCapture` differs (§7.7.4).
 
 **App-scoped spawns** (Build/Run, and later Terminal) have no session and no approval server.
 Rather than start one, add a small loopback `HostShellEventListener` owned by `AppStore`:
@@ -862,7 +924,8 @@ authored against the user's actual machine. Layered response:
   distribution of authored commands rather than catching failures after the fact.
 - **Escape hatches.** A per-call `shell: "zsh"` field on `host_exec`, mirroring the macOS VM
   wire op (`AgentWire.swift:54`); the `nucleic.host.legacyShell` setting reverting all sites to
-  `/bin/zsh -lc`; and `NUCLEIC_NASH_DISABLE=1` still honored inside nash itself.
+  `/bin/zsh -lc`; and, inside nash itself, the §4.3 policy file's `disable=1` (an operator's
+  `sudo`, not an env var the agent could have set).
 
 #### 7.7.7 What this unlocks beyond the feed
 
@@ -966,8 +1029,8 @@ coordinator → AppStore → feed):
    superseded by `nucleic.container.shellCapture` = `off | meta | tap` (default `tap`),
    mapped to `NUCLEIC_SHELL_CAPTURE`. `nucleic.container.shellRetention` bounds the
    persisted data-flow history (per-session rows + global size budget, §9.4). A separate
-   rollback lever `nucleic.container.legacyShell` (default false) injects
-   `NUCLEIC_NASH_DISABLE=1` and restores the tracer wiring — one toggle to fully revert
+   rollback lever `nucleic.container.legacyShell` (default false) seeds `disable=1` into the
+   container's §4.3 policy file and restores the tracer wiring — one toggle to fully revert
    behavior without an image rollback. The host surface (§7.7) gets its **own** namespace,
    deliberately not sharing the container keys — a container rollback and a host rollback are
    different decisions: `nucleic.host.shell` (`nash | zsh`, default `zsh` until M5.5's gates
@@ -1070,7 +1133,8 @@ round-trip, per surface, with its own design doc.
 | Full iPhone sync strains LAN/relay bandwidth and phone storage | Previews are capped/redacted before they ever reach the sync layer; data-flow frames are low-priority behind approvals; phone-side ring with retention caps; relay verbosity throttling remains the backstop if measured cost is too high |
 | `nash` name prior art | The acronym ("Nucleic agent shell") both describes the tool and avoids the Almquist `ash` collision; no `nash` binary ships in our images; version string + `NUCLEIC_NASH=1` disambiguate; rename stays cheap |
 | Image/tag lockstep mistakes | Superseded by narOS: one `os/VERSION` constant + a CI assertion that the `Project.swift` pin matches a published stable `naros-agent` tag (NAROS §8) |
-| Agent bypasses nash (`exec /usr/bin/bash.real`) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification |
+| **Agent turns nash off via its own environment** (`NUCLEIC_NASH_DISABLE=1`, `NUCLEIC_REAL_BASH=…`, `NUCLEIC_SHELL_CAPTURE=off`) | **Closed** (§4.3, decided 2026-07-27 — previously "accepted"). Levers move to the root-owned `/etc/nucleic/nash.conf`; the env forms are ignored and emit a `policy` event, so the attempt is a feed row instead of a silence. `require_observation` also makes a stripped transport env spool rather than run silent |
+| Agent bypasses nash another way (`exec /usr/bin/bash.real`, `python3 -c`, `sudo` over the policy file) | Accepted (non-goal §1); the exec event recording the bypass is itself the observability win; `.real` paths can be policy-flagged in feed classification. Genuinely closing this means moving the boundary outside the sandbox (drop passwordless `sudo`, root-only `.real` binaries, runtime exec auditing) — a separate decision with real cost to agent workflows |
 | macOS zsh-isms | M5 gated; per-op `shell:` escape hatch; auto-fallback to zsh on parse failure |
 | **Host commands silently change meaning** under nash (parse fine, differ in word splitting / no-match globbing) — the one new failure mode §7.7 introduces, invisible to fallback telemetry | M5.5's gate is a **differential** replay diffing output *and* file-system delta vs zsh (§10.6), not a fallback-rate metric; `host_exec`'s tool description states the shell is bash-compatible so authored commands shift; per-call `shell:"zsh"`; `nucleic.host.legacyShell` |
 | **Host env regression** — `nash -l` doesn't source the user's zsh rc files, so a naive flip loses Homebrew/version-manager/toolchain env and commands fail `command not found` | `LoginShellEnv` snapshot lands and bakes on its own setting *before* the argv flip (§7.7.2); `PATH` already survives via the existing `LoginShellPATH.augment` chokepoint; explicit `spec.env` and Managed Git pins always win over the snapshot; degradation to `zsh -lc` is one setting away |
