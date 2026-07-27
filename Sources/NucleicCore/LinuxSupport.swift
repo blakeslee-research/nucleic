@@ -388,6 +388,9 @@ public actor MacVMManager {
     public func holdForBackgroundWait(_ session: SessionID) {}
     public func releaseBackgroundWait(_ session: SessionID) {}
     public func suspendIfIdle(_ session: SessionID) async {}
+    public func scheduleDoneReap(
+        _ session: SessionID, stillDone: @escaping @Sendable () async -> Bool
+    ) {}
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? { nil }
     public func restart(_ session: SessionID) async {}
     public func stop(name: String) async {}

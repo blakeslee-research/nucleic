@@ -84,6 +84,13 @@ public actor MacVMManager {
     /// last matching `finished` pauses them after arming the existing idle timer. `ensureRunning`
     /// clears the request when a follow-up starts, so live work is never frozen underneath itself.
     private var suspendWhenIdle: Set<String> = []
+    /// Deferred **full reclaim** of a Done chat's guests, by VM name: the grace timer armed by
+    /// ``scheduleDoneReap(_:stillDone:)`` that stops the guest and deletes its on-disk clone once the chat
+    /// has sat in Done long enough. Distinct from ``idleTimers`` in both effect and trigger — that one is
+    /// keyed on *guest inactivity* and only cuts power (and deliberately spares a disk-suspended guest so
+    /// resume keeps working), whereas this one is keyed on *chat state* and reclaims the disk too. Both can
+    /// be armed for the same VM; whichever fires first makes the other's work a no-op.
+    private var doneReapTimers: [String: Task<Void, Never>] = [:]
     /// VM names pinned alive because their session is in a **background wait** — it armed a
     /// `nucleic_monitor` and ended the turn to be re-invoked when the watch fires. While pinned, the
     /// idle timer is suppressed (see ``armIdleTimer(_:)``) so the guest isn't auto-killed out from
@@ -147,6 +154,7 @@ public actor MacVMManager {
     /// opaquely. (Enforcing it here would be a TOCTOU: the check and the boot aren't atomic across actors.)
     public func ensureRunning(_ spec: MacVMSpec) async throws -> (name: String, ipAddress: String) {
         cancelIdleTimer(spec.name)
+        cancelDoneReap(spec.name)  // real work arrived: the chat is no longer Done
         suspendWhenIdle.remove(spec.name)
         active[spec.name, default: 0] += 1
         idleTimeouts[spec.name] = spec.idleTimeout
@@ -282,6 +290,9 @@ public actor MacVMManager {
         for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
             pinned.insert(name)
             cancelIdleTimer(name)
+            // A chat that armed a monitor is *waiting*, not done — its guest must survive the wait, so drop
+            // any Done reap a `.waitingBackground` turn end may have raced in.
+            cancelDoneReap(name)
         }
     }
 
@@ -347,6 +358,58 @@ public actor MacVMManager {
         }
     }
 
+    /// Arm the **Done reap**: once the chat has been Done for ``MacVMSettings/doneReapGraceSeconds`` (5
+    /// minutes), stop its guests and delete their on-disk clones — the full reclaim that
+    /// ``suspendIfIdle(_:)``'s freeze deliberately stops short of.
+    ///
+    /// Suspend alone frees RAM and the concurrency slot but leaves tens of GB of clone on disk *forever*:
+    /// nothing else ever collects it, because launch reconcile keeps every live session's clone and the
+    /// idle timer skips a disk-suspended guest by design. So a Mac that ran a week of VM chats accumulated
+    /// every one of their disks. The grace period is what makes the delete safe to automate — the "one more
+    /// thing" follow-up that lands seconds after Done still thaws the original guest; only a chat the user
+    /// has genuinely walked away from is reclaimed, and its next turn transparently cold-boots a fresh
+    /// clone from the base.
+    ///
+    /// `stillDone` is re-evaluated when the timer fires, not just when it's armed: a follow-up turn that
+    /// never touches a VM (so nothing calls ``ensureRunning(_:)`` to cancel this) must not have its guest
+    /// deleted out from under it. Both the macOS and Linux names are armed; each is independently skipped
+    /// at fire time if it turned busy or pinned. Idempotent — re-arming restarts the grace period.
+    public func scheduleDoneReap(
+        _ session: SessionID, stillDone: @escaping @Sendable () async -> Bool
+    ) {
+        let grace = TimeInterval(MacVMSettings.doneReapGraceSeconds)
+        for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
+            cancelDoneReap(name)
+            doneReapTimers[name] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                await self?.reapIfStillDone(name, stillDone: stillDone)
+            }
+        }
+    }
+
+    /// Drop a pending Done reap. Deliberately per-*name* and internal: the eager cancels that matter are
+    /// the ones this actor already sees (``ensureRunning(_:)``, a background-wait pin, teardown/remove).
+    /// A chat that leaves Done **without** touching a VM has no cancel edge here at all — it's caught by
+    /// `stillDone` at fire time instead, which is why that re-check, not this, is the load-bearing guard.
+    private func cancelDoneReap(_ name: String) {
+        doneReapTimers[name]?.cancel()
+        doneReapTimers[name] = nil
+    }
+
+    private func reapIfStillDone(_ name: String, stillDone: @Sendable () async -> Bool) async {
+        doneReapTimers[name] = nil
+        // Busy or pinned: a turn or a background wait claimed the guest after the timer was armed. Leave it
+        // alone — the next Done transition re-arms a fresh grace period.
+        guard (active[name] ?? 0) == 0, !pinned.contains(name) else { return }
+        // Nothing to reclaim for the guest type this chat never booted (most boot only one).
+        guard await engine.vmExists(name) else { return }
+        guard await stillDone() else { return }
+        // Re-check across the two awaits above: either could have let a follow-up turn in.
+        guard (active[name] ?? 0) == 0, !pinned.contains(name) else { return }
+        _ = await remove(name: name)
+    }
+
     /// Stop and remove the session's VM (and its on-disk clone). Returns the name if it could NOT be
     /// removed, else `nil` (including when no such VM existed).
     @discardableResult
@@ -356,6 +419,7 @@ public actor MacVMManager {
         for name in [Self.vmName(for: session), Self.linuxVMName(for: session)] {
             if waitForActive { await waitUntilIdle(name) }
             cancelIdleTimer(name)
+            cancelDoneReap(name)
             suspendWhenIdle.remove(name)
             pinned.remove(name)
             active[name] = nil
@@ -438,6 +502,7 @@ public actor MacVMManager {
     @discardableResult
     public func remove(name: String) async -> Bool {
         cancelIdleTimer(name)
+        cancelDoneReap(name)  // the clone is going away; a pending reap has nothing left to reclaim
         suspendWhenIdle.remove(name)
         pinned.remove(name)
         active[name] = nil

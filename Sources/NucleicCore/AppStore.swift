@@ -1856,11 +1856,17 @@ public final class AppStore: ConflictArbiter {
     /// keep-list, so running early would GC a still-loading session's container/disks.
     private func reconcileSessionEnvironments() async {
         let active = Array(controllers.keys)
+        // A chat that was already Done when the app last quit gets no amnesty from the restart: the
+        // in-process Done reap died with the process, so drop those clones from the VM keep-list and let
+        // this GC collect them. Uses the same grace as the live reaper, measured from the chat's last
+        // update — without it, quitting during the grace window leaked the clone permanently, since every
+        // later launch would keep re-adding it to the keep-list.
+        let vmKeep = active.filter { !Self.isLongDone($0, summaries: summaries, now: now()) }
         // Local bindings so the structured children capture the (Sendable) actor handles.
         let containerManager = self.containerManager
         let macVMManager = self.macVMManager
         async let containerGC: Void? = containerManager?.reconcile(activeSessions: active)
-        async let vmDiskGC: Void? = macVMManager?.reconcile(activeSessions: active)
+        async let vmDiskGC: Void? = macVMManager?.reconcile(activeSessions: vmKeep)
         _ = await (containerGC, vmDiskGC)
         // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
         // service + preference). Launch is the first check; the loop then re-checks periodically.
@@ -2445,6 +2451,23 @@ public final class AppStore: ConflictArbiter {
             return (name, summary.lastUserMessageAt ?? summary.updatedAt)
         }
         return candidates.sorted { $0.lastUsed < $1.lastUsed }.map(\.name)
+    }
+
+    /// Whether this chat has been sitting in **Done** longer than the reap grace — the launch-time
+    /// counterpart to the live Done reap (``suspendVMIfCompleted(_:)``), which can't survive a quit.
+    /// Such a chat's guest clones are dropped from the VM keep-list so launch reconcile collects them.
+    ///
+    /// Conservative on both axes, because the cost of a wrong `true` is a discarded guest: "Done" is
+    /// ``SessionSummary/isCompleted`` — exactly what paints the row "Done" — and the wait is dated from
+    /// `updatedAt`, the last time *anything* moved in the chat. That timestamp is at or after the moment it
+    /// went Done, so the measured age only ever under-counts. A chat with no summary yet reads `false`.
+    nonisolated static func isLongDone(
+        _ sessionID: SessionID, summaries: [SessionSummary], now: Date,
+        grace: TimeInterval = TimeInterval(MacVMSettings.doneReapGraceSeconds)
+    ) -> Bool {
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else { return false }
+        guard summary.isCompleted else { return false }
+        return now.timeIntervalSince(summary.updatedAt) >= grace
     }
 
     /// Local, non-archived sessions that currently have a running macOS or Linux guest — the pool the
@@ -9047,10 +9070,11 @@ public final class AppStore: ConflictArbiter {
             }
             // Suspension is reversible and belongs to the displayed Done transition itself. Keep it
             // outside the clean-outcome gate below: an interrupted/max-turn run can still settle as
-            // Done, and a follow-up will transparently thaw its VM.
-            if disposition == .completed {
-                await self.suspendVMIfCompleted(sessionID)
-            }
+            // Done, and a follow-up will transparently thaw its VM. Called unconditionally — it
+            // re-reads the live session and no-ops unless the chat actually reads Done, which also
+            // catches the `.finished` run that never gets a `.completed` *disposition* but is every
+            // bit as Done (and holds a guest clone just the same).
+            await self.suspendVMIfCompleted(sessionID)
             // Finalize the chat (autoship + free its sandbox) only when the agent both
             // classified the turn done *and* the run actually completed cleanly. A run that
             // errored, was interrupted, or hit the turn cap can still leave done-looking prose
@@ -9128,17 +9152,44 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// A completed chat no longer needs guest CPU, so freeze either per-session macOS/Linux VM now.
-    /// The VM manager deliberately leaves its already-running idle TTL intact: a follow-up thaws the
-    /// guest transparently, while an untouched Done chat still reaches the existing stop path on time.
-    /// Re-check the live controller because classification and a new user turn can race.
+    /// A completed chat no longer needs guest CPU, so freeze either per-session macOS/Linux VM now — then
+    /// arm the **Done reap** that fully reclaims it (stop + delete its on-disk clone) if the chat is still
+    /// Done `MacVMSettings.doneReapGraceSeconds` later.
+    ///
+    /// The two steps are staged deliberately. Suspending is instant and reversible: it frees the guest's
+    /// RAM and its concurrency slot immediately, and a follow-up thaws it transparently. Deleting the clone
+    /// is neither, so it waits out a grace period — long enough that the ordinary "one more thing" reply
+    /// still lands on the original guest, short enough that a day of finished chats can't leave tens of GB
+    /// apiece parked on disk forever. Nothing else would collect them: launch reconcile keeps every live
+    /// session's clone, and the idle timer skips a disk-suspended guest by design.
+    ///
+    /// Re-check the live controller because classification and a new user turn can race — and hand the
+    /// manager that same check as a closure so the timer re-verifies Done when it *fires*, rather than
+    /// trusting a five-minute-old observation (a follow-up turn that never touches a VM would not otherwise
+    /// cancel the reap).
     private func suspendVMIfCompleted(_ sessionID: SessionID) async {
-        guard let macVMManager, let controller = controllers[sessionID] else { return }
-        let session = await controller.snapshot.session
-        guard session.lastTurnDisposition == .completed, session.status == .awaitingInput else {
-            return
-        }
+        guard let macVMManager, controllers[sessionID] != nil else { return }
+        guard await isChatDone(sessionID) else { return }
         await macVMManager.suspendIfIdle(sessionID)
+        await macVMManager.scheduleDoneReap(sessionID) { [weak self] in
+            guard let self else { return false }
+            return await self.isChatDone(sessionID)
+        }
+    }
+
+    /// Whether the chat currently reads as **Done** — a finished run, or an interactive chat whose last
+    /// turn the agent classified `.completed`. Mirrors ``SessionSummary/isCompleted`` (the property behind
+    /// the "Done" row label), but reads the live controller rather than a possibly-stale summary. A chat
+    /// with no controller — deleted, archived, or moved to another Mac — reads `false`: those paths
+    /// reclaim its VMs directly, so the reap has nothing to add.
+    func isChatDone(_ sessionID: SessionID) async -> Bool {
+        guard let controller = controllers[sessionID] else { return false }
+        let session = await controller.snapshot.session
+        switch session.status {
+        case .finished: return true
+        case .awaitingInput: return session.lastTurnDisposition == .completed
+        default: return false
+        }
     }
 
     /// On a session's first user message, derive a concise title and rename. Runs at

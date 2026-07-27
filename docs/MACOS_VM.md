@@ -552,13 +552,26 @@ Lifecycle mirrors the container manager ([RUNTIME_ARCHITECTURE](RUNTIME_ARCHITEC
   timer; `finished` marks it done and re-arms it. When the timer fires with no turn in flight, the VM
   is **stopped** (freeing its several GB of host RAM) but the on-disk clone is **kept**, so the next
   turn reboots it without re-installing. Default idle timeout 900 s.
+- **Done → suspend, then reap.** When a chat reaches **Done**, `AppStore.suspendVMIfCompleted` first
+  `suspendIfIdle`s its guests — instant and reversible, freeing their RAM *and* their concurrency slot
+  while a follow-up still thaws them transparently — and then arms the **Done reap**
+  (`MacVMManager.scheduleDoneReap`). If the chat is still Done `MacVMSettings.doneReapGraceSeconds`
+  (**300 s**) later, the reap stops each guest and **deletes its clone**, reclaiming the disk too.
+  Without it a suspended clone lived forever: launch reconcile keeps every live session's clone, and
+  the idle timer deliberately spares a disk-suspended guest so resume keeps working. The reap
+  re-checks Done when it *fires*, not just when armed, so a follow-up turn that never touches a VM
+  can't have its guest deleted underneath it; `ensureRunning` and a background-wait pin cancel it
+  outright. Container parity: `releaseSandboxIfCompleted` removes a Done chat's container immediately
+  — a container costs seconds to recreate, a guest clone costs a cold boot, hence the grace.
 - **Teardown.** `teardown(session)` stops the VM and deletes its clone bundle
   (`instances/<name>/`); `restart(session)` stops-then-reboots in place to reclaim RAM (skipped while
   a turn is in flight).
 - **Launch reconcile.** On launch `reconcile(activeSessions:)` → `reconcileDisk(keepNames:)` GCs
   stale clone bundles, keeping only the active sessions'. Daemonless, so this is pure on-disk GC (no
   running VM survives the process). Wired from `AppStore` at startup alongside the container
-  reconcile.
+  reconcile. It is also the **restart half of the Done reap**: `AppStore.isLongDone` drops any chat
+  that has been Done longer than the grace from the VM keep-list, so quitting during the grace window
+  doesn't grant its clone permanent amnesty (every later launch would otherwise re-keep it).
 - **Anti-nap.** While at least one VM is live **or the base is busy** (a build / provision / Recovery /
   app-injection pass — `baseIsBusy`), `MacVMEngine` holds a `ProcessInfo.beginActivity` assertion
   (`.userInitiatedAllowingIdleSystemSleep`, `.suddenTerminationDisabled`, `.automaticTerminationDisabled`)

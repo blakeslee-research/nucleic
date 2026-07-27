@@ -696,11 +696,12 @@ import UniformTypeIdentifiers
     /// because `NucleicProtocol` also exports a `SessionSummary` (the wire type).
     private func summary(
         id: String, status: SessionStatus, lastUser: Date?, updated: Date,
-        archived: Bool = false, hostID: String? = nil
+        archived: Bool = false, hostID: String? = nil, disposition: TurnDisposition? = nil
     ) -> NucleicCore.SessionSummary {
         let session = Session(
             id: SessionID(rawValue: id), projectID: ProjectID(rawValue: "p"), backend: .claudeCode,
             title: "t", status: status, transcriptPath: "/tmp/t", archived: archived,
+            lastTurnDisposition: disposition,
             lastUserMessageAt: lastUser, createdAt: updated, updatedAt: updated)
         var s = NucleicCore.SessionSummary(session, pendingApprovalCount: 0)
         s.hostID = hostID
@@ -844,7 +845,62 @@ import UniformTypeIdentifiers
         #expect(ids.isEmpty)
     }
 
+    // MARK: - Done reap (launch-time half: a chat that was Done when the app quit)
 
+    @Test func longDoneRequiresBothTheDoneStateAndTheFullGrace() {
+        let doneAt = Date(timeIntervalSince1970: 10_000)
+        let grace = TimeInterval(MacVMSettings.defaultDoneReapGraceSeconds)
+        let done = summary(
+            id: "AAAAAAAA", status: .awaitingInput, lastUser: doneAt, updated: doneAt,
+            disposition: .completed)
+
+        // Inside the grace window the clone is kept — this is the follow-up the grace exists for.
+        #expect(!AppStore.isLongDone(done.id, summaries: [done], now: doneAt + grace - 1))
+        // At the boundary and past it, it's reapable. (`>=`, so an exact-grace age counts.)
+        #expect(AppStore.isLongDone(done.id, summaries: [done], now: doneAt + grace))
+        #expect(AppStore.isLongDone(done.id, summaries: [done], now: doneAt + grace * 10))
+    }
+
+    @Test func longDoneSparesEveryChatThatIsNotActuallyDone() {
+        let at = Date(timeIntervalSince1970: 10_000)
+        let later = at + TimeInterval(MacVMSettings.defaultDoneReapGraceSeconds) * 10
+        // Long-idle but NOT done: awaiting input because the agent asked a question, mid-turn, or
+        // never classified. Age alone must never reap a guest — only age *in Done*.
+        let asked = summary(
+            id: "AAAAAAAA", status: .awaitingInput, lastUser: at, updated: at,
+            disposition: .awaitingInput)
+        let running = summary(id: "BBBBBBBB", status: .running, lastUser: at, updated: at)
+        let unclassified = summary(id: "CCCCCCCC", status: .awaitingInput, lastUser: at, updated: at)
+        let waiting = summary(
+            id: "DDDDDDDD", status: .awaitingInput, lastUser: at, updated: at,
+            disposition: .waitingBackground)  // armed a monitor — waiting, not done
+        let all = [asked, running, unclassified, waiting]
+        for s in all {
+            #expect(!AppStore.isLongDone(s.id, summaries: all, now: later))
+        }
+        // A chat with no summary at all (not yet hydrated) is never reaped on a guess.
+        #expect(!AppStore.isLongDone(SessionID(rawValue: "EEEEEEEE"), summaries: all, now: later))
+    }
+
+    @Test func longDoneCountsAFinishedRunAsDone() {
+        // `.finished` is Done without any disposition — a non-interactive run that simply ended. It
+        // holds a clone exactly like a classified interactive chat, so it must reap on the same clock.
+        let at = Date(timeIntervalSince1970: 10_000)
+        let grace = TimeInterval(MacVMSettings.defaultDoneReapGraceSeconds)
+        let finished = summary(id: "AAAAAAAA", status: .finished, lastUser: at, updated: at)
+        #expect(!AppStore.isLongDone(finished.id, summaries: [finished], now: at + grace - 1))
+        #expect(AppStore.isLongDone(finished.id, summaries: [finished], now: at + grace))
+    }
+
+    @Test func doneReapGraceIsFiveMinutesAndOverridable() async throws {
+        #expect(MacVMSettings.defaultDoneReapGraceSeconds == 300)  // the 5 minutes the policy promises
+        let suite = UserDefaults(suiteName: "macvm-test-\(UUID().uuidString)")!
+        await ContainerServiceSettings.withDefaults(suite) {
+            #expect(MacVMSettings.doneReapGraceSeconds == 300)
+            suite.set(30, forKey: MacVMSettings.doneReapGraceSecondsKey)
+            #expect(MacVMSettings.doneReapGraceSeconds == 30)
+        }
+    }
 
     // MARK: - Guidance
 
