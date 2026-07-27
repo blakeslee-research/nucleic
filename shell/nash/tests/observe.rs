@@ -467,6 +467,93 @@ fn pipe_links_captured_with_indices() {
     assert_eq!(decode_preview(link1), "1:a\n2:b\n3:c\n");
 }
 
+/// Each stage's exec event carries the slot that joins it to the links either side, so a viewer
+/// can name a link's producer and consumer (`printf … | grep …`) instead of showing bare indices.
+#[test]
+fn pipeline_stages_carry_their_slot_on_exec() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "printf 'a\\nb\\n' | grep -n . | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        ["printf", "grep", "cat"]
+            .iter()
+            .all(|c| find(evs, "exec", |e| &e["argv"][0] == c).is_some())
+            && evs.iter().any(|e| e["kind"] == "pipe")
+    });
+
+    let slot = |cmd: &str| {
+        find(&events, "exec", |e| &e["argv"][0] == cmd)
+            .unwrap_or_else(|| panic!("{cmd} exec event missing"))["pipeline"]
+            .clone()
+    };
+    for (cmd, index) in [("printf", 0), ("grep", 1), ("cat", 2)] {
+        assert_eq!(slot(cmd)["index"], index, "{cmd} is stage {index}");
+        assert_eq!(slot(cmd)["len"], 3, "{cmd} sees a three-stage pipeline");
+    }
+    // The stages and the links they connect share one id — that join is the whole point.
+    let pipeline_id = slot("printf")["id"].clone();
+    assert!(pipeline_id.is_number());
+    assert_eq!(slot("grep")["id"], pipeline_id);
+    assert_eq!(slot("cat")["id"], pipeline_id);
+    let pipe = find(&events, "pipe", |_| true).expect("pipe event");
+    assert_eq!(pipe["pipelineId"], pipeline_id);
+}
+
+/// A standalone command has no slot at all, so the field stays absent rather than reporting a
+/// meaningless stage 0 of 1.
+#[test]
+fn standalone_command_carries_no_pipeline_slot() {
+    let sink = Sink::start();
+    assert_eq!(run_nash(&sink, "echo alone").code(), Some(0));
+
+    let events = sink.events_until(|evs| find(evs, "exec", |e| e["argv"][0] == "echo").is_some());
+    let echo = find(&events, "exec", |e| e["argv"][0] == "echo").expect("echo exec event");
+    assert!(echo.get("pipeline").is_none(), "no pipeline field on a lone command");
+}
+
+/// A command substitution runs during a stage's *expansion*, before the stage's own command, so
+/// it must not claim the stage — otherwise `grep "$(printf x)" … | wc -l` reports `printf x` as
+/// what produced the piped bytes.
+#[test]
+fn command_substitution_does_not_claim_its_stage() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "grep \"$(printf a)\" /etc/hostname | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        find(evs, "exec", |e| e["argv"][0] == "grep").is_some()
+            && find(evs, "exec", |e| e["argv"][0] == "cat").is_some()
+    });
+    let printf = find(&events, "exec", |e| e["argv"][0] == "printf").expect("printf exec event");
+    assert!(
+        printf.get("pipeline").is_none(),
+        "the substituted command is an argument to stage 0, not stage 0"
+    );
+    let grep = find(&events, "exec", |e| e["argv"][0] == "grep").expect("grep exec event");
+    assert_eq!(grep["pipeline"]["index"], 0, "grep is what stage 0 actually ran");
+}
+
+/// A stage that is a compound command attributes the commands *inside* it to that same stage —
+/// they really are what that stage ran — while a nested pipeline takes over with its own id.
+#[test]
+fn nested_commands_inherit_their_enclosing_stage() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "{ echo one; echo two; } | cat > /dev/null");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        find(evs, "exec", |e| e["argv"][1] == "two").is_some()
+            && find(evs, "exec", |e| e["argv"][0] == "cat").is_some()
+    });
+    for arg in ["one", "two"] {
+        let ev = find(&events, "exec", |e| e["argv"][1] == arg).expect("echo exec event");
+        assert_eq!(ev["pipeline"]["index"], 0, "`echo {arg}` runs inside stage 0");
+    }
+    let cat = find(&events, "exec", |e| e["argv"][0] == "cat").expect("cat exec event");
+    assert_eq!(cat["pipeline"]["index"], 1);
+}
+
 #[test]
 fn pipe_sigpipe_consumer_exits_early() {
     // `yes | head` — the consumer closes after N lines; the producer must get

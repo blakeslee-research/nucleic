@@ -1439,7 +1439,47 @@ import Testing
         #expect(calls[0].environment == NashEnvironment.container(name: "scratch-build"))
         #expect(
             calls[0].kind
-                == .exec(argv: ["grep", "-n", "todo"], cwd: "/workspace", exitCode: 1, durationMs: 12))
+                == .exec(
+                    argv: ["grep", "-n", "todo"], cwd: "/workspace", exitCode: 1, durationMs: 12,
+                    pipeline: nil))
+    }
+
+    /// A stage of `a | b | c` carries the slot that joins its exec event to the pipeline's `pipe`
+    /// events, and the batch's `shellId` scopes the per-process pipeline counter.
+    @Test func decodesExecPipelineSlotAndShellID() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("exec"), "argv": .array([.string("sh")]),
+                    "cwd": .string("/workspace"), "exitCode": .number(0),
+                    "pipeline": .object([
+                        "id": .number(4), "index": .number(1), "len": .number(2),
+                    ]),
+                ])
+            ]))
+        #expect(calls.count == 1)
+        #expect(calls[0].shellID == "ab-12")
+        #expect(
+            calls[0].kind
+                == .exec(
+                    argv: ["sh"], cwd: "/workspace", exitCode: 0, durationMs: nil,
+                    pipeline: NashPipelineSlot(id: 4, index: 1, length: 2)))
+    }
+
+    /// A malformed or absent slot means "not in a pipeline" — the case for almost every command —
+    /// and must never cost the whole exec event.
+    @Test func execSurvivesAMalformedPipelineSlot() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("exec"), "argv": .array([.string("ls")]),
+                    "cwd": .string("/"), "exitCode": .number(0),
+                    "pipeline": .object(["id": .number(4)]),  // no index/len
+                ])
+            ]))
+        #expect(
+            calls.first?.kind
+                == .exec(argv: ["ls"], cwd: "/", exitCode: 0, durationMs: nil, pipeline: nil))
     }
 
     @Test func acceptsLegacyBatchWithoutEmitterAttribution() {
@@ -1546,7 +1586,9 @@ import Testing
                 ]),
             ]))
         #expect(mixed.count == 1)
-        #expect(mixed[0].kind == .exec(argv: ["true"], cwd: "/", exitCode: 0, durationMs: nil))
+        #expect(
+            mixed[0].kind
+                == .exec(argv: ["true"], cwd: "/", exitCode: 0, durationMs: nil, pipeline: nil))
 
         let notBatch = MCPApprovalServer.parseShellBatch(
             .object(["type": .string("command-batch"), "events": .array([])]))
@@ -1579,7 +1621,9 @@ import Testing
         #expect(calls.count == 2)
         #expect(
             calls[0].kind
-                == .exec(argv: ["git", "status"], cwd: "/workspace", exitCode: 0, durationMs: nil))
+                == .exec(
+                    argv: ["git", "status"], cwd: "/workspace", exitCode: 0, durationMs: nil,
+                    pipeline: nil))
         #expect(calls[1].kind == .cd(from: "/workspace", to: "/tmp"))
     }
 

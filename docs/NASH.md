@@ -437,7 +437,8 @@ the *real* fd — semantics (seekability, `O_APPEND` atomicity, `fstat` identity
 - record `{operator, path, mode, sizeBefore}` at setup;
 - after the command completes, record `sizeAfter` and read back the affected range
   (for `>`: `0..min(size, CAP)`; for `>>`: `sizeBefore..sizeBefore+CAP`; for `<`: head of
-  the file), attaching `bytes`, `truncated`, `sha256`, and a `preview` (first `CAP` bytes,
+  the file), attaching `bytes`, `truncated`, `hash` (FNV-1a, not a cryptographic digest — this is a
+  cheap did-these-bytes-repeat marker, not an integrity claim), and a `preview` (first `CAP` bytes,
   base64) to the event.
 - `CAP` default 64 KiB per redirection, configurable; binary data detected and previewed
   as hex head. Special files (`/dev/null`, `/dev/tty`, sockets, device nodes) are
@@ -458,7 +459,7 @@ never buffers unboundedly); if the tee task dies, the copy loop degrades to a ra
 ### 5.3 Pipe tees and command substitution
 
 `a | b` reports one `pipe` event per link: `{pipelineId, fromIndex, toIndex, bytes,
-truncated, preview, sha256}` via mechanism (b). This surfaces what the transcript never
+truncated, preview, hash}` via mechanism (b). This surfaces what the transcript never
 shows today — the intermediate data between stages (`curl … | sh` becomes *visible*).
 
 **Command substitution is captured; plain stdio is not** (locked decision). `$(…)` and
@@ -517,9 +518,9 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
       "pipeline": null, "nesting": {"depth": 0, "kind": "top"} },
     { "kind": "redirect", "seq": 2, "cmdSeq": 1, "op": ">>",
       "target": {"path": "/workspace/out.log"}, "mode": "append",
-      "bytes": 1832, "truncated": false, "sha256": "…", "previewB64": "…" },
+      "bytes": 1832, "truncated": false, "hash": "…", "previewB64": "…" },
     { "kind": "pipe", "seq": 3, "pipelineId": "p1", "fromIndex": 0, "toIndex": 1,
-      "bytes": 90210, "truncated": true, "previewB64": "…", "sha256": "…" },
+      "bytes": 90210, "truncated": true, "previewB64": "…", "hash": "…" },
     { "kind": "cd", "seq": 4, "from": "/workspace", "to": "/workspace/app" },
     { "kind": "cmdsub", "seq": 5, "cmdSeq": 6, "bytes": 41, "truncated": false,
       "previewB64": "…" },

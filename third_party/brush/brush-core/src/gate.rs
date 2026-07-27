@@ -22,6 +22,24 @@ pub struct ExecStart {
     /// nash: the redirections applied to this command (docs/NASH.md §5.2). The
     /// observer reads back the affected byte range after the command completes.
     pub redirects: Vec<RedirectRecord>,
+    /// nash: the pipeline stage this command occupies, when it runs as part of
+    /// `a | b | c` (docs/NASH.md §5.1). `None` for a standalone command.
+    pub pipeline: Option<PipelineSlot>,
+}
+
+/// Where a command sits in the pipeline it belongs to (docs/NASH.md §5.1).
+///
+/// Shares its `id` with the [`PipeEvent`]s of the same pipeline, which is what
+/// lets an observer name the commands either side of a link (`curl … | sh`)
+/// instead of reporting bare stage indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineSlot {
+    /// Correlates this stage with the pipeline's links; see [`PipeEvent::pipeline_id`].
+    pub id: u64,
+    /// Zero-based position of this stage within the pipeline.
+    pub index: usize,
+    /// Total number of stages in the pipeline.
+    pub len: usize,
 }
 
 /// How a redirection's data is captured after the command runs (docs/NASH.md §5.2).

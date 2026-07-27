@@ -5,15 +5,22 @@ import NucleicCore
 ///
 /// nash is the agent's own shell, so its gates see every command it runs *and* the data crossing
 /// every redirect, pipe, and `$(…)`. Only the exec events survive into the Control panel's command
-/// feed; the rest are reduced to a log line. This panel is the unreduced view — one row per
-/// emission, filterable by emitting environment and kind, with the (already in-guest-redacted)
-/// payload preview expandable inline. Reads straight off `AppStore.nashEvents`, so it fills in as
-/// the agent, its VMs, host commands, and managed containers work.
+/// feed; the rest are reduced to a log line. This panel is the unreduced view.
+///
+/// It is built around the interception, not the log: the three kinds that carry bytes render as a
+/// `source ──▸ destination` flow with the captured payload one click away, a pipe link names the
+/// commands either side of it rather than bare stage indices, and the kinds that merely narrate
+/// shell state stay gray behind them. Two dropdowns (emitter, kinds) and a search narrow the
+/// stream. Reads straight off `AppStore.nashEvents`, so it fills in as the agent, its VMs, host
+/// commands, and managed containers work.
 struct NashViewerPanel: View {
     let session: Session?
     @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
 
-    @State private var kindFilter: NashEvent.Kind?
+    /// Hidden rather than shown, so the default (empty) state is "everything" and a newly added
+    /// kind is visible without anyone opting in.
+    @State private var hiddenKinds: Set<NashEvent.Kind> = []
     @State private var environmentFilter: NashEnvironment?
     @State private var query = ""
     /// Auto-scroll to the newest row. Pausing lets you read while the agent keeps working.
@@ -35,118 +42,289 @@ struct NashViewerPanel: View {
         return available.sorted { $0.sortKey < $1.sortKey }
     }
 
+    /// The per-menu counts, tallied in one pass.
+    private struct Tallies {
+        var byKind: [NashEvent.Kind: Int] = [:]
+        var byEnvironment: [NashEnvironment: Int] = [:]
+    }
+
+    private func tally(_ events: [NashEvent]) -> Tallies {
+        var tallies = Tallies()
+        for event in events {
+            tallies.byKind[event.kind, default: 0] += 1
+            tallies.byEnvironment[event.environment, default: 0] += 1
+        }
+        return tallies
+    }
+
     /// Newest first — the log reads top-down, so the emission you just triggered is where your eyes
     /// already are.
-    private var events: [NashEvent] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        return allEvents.filter { event in
-            guard environmentFilter == nil || event.environment == environmentFilter else {
-                return false
-            }
-            guard kindFilter == nil || event.kind == kindFilter else { return false }
+    ///
+    /// Searching matches payloads, which are up to 64 KB each, so this is expensive enough that it
+    /// must run **once per render**: `body` computes it and hands it down. As a computed property
+    /// read by both the list and its follow-scroll, it was re-scanning every retained payload
+    /// several times per keystroke.
+    private func filtered(_ events: [NashEvent]) -> [NashEvent] {
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        return events.reversed().filter { event in
+            guard environmentFilter == nil || event.environment == environmentFilter else { return false }
+            guard !hiddenKinds.contains(event.kind) else { return false }
             guard !needle.isEmpty else { return true }
-            return event.summary.lowercased().contains(needle)
-                || event.detail?.lowercased().contains(needle) == true
-                || event.preview?.lowercased().contains(needle) == true
+            return event.matches(needle, pipeStages: stages(for: event))
         }
-        .reversed()
+    }
+
+    /// The commands nash saw as each stage of this row's pipeline. Empty for every kind but `pipe`.
+    private func stages(for event: NashEvent) -> [Int: NashPipelineStage] {
+        guard event.kind == .pipe, let session, let key = event.pipelineKey else { return [:] }
+        return store.nashEvents.stages(for: session.id, pipeline: key)
     }
 
     var body: some View {
         Group {
             if session == nil {
-                placeholder("No chat open")
+                placeholder(
+                    title: "No chat open",
+                    message: "Open a chat to watch what its shell does.")
             } else {
+                // Every pass over the ring happens here, once, and is handed down.
+                let retained = allEvents
+                let visible = filtered(retained)
                 VStack(spacing: 0) {
-                    controls
+                    controls(tally(retained), total: retained.count, visible: visible)
                     Divider()
-                    list
+                    list(visible, retainedCount: retained.count)
                 }
             }
         }
-        .onChange(of: session?.id) {
-            environmentFilter = nil
-            expanded.removeAll()
-        }
+        .onChange(of: session?.id) { clearFilters() }
     }
 
-    private var controls: some View {
-        HStack(spacing: 8) {
-            Picker("Environment", selection: $environmentFilter) {
-                Text("All environments").tag(NashEnvironment?.none)
-                ForEach(environments, id: \.self) { environment in
-                    Label(environment.label, systemImage: environment.systemImage)
-                        .tag(Optional(environment))
+    private func clearFilters() {
+        environmentFilter = nil
+        hiddenKinds.removeAll()
+        query = ""
+        expanded.removeAll()
+    }
+
+    // MARK: - Controls
+
+    private func controls(_ tallies: Tallies, total: Int, visible: [NashEvent]) -> some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 8) {
+                emitterMenu(tallies, total: total)
+                kindMenu(tallies, total: total)
+                Spacer(minLength: 0)
+                Button { follow.toggle() } label: {
+                    Image(systemName: follow ? "pause.circle" : "play.circle").font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(follow ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.accent))
+                .help(follow ? "Pause auto-scroll" : "Follow new emissions")
+                overflowMenu(visible)
+            }
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass").font(.system(size: 9)).foregroundStyle(.tertiary)
+                TextField("Search commands, paths, payloads", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.caption)
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 9))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.tertiary)
                 }
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .frame(maxWidth: 140)
-            .help("Filter by the environment that emitted the event")
-
-            Picker("Kind", selection: $kindFilter) {
-                Text("All kinds").tag(NashEvent.Kind?.none)
-                ForEach(NashEvent.Kind.allCases, id: \.self) { kind in
-                    Text(kind.label).tag(Optional(kind))
-                }
-            }
-            .pickerStyle(.menu).labelsHidden().fixedSize()
-
-            TextField("Filter", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption)
-                .frame(minWidth: 80)
-
-            Text("\(events.count)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .help("\(events.count) shown · \(session.map { store.nashEvents.total(for: $0.id) } ?? 0) since launch")
-
-            Button { follow.toggle() } label: {
-                Image(systemName: follow ? "pause.circle" : "play.circle")
-            }
-            .buttonStyle(.borderless)
-            .help(follow ? "Pause auto-scroll" : "Follow new emissions")
-
-            Button {
-                if let id = session?.id { store.nashEvents.clear(sessionID: id) }
-                expanded.removeAll()
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.borderless)
-            .help("Clear the retained rows")
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(AppTheme.hairline, lineWidth: 1))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
     }
 
-    private var list: some View {
+    /// Which environment's nash emitted the row. Only offered when the session has more than one —
+    /// a lone "Agent" menu is a control that can't change anything.
+    @ViewBuilder
+    private func emitterMenu(_ tallies: Tallies, total: Int) -> some View {
+        if environments.count > 1 {
+            let counts = tallies.byEnvironment
+            Menu {
+                menuChoice(
+                    "All environments", count: total, selected: environmentFilter == nil
+                ) { environmentFilter = nil }
+                Divider()
+                ForEach(environments, id: \.self) { environment in
+                    menuChoice(
+                        environment.label, systemImage: environment.systemImage,
+                        count: counts[environment] ?? 0, selected: environmentFilter == environment
+                    ) { environmentFilter = environment }
+                }
+            } label: {
+                menuLabel(
+                    environmentFilter?.label ?? "All",
+                    systemImage: environmentFilter?.systemImage ?? "square.stack.3d.up")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Filter by the environment that emitted the event")
+        }
+    }
+
+    /// Multi-select, grouped the way an operator thinks about the stream: the data nash intercepted,
+    /// the shell state it watched change, and problems with the observation itself.
+    private func kindMenu(_ tallies: Tallies, total: Int) -> some View {
+        let counts = tallies.byKind
+        return Menu {
+            menuChoice("All kinds", count: total, selected: hiddenKinds.isEmpty) {
+                hiddenKinds.removeAll()
+            }
+            ForEach(NashEvent.Kind.Group.allCases, id: \.self) { group in
+                let kinds = NashEvent.Kind.allCases.filter { $0.group == group }
+                Section(group.label) {
+                    Button("Only \(group.label.lowercased())") {
+                        hiddenKinds = Set(NashEvent.Kind.allCases).subtracting(kinds)
+                    }
+                    ForEach(kinds, id: \.self) { kind in
+                        Toggle(isOn: visibility(of: kind)) {
+                            Text("\(kind.label)  (\(counts[kind] ?? 0))")
+                        }
+                    }
+                }
+            }
+        } label: {
+            menuLabel(kindMenuTitle, systemImage: "line.3.horizontal.decrease.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Choose which kinds of emission to show")
+    }
+
+    private var kindMenuTitle: String {
+        let shown = NashEvent.Kind.allCases.filter { !hiddenKinds.contains($0) }
+        switch shown.count {
+        case NashEvent.Kind.allCases.count: return "All kinds"
+        case 1: return shown[0].label
+        default: return "\(shown.count) kinds"
+        }
+    }
+
+    private func overflowMenu(_ visible: [NashEvent]) -> some View {
+        Menu {
+            Button("Expand All Payloads") {
+                expanded = Set(visible.filter { $0.preview != nil }.map(\.id))
+            }
+            Button("Collapse All") { expanded.removeAll() }
+            Button("Copy Visible Rows") { Clipboard.copy(transcript(visible)) }
+            Divider()
+            Button("Clear Retained Rows", role: .destructive) {
+                if let id = session?.id { store.nashEvents.clear(sessionID: id) }
+                expanded.removeAll()
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.system(size: 11))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+
+    /// A flat, pasteable rendering of exactly what's on screen.
+    private func transcript(_ visible: [NashEvent]) -> String {
+        visible.map { event in
+            let time = event.at.formatted(date: .omitted, time: .standard)
+            return "\(time)  \(event.kind.badge.padding(toLength: 6, withPad: " ", startingAt: 0))  \(event.summary)"
+        }
+        .joined(separator: "\n")
+    }
+
+    private func visibility(of kind: NashEvent.Kind) -> Binding<Bool> {
+        Binding(
+            get: { !hiddenKinds.contains(kind) },
+            set: { visible in
+                if visible { hiddenKinds.remove(kind) } else { hiddenKinds.insert(kind) }
+            })
+    }
+
+    /// A menu row that reads as a choice: checkmark column, label, and how many rows it would show.
+    private func menuChoice(
+        _ title: String, systemImage: String? = nil, count: Int, selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack {
+                Image(systemName: "checkmark").opacity(selected ? 1 : 0)
+                if let systemImage { Image(systemName: systemImage) }
+                Text(title)
+                Spacer()
+                Text("\(count)")
+            }
+        }
+    }
+
+    private func menuLabel(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: systemImage).font(.system(size: 9))
+            Text(title).font(.caption).lineLimit(1)
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    // MARK: - List
+
+    private func list(_ visible: [NashEvent], retainedCount: Int) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    if events.isEmpty {
-                        Text(allEvents.isEmpty ? "No nash emissions yet." : "Nothing matches this filter.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(8)
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    if visible.isEmpty {
+                        emptyState(retainedCount: retainedCount)
                     }
-                    ForEach(events) { event in
+                    ForEach(visible) { event in
                         NashEventRow(
                             event: event,
+                            pipeStages: stages(for: event),
+                            showsEnvironment: environments.count > 1 && environmentFilter == nil,
                             isExpanded: expanded.contains(event.id),
                             toggle: { toggle(event) })
                         .id(event.id)
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: events.first?.id) {
-                guard follow, let newest = events.first?.id else { return }
+            .onChange(of: visible.first?.id) { _, newest in
+                guard follow, let newest else { return }
                 proxy.scrollTo(newest, anchor: .top)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func emptyState(retainedCount: Int) -> some View {
+        if retainedCount == 0 {
+            placeholder(
+                title: "Nothing from nash yet",
+                message: """
+                    nash is the agent's shell. Every command it runs shows up here — along with the \
+                    data crossing every pipe, redirect, and $(…), which nothing else in the app sees.
+                    """)
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+                    .font(.largeTitle).foregroundStyle(.tertiary)
+                Text("Nothing matches this filter")
+                    .font(.callout).foregroundStyle(.secondary)
+                Text("\(retainedCount) row\(retainedCount == 1 ? "" : "s") hidden")
+                    .font(.caption).foregroundStyle(.tertiary)
+                Button("Clear Filters") { clearFilters() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
         }
     }
 
@@ -154,101 +332,18 @@ struct NashViewerPanel: View {
         if expanded.contains(event.id) { expanded.remove(event.id) } else { expanded.insert(event.id) }
     }
 
-    private func placeholder(_ text: String) -> some View {
+    private func placeholder(title: String, message: String) -> some View {
         VStack(spacing: 8) {
             Image(systemName: "waveform").font(.largeTitle).foregroundStyle(.tertiary)
-            Text(text).font(.callout).foregroundStyle(.secondary)
+            Text(title).font(.callout).foregroundStyle(.secondary)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 260)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-/// One emission: timestamp, kind badge, summary over an optional structural detail line, and —
-/// for the data-flow kinds — a disclosure that reveals the captured payload preview.
-private struct NashEventRow: View {
-    let event: NashEvent
-    let isExpanded: Bool
-    let toggle: () -> Void
-
-    private var kindColor: Color {
-        switch event.kind {
-        case .exec: .blue
-        case .cd: .teal
-        case .export: .purple
-        case .redirect: .green
-        case .cmdsub: .mint
-        case .pipe: .indigo
-        case .fallback: .orange
-        case .dropped: .red
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(event.at, format: .dateTime.hour().minute().second())
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                Text(event.kind.label)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(kindColor)
-                    .frame(width: 58, alignment: .leading)
-                Label(event.environment.label, systemImage: event.environment.systemImage)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: 92, alignment: .leading)
-                    .help("Emitted by \(event.environment.label)")
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(event.summary)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(event.kind == .dropped ? Color.red : .primary)
-                    if let detail = event.detail {
-                        Text(detail)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-                if event.preview != nil {
-                    Button(action: toggle) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                }
-            }
-            if isExpanded, let preview = event.preview {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(preview)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                    if event.truncated {
-                        Text("… truncated (nash caps previews)")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppTheme.sidebar, in: RoundedRectangle(cornerRadius: 4))
-                .padding(.leading, 66)
-            }
-        }
-        .textSelection(.enabled)
-    }
-}
-
-private extension NashEnvironment {
-    var systemImage: String {
-        switch kind {
-        case .agent: "sparkles"
-        case .host: "desktopcomputer"
-        case .macVM: "macwindow"
-        case .linuxVM: "display"
-        case .container: "shippingbox"
-        case .app: "hammer"
-        }
+        .padding(.vertical, 40)
     }
 }

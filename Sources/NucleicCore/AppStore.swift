@@ -5514,7 +5514,7 @@ public final class AppStore: ConflictArbiter {
         nashEvents.record(sessionID: sessionID, call: call, at: now())
 
         switch call.kind {
-        case .exec(let argv, let cwd, let exitCode, let durationMs):
+        case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
             if head == "git" {
                 await observeGitOp(sessionID: sessionID, argv: Array(argv.dropFirst()), exitCode: exitCode)
@@ -5572,7 +5572,7 @@ public final class AppStore: ConflictArbiter {
             environment: .app(
                 origin: origin, label: origin.hasPrefix("buildrun:") ? "Build & Run" : "App"),
             at: now())
-        if case .exec(let argv, let cwd, let exitCode, _) = call.kind {
+        if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
             commandLog.notice(
                 "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
             )

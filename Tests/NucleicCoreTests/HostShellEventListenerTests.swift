@@ -59,7 +59,9 @@ import Testing
         #expect(delivered.0 == "buildrun:p1")
         #expect(
             delivered.1.kind
-                == .exec(argv: ["swift", "build"], cwd: "/proj", exitCode: 0, durationMs: 5))
+                == .exec(
+                    argv: ["swift", "build"], cwd: "/proj", exitCode: 0, durationMs: 5,
+                    pipeline: nil))
 
         // Retiring the token closes the door: the same token now 401s (no spool — §7.7.3).
         await listener.unregister(token: registration.token)

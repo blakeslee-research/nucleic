@@ -41,6 +41,12 @@ pub struct ExecutionParameters {
     // `gate::ExecStart` for post-run read-back (docs/NASH.md §5.2). Empty unless
     // observation is active and the command has redirects.
     pub(crate) nash_redirects: Vec<crate::gate::RedirectRecord>,
+    // nash: the pipeline stage the command being built belongs to, stamped onto
+    // its `gate::ExecStart` so the observer can name the stages either side of a
+    // pipe link (docs/NASH.md §5.1). Inherited by nested commands — a command
+    // inside a stage's subshell or brace group belongs to that same stage — and
+    // overwritten only when a nested pipeline starts its own.
+    pub(crate) nash_pipeline: Option<crate::gate::PipelineSlot>,
 }
 
 impl ExecutionParameters {
@@ -488,19 +494,23 @@ async fn spawn_pipeline_processes(
     let mut spawn_results = VecDeque::new();
     let mut process_group_id: Option<i32> = None;
 
+    // nash: when observation is active, one id per multi-stage pipeline correlates
+    // both its tapped links and the exec events of the stages either side of them
+    // (docs/NASH.md §5.3). `None` on the unobserved fast path and for a lone
+    // command, where there is no link to tap and nothing to correlate.
+    let nash_pipeline_id = if pipeline_len > 1 && crate::gate::is_active() {
+        Some(crate::gate::next_pipeline_id())
+    } else {
+        None
+    };
+
     // Create pipes to use between commands, but only bother doing so if there's more than one
     // command.
     if pipeline_len > 1 {
-        // nash: when observation is active, interpose a tee on each link so the
-        // bytes flowing `a | b` are captured (docs/NASH.md §5.3). Off otherwise —
-        // no extra pipe/thread on the unobserved fast path.
-        let nash_pipeline_id = if crate::gate::is_active() {
-            Some(crate::gate::next_pipeline_id())
-        } else {
-            None
-        };
         for link in 0..(pipeline_len - 1) {
             if let Some(pipeline_id) = nash_pipeline_id {
+                // nash: interpose a tee on the link so the bytes flowing `a | b` are
+                // captured (docs/NASH.md §5.3).
                 // Producer writes `a_write`; a copier moves bytes to `b_write`;
                 // consumer reads `b_read`. Slots stay identical to the untapped
                 // case, so the pop-ordering below is unchanged.
@@ -538,6 +548,17 @@ async fn spawn_pipeline_processes(
 
         // Set up parameters appropriate for this command.
         let mut cmd_params = params.clone();
+
+        // nash: stamp this stage's slot so its exec event can be joined to the links
+        // either side of it. Only when this pipeline is itself tapped — a lone command
+        // must keep any slot inherited from the stage that contains it.
+        if let Some(id) = nash_pipeline_id {
+            cmd_params.nash_pipeline = Some(crate::gate::PipelineSlot {
+                id,
+                index: current_pipeline_index,
+                len: pipeline_len,
+            });
+        }
 
         // Install pipes.
         if let Some(Some(reader)) = pipe_readers.pop() {

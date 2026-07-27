@@ -627,8 +627,12 @@ public actor MCPApprovalServer {
     /// shims and the (retired) bash tracer.
     public struct ShellReportCall: Sendable, Equatable {
         public enum Kind: Sendable, Equatable {
-            /// A simple command that ran (external, builtin, or function).
-            case exec(argv: [String], cwd: String, exitCode: Int, durationMs: Int?)
+            /// A simple command that ran (external, builtin, or function). `pipeline` is present
+            /// only when it ran as a stage of `a | b | c`, and shares its id with that pipeline's
+            /// `pipe` events so the two can be joined (docs/NASH.md §5.1).
+            case exec(
+                argv: [String], cwd: String, exitCode: Int, durationMs: Int?,
+                pipeline: NashPipelineSlot?)
             /// A successful `cd`.
             case cd(from: String, to: String)
             /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
@@ -657,16 +661,22 @@ public actor MCPApprovalServer {
         /// Emitter attribution from the batch envelope. Nil is backward-compatible and means the
         /// session's own agent unless the ingestion site (for example a VM spool drain) overrides it.
         public let environment: NashEnvironment?
+        /// The emitting nash process (`shellId` on the batch envelope). Scopes that process's
+        /// pipeline counter, which restarts at 1 in every shell — see ``NashPipelineKey``.
+        public let shellID: String?
         public init(
-            kind: Kind, sessionID: String?, environment: NashEnvironment? = nil
+            kind: Kind, sessionID: String?, environment: NashEnvironment? = nil,
+            shellID: String? = nil
         ) {
             self.kind = kind
             self.sessionID = sessionID
             self.environment = environment
+            self.shellID = shellID
         }
 
         public func attributed(to environment: NashEnvironment) -> ShellReportCall {
-            ShellReportCall(kind: kind, sessionID: sessionID, environment: environment)
+            ShellReportCall(
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
         }
     }
 
@@ -3249,15 +3259,25 @@ public actor MCPApprovalServer {
             kind: message["environmentKind"]?.stringValue,
             id: message["environmentId"]?.stringValue,
             label: message["environmentLabel"]?.stringValue)
+        let shellID = message["shellId"]?.stringValue
         return (message["events"]?.arrayValue ?? []).compactMap { event in
             let kind: ShellReportCall.Kind
             switch event["kind"]?.stringValue {
             case "exec":
+                // `pipeline` is absent for a standalone command — the overwhelming majority — so a
+                // missing object means "not in a pipeline", not a malformed event.
+                let pipeline = event["pipeline"].flatMap { slot -> NashPipelineSlot? in
+                    guard let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
+                        let length = slot["len"]?.intValue
+                    else { return nil }
+                    return NashPipelineSlot(id: id, index: index, length: length)
+                }
                 kind = .exec(
                     argv: (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue },
                     cwd: event["cwd"]?.stringValue ?? "",
                     exitCode: event["exitCode"]?.intValue ?? 0,
-                    durationMs: event["durationMs"]?.intValue)
+                    durationMs: event["durationMs"]?.intValue,
+                    pipeline: pipeline)
             case "cd":
                 kind = .cd(
                     from: event["from"]?.stringValue ?? "",
@@ -3299,7 +3319,8 @@ public actor MCPApprovalServer {
             default:
                 return nil
             }
-            return ShellReportCall(kind: kind, sessionID: sessionID, environment: environment)
+            return ShellReportCall(
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
         }
     }
 

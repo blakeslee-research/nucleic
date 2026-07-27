@@ -67,15 +67,25 @@ struct PaneledChatView: View {
     }
 
     /// The Nash Viewer header's status line: how many shell emissions this chat has produced since
-    /// launch (the lifetime total, not the retained ring — it keeps counting past the trim).
+    /// launch (the lifetime total, not the retained ring — it keeps counting past the trim), plus
+    /// how many bytes nash intercepted crossing pipes, redirects, and `$(…)`. That byte figure is
+    /// the panel's whole claim — data nothing else in the app can see — so it belongs in the header
+    /// rather than costing a row of the narrow panel to display.
     private var nashViewerSubtitle: String {
         guard let id = session?.id else { return "No chat open" }
         let count = store.nashEvents.total(for: id)
-        switch count {
-        case 0: return "No emissions"
-        case 1: return "1 emission"
-        default: return "\(count) emissions"
+        let emissions = switch count {
+        case 0: "No emissions"
+        case 1: "1 emission"
+        default: "\(count) emissions"
         }
+        // Retained rows only: the lifetime totals count events, not their sizes, and re-deriving
+        // bytes past the ring trim would need payloads that were deliberately dropped.
+        let bytes = store.nashEvents.events(for: id)
+            .filter(\.kind.carriesPayload)
+            .reduce(0) { $0 + ($1.bytes ?? 0) }
+        guard bytes > 0 else { return emissions }
+        return "\(emissions) · \(NashEventLog.formatBytes(bytes)) intercepted"
     }
 
     /// The Subagents header's status line: a live count of the workers this chat has spawned.

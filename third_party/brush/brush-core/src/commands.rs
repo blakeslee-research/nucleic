@@ -368,6 +368,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             argv,
             cwd: self.shell.working_dir().to_path_buf(),
             redirects,
+            pipeline: self.params.nash_pipeline,
         };
         let token = match gate.on_exec(start_event) {
             crate::gate::Verdict::Allow(token) => token,
@@ -835,6 +836,11 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     // Get our own set of parameters we can customize and use.
     let mut params = params.clone();
     params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+    // nash: a command substitution is an *argument* to the stage, not the stage itself, and it
+    // runs during expansion — i.e. before the stage's own command. Letting it inherit the slot
+    // made `grep "$(printf x)" f | wc -l` report `printf x` as the producing stage
+    // (docs/NASH.md §5.1).
+    params.nash_pipeline = None;
 
     // Set up pipe so we can read the output.
     let (reader, writer) = std::io::pipe()?;
