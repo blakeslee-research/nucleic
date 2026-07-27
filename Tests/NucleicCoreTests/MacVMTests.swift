@@ -2442,7 +2442,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 9)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 10)
     }
 
     /// Clone-time admission duplicates the recipe-v8 publication invariant: neither an agentless
