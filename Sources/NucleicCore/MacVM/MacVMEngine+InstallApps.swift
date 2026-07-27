@@ -308,9 +308,22 @@ extension MacVMEngine {
     /// ask the guest to `shutdown -h` via the agent account's password, then wait for it to stop,
     /// force-stopping only if it overruns. Best effort — a torn disk is the thing we're avoiding.
     /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    ///
+    /// This is the last shutdown before the base is cloned, so it also **quits Terminal and clears its
+    /// saved window state** first. The base is built by HID-driving Terminal (`typeBootstrapLaunch`),
+    /// and macOS's window restoration otherwise saves that Terminal window into the sealed image and
+    /// reopens it on every clone boot — cluttering the desktop we screenshot. Killing Terminal (no
+    /// AppleEvents/TCC needed) and removing its `savedState`, with restoration pinned off, seals a
+    /// clean desktop. Runs as the agent user over vsock, so it never touches this exec's own process.
     func shutdownBaseGuest(_ instance: MacVMInstance) async {
         if let password = try? resolveAgentPassword() {
-            let body = "printf '%s\\n' \(Self.shQuote(password)) | /usr/bin/sudo -S -k /sbin/shutdown -h now"
+            let cleanup =
+                "/usr/bin/defaults write com.apple.Terminal NSQuitAlwaysKeepsWindows -bool false 2>/dev/null || true; "
+                + "/usr/bin/defaults write com.apple.loginwindow TALLogoutSavesState -bool false 2>/dev/null || true; "
+                + "/usr/bin/killall Terminal 2>/dev/null || true; /bin/sleep 1; "
+                + "/bin/rm -rf \"$HOME/Library/Saved Application State/com.apple.Terminal.savedState\" 2>/dev/null || true; "
+            let body = cleanup
+                + "printf '%s\\n' \(Self.shQuote(password)) | /usr/bin/sudo -S -k /sbin/shutdown -h now"
             // Fire-and-forget: the connection dies as the guest powers down, so don't await an exit.
             if let channel = try? await openExecChannel(
                 instance: instance, label: "base", workdir: nil, env: [:], remoteBody: body)
