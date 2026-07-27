@@ -95,10 +95,16 @@ UI never touches an `AgentBackend` or `git` directly — it sends intents to the
 Autoship (the **Ship** toggle, beside **Auto**) lets a session merge its own branch into
 the project's default branch the moment its work is done — no human babysitting the merge.
 
-- **Trigger (model-gated).** When a turn's disposition is classified `.completed`
-  (`AppStore.classifyDisposition`, the same signal that frees a finished session's sandbox),
-  an autoship session enqueues a `ShipRequest` onto the `MergeQueue`. It never fires mid-turn
-  or while the agent is asking a question — only when the model says the work is finished.
+- **Trigger (disposition-gated).** When a turn's disposition settles `.completed`, an autoship
+  session enqueues a `ShipRequest` onto the `MergeQueue` (`AppStore.shipIfCompleted`, the same
+  signal that frees a finished session's sandbox). Two callers reach it, because they are the
+  same declaration that the work is finished: the model's own classification
+  (`AppStore.classifyDisposition`), and the user's **Mark Done** from the sidebar
+  (`AppStore.markSessionDone`) — the manual override for a chat the classifier left stuck on
+  "Awaiting Input". It never fires mid-turn or while the agent is still asking a question:
+  `shipIfCompleted` re-reads the live session and bails unless it is idle at `.awaitingInput`
+  with `.completed` as its last disposition, so a Mark Done that `setDisposition` rejected
+  (a running, blocked, or terminal chat) can't enqueue a phantom merge.
 - **Implies Auto.** Shipping requires an autonomous run, so enabling Ship enables Auto;
   disabling Auto disables Ship (`SessionController.setAutoShip` / `setAuto`).
 - **Per-target serialization.** `MergeQueue` processes requests FIFO, strictly one-at-a-time

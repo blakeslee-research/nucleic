@@ -7377,11 +7377,21 @@ public final class AppStore: ConflictArbiter {
     /// the agent's own completion classification would, so the row reads "Done" and drops out of
     /// "needs attention". A no-op unless the chat is idle at `.awaitingInput` — the only state the
     /// disposition refines (`setDisposition` enforces this) — so it can never override a running,
-    /// blocked, or terminal chat. Deliberately does *not* autoship or release the chat's locks:
-    /// beyond correcting the displayed state, it only applies the normal Done VM suspension policy.
+    /// blocked, or terminal chat.
+    ///
+    /// Marking Done is the *same declaration* the classifier makes, so it finalizes the chat the
+    /// same way: an autoship-armed chat ships. Skipping the ship here made the sidebar action a
+    /// half-measure — the row read "Done" while its work sat unmerged in the worktree, and because
+    /// the disposition never flips again there was no later `.completed` to re-fire autoship, so
+    /// the branch stayed stranded until someone integrated it by hand. `shipIfCompleted` re-checks
+    /// eligibility (armed, Control-managed, has a worktree, non-empty footprint) and the merge
+    /// queue re-validates again at merge time, so a mark on an unarmed or empty chat costs nothing.
+    /// Still deliberately does *not* release the chat's locks or sandbox — a hand-marked chat is
+    /// one the user is often still working with, and a landed autoship frees its locks anyway.
     public func markSessionDone(_ id: SessionID) async {
         await mutateSession(id) { await $0.setDisposition(.completed) }
         await suspendVMIfCompleted(id)
+        await shipIfCompleted(id)
     }
 
     /// Dismiss the sidebar's "autoship needs attention" alarm (the breathing pulse + warning
@@ -9053,13 +9063,22 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Autoship entry point: the agent's last turn was classified `.completed`, so if this
-    /// session has autoship on, enqueue its branch to merge into the project's default
-    /// branch. The merge queue dedupes (a re-fired `.completed` won't double-enqueue) and
-    /// serializes per target; eligibility is re-checked at merge time in `performShip`.
+    /// Autoship entry point: this session's last turn settled `.completed` — either the agent's
+    /// own classification (`classifyDisposition`) or the user's hand-mark from the sidebar
+    /// (`markSessionDone`), which are the same declaration — so if the session has autoship on,
+    /// enqueue its branch to merge into the project's default branch. The merge queue dedupes
+    /// (a re-fired `.completed` won't double-enqueue) and serializes per target; eligibility is
+    /// re-checked at merge time in `performShip`.
     private func shipIfCompleted(_ sessionID: SessionID) async {
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
+        // Re-read the settled state rather than trusting the caller's. `setDisposition` refines
+        // only an idle `.awaitingInput` chat, so a hand-mark on a running or blocked one is a
+        // silent no-op — without this it would still enqueue, and the queue emits `.merging`
+        // before `performShip` can re-validate and skip, leaving a spurious note on a chat that
+        // never went Done. Also covers a follow-up turn that raced in after classification.
+        guard session.lastTurnDisposition == .completed, session.status == .awaitingInput
+        else { return }
         // Autoship requires Nucleic Control (defense-in-depth: a session whose flag was
         // persisted true under an older build, or whose project later left the control dir,
         // must never enqueue a merge here).

@@ -3056,6 +3056,108 @@ struct AppStoreTests {
         #expect(store.summaries.first { $0.id == chat }?.disposition == .completed)
     }
 
+    /// Marking a chat Done is the same "this turn is finished" declaration the classifier makes,
+    /// so an autoship-armed chat must ship on it. Without this the row read "Done" while its work
+    /// sat unmerged, and since the disposition never flips again there was no later `.completed`
+    /// to re-fire autoship — the branch stayed stranded.
+    @Test func markSessionDoneShipsAnAutoshipArmedChat() async throws {
+        let repo = try await GitTestRepo(controlled: true)  // autoship requires Nucleic Control
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // The agent writes a real file (non-empty footprint — autoship's other precondition) but
+        // signs off with a question, so the heuristic classifier lands the turn on `.awaitingInput`
+        // and autoship does *not* fire on its own. That's exactly the stuck row Mark Done clears.
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                try? "by agent\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent("work.txt"),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: "work.txt", kind: .add)))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "I found two options. Which would you prefer?", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        await store.activateConflictArbitration()  // wires the autoship merge queue
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        #expect(project.isNucleicControlled)
+
+        let chat = try await store.createSession(
+            in: project, title: "armed", prompt: "go", useWorktree: true, autoShip: true)
+        store.openSessionID = chat
+        await store.awaitOpenSessionSettled()
+        await waitFor({
+            store.summaries.first { $0.id == chat }?.disposition == .awaitingInput
+        }, timeoutMs: 8000)
+        // Precondition: the turn ended awaiting input, so nothing shipped by itself.
+        #expect(autoshipNotes(store.openTranscript).isEmpty)
+
+        // The hand-mark ships it.
+        await store.markSessionDone(chat)
+        await waitFor({
+            self.autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") }
+        }, timeoutMs: 8000)
+        #expect(autoshipNotes(store.openTranscript).contains { $0.contains("merged into main") })
+        #expect(repo.read("work.txt") == "by agent\n")  // the work actually landed on main
+        #expect(store.summaries.first { $0.id == chat }?.disposition == .completed)
+    }
+
+    /// Mark Done on a chat that isn't idle at `.awaitingInput` is a no-op (`setDisposition`
+    /// refines only that state), so it must not enqueue a ship either — an enqueue emits
+    /// `.merging` before `performShip` can re-validate and skip, leaving a spurious autoship
+    /// note on a chat that never went Done.
+    @Test func markSessionDoneOnARunningChatDoesNotShip() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // The agent writes its file, then parks awaiting a follow-up that never comes — the run
+        // stays open, so the chat sits `.running` with a shippable footprint.
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let wtPath = session.worktreePath ?? ""
+            return ScriptedBackend(multiTurn: { e, _, inputs in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: wtPath, toolNames: ["Write"])))
+                try? "by agent\n".write(
+                    toFile: (wtPath as NSString).appendingPathComponent("work.txt"),
+                    atomically: true, encoding: .utf8)
+                e.emit(.fileChange(FileChange(path: "work.txt", kind: .add)))
+                for await _ in inputs { break }  // parks here; released by the interrupt below
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .interrupted)))
+            })
+        }
+        await store.activateConflictArbitration()
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let chat = try await store.createSession(
+            in: project, title: "busy", prompt: "go", useWorktree: true, autoShip: true)
+        store.openSessionID = chat
+        await waitFor({ store.summaries.first { $0.id == chat }?.status == .running }, timeoutMs: 8000)
+
+        await store.markSessionDone(chat)
+        #expect(store.summaries.first { $0.id == chat }?.disposition != .completed)
+        // Give any erroneous enqueue a grace window to surface its "merging…" note.
+        await waitFor({ self.autoshipNotes(store.openTranscript).isEmpty == false }, timeoutMs: 1000)
+        #expect(autoshipNotes(store.openTranscript).isEmpty)
+        await store.interruptSession(chat)  // release the parked run so teardown isn't blocked
+    }
+
     @Test func dashboardCountsProjectsChatsAndMessages() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
