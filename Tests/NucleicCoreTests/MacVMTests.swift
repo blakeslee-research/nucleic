@@ -901,28 +901,46 @@ import UniformTypeIdentifiers
     }
 
     @Test func vmLifecycleGuidanceInstructsProactiveFreeingUnderTheCap() {
-        // Both control blocks must push the agent to free its own VM the moment it goes idle — VMs
-        // are hard-capped across agents, so an idle VM starves the pool. "Idle" includes mid-turn
-        // gaps (reading files, container work), not just the end of a stretch of VM work, so both
-        // blocks say so explicitly. The cap number is threaded in, not hardcoded, so the prose stays
-        // truthful when the user overrides `maxConcurrentVMs`.
+        // The macOS control block must push the agent to free its own VM the moment it stops using
+        // it — macOS guests are hard-capped across agents, so an idle one starves the pool. "Idle"
+        // includes mid-turn gaps (reading files, container work), not just the end of a stretch of
+        // VM work, so the block says so explicitly. The cap number is threaded in, not hardcoded, so
+        // the prose stays truthful when the user overrides `maxConcurrentVMs`.
         let mac = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 2)
         #expect(mac.contains("at most 2 can run concurrently"))
-        #expect(mac.contains("NEVER leave a VM running that you are not actively using"))
-        #expect(mac.contains("`suspend` it the moment it goes idle"))
+        #expect(mac.contains("You MUST free your VM the moment you are no longer ACTIVELY using it"))
         #expect(mac.contains("even if that is in the middle of the very turn you booted it in"))
         #expect(mac.contains("free the slot before them and resume after"))
         // A non-default cap flows through verbatim.
         let macFour = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowMacVMExec: true, maxConcurrentVMs: 4)
         #expect(macFour.contains("at most 4 can run concurrently"))
+    }
+
+    @Test func macVMUseGuidanceCarriesTheFreeWhenIdleDuty() {
+        // The duty rides on the exec and computer-use blocks too, not just the lifecycle block — the
+        // agent decides to *use* the VM there, and that's where it needs to know it owns freeing it.
+        let exec = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: true, allowMacVMComputer: false)
+        #expect(exec.contains(
+            "the moment you are no longer ACTIVELY using the VM you MUST free it with "
+                + "`mac_vm_control`"))
+        let computer = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowMacVMExec: false, allowMacVMComputer: true)
+        #expect(computer.contains("the moment you stop ACTIVELY driving the screen, free the VM"))
+    }
+
+    @Test func linuxVMLifecycleGuidanceClaimsNoConcurrencyCap() {
+        // `maxConcurrentVMs` is a macOS-guest ceiling; Linux guests don't share it. The Linux block
+        // must not borrow the macOS scarcity prose — that would be false and would buy nothing but
+        // suspend/resume churn — while still asking for ordinary RAM courtesy.
         let linux = SessionController.sandboxBuildGuidance(
             allowHostExec: true, allowLinuxVMExec: true, maxConcurrentVMs: 2)
-        #expect(linux.contains("at most 2 VMs run concurrently"))
-        #expect(linux.contains("NEVER leave one running that you aren't actively using"))
-        #expect(linux.contains("`suspend` it the moment it goes idle"))
-        #expect(linux.contains("even mid-turn, between two steps of the same task"))
+        #expect(linux.contains("Unlike macOS VMs, Linux VMs are NOT capped across agents"))
+        #expect(!linux.contains("at most 2 VMs run concurrently"))
+        #expect(!linux.contains("NEVER leave one running"))
+        #expect(linux.contains("give the host its RAM back"))
     }
 
     // MARK: - Computer-use command builders

@@ -380,6 +380,50 @@ import Testing
         ]))
     }
 
+    @Test func everyMacVMToolTellsTheAgentToFreeTheVMWhenIdle() async throws {
+        // macOS guests are hard-capped (`MacVMSettings.maxConcurrentVMs`), so an agent parking an
+        // idle VM starves every other agent's boot. The duty therefore rides on EVERY macOS-VM tool
+        // description — the agent must see it wherever it touches the VM, not only if it happens to
+        // read `mac_vm_control`. Linux VMs have no such cap, so their tools must NOT carry it.
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let runtime = ClaudeCodeBackend(
+            containerManager: ContainerManager(), macVMManager: MacVMManager())
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "vm-idle-duty"), worktree: "/repo",
+            prompt: AgentInput(parts: []), allowHostExec: true, allowMacVMExec: true,
+            allowMacVMComputer: true, allowLinuxVMExec: true, allowLinuxVMComputer: true,
+            allowAgentContainers: true)
+        await runtime.registerPlatformTools(on: server, token: "idle-duty", run: run)
+
+        let listed = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
+            port: port, token: "idle-duty")
+        var descriptions: [String: String] = [:]
+        for tool in listed.body?["result"]?["tools"]?.arrayValue ?? [] {
+            guard let name = tool["name"]?.stringValue,
+                let description = tool["description"]?.stringValue
+            else { continue }
+            descriptions[name] = description
+        }
+        let notice = MCPApprovalServer.macVMFreeWhenIdleNotice
+        for name in [
+            "mac_vm_exec", "mac_vm_computer", "mac_vm_computer_batch", "mac_vm_control",
+            "mac_vm_clear_notifications", "mac_vm_request_operator",
+        ] {
+            #expect(descriptions[name]?.contains(notice) == true, "\(name) omits the free-when-idle duty")
+        }
+        for name in [
+            "linux_vm_exec", "linux_vm_computer", "linux_vm_computer_batch", "linux_vm_control",
+        ] {
+            #expect(descriptions[name]?.contains(notice) == false, "\(name) borrowed the macOS cap prose")
+        }
+        // The Linux lifecycle tool says the opposite out loud, so the agent doesn't infer the cap.
+        #expect(descriptions["linux_vm_control"]?.contains("NOT capped the way macOS VMs are") == true)
+    }
+
     @Test func advertisesAndServesHostExecOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

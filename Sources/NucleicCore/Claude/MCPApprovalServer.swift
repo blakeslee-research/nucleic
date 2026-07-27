@@ -772,6 +772,18 @@ public actor MCPApprovalServer {
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
     /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
+    /// Appended to EVERY macOS-VM tool description. Concurrent macOS guests are hard-capped by macOS
+    /// itself (``MacVMSettings/maxConcurrentVMs``), so one agent parking an idle VM starves every
+    /// other agent's boot — that cap is why this notice rides on the tools that *use* the VM, not
+    /// just on `mac_vm_control`. Linux VMs carry no such cap and deliberately omit it.
+    public static let macVMFreeWhenIdleNotice =
+        "MANDATORY — concurrent macOS VMs are hard-capped across ALL agents, and one you leave "
+        + "running blocks every other agent (and your own later work) from booting one. The moment "
+        + "you are no longer ACTIVELY using this VM you MUST free it with `mac_vm_control` — even "
+        + "mid-turn, between two steps of the same task, before you read files, think, edit code, or "
+        + "run container work: `suspend` when you'll need it again (it saves all state to disk and "
+        + "frees the slot), `stop` when the in-VM state is disposable, `kill` when you're done with "
+        + "it entirely. Never leave an idle macOS VM running."
     public static let macVMExecToolName = "mac_vm_exec"
     /// Fully-qualified name — pre-allowed like `host_exec` so the call reaches our handler directly
     /// (the handler is the sole gate). Only advertised when a handler is registered.
@@ -1492,12 +1504,22 @@ public actor MCPApprovalServer {
     }
 
     /// The `tools/list` entry for a VM lifecycle tool (`mac_vm_control` / `linux_vm_control`) — the two
-    /// differ only by name and the guest-OS word in the prose, so they share one schema builder.
-    /// `sibling` is the exec tool that boots the VM, named so the agent knows what it's controlling.
+    /// differ only by name, the guest-OS word in the prose, and whether the guest is capped, so they
+    /// share one schema builder. `sibling` is the exec tool that boots the VM, named so the agent
+    /// knows what it's controlling. `capped` is true only for macOS: macOS itself limits concurrent
+    /// guests (``MacVMSettings/maxConcurrentVMs``), so an idle macOS VM starves other agents and MUST
+    /// be freed. Linux VMs have no such ceiling, so their entry asks only for ordinary RAM courtesy —
+    /// claiming a cap there would be false and would push needless suspend/resume churn.
     private static func vmControlToolSchema(
-        name: String, osLabel: String, sibling: String
+        name: String, osLabel: String, sibling: String, capped: Bool
     ) -> JSONValue {
-        .object([
+        let lifecycleDuty = capped
+            ? macVMFreeWhenIdleNotice + " It's also torn down for you at session end."
+            : "\(osLabel) VMs are NOT capped the way macOS VMs are, so there is no slot to race for "
+                + "— you may leave this one running across a task. Still, `suspend` or `stop` one "
+                + "you're done with to give the host its RAM back. It's also torn down for you at "
+                + "session end."
+        return .object([
             "name": .string(name),
             "description": .string(
                 "Manage the lifecycle of THIS session's isolated \(osLabel) VM — the one `\(sibling)` "
@@ -1511,11 +1533,7 @@ public actor MCPApprovalServer {
                     + "VM holds); `kill` powers it off AND deletes its disk clone (the next command "
                     + "boots a fresh one — you lose any state you built up inside it). These ops act only "
                     + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
-                    + "Concurrent VMs are hard-capped across ALL agents, so free your slot the moment "
-                    + "the VM goes idle — even mid-turn, between two steps of the same task: `suspend` "
-                    + "whenever you'll need it again (it keeps all state, however long you stay away), "
-                    + "`stop` only if the in-VM state is disposable — don't leave a VM running idle and "
-                    + "blocking other agents. It's also torn down for you at session end."),
+                    + lifecycleDuty),
             "inputSchema": .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -2063,7 +2081,8 @@ public actor MCPApprovalServer {
                                 + "single shell `command` (combine build + run, e.g. \"xcodebuild "
                                 + "-scheme App test\"), plus `reason`: why this needs the macOS VM "
                                 + "specifically. Returns {exit_code, stdout, stderr}. Every call needs "
-                                + "explicit user approval and is NEVER auto-approved."),
+                                + "explicit user approval and is NEVER auto-approved. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2093,7 +2112,8 @@ public actor MCPApprovalServer {
                                 + "notifications clear immediately and it relaunches clean. Takes no "
                                 + "arguments. Acts only on your own disposable VM, so it needs NO approval. "
                                 + "Returns {exit_code, stdout, stderr}. After calling it, take a fresh "
-                                + "`mac_vm_computer` screenshot to confirm the view is clear."),
+                                + "`mac_vm_computer` screenshot to confirm the view is clear. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([:]),
@@ -2149,7 +2169,7 @@ public actor MCPApprovalServer {
                                 + "don't hold back or ask permission for changes inside it. Prefer "
                                 + "`mac_vm_exec` for headless "
                                 + "build/test commands; use this when you need to look at or operate the "
-                                + "screen."),
+                                + "screen. " + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2219,7 +2239,8 @@ public actor MCPApprovalServer {
                                 + "order. Like `mac_vm_computer` this runs in the VM sandbox and is NOT "
                                 + "per-action approval-gated. Prefer the single-action `mac_vm_computer` "
                                 + "when you need to SEE the result before deciding the next action; use "
-                                + "this when the plan is already known."),
+                                + "this when the plan is already known. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": Self.computerBatchInputSchema(
                             actionEnumDescription:
                                 "One of: screenshot, left_click, right_click, double_click, mouse_move, "
@@ -2255,7 +2276,8 @@ public actor MCPApprovalServer {
                                 + "rather than you doing it. Returns {completed, note}: `completed` is "
                                 + "whether the user says they did it, `note` is any message they left — "
                                 + "read both, then continue (re-screenshot the VM to confirm state). Every "
-                                + "call needs explicit user consent and is NEVER auto-approved."),
+                                + "call needs explicit user consent and is NEVER auto-approved. "
+                                + Self.macVMFreeWhenIdleNotice),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2784,13 +2806,13 @@ public actor MCPApprovalServer {
             if macVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
                     name: Self.macVMControlToolName, osLabel: "macOS",
-                    sibling: Self.macVMExecToolName))
+                    sibling: Self.macVMExecToolName, capped: true))
             }
             // Only advertise linux_vm_control when this session can use the Linux VM.
             if linuxVMControlHandlers[token] != nil {
                 tools.append(Self.vmControlToolSchema(
                     name: Self.linuxVMControlToolName, osLabel: "Linux",
-                    sibling: Self.linuxVMExecToolName))
+                    sibling: Self.linuxVMExecToolName, capped: false))
             }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
