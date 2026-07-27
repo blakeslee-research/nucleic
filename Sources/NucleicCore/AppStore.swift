@@ -5881,7 +5881,13 @@ public final class AppStore: ConflictArbiter {
                 // No point probing a frozen guest (its SSH won't answer); only refresh live ones.
                 if status == .running { refreshMacVMUsageInBackground(name: entry.name) }
             }
-            vms.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            // Active guests (booting/running/resuming) first, suspended ones sunk below them: a frozen
+            // VM holds no CPU and needs no watching, so the rows worth monitoring stay at the top of
+            // the list. Alphabetical by title within each group, as before.
+            vms.sort { a, b in
+                if a.status.isSuspended != b.status.isSuspended { return !a.status.isSuspended }
+                return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+            }
             // The transient base-image VM booted to inject user apps (Settings → Import) is
             // system-managed — not in the per-session `live` registry — so surface it as its own row
             // (no Observe/Stop, with a live activity note) after the session guests, so the user sees
