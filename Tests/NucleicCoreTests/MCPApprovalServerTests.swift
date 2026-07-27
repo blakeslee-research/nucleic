@@ -1512,18 +1512,48 @@ import Testing
 
     /// A malformed or absent slot means "not in a pipeline" — the case for almost every command —
     /// and must never cost the whole exec event.
+    ///
+    /// These numbers bound loops and get `+ 1`'d in the viewer, so nonsense is dropped here rather
+    /// than trusted downstream: a negative `len` reached a SwiftUI `Range` and trapped the app.
     @Test func execSurvivesAMalformedPipelineSlot() throws {
+        func slot(_ fields: [String: JSONValue]) -> MCPApprovalServer.ShellReportCall.Kind? {
+            MCPApprovalServer.parseShellBatch(
+                batch([
+                    .object([
+                        "kind": .string("exec"), "argv": .array([.string("ls")]),
+                        "cwd": .string("/"), "exitCode": .number(0),
+                        "pipeline": .object(fields),
+                    ])
+                ])
+            ).first?.kind
+        }
+        let unattributed = MCPApprovalServer.ShellReportCall.Kind.exec(
+            argv: ["ls"], cwd: "/", exitCode: 0, durationMs: nil, pipeline: nil)
+
+        #expect(slot(["id": .number(4)]) == unattributed)  // no index/len
+        #expect(slot(["id": .number(4), "index": .number(0), "len": .number(-1)]) == unattributed)
+        #expect(slot(["id": .number(4), "index": .number(-1), "len": .number(2)]) == unattributed)
+        // A stage must fall inside its own pipeline, and no pipeline is 100k stages long.
+        #expect(slot(["id": .number(4), "index": .number(5), "len": .number(2)]) == unattributed)
+        #expect(slot(["id": .number(4), "index": .number(0), "len": .number(100_000)]) == unattributed)
+    }
+
+    /// Pipe link indices size the viewer's stage list, so they are clamped rather than trusted.
+    @Test func clampsPipeStageIndices() throws {
         let calls = MCPApprovalServer.parseShellBatch(
             batch([
                 .object([
-                    "kind": .string("exec"), "argv": .array([.string("ls")]),
-                    "cwd": .string("/"), "exitCode": .number(0),
-                    "pipeline": .object(["id": .number(4)]),  // no index/len
+                    "kind": .string("pipe"), "pipelineId": .number(1),
+                    "fromIndex": .number(-3), "toIndex": .number(5_000_000),
+                    "bytes": .number(0), "previewB64": .string(""),
                 ])
             ]))
         #expect(
             calls.first?.kind
-                == .exec(argv: ["ls"], cwd: "/", exitCode: 0, durationMs: nil, pipeline: nil))
+                == .pipe(
+                    pipelineID: 1, fromIndex: 0, toIndex: MCPApprovalServer.maxPipelineStages,
+                    fromText: "", toText: "", bytes: 0, truncated: false, hash: "",
+                    previewB64: ""))
     }
 
     @Test func acceptsLegacyBatchWithoutEmitterAttribution() {
@@ -1616,8 +1646,27 @@ import Testing
         #expect(
             calls[0].kind
                 == .pipe(
-                    pipelineID: 7, fromIndex: 0, toIndex: 1, bytes: 6, truncated: false,
-                    hash: "abc123", previewB64: "YQpiCmMK"))
+                    pipelineID: 7, fromIndex: 0, toIndex: 1, fromText: "", toText: "",
+                    bytes: 6, truncated: false, hash: "abc123", previewB64: "YQpiCmMK"))
+    }
+
+    /// A link carries the commands either side of it, rendered from their AST at spawn — the only
+    /// way to name a compound stage, since its exec events can't say which one owned the pipe.
+    @Test func decodesPipeStageText() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("pipe"), "pipelineId": .number(1),
+                    "fromIndex": .number(0), "toIndex": .number(1),
+                    "fromText": .string("{ echo one; echo two }"), "toText": .string("cat"),
+                    "bytes": .number(8), "previewB64": .string(""),
+                ])
+            ]))
+        #expect(
+            calls.first?.kind
+                == .pipe(
+                    pipelineID: 1, fromIndex: 0, toIndex: 1, fromText: "{ echo one; echo two }",
+                    toText: "cat", bytes: 8, truncated: false, hash: "", previewB64: ""))
     }
 
     @Test func skipsUnknownKindsAndRejectsNonBatch() throws {

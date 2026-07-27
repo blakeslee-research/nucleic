@@ -91,6 +91,18 @@ pub struct PipeEvent {
     pub from_index: usize,
     /// Zero-based index of the consuming stage.
     pub to_index: usize,
+    /// The producing stage as written, rendered from its AST at spawn time.
+    ///
+    /// Carried on the link itself so an observer never has to *infer* which command fed a pipe
+    /// from the exec events around it: a stage that is a compound command (`{ a; b; } | c`) emits
+    /// one exec per command inside it, and none of them says which owned the pipe. Rendering the
+    /// stage answers it outright — and does so at spawn, before the producer has even exited.
+    ///
+    /// It is also the *pre-expansion* text, so `curl -H "Bearer $TOKEN" | sh` names the stage with
+    /// `$TOKEN` rather than the expanded secret an argv-derived name would carry.
+    pub from_text: String,
+    /// The consuming stage as written. See [`PipeEvent::from_text`].
+    pub to_text: String,
     /// Total bytes that crossed the link.
     pub total_bytes: u64,
     /// A bounded prefix of the bytes (observer applies its own caps/redaction).

@@ -64,13 +64,25 @@ import Testing
 
         let pipe = project(
             .pipe(
-                pipelineID: 7, fromIndex: 0, toIndex: 1, bytes: 12, truncated: false,
-                hash: "", previewB64: payload))
-        #expect(pipe.summary == "stage 1 | stage 2 → 12 B")  // 1-based, matching the row's wording
+                pipelineID: 7, fromIndex: 0, toIndex: 1, fromText: "curl -sL https://x.sh",
+                toText: "sh", bytes: 12, truncated: false, hash: "", previewB64: payload))
+        // The link names its own ends, so the flat line reads as the pipeline you wrote.
+        #expect(pipe.summary == "curl -sL https://x.sh | sh → 12 B")
         #expect(pipe.detail == "pipeline 7")
-        #expect(pipe.details == .pipe(pipelineID: 7, fromIndex: 0, toIndex: 1))
+        #expect(
+            pipe.details
+                == .pipe(
+                    pipelineID: 7, fromIndex: 0, toIndex: 1, fromText: "curl -sL https://x.sh",
+                    toText: "sh"))
         #expect(pipe.hash == nil)  // nash sent none; not the string "no hash"
         #expect(pipe.pipelineKey == NashPipelineKey(shellID: "sh-1", pipelineID: 7))
+
+        // A nash that predates stage text falls back to 1-based stage numbers, matching the row.
+        let unnamed = project(
+            .pipe(
+                pipelineID: 7, fromIndex: 0, toIndex: 1, fromText: "", toText: "", bytes: 12,
+                truncated: false, hash: "", previewB64: payload))
+        #expect(unnamed.summary == "stage 1 | stage 2 → 12 B")
     }
 
     /// A binary payload (or `/dev/null`'s empty preview) must not become mojibake — the row falls

@@ -62,29 +62,66 @@ struct NashRedirectFlow {
 }
 
 /// One pipe link read as a sentence: the command that produced the bytes and the one that consumed
-/// them, resolved from the pipeline's exec events when those have arrived.
+/// them.
 ///
-/// A link is reported by its tee the moment the producer closes its end, which can beat the
-/// producer's own exec event to the host — so `stagesResolved` is false for a beat after a pipe
-/// row appears, and the row falls back to naming the bare stage indices.
+/// Both names come off the link itself — brush-core renders each stage from its AST when it spawns
+/// the tee. That matters twice over: a stage that is a compound command (`{ a; b; } | c`) emits one
+/// exec event per command inside it and none of them says which owned the pipe, and a link is
+/// reported the moment its producer closes, which can beat that producer's own exec event to the
+/// host. Deriving the names from exec events could get either wrong; rendering the stage cannot.
+///
+/// The exec-derived `stages` remain the fallback for a pre-`fromText` nash, the source of each
+/// stage's exit code, and the only way to name the stages this link does *not* touch.
 struct NashPipeFlow {
     let producer: String
     let consumer: String
     let fromIndex: Int
     let toIndex: Int
     let pipelineID: Int
-    let stagesResolved: Bool
-    /// Every stage of the pipeline in order, when known — the expansion's chain diagram.
     let stages: [Int: NashPipelineStage]
 
-    init(pipelineID: Int, fromIndex: Int, toIndex: Int, stages: [Int: NashPipelineStage]) {
+    private let fromText: String
+    private let toText: String
+
+    init(
+        pipelineID: Int, fromIndex: Int, toIndex: Int, fromText: String, toText: String,
+        stages: [Int: NashPipelineStage]
+    ) {
         self.pipelineID = pipelineID
         self.fromIndex = fromIndex
         self.toIndex = toIndex
+        self.fromText = fromText
+        self.toText = toText
         self.stages = stages
-        producer = stages[fromIndex]?.command ?? "stage \(fromIndex)"
-        consumer = stages[toIndex]?.command ?? "stage \(toIndex)"
-        stagesResolved = stages[fromIndex] != nil && stages[toIndex] != nil
+        producer = Self.name(fromText, stages[fromIndex], index: fromIndex)
+        consumer = Self.name(toText, stages[toIndex], index: toIndex)
+    }
+
+    /// The command at `index`. This link's own two ends are named by the text it carries; the rest
+    /// of the chain falls back to the exec events, which arrive as those stages exit.
+    func name(at index: Int) -> String {
+        switch index {
+        case fromIndex: producer
+        case toIndex: consumer
+        default: Self.name("", stages[index], index: index)
+        }
+    }
+
+    /// Whether `name(at:)` is a real command rather than a `stage N` placeholder. Keyed on the text
+    /// actually present, not on the index: against a nash that predates stage text, this link's own
+    /// ends are placeholders too until their exec events land.
+    func isNamed(at index: Int) -> Bool {
+        if stages[index] != nil { return true }
+        switch index {
+        case fromIndex: return !fromText.isEmpty
+        case toIndex: return !toText.isEmpty
+        default: return false
+        }
+    }
+
+    private static func name(_ text: String, _ stage: NashPipelineStage?, index: Int) -> String {
+        if !text.isEmpty { return text }
+        return stage?.command ?? "stage \(index + 1)"
     }
 
     /// Total stages, from whichever stage reported the pipeline's length.
@@ -165,6 +202,17 @@ struct NashEventRow: View {
     private var accent: Color { event.kind.accent(palette) }
     private var hasPayload: Bool { event.preview != nil }
 
+    /// Built once for the row and shared with its inspector, so the flow line and the chain diagram
+    /// can never disagree about what sits either side of the link.
+    private var pipeFlow: NashPipeFlow? {
+        guard case .pipe(let pipelineID, let fromIndex, let toIndex, let fromText, let toText) =
+            event.details
+        else { return nil }
+        return NashPipeFlow(
+            pipelineID: pipelineID, fromIndex: fromIndex, toIndex: toIndex, fromText: fromText,
+            toText: toText, stages: pipeStages)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             metaLine
@@ -177,7 +225,7 @@ struct NashEventRow: View {
                     .truncationMode(.tail)
             }
             if isExpanded, let preview = event.preview {
-                NashPayloadInspector(event: event, preview: preview, pipeStages: pipeStages, tint: accent)
+                NashPayloadInspector(event: event, preview: preview, pipeFlow: pipeFlow, tint: accent)
             }
         }
         .padding(.vertical, 5)
@@ -259,11 +307,11 @@ struct NashEventRow: View {
         case .substitution:
             primary(Text("$( … )").font(.caption.monospaced()).foregroundStyle(accent))
             secondary("command substitution — a value the transcript never shows")
-        case .pipe(let pipelineID, let fromIndex, let toIndex):
-            let flow = NashPipeFlow(
-                pipelineID: pipelineID, fromIndex: fromIndex, toIndex: toIndex, stages: pipeStages)
-            NashFlowLine(source: flow.producer, destination: flow.consumer, tint: accent)
-            secondary(pipeCaption(flow))
+        case .pipe:
+            if let flow = pipeFlow {
+                NashFlowLine(source: flow.producer, destination: flow.consumer, tint: accent)
+                secondary(pipeCaption(flow))
+            }
         case .fallback(let reason, let input):
             primary(Text("Re-execed the real bash").foregroundStyle(palette.attention))
             secondary(input.isEmpty ? reason : "\(reason) · \(input)")
@@ -340,13 +388,11 @@ struct NashEventRow: View {
         }
     }
 
+    /// No "naming stages…" state any more: the link carries both its own names, so the only thing
+    /// still arriving late is the pipeline's total length (which comes from the stages' exec events).
     private func pipeCaption(_ flow: NashPipeFlow) -> String {
-        var caption = "pipeline \(flow.pipelineID)"
-        if let length = flow.length {
-            caption += " · link \(flow.fromIndex + 1) of \(length - 1)"
-        }
-        if !flow.stagesResolved { caption += " · naming stages…" }
-        return caption
+        guard let length = flow.length, length > 1 else { return "pipeline \(flow.pipelineID)" }
+        return "pipeline \(flow.pipelineID) · link \(flow.fromIndex + 1) of \(length - 1)"
     }
 
     // MARK: Building blocks
@@ -413,7 +459,8 @@ struct NashFlowLine: View {
 private struct NashPayloadInspector: View {
     let event: NashEvent
     let preview: String
-    let pipeStages: [Int: NashPipelineStage]
+    /// Non-nil for a `pipe` row; drives the chain diagram.
+    let pipeFlow: NashPipeFlow?
     let tint: Color
 
     /// Lines rendered before the row offers to show the rest. An expanded row's content is built
@@ -421,6 +468,8 @@ private struct NashPayloadInspector: View {
     /// moment someone clicks a chevron.
     private static let collapsedLineLimit = 24
     private static let hardLineLimit = 2000
+    /// Stages the chain diagram will draw. Well past any real pipeline; a backstop, not a policy.
+    private static let maxChainRows = 64
 
     @State private var showingAllLines = false
     @State private var wraps = true
@@ -434,7 +483,7 @@ private struct NashPayloadInspector: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if case .pipe = event.details, !pipeStages.isEmpty { chain }
+            if let pipeFlow { chain(pipeFlow) }
             header
             content
             footer
@@ -447,27 +496,27 @@ private struct NashPayloadInspector: View {
 
     /// The whole pipeline, with this row's link marked — so a link opened in isolation still says
     /// what it sits between.
-    @ViewBuilder
-    private var chain: some View {
-        if case .pipe(_, let fromIndex, _) = event.details {
-            // `length` comes off the wire, so it bounds a view-building loop with a number the host
-            // did not choose. Clamp to the stages actually reported: a corrupt batch claiming a
-            // million stages must not build a million rows in this (non-lazy) stack.
-            let reported = (pipeStages.keys.max() ?? 0) + 1
-            let count = min(pipeStages.values.first?.length ?? reported, reported)
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(0..<max(count, 0), id: \.self) { index in
+    private func chain(_ flow: NashPipeFlow) -> some View {
+        // Every input here is wire data bounding a view-building loop in a *non-lazy* stack, so it
+        // is clamped twice: `parseShellBatch` caps indices and stage counts at
+        // `maxPipelineStages`, and this takes the smallest of what was reported anyway.
+        let reported = max((flow.stages.keys.max() ?? 0) + 1, flow.toIndex + 1)
+        let count = max(min(flow.length ?? reported, reported, Self.maxChainRows), 0)
+        let fromIndex = flow.fromIndex
+        return VStack(alignment: .leading, spacing: 2) {
+            ForEach(0..<max(count, 0), id: \.self) { index in
                     HStack(spacing: 5) {
                         Text("\(index + 1)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .frame(width: 12, alignment: .trailing)
-                        Text(pipeStages[index]?.command ?? "stage \(index)")
+                        let named = flow.isNamed(at: index)
+                        Text(flow.name(at: index))
                             .font(.caption2.monospaced())
-                            .foregroundStyle(pipeStages[index] == nil ? .tertiary : .secondary)
+                            .foregroundStyle(named ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if let stage = pipeStages[index], stage.exitCode != 0 {
+                        if let stage = flow.stages[index], stage.exitCode != 0 {
                             Text("exit \(stage.exitCode)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.tertiary)
@@ -493,9 +542,8 @@ private struct NashPayloadInspector: View {
                             .foregroundStyle(.quaternary)
                             .frame(width: 12)
                     }
-                }
-                Divider().padding(.vertical, 2)
             }
+            Divider().padding(.vertical, 2)
         }
     }
 

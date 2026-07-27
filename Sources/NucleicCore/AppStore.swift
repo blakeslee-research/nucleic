@@ -5568,7 +5568,7 @@ public final class AppStore: ConflictArbiter {
         case .cmdsub(let bytes, _, _, _):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
-        case .pipe(_, let fromIndex, let toIndex, let bytes, _, _, _):
+        case .pipe(_, let fromIndex, let toIndex, _, _, let bytes, _, _, _):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
         case .fallback(let reason, _):

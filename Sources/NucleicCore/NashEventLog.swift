@@ -228,7 +228,10 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
         /// heredocs and here-strings, whose body has no path.
         case redirect(op: String, fd: Int, target: String?)
         case substitution
-        case pipe(pipelineID: Int, fromIndex: Int, toIndex: Int)
+        /// `fromText`/`toText` are the stages either side of the link as written, rendered from the
+        /// AST at spawn. Empty only for a batch from a nash that predates them, in which case the
+        /// viewer falls back to the stage names it can derive from exec events.
+        case pipe(pipelineID: Int, fromIndex: Int, toIndex: Int, fromText: String, toText: String)
         case fallback(reason: String, input: String)
         case dropped(count: Int)
     }
@@ -267,7 +270,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
     /// command nash saw running as one of that pipeline's stages.
     public var pipelineKey: NashPipelineKey? {
         switch details {
-        case .pipe(let pipelineID, _, _):
+        case .pipe(let pipelineID, _, _, _, _):
             NashPipelineKey(shellID: shellID, pipelineID: pipelineID)
         case .command(_, _, _, _, .some(let slot)):
             NashPipelineKey(shellID: shellID, pipelineID: slot.id)
@@ -483,14 +486,21 @@ public final class NashEventLog {
             return event(
                 .cmdsub, "$(…) → \(formatBytes(bytes))", details: .substitution,
                 preview: decode(previewB64), bytes: bytes, truncated: truncated, hash: hash)
-        case .pipe(let pipelineID, let fromIndex, let toIndex, let bytes, let truncated, let hash, let previewB64):
-            // 1-based, matching the viewer's "stage 2 of 3". nash's own indices are 0-based, but a
-            // row and its copied text disagreeing about which stage is which is worse than either
-            // convention alone.
+        case .pipe(
+            let pipelineID, let fromIndex, let toIndex, let fromText, let toText, let bytes,
+            let truncated, let hash, let previewB64):
+            // Name the ends when nash sent them — `curl … | sh` is the line worth searching and
+            // pasting. Falling back to 1-based stage numbers, matching the viewer's "stage 2 of 3":
+            // nash's own indices are 0-based, but a row and its copied text disagreeing about which
+            // stage is which is worse than either convention alone.
+            let producer = fromText.isEmpty ? "stage \(fromIndex + 1)" : fromText
+            let consumer = toText.isEmpty ? "stage \(toIndex + 1)" : toText
             return event(
-                .pipe, "stage \(fromIndex + 1) | stage \(toIndex + 1) → \(formatBytes(bytes))",
+                .pipe, "\(producer) | \(consumer) → \(formatBytes(bytes))",
                 detail: "pipeline \(pipelineID)",
-                details: .pipe(pipelineID: pipelineID, fromIndex: fromIndex, toIndex: toIndex),
+                details: .pipe(
+                    pipelineID: pipelineID, fromIndex: fromIndex, toIndex: toIndex,
+                    fromText: fromText, toText: toText),
                 preview: decode(previewB64), bytes: bytes, truncated: truncated, hash: hash)
         case .fallback(let reason, let input):
             return event(

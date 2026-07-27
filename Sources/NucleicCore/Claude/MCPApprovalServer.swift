@@ -647,10 +647,13 @@ public actor MCPApprovalServer {
             /// redacted base64 preview.
             case cmdsub(bytes: Int, truncated: Bool, hash: String, previewB64: String)
             /// Data crossing one pipe link `a | b` (docs/NASH.md §5.3): the pipeline id, the
-            /// producing/consuming stage indices, total `bytes`, and a bounded, redacted preview.
+            /// producing/consuming stage indices and their source text, total `bytes`, and a
+            /// bounded, redacted preview. `fromText`/`toText` are rendered from the AST at spawn,
+            /// so they name a compound stage correctly and arrive with the link itself; they are
+            /// empty only for a batch from a nash that predates them.
             case pipe(
-                pipelineID: Int, fromIndex: Int, toIndex: Int, bytes: Int, truncated: Bool,
-                hash: String, previewB64: String)
+                pipelineID: Int, fromIndex: Int, toIndex: Int, fromText: String, toText: String,
+                bytes: Int, truncated: Bool, hash: String, previewB64: String)
             /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
             case fallback(reason: String, input: String)
             /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
@@ -3272,6 +3275,16 @@ public actor MCPApprovalServer {
         return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
     }
 
+    /// Most stages any one pipeline is credited with. Real pipelines are a handful of stages; this
+    /// exists only so a corrupt or hostile batch can't hand the viewer a stage count it will try to
+    /// build a row for.
+    static let maxPipelineStages = 256
+
+    /// A pipe link's stage index, forced into `0...maxPipelineStages`.
+    static func clampStageIndex(_ raw: Int?) -> Int {
+        min(max(raw ?? 0, 0), maxPipelineStages)
+    }
+
     /// Decode a nash `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
     /// entry, skipping any event whose `kind` is unknown or whose required fields are absent.
     static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
@@ -3290,7 +3303,12 @@ public actor MCPApprovalServer {
                 // missing object means "not in a pipeline", not a malformed event.
                 let pipeline = event["pipeline"].flatMap { slot -> NashPipelineSlot? in
                     guard let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
-                        let length = slot["len"]?.intValue
+                        let length = slot["len"]?.intValue,
+                        // A stage index must fall inside its own pipeline. These bound loops and
+                        // arithmetic in the viewer, so a nonsensical slot is dropped here rather
+                        // than trusted downstream — a negative `len` reached a SwiftUI range and
+                        // trapped. Dropping the slot costs only the stage's pipeline attribution.
+                        length > 0, length <= maxPipelineStages, index >= 0, index < length
                     else { return nil }
                     return NashPipelineSlot(id: id, index: index, length: length)
                 }
@@ -3326,8 +3344,13 @@ public actor MCPApprovalServer {
             case "pipe":
                 kind = .pipe(
                     pipelineID: event["pipelineId"]?.intValue ?? 0,
-                    fromIndex: event["fromIndex"]?.intValue ?? 0,
-                    toIndex: event["toIndex"]?.intValue ?? 0,
+                    // Clamped for the same reason as the exec slot: these indices size a view's
+                    // stage list and get `+ 1`'d for display, so unbounded wire values are an
+                    // out-of-memory and an overflow waiting to happen.
+                    fromIndex: Self.clampStageIndex(event["fromIndex"]?.intValue),
+                    toIndex: Self.clampStageIndex(event["toIndex"]?.intValue),
+                    fromText: event["fromText"]?.stringValue ?? "",
+                    toText: event["toText"]?.stringValue ?? "",
                     bytes: event["bytes"]?.intValue ?? 0,
                     truncated: event["truncated"]?.boolValue ?? false,
                     hash: event["hash"]?.stringValue ?? "",
