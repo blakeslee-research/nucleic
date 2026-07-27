@@ -263,15 +263,8 @@ struct SessionDetailView: View {
         }
         .toolbar {
             ToolbarItemGroup {
-                if isBusy {
-                    Button { Task { await store.interruptOpenSession() } } label: {
-                        Label("Stop", systemImage: "stop.circle")
-                    }
-                    .help("Interrupt the running turn")
-                }
-                Button { Task { await store.refreshOpenStatus() } } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
+                // No Stop item here: the composer's own stop-circle already interrupts the
+                // running turn, and status refreshes itself, so the toolbar stays uncluttered.
                 if let session, let project = store.project(session.projectID) {
                     BuildRunControls(
                         project: project,
