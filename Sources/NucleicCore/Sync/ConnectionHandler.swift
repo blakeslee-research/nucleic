@@ -550,6 +550,10 @@ actor ConnectionHandler {
             }
         case .carbonLockRelease(let req):
             guard requireControl() else { return }
+            // Same format gate as `carbonLockAcquire`: a frame from a newer peer may carry
+            // semantics this build doesn't implement, and acting on half-understood release
+            // instructions frees files. Drop it — the lock stays held (fail closed).
+            guard req.formatVersion <= CarbonFormat.version else { return }
             await bridge.carbonLockRelease(req, from: deviceID)
         case .startChat(let request):
             guard requireControl() else { return }

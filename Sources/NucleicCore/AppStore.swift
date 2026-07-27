@@ -12157,10 +12157,29 @@ extension AppStore: SyncHostBridge {
     {
         guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
         let sid = SessionID(rawValue: request.sessionID)
-        // Record the session's origin: it has no local controller, so this map is both the
-        // reap exemption (its parked waiter isn't culled as "gone" — its own host re-acquires
-        // after a crash, the LOCKING §6.2 restart argument mesh-wide) and the ledger
-        // attribution source (device + project) for its events.
+        // AUTHORIZATION (§17.5). `sessionID` is attacker-chosen data on the wire, not a
+        // capability, so a peer must not be able to name a session it doesn't own. Two refusals:
+        //
+        // 1. A session running HERE arbitrates locally through `arbitrate` and never routes over
+        //    the wire. Accepting a remote acquire under its id would let a peer record itself as
+        //    that session's origin and then release its locks mid-edit (see `carbonLockRelease`).
+        // 2. A session already claimed by a DIFFERENT device while that device still holds locks
+        //    for it. A stale claim holding nothing stays re-claimable, so a transferred session
+        //    arbitrating from its new host isn't wedged out.
+        guard controllers[sid] == nil else {
+            lockLog.error("LOCKTRACE wire-acquire REFUSED(local-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return .cancelled
+        }
+        if let origin = remoteLockSessions[sid], origin.deviceID != deviceID,
+            !(await lockManager.heldPaths(sid).isEmpty)
+        {
+            lockLog.error("LOCKTRACE wire-acquire REFUSED(owned-by-other) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
+            return .cancelled
+        }
+        // Record the session's origin: it has no local controller, so this map is the reap
+        // exemption (its parked waiter isn't culled as "gone" — its own host re-acquires after a
+        // crash, the LOCKING §6.2 restart argument mesh-wide), the ledger attribution source
+        // (device + project) for its events, AND the authorization record a later release checks.
         remoteLockSessions[sid] = RemoteLockSession(
             deviceID: deviceID, projectUUID: request.projectUUID)
         switch await lockManager.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
@@ -12176,8 +12195,33 @@ extension AppStore: SyncHostBridge {
 
     public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {
         let sid = SessionID(rawValue: request.sessionID)
+        // AUTHORIZATION (§17.5). Releasing is the destructive half of arbitration — it hands the
+        // session's files to whoever is queued behind them — so it is honored ONLY from the device
+        // that owns the session. `deviceID` is the authenticated peer identity; the origin record
+        // is written when that device acquires (which is itself now ownership-checked). Without
+        // this, any control-scope peer could free ANY session's locks by naming its id, including
+        // a session running locally on this host, mid-edit.
+        //
+        // Refusing is safe: it leaves the lock held (fail closed, §17.3). The owning host's own
+        // landing-driven release retries, and the manual force-release remains the escape hatch.
+        guard let origin = remoteLockSessions[sid] else {
+            lockLog.error("LOCKTRACE wire-release REFUSED(not-a-remote-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return
+        }
+        guard origin.deviceID == deviceID else {
+            lockLog.error("LOCKTRACE wire-release REFUSED(wrong-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
+            return
+        }
+        guard origin.projectUUID == request.projectUUID else {
+            lockLog.error("LOCKTRACE wire-release REFUSED(wrong-project) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return
+        }
         // The landing host produced (and replicated) the fence heads before sending; the
         // authority publishes `released(paths, requiredHeads)` with them (§17.4 stage 1).
+        // These are a *liveness* hint, not a proof of landing: they only gate when each device
+        // observes the release. Trusting them from the wire is fine precisely because the release
+        // itself is now authorized above — the worst a malformed set can do is release as
+        // promptly as an unfenced one, i.e. today's single-host behavior.
         let heads = request.requiredHeads ?? []
         if let paths = request.paths {
             await lockManager.release(sid, paths: paths, requiredHeads: heads)

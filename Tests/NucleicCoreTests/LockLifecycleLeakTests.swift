@@ -259,4 +259,59 @@ struct LockLifecycleLeakTests {
             await store.lockQueueSnapshot().files.map(\.path) == ["tracked.txt"],
             "INTEGRITY VIOLATION: a discarded/parked edit was read as a landing and the lock released.")
     }
+
+    /// Regression (CARBON_SHARDING §17.5): the wire release verb must be authorized.
+    ///
+    /// `carbonLockRelease` took the session id straight off the frame and released, never reading
+    /// the authenticated `deviceID`. Any control-scope peer could therefore free ANY session's
+    /// locks — including a session running locally on this host, mid-edit — by naming its id.
+    /// Release is now honored only from the device recorded as the session's origin, and a remote
+    /// acquire can't claim that origin for a locally-running session either.
+    @Test func wireLockReleaseIsRefusedFromANonOwningDevice() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .seconds(3600)  // isolate from the poll
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let local = try await store.createSession(in: project, title: "local", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == local }?.status == .awaitingInput }
+        store.openSessionID = local
+        await waitFor { store.openSession?.id == local && store.openSession?.worktreePath != nil }
+        let worktree = try #require(store.openSession?.worktreePath)
+        // The real project UUID, so the refusal is proven to come from ownership — not from the
+        // request naming the wrong project.
+        let projectUUID = UUID(uuidString: project.id.rawValue)
+            ?? CarbonService.derivedUUID(fromLegacyID: project.id.rawValue)
+
+        // A locally-running chat is mid-edit on made.txt and holds its lock.
+        try repo.write("made.txt", "by the local agent\n", in: worktree)
+        #expect(await store.arbitrate(
+            sessionID: local, task: "edit made", files: ["made.txt"]).resolution == .proceed)
+        #expect(await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"])
+
+        func request(paths: [String]?) -> CarbonLockRequest {
+            CarbonLockRequest(
+                requestID: "r1", projectUUID: projectUUID, domainRef: "main",
+                sessionID: local.rawValue, paths: paths, requiredHeads: nil)
+        }
+
+        // A hostile/confused peer names that session and asks for a release. Refused outright.
+        await store.carbonLockRelease(request(paths: nil), from: "peer-device")
+        #expect(
+            await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"],
+            "INTEGRITY VIOLATION: a peer released a local session's lock over the wire.")
+        await store.carbonLockRelease(request(paths: ["made.txt"]), from: "peer-device")
+        #expect(await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"])
+
+        // Nor can the peer launder it by first claiming the session id via the acquire verb: a
+        // session with a local controller is never a remote session.
+        let claim = await store.carbonLockAcquire(
+            request(paths: ["other.txt"]), from: "peer-device")
+        #expect(claim == .cancelled)
+        await store.carbonLockRelease(request(paths: nil), from: "peer-device")
+        #expect(
+            await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"],
+            "INTEGRITY VIOLATION: a peer claimed a local session id and then released its lock.")
+    }
 }

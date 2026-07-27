@@ -962,6 +962,25 @@ Ledger manifests/shards ride the existing fetch verbs unchanged. All four cases 
 are **inert** (phones hold no Carbon store and never acquire, D13) — the phone lock viewer
 keeps riding the sync-protocol lock snapshots (LOCKING §8), sourced from its host's fold.
 
+**Ownership is enforced per verb (2026-07-27).** `sessionID` arrives as data on the wire; it is
+not a capability, and `requireControl()` is a *pairing*-scope check, not a session one. So the
+authority binds each remote session to the authenticated `deviceID` that acquired it
+(`remoteLockSessions`) and checks that binding on every verb:
+
+- **acquire** refuses a session id that names a session running locally on the authority (those
+  arbitrate in-process and never route over the wire), and refuses one already claimed by a
+  different device *while that device still holds locks* — a stale claim holding nothing stays
+  re-claimable so a transferred session can arbitrate from its new host.
+- **release** is honored only from the owning device, and only for the project it was acquired
+  under. It also takes the same `formatVersion` gate `acquire` already had.
+
+Refusal always leaves the lock **held** (fail closed, §17.3): the owning host's own
+landing-driven release retries and the manual force-release remains the escape hatch. Without
+this, any control-scope peer could free any session's locks — including a session editing
+locally on the authority — by naming its id. Note that `requiredHeads` on a release is a
+*liveness* hint (when each device observes the release, §17.4), never a proof that anything
+landed; trusting it off the wire is only safe because the release itself is authorized here.
+
 ### 17.6 Mandatory status (D17) and the enrollment gate
 
 Carbon has **no master toggle and no per-project opt-out** (§12 amended); Covalence's mesh
