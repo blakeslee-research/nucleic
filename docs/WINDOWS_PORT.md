@@ -1,15 +1,152 @@
 # WINDOWS_PORT — Nucleic for Windows, full implementation plan
 
-> **Status:** Approved plan, 2026-07-28. This document is the working spec for the native
-> Windows port. It is written to be self-contained: an agent picking up any work item below
-> should be able to execute it from this document plus the referenced source files, without
-> access to the planning conversation.
+> **Status:** In execution, 2026-07-28 — **§12 work items 1–8 implemented** plus the M0 CI
+> workflow; see "Execution status" below for what is verified vs. compile-pending. This
+> document is the working spec for the native Windows port. It is written to be
+> self-contained: an agent picking up any work item below should be able to execute it from
+> this document plus the referenced source files, without access to the planning conversation.
 >
 > **Goal:** full feature parity with the macOS app **except** the macOS-VM / GUI-Linux-VM
 > computer-use subsystem (`Sources/NucleicCore/MacVM/`), which cannot exist on Windows.
 > Reuse as much existing Swift as possible via the official Swift-for-Windows toolchain.
 > The UI is **WinUI 3 (C#)**. Anything not covered by existing Swift is written in **C#**,
 > per Microsoft's recommendation for the WSL Container API.
+
+---
+
+## Execution status (updated 2026-07-28)
+
+Work executed in worktree `keen-river-gecko-yexx`. Verification tiers used below:
+**[macOS ✓]** full host build and/or named suites green on a real Mac; **[Linux ✓]**
+`nucleicd` build + `NucleicProtocolTests`/`NucleicCarbonTests` green under Swift 6.2.1
+Linux; **[CI-pending]** Windows-only compile, checked only once `windows.yml` first runs
+(no Windows hardware was reachable during this stretch). The full macOS suite state:
+1448/1449 pass — the one failure (`MacVMTests/ensureBaseBundleRefusesAnIncompleteControlPlane`)
+requires a built macOS-VM base image the dev machine lacks; environmental, unrelated to the
+port. NucleicProtocolTests on Linux: green except `RUDPTests/liveLoopbackReliableInOrderDelivery`
+(a 16 MB UDP loopback frame times out in the sandbox — environment-limited).
+
+**Item 1 — Manifest & gating. Done [macOS ✓][Linux ✓].** `Package.swift`: `onWindows` /
+`nonDarwin` / `windowsProtocolOnly` flags; NucleicProtocol's swift-crypto + NIO conditions
+widened to `[.linux, .windows]`; per-platform NucleicCore excludes via
+`computeNucleicCoreExcludes()` (Windows = the Linux list minus `Container/ContainerManager.swift`,
+plus the `Windows/` dirs excluded everywhere else); Windows-only targets/products
+(`nucleic-hostd`, `NucleicProtocolC` dynamic library + `include/nucleic_protocol.h`).
+Structural note: the product/dependency/target lists are HOISTED into typed top-level `let`s
+— inlined in `Package(...)` they exceed the manifest type-checker budget (first hit on the
+Linux toolchain). `NUCLEIC_WINDOWS_PROTOCOL_ONLY=1` (manifest-eval env) narrows the Windows
+manifest to NucleicProtocol + its tests, because `swift test` builds every declared target
+and NucleicCore doesn't compile on Windows until items 9's shims land.
+
+**Item 2 — PortableLogging + WindowsSupport. Done [macOS ✓][Linux ✓].** The `os.Logger`
+shim moved from `LinuxSupport.swift` to `Sources/NucleicCore/PortableLogging.swift` (shared
+Linux/Windows); `Sources/NucleicCore/Windows/WindowsSupport.swift` documents which
+LinuxSupport stand-ins serve Windows as-is. `LinuxSupport.swift` now also carries a
+`ContainerError` mirror (the real enum lives in the Windows-excluded engine file) and its
+stub `ContainerManager` is gated `!os(Windows)`.
+
+**Item 3 — SecretStore seam. Done [macOS ✓][Linux ✓].** `Sources/NucleicCore/SecretStore.swift`:
+`protocol SecretStore` (get/set/remove by optional service + account, `Data` values) +
+`SecretStores.default` (KeychainSecretStore over the untouched `KeychainOwnedAccess` on
+Darwin; FileSecretStore over `LinuxSecretStore` elsewhere — Windows shares the file backend
+until the §4.2 DPAPI `CredentialStore` lands). ~10 call-site files collapsed to single-path
+code. Constraints honored (audit findings): absent `kSecAttrService` is load-bearing (most
+items have none — a default service would orphan them); `ControlAuth`'s Darwin and Linux key
+names deliberately differ and both are preserved; `ClaudeLoginKeychain`'s Linux leg stays
+Claude's own credentials file; `CarbonKeyEscrow` (iCloud-synchronizable) stays OUTSIDE the
+protocol. No `list` yet — no consumer exists; add with its first caller.
+
+**Item 4 — SandboxEngine seam. Done [macOS ✓][Linux ✓].**
+`Sources/NucleicCore/Container/SandboxEngine.swift` with signatures lifted verbatim from
+`ContainerEngine` (incl. `exec(...memoryLimitBytes:)`, `runCapturing(...gid:)`,
+`reconcileDisk`, `checkDefaultImageUpdate`); `extension ContainerEngine: SandboxEngine {}`
+is empty by construction; `ContainerManager.engine` retyped to `any SandboxEngine` (init
+default `ContainerEngine()` only where Containerization imports). Added beyond the sketch:
+`sessionHostGateway()` (default nil; see item 7) — the pre-container gateway the Windows
+flow needs.
+
+**Item 5 — C# broker. Done, tests green (16/16 xUnit on Linux arm64 .NET 9; exe
+smoke-tested over stdio).** `windows/Nucleic.sln`, `windows/props/Directory.Build.props`
+(+ channel defines), `windows/NucleicBroker` (`nucleic-brokerd`): the full §3.3 NDJSON
+JSON-RPC surface behind an internal `IWslc`; `OutboundWriter` queues + coalesces stdio
+notifications (WinRT event threads never block; `proc.exit` can never overtake output;
+LF framing pinned — TextWriter.NewLine would be CRLF on Windows); structured facade errors
+as JSON-RPC `-32000` + `data.kind` (`wslc_unavailable`, `not_found`, `not_running`,
+`image_pull_failed`, `start_failed`, `ai_unavailable`); `ai.generate` seam present
+(`UnavailableAiProvider` until item 16). The REAL `Wslc/WslcFacade.cs` compiles only with
+`-p:UseWslc=true` + the version-pinned preview NuGet — every mapping in it is marked for M1
+validation. `windows/NucleicBroker.Tests` drives BrokerService with raw NDJSON lines
+against `FakeWslc` — these tests pin the wire contract the Swift client (item 6) consumes.
+
+**Item 6 — Swift wslc client. Written [CI-pending].**
+`Sources/NucleicCore/Container/Windows/`: `WslcBrokerClient` (spawns brokerd via
+`ChildProcess`, reuses `JSONRPCConnection(includeVersionHeader: true)`, routes
+proc/session/pull notifications, exponential-backoff restart + `onReattach`),
+`WslcContainerEngine` (full `SandboxEngine` conformance: one session per channel, image
+ensure with the same registry-auth rule as the macOS engine, the identical in-guest
+control-plane probe script, stats-delta resource sampling, channel-scoped
+`reconcileDisk`), `WslcProcessHandle` (broker events → the shared `LineSplitter` framing;
+`forceCloseStreams` on broker loss). Known gap: `JSONRPCConnection` drops JSON-RPC
+`error.data`, so the broker's `data.kind` reaches Swift as message text only — a
+Darwin-first `JSONRPCConnection` extension would fix it. `checkDefaultImageUpdate` returns
+`.idle` until the registry-HEAD logic relocates behind the broker (M2).
+
+**Item 7 — Control plane. Done end-to-end [macOS ✓ incl. MCPApprovalServerTests 46/46 +
+the 1449-test adapter suites][Linux ✓][Windows leg CI-pending].**
+Guest: `control-bridge.js` dials `NUCLEIC_CONTROL_HOST`/`NUCLEIC_CONTROL_PORT` when set
+(unix-socket branch kept for macOS; proxy pair `NUCLEIC_PROXY_HOST/PORT` supported).
+Host transport: `MCPApprovalServer.swift` gained an in-file `#if os(Windows)` NIO leg —
+`NIOByteConn` + `NIOByteConnHandler` + `performNIOBind` with the same self-heal +
+single-flight contract as the Darwin/Linux listeners (in-file rather than §4.3's separate
+`NIOByteConn.swift` because `ByteConn` is deliberately private there); the AF_UNIX members
+and binds are `#if !os(Windows)`; `start(unixSocketPath:)` throws on Windows;
+`isUnixSocketListening` returns false there. NucleicCore links NIOCore/NIOPosix on
+`.windows`. Sequencing: new `Sources/NucleicCore/Container/ContainerControlPlane.swift` —
+`bringUp(spec:manager:server:)` encodes the per-platform ORDER (macOS: `ensureRunning` →
+`start(unixSocketPath:)` → listening guard; Windows: `sessionHostGateway()` →
+`start(host: gateway)` → `spec.withEnvironment(merging:)` the endpoint → `ensureRunning`),
+and all four backends (Claude, Codex app-server, Codex exec, Grok ACP) are rewired onto it.
+Supporting seams: `ContainerSpec.withEnvironment(merging:)`; `SandboxEngine.sessionHostGateway()`
+(wslc engine ensures the session and returns the gateway; nil on macOS). Accepted gap: the
+`linux_container` scratch-container auxiliary listener (ClaudeCodeBackend, `try? start(unixSocketPath:)`)
+degrades to no-control-plane on Windows — same behavior custom images already get.
+
+**Item 8 — hostd. Bring-up shared + main written [shared: macOS ✓/Linux ✓; Hostd.swift
+CI-pending].** `Sources/NucleicCore/NucleicHeadless.swift` factors the headless bring-up
+out of nucleicd (`scrubBlankAPIKeys`, `makeStore(support:sandboxEngine:)` — Windows MUST
+inject the wslc engine, `loadPersistentState`); nucleicd is rewired onto it unchanged in
+behavior. `Sources/nucleic-hostd/Hostd.swift`: named-mutex single instance
+(`Local\nucleic-hostd-<channel>` via CreateMutexW), `%APPDATA%\Nucleic<channelSuffix>` data
+root, brokerd spawn + wslc session/gateway warm-up (best-effort — a missing WSL stack is an
+onboarding condition, not a dead host), engine wiring (pull progress → download-progress
+surface; reattach → gateway invalidation), `lan,relay` transport default,
+`SetConsoleCtrlHandler` → `stopSyncServer` + broker shutdown. Still open in hostd: the
+rendezvous file + local renderer loopback listener (blocked on items 10–11), DNS-SD
+advertise (item 13), PowerBlocker (item 9), and the post-reattach
+`ContainerManager.reconcile` sweep.
+
+**Item 14 (partial) — CI. Authored; first run pending push.** `.github/workflows/windows.yml`:
+required `protocol` job (x64 `windows-2025` + `windows-11-arm`, toolchain pinned by
+`windows/props/swift-version.txt`, `NUCLEIC_WINDOWS_PROTOCOL_ONLY=1`); experimental
+continue-on-error `core` job — the M0 gap list, flips to required at M2 (includes vcpkg
+SQLite provisioning for GRDB, §14.2); required `broker` job (`dotnet test windows/Nucleic.sln`,
+no wslc NuGet). `runs-on` reads `WINDOWS_X64_RUNNER`/`WINDOWS_ARM64_RUNNER` repo variables
+with hosted fallbacks (§14.1). Toolchain pin is `swift-6.3.3-RELEASE` — floor set by the
+runner's MSVC (VS 2026 STL needs clang ≥ 20; Swift 6.2.x bundles 19).
+
+**Not started:** item 9 (ProcessTree/Job Objects, FilePermissions, FileWatcher,
+LoginShellEnv/PATH legs, NucleicPaths), item 10 (protocol DLL JSON bridge + golden
+fixtures — only `np_free` + the header exist), items 11–13, 15–16, and the M1 spikes
+(which also validate `Wslc/WslcFacade.cs`'s API transcription).
+
+**Environment/toolchain notes for future agents** (also in the session memory): Linux
+verification ran from an agent sandbox with Swift 6.2.1 (ubuntu24.04 tarball) extracted via
+Python `tarfile` — GNU tar's delayed-symlink mode-000 placeholders are unremovable on
+virtiofs; needs `libncurses.so.6` → `libncursesw` shim, vendored `sqlite3.h` + `libsqlite3.so`
+symlink, and `-Xlinker --allow-shlib-undefined` (this toolchain's libswiftObservation
+references an unexported `swift::threading::fatal`). Linux resolution rewrites
+`Package.resolved` (drops Sparkle) — restore it after builds. Scratch persists in the
+worktree's `.linux-verify/`.
 
 ---
 
@@ -681,6 +818,10 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 
 ## 12. Work breakdown
 
+> Progress: items **1–8 are implemented** (plus the item-14 CI workflow) — see "Execution
+> status" at the top of this document for per-item verification state, divergences, and
+> known gaps. Items 9–13 and 15–16 remain.
+
 Ordered; items 1–4 are **Darwin-first refactors** verifiable by the existing macOS suite
 and safe to start immediately on macOS hardware.
 
@@ -716,7 +857,7 @@ and safe to start immediately on macOS hardware.
     amd64+arm64 manifest list to GHCR (D10).
 16. **Phi Silica provider** (§9.2), accessibility/theming parity, polish.
 
-Packaging details (item 14): MSIX Identities `ABKSLM.Nucleic[.Dev/.Canary/.Beta/.RC]`
+Packaging details (item 14): MSIX Identities `BLAKESLEE.Nucleic[.Dev/.Canary/.Beta/.RC]`
 mirroring the bundle-ID scheme (`Package.swift:27-35`); `runFullTrust`; payload = three
 exes + `NucleicProtocolC.dll` + Swift runtime DLLs + MinGit; per-arch MSIX with
 `.appinstaller` `<MainPackage ProcessorArchitecture>` selection; feeds
