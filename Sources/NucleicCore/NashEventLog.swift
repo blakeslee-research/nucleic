@@ -265,6 +265,14 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
     /// nash's FNV-1a hash of the captured payload; nil when it sent none. Two rows with the same
     /// hash carried the same bytes — the cheap way to spot a payload repeating across a pipeline.
     public let hash: String?
+    /// This command has not returned yet — the row is nash's `exec-start` announcement, and its
+    /// exit code and duration are still unknown (docs/NASH.md §5.1). Only ever true for `.exec`
+    /// rows, and only until the matching completion lands, which rewrites this row in place.
+    ///
+    /// Deliberately **not** part of ``details`` (and never persisted): a row is in flight only for
+    /// as long as this run is watching it. A "still running" row restored from a previous launch
+    /// would be claiming something about a process that has been dead since the app quit.
+    public let isRunning: Bool
 
     public var id: UInt64 { seq }
 
@@ -285,7 +293,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
         seq: UInt64, at: Date, sessionID: SessionID, environment: NashEnvironment = .agent,
         shellID: String = "", kind: Kind, summary: String,
         detail: String? = nil, details: Details, preview: String? = nil, bytes: Int? = nil,
-        truncated: Bool = false, hash: String? = nil
+        truncated: Bool = false, hash: String? = nil, isRunning: Bool = false
     ) {
         self.seq = seq
         self.at = at
@@ -300,6 +308,19 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
         self.bytes = bytes
         self.truncated = truncated
         self.hash = hash
+        self.isRunning = isRunning
+    }
+
+    /// The same row, with what the command turned out to do — how the in-flight row becomes the
+    /// finished one. Everything identifying the row (``seq``, ``at``, its emitter) is kept, so the
+    /// panel updates the row where it already is instead of adding a second one for the same
+    /// command; only what was unknown while it ran is taken from `finished`.
+    func completed(by finished: NashEvent) -> NashEvent {
+        NashEvent(
+            seq: seq, at: at, sessionID: sessionID, environment: environment, shellID: shellID,
+            kind: finished.kind, summary: finished.summary, detail: finished.detail,
+            details: finished.details, preview: finished.preview, bytes: finished.bytes,
+            truncated: finished.truncated, hash: finished.hash)
     }
 }
 
@@ -455,27 +476,112 @@ public final class NashEventLog {
     }
 
     /// Record one emission, projecting the wire `Kind` onto the flat row shape.
+    ///
+    /// The one emission that does not simply append is a command's completion: when nash already
+    /// announced that command as running (docs/NASH.md §5.1), the finished row **replaces** the
+    /// in-flight one where it sits rather than landing as a second row for the same command — see
+    /// ``retireRunningRow(sessionID:call:event:)``.
     @discardableResult
     public func record(
         sessionID: SessionID, call: MCPApprovalServer.ShellReportCall,
         environment: NashEnvironment? = nil, at: Date = Date()
     ) -> NashEvent {
+        // A running row is stamped with when its command *started*, not when we heard about it:
+        // nash waits out its announce threshold and then the batch waits out a flush, so a row
+        // clocked from arrival would show a build as a second younger than it is — and would keep
+        // that error for as long as the row counts up. The completion inherits this stamp, so the
+        // finished row also sits at the time the command began.
+        var at = at
+        if case .execStart(_, _, let elapsedMs, _) = call.kind {
+            at -= Double(elapsedMs) / 1000
+        }
         let event = Self.project(
             seq: nextSeq, at: at, sessionID: sessionID,
             environment: environment ?? call.environment ?? .agent, shellID: call.shellID ?? "",
             kind: call.kind)
+        if case .exec = call.kind,
+            let landed = retireRunningRow(sessionID: sessionID, call: call, event: event)
+        {
+            return landed
+        }
         nextSeq += 1
-        indexPipelineStage(event, sessionID: sessionID)
         var bucket = eventsBySession[sessionID] ?? []
         bucket.append(event)
         if bucket.count > capacity {
             bucket.removeFirst(bucket.count - capacity)
+            pruneRunningRows(sessionID: sessionID, below: bucket.first?.seq ?? 0)
         }
         eventsBySession[sessionID] = bucket
-        totalsBySession[sessionID, default: [:]][event.kind, default: 0] += 1
         environmentsBySession[sessionID, default: []].insert(event.environment)
+        // An in-flight row is a *promise* of a row, not one of its own: it is not counted (its
+        // completion is the emission nash made), not written to the durable feed (a running row
+        // means nothing once this run is over), and not credited as a pipeline stage — the stage
+        // index takes the first writer per slot, and this row does not know its exit code yet.
+        // All three happen when the command returns.
+        guard !event.isRunning else {
+            if let key = runningKey(sessionID: sessionID, call: call) {
+                runningRows[key] = event.seq
+            }
+            return event
+        }
+        indexPipelineStage(event, sessionID: sessionID)
+        totalsBySession[sessionID, default: [:]][event.kind, default: 0] += 1
         enqueue(event)
         return event
+    }
+
+    /// Identity of one command run in flight: nash's per-shell gate token, scoped by the shell that
+    /// issued it (the token counter restarts in every nash process, exactly like the pipeline one).
+    private struct RunningKey: Hashable {
+        let sessionID: SessionID
+        let shellID: String
+        let token: Int
+    }
+
+    /// Rows still showing as running, keyed by the command they are waiting on → the row's `seq`.
+    /// Small by nature (one entry per command actually in flight) and never restored from disk.
+    private var runningRows: [RunningKey: UInt64] = [:]
+
+    /// Keyed on the session the row was *recorded under* rather than the one on the wire: an
+    /// app-scoped shell (Build & Run) has no session and is filed under a synthetic origin, and its
+    /// running rows have to be found again under that same id.
+    private func runningKey(
+        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall
+    ) -> RunningKey? {
+        guard let token = call.execToken else { return nil }
+        return RunningKey(sessionID: sessionID, shellID: call.shellID ?? "", token: token)
+    }
+
+    /// Fold a completion into the in-flight row that was waiting for it, if there is one: the row
+    /// keeps its place, its clock (the time the command *started*) and its identity, and gains the
+    /// exit code and duration it was missing. Returns the row it landed on, or nil when this
+    /// command was never announced as running — the ordinary case, which `record` then appends.
+    ///
+    /// A row the ring has already trimmed away is *not* resurrected: the key is dropped and the
+    /// completion appends like any other, because a row nobody can see is not one to update.
+    private func retireRunningRow(
+        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall, event: NashEvent
+    ) -> NashEvent? {
+        guard let key = runningKey(sessionID: sessionID, call: call),
+            let seq = runningRows.removeValue(forKey: key),
+            var bucket = eventsBySession[key.sessionID],
+            // Newest-last, and a running row is by definition recent, so this finds it immediately.
+            let index = bucket.lastIndex(where: { $0.seq == seq })
+        else { return nil }
+        let landed = bucket[index].completed(by: event)
+        bucket[index] = landed
+        eventsBySession[key.sessionID] = bucket
+        indexPipelineStage(landed, sessionID: key.sessionID)
+        totalsBySession[key.sessionID, default: [:]][landed.kind, default: 0] += 1
+        enqueue(landed)
+        return landed
+    }
+
+    /// Forget in-flight rows the ring has trimmed away. Without this, a shell that died mid-command
+    /// would leave its key behind forever — the map is tiny, but it is not self-cleaning.
+    private func pruneRunningRows(sessionID: SessionID, below oldest: UInt64) {
+        guard !runningRows.isEmpty else { return }
+        runningRows = runningRows.filter { $0.key.sessionID != sessionID || $0.value >= oldest }
     }
 
     /// Join an exec event that ran as a pipeline stage into the stage index the `pipe` rows either
@@ -496,6 +602,9 @@ public final class NashEventLog {
     /// happened, and clearing the rows doesn't unhappen it.
     public func clear(sessionID: SessionID) {
         eventsBySession[sessionID] = []
+        // The rows those commands would have landed on are gone, so their completions append as
+        // ordinary finished rows — which is the honest outcome of clearing mid-command.
+        runningRows = runningRows.filter { $0.key.sessionID != sessionID }
         // Nothing already recorded for this session may still land after the delete. Dropping the
         // un-flushed rows here and deleting *behind* a flush is what orders the two.
         pending.removeAll { $0.sessionID == sessionID }
@@ -510,6 +619,7 @@ public final class NashEventLog {
         priorTotalsBySession.removeValue(forKey: sessionID)
         environmentsBySession.removeValue(forKey: sessionID)
         pipelines.removeValue(forKey: sessionID)
+        runningRows = runningRows.filter { $0.key.sessionID != sessionID }
         hydrated.remove(sessionID)
         pending.removeAll { $0.sessionID == sessionID }
         delete(sessionID)
@@ -606,15 +716,26 @@ public final class NashEventLog {
         func event(
             _ k: NashEvent.Kind, _ summary: String, detail: String? = nil,
             details: NashEvent.Details, preview: String? = nil,
-            bytes: Int? = nil, truncated: Bool = false, hash: String = ""
+            bytes: Int? = nil, truncated: Bool = false, hash: String = "",
+            isRunning: Bool = false
         ) -> NashEvent {
             NashEvent(
                 seq: seq, at: at, sessionID: sessionID, environment: environment, shellID: shellID,
                 kind: k, summary: summary, detail: detail, details: details, preview: preview,
-                bytes: bytes, truncated: truncated, hash: hash.isEmpty ? nil : hash)
+                bytes: bytes, truncated: truncated, hash: hash.isEmpty ? nil : hash,
+                isRunning: isRunning)
         }
 
         switch kind {
+        case .execStart(let argv, let cwd, _, let pipeline):
+            // The same row shape as a finished command, minus the two facts nobody knows yet: the
+            // exit code reads 0 because nothing has failed (the row shows no exit at all until the
+            // command returns), and the duration is nil because it is still being spent.
+            return event(
+                .exec, argv.joined(separator: " "), detail: "in \(cwd) · running",
+                details: .command(
+                    argv: argv, cwd: cwd, exitCode: 0, durationMs: nil, pipeline: pipeline),
+                isRunning: true)
         case .exec(let argv, let cwd, let exitCode, let durationMs, let pipeline):
             var detail = "in \(cwd)"
             if exitCode != 0 { detail += " · exit \(exitCode)" }

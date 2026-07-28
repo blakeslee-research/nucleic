@@ -191,6 +191,102 @@ import Testing
         #expect(log.stages(for: session, pipeline: .init(shellID: "sh-1", pipelineID: 3)).isEmpty)
     }
 
+    /// A command still running is projected as an `exec` row with nothing it can't know yet: no
+    /// duration, and `isRunning` for the spinner the panel draws instead of a metric.
+    @Test func projectsExecStartAsARunningCommand() {
+        let running = project(.execStart(argv: ["make", "-j8"], cwd: "/w", elapsedMs: 450, pipeline: nil))
+        #expect(running.kind == .exec)
+        #expect(running.isRunning)
+        #expect(running.summary == "make -j8")
+        #expect(running.detail == "in /w · running")
+        #expect(running.details == .command(argv: ["make", "-j8"], cwd: "/w", exitCode: 0, durationMs: nil, pipeline: nil))
+    }
+
+    /// The lifecycle the panel is built on: an announced command shows as one row that *becomes*
+    /// the finished row — same id, same place, same clock — rather than appearing twice.
+    @MainActor
+    @Test func completionRewritesTheRunningRowInPlace() throws {
+        let log = NashEventLog()
+        func report(
+            _ kind: MCPApprovalServer.ShellReportCall.Kind, token: Int?, shell: String = "sh-1",
+            at: Date = self.at
+        ) {
+            log.record(
+                sessionID: session,
+                call: .init(
+                    kind: kind, sessionID: session.rawValue, shellID: shell, execToken: token),
+                at: at)
+        }
+        report(.execStart(argv: ["make"], cwd: "/w", elapsedMs: 450, pipeline: nil), token: 7)
+        let started = try #require(log.events(for: session).last)
+        #expect(started.isRunning)
+        // The row counts elapsed time from its own clock, so that clock is the moment the command
+        // started — not the moment we heard about it, 450ms of announce delay and batching later.
+        #expect(started.at == at - 0.45)
+        // While it runs it is a promise of a row, not an emission: the count is the completion's.
+        #expect(log.total(for: session, kind: .exec) == 0)
+
+        report(
+            .exec(argv: ["make"], cwd: "/w", exitCode: 2, durationMs: 9000, pipeline: nil),
+            token: 7, at: at + 9)
+        let rows = log.events(for: session)
+        #expect(rows.count == 1)
+        #expect(rows[0].id == started.id)  // the row the panel is already showing, updated in place
+        #expect(rows[0].at == started.at)  // stamped when it started, which is where it sits
+        #expect(!rows[0].isRunning)
+        #expect(rows[0].detail == "in /w · exit 2 · 9.0s")
+        #expect(log.total(for: session, kind: .exec) == 1)
+    }
+
+    /// Every way the join can fail has to leave an ordinary two-row-free feed: the completion is
+    /// never lost, it just lands as its own row.
+    @MainActor
+    @Test func completionAppendsWhenNoRunningRowIsWaiting() {
+        let log = NashEventLog()
+        func report(_ kind: MCPApprovalServer.ShellReportCall.Kind, token: Int?, shell: String = "sh-1") {
+            log.record(
+                sessionID: session,
+                call: .init(
+                    kind: kind, sessionID: session.rawValue, shellID: shell, execToken: token))
+        }
+        report(.execStart(argv: ["make"], cwd: "/w", elapsedMs: 450, pipeline: nil), token: 7)
+        // Another nash process counts its own tokens from 1, so token 7 there is a different
+        // command — it must not retire this one's row.
+        report(.exec(argv: ["ls"], cwd: "/w", exitCode: 0, durationMs: 1, pipeline: nil), token: 7, shell: "sh-2")
+        // And a nash that predates the announcement sends no token at all.
+        report(.exec(argv: ["pwd"], cwd: "/w", exitCode: 0, durationMs: 1, pipeline: nil), token: nil)
+        #expect(log.events(for: session).map(\.summary) == ["make", "ls", "pwd"])
+        #expect(log.events(for: session).map(\.isRunning) == [true, false, false])
+
+        // Clearing mid-command drops the row the completion would have landed on; it appends.
+        log.clear(sessionID: session)
+        report(.exec(argv: ["make"], cwd: "/w", exitCode: 0, durationMs: 5, pipeline: nil), token: 7)
+        #expect(log.events(for: session).map(\.summary) == ["make"])
+        #expect(log.events(for: session).map(\.isRunning) == [false])
+    }
+
+    /// A running row knows neither its exit code nor which stage it opened, so it must not seed the
+    /// stage index the pipe rows are named from — the completion does that.
+    @MainActor
+    @Test func runningRowDoesNotClaimItsPipelineStage() {
+        let log = NashEventLog()
+        let slot = NashPipelineSlot(id: 3, index: 0, length: 2)
+        let key = NashPipelineKey(shellID: "sh-1", pipelineID: 3)
+        log.record(
+            sessionID: session,
+            call: .init(
+                kind: .execStart(argv: ["curl", "-s", "u"], cwd: "/w", elapsedMs: 450, pipeline: slot),
+                sessionID: session.rawValue, shellID: "sh-1", execToken: 1))
+        #expect(log.stages(for: session, pipeline: key).isEmpty)
+
+        log.record(
+            sessionID: session,
+            call: .init(
+                kind: .exec(argv: ["curl", "-s", "u"], cwd: "/w", exitCode: 6, durationMs: 30, pipeline: slot),
+                sessionID: session.rawValue, shellID: "sh-1", execToken: 1))
+        #expect(log.stages(for: session, pipeline: key)[0] == NashPipelineStage(command: "curl -s u", exitCode: 6, length: 2))
+    }
+
     /// The stage index is unbounded input (one entry per pipeline the agent ever runs), so it evicts
     /// whole pipelines oldest-first rather than growing for the life of the session.
     @MainActor
@@ -329,6 +425,37 @@ import Testing
         await second.hydrate(sessionID: session)
         #expect(second.events(for: session).map(\.environment) == [vm])
         #expect(second.environments(for: session) == [vm])
+    }
+
+    /// A command in flight is a fact about *this* run. It is written only once it returns, so a
+    /// relaunch can never restore a row that claims to be running a process that died with the
+    /// last launch — and the row that is finally stored is the whole command, from its start time.
+    @Test func doesNotStoreCommandsThatHaveNotReturned() async throws {
+        let db = try store()
+        let first = log(db, launch: "run-1")
+        first.record(
+            sessionID: session,
+            call: .init(
+                kind: .execStart(argv: ["make"], cwd: "/w", elapsedMs: 450, pipeline: nil),
+                sessionID: session.rawValue, shellID: "sh-1", execToken: 4))
+        await first.flush()
+        #expect(try await db.loadNashEvents(
+            sessionID: session, excludingLaunch: "run-2", limit: 10).isEmpty)
+
+        first.record(
+            sessionID: session,
+            call: .init(
+                kind: .exec(argv: ["make"], cwd: "/w", exitCode: 0, durationMs: 61_000, pipeline: nil),
+                sessionID: session.rawValue, shellID: "sh-1", execToken: 4))
+        await first.flush()
+
+        let second = log(db, launch: "run-2")
+        await second.hydrate(sessionID: session)
+        let restored = try #require(second.events(for: session).last)
+        #expect(restored.summary == "make")
+        #expect(!restored.isRunning)
+        #expect(restored.detail == "in /w · 61.0s")
+        #expect(second.total(for: session, kind: .exec) == 1)  // counted once, not twice
     }
 
     /// A ring smaller than the stored history takes the newest rows — the same tail it would have

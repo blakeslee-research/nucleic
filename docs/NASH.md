@@ -479,6 +479,32 @@ command substitutions, and `source`d files:
 - This strictly supersedes the bash tracer's `{line, cwd, exitCode, durationMs}` — richer
   (structured argv vs. raw line) and reliable (no `BASH_ENV` inheritance games).
 
+**In-flight commands (`exec-start`).** An exec event is by construction a *past-tense* event: it
+carries the exit code, so it cannot exist until the command is over. That left the feed silent for
+the whole duration of exactly the commands worth watching — a five-minute build appeared as a row
+five minutes after it started. So a command that is still running after `ANNOUNCE_AFTER` (400 ms)
+is announced with `{kind: "exec-start", token, elapsedMs, argv, cwd, pipeline?}` — argv and cwd
+only, because nothing else is known yet, plus how long it has been running so far. `elapsedMs` is
+what lets a viewer count elapsed time from the command's own start: a row clocked from the moment
+the event *arrived* would under-report by the announce threshold plus the flush it waited on, and
+would carry that error for as long as it counted. Both halves carry the gate `token`, unique per nash process
+(pair it with the batch's `shellId`), and that join is what lets a host show **one** row that
+starts as in-flight and becomes the finished row in place rather than two rows per command.
+
+Two properties make this cheap enough to be on by default:
+
+- **Only slow commands pay.** The announcement is swept out of the pending-exec map by the flusher
+  thread, not emitted from the gate, so a command that returns inside 400 ms costs no extra event
+  at all — the common case adds nothing to the wire. The sweep ticks only while an un-announced
+  command is actually in flight; an idle shell parks exactly as it did before.
+- **Never on the command's path.** The sweep runs on the flusher thread and takes only the same
+  `pending` lock the gate already uses, so a contended or slow sweep can delay an event, never a
+  command (§5.5).
+
+A host must treat the announcement as *provisional*: a shell killed mid-command (`SIGKILL`, a VM
+torn down) never sends the completion, so an in-flight row is a claim about a live process and
+nothing more — it is never persisted, and never restored into a later run (§9.4).
+
 ### 5.2 Redirection taps (`capture = tap`)
 
 The user-visible requirement: *intercept data flowing through redirection operators to
@@ -631,7 +657,10 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
   "shellId": "…",              // random per nash process; correlates events
   "parentShell": "…|null",     // shellId inherited via env → process tree of shells
   "events": [
-    { "kind": "exec", "seq": 1, "ts": 1721…, "argv": ["git","push"],
+    // Only for a command still running after ANNOUNCE_AFTER; joined to its `exec` by `token` (§5.1).
+    { "kind": "exec-start", "seq": 0, "ts": 1721…, "token": 12, "elapsedMs": 412,
+      "argv": ["git","push"], "cwd": "/workspace", "pipeline": null },
+    { "kind": "exec", "seq": 1, "ts": 1721…, "token": 12, "argv": ["git","push"],
       "resolvedPath": "/usr/local/bin/git", "cwd": "/workspace", "pid": 412,
       "exitCode": 0, "durationMs": 812,
       "pipeline": null, "nesting": {"depth": 0, "kind": "top"} },
@@ -655,9 +684,14 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
 Batching (locked decision: **near-live batching**): flush every 200 events / 500 ms / at
 shell exit — matching the tracer's tuning (`CommandInterceptor.swift:122-127`) so host-side
 pacing assumptions hold. This makes the feed feel live for typical commands without a
-persistent streaming channel; long-running pipes update once per flush. `seq` is strictly
-ordered per `shellId`, so a true streaming transport can be swapped in later without
-changing the event model.
+persistent streaming channel; long-running pipes update once per flush, and a command that
+outlives a flush window announces itself as in-flight rather than waiting for its own exit
+(`exec-start`, §5.1). `seq` is strictly ordered per `shellId`, so a true streaming transport
+can be swapped in later without changing the event model.
+
+A surface whose transport is the spool-and-drain (the Linux and macOS VMs, §6.2) delivers the
+announcement only when the host next drains, so an in-flight row there is as live as the drain
+is — the event model is the same, the liveness is a property of the transport.
 
 ### 6.2 Transport per surface
 

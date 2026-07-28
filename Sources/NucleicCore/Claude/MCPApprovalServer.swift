@@ -633,6 +633,16 @@ public actor MCPApprovalServer {
             case exec(
                 argv: [String], cwd: String, exitCode: Int, durationMs: Int?,
                 pipeline: NashPipelineSlot?)
+            /// A command nash has been running for a while that has **not returned** (docs/NASH.md
+            /// §5.1). Purely an "it is still in flight" announcement: there is no exit code or
+            /// duration yet, and the matching ``exec`` arrives when the command finally returns,
+            /// carrying the same ``ShellReportCall/execToken``. Only commands that outlive nash's
+            /// announce threshold are reported this way — a fast command is reported once, on exit.
+            ///
+            /// `elapsedMs` is how long it had already been running when nash announced it, which is
+            /// what lets a row show elapsed time from when the command *started* rather than from
+            /// when the host heard about it.
+            case execStart(argv: [String], cwd: String, elapsedMs: Int, pipeline: NashPipelineSlot?)
             /// A successful `cd`.
             case cd(from: String, to: String)
             /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
@@ -674,19 +684,27 @@ public actor MCPApprovalServer {
         /// The emitting nash process (`shellId` on the batch envelope). Scopes that process's
         /// pipeline counter, which restarts at 1 in every shell — see ``NashPipelineKey``.
         public let shellID: String?
+        /// nash's gate token for this command, carried by the ``Kind/execStart`` that announced it
+        /// as still running and by the ``Kind/exec`` that later reports how it ended. Together with
+        /// ``shellID`` it identifies one command run, which is what lets the in-flight row become
+        /// the finished row instead of the two appearing as separate commands. Nil for every other
+        /// kind, and for a batch from a nash that predates the announcement.
+        public let execToken: Int?
         public init(
             kind: Kind, sessionID: String?, environment: NashEnvironment? = nil,
-            shellID: String? = nil
+            shellID: String? = nil, execToken: Int? = nil
         ) {
             self.kind = kind
             self.sessionID = sessionID
             self.environment = environment
             self.shellID = shellID
+            self.execToken = execToken
         }
 
         public func attributed(to environment: NashEnvironment) -> ShellReportCall {
             ShellReportCall(
-                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID,
+                execToken: execToken)
         }
     }
 
@@ -3298,6 +3316,22 @@ public actor MCPApprovalServer {
         min(max(raw ?? 0, 0), maxPipelineStages)
     }
 
+    /// The pipeline slot on an `exec` / `exec-start` event, or nil when the command didn't run as
+    /// a stage of one — absent for a standalone command, which is the overwhelming majority, so a
+    /// missing object means "not in a pipeline", not a malformed event.
+    ///
+    /// A stage index must fall inside its own pipeline. These bound loops and arithmetic in the
+    /// viewer, so a nonsensical slot is dropped here rather than trusted downstream — a negative
+    /// `len` reached a SwiftUI range and trapped. Dropping the slot costs only the stage's
+    /// pipeline attribution.
+    static func pipelineSlot(_ slot: JSONValue?) -> NashPipelineSlot? {
+        guard let slot, let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
+            let length = slot["len"]?.intValue,
+            length > 0, length <= maxPipelineStages, index >= 0, index < length
+        else { return nil }
+        return NashPipelineSlot(id: id, index: index, length: length)
+    }
+
     /// Decode a nash `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
     /// entry, skipping any event whose `kind` is unknown or whose required fields are absent.
     static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
@@ -3312,25 +3346,24 @@ public actor MCPApprovalServer {
             let kind: ShellReportCall.Kind
             switch event["kind"]?.stringValue {
             case "exec":
-                // `pipeline` is absent for a standalone command — the overwhelming majority — so a
-                // missing object means "not in a pipeline", not a malformed event.
-                let pipeline = event["pipeline"].flatMap { slot -> NashPipelineSlot? in
-                    guard let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
-                        let length = slot["len"]?.intValue,
-                        // A stage index must fall inside its own pipeline. These bound loops and
-                        // arithmetic in the viewer, so a nonsensical slot is dropped here rather
-                        // than trusted downstream — a negative `len` reached a SwiftUI range and
-                        // trapped. Dropping the slot costs only the stage's pipeline attribution.
-                        length > 0, length <= maxPipelineStages, index >= 0, index < length
-                    else { return nil }
-                    return NashPipelineSlot(id: id, index: index, length: length)
-                }
                 kind = .exec(
                     argv: (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue },
                     cwd: event["cwd"]?.stringValue ?? "",
                     exitCode: event["exitCode"]?.intValue ?? 0,
                     durationMs: event["durationMs"]?.intValue,
-                    pipeline: pipeline)
+                    pipeline: pipelineSlot(event["pipeline"]))
+            case "exec-start":
+                // The in-flight half of an exec (docs/NASH.md §5.1). A command with no argv says
+                // nothing a viewer could render as a running row, and the `exec` that follows will
+                // report it anyway, so drop it rather than spin an empty row.
+                let argv = (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                guard !argv.isEmpty else { return nil }
+                kind = .execStart(
+                    argv: argv, cwd: event["cwd"]?.stringValue ?? "",
+                    // Back-dates the row's clock, so it is clamped to a day: a garbage value would
+                    // otherwise stamp a live command with a timestamp from an arbitrary past.
+                    elapsedMs: min(max(event["elapsedMs"]?.intValue ?? 0, 0), 86_400_000),
+                    pipeline: pipelineSlot(event["pipeline"]))
             case "cd":
                 kind = .cd(
                     from: event["from"]?.stringValue ?? "",
@@ -3387,7 +3420,8 @@ public actor MCPApprovalServer {
                 return nil
             }
             return ShellReportCall(
-                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID,
+                execToken: event["token"]?.intValue)
         }
     }
 

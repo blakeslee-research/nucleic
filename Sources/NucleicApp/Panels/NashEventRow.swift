@@ -210,7 +210,11 @@ struct NashEventRow: View {
     @Environment(\.appPalette) private var palette
     @State private var hovering = false
 
-    private var accent: Color { event.kind.accent(palette) }
+    /// A command still running takes the live accent rather than `exec`'s deliberate gray: the
+    /// point of the neutral shell-activity color is that a finished command shouldn't compete with
+    /// the data-flow rows, and a command that hasn't returned yet is the one thing on the feed that
+    /// is still happening.
+    private var accent: Color { event.isRunning ? palette.active : event.kind.accent(palette) }
     private var hasPayload: Bool { event.preview != nil }
 
     /// Built once for the row and shared with its inspector, so the flow line and the chain diagram
@@ -380,7 +384,25 @@ struct NashEventRow: View {
 
     @ViewBuilder
     private var metric: some View {
-        if let bytes = event.bytes {
+        if event.isRunning {
+            // The one row whose trailing metric isn't a number yet: how long it has been running,
+            // counting up on its own, beside a spinner. `.timer` is a live count from the row's own
+            // clock, so no ticking state has to be threaded through a list that may hold hundreds
+            // of rows — and the elapsed time is what says whether a spinner is progress or a hang.
+            HStack(spacing: 5) {
+                Text(event.at, style: .timer)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .controlSize(.mini)
+                    .scaleEffect(0.6)
+                    .frame(width: 10, height: 10)
+            }
+            .help("Still running — nash hasn't reported an exit code for this command yet")
+        } else if let bytes = event.bytes {
             Text(NashEventLog.formatBytes(bytes))
                 .font(.caption2.monospacedDigit().weight(.medium))
                 .foregroundStyle(bytes == 0 ? AnyShapeStyle(.quaternary) : AnyShapeStyle(accent))
@@ -432,6 +454,9 @@ struct NashEventRow: View {
         case .command(_, let cwd, let exitCode, let durationMs, let pipeline):
             // Not the argv: the line above already shows it in full. Only what the line left out.
             var facts = [("in", cwd)]
+            // Said in words, because the line says it with a spinner: an expanded row that showed
+            // a cwd and nothing else would read as a command that finished and reported nothing.
+            if event.isRunning { facts.append(("state", "running — no exit code yet")) }
             if exitCode != 0 { facts.append(("exit", "\(exitCode)")) }
             if let durationMs { facts.append(("took", NashEventLog.formatDuration(durationMs))) }
             if let pipeline {

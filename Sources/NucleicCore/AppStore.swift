@@ -5664,6 +5664,13 @@ public final class AppStore: ConflictArbiter {
         nashEvents.record(sessionID: sessionID, call: call, at: now())
 
         switch call.kind {
+        case .execStart(let argv, let cwd, _, _):
+            // Announcement only (docs/NASH.md §5.1) — the command hasn't returned, so there is no
+            // outcome to route: no git/gh op to record, nothing to classify for the command feed,
+            // no residue to capture. The Nash Viewer's in-flight row above is the whole point of
+            // it; here it is a trace line, and the `exec` that follows does the real work.
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
         case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
             if head == "git" {
