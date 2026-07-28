@@ -380,6 +380,13 @@ let protocolTarget: Target = .target(
                 .product(
                     name: "NIOSSL", package: "swift-nio-ssl",
                     condition: .when(platforms: [.linux, .windows])),
+            ],
+            linkerSettings: [
+                // Sync/Direct is hand-rolled BSD sockets (DirectSocketShim.swift). On Windows
+                // that means Winsock, and interface enumeration has no getifaddrs equivalent —
+                // it goes through GetAdaptersAddresses, which lives in the IP Helper API.
+                .linkedLibrary("ws2_32", .when(platforms: [.windows])),
+                .linkedLibrary("iphlpapi", .when(platforms: [.windows])),
             ])
 
 let protocolTestsTarget: Target = .testTarget(

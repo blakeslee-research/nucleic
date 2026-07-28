@@ -19,7 +19,7 @@ private func closeDescriptor(_ fd: Int32) { _ = Darwin.close(fd) }
 #elseif canImport(Musl)
 import Musl
 private func closeDescriptor(_ fd: Int32) { _ = Musl.close(fd) }
-#else
+#elseif canImport(Glibc)
 import Glibc
 private func closeDescriptor(_ fd: Int32) { _ = Glibc.close(fd) }
 #endif

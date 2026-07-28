@@ -4,8 +4,10 @@ import Foundation
 import Darwin
 #elseif canImport(Musl)
 import Musl
-#else
+#elseif canImport(Glibc)
 import Glibc
+#elseif os(Windows)
+import WinSDK
 #endif
 
 /// RFC 5389 STUN binding, the minimum needed to learn this socket's server-reflexive
@@ -103,9 +105,9 @@ public enum StunMessage {
             }
             var addr = in6_addr()
             withUnsafeMutableBytes(of: &addr) { $0.copyBytes(from: octets) }
-            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) != nil else { return nil }
-            return .v6(ip: UDPSocket.ipString(buf), port: port)
+            guard let ip = withUnsafePointer(to: &addr, { DirectSock.ntop(family: AF_INET6, $0) })
+            else { return nil }
+            return .v6(ip: ip, port: port)
         }
         return nil
     }
@@ -222,7 +224,7 @@ public enum StunClient {
         return await Task.detached(priority: .utility) { () -> UDPEndpoint? in
             var hints = addrinfo()
             hints.ai_family = ipv6 ? AF_INET6 : AF_INET
-            #if canImport(Darwin)
+            #if canImport(Darwin) || os(Windows)
             hints.ai_socktype = SOCK_DGRAM
             #elseif canImport(Musl)
             hints.ai_socktype = Int32(SOCK_DGRAM)
