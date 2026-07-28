@@ -41,6 +41,69 @@ struct ConflictDetectorTests {
         #expect(ConflictDetector.detect(candidate, against: active).count == 1)
     }
 
+    // The allocation-free byte-wise rewrite of `pathsOverlap` must preserve the old
+    // `split(separator: "/")` semantics exactly — including the odd corners.
+    @Test func pathsOverlapSemantics() {
+        // Same file / ancestor-descendant.
+        #expect(ConflictDetector.pathsOverlap("a/b/c", "a/b/c"))
+        #expect(ConflictDetector.pathsOverlap("a/b", "a/b/c"))
+        #expect(ConflictDetector.pathsOverlap("a/b/c", "a"))
+        // Component boundaries: `src` never matches `src2/x`, `a/bc` never matches `a/b`.
+        #expect(!ConflictDetector.pathsOverlap("src", "src2/x"))
+        #expect(!ConflictDetector.pathsOverlap("src2", "src/x"))
+        #expect(!ConflictDetector.pathsOverlap("a/bc", "a/b"))
+        #expect(!ConflictDetector.pathsOverlap("a/b", "a/bc/d"))
+        // Siblings.
+        #expect(!ConflictDetector.pathsOverlap("a/b/c", "a/b/d"))
+        // Empty components from repeated slashes are skipped, like `split` did.
+        #expect(ConflictDetector.pathsOverlap("a//b", "a/b/c"))
+        #expect(ConflictDetector.pathsOverlap("a/b/", "a/b/c"))
+        #expect(ConflictDetector.pathsOverlap("/a/b", "a/b"))
+        // Empty inputs never overlap; an all-slash path has zero components (universal prefix).
+        #expect(!ConflictDetector.pathsOverlap("", "a"))
+        #expect(!ConflictDetector.pathsOverlap("a", ""))
+        #expect(ConflictDetector.pathsOverlap("/", "a/b"))
+        // Unicode component content still compares correctly.
+        #expect(ConflictDetector.pathsOverlap("docs/日本語", "docs/日本語/x"))
+        #expect(!ConflictDetector.pathsOverlap("docs/日本語", "docs/日本語x"))
+    }
+
+    // `AppStore.divergentHeldPaths` must answer exactly like the brute-force
+    // `held × unmerged` `pathsOverlap` scan it replaced (the main-thread-hang fix).
+    @Test func divergentHeldPathsMatchesBruteForce() {
+        var seed: UInt64 = 0x5eed
+        func rand(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int(seed >> 33) % bound
+        }
+        let components = ["a", "b", "src", "src2", "docs", "sub", "x.swift", "y", "deep"]
+        func randomPath() -> String {
+            let depth = 1 + rand(4)
+            var parts: [String] = []
+            for _ in 0..<depth { parts.append(components[rand(components.count)]) }
+            var p = parts.joined(separator: "/")
+            if rand(8) == 0 { p = "./" + p }
+            if rand(8) == 0 { p += "/" }
+            if rand(8) == 0 { p = p.replacingOccurrences(of: "/", with: "//") }
+            return p
+        }
+        for _ in 0..<50 {
+            let held = Set((0..<(1 + rand(12))).map { _ in randomPath() })
+            let unmerged = Set((0..<(1 + rand(30))).map { _ in randomPath() })
+            let fast = AppStore.divergentHeldPaths(held: held, unmerged: unmerged)
+            let brute = held.filter { h in
+                unmerged.contains { ConflictDetector.pathsOverlap(h, $0) }
+            }
+            #expect(fast == brute)
+        }
+        // Degenerate corners the fuzz loop is unlikely to hit.
+        #expect(AppStore.divergentHeldPaths(held: [], unmerged: ["a"]).isEmpty)
+        #expect(AppStore.divergentHeldPaths(held: ["a"], unmerged: []).isEmpty)
+        #expect(AppStore.divergentHeldPaths(held: ["a/b"], unmerged: ["/"]) == ["a/b"])
+        #expect(AppStore.divergentHeldPaths(held: ["/"], unmerged: ["a/b"]) == ["/"])
+        #expect(AppStore.divergentHeldPaths(held: [""], unmerged: ["a"]).isEmpty)
+    }
+
     @Test func noOverlapYieldsNoMatches() {
         let candidate = ConflictCandidate(task: "edit docs", files: ["docs/README.md"])
         let active = [work("a", "auth refactor", files: ["src/auth/Login.swift"])]
