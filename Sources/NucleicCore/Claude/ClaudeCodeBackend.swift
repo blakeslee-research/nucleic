@@ -836,47 +836,38 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             runServer = server
 
-            // 0b. Sandbox: if this run is containerized, bring the container up first (its init
-            // also launches the in-guest control bridge the child reaches us through).
+            // 0b. Sandbox: if this run is containerized, bring the container + its control
+            // plane up in the platform's required order (``ContainerControlPlane`` —
+            // relay-then-bind on macOS, gateway-TCP bind-then-create on Windows). The
+            // container's init also launches the in-guest control bridge the child reaches
+            // us through.
             let sandbox = (run.container != nil) ? containerManager : nil
+            var containerControl: ContainerControlPlane.Ready?
             if let sandbox, let cspec = run.container {
-                let (name, _) = try await sandbox.ensureRunning(cspec)
-                activeContainerName = name
+                let ready = try await ContainerControlPlane.bringUp(
+                    spec: cspec, manager: sandbox, server: server)
+                activeContainerName = ready.containerName
+                containerControl = ready
             }
 
             // 1. Approval bridge: per-session bearer token → handler.
             let token = UUID().uuidString
             serverToken = token
-            // Transport: a containerized child ALWAYS rides the vsock control plane — we serve
-            // ONLY on the relayed unix socket, no IP listener at all, so macOS raises no
-            // incoming-connection / local-network prompts. The agent + interceptor shims reach us
-            // via the in-guest loopback bridge (which forwards to the relayed socket), so the
-            // control endpoint is `127.0.0.1:<bridge port>` inside the VM. A host (non-container)
-            // run keeps the loopback TCP listener; the gateway-TCP path for containers is retired.
+            // Transport: a containerized child rides the per-platform control plane
+            // ``ContainerControlPlane`` bound above (relayed unix socket on macOS — no IP
+            // listener at all, so macOS raises no incoming-connection / local-network
+            // prompts; interface-scoped gateway TCP on Windows). The agent + interceptor
+            // shims reach us via the in-guest loopback bridge either way, so the control
+            // endpoint is `127.0.0.1:<bridge port>` inside the guest. A host (non-container)
+            // run keeps the loopback TCP listener.
             let port: UInt16
             let controlHost: String
-            if let controlSock = run.container?.controlSocketHostPath {
-                try await server.start(unixSocketPath: controlSock)
+            if let containerControl {
                 controlHost = "127.0.0.1"
                 port = ContainerSpec.controlBridgePort
-                // Mirror the TCP `port != 0` guard below: assert we're actually listening on the
-                // control socket. A desynced/unbound socket would otherwise surface only as the CLI's
-                // opaque "Available MCP tools: none" and — because this server is shared by the whole
-                // container — poison every session in the box. Fail the run loudly and retryably instead.
-                guard await server.isUnixSocketListening(atPath: controlSock) else {
-                    throw BackendError.spawnFailed(
-                        "approval control socket \(controlSock) is not listening "
-                            + "(control endpoint unreachable)")
-                }
-                // Host spawns (host_exec) under nash post shell events to this same socket, straight
-                // from the host filesystem (NASH.md §7.7.3) — no TCP listener exists on this run.
-                hostShellSocketPath = controlSock
-            } else if run.container != nil {
-                // Every containerized spec carries a control socket (SessionController sets it
-                // unconditionally). A spec without one would silently fall back to a TCP endpoint
-                // the guest can't reach — enforce the invariant loudly instead.
-                throw BackendError.spawnFailed(
-                    "containerized run has no control socket — the vsock control plane is mandatory")
+                // Host spawns (host_exec) under nash post shell events straight to the relayed
+                // socket from the host filesystem (NASH.md §7.7.3); nil on Windows (§9.4).
+                hostShellSocketPath = containerControl.hostShellSocketPath
             } else {
                 port = try await server.start(host: "127.0.0.1")
                 controlHost = "127.0.0.1"

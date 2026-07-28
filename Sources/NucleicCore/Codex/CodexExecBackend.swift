@@ -246,16 +246,23 @@ public actor CodexExecBackend: AgentBackend {
             defer { hostManagedGitCleanup() }
 
             let handle: any ProcessHandle
-            if let containerManager, let cspec = run.container, let controlSock = cspec.controlSocketHostPath {
-                let (name, _) = try await containerManager.ensureRunning(cspec)
+            if let containerManager, let cspec = run.container, cspec.controlSocketHostPath != nil {
+                // The shared control server is resolved BEFORE the container comes up:
+                // ContainerControlPlane binds it first on Windows (gateway TCP baked into the
+                // create env) and after create on macOS (the relayed socket) — see §5.
+                var controlServer: MCPApprovalServer?
+                if let registry = approvalServerRegistry {
+                    controlServer = await registry.server(for: cspec.name)
+                }
+                let ready = try await ContainerControlPlane.bringUp(
+                    spec: cspec, manager: containerManager, server: controlServer)
+                let name = ready.containerName
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 // Extra global `codex` args that point it at Nucleic's per-container MCP endpoint (set
                 // once the control server is up), so `codex exec` reaches Nucleic's platform tools.
                 var mcpArgs: [String] = []
-                if let registry = approvalServerRegistry {
-                    let server = await registry.server(for: cspec.name)
-                    try await server.start(unixSocketPath: controlSock)
+                if let server = controlServer {
                     let token = UUID().uuidString
                     interceptorServer = server
                     interceptorToken = token
