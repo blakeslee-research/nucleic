@@ -50,8 +50,8 @@ jobs:
     name: Resolve pinned Swift
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.pin.outputs.tag }}
-      branch: ${{ steps.pin.outputs.branch }}
+      swift-version: ${{ steps.pin.outputs.swift-version }}
+      swift-build: ${{ steps.pin.outputs.swift-build }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,11 +59,14 @@ jobs:
           sparse-checkout-cone-mode: false
       - id: pin
         run: |
-          # windows/props/swift-version.txt holds e.g. "swift-6.2.1-RELEASE";
-          # gha-setup-swift wants tag=swift-6.2.1-RELEASE branch=swift-6.2.1-release.
+          # windows/props/swift-version.txt holds e.g. "swift-6.2.1-RELEASE". gha-setup-swift
+          # composes the download URL as
+          #   download.swift.org/<swift-version>/windows10/swift-<swift-build>/...
+          # so it wants swift-version=swift-6.2.1-release and swift-build=6.2.1-RELEASE
+          # (no "swift-" prefix — the action adds it).
           TAG="$(tr -d '[:space:]' < windows/props/swift-version.txt)"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "branch=$(echo "$TAG" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          echo "swift-version=$(echo "$TAG" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          echo "swift-build=${TAG#swift-}" >> "$GITHUB_OUTPUT"
 
   protocol:
     name: Protocol tests (${{ matrix.arch }})
@@ -74,8 +77,10 @@ jobs:
         include:
           - arch: x64
             runner: windows-2025
+            build_arch: amd64
           - arch: arm64
             runner: windows-11-arm
+            build_arch: arm64
     runs-on: ${{ matrix.runner }}
     env:
       # Narrow the manifest to the wire layer (see Package.swift): `swift test` builds every
@@ -89,10 +94,12 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
       - uses: actions/checkout@v4
-      - uses: compnerd/gha-setup-swift@v3
+      - uses: compnerd/gha-setup-swift@v0.4.0
         with:
-          tag: ${{ needs.swift-version.outputs.tag }}
-          branch: ${{ needs.swift-version.outputs.branch }}
+          swift-version: ${{ needs.swift-version.outputs.swift-version }}
+          swift-build: ${{ needs.swift-version.outputs.swift-build }}
+          build_arch: ${{ matrix.build_arch }}
+          cache: true
       - name: Build NucleicProtocol
         run: swift build --target NucleicProtocol
       - name: Run NucleicProtocolTests
@@ -109,8 +116,10 @@ jobs:
         include:
           - arch: x64
             runner: windows-2025
+            build_arch: amd64
           - arch: arm64
             runner: windows-11-arm
+            build_arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Git line-ending + longpath config
@@ -118,10 +127,12 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
       - uses: actions/checkout@v4
-      - uses: compnerd/gha-setup-swift@v3
+      - uses: compnerd/gha-setup-swift@v0.4.0
         with:
-          tag: ${{ needs.swift-version.outputs.tag }}
-          branch: ${{ needs.swift-version.outputs.branch }}
+          swift-version: ${{ needs.swift-version.outputs.swift-version }}
+          swift-build: ${{ needs.swift-version.outputs.swift-build }}
+          build_arch: ${{ matrix.build_arch }}
+          cache: true
       - name: Build NucleicCore (gap probe)
         run: swift build --target NucleicCore
       - name: Run NucleicCarbonTests
