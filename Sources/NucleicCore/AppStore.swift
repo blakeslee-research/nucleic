@@ -4847,9 +4847,14 @@ public final class AppStore: ConflictArbiter {
         //   exact match never fired for a lock on a file inside one.
         //
         // `pathsOverlap` is componentwise, so `src` still never matches `src2/x` (Conflict.swift).
-        func diverges(_ heldPath: String) -> Bool {
-            unmerged.contains { ConflictDetector.pathsOverlap(heldPath, $0) }
-        }
+        //
+        // Computed ONCE as a set, not as a `held × unmerged` scan per query: this method runs on
+        // the MainActor every reconcile pass (3s cadence while any lock is held) and used to ask
+        // the overlap question three times per held path — on a heavily diverged trunk that pinned
+        // the main thread for tens of seconds per pass, freezing transcripts and starving the
+        // spawn path into its 60s no-output watchdog (hang-reports 2026-07-28).
+        let divergent = Self.divergentHeldPaths(held: held, unmerged: unmerged)
+        func diverges(_ heldPath: String) -> Bool { divergent.contains(heldPath) }
         // Arm: any held path observed diverging now, stamped with the parent's blob at this moment.
         let newlyDiffering = held.filter { materialized[$0] == nil && diverges($0) }
         if !newlyDiffering.isEmpty {
@@ -4877,6 +4882,62 @@ public final class AppStore: ConflictArbiter {
             }
         }
         for path in result.landed { materialized[path] = nil }  // released → re-arm fresh on re-acquire
+        return result
+    }
+
+    /// The subset of `held` overlapping some unmerged path — same componentwise semantics as
+    /// `ConflictDetector.pathsOverlap` (a held path diverges when unmerged work sits at it, under
+    /// it, or at a path above it, e.g. a submodule gitlink), but computed in
+    /// O((held + unmerged) · depth) with two hash sets instead of the `held × unmerged`
+    /// cross-product the reconcile poll used to burn the main thread on.
+    nonisolated static func divergentHeldPaths(
+        held: Set<String>, unmerged: Set<String>
+    ) -> Set<String> {
+        guard !held.isEmpty, !unmerged.isEmpty else { return [] }
+        // The form `pathsOverlap` effectively compares: components joined by single slashes.
+        // Paths from git and the lock table are already canonical; only allocate when not.
+        func canonical(_ p: String) -> String {
+            if !p.hasPrefix("/") && !p.hasSuffix("/") && !p.contains("//") { return p }
+            return p.split(separator: "/").joined(separator: "/")
+        }
+        var unmergedCanon = Set<String>(minimumCapacity: unmerged.count)
+        var unmergedAncestors = Set<String>()  // every proper component-prefix of an unmerged path
+        // An all-slash path has zero components, which `pathsOverlap` treats as a universal prefix.
+        var unmergedMatchesAll = false
+        for u in unmerged {
+            guard !u.isEmpty else { continue }
+            let cu = canonical(u)
+            guard !cu.isEmpty else {
+                unmergedMatchesAll = true
+                continue
+            }
+            unmergedCanon.insert(cu)
+            var searchFrom = cu.startIndex
+            while let slashIdx = cu[searchFrom...].firstIndex(of: "/") {
+                unmergedAncestors.insert(String(cu[..<slashIdx]))
+                searchFrom = cu.index(after: slashIdx)
+            }
+        }
+        var result: Set<String> = []
+        for h in held {
+            guard !h.isEmpty else { continue }
+            let ch = canonical(h)
+            if unmergedMatchesAll || ch.isEmpty  // zero-component held path: universal prefix
+                || unmergedCanon.contains(ch)  // exact file/gitlink match
+                || unmergedAncestors.contains(ch) {  // held DIRECTORY with unmerged work under it
+                result.insert(h)
+                continue
+            }
+            // Held path INSIDE a path git reported (a file within a submodule's gitlink).
+            var searchFrom = ch.startIndex
+            while let slashIdx = ch[searchFrom...].firstIndex(of: "/") {
+                if unmergedCanon.contains(String(ch[..<slashIdx])) {
+                    result.insert(h)
+                    break
+                }
+                searchFrom = ch.index(after: slashIdx)
+            }
+        }
         return result
     }
 
@@ -8517,7 +8578,15 @@ public final class AppStore: ConflictArbiter {
         // that added only prose/thinking deltas — most of a streaming turn — leaves the groups untouched,
         // so skipping the scan there removes an O(n) main-actor pass from the ~12/sec streaming refresh.
         // Force it on turn end as a backstop so a group settling exactly at run end is never missed.
-        if toolStructureMaybeChanged || turnEnded { regenerateToolGroupSummaries() }
+        // Turn end runs the pass directly (a group settling exactly at run end must not
+        // wait out a throttle window); mid-turn structural changes go through the trailing
+        // throttle — the pass refolds the whole open transcript, which at the display
+        // refresher's ~12.5 Hz was a continuous MainActor tax on long tool-heavy sessions.
+        if turnEnded {
+            regenerateToolGroupSummaries()
+        } else if toolStructureMaybeChanged {
+            requestToolGroupSummaryRegen()
+        }
         if turnEnded { regenerateSummary() }
     }
 
@@ -8955,6 +9024,33 @@ public final class AppStore: ConflictArbiter {
         }
         // Seeded history now has its final lines — push them to any peer viewing this session.
         broadcastOpenToolSummaries()
+    }
+
+    /// Trailing-edge throttle for the mid-turn summary pass: run now if the last pass is
+    /// old enough, otherwise schedule exactly one trailing run for when the window expires.
+    /// The trailing run (not a plain drop) matters: the last structural change of a burst —
+    /// a block's final command settling, with only prose streaming afterward — must still
+    /// get summarized without waiting for turn end.
+    private var lastToolSummaryRegenAt: Date = .distantPast
+    private var toolSummaryRegenScheduled = false
+    private static let toolSummaryRegenMinInterval: TimeInterval = 0.4
+
+    private func requestToolGroupSummaryRegen() {
+        let elapsed = now().timeIntervalSince(lastToolSummaryRegenAt)
+        if elapsed >= Self.toolSummaryRegenMinInterval {
+            lastToolSummaryRegenAt = now()
+            regenerateToolGroupSummaries()
+        } else if !toolSummaryRegenScheduled {
+            toolSummaryRegenScheduled = true
+            let delay = Self.toolSummaryRegenMinInterval - elapsed
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self else { return }
+                self.toolSummaryRegenScheduled = false
+                self.lastToolSummaryRegenAt = self.now()
+                self.regenerateToolGroupSummaries()
+            }
+        }
     }
 
     /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are

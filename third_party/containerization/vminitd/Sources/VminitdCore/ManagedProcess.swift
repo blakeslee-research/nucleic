@@ -27,7 +27,9 @@ import Synchronization
 
 final class ManagedProcess: ContainerProcess, Sendable {
     // swiftlint: disable type_name
-    protocol IO {
+    // [Nucleic vendored patch] Sendable so the exit path's delayed grace-close can capture
+    // the IO existential; both conformers (StandardIO, TerminalIO) already are.
+    protocol IO: Sendable {
         func attach(pid: Int32, fd: Int32) throws
         func start(process: inout Command) throws
         func resize(size: Terminal.Size) throws
@@ -332,10 +334,30 @@ extension ManagedProcess {
             let exitStatus = ContainerExitStatus(exitCode: status, exitedAt: Date.now)
             state.exitStatus = exitStatus
 
+            // [Nucleic vendored patch] Close only stdin here. Force-closing ALL stdio at
+            // exit raced the relay: SIGCHLD is serviced before the poller thread drains the
+            // pipe's final EPOLLIN edge, and the old `io.close()` drain silently dropped
+            // whatever the destination wouldn't take (`drain` ignores short writes) — the
+            // CLI's final output line, truncated at process exit. The stdout/stderr write
+            // ends inside vminitd were already closed by `closeAfterExec`, so the child's
+            // exit delivers EOF/HUP to each relay, which self-closes loss-free (the relay
+            // never closes with a backpressure flush in flight). The delayed full close is
+            // a backstop for a grandchild that inherited the pipes and never exits, or a
+            // host that never drains — it must never fire on a healthy teardown path.
             do {
-                try state.io.close()
+                try state.io.closeStdin()
             } catch {
-                self.log.error("failed to close I/O for process: \(error)")
+                self.log.error("failed to close stdin for exited process: \(error)")
+            }
+            let io = state.io
+            let log = self.log
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8) {
+                // Idempotent: a relay already self-closed on EOF makes this a no-op.
+                do {
+                    try io.close()
+                } catch {
+                    log.error("failed to close I/O for exited process (grace pass): \(error)")
+                }
             }
 
             for waiter in state.waiters {

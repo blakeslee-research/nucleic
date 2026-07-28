@@ -337,21 +337,35 @@ public enum StatusFeedFetcher {
     /// Parse a feed timestamp. Atom uses ISO-8601 — Statuspage stamps whole seconds (`…23Z`),
     /// incident.io adds milliseconds (`…27.053Z`); RSS (xAI) uses RFC-822
     /// (`Wed, 17 Jun 2026 12:13:15 GMT`). Try each in turn.
+    // Shared parsers, built once. Formatter construction dominated an entire cooperative-pool
+    // thread when these were allocated per call (hang-report 2026-07-26: 86% of samples in
+    // `parseDate` formatter init). Both classes are documented thread-safe on macOS (10.9+ for
+    // `DateFormatter`); they are configured here and never mutated again, so the shared use is
+    // sound — `nonisolated(unsafe)` only silences the conservative Sendable check.
+    private nonisolated(unsafe) static let isoWithFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private nonisolated(unsafe) static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    // RFC-822 for RSS `pubDate`. POSIX locale so the English month/day names parse
+    // regardless of the user's locale; `d`/`zzz` tolerate both "7"/"17" days and
+    // "GMT"/"+0000" zones.
+    private nonisolated(unsafe) static let rfc822: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE, d MMM yyyy HH:mm:ss zzz"
+        return f
+    }()
+
     private static func parseDate(_ string: String) -> Date? {
         guard !string.isEmpty else { return nil }
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFraction.date(from: string) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let date = plain.date(from: string) { return date }
-        // RFC-822 for RSS `pubDate`. POSIX locale so the English month/day names parse
-        // regardless of the user's locale; `d`/`zzz` tolerate both "7"/"17" days and
-        // "GMT"/"+0000" zones. Built per-call (a shared static `DateFormatter` isn't
-        // Sendable-safe in this nonisolated context).
-        let rfc822 = DateFormatter()
-        rfc822.locale = Locale(identifier: "en_US_POSIX")
-        rfc822.dateFormat = "EEE, d MMM yyyy HH:mm:ss zzz"
+        if let date = isoWithFraction.date(from: string) { return date }
+        if let date = isoPlain.date(from: string) { return date }
         return rfc822.date(from: string)
     }
 }

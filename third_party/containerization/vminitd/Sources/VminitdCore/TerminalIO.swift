@@ -59,24 +59,45 @@ final class TerminalIO: ManagedProcess.IO & Sendable {
             process.stdout = nil
             process.stderr = nil
 
-            if let stdinPort = self.hostStdio.stdin {
-                let type = VsockType(
-                    port: stdinPort,
-                    cid: VsockType.hostCID
-                )
-                let stdinSocket = try Socket(type: type, closeOnDeinit: false)
-                try stdinSocket.connect()
-                $0.stdinSocket = stdinSocket
-            }
+            // [Nucleic vendored patch] Close whatever connected on a partial failure —
+            // these sockets are closeOnDeinit: false, so a discarded IO object would leak
+            // the earlier fd in PID-1.
+            do {
+                if let stdinPort = self.hostStdio.stdin {
+                    let type = VsockType(
+                        port: stdinPort,
+                        cid: VsockType.hostCID
+                    )
+                    let stdinSocket = try Socket(type: type, closeOnDeinit: false)
+                    do {
+                        try stdinSocket.connect()
+                    } catch {
+                        try? stdinSocket.close()
+                        throw error
+                    }
+                    $0.stdinSocket = stdinSocket
+                }
 
-            if let stdoutPort = self.hostStdio.stdout {
-                let type = VsockType(
-                    port: stdoutPort,
-                    cid: VsockType.hostCID
-                )
-                let stdoutSocket = try Socket(type: type, closeOnDeinit: false)
-                try stdoutSocket.connect()
-                $0.stdoutSocket = stdoutSocket
+                if let stdoutPort = self.hostStdio.stdout {
+                    let type = VsockType(
+                        port: stdoutPort,
+                        cid: VsockType.hostCID
+                    )
+                    let stdoutSocket = try Socket(type: type, closeOnDeinit: false)
+                    do {
+                        try stdoutSocket.connect()
+                    } catch {
+                        try? stdoutSocket.close()
+                        throw error
+                    }
+                    $0.stdoutSocket = stdoutSocket
+                }
+            } catch {
+                if let stdinSocket = $0.stdinSocket {
+                    try? stdinSocket.close()
+                    $0.stdinSocket = nil
+                }
+                throw error
             }
         }
     }
@@ -98,13 +119,23 @@ final class TerminalIO: ManagedProcess.IO & Sendable {
             $0.parent = term
 
             if let stdinSocket = $0.stdinSocket {
+                // [Nucleic vendored patch] The stdin relay's destination is a dup of the
+                // terminal fd, NOT the terminal fd itself: both relays sharing one number
+                // meant the stdin side's EPOLLOUT backpressure registration collided with
+                // the stdout side's read registration (see DupIOCloser) — one bulk paste
+                // permanently killed the terminal's stdout relay.
                 let pair = IOPair(
                     readFrom: stdinSocket,
-                    writeTo: UnownedIOCloser(term),
+                    writeTo: try DupIOCloser(duplicating: term.fileDescriptor),
                     reason: "TerminalIO stdin",
                     logger: log
                 )
-                try pair.relay(ignoreHup: true)
+                do {
+                    try pair.relay(ignoreHup: true)
+                } catch {
+                    pair.close()
+                    throw error
+                }
                 $0.stdin = pair
             }
 
@@ -115,7 +146,17 @@ final class TerminalIO: ManagedProcess.IO & Sendable {
                     reason: "TerminalIO stdout",
                     logger: log
                 )
-                try pair.relay(ignoreHup: true)
+                do {
+                    try pair.relay(ignoreHup: true)
+                } catch {
+                    // [Nucleic vendored patch] The stdin pair (and its relay) is already
+                    // live; a discarded IO object would leave it registered and pumping
+                    // forever (the supervisor's handler map retains it).
+                    pair.close()
+                    $0.stdin?.close()
+                    $0.stdin = nil
+                    throw error
+                }
                 $0.stdout = pair
             }
         }
@@ -123,11 +164,11 @@ final class TerminalIO: ManagedProcess.IO & Sendable {
 
     func close() throws {
         self.state.withLock {
-            // stdout must close before stdin because both IOPairs share the
-            // Terminal fd. stdout registered that fd with epoll (as its read
-            // source) and needs to unregister it while the fd is still valid.
-            // stdin closes the Terminal as its write destination, which would
-            // invalidate the fd before stdout can unregister.
+            // stdout closes first: it registered the Terminal fd with epoll (as its read
+            // source) and unregisters it while the fd is still valid. The stdin pair's
+            // write destination is its own dup of the terminal (see attach), so its
+            // close-time flush stays valid regardless of ordering — the shared open file
+            // description outlives the stdout side's close until the dup closes too.
             if let stdout = $0.stdout {
                 stdout.close()
                 $0.stdout = nil

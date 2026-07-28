@@ -180,7 +180,16 @@ final class IOPair: Sendable {
 
                 if mask.isHangup && !mask.readyToRead {
                     self.logger?.debug("received EPOLLHUP with no EPOLLIN")
-                    if !ignoreHup {
+                    // [Nucleic vendored patch] Never close on a bare HUP while a backpressure
+                    // flush is in flight: the writer closing right after its final burst was
+                    // stashed in `pending` (destination momentarily full) used to hit this
+                    // close — whose single best-effort flush pass EAGAINed — and DROP the tail
+                    // of the stream (the CLI's final result line). With pending outstanding,
+                    // just return: the destination's EPOLLOUT edge flushes the backlog, the
+                    // pump then reads the drained closed-writer pipe, observes EOF, and closes
+                    // loss-free. If the destination dies instead, its own error/EPOLLERR wakes
+                    // the write handler, whose failed flush closes the pair — no orphan.
+                    if !ignoreHup && io.pending.isEmpty && !io.writeFdRegistered {
                         io.close(logger: self.logger)
                     }
                     return

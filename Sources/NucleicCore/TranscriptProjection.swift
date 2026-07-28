@@ -510,15 +510,23 @@ public enum TranscriptProjection {
         return out
     }
 
-    /// A stable content hash of a run's tool calls (name + canonical input per call),
-    /// used as the AFM-summary cache key. Stable once the calls' inputs are final, so a
-    /// finished group is summarized exactly once; the store and the view derive it
-    /// identically from the same calls.
+    /// A stable content hash of a run's tool calls (name + input per call), used as the
+    /// AFM-summary cache key. Stable once the calls' inputs are final, so a finished group
+    /// is summarized exactly once; the store and the view derive it identically from the
+    /// same calls.
+    ///
+    /// The input is hashed STRUCTURALLY (`JSONValue` is `Hashable`), not via
+    /// `canonicalString()`: the summary pass re-derives signatures for every call in the
+    /// open transcript on each affecting display tick, and a `JSONEncoder` encode of every
+    /// tool input (a big `Write` is one input) was megabytes of MainActor encoding per pass
+    /// on long sessions. Signatures are in-process values by construction — `Hasher` is
+    /// per-launch seeded, and every durable cache keys by `toolCallID` instead — so the
+    /// hash's composition is free to change.
     public static func toolGroupSignature(_ calls: [ToolCall]) -> Int {
         var hasher = Hasher()
         for call in calls {
             hasher.combine(call.name)
-            hasher.combine(call.input.canonicalString())
+            hasher.combine(call.input)
         }
         return hasher.finalize()
     }
@@ -556,6 +564,10 @@ public enum TranscriptProjection {
     private static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
         var items: [TranscriptItem] = []
         var indexByKey: [String: Int] = [:]
+        // Streaming text/thinking deltas per message key, joined once at the end (see the
+        // assistantText case). A non-nil entry means partial deltas arrived after the
+        // item's base text, so the joined item renders as still-streaming.
+        var streamedParts: [String: [String]] = [:]
         // The in-flight thinking-tokens meter (if a run is still open) and the time of its
         // first ping, so each later ping updates that one row and reports elapsed time.
         var openTokensIndex: Int?
@@ -602,24 +614,36 @@ public enum TranscriptProjection {
 
             switch event.kind {
             case .assistantText(let chunk):
-                upsert("assist-\(chunk.messageID)") {
+                let key = "assist-\(chunk.messageID)"
+                upsert(key) {
                     .assistant(id: chunk.messageID, text: chunk.text, partial: chunk.isPartial)
                 } update: { item in
                     guard case .assistant(let id, let existing, _) = item else { return }
                     // A delta appends to the running text; the finalized block is
-                    // authoritative and replaces whatever streamed before it.
-                    item = chunk.isPartial
-                        ? .assistant(id: id, text: existing + chunk.text, partial: true)
-                        : .assistant(id: id, text: chunk.text, partial: false)
+                    // authoritative and replaces whatever streamed before it. Deltas
+                    // accumulate in `streamedParts` and are joined ONCE at the end —
+                    // appending to the item's string per chunk re-copied the whole prefix
+                    // every delta, O(len²) per message per fold, and this fold runs on
+                    // every display tick.
+                    if chunk.isPartial {
+                        streamedParts[key, default: []].append(chunk.text)
+                    } else {
+                        streamedParts[key] = nil
+                        item = .assistant(id: id, text: chunk.text, partial: false)
+                    }
                 }
             case .thinking(let chunk):
-                upsert("think-\(chunk.messageID)") {
+                let key = "think-\(chunk.messageID)"
+                upsert(key) {
                     .thinking(id: chunk.messageID, text: chunk.text, partial: chunk.isPartial)
                 } update: { item in
-                    guard case .thinking(let id, let existing, _) = item else { return }
-                    item = chunk.isPartial
-                        ? .thinking(id: id, text: existing + chunk.text, partial: true)
-                        : .thinking(id: id, text: chunk.text, partial: false)
+                    guard case .thinking(let id, _, _) = item else { return }
+                    if chunk.isPartial {
+                        streamedParts[key, default: []].append(chunk.text)
+                    } else {
+                        streamedParts[key] = nil
+                        item = .thinking(id: id, text: chunk.text, partial: false)
+                    }
                 }
             case .toolCallStarted(let call):
                 upsert("tool-\(call.toolCallID)") {
@@ -658,6 +682,19 @@ public enum TranscriptProjection {
                 break  // tool name shows on start; full input fills in on completion
             default:
                 items.append(.event(event))
+            }
+        }
+        // Materialize the accumulated streaming deltas: one join per message instead of a
+        // whole-prefix copy per delta. Trailing partial deltas mean the item is mid-stream.
+        for (key, parts) in streamedParts {
+            guard let i = indexByKey[key], !parts.isEmpty else { continue }
+            switch items[i] {
+            case .assistant(let id, let base, _):
+                items[i] = .assistant(id: id, text: base + parts.joined(), partial: true)
+            case .thinking(let id, let base, _):
+                items[i] = .thinking(id: id, text: base + parts.joined(), partial: true)
+            default:
+                break
             }
         }
         // A redacted (empty) thinking block draws no row but would still cost one inter-row

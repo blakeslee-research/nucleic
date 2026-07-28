@@ -16,6 +16,9 @@
 
 #if os(Linux)
 
+import ContainerizationOS
+import Foundation
+
 protocol IOCloser: Sendable {
     var fileDescriptor: Int32 { get }
 
@@ -32,6 +35,27 @@ struct UnownedIOCloser: IOCloser {
     }
 
     func close() throws {}
+}
+
+/// [Nucleic vendored patch] Owns a `dup(2)` of another descriptor. Epoll keys registrations
+/// on the fd NUMBER, so two IOPairs sharing one underlying file (TerminalIO: the stdout
+/// relay reads the terminal fd, the stdin relay writes it) collide the moment the stdin
+/// side needs an EPOLLOUT backpressure registration on the number the stdout side already
+/// registered — which now fails fast (EEXIST) and killed the stdin relay. A dup shares the
+/// open file description but has its own number, so each relay registers independently; the
+/// description stays valid until every descriptor over it is closed.
+struct DupIOCloser: IOCloser {
+    let fileDescriptor: Int32
+
+    init(duplicating fd: Int32) throws {
+        let duplicate = dup(fd)
+        guard duplicate != -1 else { throw POSIXError.fromErrno() }
+        self.fileDescriptor = duplicate
+    }
+
+    func close() throws {
+        guard Foundation.close(fileDescriptor) == 0 else { throw POSIXError.fromErrno() }
+    }
 }
 
 #endif

@@ -23,7 +23,18 @@ import Synchronization
 
 final class ProcessSupervisor: Sendable {
     private let poller: Epoll
-    private let handlers = Mutex<[Int32: @Sendable (Epoll.Mask) -> Void]>([:])
+
+    /// [Nucleic vendored patch] Handler table keyed by fd, each entry stamped with the
+    /// registration generation echoed back through epoll (`Epoll.Event.generation`).
+    /// Dispatch compares the event's generation against the live entry's, so an event
+    /// queued for a CLOSED registration of a recycled fd number can never fire the new
+    /// registration's handler (a stale EPOLLHUP used to be able to tear down a brand-new
+    /// healthy connection that inherited the number mid-batch).
+    private struct HandlerTable {
+        var nextGeneration: UInt32 = 1
+        var entries: [Int32: (generation: UInt32, handler: @Sendable (Epoll.Mask) -> Void)] = [:]
+    }
+    private let handlers = Mutex<HandlerTable>(HandlerTable())
 
     private let queue: DispatchQueue
     // `DispatchSourceSignal` is thread-safe.
@@ -58,8 +69,13 @@ final class ProcessSupervisor: Sendable {
                     return
                 }
                 for event in events {
-                    let handler = self.handlers.withLock { $0[event.fd] }
-                    handler?(event.mask)
+                    // [Nucleic vendored patch] Dispatch only when the event belongs to the
+                    // CURRENT registration of this fd number — an earlier handler in this
+                    // batch may have closed the fd and something else re-registered the
+                    // recycled number already (see HandlerTable).
+                    let entry = self.handlers.withLock { $0.entries[event.fd] }
+                    guard let entry, entry.generation == event.generation else { continue }
+                    entry.handler(event.mask)
                 }
             }
         }
@@ -70,23 +86,36 @@ final class ProcessSupervisor: Sendable {
     ///
     /// The handler is stored before the fd is added to epoll, ensuring no
     /// events are missed.
+    ///
+    /// [Nucleic vendored patch] Refuses (EEXIST) an fd that is already registered rather
+    /// than clobbering its handler: the old overwrite-then-fail-EEXIST path destroyed the
+    /// existing registration's handler AND removed the map entry, leaving the fd armed in
+    /// epoll with no handler — a silently dead relay (the TerminalIO shared-fd case).
     func registerFd(
         _ fd: Int32,
         mask: Epoll.Mask = [.input, .output],
         handler: @escaping @Sendable (Epoll.Mask) -> Void
     ) throws {
-        self.handlers.withLock { $0[fd] = handler }
+        let generation: UInt32 = try self.handlers.withLock { table in
+            guard table.entries[fd] == nil else { throw POSIXError(.EEXIST) }
+            let generation = table.nextGeneration
+            // 0 is reserved for the poller's internal eventFD registration.
+            table.nextGeneration = table.nextGeneration &+ 1
+            if table.nextGeneration == 0 { table.nextGeneration = 1 }
+            table.entries[fd] = (generation, handler)
+            return generation
+        }
         do {
-            try self.poller.add(fd, mask: mask)
+            try self.poller.add(fd, mask: mask, generation: generation)
         } catch {
-            self.handlers.withLock { _ = $0.removeValue(forKey: fd) }
+            self.handlers.withLock { _ = $0.entries.removeValue(forKey: fd) }
             throw error
         }
     }
 
     /// Remove a file descriptor from epoll monitoring and discard its handler.
     func unregisterFd(_ fd: Int32) throws {
-        self.handlers.withLock { _ = $0.removeValue(forKey: fd) }
+        self.handlers.withLock { _ = $0.entries.removeValue(forKey: fd) }
         try self.poller.delete(fd)
     }
 
