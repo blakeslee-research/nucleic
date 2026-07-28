@@ -96,7 +96,7 @@ image consumers), [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md).
 | Versioning | **Date-based + channels** — `naros 26.MM` from a pinned snapshot date; `stable` (app-pinned) and `edge` (weekly dogfood) channels (§8) |
 | User model | **`agent` user + passwordless sudo** — fixed uid, home `/home/agent`, login shell nash, `NOPASSWD` sudoers drop-in (§6.1) |
 | Agent UX layer | **All of**: modern CLI kit, warm shared caches, `naros` introspection surface, mise toolchain manager (§6) |
-| Baked toolchains | **Node + Python + Rust + Go** (JDK and others on demand via mise/apt) (§6.2) |
+| Baked toolchains | **Node + Python + Rust + Go + Swift** (JDK and others on demand via mise/apt) (§6.2) |
 | apt repo hosting | **Cloudflare R2 + custom domain** (static apt tree, CI-published, signed; public key ships as `naros-keyring`) (§3.2) |
 | Code home | **In-repo under `os/`** — mmdebstrap profiles, package sources, image recipes, publishing tooling beside `shell/` and `containers/` |
 
@@ -291,7 +291,7 @@ naros-base                       minimal trixie rootfs + naros identity
 
 naros-agent        (FROM naros-base; replaces containers/nucleic-sandbox)
   + build-essential, pkg-config, python3/pip/venv
-  + Node 22 (NodeSource), rustup+cargo, Go          (§6.2)
+  + Node 22 (NodeSource), rustup+cargo, Go, Swift   (§6.2)
   + modern CLI kit, mise, warm caches               (§6)
   + nucleic-bridge
   + claude-code / codex / grok CLIs (npm/vendor layers, as today)
@@ -360,10 +360,20 @@ tier.
 ### 6.2 Baked toolchains
 
 Node 22 (NodeSource apt repo — narOS no longer inherits node from a base image), Python
-3.13 (trixie) + pip/venv, **rustup + stable Rust**, **Go** (upstream tarball, pinned) —
-plus `build-essential`, `pkg-config`. Versions are pinned in the tier meta/build recipe
+3.13 (trixie) + pip/venv, **rustup + stable Rust**, **Go** (upstream tarball, pinned),
+**Swift** (swift.org release tarball, pinned + checksummed, at `/opt/swift`) — plus
+`build-essential`, `pkg-config`. Versions are pinned in the tier meta/build recipe
 and recorded in the manifest (§6.3). Everything else (JDK, .NET, Ruby, Zig, …) is
 on-demand via **mise** or apt.
+
+Swift is Linux Swift, not a Mac: swiftc/SwiftPM/swift-testing/sourcekit-lsp/swift-format
+build and test pure-Swift targets in-container, while anything Apple-SDK (SwiftUI, AppKit,
+UIKit, `xcodebuild`) still belongs on the host or in a macOS VM. Two Swift sources coexist
+by necessity — the container takes the swift.org build (Debian's trixie `swiftlang` is
+6.0.3, too old for a `swift-tools-version: 6.2` package), the VM desktop flavor takes
+forky's `swiftlang` (every swift.org slice links `libxml2.so.2`, which forky no longer
+ships; §7.4). The container layer strips upstream's LLDB — it links `libpython3.11`,
+absent on trixie, so it could never load.
 
 ### 6.3 mise, CLI kit, caches, introspection
 
@@ -462,6 +472,13 @@ Flavor split, restated:
   are *never* affected by the forky pocket — trixie stays their base. Divergence between
   the two flavors is limited to the base snapshot; the Nucleic layer (nash, naros-init,
   agent, tier metas, identity) is the same packages from the same repo.
+
+  The one-pocket rule also decides where this flavor's Swift comes from: forky's
+  `swiftlang` (6.2.3 at the current pin), not the swift.org tarball the container bakes.
+  Upstream's builds all link `libxml2.so.2` and forky ships only `libxml2-16`
+  (soname `.so.16`, no versioned symbols to alias), so a swift.org toolchain dropped in
+  here fails in the loader on the first `swift build`. Debian's package is built against
+  the pocket's own `libxml2-16`/`python3.14`, which also gets the flavor a working LLDB.
 
 Semantic-agent validation (AT-SPI tree parity, `mutter-geometry-helper` against forky's
 Mutter build) moves from being a *gate on shipping* to being N5's **acceptance test**.
