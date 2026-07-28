@@ -6,10 +6,6 @@ import CryptoKit
 #else
 import Crypto
 #endif
-#if canImport(Security)
-import Security
-#endif
-
 /// The runner half of the credential mesh (docs/COVALENCE_RUNNER.md §6, §0.2 item 5): the
 /// credential-**sealing** keypair a runner generates at provisioning (distinct from its Noise
 /// identity, so credentials can be re-sealed across identity rotation), the
@@ -305,30 +301,11 @@ public struct RunnerCredentialVault: Sendable {
 private enum SealingKeyStore {
     private static let account = "com.nucleic.runner.credential-sealing"
 
-    #if canImport(Security)
-    private static var identity: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-        ]
-    }
-
     static func load() -> Data? {
-        KeychainOwnedAccess.copyData(identity)
+        SecretStores.default.get(service: nil, account: account)
     }
 
     static func save(_ data: Data) {
-        var base = identity
-        base[kSecValueData as String] = data
-        KeychainOwnedAccess.set(base)
+        SecretStores.default.set(service: nil, account: account, data: data)
     }
-    #else
-    static func load() -> Data? {
-        LinuxSecretStore.read(account: account)
-    }
-
-    static func save(_ data: Data) {
-        _ = LinuxSecretStore.write(account: account, data: data)
-    }
-    #endif
 }

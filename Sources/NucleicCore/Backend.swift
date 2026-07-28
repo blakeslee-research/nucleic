@@ -211,6 +211,21 @@ public struct ContainerSpec: Sendable, Equatable {
             controlSocketHostPath: controlSocketHostPath,
             proxySocketHostPath: proxySocketHostPath)
     }
+
+    /// A copy with `extra` merged over `env` (new keys win). The Windows control plane uses
+    /// this to bake the gateway-TCP endpoint (`NUCLEIC_CONTROL_HOST`/`NUCLEIC_CONTROL_PORT`)
+    /// into the spec BEFORE `ensureRunning` — the in-guest bridge reads it at container
+    /// create, where macOS relays a unix socket instead (docs/WINDOWS_PORT.md §5).
+    public func withEnvironment(merging extra: [String: String]) -> ContainerSpec {
+        ContainerSpec(
+            name: name, image: image, mounts: mounts, workdir: workdir,
+            env: env.merging(extra) { _, new in new },
+            idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
+            claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
+            controlSocketHostPath: controlSocketHostPath,
+            proxySocketHostPath: proxySocketHostPath)
+    }
 }
 
 

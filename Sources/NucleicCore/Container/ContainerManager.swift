@@ -10,7 +10,9 @@ import Foundation
 /// re-arms it. The container is only stopped when no turn is in flight, so a single
 /// long-running turn is never killed mid-flight.
 public actor ContainerManager {
-    private let engine: ContainerEngine
+    /// The sandbox **mechanism** this policy actor drives: the Apple-containerization
+    /// `ContainerEngine` on macOS, the wslc broker engine on Windows (docs/WINDOWS_PORT.md §3.1).
+    private let engine: any SandboxEngine
 
     /// Live per-container bookkeeping, keyed by **logical** container name (the stable name in this
     /// type's public API — `containerName(for:)` / `sharedContainerName(for:split:)`).
@@ -75,13 +77,25 @@ public actor ContainerManager {
     /// would be pure churn. Nil in tests / host-only setups.
     private let onSharedContainerRemoved: (@Sendable (String) async -> Void)?
 
+    #if canImport(Containerization)
     public init(
-        engine: ContainerEngine = ContainerEngine(),
+        engine: any SandboxEngine = ContainerEngine(),
         onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
     ) {
         self.engine = engine
         self.onSharedContainerRemoved = onSharedContainerRemoved
     }
+    #else
+    // Windows has no defaultable engine yet: hostd injects the wslc broker engine explicitly
+    // once `Container/Windows/WslcContainerEngine.swift` lands (docs/WINDOWS_PORT.md §3.2).
+    public init(
+        engine: any SandboxEngine,
+        onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil
+    ) {
+        self.engine = engine
+        self.onSharedContainerRemoved = onSharedContainerRemoved
+    }
+    #endif
 
     /// Per-channel suffix appended to every container name on non-release builds, so several
     /// installed Nucleic builds (release + beta + local dev, etc.) running against the **shared**
@@ -616,13 +630,13 @@ public actor ContainerManager {
             let install = await engine.runCapturing(
                 name: phys,
                 argv: ["npm", "install", "-g", "@openai/codex@latest", "@anthropic-ai/claude-code@latest"],
-                env: env, uid: 0)
+                env: env, uid: 0, gid: 0)
             if let install, install.exitCode == 0 {
                 // Report the resulting versions (best-effort — a missing `--version` doesn't fail it).
                 let ver = await engine.runCapturing(
                     name: phys,
                     argv: ["sh", "-c", "codex --version 2>/dev/null; claude --version 2>/dev/null"],
-                    env: env, uid: 0)
+                    env: env, uid: 0, gid: 0)
                 let detail = ver?.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 results.append(AgentCLIUpdateResult(
                     container: label, success: true,
@@ -650,6 +664,13 @@ public actor ContainerManager {
     /// waiting for the autoballoon loop's next tick. A no-op for any container whose policy is disabled.
     public func reclaimMemoryNow() async {
         await engine.reclaimMemoryNow()
+    }
+
+    /// The pre-container host gateway, where the engine has one (the Windows wslc session's
+    /// WSL-facing address; `nil` on macOS, whose gateway is per-container). Backends use it to
+    /// bind the approval server before `ensureRunning` (docs/WINDOWS_PORT.md §5).
+    public func sessionHostGateway() async throws -> String? {
+        try await engine.sessionHostGateway()
     }
 
     // MARK: - Idle timer
