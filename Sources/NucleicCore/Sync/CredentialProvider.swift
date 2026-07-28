@@ -111,8 +111,7 @@ public struct CredentialProvider: Sendable {
                         atPath: (hostAuth as NSString).deletingLastPathComponent,
                         withIntermediateDirectories: true)
                     if (try? json.write(toFile: hostAuth, atomically: true, encoding: .utf8)) != nil {
-                        try? FileManager.default.setAttributes(
-                            [.posixPermissions: 0o600], ofItemAtPath: hostAuth)
+                        try? SecretFile.restrictToOwner(path: hostAuth, isDirectory: false)
                         landed.append(.codexAuth)
                     }
                 }

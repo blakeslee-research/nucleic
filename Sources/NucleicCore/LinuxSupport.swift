@@ -24,8 +24,15 @@ enum LinuxSecretStore {
         {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        #if os(Windows)
+        // Windows has no XDG convention and no dot-dir habit: secrets belong in the same
+        // per-channel data root as the store (docs/WINDOWS_PORT.md §4.2/§4.4), owner-only via
+        // the DACL that `SecretFile` applies below.
+        return NucleicPaths.secretsDirectory
+        #else
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home.appendingPathComponent(".config/nucleic/secrets", isDirectory: true)
+        #endif
     }
 
     private static func url(for account: String) -> URL {
@@ -43,13 +50,8 @@ enum LinuxSecretStore {
     static func write(account: String, data: Data) -> Bool {
         let dir = baseDirectory
         do {
-            try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            let target = url(for: account)
-            try data.write(to: target, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o600], ofItemAtPath: target.path)
+            try SecretFile.createDirectory(at: dir)
+            try SecretFile.write(data, to: url(for: account))
             return true
         } catch {
             return false

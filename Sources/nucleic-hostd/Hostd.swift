@@ -10,9 +10,9 @@ import WinSDK
 // hostd personality — single-instance guard, broker/engine wiring, console-signal shutdown.
 //
 // Still to land here (per §11, with their work items): the local renderer loopback listener +
-// rendezvous file with owner-only DACL (items 9–11 — needs the renderer protocol DLL's local
-// pairing path), DNS-SD advertise over dnsapi (item 13), and the PowerBlocker held while
-// sessions are active (item 9).
+// rendezvous file with owner-only DACL (items 10–11 — needs the renderer protocol DLL's local
+// pairing path), DNS-SD advertise over dnsapi (item 13), and the post-reattach
+// `ContainerManager.reconcile` sweep.
 @main
 @MainActor
 struct Hostd {
@@ -29,8 +29,11 @@ struct Hostd {
         }
 
         // Data root: %APPDATA%\Nucleic<channelSuffix> (§4.4) — channel-suffixed so all five
-        // channels coexist, mirroring the container naming scheme.
-        let support = dataDirectory(env: env)
+        // channels coexist, mirroring the container naming scheme. Resolved through the shared
+        // `NucleicPaths` so the store, the secrets dir, the run dir and the logs all land under
+        // the SAME root (including when `NUCLEIC_DATA_DIR` relocates it); before that helper
+        // existed hostd's root governed only the store path it passed to `makeStore`.
+        let support = NucleicPaths.dataRoot
         do {
             try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         } catch {
@@ -99,28 +102,26 @@ struct Hostd {
         installConsoleHandler {
             Task { @MainActor in
                 log("shutting down")
+                PowerBlocker.release()
                 await store.stopSyncServer()
                 await broker.shutdown()
                 exit(0)
             }
         }
 
-        // Park forever; the console handler (or a fatal transport error) ends the process.
+        // The host's heartbeat. There is no SwiftUI `onChange` here, so the one thing that has to
+        // track store state — the sleep assertion — is reconciled on a coarse poll instead
+        // (§4.3): `SetThreadExecutionState` is idempotent and `reconcile` no-ops when the level
+        // hasn't changed, so a 5-second tick costs nothing and can't drift by more than a tick.
+        // Running it on the main actor also keeps every assertion call on the same thread, which
+        // is what makes the state stick.
         while true {
-            try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            PowerBlocker.reconcile(turnsInFlight: store.localTurnInFlightCount)
         }
     }
 
     // MARK: - Platform bits
-
-    private static func dataDirectory(env: [String: String]) -> URL {
-        if let override = env["NUCLEIC_DATA_DIR"], !override.isEmpty {
-            return URL(fileURLWithPath: override, isDirectory: true)
-        }
-        let appData = env["APPDATA"] ?? NSTemporaryDirectory()
-        return URL(fileURLWithPath: appData, isDirectory: true)
-            .appendingPathComponent("Nucleic" + ContainerManager.channelSuffix, isDirectory: true)
-    }
 
     /// `Local\nucleic-hostd-<channel>` named mutex; the first owner wins (§2.4).
     private static func acquireSingleInstanceMutex() -> Bool {

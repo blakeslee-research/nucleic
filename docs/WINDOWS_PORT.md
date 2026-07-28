@@ -1,6 +1,6 @@
 # WINDOWS_PORT — Nucleic for Windows, full implementation plan
 
-> **Status:** In execution, 2026-07-28 — **§12 work items 1–8 implemented** plus the M0 CI
+> **Status:** In execution, 2026-07-28 — **§12 work items 1–9 implemented** plus the M0 CI
 > workflow; see "Execution status" below for what is verified vs. compile-pending. This
 > document is the working spec for the native Windows port. It is written to be
 > self-contained: an agent picking up any work item below should be able to execute it from
@@ -134,10 +134,64 @@ no wslc NuGet). `runs-on` reads `WINDOWS_X64_RUNNER`/`WINDOWS_ARM64_RUNNER` repo
 with hosted fallbacks (§14.1). Toolchain pin is `swift-6.3.3-RELEASE` — floor set by the
 runner's MSVC (VS 2026 STL needs clang ≥ 20; Swift 6.2.x bundles 19).
 
-**Not started:** item 9 (ProcessTree/Job Objects, FilePermissions, FileWatcher,
-LoginShellEnv/PATH legs, NucleicPaths), item 10 (protocol DLL JSON bridge + golden
+**Item 9 — Windows shims. Written [macOS ✓ (NucleicCore builds; 129 tests across the 9
+touched suites green)][Windows leg CI-pending].** Five new files under
+`Sources/NucleicCore/Windows/` plus two shared seams:
+- `WindowsSignals.swift` — `pid_t` / `SIGKILL` / `SIGTERM` / `SIGINT` as module-internal
+  stand-ins (ucrt has no SIGKILL and no `kill`), so ~30 shared call sites stay platform-free.
+  Deliberately in a file that does NOT import WinSDK, so it can never collide with ucrt's.
+- `ProcessTree.swift` — `kill(pid:sig:)` (SIGKILL → `TerminateProcess` **with exit code 137**
+  so `Backend.isSIGKILL` classifies a killed host command identically everywhere; SIGTERM/SIGINT
+  → `GenerateConsoleCtrlEvent`, a documented no-op until a spawn site opts into its own process
+  group, with the caller's grace→SIGKILL ladder doing the real work), `WindowsJobObject`
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, attached in `ChildProcess.init` right after
+  `Process.run()` — corelibs exposes neither creation flags nor the process handle), and the
+  Toolhelp / `GetProcessTimes` / `GetProcessIoCounters` backings for `ProcessHost`'s three
+  sampling ladders.
+- `FilePermissions.swift` — protected single-ACE DACL via `SetEntriesInAclW` +
+  `SetNamedSecurityInfoW`, behind the new shared `SecretFile` (below).
+- `WindowsEnvironment.swift` — registry `Path` (`HKLM` Session Manager + `HKCU\Environment`)
+  for `LoginShellPATH`, plus `setenv`/`unsetenv` over `SetEnvironmentVariableW` (POSIX-only
+  names that `ucrt` lacks and `NucleicHeadless`/`RunnerCredentialVault`/both hosts call).
+- `PowerBlocker.swift` — `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)`, driven
+  from a 5-second main-actor tick in hostd off `store.localTurnInFlightCount` (no SwiftUI
+  `onChange` headlessly). **Default-on**, unlike the Mac's opt-in Smart Sleep — a background
+  host that suspends mid-turn kills the agent, the container and the sync link at once — but
+  it reads the same `nucleic.power.blockSleep` key, so one lever governs both.
+- `WindowsFileIO.swift` — `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)` for
+  `CarbonShardStore.atomicWrite`: the CRT's `rename` *fails* on an existing destination, which
+  for a content-addressed store turns every idempotent re-write into an error.
+- Shared seams: `SecretFile.swift` (owner-only create/write/restrict — the POSIX legs are the
+  byte-identical `FileManager` calls they replaced, ~12 credential sites retargeted) and
+  `NucleicPaths.swift` (one data root: `<Application Support>/Nucleic` unchanged on
+  macOS/Linux, `%APPDATA%\Nucleic<channel>` on Windows, `NUCLEIC_DATA_DIR` override honored by
+  *every* derived path — previously hostd's root governed only the store path it passed to
+  `makeStore`). `ApprovalServerRegistry`, `MoveLog`/`MeshDebugLog`, `TailnetTransport` and
+  `LinuxSecretStore` now derive from it.
+Also in this item, found by sweeping the Windows-compiled file set for POSIX-only symbols:
+`MCPApprovalServer`'s libc-alias ladder gained an `os(Windows)` arm (its `#else` was the Glibc
+one, so Windows fell into `Glibc.bind`); `SessionController`'s `getuid()/getgid()` use
+`ContainerSpec.narosAgentUID` on Windows (no host uid to mirror, and the guest runs under WSL);
+`ChildProcess` resolves bare executables over PATH × PATHEXT (no `/usr/bin/env`);
+`LoginShellPATH` splits/joins on `;` (splitting a Windows PATH on `:` shreds every `C:\…`
+entry) and reads the registry instead of probing a shell, while `LoginShellEnv` returns nil
+(a Windows process is born with the merged machine+user environment — nothing to recover);
+`nucleicd` left the Windows manifest entirely (`nonWindowsTargets`/`nonWindowsProducts` —
+its control endpoint is a BSD-socket listener with a `DispatchSource` signal handler, and
+`swift test` builds every declared target). `FileWatcher` from the §4.3 table proved
+unnecessary — see the table's note.
+
+**Not started:** item 10 (protocol DLL JSON bridge + golden
 fixtures — only `np_free` + the header exist), items 11–13, 15–16, and the M1 spikes
 (which also validate `Wslc/WslcFacade.cs`'s API transcription).
+
+**Known Windows gaps opened but not closed by item 9** (each is a listener, not a shim):
+the Claude token proxy has no Windows host listener — `ClaudeTokenProxy`'s TCP and AF_UNIX
+legs are both `#if canImport(Network)`, so the opt-in proxy degrades to off on Windows even
+though `control-bridge.js` already understands `NUCLEIC_PROXY_HOST/PORT`; and the OAuth
+loopback listener (`OAuthLoopback.swift`, wholly Network.framework) is absent, which is what
+§8 step 5's agent sign-in needs. Both want the same NIO treatment `MCPApprovalServer` got in
+item 7 and are sized with item 11 (renderer onboarding), not here.
 
 **Environment/toolchain notes for future agents** (also in the session memory): Linux
 verification ran from an agent sandbox with Swift 6.2.1 (ubuntu24.04 tarball) extracted via
@@ -531,6 +585,11 @@ internal `IWslc` interface so unit tests run against a fake; version-pin the NuG
 - Add `Sources/NucleicCore/Windows/**` and `Sources/NucleicCore/Container/Windows/**`
   (excluded on non-Windows), the `NucleicProtocolC` dynamic-library target/product, and
   the `nucleic-hostd` executable target.
+- `nucleicd` is excluded from the Windows manifest (`nonWindowsTargets` /
+  `nonWindowsProducts`, item 9). It is the Covalence *runner* host; Windows has `nucleic-hostd`,
+  and `ControlEndpoint.swift` is a BSD-socket listener whose libc ladder has no Windows arm,
+  with a `DispatchSource` signal handler in `Nucleicd.swift`. Since `swift test` builds every
+  declared target, leaving it in would mean porting a daemon Windows will never run.
 - SwiftPM remains the build system, including the DLL (`.library(type: .dynamic)`).
   If `@_cdecl` symbol auto-export proves unreliable, pass a checked-in
   `Sources/NucleicProtocolC/exports.def` via `-Xlinker /DEF:`. CMake is the documented
@@ -542,9 +601,16 @@ Introduce `protocol SecretStore` (get/set/delete/list by service+account, `Data`
 in NucleicCore; macOS backend wraps the existing Keychain calls; Windows backend
 `Sources/NucleicCore/Windows/CredentialStore.swift` uses **DPAPI**
 (`CryptProtectData`/`CryptUnprotectData`, user scope, `CRYPTPROTECT_UI_FORBIDDEN`)
-encrypting per-item files under `%LOCALAPPDATA%\Nucleic\secrets\<service>\<account>` with
-owner-only DACLs. DPAPI chosen over Windows Credential Manager because of Credential
-Manager's ~2.5 KB blob limit vs. Nucleic's larger OAuth token sets.
+encrypting per-item files under `NucleicPaths.secretsDirectory` with owner-only DACLs. DPAPI
+chosen over Windows Credential Manager because of Credential Manager's ~2.5 KB blob limit
+vs. Nucleic's larger OAuth token sets.
+
+Path note (item 9): the secrets dir is `%APPDATA%\Nucleic<channel>\Secrets`, not the
+`%LOCALAPPDATA%\Nucleic\secrets` this section originally sketched — it hangs off the single
+`NucleicPaths.dataRoot` with everything else the host owns, so one `NUCLEIC_DATA_DIR` moves
+the store, the secrets, the run dir and the logs together. The interim file backend
+(`LinuxSecretStore`, shared with Linux per item 3) already writes there with an owner-only
+DACL via `SecretFile`; the DPAPI layer adds encryption at rest on top of the same path.
 
 Retarget the ~24 `Security` call sites (~14 files) onto the protocol; macOS behavior
 unchanged. Files: `KeychainOwnedAccess.swift`, `Claude/ClaudeLoginKeychain.swift`,
@@ -565,11 +631,14 @@ excluded anyway). Land Darwin-first like the SandboxEngine seam.
 | `NIOByteConn.swift` | `NWByteConn` (Network.framework) in `MCPApprovalServer` | SwiftNIO TCP listener behind the existing `ByteConn` abstraction; `start(host:port:)` keeps its signature; AF_UNIX leg goes `#if !os(Windows)`. Also usable on Linux later. |
 | `NIOLANTransport.swift` / `NIOLANListener.swift` | `Sync/LANTransport.swift`, `LANBrowser.swift`, `PeerDialer.swift`, `MeshPathMonitor.swift` (Network.framework files, already Linux-excluded) | `FrameChannel` + listener over NIO; path monitoring degraded to periodic reachability probes (no NWPathMonitor equivalent — acceptable). |
 | `WindowsDNSSD.swift` | Bonjour advertise/browse | dnsapi.dll `DnsServiceRegister`/`DnsServiceBrowse`/`DnsServiceResolve` (WinSDK module) for `_nucleic._tcp` with the pairing TXT payload. Fallback documented: in-process NIO mDNS responder if dnsapi TXT limits bite. |
-| `ProcessTree.swift` | POSIX signal semantics in `ChildProcess.sendSignal` | Assign every host child to a **Job Object** at spawn (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). SIGKILL → `TerminateJobObject`; SIGTERM → `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` then job-terminate after grace. (Container processes get real POSIX signals via wslc — no shim needed there.) |
-| `FilePermissions.swift` | `chmod 0600` / `posixPermissions` hardening (~10 sites: `RiskClassifier.swift`, `Carbon/CarbonKeyCustody.swift`, `Claude/{ClaudeLoginKeychain,ClaudeTokenProxy,MCPApprovalServer}.swift`, `SessionController.swift`, `Codex/{CodexCredentialBroker,CodexAuthFile}.swift`, `KeychainOwnedAccess.swift`, `CommandSummary.swift`) | `SetNamedSecurityInfoW` owner-only DACL helper; a small `SecretFile.write(_:at:)` utility both platforms call. |
-| `FileWatcher.swift` | `DispatchSource` file watches (`Claude/ClaudeTokenProxy.swift`, `Claude/MCPApprovalServer.swift`) | `ReadDirectoryChangesW` wrapper with the same callback shape. |
-| `PowerBlocker.swift` | `NucleicPowerHelper` + `SleepBlocker` | `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` held while sessions are active; released on idle. |
-| `LoginShellEnv` / `LoginShellPATH` Windows legs | POSIX login-shell probing | Read process env + registry (`HKCU\Environment`, `HKLM\...\Session Manager\Environment`); no shell probe. |
+| `WindowsSignals.swift` **[landed]** | `pid_t`, `SIGKILL`/`SIGTERM`/`SIGINT` (ucrt has no SIGKILL and no `kill`) | Module-internal stand-in declarations, so ~30 shared call sites keep their POSIX spelling. In a file that does NOT import WinSDK, so it can't collide with ucrt's own SIGINT/SIGTERM. |
+| `ProcessTree.swift` **[landed]** | POSIX signal semantics in `ChildProcess.sendSignal`; the `hostProcessTable`/CPU/IO samplers | Assign every host child to a **Job Object** at spawn (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, attached right after `Process.run()` — corelibs exposes no creation flags). SIGKILL → `TerminateJobObject`/`TerminateProcess` **with exit code 137**, so `Backend.isSIGKILL` reads a killed host command the same on every platform; SIGTERM/SIGINT → `GenerateConsoleCtrlEvent`, then job-terminate after grace. Process table via Toolhelp, CPU via `GetProcessTimes`, I/O via `GetProcessIoCounters`. (Container processes get real POSIX signals via wslc — no shim needed there.) |
+| `FilePermissions.swift` **[landed]** | `chmod 0600` / `posixPermissions` hardening (~12 sites: `Carbon/CarbonKeyCustody.swift`, `Claude/ClaudeLoginKeychain.swift`, `SessionController.swift`, `Codex/{CodexCredentialBroker,CodexAuthFile}.swift`, `Sync/{CredentialProvider,RunnerCredentialVault}.swift`, `Git/GitHubCredentials.swift`, `LinuxSupport.swift`'s file secret store) | `SetEntriesInAclW` + `SetNamedSecurityInfoW` protected single-ACE DACL, behind the shared `SecretFile` (`createDirectory` / `write` / `restrictToOwner` / `createEmptyFile`) that both platforms call. The unix-socket `chmod`s in `ClaudeTokenProxy`/`MCPApprovalServer` are NOT retargeted — those paths don't exist on Windows. |
+| ~~`FileWatcher.swift`~~ **[not needed]** | — | The `DispatchSource` uses attributed here to file watching are socket **accept** sources (`MCPApprovalServer`, `ClaudeTokenProxy`), and both already sit behind platform legs — NIO on Windows, Darwin-only respectively. Nothing in NucleicCore watches a file with `DispatchSource`. |
+| `PowerBlocker.swift` **[landed]** | `NucleicPowerHelper` + `SleepBlocker` | `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` held while a turn is in flight; released on idle and at shutdown. Driven from a 5-second main-actor tick in hostd over `store.localTurnInFlightCount` (headless has no `onChange`); one thread throughout, because the state dies with its thread. Default-**on** (see the item-9 status note), same `nucleic.power.blockSleep` key as the Mac. |
+| `WindowsEnvironment.swift` **[landed]** — the `LoginShellEnv` / `LoginShellPATH` Windows legs | POSIX login-shell probing; `setenv`/`unsetenv` | No shell probe: a Windows process is born with the merged machine+user environment, so `LoginShellEnv.resolve` returns nil. `LoginShellPATH` instead reads `HKLM\…\Session Manager\Environment` + `HKCU\Environment` (an installer's PATH edit is invisible to a running host otherwise) and splits/joins on `;` — splitting a Windows PATH on `:` shreds every `C:\…` entry. Also supplies `setenv`/`unsetenv` over `SetEnvironmentVariableW`. |
+| `WindowsFileIO.swift` **[landed]** | `write temp → fsync → rename(2)` (`CarbonShardStore`) | `MoveFileExW(REPLACE_EXISTING \| WRITE_THROUGH)`. The CRT's `rename` fails when the destination exists, which for a content-addressed store would turn every idempotent re-write into an error; `WRITE_THROUGH` buys back what `fsync` did. |
+| `WindowsSupport.swift` **[landed]** | `/usr/bin/env` PATH resolution in `ChildProcess` | `windowsResolveExecutable` — PATH × PATHEXT, against the same widened PATH the child will get. `Process` resolves `executableURL` against the cwd, so a bare `git` would otherwise spawn `<cwd>\git`. |
 
 ### 4.4 Storage & paths
 
@@ -579,7 +648,12 @@ excluded anyway). Land Darwin-first like the SandboxEngine seam.
   (`Persistence/GRDBMetadataStore.swift:13` and the other Application-Support call sites:
   `KeychainOwnedAccess.swift:177`, `TailnetTransport.swift`,
   `Claude/ApprovalServerRegistry.swift`, `Cast/MeshDebugLog.swift`) get a single
-  `NucleicPaths` helper rather than N inline lookups.
+  `NucleicPaths` helper rather than N inline lookups. **[landed, item 9]** —
+  `NucleicPaths.dataRoot` / `.runDirectory` / `.logsDirectory` / `.secretsDirectory`, with
+  `NUCLEIC_DATA_DIR` overriding all of them. macOS/Linux resolve to exactly the previous
+  literal (`<Application Support>/Nucleic`), so no installed path moves; only Windows takes the
+  channel-suffixed `%APPDATA%` branch. `nucleicd`'s runner root (`NUCLEIC_RUNNER_DATA_DIR` →
+  `NucleicRunner`) is deliberately NOT folded in — it is a different root by design.
 - Control repos: `%USERPROFILE%\.nucleic\control\<project>\` with worktrees at
   `<repo>\.nucleic\worktrees\<slug>` (unchanged layout).
 - Approval-server socket paths (`/tmp/nucleic/<name>.sock`) become `(gatewayIP, port)`
@@ -787,10 +861,12 @@ Sources/
   NucleicProtocolC/               # C-ABI DLL target (+ include/nucleic_protocol.h, exports.def)
   NucleicCore/Container/SandboxEngine.swift
   NucleicCore/Container/Windows/{WslcContainerEngine,WslcBrokerClient,WslcProcessHandle}.swift
-  NucleicCore/Windows/{WindowsSupport,CredentialStore,FilePermissions,ProcessTree,
-                       FileWatcher,PowerBlocker,WindowsDNSSD,NIOLANTransport,
-                       NIOLANListener,NIOByteConn}.swift
+  NucleicCore/Windows/{WindowsSupport,WindowsSignals,ProcessTree,FilePermissions,
+                       WindowsEnvironment,WindowsFileIO,PowerBlocker,      # item 9
+                       CredentialStore,WindowsDNSSD,NIOLANTransport,
+                       NIOLANListener}.swift                              # later items
   NucleicCore/PortableLogging.swift          # lifted from LinuxSupport.swift
+  NucleicCore/{NucleicPaths,SecretFile}.swift  # shared seams behind the Windows legs
 Tests/NucleicProtocolCTests/
 fixtures/protocol-abi/
 .github/workflows/windows.yml
@@ -818,9 +894,9 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 
 ## 12. Work breakdown
 
-> Progress: items **1–8 are implemented** (plus the item-14 CI workflow) — see "Execution
+> Progress: items **1–9 are implemented** (plus the item-14 CI workflow) — see "Execution
 > status" at the top of this document for per-item verification state, divergences, and
-> known gaps. Items 9–13 and 15–16 remain.
+> known gaps. Items 10–13 and 15–16 remain.
 
 Ordered; items 1–4 are **Darwin-first refactors** verifiable by the existing macOS suite
 and safe to start immediately on macOS hardware.
@@ -841,8 +917,10 @@ and safe to start immediately on macOS hardware.
    `control-bridge.js` TCP branch (guest contract unchanged).
 8. **hostd** — `NucleicHeadless` factor-out; `Sources/nucleic-hostd/Hostd.swift` (§11);
    NIO LAN transport + `WindowsDNSSD`.
-9. **Windows shims** — `ProcessTree`, `FilePermissions`, `FileWatcher`,
-   `LoginShellEnv/PATH` legs, `NucleicPaths`.
+9. **Windows shims** — `WindowsSignals`, `ProcessTree` (+ Job Objects), `FilePermissions`
+   (+ shared `SecretFile`), `WindowsEnvironment` (registry PATH, `setenv`), `WindowsFileIO`,
+   `PowerBlocker`, `LoginShellEnv/PATH` legs, `NucleicPaths`. (`FileWatcher` turned out not to
+   be needed — §4.3.)
 10. **Protocol DLL** — target + C header + JSON bridge + golden fixtures + Swift tests.
 11. **Interop + renderer core** — `NucleicProtocol.Interop`, `HostConnection.cs`,
     `RendererStore.cs`, `HostdLauncher`, onboarding.
@@ -1097,6 +1175,8 @@ rather than porting the libtailscale fd plumbing.
 | Container policy (port contract) | `Sources/NucleicCore/Container/ContainerManager.swift` |
 | Engine surface to protocolize | `Sources/NucleicCore/Container/ContainerEngine.swift` (`:513,:660,:697,:727-:924`) |
 | Process handle pattern to mirror | `Sources/NucleicCore/Container/ContainerizedProcessHandle.swift`, `Sources/NucleicCore/ProcessHost.swift` |
+| Data root / owner-only files (shared seams) | `Sources/NucleicCore/{NucleicPaths,SecretFile}.swift` |
+| Windows platform shims | `Sources/NucleicCore/Windows/` (see §4.3) |
 | ContainerSpec + constants | `Sources/NucleicCore/Backend.swift:54` |
 | Spec construction | `Sources/NucleicCore/SessionController.swift:643`; `Sources/NucleicCore/Project.swift:77` |
 | Control plane server + ByteConn seam | `Sources/NucleicCore/Claude/MCPApprovalServer.swift`; `Sources/NucleicCore/Claude/ApprovalServerRegistry.swift` |

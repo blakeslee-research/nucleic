@@ -23,8 +23,12 @@ import NIOPosix
 // server needs so both bind paths read the same. `bind`/`close` are qualified through helpers
 // because actor methods (`bind(host:)`) and connection methods (`close()`) shadow them.
 // Three C libraries: Darwin (Apple), Glibc (Linux distro builds), Musl (the static-linux SDK —
-// the runner image's fully-static amd64 build).
-#if canImport(Darwin)
+// the runner image's fully-static amd64 build). Windows has none of them and needs none: every
+// caller of these helpers is a BSD-socket or AF_UNIX path that `#if !os(Windows)` already
+// excludes there, so the whole ladder is skipped rather than falling into the Glibc arm.
+#if os(Windows)
+// (no POSIX socket helpers — the Windows transport is NIO, see `performNIOBind`)
+#elseif canImport(Darwin)
 private let sockStreamType: Int32 = SOCK_STREAM
 private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
     Darwin.bind(fd, addr, len)

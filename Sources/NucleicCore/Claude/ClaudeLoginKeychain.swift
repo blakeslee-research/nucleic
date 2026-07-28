@@ -100,7 +100,7 @@ public enum ClaudeLoginKeychain {
         let existing = try? String(contentsOfFile: path, encoding: .utf8)
         guard shouldExport(keychain: json, toExistingFile: existing) else { return }
         guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        try? SecretFile.restrictToOwner(path: path, isDirectory: false)
     }
 
     /// Remove the full OAuth credential after a broker operation. Session processes authenticate
@@ -170,8 +170,7 @@ public enum ClaudeLoginKeychain {
         }
         do {
             try Data(json.utf8).write(to: linuxCredentialsFile, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600], ofItemAtPath: linuxCredentialsFile.path)
+            try? SecretFile.restrictToOwner(path: linuxCredentialsFile.path, isDirectory: false)
             return true
         } catch {
             return false

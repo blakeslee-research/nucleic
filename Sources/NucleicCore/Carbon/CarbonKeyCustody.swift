@@ -90,12 +90,8 @@ public final class CarbonKeyCustody: @unchecked Sendable {
         lock.lock()
         cache[uuid] = key
         lock.unlock()
-        let fm = FileManager.default
-        try? fm.createDirectory(
-            at: keysDir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try? key.bytes.write(to: keyURL(uuid), options: [.atomic])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL(uuid).path)
+        try? SecretFile.createDirectory(at: keysDir)
+        try? SecretFile.write(key.bytes, to: keyURL(uuid))
     }
 
     private func attemptEscrow(_ key: CarbonCrypto.ProjectKey, for uuid: UUID) {

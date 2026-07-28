@@ -211,9 +211,7 @@ public enum ManagedSSHKey {
         let fm = FileManager.default
         let dir = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("nucleic-keygen-\(UUID().uuidString)")
-        try fm.createDirectory(
-            atPath: dir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
+        try SecretFile.createDirectory(at: URL(fileURLWithPath: dir, isDirectory: true))
         defer { try? fm.removeItem(atPath: dir) }
         let keyPath = (dir as NSString).appendingPathComponent("id_ed25519")
 
@@ -723,9 +721,7 @@ public enum GitHubCredentialProvisioner {
         guard config.isActive else { return ([:], {}) }
         let dir = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("nucleic-githost-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(
-            atPath: dir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
+        try? SecretFile.createDirectory(at: URL(fileURLWithPath: dir, isDirectory: true))
         // On the host the secret dir *is* the path the env references (no bind-mount remap), so the
         // host home and the "container" home are the same directory. `provision` already makes the
         // ssh command hermetic — `-F /dev/null` (no user config) or `-F <that file>` (user config) —
@@ -763,9 +759,7 @@ public enum GitHubCredentialProvisioner {
 
         let dir = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("nucleic-gitsign-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(
-            atPath: dir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
+        try? SecretFile.createDirectory(at: URL(fileURLWithPath: dir, isDirectory: true))
         let keyPath = (dir as NSString).appendingPathComponent(sshKeyFile)
         // ssh-keygen signs with the private key at `user.signingkey`; OpenSSH needs it 0600.
         writeSecret(key.hasSuffix("\n") ? key : key + "\n", to: keyPath)
@@ -870,11 +864,8 @@ public enum GitHubCredentialProvisioner {
     /// Write `contents` to `path` with 0600 permissions, enforcing the mode even if the file
     /// already existed (a prior turn's copy). Best-effort, matching the credential-export path.
     private static func writeSecret(_ contents: String, to path: String) {
-        let fm = FileManager.default
-        fm.createFile(
-            atPath: path, contents: Data(contents.utf8),
-            attributes: [.posixPermissions: 0o600])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        FileManager.default.createFile(atPath: path, contents: Data(contents.utf8))
+        try? SecretFile.restrictToOwner(path: path, isDirectory: false)
     }
 
     /// Like `writeSecret` but 0700 — the file is meant to be executed (the askpass helper).

@@ -237,10 +237,6 @@ let coreProducts: [Product] = [
         // product because the iPhone client links it directly (NucleicCore is host-only).
         .library(name: "NucleicTailnet", targets: ["NucleicTailnet"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
-        // The headless Covalence runner host (docs/COVALENCE_RUNNER.md §9): the same
-        // NucleicCore runtime as the app, no UI. Runs on a spare Mac (self-host v0) AND on
-        // Linux — the runner-container daemon.
-        .executable(name: "nucleicd", targets: ["nucleicd"]),
         // Headless mesh client for runner smoke tests (docs/COVALENCE_RUNNER.md §0.2 item 2):
         // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
         // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
@@ -250,6 +246,22 @@ let coreProducts: [Product] = [
         // across simulated NATs (netns + nftables masquerade). NucleicProtocol-only, so it
         // builds everywhere the punch core does — including inside the sim's network namespaces.
         .executable(name: "nucleic-punch-harness", targets: ["nucleic-punch-harness"]),
+]
+
+// `nucleicd` is the Covalence *runner* host — a Mac or a Linux runner container. Windows has
+// its own headless host (`nucleic-hostd`), and nucleicd's control endpoint is a BSD-socket
+// listener with a `DispatchSource` signal handler, neither of which exists there. Excluding it
+// from the Windows manifest is what keeps `swift test` (which builds every declared target) from
+// having to compile a daemon that platform will never run.
+let nonWindowsProducts: [Product] = [
+    // The headless Covalence runner host (docs/COVALENCE_RUNNER.md §9): the same NucleicCore
+    // runtime as the app, no UI. Runs on a spare Mac (self-host v0) AND on Linux — the
+    // runner-container daemon.
+    .executable(name: "nucleicd", targets: ["nucleicd"]),
+]
+
+let nonWindowsTargets: [Target] = [
+    .executableTarget(name: "nucleicd", dependencies: ["NucleicCore"]),
 ]
 
 let windowsOnlyProducts: [Product] = [
@@ -472,7 +484,6 @@ let crossPlatformTargets: [Target] = [
             // local-dev build's containers don't collide with a release's on the shared on-disk
             // container store (ContainerEngine.defaultStorageRoot). Same define NucleicApp's banner uses.
             swiftSettings: [.define(channelDefine)]),
-        .executableTarget(name: "nucleicd", dependencies: ["NucleicCore"]),
         .executableTarget(name: "nucleic-smoke", dependencies: ["NucleicProtocol"]),
         .executableTarget(name: "nucleic-punch-harness", dependencies: ["NucleicProtocol"]),
         protocolTestsTarget,
@@ -505,14 +516,14 @@ let package = Package(
     products: windowsProtocolOnly
         ? [.library(name: "NucleicProtocol", targets: ["NucleicProtocol"])]
         : coreProducts
-            + (onWindows ? windowsOnlyProducts : [])
+            + (onWindows ? windowsOnlyProducts : nonWindowsProducts)
             + (nonDarwin ? [] : darwinOnlyProducts),
     dependencies: packageDependencies,
     targets: windowsProtocolOnly
         ? [protocolTarget, protocolTestsTarget]
         : crossPlatformTargets
             + (nonDarwin ? [] : darwinOnlyTargets)
-            + (onWindows ? windowsOnlyTargets : [])
+            + (onWindows ? windowsOnlyTargets : nonWindowsTargets)
             + (tailscaleKitAvailable
                 ? [.binaryTarget(
                     name: "TailscaleKit",

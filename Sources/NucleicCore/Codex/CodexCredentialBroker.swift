@@ -143,14 +143,11 @@ public actor CodexCredentialBroker {
     /// exactly as `codex login` itself does; the newest-wins reconciliation governs *background*
     /// syncs, not a deliberate re-login.
     private func persist(_ json: String) -> Bool {
-        let fm = FileManager.default
         let dir = authFileURL.deletingLastPathComponent()
         do {
-            try fm.createDirectory(
-                at: dir, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
+            try SecretFile.createDirectory(at: dir)
             try Data(json.utf8).write(to: authFileURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authFileURL.path)
+            try? SecretFile.restrictToOwner(path: authFileURL.path, isDirectory: false)
             return true
         } catch {
             return false

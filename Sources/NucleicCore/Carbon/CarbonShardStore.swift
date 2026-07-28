@@ -258,6 +258,20 @@ public actor CarbonShardStore {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString)")
         try data.write(to: tmp)
+        #if os(Windows)
+        // Windows cannot use the POSIX recipe: there is no `fsync` (durability rides
+        // `MOVEFILE_WRITE_THROUGH`), and the CRT's `rename` **fails** when the destination exists
+        // rather than replacing it — which for a content-addressed store would turn every
+        // idempotent re-write of an already-present blob into an error. `MoveFileExW` with
+        // REPLACE_EXISTING is the atomic-replace primitive, and `Data.write` has already flushed
+        // the file's own contents.
+        do {
+            try WindowsAtomicMove.replace(from: tmp.path, to: url.path)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            throw CarbonStoreError.io("\(error)")
+        }
+        #else
         let fd = open(tmp.path, O_RDONLY)
         if fd >= 0 {
             fsync(fd)
@@ -267,6 +281,7 @@ public actor CarbonShardStore {
             try? FileManager.default.removeItem(at: tmp)
             throw CarbonStoreError.io(String(cString: strerror(errno)))
         }
+        #endif
     }
 
     // MARK: - Layout

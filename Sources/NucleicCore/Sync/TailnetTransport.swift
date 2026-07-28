@@ -79,8 +79,7 @@ public enum SyncTransportSetting {
     }
 
     private static var stateDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Nucleic", isDirectory: true)
+        NucleicPaths.dataRoot
             .appendingPathComponent("tailnet\(channelSuffix)", isDirectory: true)
     }
 

@@ -104,6 +104,15 @@ enum LoginShellEnv {
         shell: String? = ProcessInfo.processInfo.environment["SHELL"],
         runner: ShellRunner = LoginShellPATH.defaultRunner
     ) -> [String: String]? {
+        #if os(Windows)
+        // Nothing to recover: a Windows process is launched with the merged machine + user
+        // environment already applied, so the "delta an rc file would have exported" is empty by
+        // construction (docs/WINDOWS_PORT.md §4.3). The PATH half — which *can* go stale against
+        // the registry — is handled by ``LoginShellPATH``.
+        _ = shell
+        _ = runner
+        return nil
+        #else
         let shellPath = (shell?.isEmpty == false ? shell! : "/bin/zsh")
         let command =
             "printf '%s' '\(begin)'; /usr/bin/env -0; printf '%s' '\(end)'"
@@ -111,6 +120,7 @@ enum LoginShellEnv {
             return nil
         }
         return parse(output: result.stdout)
+        #endif
     }
 
     /// Extract and split the fenced `env -0` payload. Entries without `=` are ignored; on a

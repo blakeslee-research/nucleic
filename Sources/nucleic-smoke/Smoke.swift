@@ -5,6 +5,11 @@ import NucleicProtocol
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+// `exit(_:)` reaches this file through the platform C library, which Foundation re-exports on
+// Darwin and Linux but not on Windows (docs/WINDOWS_PORT.md §14 — smoke is the Windows e2e driver).
+#if canImport(WinSDK)
+import WinSDK
+#endif
 
 /// `nucleic-smoke` — a headless mesh client for exercising a runner end to end
 /// (docs/COVALENCE_RUNNER.md §0.2 item 2: the "first real agent turn on a Linux runner").

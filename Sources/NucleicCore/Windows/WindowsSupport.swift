@@ -13,6 +13,46 @@ import Foundation
 //
 // Unlike Linux, Windows compiles the REAL `Container/ContainerManager.swift` against the
 // `SandboxEngine` protocol (docs/WINDOWS_PORT.md §3.1); the wslc engine that satisfies it
-// lands in `Container/Windows/` (work item 6). The platform shims of §4.3 — ProcessTree,
-// FilePermissions, FileWatcher, PowerBlocker, WindowsDNSSD, the NIO transports — land with
-// work items 7–9 alongside the code that first needs them.
+// lands in `Container/Windows/` (work item 6).
+//
+// The §4.3 platform shims that have landed (work item 9):
+//   • WindowsSignals.swift  — `pid_t` / `SIGKILL` / `SIGTERM` / `SIGINT` vocabulary
+//   • ProcessTree.swift     — `kill()`, Job Objects, process table + CPU/IO sampling
+//   • FilePermissions.swift — owner-only DACLs behind the shared `SecretFile`
+//   • WindowsEnvironment.swift — registry `Path`, behind `LoginShellPATH`
+//   • PowerBlocker.swift    — `SetThreadExecutionState` while sessions are active
+//   • this file             — host executable resolution (below)
+// Still outstanding: `WindowsDNSSD` (item 13) and the NIO LAN transports (item 8's tail).
+// `FileWatcher` proved unnecessary — the `DispatchSource` uses §4.3 attributed to file watching
+// are socket accept sources in `MCPApprovalServer` / `ClaudeTokenProxy`, and both already sit
+// behind platform legs (NIO on Windows / Darwin-only respectively).
+
+#if os(Windows)
+/// Resolve a bare executable name against `path` the way `CreateProcess` would if it did the
+/// searching — every `PATH` directory crossed with every `PATHEXT` extension, plus the name as
+/// given (so an explicit `git.exe` still resolves).
+///
+/// Needed because the POSIX spawn path leans on `/usr/bin/env` to do this, and Windows has no
+/// equivalent: `Foundation.Process` resolves `executableURL` against the current directory, so a
+/// bare `git` would spawn `<cwd>\git` and fail. Returns nil when nothing matches, which the caller
+/// reports as a spawn failure — the same outcome as `env`'s exit 127.
+func windowsResolveExecutable(_ name: String, path: String?) -> String? {
+    let fm = FileManager.default
+    let extensions = ((ProcessInfo.processInfo.environment["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD")
+        .split(separator: ";", omittingEmptySubsequences: true).map(String.init))
+    // An explicit extension is honored as-is before any PATHEXT expansion.
+    let hasExtension = extensions.contains {
+        name.lowercased().hasSuffix($0.lowercased())
+    }
+    let candidates = hasExtension ? [name] : [name] + extensions.map { name + $0 }
+
+    for directory in (path ?? "").split(separator: ";", omittingEmptySubsequences: true) {
+        let base = String(directory)
+        for candidate in candidates {
+            let full = (base as NSString).appendingPathComponent(candidate)
+            if fm.isExecutableFile(atPath: full) { return full }
+        }
+    }
+    return nil
+}
+#endif

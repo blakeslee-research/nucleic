@@ -175,12 +175,8 @@ public struct RunnerCredentialVault: Sendable {
         }
         let destination = home.appendingPathComponent(landing.relativePath)
 
-        let fm = FileManager.default
-        try fm.createDirectory(
-            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try plaintext.write(to: destination, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        try SecretFile.createDirectory(at: destination.deletingLastPathComponent())
+        try SecretFile.write(plaintext, to: destination)
 
         if let env = landing.envVar, let value = Self.envValue(from: plaintext) {
             setenv(env, value, 1)

@@ -846,8 +846,17 @@ public actor SessionController {
         env["PATH"] =
             "/usr/local/bin:/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin"
             + ":/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+        #if os(Windows)
+        // No POSIX identity to mirror: the host has no uid, and the guest runs under WSL rather
+        // than under a mount owned by the host user. Use the uid/gid narOS bakes for its `agent`
+        // user, so the passwd entry the image already carries matches and no entry has to be
+        // appended (docs/NAROS.md §6.1, docs/WINDOWS_PORT.md §3.2).
+        let hostUID = ContainerSpec.narosAgentUID
+        let hostGID = ContainerSpec.narosAgentUID
+        #else
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
+        #endif
 
         // App-level Managed Git credentials: write the configured token / SSH key into this session's
         // bind-mounted claude-home and point the container's git/ssh at it (the files live in
@@ -978,7 +987,7 @@ public actor SessionController {
                 atPath: (source as NSString).appendingPathComponent(entry),
                 toPath: (dest as NSString).appendingPathComponent(entry))
         }
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dest)
+        try? SecretFile.restrictToOwner(path: dest, isDirectory: true)
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a
@@ -1021,7 +1030,7 @@ public actor SessionController {
         let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude.json")
         let payload = claudeConfigSeed(fromHostConfig: try? Data(contentsOf: URL(fileURLWithPath: source)))
         guard (try? payload.write(to: URL(fileURLWithPath: dest))) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest)
+        try? SecretFile.restrictToOwner(path: dest, isDirectory: false)
     }
 
     /// The seed contents for a sandbox `.claude.json`, derived from the host's config `data`:
