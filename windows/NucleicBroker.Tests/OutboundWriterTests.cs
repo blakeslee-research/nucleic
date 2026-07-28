@@ -34,6 +34,24 @@ public sealed class OutboundWriterTests
     }
 
     [Fact]
+    public async Task FramesLinesWithBareLineFeed()
+    {
+        // The wire is LF-framed on every host (docs/WINDOWS_PORT.md §3.3). TextWriter.NewLine
+        // would otherwise be CRLF on Windows, hiding a stray \r inside every line hostd parses.
+        // Forcing CRLF on the sink reproduces the Windows default on any platform, so this
+        // pins the framing even when CI runs the suite on Linux.
+        var captured = new StringWriter { NewLine = "\r\n" };
+        var writer = new OutboundWriter(captured);
+        writer.EnqueueJson("""{"a":1}""");
+        writer.EnqueueProcOutput(1, stderr: false, "one"u8);
+        await writer.CompleteAsync();
+
+        var text = captured.ToString();
+        Assert.DoesNotContain('\r', text);
+        Assert.EndsWith("\n", text);
+    }
+
+    [Fact]
     public async Task StderrAndStdoutChunksNeverMerge()
     {
         var captured = new StringWriter();
