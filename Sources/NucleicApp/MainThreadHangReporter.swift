@@ -38,6 +38,13 @@ final class MainThreadHangReporter: @unchecked Sendable {
     private let log = Logger(subsystem: "com.nucleic", category: "hang")
     private let queue = DispatchQueue(label: "nucleic.hang-watchdog", qos: .utility)
     private var timer: DispatchSourceTimer?
+    /// The per-tick ping, built once in `start()` and re-dispatched to the main queue each
+    /// heartbeat. Prebuilt because `DispatchQueue.async { … }` evaluates its defaulted
+    /// `flags: []` argument (a `DispatchWorkItemFlags` SetAlgebra init) at every call site,
+    /// re-entering the runtime's generic-metadata cache — the Jul 28 hang sample caught the
+    /// main thread 118 samples deep in that cache's lock inside this very closure. Dispatching
+    /// a prebuilt item keeps the main-thread hop free of allocation and metadata lookups.
+    private var pingItem: DispatchWorkItem?
 
     // Heartbeat state — touched only on `queue`.
     /// When the main thread last answered a ping.
@@ -53,6 +60,23 @@ final class MainThreadHangReporter: @unchecked Sendable {
         queue.async { [self] in
             guard timer == nil else { return }
             lastPong = Date()
+            // The pong runs on `queue`; the ping runs on main and only re-dispatches the pong.
+            // Both are reused across every tick — see `pingItem`.
+            let pong = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pingInFlight = false
+                self.lastPong = Date()
+                if let start = self.hangStart {
+                    self.hangStart = nil
+                    let seconds = Date().timeIntervalSince(start)
+                    self.log.error(
+                        "Main thread recovered after \(seconds, format: .fixed(precision: 1))s hang")
+                }
+            }
+            pingItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.queue.async(execute: pong)
+            }
             let source = DispatchSource.makeTimerSource(queue: queue)
             source.schedule(deadline: .now() + 1, repeating: 1)
             source.setEventHandler { [weak self] in self?.tick() }
@@ -73,19 +97,7 @@ final class MainThreadHangReporter: @unchecked Sendable {
             return
         }
         pingInFlight = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.queue.async {
-                self.pingInFlight = false
-                self.lastPong = Date()
-                if let start = self.hangStart {
-                    self.hangStart = nil
-                    let seconds = Date().timeIntervalSince(start)
-                    self.log.error(
-                        "Main thread recovered after \(seconds, format: .fixed(precision: 1))s hang")
-                }
-            }
-        }
+        if let pingItem { DispatchQueue.main.async(execute: pingItem) }
     }
 
     /// Samples our own process into a timestamped report file. Runs on `queue`; the `sample`

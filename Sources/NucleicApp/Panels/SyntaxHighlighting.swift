@@ -372,7 +372,7 @@ enum SyntaxTheme {
 
     private static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
         NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            AppearanceClassifier.isDark(appearance) ? dark : light
         }
     }
 }

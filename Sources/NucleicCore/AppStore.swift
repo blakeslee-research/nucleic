@@ -345,6 +345,15 @@ public struct TodoGroup: Identifiable, Sendable, Equatable {
     }
 }
 
+/// Holds a block-based NotificationCenter observer token and removes it when released — a
+/// `@MainActor` class can't remove the token from its nonisolated `deinit` (the token type
+/// isn't Sendable), so ownership of the removal lives here instead.
+private final class NotificationObserverToken: @unchecked Sendable {
+    private let token: any NSObjectProtocol
+    init(_ token: any NSObjectProtocol) { self.token = token }
+    deinit { NotificationCenter.default.removeObserver(token) }
+}
+
 /// The top-level UI state and object-graph root (RUNTIME §1). `@MainActor` +
 /// `@Observable`: it owns the projects/session list and spawns/owns a
 /// `SessionController` per live session, observing each one's canonical event
@@ -1511,6 +1520,17 @@ public final class AppStore: ConflictArbiter {
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
     /// it as the cause of a slow first response). Refreshed by `refreshContainerDownload()`.
     public private(set) var containerDownload: ContainerDownloadProgress?
+    /// Cached `ContainerServiceSettings.serviceEnabled` for `refreshContainerDownload`, which a
+    /// busy chat polls once a second on the main actor — the `UserDefaults` `bool(forKey:)`
+    /// behind the live accessor showed up 24 samples deep in a Jul 22 main-thread hang sample.
+    /// `nil` means "read it on next use" (so the read still resolves the task-local defaults
+    /// tests bind); any defaults change invalidates it via the observer installed in `init`.
+    @ObservationIgnored private var containerServiceEnabledCache: Bool?
+    /// Token for the `UserDefaults.didChangeNotification` observer that invalidates
+    /// `containerServiceEnabledCache` (both the Settings toggle and `enableService()` write
+    /// through UserDefaults, so every flip posts it). Boxed so the observer is removed when
+    /// the store is released without needing an isolated `deinit`.
+    @ObservationIgnored private var defaultsChangeObserver: NotificationObserverToken?
     /// True while Nucleic is driving a Claude browser sign-in.
     public private(set) var claudeLoginInProgress = false
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
@@ -1566,6 +1586,11 @@ public final class AppStore: ConflictArbiter {
                 await self?.observeAppScopedShellEvent(origin: origin, call: call)
             }
         }
+        defaultsChangeObserver = NotificationObserverToken(NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.containerServiceEnabledCache = nil }
+        })
     }
 
     // MARK: - Claude authentication
@@ -6209,7 +6234,14 @@ public final class AppStore: ConflictArbiter {
     /// open, and a busy chat while its turn waits on the container). Clears the value when the
     /// container service is off or no manager is wired.
     public func refreshContainerDownload() async {
-        guard ContainerServiceSettings.serviceEnabled, let containerManager else {
+        let serviceEnabled: Bool
+        if let cached = containerServiceEnabledCache {
+            serviceEnabled = cached
+        } else {
+            serviceEnabled = ContainerServiceSettings.serviceEnabled
+            containerServiceEnabledCache = serviceEnabled
+        }
+        guard serviceEnabled, let containerManager else {
             if containerDownload != nil { containerDownload = nil }
             return
         }
