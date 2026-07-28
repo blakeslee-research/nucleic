@@ -729,7 +729,9 @@ the Trusted Signing cert.
 ## 13. Milestones & exit criteria
 
 **M0 — Toolchain proof (riskiest first).**
-Swift 6.2-windows (pinned in `windows/props/swift-version.txt`, x64 + arm64 toolchains)
+Swift 6.3-windows (pinned in `windows/props/swift-version.txt`, x64 + arm64 toolchains;
+the pin has a floor — the hosted runners' VS 2026 STL hard-errors STL1000 on a bundled
+clang older than 20, which rules out Swift 6.2.x)
 builds `NucleicProtocol`; `NucleicProtocolTests` + `NucleicCarbonTests` (the designated
 cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (x64) and
 `windows-11-arm` runners, including GRDB/SQLite linkage.

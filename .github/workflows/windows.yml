@@ -59,11 +59,15 @@ jobs:
           sparse-checkout-cone-mode: false
       - id: pin
         run: |
-          # windows/props/swift-version.txt holds e.g. "swift-6.2.1-RELEASE". gha-setup-swift
+          # windows/props/swift-version.txt holds e.g. "swift-6.3.3-RELEASE". gha-setup-swift
           # composes the download URL as
           #   download.swift.org/<swift-version>/windows10/swift-<swift-build>/...
-          # so it wants swift-version=swift-6.2.1-release and swift-build=6.2.1-RELEASE
+          # so it wants swift-version=swift-6.3.3-release and swift-build=6.3.3-RELEASE
           # (no "swift-" prefix — the action adds it).
+          #
+          # The pin has a FLOOR set by the runner's MSVC: the VS 2026 STL (14.5x) hard-errors
+          # (STL1000) on clang older than 20, and Swift 6.2.x bundles clang 19. 6.3.x bundles
+          # clang 21. Keep this at or above the Linux pin in scripts/build-nucleicd-linux.sh.
           TAG="$(tr -d '[:space:]' < windows/props/swift-version.txt)"
           echo "swift-version=$(echo "$TAG" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
           echo "swift-build=${TAG#swift-}" >> "$GITHUB_OUTPUT"
