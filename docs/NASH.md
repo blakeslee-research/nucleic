@@ -1018,6 +1018,20 @@ coordinator → AppStore → feed):
      searchable audit history — redacted previews included — alongside an in-memory
      capped ring for the live feed. Retention: per-session row cap + a global
      size budget with oldest-first eviction; both configurable (§9.6).
+
+     **As shipped**, the durable half generalized past the two data-flow kinds: *every*
+     emission the Nash Viewer shows is persisted, since a redirect's history is worth
+     little without the commands around it. `NashEventLog` (the in-memory ring, §9.5)
+     writes each row through `NashEventPersisting` into the `nash_event` table
+     (`GRDBMetadataStore+NashEvents.swift`, migration v35) and reads a session's previous
+     runs back when its chat is opened, so the panel opens on history instead of empty.
+     Writes are buffered and flushed in batches — a transaction per row would put SQLite
+     in the path of every pipe the agent opens. Retention is `NashRetention`: a
+     per-session row cap plus a global preview-byte budget, both oldest-first, applied in
+     the same transaction as the insert. Rows carry the app run that wrote them, which is
+     what keeps a session that emitted while its chat was closed from being restored on
+     top of the live rows it already has. No `nucleic.container.shellRetention` setting
+     yet — the bounds are defaults on `NashRetention`.
 5. **UI (locked decision: feed rows + detail popover)**: `ControlPanelView.swift` activity
    feed gains expandable rows for data-flow events — operator glyph, target path, byte
    count, and preview (monospace, redacted, truncation badge) — with a click-through

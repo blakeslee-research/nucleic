@@ -347,6 +347,39 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
         }
+        migrator.registerMigration("v35-nash-event") { db in
+            // The Nash Viewer's durable feed (docs/NASH.md §9.4, locked decision): every nash
+            // emission — redacted previews included — so a session's shell history survives a
+            // relaunch instead of dying with the in-memory ring. Deliberately **no** foreign key
+            // to `session`: app-scoped emissions are keyed by a synthetic origin id
+            // (`buildrun:<projectID>`, §7.7.3) that no session row exists for, and an FK would
+            // reject them outright. Session deletion drops these rows explicitly instead.
+            //
+            // `AUTOINCREMENT` rather than a bare rowid: retention deletes oldest-first, and a
+            // reused rowid would file a new row in front of history it postdates.
+            try db.execute(sql: """
+                CREATE TABLE nash_event (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  session_id TEXT NOT NULL,
+                  launch_id TEXT NOT NULL,
+                  at DATETIME NOT NULL,
+                  env_kind TEXT NOT NULL,
+                  env_id TEXT NOT NULL,
+                  env_label TEXT NOT NULL,
+                  shell_id TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  summary TEXT NOT NULL,
+                  detail TEXT,
+                  details TEXT NOT NULL,
+                  preview TEXT,
+                  bytes INTEGER,
+                  truncated INTEGER NOT NULL DEFAULT 0,
+                  hash TEXT
+                );
+                """)
+            // Both reads are "this session, newest first", and so is the per-session trim.
+            try db.execute(sql: "CREATE INDEX idx_nash_event_session ON nash_event(session_id, id);")
+        }
         return migrator
     }
 

@@ -72,7 +72,7 @@ public struct NashEnvironment: Sendable, Hashable {
 ///
 /// The `id` is shared with the `pipe` events for the same pipeline, which is what lets the viewer
 /// name a link's producer and consumer (`curl … ▸ sh`) instead of showing bare stage indices.
-public struct NashPipelineSlot: Sendable, Hashable {
+public struct NashPipelineSlot: Sendable, Hashable, Codable {
     public let id: Int
     /// Zero-based position of this stage within the pipeline.
     public let index: Int
@@ -210,7 +210,12 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
 
     /// The structured facts behind a row, one case per wire kind. The viewer renders each case with
     /// its own layout; ``NashEvent/summary`` is the same information flattened to one line.
-    public enum Details: Sendable, Equatable {
+    ///
+    /// `Codable` because this is the one part of a row that has no flat column shape: the durable
+    /// feed (``NashEventPersisting``) stores it as JSON. That makes the case names and their
+    /// labels an on-disk format — adding a case is safe, renaming one drops the rows that used it
+    /// (they decode to nil and are skipped, never failing the whole load).
+    public enum Details: Sendable, Equatable, Codable {
         case command(argv: [String], cwd: String, exitCode: Int, durationMs: Int?, pipeline: NashPipelineSlot?)
         case directory(from: String, to: String)
         case environment(op: String, names: [String])
@@ -230,8 +235,11 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
         case policy(lever: String, value: String, action: String, note: String)
     }
 
-    /// Monotonic per-launch sequence — the stable row identity (`at` collides within a batch,
-    /// since a nash batch of up to 200 events is decoded in one pass).
+    /// Per-launch sequence — the row identity (`at` collides within a batch, since a nash batch of
+    /// up to 200 events is decoded in one pass). Assigned by ``NashEventLog``, ascending in the
+    /// order rows enter the ring, including rows restored from a previous run (which are numbered
+    /// below every live one). Not durable: the same emission gets a different `seq` in the run
+    /// that reloads it.
     public let seq: UInt64
     public let at: Date
     public let sessionID: SessionID
@@ -295,7 +303,7 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
     }
 }
 
-/// The in-memory log of everything nash emitted, per session — what the Nash Viewer panel renders.
+/// The log of everything nash emitted, per session — what the Nash Viewer panel renders.
 ///
 /// Kept **per session** rather than as one global ring so a chatty session can never evict another
 /// session's history: the panel's promise is "all emissions from nash for *this* session", and a
@@ -303,10 +311,20 @@ public struct NashEvent: Identifiable, Sendable, Equatable {
 /// `capacity`; lifetime per-kind totals survive the trim so the header stays honest about what
 /// scrolled away.
 ///
-/// In-memory by design — a live debugging surface, not durable telemetry. The durable analogue is
-/// the `CMDTRACE` unified-logging trail `AppStore.observeShellEvent` writes for every kind.
+/// **Durable** (docs/NASH.md §9.4): every recorded row is also written to `nash_event` through
+/// ``NashEventPersisting``, and ``hydrate(sessionID:)`` reads a session's previous runs back into
+/// the ring when its chat is opened — a relaunch no longer empties the panel. Two layers, because
+/// they answer different questions: the in-memory ring is what a live viewer scrolls (bounded by
+/// `capacity`, cheap to filter), and the table is the audit history behind it (bounded by
+/// ``NashRetention``, an order of magnitude larger). Writes are buffered and flushed in batches —
+/// nash delivers up to 200 events per batch, and a transaction per row would put SQLite in the
+/// path of every pipe the agent opens. The cost of that buffer is the last sub-second of events on
+/// a hard kill; the `CMDTRACE` unified-logging trail `AppStore.observeShellEvent` writes remains
+/// the synchronous record.
+///
 /// `@MainActor` alongside `AppStore`, whose shell-event path already runs there, so recording is a
-/// plain synchronous call with no ordering races.
+/// plain synchronous call with no ordering races; only the flush and the hydration read leave the
+/// actor.
 @MainActor
 @Observable
 public final class NashEventLog {
@@ -352,11 +370,55 @@ public final class NashEventLog {
         }
     }
 
-    private var nextSeq: UInt64 = 1
+    /// Live rows number up from here; rows restored by ``hydrate(sessionID:)`` number *down* from
+    /// just below it. Both stay unique (which is all `id` needs to be), and history always sorts
+    /// before anything this run recorded — a seq ordering that agrees with the array order the
+    /// panel reads, without knowing how many rows a session will turn out to have.
+    private static let liveSeqBase: UInt64 = 1 << 32
+    private var nextSeq: UInt64 = liveSeqBase
+    private var nextHistorySeq: UInt64 = liveSeqBase - 1
 
-    public init(capacity: Int = 1000, pipelineCapacity: Int = 256) {
+    // MARK: Durable feed
+
+    /// Where the rows go (nil → in-memory only: a store that doesn't persist nash events, or a
+    /// test that doesn't care). See ``NashEventPersisting``.
+    private let store: (any NashEventPersisting)?
+    /// This app run's id, stamped onto every row it writes. Hydration loads rows from *other*
+    /// launches only: a session that emitted while its chat was closed has already flushed those
+    /// rows, and re-reading them would double every one of them in the panel.
+    public let launchID: String
+    private let retention: NashRetention
+    /// Rows recorded but not yet written. Drained by ``flush()``.
+    private var pending: [NashEventRecord] = []
+    private var flushTask: Task<Void, Never>?
+    /// Sessions ``hydrate(sessionID:)`` has already run for — restoring twice would duplicate a
+    /// session's whole history.
+    private var hydrated: Set<SessionID> = []
+    /// Per-kind counts restored from previous runs, kept apart from `totalsBySession` (which
+    /// counts *this* run exactly, past the ring trim). ``total(for:)`` reports the sum.
+    private var priorTotalsBySession: [SessionID: [NashEvent.Kind: Int]] = [:]
+    /// Preview bytes written since the last global budget sweep. Starts "over" so the first flush
+    /// of every launch sweeps — otherwise a quiet run never reclaims what a noisy one left.
+    private var bytesSinceSweep = Int.max
+
+    /// Flush when a batch this big has piled up (nash's own batches cap at 200)…
+    private static let flushThreshold = 256
+    /// …or this long after the first row of a quiet trickle.
+    private static let flushDelay = Duration.milliseconds(750)
+    /// Payload written between global budget sweeps. The sweep is a whole-table scan, so it is
+    /// worth paying only once a meaningful amount of new payload has landed.
+    private static let sweepInterval = 8 * 1024 * 1024
+
+    public init(
+        capacity: Int = 1000, pipelineCapacity: Int = 256,
+        store: (any NashEventPersisting)? = nil, retention: NashRetention = NashRetention(),
+        launchID: String = UUID().uuidString
+    ) {
         self.capacity = max(1, capacity)
         self.pipelineCapacity = max(1, pipelineCapacity)
+        self.store = store
+        self.retention = retention
+        self.launchID = launchID
     }
 
     /// This session's retained emissions, oldest first.
@@ -369,14 +431,18 @@ public final class NashEventLog {
         Array(environmentsBySession[sessionID] ?? []).sorted { $0.sortKey < $1.sortKey }
     }
 
-    /// How many emissions of `kind` this session has produced since launch, including trimmed ones.
+    /// How many emissions of `kind` this session has produced — exact for this run (including
+    /// ones the ring trimmed away), plus what previous runs left on disk once
+    /// ``hydrate(sessionID:)`` has restored them. Emissions dropped by *disk* retention are gone
+    /// and are not counted.
     public func total(for sessionID: SessionID, kind: NashEvent.Kind) -> Int {
-        totalsBySession[sessionID]?[kind] ?? 0
+        (totalsBySession[sessionID]?[kind] ?? 0) + (priorTotalsBySession[sessionID]?[kind] ?? 0)
     }
 
-    /// Total emissions this session has produced since launch, including trimmed ones.
+    /// Total emissions this session has produced, on the same terms as the per-kind count.
     public func total(for sessionID: SessionID) -> Int {
-        totalsBySession[sessionID]?.values.reduce(0, +) ?? 0
+        (totalsBySession[sessionID]?.values.reduce(0, +) ?? 0)
+            + (priorTotalsBySession[sessionID]?.values.reduce(0, +) ?? 0)
     }
 
     /// The commands nash saw running as each stage of `pipeline`, keyed by stage index.
@@ -399,14 +465,7 @@ public final class NashEventLog {
             environment: environment ?? call.environment ?? .agent, shellID: call.shellID ?? "",
             kind: call.kind)
         nextSeq += 1
-        if case .command(let argv, _, let exitCode, _, .some(let slot)) = event.details,
-            let key = event.pipelineKey
-        {
-            pipelines[sessionID, default: PipelineIndex()].insert(
-                NashPipelineStage(
-                    command: argv.joined(separator: " "), exitCode: exitCode, length: slot.length),
-                at: slot.index, key: key, capacity: pipelineCapacity)
-        }
+        indexPipelineStage(event, sessionID: sessionID)
         var bucket = eventsBySession[sessionID] ?? []
         bucket.append(event)
         if bucket.count > capacity {
@@ -415,20 +474,124 @@ public final class NashEventLog {
         eventsBySession[sessionID] = bucket
         totalsBySession[sessionID, default: [:]][event.kind, default: 0] += 1
         environmentsBySession[sessionID, default: []].insert(event.environment)
+        enqueue(event)
         return event
     }
 
-    /// Drop this session's retained rows (lifetime totals stay — they count what happened).
-    public func clear(sessionID: SessionID) {
-        eventsBySession[sessionID] = []
+    /// Join an exec event that ran as a pipeline stage into the stage index the `pipe` rows either
+    /// side of it are named from. Shared by live recording and hydration — a restored pipe row has
+    /// to name its ends too, and the exec rows that name them come back in the same load.
+    private func indexPipelineStage(_ event: NashEvent, sessionID: SessionID) {
+        guard case .command(let argv, _, let exitCode, _, .some(let slot)) = event.details,
+            let key = event.pipelineKey
+        else { return }
+        pipelines[sessionID, default: PipelineIndex()].insert(
+            NashPipelineStage(
+                command: argv.joined(separator: " "), exitCode: exitCode, length: slot.length),
+            at: slot.index, key: key, capacity: pipelineCapacity)
     }
 
-    /// Forget a session entirely (it closed / was deleted).
+    /// Drop this session's retained rows — in memory *and* on disk, since a row the operator
+    /// cleared must not reappear at the next launch. Lifetime totals stay; they count what
+    /// happened, and clearing the rows doesn't unhappen it.
+    public func clear(sessionID: SessionID) {
+        eventsBySession[sessionID] = []
+        // Nothing already recorded for this session may still land after the delete. Dropping the
+        // un-flushed rows here and deleting *behind* a flush is what orders the two.
+        pending.removeAll { $0.sessionID == sessionID }
+        delete(sessionID)
+    }
+
+    /// Forget a session entirely (it was deleted). Its stored history goes with it — nothing can
+    /// view it again, and `nash_event` has no session foreign key to cascade it away.
     public func forget(sessionID: SessionID) {
         eventsBySession.removeValue(forKey: sessionID)
         totalsBySession.removeValue(forKey: sessionID)
+        priorTotalsBySession.removeValue(forKey: sessionID)
         environmentsBySession.removeValue(forKey: sessionID)
         pipelines.removeValue(forKey: sessionID)
+        hydrated.remove(sessionID)
+        pending.removeAll { $0.sessionID == sessionID }
+        delete(sessionID)
+    }
+
+    // MARK: - Durable feed (docs/NASH.md §9.4)
+
+    /// Restore what previous runs recorded for this session, oldest-first ahead of anything this
+    /// run has already logged for it. Called when a chat is opened; idempotent, and a no-op
+    /// without a store.
+    ///
+    /// Bounded by the ring: at most `capacity` rows are held, so a session with more history than
+    /// that gets its newest `capacity` — the same tail the ring would have kept had the app never
+    /// quit. The full history stays on disk under ``NashRetention``.
+    public func hydrate(sessionID: SessionID) async {
+        guard let store, !hydrated.contains(sessionID) else { return }
+        hydrated.insert(sessionID)
+        // Totals first, and unconditionally: the header counts restored emissions even when the
+        // ring is already full of live ones and no row can be loaded.
+        priorTotalsBySession[sessionID] =
+            (try? await store.nashEventTotals(sessionID: sessionID, excludingLaunch: launchID)) ?? [:]
+        let room = capacity - (eventsBySession[sessionID]?.count ?? 0)
+        guard room > 0,
+            let records = try? await store.loadNashEvents(
+                sessionID: sessionID, excludingLaunch: launchID, limit: room),
+            !records.isEmpty
+        else { return }
+        // One contiguous descending block, assigned ascending within itself, so restored rows read
+        // in the order they happened and still sort below every live row.
+        let base = nextHistorySeq - UInt64(records.count) + 1
+        nextHistorySeq = base - 1
+        let history = records.enumerated().map { $0.element.event(seq: base + UInt64($0.offset)) }
+        for event in history {
+            indexPipelineStage(event, sessionID: sessionID)
+            environmentsBySession[sessionID, default: []].insert(event.environment)
+        }
+        var bucket = history
+        bucket.append(contentsOf: eventsBySession[sessionID] ?? [])
+        if bucket.count > capacity { bucket.removeFirst(bucket.count - capacity) }
+        eventsBySession[sessionID] = bucket
+    }
+
+    /// Write out everything buffered. Awaited by tests and by the clear/delete paths (which must
+    /// not race a flush); the normal path is the debounce in ``enqueue(_:)``.
+    public func flush() async {
+        flushTask = nil
+        guard let store, !pending.isEmpty else { return }
+        let batch = pending
+        pending = []
+        var retention = self.retention
+        if bytesSinceSweep >= Self.sweepInterval {
+            bytesSinceSweep = 0
+        } else {
+            retention.previewByteBudget = nil  // not enough new payload to pay for the scan
+        }
+        // A failed write costs history, never a live row: the panel is already showing this batch.
+        try? await store.saveNashEvents(batch, retention: retention)
+    }
+
+    private func enqueue(_ event: NashEvent) {
+        guard store != nil else { return }
+        pending.append(NashEventRecord(event: event, launchID: launchID))
+        if bytesSinceSweep != Int.max {
+            bytesSinceSweep += event.preview?.utf8.count ?? 0
+        }
+        guard pending.count < Self.flushThreshold else {
+            flushTask = Task { await self.flush() }
+            return
+        }
+        guard flushTask == nil else { return }
+        flushTask = Task {
+            try? await Task.sleep(for: Self.flushDelay)
+            await self.flush()
+        }
+    }
+
+    private func delete(_ sessionID: SessionID) {
+        guard let store else { return }
+        Task {
+            await self.flush()  // ordered behind any batch already on its way to the table
+            try? await store.deleteNashEvents(sessionID: sessionID)
+        }
     }
 
     // MARK: - Projection

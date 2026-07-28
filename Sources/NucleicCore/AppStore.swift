@@ -1245,8 +1245,10 @@ public final class AppStore: ConflictArbiter {
 
     /// Everything the nash agent shell emitted, per session (NashEventLog.swift) — the Nash Viewer
     /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
-    /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor.
-    public let nashEvents = NashEventLog()
+    /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor. Backed
+    /// by the `nash_event` table when the metadata store persists them, so a chat's shell history
+    /// outlives the app run that produced it (`hydrateNashEvents`).
+    public let nashEvents: NashEventLog
 
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
@@ -1534,6 +1536,9 @@ public final class AppStore: ConflictArbiter {
         backendFactory: @escaping BackendFactory
     ) {
         self.database = database
+        // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
+        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4).
+        self.nashEvents = NashEventLog(store: database as? NashEventPersisting)
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
@@ -8386,6 +8391,11 @@ public final class AppStore: ConflictArbiter {
         // the heuristic seed or the summary pass runs — so a reopened chat renders its real
         // lines instead of re-summarizing (or degrading to the deterministic merge).
         await hydrateToolSummaries(sessionID)
+        // Same idea for the Nash Viewer: restore the shell emissions previous runs recorded for
+        // this chat, so opening it shows its history rather than starting from empty. Done on open
+        // rather than at launch because it is per-session work — the panel only ever renders the
+        // open chat's feed (docs/NASH.md §9.4).
+        await nashEvents.hydrate(sessionID: sessionID)
         if sessionID == openSessionID {
             // Baseline the tool groups present at open as "history" for a chat carried
             // over from a previous run, so opening it doesn't retroactively AI-summarize

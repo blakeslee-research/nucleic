@@ -209,3 +209,222 @@ import Testing
         #expect(log.stages(for: session, pipeline: .init(shellID: "sh-1", pipelineID: 3))[0] != nil)
     }
 }
+
+/// The durable half of the feed (docs/NASH.md §9.4): rows written through `NashEventPersisting`
+/// and restored into a later launch's ring, so a chat opened after a relaunch shows the shell
+/// history it recorded before it.
+@MainActor
+@Suite struct NashEventPersistenceTests {
+    private let session = SessionID(rawValue: "s1")
+
+    private func store() throws -> GRDBMetadataStore { try GRDBMetadataStore(path: nil) }
+
+    /// One launch's log, wired to `store`. Distinct `launchID`s are what make a second log stand
+    /// in for the next run of the app.
+    private func log(
+        _ store: GRDBMetadataStore, launch: String, capacity: Int = 1000,
+        retention: NashRetention = NashRetention()
+    ) -> NashEventLog {
+        NashEventLog(capacity: capacity, store: store, retention: retention, launchID: launch)
+    }
+
+    private func cd(_ log: NashEventLog, _ to: String, session: SessionID? = nil) {
+        let id = session ?? self.session
+        log.record(
+            sessionID: id, call: .init(kind: .cd(from: "/", to: to), sessionID: id.rawValue))
+    }
+
+    @Test func restoresPreviousLaunchesIntoTheRing() async throws {
+        let db = try store()
+        let first = log(db, launch: "run-1")
+        cd(first, "/a")
+        cd(first, "/b")
+        await first.flush()
+
+        let second = log(db, launch: "run-2")
+        cd(second, "/c")  // this run's own event, recorded before the chat was opened
+        await second.hydrate(sessionID: session)
+
+        // History first, live after — the panel reads the ring chronologically.
+        #expect(second.events(for: session).map(\.summary) == ["cd /a", "cd /b", "cd /c"])
+        // And the ids stay unique and ascending, which is what the list and its expansion set need.
+        let ids = second.events(for: session).map(\.id)
+        #expect(ids == ids.sorted() && Set(ids).count == ids.count)
+        // The header counts restored emissions alongside this run's.
+        #expect(second.total(for: session) == 3)
+        #expect(second.total(for: session, kind: .cd) == 3)
+    }
+
+    /// The case that makes `launchID` necessary: a session emits while its chat is closed, so its
+    /// rows are already on disk by the time hydration runs. Re-reading them would double the feed.
+    @Test func doesNotRestoreThisLaunchesOwnRows() async throws {
+        let db = try store()
+        let live = log(db, launch: "run-1")
+        cd(live, "/a")
+        await live.flush()
+        await live.hydrate(sessionID: session)
+
+        #expect(live.events(for: session).map(\.summary) == ["cd /a"])
+        #expect(live.total(for: session) == 1)
+        // Hydration runs once per session, so a second open can't duplicate history either.
+        await live.hydrate(sessionID: session)
+        #expect(live.events(for: session).count == 1)
+    }
+
+    /// Restored rows have to carry everything a live row draws from, including the payload and the
+    /// stage names a `pipe` row is built on — which come from the exec rows loaded beside it.
+    @Test func restoresPayloadsAndPipelineStages() async throws {
+        let db = try store()
+        let first = log(db, launch: "run-1")
+        let payload = Data("hello".utf8).base64EncodedString()
+        for (index, argv) in [["curl", "-s", "u"], ["sh"]].enumerated() {
+            first.record(
+                sessionID: session,
+                call: .init(
+                    kind: .exec(
+                        argv: argv, cwd: "/w", exitCode: 0, durationMs: 2,
+                        pipeline: NashPipelineSlot(id: 3, index: index, length: 2)),
+                    sessionID: session.rawValue, shellID: "sh-1"))
+        }
+        first.record(
+            sessionID: session,
+            call: .init(
+                kind: .pipe(
+                    pipelineID: 3, fromIndex: 0, toIndex: 1, fromText: "curl -s u", toText: "sh",
+                    bytes: 5, truncated: true, hash: "abc", previewB64: payload),
+                sessionID: session.rawValue, shellID: "sh-1"))
+        await first.flush()
+
+        let second = log(db, launch: "run-2")
+        await second.hydrate(sessionID: session)
+        let restored = try #require(second.events(for: session).last)
+        #expect(restored.kind == .pipe)
+        #expect(restored.summary == "curl -s u | sh → 5 B")
+        #expect(restored.preview == "hello")
+        #expect(restored.bytes == 5)
+        #expect(restored.truncated)
+        #expect(restored.hash == "abc")
+        #expect(
+            restored.details
+                == .pipe(pipelineID: 3, fromIndex: 0, toIndex: 1, fromText: "curl -s u", toText: "sh"))
+        // The pipe row can still name its ends: the stage index was rebuilt from the restored execs.
+        let key = try #require(restored.pipelineKey)
+        #expect(second.stages(for: session, pipeline: key)[0]?.command == "curl -s u")
+        #expect(second.stages(for: session, pipeline: key)[1]?.command == "sh")
+    }
+
+    /// Emitter attribution survives the round trip, so a VM or container stays selectable in the
+    /// picker after a relaunch.
+    @Test func restoresEmitterEnvironments() async throws {
+        let db = try store()
+        let vm = NashEnvironment.macVM(name: "nucleic-mac-s1")
+        let first = log(db, launch: "run-1")
+        first.record(
+            sessionID: session,
+            call: .init(
+                kind: .cd(from: "/", to: "/tmp"), sessionID: session.rawValue, environment: vm))
+        await first.flush()
+
+        let second = log(db, launch: "run-2")
+        await second.hydrate(sessionID: session)
+        #expect(second.events(for: session).map(\.environment) == [vm])
+        #expect(second.environments(for: session) == [vm])
+    }
+
+    /// A ring smaller than the stored history takes the newest rows — the same tail it would have
+    /// held had the app never quit.
+    @Test func restoresNewestRowsWhenHistoryExceedsTheRing() async throws {
+        let db = try store()
+        let first = log(db, launch: "run-1")
+        for i in 0..<5 { cd(first, "/\(i)") }
+        await first.flush()
+
+        let second = log(db, launch: "run-2", capacity: 2)
+        await second.hydrate(sessionID: session)
+        #expect(second.events(for: session).map(\.summary) == ["cd /3", "cd /4"])
+        // Rows the ring couldn't hold are still counted — they happened, and they're still on disk.
+        #expect(second.total(for: session) == 5)
+    }
+
+    /// Clearing is a decision about the history, not just the screen: rows the operator dropped
+    /// must not come back at the next launch.
+    @Test func clearAndForgetDropStoredRows() async throws {
+        let db = try store()
+        let other = SessionID(rawValue: "s2")
+        let first = log(db, launch: "run-1")
+        cd(first, "/a")
+        cd(first, "/b", session: other)
+        await first.flush()
+        first.clear(sessionID: session)
+        await first.flush()
+
+        // The delete is ordered behind the flush, so let it land before reading back.
+        var remaining = try await db.loadNashEvents(
+            sessionID: session, excludingLaunch: "run-2", limit: 10)
+        for _ in 0..<50 where !remaining.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+            remaining = try await db.loadNashEvents(
+                sessionID: session, excludingLaunch: "run-2", limit: 10)
+        }
+        #expect(remaining.isEmpty)
+        // Another session's history is untouched by one session's clear.
+        #expect(try await db.loadNashEvents(
+            sessionID: other, excludingLaunch: "run-2", limit: 10).count == 1)
+
+        first.forget(sessionID: other)
+        var others = try await db.loadNashEvents(
+            sessionID: other, excludingLaunch: "run-2", limit: 10)
+        for _ in 0..<50 where !others.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+            others = try await db.loadNashEvents(
+                sessionID: other, excludingLaunch: "run-2", limit: 10)
+        }
+        #expect(others.isEmpty)
+    }
+
+    /// Disk retention, both bounds: the per-session row cap and the global payload budget, each
+    /// evicting oldest-first.
+    @Test func retentionBoundsRowsAndPayloadBytes() async throws {
+        let db = try store()
+        let rows = (0..<5).map {
+            NashEventRecord(
+                event: NashEventLog.project(
+                    seq: UInt64($0), at: Date(timeIntervalSince1970: 1_700_000_000),
+                    sessionID: session, kind: .cd(from: "/", to: "/\($0)")),
+                launchID: "run-1")
+        }
+        try await db.saveNashEvents(
+            rows, retention: NashRetention(rowsPerSession: 3, previewByteBudget: nil))
+        #expect(
+            try await db.loadNashEvents(sessionID: session, excludingLaunch: "x", limit: 10)
+                .map(\.summary) == ["cd /2", "cd /3", "cd /4"])
+
+        // Three 10-byte payloads against a 25-byte budget keeps the newest two.
+        let payloads = (0..<3).map { i in
+            NashEventRecord(
+                event: NashEventLog.project(
+                    seq: UInt64(100 + i), at: Date(timeIntervalSince1970: 1_700_000_000),
+                    sessionID: session,
+                    kind: .cmdsub(
+                        bytes: 10, truncated: false, hash: "h",
+                        previewB64: Data(String(repeating: "\(i)", count: 10).utf8)
+                            .base64EncodedString())),
+                launchID: "run-1")
+        }
+        try await db.saveNashEvents(
+            payloads, retention: NashRetention(rowsPerSession: 100, previewByteBudget: 25))
+        let kept = try await db.loadNashEvents(sessionID: session, excludingLaunch: "x", limit: 10)
+        #expect(kept.compactMap(\.preview) == ["1111111111", "2222222222"])
+        // The payload sweep is a global budget, so it also took the payload-free rows below them.
+        #expect(kept.count == 2)
+    }
+
+    /// No store — the pre-existing behavior, unchanged: a live ring and nothing on disk.
+    @Test func withoutAStoreTheLogStaysInMemory() async {
+        let log = NashEventLog()
+        cd(log, "/a")
+        await log.flush()
+        await log.hydrate(sessionID: session)
+        #expect(log.events(for: session).map(\.summary) == ["cd /a"])
+    }
+}

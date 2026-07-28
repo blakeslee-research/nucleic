@@ -12,7 +12,9 @@ import NucleicCore
 /// commands either side of it rather than bare stage indices, and the kinds that merely narrate
 /// shell state stay gray behind them. Two dropdowns (emitter, kinds) and a search narrow the
 /// stream. Reads straight off `AppStore.nashEvents`, so it fills in as the agent, its VMs, host
-/// commands, and managed containers work.
+/// commands, and managed containers work — and, because that log is durable (docs/NASH.md §9.4),
+/// opening a chat from a previous run shows the history it recorded then rather than an empty
+/// panel. "Clear Retained Rows" is what drops it, on disk as well as on screen.
 struct NashViewerPanel: View {
     let session: Session?
     @Environment(AppStore.self) private var store
