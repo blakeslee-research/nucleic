@@ -113,6 +113,12 @@ public final class ProcessStallMonitor: @unchecked Sendable {
         }
     }
 
+    /// Whether the process currently looks wedged: `onStall` has fired for this stretch and nothing has
+    /// recovered it yet. Callers that hold a wall-clock ceiling consult this so they only reap a command
+    /// that is BOTH past its age AND genuinely quiet — a command that is merely slow (still burning CPU,
+    /// still moving I/O, or still emitting output) is never stalled here and must be allowed to continue.
+    public var isStalled: Bool { lock.withLock { alerted } }
+
     /// Stop watching now (the caller resolved the alert its own way — killed or dismissed it). Any
     /// pending self-resolution is suppressed.
     public func cancel() {

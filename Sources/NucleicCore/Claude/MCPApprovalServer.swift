@@ -2758,9 +2758,13 @@ public actor MCPApprovalServer {
                                 + "`fflush()`; never `| head`); prefer `ws` over "
                                 + "`command: 'websocat …'` when a WebSocket feed exists. Pass "
                                 + "`persistent: true` for a session-length watch, or `timeout_ms` to "
-                                + "auto-stop a bounded one (default 300000, max 3600000). The watch "
-                                + "runs outside your turn and survives until the source ends, the "
-                                + "timeout lapses, or the session ends. Returns an armed "
+                                + "auto-stop a bounded one (default 300000, max 3600000). "
+                                + "`timeout_ms` is the EARLIEST the watch may auto-stop, not a hard "
+                                + "kill: past it, the watch is reaped only once the source also goes "
+                                + "idle (no output and near-zero CPU/disk I/O), so a build that "
+                                + "simply takes longer than the timeout keeps running to completion. "
+                                + "The watch runs outside your turn and survives until the source "
+                                + "ends, it is reaped as idle, or the session ends. Returns an armed "
                                 + "confirmation with a monitor id."),
                         "inputSchema": .object([
                             "type": .string("object"),
@@ -2799,8 +2803,10 @@ public actor MCPApprovalServer {
                                 "timeout_ms": .object([
                                     "type": .string("integer"),
                                     "description": .string(
-                                        "Auto-stop after this many ms (default 300000, max "
-                                            + "3600000). Ignored when persistent."),
+                                        "Earliest auto-stop, in ms (default 300000, max 3600000). "
+                                            + "After this the watch stops only once the source is "
+                                            + "also idle; work still in progress is never cut off. "
+                                            + "Ignored when persistent."),
                                 ]),
                                 "persistent": .object([
                                     "type": .string("boolean"),
