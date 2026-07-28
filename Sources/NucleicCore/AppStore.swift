@@ -289,7 +289,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
-        if status == .awaitingInput, disposition == .waitingBackground { return "Waiting…" }
+        if status == .awaitingInput, disposition == .waitingBackground { return "Monitoring…" }
         return status.displayName
     }
 
@@ -8205,7 +8205,7 @@ public final class AppStore: ConflictArbiter {
                 if finished.waitingOnBackground {
                     // The agent armed a background watch (`nucleic_monitor`) and ended its turn to
                     // wait for it to fire — neither done nor blocked on the user. Stamp the turn
-                    // "Waiting…" synchronously, BEFORE the summary broadcast below, so the phone's
+                    // "Monitoring…" synchronously, BEFORE the summary broadcast below, so the phone's
                     // notification gate sees `.waitingBackground` on the first `.awaitingInput`
                     // summary and stays silent. This also skips the AI disposition classifier and the
                     // dead-wait continuation nudge — the agent has a real re-invocation mechanism.

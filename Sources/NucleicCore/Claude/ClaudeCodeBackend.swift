@@ -1218,7 +1218,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                             ? .interrupted : finished.outcome
                         // An armed `nucleic_monitor` means the turn ended to WAIT for that watch
                         // to fire, not because the agent is done or needs you. Tag it so the host
-                        // marks the turn "Waiting…" and suppresses the turn-end notification —
+                        // marks the turn "Monitoring…" and suppresses the turn-end notification —
                         // otherwise every monitor tick's re-invoked turn would re-alert.
                         kind = .runFinished(
                             RunFinished(
