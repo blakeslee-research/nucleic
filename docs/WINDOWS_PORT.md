@@ -853,6 +853,22 @@ straight back to the hosted runner — the escape hatch when the box is down.
   `.build/` each run. Setting `clean: false` on the on-prem legs buys a large speedup at
   the cost of stale-artifact risk — worth it only once the leg is otherwise stable.
 
+### 14.1.1 Temporary dependency pins (revert when upstream lands)
+
+Two Windows blockers live in SwiftNIO rather than in this repo. Both are pinned in
+`Package.swift`; check them off as upstream catches up.
+
+| Pin | Why | Revert when |
+| --- | --- | --- |
+| `swift-nio` floor raised to `2.101.3` | 2.101.2's `NIOPosix` doesn't compile on Windows: `HANDLE`'s `Sendable` conformance is unavailable, and `CInt(IPPROTO_UDP)` fails now that WinSDK imports `IPPROTO` as an enum (apple/swift-nio#3433). | Never — this is a released version; the floor just records the requirement. |
+| `swift-nio-ssl` → `Joannis/swift-nio-ssl` @ `bc3bd900` | NIOSSL's **Swift** layer has no Windows support upstream, not even on `main` as of 2.37.2 — only the C layer was fixed (#585). PR apple/swift-nio-ssl#567 ports it. | apple/swift-nio-ssl#567 merges → restore `.package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.27.0")` and re-resolve. |
+
+While the NIOSSL fork pin is in place, `swift build` prints four **"Conflicting identity for
+swift-nio-ssl"** warnings — `third_party/containerization`, `async-http-client`,
+`swift-nio-extras` and `grpc-swift-nio-transport` all reach the upstream URL. The root
+package's URL wins and the build is correct, but SwiftPM warns this "will be escalated to an
+error in future versions", so this pin is not a resting place.
+
 ### 14.2 SQLite on Windows, and building locally
 
 Windows has no system SQLite. GRDB's `GRDBSQLite` is a `.systemLibrary` whose only declared

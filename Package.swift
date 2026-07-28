@@ -296,7 +296,30 @@ let packageDependencies: [Package.Dependency] = [
         // and `NIOThread.handle` are both rejected, and `CInt(IPPROTO_UDP)` doesn't compile
         // now that WinSDK imports IPPROTO as an enum (2.101.3 uses `.rawValue`).
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.101.3"),
-        .package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.27.0"),
+        // TEMPORARY FORK — revert to `.package(url: "https://github.com/apple/swift-nio-ssl.git",
+        // from: "2.27.0")` the moment apple/swift-nio-ssl#567 lands.
+        //
+        // NIOSSL's Swift layer has no Windows support upstream, not even on main as of 2.37.2:
+        // every file's platform #if handles only Darwin/Musl/Glibc/Android and then hits
+        // `#error("unsupported os")`. Only the C layer was fixed (#585), which is why
+        // CNIOBoringSSL compiles and then hundreds of Swift errors follow. #567 ("Add support
+        // for Windows", by the same contributor whose Winsock fixes shipped in swift-nio
+        // 2.101.3) ports the Swift layer; it is mergeable and actively moving.
+        //
+        // Pinned by REVISION, not branch, so the build stays reproducible and a force-push to
+        // the fork can't silently change what CI compiles. To move to a newer PR commit, bump
+        // the revision here AND in Package.resolved. (The commit lives only on the fork —
+        // apple/swift-nio-ssl doesn't expose PR refs to a default clone, so the upstream URL
+        // can't be kept while pointing at this revision.)
+        //
+        // EXPECTED NOISE while this pin is in place: four "Conflicting identity for
+        // swift-nio-ssl" warnings, because third_party/containerization, async-http-client,
+        // swift-nio-extras and grpc-swift-nio-transport all reach the upstream URL. The root
+        // package wins, so the build is correct — but SwiftPM says it "will be escalated to an
+        // error in future versions", which is a second reason not to sit on this fork.
+        .package(
+            url: "https://github.com/Joannis/swift-nio-ssl.git",
+            revision: "bc3bd90098701c6c1d7aa6275b6911860fe9d439"),
         // The host-side MDM plane (docs/MACOS_VM_MDM.md): a local CA that issues the guest's
         // enrollment identity + the server's TLS cert, and the SCEP/CMS ASN.1 the enrollment
         // handshake speaks. swift-certificates (X.509 issuance, CSR parse, CMS SignedData) +
