@@ -9,6 +9,15 @@ import Foundation
 // module must compile without it: every TailscaleKit reference sits behind
 // `#if canImport(TailscaleKit)` and the public surface stays identical either way, with
 // `TailnetSupport.isBuiltIn` telling the UI whether the transport can actually run.
+//
+// WINDOWS (docs/WINDOWS_PORT.md §14.3): that same absent-artifact path IS the Windows
+// posture — TailscaleKit is an Apple xcframework, so `canImport` is false, `isBuiltIn`
+// reports false, and every entry point throws `.notBuiltIn`. No Windows-specific stub is
+// needed or wanted: the guards already produce exactly that. The only code here that had to
+// change for Windows was `FDFrameChannel`, which sits OUTSIDE the TailscaleKit guards
+// because it works over any connected fd. Windows tailnet integration will not be tsnet
+// embedded in-process, so when it lands it wants its own backend behind this same
+// `isBuiltIn`/`notBuiltIn` surface — not a port of the libtailscale fd plumbing below.
 
 /// Whether this binary was built with the TailscaleKit framework (see Package.swift's
 /// `tailscaleKitAvailable`). When false, every Tailnet entry point throws `.notBuiltIn`.

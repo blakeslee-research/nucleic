@@ -905,6 +905,29 @@ which is what the Swift toolchain uses, so the CRT agrees and no `sqlite3.dll` h
 staged beside every test binary. CI does the same thing with explicit flags rather than
 `CPATH`, so hosted runners stay hermetic (`.github/workflows/windows.yml`).
 
+### 14.3 Tailnet on Windows: inert by construction, not stubbed
+
+`NucleicTailnet` compiles on Windows and does nothing there, and that needs no Windows-specific
+code. The module was already built to work without its binary artifact: TailscaleKit is a
+locally built **Apple** xcframework (`scripts/build-tailscalekit.sh`), so every reference to it
+sits behind `#if canImport(TailscaleKit)`. On Windows that is false, which means
+`TailnetSupport.isBuiltIn` reports false and every entry point throws `TailnetError.notBuiltIn`
+— the same path a Mac takes when the artifact hasn't been built.
+
+So the audit answer is: **don't add a Windows stub.** `TailnetNode` and `TailnetListener` have
+no unguarded platform code at all (their `poll`/`errno`/`close` calls are all inside the
+TailscaleKit guards; the `socketpair` in `TailnetListener` is only in a doc comment). The one
+file that genuinely needed Windows work was `FDFrameChannel`, which lives *outside* those
+guards on purpose — it wraps any connected fd — and needed two things:
+
+- `closeDescriptor` gained an `os(Windows)` branch calling the CRT's `_close`.
+- The `DispatchIO` fd argument goes through `numericCast`: `dispatch_fd_t` is `Int32` on POSIX
+  but `Int` on Windows, and the typealias is not in scope on Linux, so it can't be named.
+
+Windows Tailscale does not integrate as an in-process tsnet node, so a future Windows tailnet
+backend should implement against this module's existing `isBuiltIn` / `notBuiltIn` surface
+rather than porting the libtailscale fd plumbing.
+
 ---
 
 ## 15. Risks & mitigations
