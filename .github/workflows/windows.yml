@@ -18,6 +18,18 @@ name: Windows
 #
 # The container e2e suite (M2) needs nested virtualization → the self-hosted runner (D11),
 # added later behind a runs-on label; hosted runners cover everything above.
+#
+# WHERE THESE RUN (D11). Every `runs-on` below reads a repository variable with the hosted
+# runner as its fallback, so moving a leg on-prem is a settings change, not a PR:
+#
+#   WINDOWS_X64_RUNNER    → label of the on-prem x64 box   (unset ⇒ windows-2025)
+#   WINDOWS_ARM64_RUNNER  → label of an on-prem ARM64 box  (unset ⇒ windows-11-arm)
+#
+# Set them to a UNIQUE label you assigned that runner (e.g. nucleic-win-x64), not to the
+# generic `self-hosted`. Clearing a variable fails the leg straight back to GitHub-hosted,
+# which is the escape hatch when the box is down. Self-hosted minutes are never billed —
+# hosted Windows minutes bill at 2x, which is what makes this leg the expensive one.
+# On-prem machine setup: docs/WINDOWS_PORT.md §14.1.
 
 on:
   push:
@@ -80,10 +92,10 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: windows-2025
+            runner: ${{ vars.WINDOWS_X64_RUNNER || 'windows-2025' }}
             build_arch: amd64
           - arch: arm64
-            runner: windows-11-arm
+            runner: ${{ vars.WINDOWS_ARM64_RUNNER || 'windows-11-arm' }}
             build_arch: arm64
     runs-on: ${{ matrix.runner }}
     env:
@@ -119,11 +131,11 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: windows-2025
+            runner: ${{ vars.WINDOWS_X64_RUNNER || 'windows-2025' }}
             build_arch: amd64
             vcpkg_triplet: x64-windows-static-md
           - arch: arm64
-            runner: windows-11-arm
+            runner: ${{ vars.WINDOWS_ARM64_RUNNER || 'windows-11-arm' }}
             build_arch: arm64
             vcpkg_triplet: arm64-windows-static-md
     runs-on: ${{ matrix.runner }}
@@ -142,15 +154,30 @@ jobs:
       - name: Provision SQLite for GRDB
         # GRDB's GRDBSQLite is a .systemLibrary declaring only an apt provider, so nothing
         # supplies sqlite3.h / sqlite3.lib on Windows — hence "including GRDB/SQLite linkage"
-        # in the §13 M0 exit criteria. vcpkg ships preinstalled on the hosted images. The
-        # -static-md triplet links SQLite statically against the DYNAMIC CRT, matching what
-        # the Swift toolchain uses: the CRT agrees and there's no DLL to stage beside the
-        # test binaries. Stock features are enough — nothing here uses FTS or rtree.
+        # in the §13 M0 exit criteria. The -static-md triplet links SQLite statically against
+        # the DYNAMIC CRT, matching what the Swift toolchain uses: the CRT agrees and there's
+        # no DLL to stage beside the test binaries. Stock features are enough — nothing here
+        # uses FTS or rtree.
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:${{ matrix.vcpkg_triplet }}
+          # Hosted images ship vcpkg and set VCPKG_INSTALLATION_ROOT; a self-hosted box does
+          # not. Fall back to a clone under RUNNER_TOOL_CACHE, which survives between jobs,
+          # so the bootstrap is a one-time cost on the on-prem runner rather than per-run.
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkg -or -not (Test-Path (Join-Path $vcpkg 'vcpkg.exe'))) {
+            $vcpkg = Join-Path $env:RUNNER_TOOL_CACHE 'vcpkg'
+            if (-not (Test-Path (Join-Path $vcpkg '.git'))) {
+              git clone --depth 1 https://github.com/microsoft/vcpkg $vcpkg
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if (-not (Test-Path (Join-Path $vcpkg 'vcpkg.exe'))) {
+              & (Join-Path $vcpkg 'bootstrap-vcpkg.bat') -disableMetrics
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          & (Join-Path $vcpkg 'vcpkg.exe') install sqlite3:${{ matrix.vcpkg_triplet }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $root = "$env:VCPKG_INSTALLATION_ROOT\installed\${{ matrix.vcpkg_triplet }}"
+          $root = Join-Path $vcpkg 'installed\${{ matrix.vcpkg_triplet }}'
           # Deliberately NOT %INCLUDE%/%LIB%: clang's MSVC driver stops auto-detecting the
           # VC + Windows SDK header set as soon as %INCLUDE% names one existing directory,
           # so appending here could silently strip the system headers. Pass them per-build
@@ -164,7 +191,7 @@ jobs:
 
   broker:
     name: Broker contract tests
-    runs-on: windows-latest
+    runs-on: ${{ vars.WINDOWS_X64_RUNNER || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4

@@ -798,6 +798,61 @@ with no P0s.*
   firewall; accessibility spot-checks (high-contrast, palettes, text sizes); a longpath +
   LF-sensitive fixture repo through a full session + Autoship.
 
+### 14.1 On-prem Windows runner (D11)
+
+Hosted Windows minutes bill at **2x** and this workflow fans out to five Windows jobs, so
+this is the leg that empties the budget; self-hosted runners are never billed. Every
+`runs-on` in `windows.yml` reads a repository variable that falls back to the hosted label,
+so switching is a settings change rather than a PR — and reverting is instant.
+
+**1. Prepare the machine** (Windows 11 or Server 2025, x64; the Swift toolchain plus the
+BoringSSL/GRDB C++ builds want ≥4 cores, 16 GB RAM, ~60 GB free):
+
+- **Visual Studio Build Tools** with *Desktop development with C++* and the Windows 11 SDK —
+  this supplies the MSVC STL and SDK headers Swift's clang compiles against. The MSVC↔clang
+  floor from §13 applies here too: VS 2022 (14.4x) and VS 2026 (14.5x) both work with the
+  pinned Swift 6.3.x (clang 21); only Swift 6.2.x-and-older trip STL1000.
+- **Git for Windows**, then `git config --system core.longpaths true` — SwiftPM checkouts
+  nest past MAX_PATH. (The workflow sets `--global` for the service account; `--system` as
+  well saves surprises when you reproduce a failure by hand.)
+- **.NET 9 SDK** for the broker leg — otherwise `actions/setup-dotnet` re-downloads it
+  every run, which works but is pure wall-clock.
+- Nothing else. The Swift toolchain is installed per run by `gha-setup-swift` from the
+  `windows/props/swift-version.txt` pin, and vcpkg is cloned into `RUNNER_TOOL_CACHE` on
+  first use (the hosted images preinstall it; a bare box does not).
+
+**2. Register the runner.** Settings → Actions → Runners → New self-hosted runner (Windows
+x64), then run the generated `config.cmd` — its token is single-use. Give it a unique label
+and install it as a service so it survives reboot:
+
+```
+./config.cmd --url https://github.com/abkslm/nucleic --token <TOKEN> \
+             --labels nucleic-win-x64 --runasservice
+```
+
+**3. Point the workflow at it.** Settings → Secrets and variables → Actions → Variables:
+
+| Variable | Value | Effect |
+| --- | --- | --- |
+| `WINDOWS_X64_RUNNER` | `nucleic-win-x64` | x64 `protocol` + `core` + `broker` legs go on-prem |
+| `WINDOWS_ARM64_RUNNER` | *(leave unset)* | ARM64 legs stay on hosted `windows-11-arm` |
+
+Use the unique label, NOT the generic `self-hosted`. Deleting a variable sends that leg
+straight back to the hosted runner — the escape hatch when the box is down.
+
+**Caveats.**
+- **One box serialises.** The five Windows jobs queue behind a single runner. Register two
+  or three runner instances from separate directories on the same machine if that hurts.
+- **A self-hosted runner is not sandboxed.** Workflow code runs as the service account with
+  the machine's credentials, in a workspace that persists between jobs. That is acceptable
+  only because this repo is private, so no fork PR can execute on it. Never point a public
+  repo at this machine.
+- **ARM64 still bills.** With one x64 box the two ARM64 legs stay hosted. If minutes are
+  still tight, gate those to `push` + `workflow_dispatch` instead of every PR.
+- **No incremental builds by default.** `actions/checkout` runs `git clean -ffdx`, wiping
+  `.build/` each run. Setting `clean: false` on the on-prem legs buys a large speedup at
+  the cost of stale-artifact risk — worth it only once the leg is otherwise stable.
+
 ---
 
 ## 15. Risks & mitigations
