@@ -112,7 +112,9 @@ enum DirectSock {
     static func setNonBlocking(_ handle: DirectSocketHandle) {
         #if os(Windows)
         var mode: u_long = 1
-        _ = ioctlsocket(handle, Int32(bitPattern: FIONBIO), &mode)
+        // FIONBIO already imports as the Int32 `long` that ioctlsocket's `cmd` expects — no
+        // bit-pattern conversion (that initialiser takes a UInt32 and this isn't one).
+        _ = ioctlsocket(handle, FIONBIO, &mode)
         #else
         let flags = fcntl(handle, F_GETFL, 0)
         _ = fcntl(handle, F_SETFL, flags | O_NONBLOCK)
