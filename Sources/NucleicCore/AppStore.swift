@@ -546,6 +546,15 @@ public final class AppStore: ConflictArbiter {
     /// version cannot collide.
     public private(set) var openTranscriptVersion: Int = 0
     public private(set) var openApprovals: [ApprovalRequest] = []
+    /// Approvals the user has answered here but whose authoritative `approvalResolved` hasn't come
+    /// back yet. Answering travels a long way — main actor → controller → backend → the approval
+    /// coordinator → the blocked tool handler → back through the run stream → ingest → projector →
+    /// main actor — and until it lands the controller still reports the request as pending. Without
+    /// this set the card the user just clicked stays on screen for the whole round-trip (and any
+    /// snapshot-driven refresh landing in that window would re-add it even after an optimistic
+    /// removal), which reads as a dead button. `visibleApprovals` filters these out; the matching
+    /// `approvalResolved` — or the request simply leaving the pending set — clears them.
+    private var answeredApprovalIDs: Set<ApprovalID> = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
     /// Model-generated "what just happened" blurb for the open session's summary card.
@@ -3533,8 +3542,14 @@ public final class AppStore: ConflictArbiter {
         _ approvalID: ApprovalID, _ decision: Decision, inSession id: SessionID
     ) async {
         guard let controller = controllers[id] else { return }
+        // Same optimistic retirement as `respondToOpenApproval` — the popup can be answering the
+        // chat that's also open in the main window, whose bar must not outlive the click.
+        markApprovalAnswered(approvalID)
         do { try await controller.respondToApproval(approvalID, decision, by: localResponderID) }
-        catch { lastError = "Approval failed: \(error)" }
+        catch {
+            lastError = "Approval failed: \(error)"
+            await unmarkApprovalAnswered(approvalID, controller)
+        }
     }
 
     /// Interrupt the running turn of a specific session — the popup's Stop button.
@@ -7268,19 +7283,54 @@ public final class AppStore: ConflictArbiter {
         return collapsed.count <= 64 ? collapsed : String(collapsed.prefix(61)) + "..."
     }
 
+    /// The approvals the open chat should actually show: what the controller still reports as
+    /// pending, minus the ones the user has already answered here. A snapshot is authoritative
+    /// about what the *backend* is still blocked on, not about what the user has already acted
+    /// on — the answer is in flight for the length of the round-trip described on
+    /// `answeredApprovalIDs`, and every writer of `openApprovals` goes through this so none of
+    /// them can put an answered card back on screen mid-flight.
+    public func visibleApprovals(_ pending: [ApprovalRequest]) -> [ApprovalRequest] {
+        guard !answeredApprovalIDs.isEmpty else { return pending }
+        return pending.filter { !answeredApprovalIDs.contains($0.id) }
+    }
+
+    /// Record that the local user just answered `id`, and retire its card now. The authoritative
+    /// `approvalResolved` clears the record when it lands (see `ingestUI` / the remote stream).
+    private func markApprovalAnswered(_ id: ApprovalID) {
+        answeredApprovalIDs.insert(id)
+        openApprovals.removeAll { $0.id == id }
+    }
+
+    /// Undo `markApprovalAnswered` after the answer failed to reach the backend, so the card
+    /// comes back rather than leaving the user believing they answered a still-blocked agent.
+    private func unmarkApprovalAnswered(_ id: ApprovalID, _ controller: SessionController) async {
+        answeredApprovalIDs.remove(id)
+        guard let sessionID = openSessionID, controllers[sessionID] === controller else { return }
+        let pending = await controller.snapshot.pendingApprovals
+        guard sessionID == openSessionID else { return }
+        openApprovals = visibleApprovals(pending)
+    }
+
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner
         // over the mesh, optimistically dropping it from the open strip (the owner confirms
         // via its approvalResolved broadcast). Mirrors `respondToApproval`'s remote branch —
         // without this the approval bar silently no-ops for a remote session.
         if let hostID = openHostID {
+            markApprovalAnswered(id)
             await peerClient?.respondRemoteApproval(id, decision, on: hostID)
-            openApprovals.removeAll { $0.id == id }
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        // Retire the card on the click, not on the round-trip: a local answer is just as much a
+        // decision as a remote one, and the request stays in the controller's pending set until
+        // the blocked tool handler emits its `approvalResolved` back through the run stream.
+        markApprovalAnswered(id)
         do { try await controller.respondToApproval(id, decision, by: localResponderID) }
-        catch { lastError = "Approval failed: \(error)" }
+        catch {
+            lastError = "Approval failed: \(error)"
+            await unmarkApprovalAnswered(id, controller)
+        }
     }
 
     public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async {
@@ -7394,7 +7444,7 @@ public final class AppStore: ConflictArbiter {
         openTranscript = history
         openTranscriptVersion &+= 1
         openSession = snapshot.session
-        openApprovals = snapshot.pendingApprovals
+        openApprovals = visibleApprovals(snapshot.pendingApprovals)
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // Fan the revert out to the mesh so subscribed devices (phones + peer Macs) shrink their
@@ -8294,6 +8344,9 @@ public final class AppStore: ConflictArbiter {
             // Viewer. Sentinel resolvers (session teardown's "system" deny, an always-rule) aren't user
             // responses — skip them so the feed only reflects deliberate human answers.
             if case .approvalResolved(let res) = event.kind {
+                // The answer completed its round-trip: the controller has dropped it from
+                // `pendingApprovals`, so the in-flight record isn't needed to keep it off screen.
+                answeredApprovalIDs.remove(res.id)
                 recordApprovalResponse(res, session: snapshot.session)
             }
             if case .runFinished(let finished) = event.kind, finished.outcome == .errored {
@@ -8425,7 +8478,8 @@ public final class AppStore: ConflictArbiter {
         // transcript without changing the session record or the approval queue.
         if openSession != snapshot.session { openSession = snapshot.session }
         let toolStructureMaybeChanged = applyOpenTranscript(history, for: sessionID)
-        if openApprovals != snapshot.pendingApprovals { openApprovals = snapshot.pendingApprovals }
+        let approvals = visibleApprovals(snapshot.pendingApprovals)
+        if openApprovals != approvals { openApprovals = approvals }
         // Only re-run the O(transcript) tool-summary pass when the events just applied could actually
         // have changed a tool group (a tool started/finished, a note/file/approval landed, …). A refresh
         // that added only prose/thinking deltas — most of a streaming turn — leaves the groups untouched,
@@ -8465,7 +8519,7 @@ public final class AppStore: ConflictArbiter {
                 ? []
                 : Set(TranscriptProjection.summarizableUnits(events).map(\.signature))
             openSession = snapshot.session
-            openApprovals = snapshot.pendingApprovals
+            openApprovals = visibleApprovals(snapshot.pendingApprovals)
             // History is never AFM-summarized, so give its eligible families their final
             // heuristic line up front — otherwise the view's loading placeholder would spin
             // forever waiting on an AI line that's never generated.
@@ -8589,7 +8643,7 @@ public final class AppStore: ConflictArbiter {
                 let known = Set(openTranscript.map(\.seq))
                 let merged = openTranscript + snap.recentEvents.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
-                openApprovals = snap.pendingApprovals
+                openApprovals = visibleApprovals(snap.pendingApprovals)
                 // Seed the owner's already-computed Bash summary lines (mesh session sync) so a
                 // card collapsed on the owner reads the same here, not a spinning placeholder.
                 applyRemoteToolSummaries(snap.toolSummaries, for: sessionID)
@@ -8602,8 +8656,12 @@ public final class AppStore: ConflictArbiter {
                 let merged = openTranscript + batch.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
             case .approvalRequested(let req):
-                if !openApprovals.contains(where: { $0.id == req.id }) { openApprovals.append(req) }
+                if !answeredApprovalIDs.contains(req.id),
+                   !openApprovals.contains(where: { $0.id == req.id }) {
+                    openApprovals.append(req)
+                }
             case .approvalResolved(let res):
+                answeredApprovalIDs.remove(res.id)
                 openApprovals.removeAll { $0.id == res.id }
             case .toolSummaries(let lines):
                 // Live update as the owner (re)computes a line for this session.
@@ -12649,8 +12707,8 @@ extension AppStore: SyncHostBridge {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
         // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
         if let hostID = openHostID {
+            markApprovalAnswered(id)
             await peerClient?.respondRemoteApproval(id, decision, on: hostID)
-            openApprovals.removeAll { $0.id == id }
             return
         }
         // Route by finding the controller whose pending set holds this approval. If none
@@ -12658,7 +12716,15 @@ extension AppStore: SyncHostBridge {
         for (_, controller) in controllers {
             let pending = await controller.snapshot.pendingApprovals
             if pending.contains(where: { $0.id == id }) {
-                try await controller.respondToApproval(id, decision, by: responder)
+                // Retire the card here too (the operator-assist popup answers through this
+                // entry): the request stays pending on the controller for the length of the
+                // resolution's round-trip back through the run stream.
+                markApprovalAnswered(id)
+                do { try await controller.respondToApproval(id, decision, by: responder) }
+                catch {
+                    await unmarkApprovalAnswered(id, controller)
+                    throw error
+                }
                 return
             }
         }

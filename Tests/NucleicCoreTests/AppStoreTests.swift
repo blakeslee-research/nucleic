@@ -255,6 +255,71 @@ struct AppStoreTests {
         })
     }
 
+    /// Answering retires the card on the click, not on the round-trip. The request stays in the
+    /// controller's pending set until the blocked tool handler's `approvalResolved` travels all the
+    /// way back (backend → run stream → ingest → projector → main actor), so a snapshot-driven
+    /// refresh landing in that window must not keep — or put back — a card the user already
+    /// answered. That resurrection is what made Allow look dead until the user switched chats and
+    /// returned, which is exactly the reload this test performs mid-flight.
+    @Test func answeredApprovalRetiresBeforeItsResolutionLands() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: now)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        // Held between the decision reaching the backend and its `approvalResolved` being emitted —
+        // the in-flight window the UI has to cover on its own.
+        let resolution = TestGate()
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir, now: now
+        ) { session in
+            ScriptedBackend { e, approvals in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-approval-lag", model: "m",
+                    cwd: session.worktreePath ?? "/tmp", toolNames: ["Write"])))
+                let req = ApprovalRequest(
+                    id: .generate(), sessionID: e.sessionID, toolCallID: "t1", toolName: "Write",
+                    input: .object(["path": .string("a.txt")]), title: "Write a.txt", risk: .write,
+                    createdAt: now())
+                e.emit(.approvalRequested(req))
+                let resolved = await approvals.waitForDecision(req)
+                await resolution.wait()
+                e.emit(.approvalResolved(resolved))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "approve me", prompt: "go")
+        store.openSessionID = sessionID
+
+        await waitFor { !store.openApprovals.isEmpty }
+        let approvalID = try #require(store.openApprovals.first?.id)
+        await store.respondToOpenApproval(approvalID, .allow())
+
+        // The bar is gone the moment the answer is handed off — the resolution is still gated.
+        #expect(store.openApprovals.isEmpty)
+        #expect(await store.liveSnapshot(sessionID)?.pendingApprovals.count == 1)
+
+        // Switching away and back reloads `openApprovals` straight from the controller snapshot,
+        // which still lists the answered request. It must not come back.
+        store.openSessionID = nil
+        store.openSessionID = sessionID
+        await waitFor { store.openSession != nil }
+        #expect(store.openApprovals.isEmpty)
+
+        // Once the real resolution lands, the controller agrees and the run finishes.
+        await resolution.open()
+        await waitForAsync { await store.liveSnapshot(sessionID)?.pendingApprovals.isEmpty == true }
+        #expect(store.openApprovals.isEmpty)
+    }
+
     @Test func createSessionRunsAndSummarizes() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
