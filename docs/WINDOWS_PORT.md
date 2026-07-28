@@ -853,6 +853,42 @@ straight back to the hosted runner — the escape hatch when the box is down.
   `.build/` each run. Setting `clean: false` on the on-prem legs buys a large speedup at
   the cost of stale-artifact risk — worth it only once the leg is otherwise stable.
 
+### 14.2 SQLite on Windows, and building locally
+
+Windows has no system SQLite. GRDB's `GRDBSQLite` is a `.systemLibrary` whose only declared
+provider is `apt(["libsqlite3-dev"])`, and a systemLibrary resolves through C header and
+library **search paths**, not the SwiftPM module graph — so no change to `Package.swift` can
+satisfy it, and `NucleicCore` cannot build until SQLite exists on disk and is discoverable.
+
+`windows/build.ps1` does that: it installs `sqlite3` once via vcpkg (cloning vcpkg into
+`%LOCALAPPDATA%` if the machine has none) and runs the requested leg.
+
+```powershell
+./windows/build.ps1 -Target protocol -Test    # the required leg
+./windows/build.ps1 -Target core              # the M0 gap probe (expected to fail)
+./windows/build.ps1 -Target broker            # C# contract tests, no Swift
+./windows/build.ps1 -Target core -Persist     # + make plain `swift build` work forever
+```
+
+Two mechanisms, and the choice between them is not stylistic:
+
+- **`CPATH` for headers.** clang *appends* it to the header search path and still
+  auto-detects the MSVC and Windows SDK headers. `-Persist` writes it to your user
+  environment, after which a bare `swift build --target NucleicCore` resolves `sqlite3.h`
+  with no flags, from any shell or editor. Do **not** use `%INCLUDE%` for this: clang stops
+  auto-detecting the whole platform header set as soon as `%INCLUDE%` names one existing
+  directory (`clang/lib/Driver/ToolChains/MSVC.cpp`, `if (Found) return;`).
+- **`-Xlinker -LIBPATH:` for `sqlite3.lib`,** passed per invocation. `%LIB%` carries the
+  *same* trap in the other direction — clang omits its own `-libpath:` for the VC, UCRT and
+  Windows SDK directories the moment `%LIB%` is set (same file, `if (!GetEnv("LIB") || ...)`),
+  so a `%LIB%` holding only SQLite silently strips the entire platform link path. Only
+  linking needs it (tests and executables); a library build resolves purely through `CPATH`.
+
+The `-static-md` triplet is deliberate: SQLite links statically against the *dynamic* CRT,
+which is what the Swift toolchain uses, so the CRT agrees and no `sqlite3.dll` has to be
+staged beside every test binary. CI does the same thing with explicit flags rather than
+`CPATH`, so hosted runners stay hermetic (`.github/workflows/windows.yml`).
+
 ---
 
 ## 15. Risks & mitigations

@@ -290,7 +290,12 @@ let packageDependencies: [Package.Dependency] = [
         // upgrade, RFC 6455 client framing). Darwin/iOS keep URLSessionWebSocketTask; these
         // products are linked into NucleicProtocol on Linux only. Both packages are already in
         // the graph transitively (containerization → grpc-swift), so this adds no resolution.
-        .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
+        // Floor is 2.101.3 for WINDOWS, not for any API we call: NIOPosix didn't compile on
+        // Windows before it (apple/swift-nio#3433). 2.101.2 fails three ways — `HANDLE` is an
+        // opaque pointer whose `Sendable` conformance is unavailable, so `ThreadOpsWindows`
+        // and `NIOThread.handle` are both rejected, and `CInt(IPPROTO_UDP)` doesn't compile
+        // now that WinSDK imports IPPROTO as an enum (2.101.3 uses `.rawValue`).
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.101.3"),
         .package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.27.0"),
         // The host-side MDM plane (docs/MACOS_VM_MDM.md): a local CA that issues the guest's
         // enrollment identity + the server's TLS cert, and the SCEP/CMS ASN.1 the enrollment
