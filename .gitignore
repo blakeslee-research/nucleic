@@ -38,6 +38,10 @@ signing/*.provisionprofile
 windows/**/obj/
 windows/**/bin/
 
+# Run logs from the spike/provisioning scripts (e.g. spike-linux-base.log) — transcripts of a
+# local run, never a deliverable. No .log file in the tree is tracked.
+*.log
+
 # Linux verification scratch (docs/WINDOWS_PORT.md "Execution status" environment notes):
 # a user-space Swift toolchain + SwiftPM scratch + shim libs staged in-worktree because the
 # agent sandbox has no root and the mount can't host GNU tar's delayed symlinks. Never tracked.
