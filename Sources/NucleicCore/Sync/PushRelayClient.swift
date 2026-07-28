@@ -1,9 +1,6 @@
 import Foundation
 import NucleicProtocol
 
-#if canImport(Security)
-import Security
-#endif
 #if canImport(os)
 import os
 #endif
@@ -77,16 +74,8 @@ struct RelayHostCredential: Sendable {
 enum RelayCredentialStore {
     private static let account = "com.nucleic.host.relay-credential"
 
-    #if canImport(Security)
-    private static var identity: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-        ]
-    }
-
     static func load() -> RelayHostCredential? {
-        guard let data = KeychainOwnedAccess.copyData(identity),
+        guard let data = SecretStores.default.get(service: nil, account: account),
               let joined = String(data: data, encoding: .utf8),
               let dot = joined.firstIndex(of: ".")
         else { return nil }
@@ -95,24 +84,8 @@ enum RelayCredentialStore {
     }
 
     static func save(_ credential: RelayHostCredential) {
-        var base = identity
-        base[kSecValueData as String] = Data(credential.bearer.utf8)
-        KeychainOwnedAccess.set(base)
+        SecretStores.default.set(service: nil, account: account, data: Data(credential.bearer.utf8))
     }
-    #else
-    static func load() -> RelayHostCredential? {
-        guard let data = LinuxSecretStore.read(account: account),
-              let joined = String(data: data, encoding: .utf8),
-              let dot = joined.firstIndex(of: ".")
-        else { return nil }
-        return RelayHostCredential(
-            hostID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
-    }
-
-    static func save(_ credential: RelayHostCredential) {
-        LinuxSecretStore.write(account: account, data: Data(credential.bearer.utf8))
-    }
-    #endif
 }
 
 /// Best-effort relay HTTP client. Failures are swallowed (the phone still works fully on

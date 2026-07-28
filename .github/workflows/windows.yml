@@ -1,0 +1,139 @@
+name: Windows
+
+# The Windows-port CI (docs/WINDOWS_PORT.md §13 M0, §14). Three legs:
+#
+#   protocol (REQUIRED)  — Swift toolchain pinned by windows/props/swift-version.txt on
+#     hosted x64 (windows-2025) + ARM64 (windows-11-arm): build NucleicProtocol and run
+#     NucleicProtocolTests. Runs with NUCLEIC_WINDOWS_PROTOCOL_ONLY=1 so `swift test`
+#     builds only the wire layer — NucleicCore's Windows shims land with §12 items 7–9.
+#
+#   core (EXPERIMENTAL, continue-on-error) — the same toolchain WITHOUT the flag, driving
+#     the full Windows manifest (NucleicCore + NucleicCarbonTests + nucleic-hostd +
+#     NucleicProtocolC). Expected to fail until the shims land; its log IS the M0
+#     "corelibs/toolchain gap list". Flips to required at M2.
+#
+#   broker (REQUIRED) — the C# nucleic-brokerd contract tests against FakeWslc
+#     (windows/Nucleic.sln, no wslc NuGet — that path needs -p:UseWslc=true and the M1
+#     spike hardware).
+#
+# The container e2e suite (M2) needs nested virtualization → the self-hosted runner (D11),
+# added later behind a runs-on label; hosted runners cover everything above.
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - Package.swift
+      - Package.resolved
+      - Sources/**
+      - Tests/**
+      - windows/**
+      - ios/NucleicRemote/NucleicRemote/Views/Transcript/**
+      - .github/workflows/windows.yml
+  pull_request:
+    paths:
+      - Package.swift
+      - Package.resolved
+      - Sources/**
+      - Tests/**
+      - windows/**
+      - ios/NucleicRemote/NucleicRemote/Views/Transcript/**
+      - .github/workflows/windows.yml
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift-version:
+    name: Resolve pinned Swift
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
+      branch: ${{ steps.pin.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: windows/props/swift-version.txt
+          sparse-checkout-cone-mode: false
+      - id: pin
+        run: |
+          # windows/props/swift-version.txt holds e.g. "swift-6.2.1-RELEASE";
+          # gha-setup-swift wants tag=swift-6.2.1-RELEASE branch=swift-6.2.1-release.
+          TAG="$(tr -d '[:space:]' < windows/props/swift-version.txt)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "branch=$(echo "$TAG" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+  protocol:
+    name: Protocol tests (${{ matrix.arch }})
+    needs: swift-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Narrow the manifest to the wire layer (see Package.swift): `swift test` builds every
+      # declared target, and NucleicCore doesn't compile on Windows yet.
+      NUCLEIC_WINDOWS_PROTOCOL_ONLY: "1"
+    steps:
+      - name: Git line-ending + longpath config
+        # Agents run in Linux containers — the repo must stay LF (docs/WINDOWS_PORT.md §4.4);
+        # and SwiftPM checkouts nest deep enough to hit MAX_PATH without longpaths.
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - uses: compnerd/gha-setup-swift@v3
+        with:
+          tag: ${{ needs.swift-version.outputs.tag }}
+          branch: ${{ needs.swift-version.outputs.branch }}
+      - name: Build NucleicProtocol
+        run: swift build --target NucleicProtocol
+      - name: Run NucleicProtocolTests
+        run: swift test --filter NucleicProtocolTests
+
+  core:
+    name: Full core (experimental, ${{ matrix.arch }})
+    needs: swift-version
+    # The M0 gap list: allowed to fail until §12 items 7–9 land, then flips to required (M2).
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Git line-ending + longpath config
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - uses: compnerd/gha-setup-swift@v3
+        with:
+          tag: ${{ needs.swift-version.outputs.tag }}
+          branch: ${{ needs.swift-version.outputs.branch }}
+      - name: Build NucleicCore (gap probe)
+        run: swift build --target NucleicCore
+      - name: Run NucleicCarbonTests
+        run: swift test --filter NucleicCarbonTests
+
+  broker:
+    name: Broker contract tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+      - name: Test windows/Nucleic.sln
+        run: dotnet test windows/Nucleic.sln --nologo

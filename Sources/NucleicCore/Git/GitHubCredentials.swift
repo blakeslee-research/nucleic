@@ -1,9 +1,5 @@
 import Foundation
 
-#if canImport(Security)
-import Security
-#endif
-
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)
 import os
@@ -169,43 +165,22 @@ public enum GitHubCredentialStore {
     public static func saveManagedPrivateKey(_ value: String) { write(managedKeyAccount, value) }
     public static func deleteManagedPrivateKey() { delete(managedKeyAccount) }
 
-    // MARK: Keychain primitives (0600-file secret store on Linux)
-
-    #if canImport(Security)
-    private static func identity(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
-    }
+    // MARK: Secret-store primitives (Keychain on macOS, 0600 files on Linux — `SecretStores`)
 
     private static func readString(_ account: String) -> String? {
-        guard let data = KeychainOwnedAccess.copyData(identity(account)) else { return nil }
+        guard let data = SecretStores.default.get(service: nil, account: account) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
     private static func write(_ account: String, _ value: String) {
         // Silent read-back for Nucleic (which reads the managed Git key host-side when it provisions
         // a (control) container), gated against every other process. See `KeychainOwnedAccess`.
-        var add = identity(account)
-        add[kSecValueData as String] = Data(value.utf8)
-        KeychainOwnedAccess.set(add, label: "Nucleic Git credential")
+        SecretStores.default.set(service: nil, account: account, data: Data(value.utf8))
     }
 
     private static func delete(_ account: String) {
-        KeychainOwnedAccess.remove(identity(account))
+        SecretStores.default.remove(service: nil, account: account)
     }
-    #else
-    private static func readString(_ account: String) -> String? {
-        guard let data = LinuxSecretStore.read(account: account) else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    private static func write(_ account: String, _ value: String) {
-        LinuxSecretStore.write(account: account, data: Data(value.utf8))
-    }
-
-    private static func delete(_ account: String) {
-        LinuxSecretStore.remove(account: account)
-    }
-    #endif
 }
 
 /// A Nucleic-owned SSH key (`.managed` mode): Nucleic mints an ed25519 keypair with `ssh-keygen`,

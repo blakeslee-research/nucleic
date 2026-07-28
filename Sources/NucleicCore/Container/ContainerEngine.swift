@@ -993,3 +993,8 @@ public actor ContainerEngine {
             sample: sample)
     }
 }
+
+/// The Apple-containerization engine IS the macOS `SandboxEngine` (docs/WINDOWS_PORT.md §3.1):
+/// every requirement is an existing method above (or in the Rootfs extension) with its
+/// signature lifted verbatim into the protocol, so the conformance is empty by construction.
+extension ContainerEngine: SandboxEngine {}

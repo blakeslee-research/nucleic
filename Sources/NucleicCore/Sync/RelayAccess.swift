@@ -1,9 +1,6 @@
 import Foundation
 import NucleicProtocol
 
-#if canImport(Security)
-import Security
-#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -219,16 +216,8 @@ struct RelayRoomCredential: Sendable {
 enum RelayRoomCredentialStore {
     private static let account = "com.nucleic.host.relay-room-credential"
 
-    #if canImport(Security)
-    private static var identity: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-        ]
-    }
-
     static func load() -> RelayRoomCredential? {
-        guard let data = KeychainOwnedAccess.copyData(identity),
+        guard let data = SecretStores.default.get(service: nil, account: account),
               let joined = String(data: data, encoding: .utf8),
               let dot = joined.firstIndex(of: ".")
         else { return nil }
@@ -237,34 +226,12 @@ enum RelayRoomCredentialStore {
     }
 
     static func save(_ credential: RelayRoomCredential) {
-        var base = identity
-        base[kSecValueData as String] = Data(credential.bearer.utf8)
-        KeychainOwnedAccess.set(base)
+        SecretStores.default.set(service: nil, account: account, data: Data(credential.bearer.utf8))
     }
 
     static func clear() {
-        KeychainOwnedAccess.remove(identity)
+        SecretStores.default.remove(service: nil, account: account)
     }
-    #else
-    // Linux (runner): the room credential lives in the 0600-file secret store (CLOUD_RUNTIME
-    // §3.1's Keychain seam), checkpointed with the rest of the runner's state.
-    static func load() -> RelayRoomCredential? {
-        guard let data = LinuxSecretStore.read(account: account),
-              let joined = String(data: data, encoding: .utf8),
-              let dot = joined.firstIndex(of: ".")
-        else { return nil }
-        return RelayRoomCredential(
-            hostID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
-    }
-
-    static func save(_ credential: RelayRoomCredential) {
-        LinuxSecretStore.write(account: account, data: Data(credential.bearer.utf8))
-    }
-
-    static func clear() {
-        LinuxSecretStore.remove(account: account)
-    }
-    #endif
 }
 
 // base64url helpers matching the Worker's `b64urlEncode`/`b64Decode` (no padding).

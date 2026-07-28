@@ -2,7 +2,10 @@ import Foundation
 
 // Network.framework carries the TCP listener on Darwin; on Linux the TCP path is a BSD-socket
 // mirror of the AF_UNIX path below (CLOUD_RUNTIME §3.1's approval-server seam) — same accept
-// source, same `ByteConn` pipeline, so the HTTP/JSON-RPC dispatch is byte-identical.
+// source, same `ByteConn` pipeline, so the HTTP/JSON-RPC dispatch is byte-identical. On
+// Windows the TCP path rides SwiftNIO instead (docs/WINDOWS_PORT.md §4.3 — Winsock SOCKETs
+// aren't POSIX fds, so the BSD mirror can't serve there), and the AF_UNIX transport doesn't
+// exist at all: the control plane is gateway TCP end-to-end (§5).
 #if canImport(Network)
 import Network
 #endif
@@ -10,6 +13,10 @@ import Network
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#endif
+#if os(Windows)
+import NIOCore
+import NIOPosix
 #endif
 
 // The libc socket surface differs in spelling across platforms; alias the few call sites the
@@ -884,6 +891,10 @@ public actor MCPApprovalServer {
 
     #if canImport(Network)
     private var listener: NWListener?
+    #elseif os(Windows)
+    /// The live NIO server channel (the Windows mirror of `listener` — docs/WINDOWS_PORT.md
+    /// §4.3). Bound only to the WSL-facing interface, never 0.0.0.0 (§5).
+    private var nioServerChannel: Channel?
     #else
     /// The listening TCP socket fd + its accept source (the Linux BSD-socket mirror of
     /// `listener`; same shape as the AF_UNIX pair below).
@@ -963,7 +974,9 @@ public actor MCPApprovalServer {
     /// The bound unix-socket path when started via ``start(unixSocketPath:)`` (nil for a TCP
     /// bind). Recorded so ``stop()`` can unlink the socket file it created.
     public private(set) var boundUnixSocketPath: String?
+    #if !os(Windows)
     /// The listening AF_UNIX socket fd + its accept source, for the unix-socket transport.
+    /// (No unix-socket transport on Windows — the control plane is gateway TCP, §5.)
     private var unixListenFD: Int32?
     private var unixAcceptSource: DispatchSourceRead?
     /// `(dev, ino)` of the bound unix socket node, captured at bind time. Compared against the live
@@ -971,6 +984,7 @@ public actor MCPApprovalServer {
     /// reaper, a container teardown) or replaced by a different inode — the desync that used to
     /// permanently brick a shared control server. Nil when no unix socket is bound.
     private var boundUnixSocketInode: (dev: dev_t, ino: ino_t)?
+    #endif
 
     /// `sseKeepaliveInterval` defaults to the production cadence; a test passes a short value to see
     /// several keepalive frames within its window (see ``sseKeepaliveInterval``).
@@ -1004,6 +1018,20 @@ public actor MCPApprovalServer {
         tcpStartTask = task
         defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
         return try await task.value
+        #elseif os(Windows)
+        // Windows (docs/WINDOWS_PORT.md §4.3): same self-heal contract over a NIO listener.
+        // A set channel is live only while `isActive`; a channel that died post-bind (network
+        // stack reset) rebinds here instead of publishing its stale port.
+        if let existing = nioServerChannel {
+            let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
+            if existing.isActive, port != 0, servesHost { return port }
+            invalidateNIOListener(existing)  // dead or too-narrow bind — rebind below
+        }
+        if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
+        let task = Task { [self] in try await performNIOBind(host: host) }
+        tcpStartTask = task
+        defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
+        return try await task.value
         #else
         // Linux (runner): same self-heal contract over a BSD listener — the fd is only ever
         // closed by stop()/teardownTCPListener(), so a set fd is live; rebind when the cached
@@ -1034,6 +1062,50 @@ public actor MCPApprovalServer {
         port = 0
         boundTCPHost = nil
         dead.cancel()
+    }
+    #elseif os(Windows)
+    /// Windows counterpart of `invalidateTCPListener`: close the dead/too-narrow NIO server
+    /// channel and clear the cached bind so the next ``start(host:)`` rebinds. Identity-checked
+    /// like the Darwin path so a replaced listener can't clobber its successor.
+    private func invalidateNIOListener(_ dead: Channel) {
+        guard nioServerChannel === dead else { return }
+        nioServerChannel = nil
+        port = 0
+        boundTCPHost = nil
+        dead.close(promise: nil)
+    }
+
+    /// One shared event-loop group for the approval servers' listeners + connections; sized
+    /// small — the control plane is a handful of long-lived connections per container.
+    private static let nioGroup = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+
+    /// NIO TCP bind (the Windows mirror of `bind(host:)`/`performTCPBind(host:)`): every
+    /// accepted child channel becomes an ``NIOByteConn`` driving the same transport-agnostic
+    /// `adopt` → `serve` HTTP/JSON-RPC pipeline. Publishes `nioServerChannel`/`port`/
+    /// `boundTCPHost` only after the bind resolves, so no caller observes a half-bound state.
+    private func performNIOBind(host: String) async throws -> UInt16 {
+        let bootstrap = ServerBootstrap(group: Self.nioGroup)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel in
+                let conn = NIOByteConn(channel: channel)
+                return channel.pipeline.addHandler(NIOByteConnHandler(conn: conn)).map {
+                    [weak self] in
+                    guard let self else {
+                        channel.close(promise: nil)
+                        return
+                    }
+                    Task { await self.adopt(conn) }
+                }
+            }
+        let channel = try await bootstrap.bind(host: host, port: 0).get()
+        guard let boundPort = channel.localAddress?.port, boundPort > 0 else {
+            channel.close(promise: nil)
+            throw UnixSocketError("NIO bind(\(host):0) resolved with no local port")
+        }
+        nioServerChannel = channel
+        port = UInt16(boundPort)
+        boundTCPHost = host
+        return UInt16(boundPort)
     }
     #else
     /// Linux counterpart of `invalidateTCPListener`: cancel the accept source (its cancel handler
@@ -1129,6 +1201,11 @@ public actor MCPApprovalServer {
     /// crash) is removed first, since `bind` fails if the path already exists. Returns the bound path.
     @discardableResult
     public func start(unixSocketPath path: String) async throws -> String {
+        #if os(Windows)
+        // No vsock-relayed unix socket on Windows — the control plane is gateway TCP
+        // (docs/WINDOWS_PORT.md §5); backends take the `start(host:)` path there.
+        throw UnixSocketError("the unix-socket control transport does not exist on Windows")
+        #else
         // Self-heal (the core fix). A control container's approval server is long-lived and shared by
         // every session in the box, reached through this ONE socket; a single desync used to brick the
         // whole container — every new session's `claude` failing MCP init ("Available MCP tools: none")
@@ -1147,8 +1224,10 @@ public actor MCPApprovalServer {
         }
         try performUnixBind(path: path)
         return path
+        #endif
     }
 
+    #if !os(Windows)
     /// Bind + listen a fresh AF_UNIX socket at `path` and wire its accept source, publishing
     /// `unixListenFD` / `unixAcceptSource` / `boundUnixSocketPath` / `boundUnixSocketInode`. The
     /// single bind site for both the first `start(unixSocketPath:)` and every self-heal rebind, so
@@ -1235,6 +1314,12 @@ public actor MCPApprovalServer {
     public func isUnixSocketListening(atPath path: String) -> Bool {
         boundUnixSocketPath == path && unixListenerIsHealthy(path: path)
     }
+    #else
+    /// Windows: no unix-socket transport exists, so nothing is ever listening at a path.
+    public func isUnixSocketListening(atPath path: String) -> Bool { false }
+    #endif
+
+    #if !os(Windows)
 
     /// Whether the current unix listener is still usable for `path`: we hold the listening fd AND the
     /// file at `path` is still the very socket node we bound (not unlinked, not replaced). The fd
@@ -1266,6 +1351,7 @@ public actor MCPApprovalServer {
         guard stat(path, &st) == 0 else { return nil }
         return (st.st_dev, st.st_ino)
     }
+    #endif
 
     #if canImport(Network)
     /// Bind a TCP listener and resume once it is `.ready` (or throw on failure). The connection-
@@ -1344,16 +1430,21 @@ public actor MCPApprovalServer {
         #if canImport(Network)
         listener?.cancel()
         listener = nil
+        #elseif os(Windows)
+        nioServerChannel?.close(promise: nil)
+        nioServerChannel = nil
         #else
         tcpAcceptSource?.cancel()  // its cancel handler closes the listening fd
         tcpAcceptSource = nil
         tcpListenFD = nil
         #endif
         boundTCPHost = nil
+        #if !os(Windows)
         unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
         unixAcceptSource = nil
         unixListenFD = nil
         boundUnixSocketInode = nil
+        #endif
         if let path = boundUnixSocketPath {
             try? FileManager.default.removeItem(atPath: path)
             boundUnixSocketPath = nil
@@ -3789,6 +3880,7 @@ private final class NWByteConn: ByteConn, @unchecked Sendable {
 /// a global-queue thread forever on — and stealing bytes from — an unrelated stream. Those zombie
 /// threads/reads accumulated until every container session's stdio stalled at once (the "produced
 /// no output within 60s / stdio transport stalled" lockup).
+#if !os(Windows)
 private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
@@ -3885,8 +3977,119 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
         shutdown(fd, Int32(SHUT_RDWR))  // Glibc spells the constant as Int; Int32 on both platforms
     }
 }
+#endif
 
-/// Failure binding/listening the control-plane unix socket.
+#if os(Windows)
+/// ``ByteConn`` over an accepted NIO child channel (the Windows TCP transport —
+/// docs/WINDOWS_PORT.md §4.3). ``NIOByteConnHandler`` feeds inbound bytes from the event
+/// loop; `receive` drains the buffer or parks exactly one waiter; channel-inactive is EOF.
+/// The serve loop issues one receive at a time, so a single waiter slot suffices.
+private final class NIOByteConn: ByteConn, @unchecked Sendable {
+    private let channel: Channel
+    private let lock = NSLock()
+    private var buffered = Data()
+    private var eof = false
+    private var pendingError: Error?
+    private var waiter: CheckedContinuation<Data?, Error>?
+
+    init(channel: Channel) {
+        self.channel = channel
+    }
+
+    func receive(maxLength: Int) async throws -> Data? {
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if !buffered.isEmpty {
+                let chunk = Data(buffered.prefix(maxLength))
+                buffered.removeFirst(chunk.count)
+                lock.unlock()
+                cont.resume(returning: chunk)
+            } else if let error = pendingError {
+                pendingError = nil
+                lock.unlock()
+                cont.resume(throwing: error)
+            } else if eof {
+                lock.unlock()
+                cont.resume(returning: nil)
+            } else {
+                waiter = cont
+                lock.unlock()
+            }
+        }
+    }
+
+    func send(_ data: Data) async throws {
+        var buffer = channel.allocator.buffer(capacity: data.count)
+        buffer.writeBytes(data)
+        try await channel.writeAndFlush(buffer).get()
+    }
+
+    func close() {
+        channel.close(promise: nil)
+    }
+
+    // Fed by the handler on the channel's event loop.
+
+    func push(_ data: Data) {
+        lock.lock()
+        if let cont = waiter {
+            waiter = nil
+            lock.unlock()
+            cont.resume(returning: data)
+            return
+        }
+        buffered.append(data)
+        lock.unlock()
+    }
+
+    func pushEOF() {
+        lock.lock()
+        eof = true
+        let cont = waiter
+        waiter = nil
+        lock.unlock()
+        cont?.resume(returning: nil)
+    }
+
+    func pushError(_ error: Error) {
+        lock.lock()
+        let cont = waiter
+        waiter = nil
+        if cont == nil { pendingError = error }
+        lock.unlock()
+        cont?.resume(throwing: error)
+    }
+}
+
+/// Pipeline handler pairing one accepted channel with its ``NIOByteConn``.
+private final class NIOByteConnHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = ByteBuffer
+    private let conn: NIOByteConn
+
+    init(conn: NIOByteConn) {
+        self.conn = conn
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        var buffer = unwrapInboundIn(data)
+        if let bytes = buffer.readBytes(length: buffer.readableBytes) {
+            conn.push(Data(bytes))
+        }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        conn.pushEOF()
+        context.fireChannelInactive()
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        conn.pushError(error)
+        context.close(promise: nil)
+    }
+}
+#endif
+
+/// Failure binding/listening the control-plane socket (unix on Darwin/Linux, NIO TCP on Windows).
 private struct UnixSocketError: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }

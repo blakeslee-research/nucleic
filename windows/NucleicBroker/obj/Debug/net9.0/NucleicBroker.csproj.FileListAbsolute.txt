@@ -1,0 +1,15 @@
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/bin/Debug/net9.0/nucleic-brokerd
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/bin/Debug/net9.0/nucleic-brokerd.deps.json
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/bin/Debug/net9.0/nucleic-brokerd.runtimeconfig.json
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/bin/Debug/net9.0/nucleic-brokerd.dll
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/bin/Debug/net9.0/nucleic-brokerd.pdb
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/NucleicBroker.GeneratedMSBuildEditorConfig.editorconfig
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/NucleicBroker.AssemblyInfoInputs.cache
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/NucleicBroker.AssemblyInfo.cs
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/NucleicBroker.csproj.CoreCompileInputs.cache
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/NucleicBroker.sourcelink.json
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/nucleic-brokerd.dll
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/refint/nucleic-brokerd.dll
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/nucleic-brokerd.pdb
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/NucleicBroker.genruntimeconfig.cache
+/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-river-gecko-yexx/windows/NucleicBroker/obj/Debug/net9.0/ref/nucleic-brokerd.dll

@@ -1,0 +1,6 @@
+<Project>
+  <!-- Thin shim: MSBuild only auto-imports Directory.Build.props from ancestor directories,
+       and the repo layout (docs/WINDOWS_PORT.md §10) keeps the real shared properties in
+       props/Directory.Build.props. -->
+  <Import Project="$(MSBuildThisFileDirectory)props\Directory.Build.props" />
+</Project>

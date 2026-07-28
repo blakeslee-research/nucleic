@@ -64,6 +64,60 @@ let onLinux = true
 let onLinux = false
 #endif
 
+// The Windows port (docs/WINDOWS_PORT.md): the same headless shape as the Linux leg — a
+// `nucleic-hostd` host process owns NucleicCore while a WinUI 3 renderer speaks the sync
+// protocol over loopback — so `nonDarwin` gates everything the two non-Apple platforms share:
+// no SwiftUI app / spikes / Sparkle, and NucleicProtocol's swift-crypto + NIO legs. Windows
+// differs from Linux in one place: it COMPILES the container-policy layer
+// (`Container/ContainerManager.swift`, retargeted onto the `SandboxEngine` protocol) because
+// the wslc broker supplies a real sandbox mechanism there, where Linux keeps the
+// LinuxSupport.swift stub (the cloud container IS the sandbox).
+#if os(Windows)
+let onWindows = true
+#else
+let onWindows = false
+#endif
+let nonDarwin = onLinux || onWindows
+
+// M0 CI leg (docs/WINDOWS_PORT.md §13): `NUCLEIC_WINDOWS_PROTOCOL_ONLY=1` narrows the
+// Windows manifest to the wire layer — NucleicProtocol + its tests — because `swift test`
+// builds every declared target, and NucleicCore doesn't compile on Windows until the §12
+// item 7–9 shims land. The flag is manifest-eval-time env, like NUCLEIC_CHANNEL, and is set
+// only by .github/workflows/windows.yml's protocol job (the carbon job runs WITHOUT it, so
+// the full-core gap list stays visible in CI as the expected-failing leg).
+let windowsProtocolOnly =
+    onWindows && Context.environment["NUCLEIC_WINDOWS_PROTOCOL_ONLY"] == "1"
+
+// The iPhone app's transcript projection (pure Foundation + NucleicProtocol model
+// folding), compiled here as a host-testable library. The iOS app target compiles these
+// same sources directly via its file-system-synchronized group; this target exists so the
+// incremental projector's prefix-equivalence suite (a required safety net —
+// docs/TRANSCRIPT_INCREMENTAL_PROJECTION.md) runs under plain `swift test`, where the
+// Xcode project has no test target. `sources` is an explicit allowlist: the folder's
+// other files are SwiftUI views this library must not build. Declared out-of-line because
+// TWO platform-gated lists include it: the Darwin targets (host testing) and the Windows
+// targets — `NucleicProtocolC` compiles the same projection into the renderer DLL
+// (docs/WINDOWS_PORT.md §6).
+let projectionTarget: Target = .target(
+    name: "NucleicRemoteProjection",
+    dependencies: ["NucleicProtocol"],
+    path: "ios/NucleicRemote/NucleicRemote/Views/Transcript",
+    // The folder's other files are SwiftUI views compiled only by the Xcode iOS app
+    // target; excluding them keeps this host-testable library building just the two
+    // pure-projection sources and silences SwiftPM's "unhandled files" warning. Add
+    // any new sibling view here (or it re-triggers the warning).
+    exclude: [
+        "AskUserQuestionResultCard.swift",
+        "ExitPlanModeCard.swift",
+        "GitCommitCard.swift",
+        "HostCommandSummary.swift",
+        "HostExecCard.swift",
+        "MarkdownText.swift",
+        "SandboxToolDisplay.swift",
+        "ToolGroupRow.swift",
+    ],
+    sources: ["TranscriptProjection.swift", "IncrementalTranscriptProjection.swift"])
+
 // The macOS cockpit + its build plugin, the de-risking spikes, and the iOS projection library —
 // none of which compile (or make sense) on Linux. Declared out-of-line so the cross-platform
 // target list below stays readable.
@@ -149,55 +203,35 @@ let darwinOnlyTargets: [Target] = [
     // protocol exchange — used to validate the load-bearing assumptions (no-APNs drain, UAMDM,
     // SCEP interop) against one throwaway guest. Not shipped.
     .executableTarget(name: "mdm-spike", dependencies: ["NucleicMDM"]),
-    // The iPhone app's transcript projection (pure Foundation + NucleicProtocol model
-    // folding), compiled here as a host-testable library. The iOS app target compiles these
-    // same sources directly via its file-system-synchronized group; this target exists so the
-    // incremental projector's prefix-equivalence suite (a required safety net —
-    // docs/TRANSCRIPT_INCREMENTAL_PROJECTION.md) runs under plain `swift test`, where the
-    // Xcode project has no test target. `sources` is an explicit allowlist: the folder's
-    // other files are SwiftUI views this library must not build.
-    .target(
-        name: "NucleicRemoteProjection",
-        dependencies: ["NucleicProtocol"],
-        path: "ios/NucleicRemote/NucleicRemote/Views/Transcript",
-        // The folder's other files are SwiftUI views compiled only by the Xcode iOS app
-        // target; excluding them keeps this host-testable library building just the two
-        // pure-projection sources and silences SwiftPM's "unhandled files" warning. Add
-        // any new sibling view here (or it re-triggers the warning).
-        exclude: [
-            "AskUserQuestionResultCard.swift",
-            "ExitPlanModeCard.swift",
-            "GitCommitCard.swift",
-            "HostCommandSummary.swift",
-            "HostExecCard.swift",
-            "MarkdownText.swift",
-            "SandboxToolDisplay.swift",
-            "ToolGroupRow.swift",
-        ],
-        sources: ["TranscriptProjection.swift", "IncrementalTranscriptProjection.swift"]),
+    projectionTarget,
     .testTarget(
         name: "NucleicRemoteProjectionTests",
         dependencies: ["NucleicRemoteProjection", "NucleicProtocol"]),
 ]
 
-let package = Package(
-    name: "Nucleic",
-    // NucleicProtocol (the shared sync wire layer) must build for iOS too — that's what the
-    // NucleicRemote iPhone client links. The host-only targets (NucleicCore/App/spike) use
-    // macOS-only APIs and are simply never built for iOS.
-    //
-    // macOS floor is 27: the app depends on macOS 27-only features. (The container sandbox is also
-    // built directly on Apple's `containerization` framework, whose in-process vmnet networking
-    // requires macOS 26 + Apple silicon — comfortably below our 27 floor.) `containerization` is a
-    // dependency of NucleicCore ONLY (never of the iOS-linked NucleicProtocol), so the iOS build
-    // resolves the package graph but never compiles it.
-    //
-    // iOS floor is 18.1: TailscaleKit ships with an 18.1 minimum (its `state()` methods use
-    // the Failure-typed `any AsyncSequence` existential, an iOS 18 Swift-runtime feature), and
-    // SwiftPM has no per-target floors, so the iOS-linked targets rise with it. Every device
-    // that runs iOS 17 also runs 18.1, so this drops no hardware — only stale installs.
-    platforms: [.macOS("27.0"), .iOS("18.1")],
-    products: [
+// The Windows-only build surface (docs/WINDOWS_PORT.md §10): the headless hostd host and the
+// renderer's C-ABI protocol DLL. Declared only when evaluating on Windows, mirroring how
+// `darwinOnlyTargets` works, so Darwin/Linux resolution and builds are untouched.
+let windowsOnlyTargets: [Target] = [
+    .executableTarget(
+        name: "nucleic-hostd",
+        dependencies: ["NucleicCore"],
+        swiftSettings: [.define(channelDefine)]),
+    .target(
+        name: "NucleicProtocolC",
+        dependencies: ["NucleicProtocol", "NucleicRemoteProjection"],
+        // The C header consumed by the C# P/Invoke layer, not compiled by SwiftPM.
+        exclude: ["include"],
+        swiftSettings: [.define(channelDefine)]),
+    projectionTarget,
+]
+
+// The platform-gated list concatenations below are hoisted OUT of the `Package(...)` call:
+// inlined, they push the initializer expression past the manifest type-checker's budget
+// ("unable to type-check this expression in reasonable time" — hit first on the Linux
+// toolchain), so each list gets its own explicitly-typed `let` and the call site only
+// concatenates typed arrays.
+let coreProducts: [Product] = [
         .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
         // The Tailnet transport (embedded tsnet node + fd-backed FrameChannel). A separate
         // product because the iPhone client links it directly (NucleicCore is host-only).
@@ -216,7 +250,18 @@ let package = Package(
         // across simulated NATs (netns + nftables masquerade). NucleicProtocol-only, so it
         // builds everywhere the punch core does — including inside the sim's network namespaces.
         .executable(name: "nucleic-punch-harness", targets: ["nucleic-punch-harness"]),
-    ] + (onLinux ? [] : [
+]
+
+let windowsOnlyProducts: [Product] = [
+    // The Windows headless host (docs/WINDOWS_PORT.md §11): hostd owns AppStore + SyncHost;
+    // the WinUI 3 renderer is a client over loopback.
+    .executable(name: "nucleic-hostd", targets: ["nucleic-hostd"]),
+    // The renderer's protocol client (docs/WINDOWS_PORT.md §6): NucleicProtocol + the
+    // transcript projection behind a flat C ABI, P/Invoked by the WinUI app.
+    .library(name: "NucleicProtocolC", type: .dynamic, targets: ["NucleicProtocolC"]),
+]
+
+let darwinOnlyProducts: [Product] = [
         // Product (binary / process) name varies by channel — see `appProductName`.
         .executable(name: appProductName, targets: ["NucleicApp"]),
         .executable(name: "nucleic-power-helper", targets: ["NucleicPowerHelper"]),
@@ -229,8 +274,9 @@ let package = Package(
         .executable(name: "container-spike", targets: ["container-spike"]),
         .executable(name: "macvm-spike", targets: ["macvm-spike"]),
         .executable(name: "mdm-spike", targets: ["mdm-spike"]),
-    ]),
-    dependencies: [
+]
+
+let packageDependencies: [Package.Dependency] = [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
         // The Noise/CBOR crypto on Linux (docs/COVALENCE_RUNNER.md §9): swift-crypto is the
         // cross-platform CryptoKit — NucleicProtocol imports it only where CryptoKit is absent
@@ -263,7 +309,7 @@ let package = Package(
         // holds only within a minor version); to bump, re-vendor the new commit and re-apply the
         // patch. All framework calls are centralized in `ContainerEngine`/`MemoryBalloon`.
         .package(path: "third_party/containerization"),
-    ] + (onLinux ? [] : [
+    ] + (nonDarwin ? [] : [
         // Sparkle — in-app auto-update for the directly-distributed (non-App-Store) macOS
         // builds. macOS-only and used ONLY by the NucleicApp executable target, so the iOS
         // resolution of the package graph never compiles it. Updates are delivered as signed,
@@ -272,27 +318,48 @@ let package = Package(
         // the runner container, and leaving it declared makes `swift build --product nucleicd`
         // clone Sparkle's large repo during resolution for a target that can never use it.
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
-    ]),
-    targets: [
-        // Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
-        // protocol (ClientMsg/HostMsg), CBOR framing, and the Noise SecureChannel.
-        // No GRDB / Process / Network — compiles for macOS, iOS, and Linux alike
-        // (CryptoKit on Darwin, swift-crypto on Linux; see the swift-crypto dependency note).
-        .target(
+    ])
+
+// Pure, platform-agnostic: identifiers, the AgentEvent model, the sync wire
+// protocol (ClientMsg/HostMsg), CBOR framing, and the Noise SecureChannel.
+// No GRDB / Process / Network — compiles for macOS, iOS, Linux, and Windows alike
+// (CryptoKit on Darwin, swift-crypto elsewhere; see the swift-crypto dependency note).
+// Out-of-line because the `windowsProtocolOnly` M0 CI leg declares JUST this pair.
+let protocolTarget: Target = .target(
             name: "NucleicProtocol",
             dependencies: [
-                .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
-                // The Linux relay WebSocket (RelayTransport.swift's `#else` leg) — see the
-                // swift-nio dependency note above.
-                .product(name: "NIOCore", package: "swift-nio", condition: .when(platforms: [.linux])),
-                .product(name: "NIOPosix", package: "swift-nio", condition: .when(platforms: [.linux])),
-                .product(name: "NIOHTTP1", package: "swift-nio", condition: .when(platforms: [.linux])),
-                .product(name: "NIOWebSocket", package: "swift-nio", condition: .when(platforms: [.linux])),
+                .product(
+                    name: "Crypto", package: "swift-crypto",
+                    condition: .when(platforms: [.linux, .windows])),
+                // The non-Apple relay WebSocket (RelayTransport.swift's `#else` leg) — see the
+                // swift-nio dependency note above. Windows rides the same NIO leg as Linux
+                // (docs/WINDOWS_PORT.md §4.1).
+                .product(
+                    name: "NIOCore", package: "swift-nio",
+                    condition: .when(platforms: [.linux, .windows])),
+                .product(
+                    name: "NIOPosix", package: "swift-nio",
+                    condition: .when(platforms: [.linux, .windows])),
+                .product(
+                    name: "NIOHTTP1", package: "swift-nio",
+                    condition: .when(platforms: [.linux, .windows])),
+                .product(
+                    name: "NIOWebSocket", package: "swift-nio",
+                    condition: .when(platforms: [.linux, .windows])),
                 .product(
                     name: "NIOFoundationCompat", package: "swift-nio",
-                    condition: .when(platforms: [.linux])),
-                .product(name: "NIOSSL", package: "swift-nio-ssl", condition: .when(platforms: [.linux])),
-            ]),
+                    condition: .when(platforms: [.linux, .windows])),
+                .product(
+                    name: "NIOSSL", package: "swift-nio-ssl",
+                    condition: .when(platforms: [.linux, .windows])),
+            ])
+
+let protocolTestsTarget: Target = .testTarget(
+    name: "NucleicProtocolTests",
+    dependencies: ["NucleicProtocol"])
+
+let crossPlatformTargets: [Target] = [
+        protocolTarget,
         // The Tailnet sync transport (SYNC_PROTOCOL §3): an embedded tsnet node
         // (TailscaleKit) plus the fd-backed FrameChannel both sides speak over it. Compiles
         // for macOS (host listener) and iOS (phone dialer) alike; when the TailscaleKit
@@ -342,44 +409,29 @@ let package = Package(
                 .product(
                     name: "ContainerizationExtras", package: "containerization",
                     condition: .when(platforms: [.macOS])),
+                // The Windows control-plane TCP listener (MCPApprovalServer's NIO leg,
+                // docs/WINDOWS_PORT.md §4.3) — Winsock SOCKETs aren't POSIX fds, so the
+                // Linux BSD-socket mirror can't serve there. Already in the graph via
+                // NucleicProtocol's non-Apple legs; this just links it into NucleicCore.
+                .product(
+                    name: "NIOCore", package: "swift-nio",
+                    condition: .when(platforms: [.windows])),
+                .product(
+                    name: "NIOPosix", package: "swift-nio",
+                    condition: .when(platforms: [.windows])),
             ],
-            // Linux compiles NucleicCore without the Apple-framework surfaces: the
+            // Non-Darwin platforms compile NucleicCore without the Apple-framework surfaces: the
             // containerization sandbox engine + macOS-VM engine (stub actors in
             // LinuxSupport.swift keep the shared signatures compiling; the pure value/spec
             // files — MacVMSpec/MacVMSurface/MacVMPackage/CommandInterceptor — stay) and the
             // Network.framework LAN transport (a runner listens relay/tailnet-first;
-            // docs/COVALENCE_RUNNER.md §9).
-            exclude: onLinux
-                ? [
-                    "Container/ContainerEngine.swift",
-                    "Container/ContainerEngine+Rootfs.swift",
-                    "Container/OCIArtifact.swift",
-                    "Container/ContainerManager.swift",
-                    "Container/ContainerizedProcessHandle.swift",
-                    "Container/MemoryBalloon.swift",
-                    "MacVM/MacVMAgentClient.swift",
-                    "MacVM/MacVMEngine.swift",
-                    "MacVM/MacVMEngine+Base.swift",
-                    "MacVM/MacVMEngine+Computer.swift",
-                    "MacVM/MacVMEngine+ComputerAgent.swift",
-                    "MacVM/MacVMEngine+HostPaths.swift",
-                    "MacVM/MacVMEngine+InstallApps.swift",
-                    "MacVM/MacVMEngine+InstallPackages.swift",
-                    "MacVM/MacVMEngine+MDM.swift",
-                    "MacVM/MacVMEngine+LinuxArtifactCache.swift",
-                    "MacVM/MacVMEngine+LinuxBase.swift",
-                    "MacVM/MacVMEngine+LinuxConfig.swift",
-                    "MacVM/MacVMEngine+LinuxProvision.swift",
-                    "MacVM/MacVMEngine+Provision.swift",
-                    "MacVM/MacVMEngine+Provision27.swift",
-                    "MacVM/MacVMEngine+Reprovision.swift",
-                    "MacVM/MacVMEngine+ShellDrain.swift",
-                    "MacVM/MacVMExecChannel.swift",
-                    "MacVM/MacVMManager.swift",
-                    "Sync/LANTransport.swift", "Sync/LANBrowser.swift",
-                    "Sync/LANAddress.swift", "Sync/MeshPathMonitor.swift",
-                ]
-                : [],
+            // docs/COVALENCE_RUNNER.md §9). Linux additionally drops the container-policy layer
+            // (`Container/ContainerManager.swift` — the LinuxSupport.swift stub is the Linux
+            // story), which Windows KEEPS: there the manager compiles against the platform-
+            // neutral `SandboxEngine` protocol and the wslc broker supplies the mechanism
+            // (docs/WINDOWS_PORT.md §3.1). The `Windows/` shim directories are compiled only on
+            // Windows and excluded everywhere else.
+            exclude: computeNucleicCoreExcludes(),
             // The build channel reaches the container-naming code here: `ContainerManager` appends a
             // per-channel suffix (e.g. `-beta`, `-local`) to non-release container names so a beta /
             // local-dev build's containers don't collide with a release's on the shared on-disk
@@ -388,10 +440,7 @@ let package = Package(
         .executableTarget(name: "nucleicd", dependencies: ["NucleicCore"]),
         .executableTarget(name: "nucleic-smoke", dependencies: ["NucleicProtocol"]),
         .executableTarget(name: "nucleic-punch-harness", dependencies: ["NucleicProtocol"]),
-        .testTarget(
-            name: "NucleicProtocolTests",
-            dependencies: ["NucleicProtocol"]
-        ),
+        protocolTestsTarget,
         // The Carbon data layer's suites (docs/CARBON_SHARDING.md §16), split out of the
         // Darwin-only NucleicCoreTests because phase acceptance requires them green on macOS
         // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).
@@ -399,8 +448,85 @@ let package = Package(
             name: "NucleicCarbonTests",
             dependencies: ["NucleicCore"]
         ),
-    ] + (onLinux ? [] : darwinOnlyTargets)
-      + (tailscaleKitAvailable
-        ? [.binaryTarget(name: "TailscaleKit", path: "third_party/TailscaleKit/TailscaleKit.xcframework")]
-        : [])
+]
+
+let package = Package(
+    name: "Nucleic",
+    // NucleicProtocol (the shared sync wire layer) must build for iOS too — that's what the
+    // NucleicRemote iPhone client links. The host-only targets (NucleicCore/App/spike) use
+    // macOS-only APIs and are simply never built for iOS.
+    //
+    // macOS floor is 27: the app depends on macOS 27-only features. (The container sandbox is also
+    // built directly on Apple's `containerization` framework, whose in-process vmnet networking
+    // requires macOS 26 + Apple silicon — comfortably below our 27 floor.) `containerization` is a
+    // dependency of NucleicCore ONLY (never of the iOS-linked NucleicProtocol), so the iOS build
+    // resolves the package graph but never compiles it.
+    //
+    // iOS floor is 18.1: TailscaleKit ships with an 18.1 minimum (its `state()` methods use
+    // the Failure-typed `any AsyncSequence` existential, an iOS 18 Swift-runtime feature), and
+    // SwiftPM has no per-target floors, so the iOS-linked targets rise with it. Every device
+    // that runs iOS 17 also runs 18.1, so this drops no hardware — only stale installs.
+    platforms: [.macOS("27.0"), .iOS("18.1")],
+    products: windowsProtocolOnly
+        ? [.library(name: "NucleicProtocol", targets: ["NucleicProtocol"])]
+        : coreProducts
+            + (onWindows ? windowsOnlyProducts : [])
+            + (nonDarwin ? [] : darwinOnlyProducts),
+    dependencies: packageDependencies,
+    targets: windowsProtocolOnly
+        ? [protocolTarget, protocolTestsTarget]
+        : crossPlatformTargets
+            + (nonDarwin ? [] : darwinOnlyTargets)
+            + (onWindows ? windowsOnlyTargets : [])
+            + (tailscaleKitAvailable
+                ? [.binaryTarget(
+                    name: "TailscaleKit",
+                    path: "third_party/TailscaleKit/TailscaleKit.xcframework")]
+                : [])
 )
+
+// NucleicCore's per-platform `exclude` list (hoisted out of the target declaration for the
+// same type-checker reason as the products/targets lists above; a function declaration is
+// visible to the earlier `crossPlatformTargets` literal, and by the time that literal is
+// evaluated the `onLinux`/`onWindows` lets it reads are initialized).
+func computeNucleicCoreExcludes() -> [String] {
+    let appleOnlyEngineFiles = [
+        "Container/ContainerEngine.swift",
+        "Container/ContainerEngine+Rootfs.swift",
+        "Container/OCIArtifact.swift",
+        "Container/ContainerizedProcessHandle.swift",
+        "Container/MemoryBalloon.swift",
+        "MacVM/MacVMAgentClient.swift",
+        "MacVM/MacVMEngine.swift",
+        "MacVM/MacVMEngine+Base.swift",
+        "MacVM/MacVMEngine+Computer.swift",
+        "MacVM/MacVMEngine+ComputerAgent.swift",
+        "MacVM/MacVMEngine+ConsentGrant.swift",
+        "MacVM/MacVMEngine+HostPaths.swift",
+        "MacVM/MacVMEngine+InstallApps.swift",
+        "MacVM/MacVMEngine+InstallPackages.swift",
+        "MacVM/MacVMEngine+MDM.swift",
+        "MacVM/MacVMEngine+MDMDiagnostics.swift",
+        "MacVM/MacVMEngine+MDMPolicyPass.swift",
+        "MacVM/MacVMEngine+PolicyGrants.swift",
+        "MacVM/MacVMEngine+Readiness.swift",
+        "MacVM/MacVMEngine+LinuxArtifactCache.swift",
+        "MacVM/MacVMEngine+LinuxBase.swift",
+        "MacVM/MacVMEngine+LinuxConfig.swift",
+        "MacVM/MacVMEngine+LinuxProvision.swift",
+        "MacVM/MacVMEngine+Provision.swift",
+        "MacVM/MacVMEngine+Provision27.swift",
+        "MacVM/MacVMEngine+Reprovision.swift",
+        "MacVM/MacVMEngine+ShellDrain.swift",
+        "MacVM/MacVMExecChannel.swift",
+        "MacVM/MacVMManager.swift",
+        "Sync/LANTransport.swift", "Sync/LANBrowser.swift",
+        "Sync/LANAddress.swift", "Sync/MeshPathMonitor.swift",
+    ]
+    let windowsOnlyDirs = ["Windows", "Container/Windows"]
+    if onWindows { return appleOnlyEngineFiles }
+    if onLinux {
+        return appleOnlyEngineFiles + ["Container/ContainerManager.swift"] + windowsOnlyDirs
+    }
+    return windowsOnlyDirs
+}
