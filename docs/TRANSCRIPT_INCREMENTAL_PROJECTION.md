@@ -8,6 +8,12 @@ segment-aware fold. The equivalence safety net lives in
 projection sources host-side, since the Xcode project has no test target) — run with
 `swift test --filter NucleicRemoteProjectionTests`.
 
+The macOS twin (`Sources/NucleicCore/IncrementalTranscriptProjection.swift`) has since grown
+past this spec: a second lazily-primed consumer serving the store's summary pass
+(`summarizableUnits`), a pinned-watermark fast path, a cached tail partition, and per-scope
+child sealers that keep a long-running subagent from refolding its whole scope per tick — see
+that file's header (and `docs/MAIN_THREAD_PERFORMANCE_PLAN.md`, Item 4) for the invariants.
+
 Two implementation findings that refined the spec (see the code for detail):
 
 - **Lock `released` notes are NOT within-turn** — they land when the file lands in the parent,

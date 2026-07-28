@@ -111,15 +111,31 @@ import Testing
 
     // MARK: - The property
 
+    /// Elementwise equality for summarizable units (tuples, so no synthesized `==`).
+    static func unitsEqual(
+        _ a: [TranscriptProjection.SummarizableUnit], _ b: [TranscriptProjection.SummarizableUnit]
+    ) -> Bool {
+        guard a.count == b.count else { return false }
+        for (x, y) in zip(a, b) {
+            guard x.signature == y.signature, x.calls == y.calls,
+                  x.allFinished == y.allFinished else { return false }
+        }
+        return true
+    }
+
     /// Replays every prefix of `events` through one live projector instance and diffs it against
     /// the one-shot fold; optionally asserts the watermark actually advanced (so a projector that
-    /// degenerates to "never seal" — trivially equivalent — can't pass silently).
+    /// degenerates to "never seal" — trivially equivalent — can't pass silently). The units
+    /// consumer is asserted alongside on the same instance (the mixed display+summary case, the
+    /// two consumers sharing one seam) *and* on a dedicated units-only instance (the store's
+    /// summary-pass case, where the display fold is never requested).
     @discardableResult
     func assertEquivalent(
         _ events: [AgentEvent], worktreeRoot: String? = IncrementalTranscriptProjectionTests.root,
         expectSealing: Bool = true, sourceLocation: SourceLocation = #_sourceLocation
     ) -> IncrementalTranscriptProjection {
         let incremental = IncrementalTranscriptProjection()
+        let unitsOnly = IncrementalTranscriptProjection()
         for p in 0...events.count {
             let prefix = Array(events.prefix(p))
             let full = TranscriptProjection.items(prefix, worktreeRoot: worktreeRoot)
@@ -136,10 +152,25 @@ import Testing
                     sourceLocation: sourceLocation)
                 return incremental
             }
+            let fullUnits = TranscriptProjection.summarizableUnits(prefix)
+            if !Self.unitsEqual(incremental.summarizableUnits(events: prefix), fullUnits) {
+                Issue.record(
+                    "units (shared instance) diverged at prefix \(p)/\(events.count)",
+                    sourceLocation: sourceLocation)
+                return incremental
+            }
+            if !Self.unitsEqual(unitsOnly.summarizableUnits(events: prefix), fullUnits) {
+                Issue.record(
+                    "units (units-only instance) diverged at prefix \(p)/\(events.count)",
+                    sourceLocation: sourceLocation)
+                return incremental
+            }
         }
         if expectSealing {
             #expect(incremental.sealedEventCountForTesting > 0,
                     "watermark never advanced — no incremental win", sourceLocation: sourceLocation)
+            #expect(unitsOnly.sealedEventCountForTesting > 0,
+                    "units-only instance never sealed", sourceLocation: sourceLocation)
         }
         return incremental
     }
@@ -620,6 +651,186 @@ import Testing
         }
     }
 
+    /// The O(scope²) case the intra-scope sealing exists for: one `Task` runs for hundreds of
+    /// events with no result. The outer watermark must stay pinned before the spawn (the card's
+    /// children still grow) while (a) the scope's own projector seals most of the closed child
+    /// activity, and (b) the pinned fast path skips the full watermark rescan for almost every
+    /// child-only prefix.
+    @Test func longOpenSubagentRunSealsInsideScope() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "long fan-out")
+        s.textFinal("m0", "spawning")
+        s.textFinal("m1", "kicking off the agent")  // closes m0; m1 stays the open pin
+        s.toolStart("task1", "Task", .object(["prompt": .string("dig in")]))
+        s.toolComplete("task1", "Task", .object(["prompt": .string("dig in")]))
+        let spawnCount = s.events.count
+        for i in 0..<60 {
+            s.thinkingFinal("cth\(i)", "child step \(i)", parent: "task1")
+            s.toolStart("ct\(i)", "Bash", .object(["command": .string("step \(i)")]), parent: "task1")
+            s.toolComplete("ct\(i)", "Bash", .object(["command": .string("step \(i)")]), parent: "task1")
+            s.result("ct\(i)")
+            s.textFinal("cm\(i)", "child note \(i)", parent: "task1")
+        }
+        // Still no result for task1 — the run is live.
+        let projector = assertEquivalent(s.events, expectSealing: true)
+        #expect(projector.sealedEventCountForTesting < spawnCount,
+                "the outer seam must not pass an open Task's spawn")
+        let scopeSeals = projector.scopeSealedCountsForTesting()
+        let scopeEventCount = s.events.count - spawnCount
+        #expect((scopeSeals["task1"] ?? 0) > scopeEventCount / 2,
+                "the open scope's closed children should seal: \(scopeSeals)")
+        // ~5 events per prefix step × 2 reads (items + units) would be ~600 full scans without
+        // the pinned fast path; with it, full scans stop shortly after the spawn pins the seam.
+        #expect(projector.fullWatermarkScansForTesting < 60,
+                "pinned fast path should skip full rescans, ran \(projector.fullWatermarkScansForTesting)")
+    }
+
+    /// A fan-out where two Tasks return and a third keeps streaming: the closed siblings sit in
+    /// the unsealed tail (the open straggler pins the seam before the whole run of spawn cards),
+    /// so their scopes must fold through their own projectors rather than from scratch per read.
+    @Test func fanOutStragglerKeepsClosedSiblingsCheap() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "three ways")
+        s.textFinal("m0", "spawning three")
+        s.textFinal("m1", "here we go")
+        for t in ["A", "B", "C"] {
+            s.toolStart(t, "Task"); s.toolComplete(t, "Task")
+        }
+        for t in ["A", "B"] {
+            s.textFinal("\(t)m0", "agent \(t) working", parent: t)
+            s.toolStart("\(t)t0", "Read", parent: t)
+            s.toolComplete("\(t)t0", "Read", parent: t)
+            s.result("\(t)t0")
+            s.textFinal("\(t)m1", "agent \(t) done", parent: t)
+            s.result(t, .string("\(t) done"))
+        }
+        for i in 0..<25 {
+            s.toolStart("Ct\(i)", "Grep", parent: "C")
+            s.toolComplete("Ct\(i)", "Grep", parent: "C")
+            s.result("Ct\(i)")
+            s.textFinal("Cm\(i)", "C step \(i)", parent: "C")
+        }
+        assertEquivalent(s.events)
+    }
+
+    /// A nested scope that keeps streaming: the child Task spawns a grandchild that runs long.
+    /// Sealing must advance *inside* the child scope up to the open grandchild's spawn, and the
+    /// grandchild's own projector must seal its closed activity — recursion of the same rule.
+    @Test func openGrandchildScopeSealsRecursively() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "nest deep")
+        s.textFinal("m0", "spawning")
+        s.textFinal("m1", "go")
+        s.toolStart("task1", "Task"); s.toolComplete("task1", "Task")
+        s.textFinal("c0", "child kicking off a helper", parent: "task1")
+        s.textFinal("c1", "spawning helper now", parent: "task1")
+        s.toolStart("task2", "Task", parent: "task1")
+        s.toolComplete("task2", "Task", parent: "task1")
+        for i in 0..<30 {
+            s.toolStart("gt\(i)", "Read", parent: "task2")
+            s.toolComplete("gt\(i)", "Read", parent: "task2")
+            s.result("gt\(i)")
+            s.textFinal("gm\(i)", "grandchild step \(i)", parent: "task2")
+        }
+        let projector = assertEquivalent(s.events)
+        let scopeSeals = projector.scopeSealedCountsForTesting()
+        #expect((scopeSeals["task2"] ?? 0) > 30, "the open grandchild scope should seal internally: \(scopeSeals)")
+    }
+
+    /// A closure-premise violation *inside* a scope: a grandchild Task returns, its card seals
+    /// into the child scope's prefix (children baked, cursors snapshotted) — and then a late
+    /// event arrives for the supposedly-finished grandchild. The cursor check must catch it and
+    /// the scope must refold, keeping every prefix byte-identical to the full fold.
+    @Test func lateEventIntoBakedScopeSelfHeals() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "nested")
+        s.textFinal("m0", "spawning")
+        s.textFinal("m1", "go")
+        s.toolStart("task1", "Task"); s.toolComplete("task1", "Task")
+        s.toolStart("task2", "Task", parent: "task1")
+        s.toolComplete("task2", "Task", parent: "task1")
+        s.textFinal("g0", "grandchild prose", parent: "task2")
+        s.result("task2", .string("inner done"))
+        // Plenty of closed child activity so task2's card seals inside task1's scope.
+        for i in 0..<20 {
+            s.toolStart("ct\(i)", "Bash", parent: "task1")
+            s.toolComplete("ct\(i)", "Bash", parent: "task1")
+            s.result("ct\(i)")
+            s.textFinal("cm\(i)", "child step \(i)", parent: "task1")
+        }
+        // The violation: task2 was result-fenced, yet another grandchild event lands.
+        s.textFinal("gLate", "late grandchild straggler", parent: "task2")
+        for i in 20..<28 {
+            s.toolStart("ct\(i)", "Bash", parent: "task1")
+            s.toolComplete("ct\(i)", "Bash", parent: "task1")
+            s.result("ct\(i)")
+            s.textFinal("cm\(i)", "child step \(i)", parent: "task1")
+        }
+        assertEquivalent(s.events)
+    }
+
+    /// The store's pattern: sealing advances under display reads alone, then the summary pass
+    /// asks for units for the first time mid-session — the units consumer must prime itself
+    /// from the already-sealed prefix (fold the gap once) and stay equivalent thereafter.
+    @Test func unitsConsumerPrimesLate() {
+        let s = Stream()
+        s.started()
+        for t in 0..<4 {
+            s.user("u\(t)", "turn \(t)")
+            s.textFinal("m\(t)a", "working")
+            s.toolStart("t\(t)", "Bash", .object(["command": .string("cmd \(t)")]))
+            s.toolComplete("t\(t)", "Bash", .object(["command": .string("cmd \(t)")]))
+            s.result("t\(t)")
+            s.textFinal("m\(t)b", "done")
+            s.turn()
+        }
+        let incremental = IncrementalTranscriptProjection()
+        let half = s.events.count / 2
+        for p in 0...half {
+            _ = incremental.update(events: Array(s.events.prefix(p)), worktreeRoot: Self.root)
+        }
+        #expect(incremental.sealedEventCountForTesting > 0)
+        for p in half...s.events.count {
+            let prefix = Array(s.events.prefix(p))
+            _ = incremental.update(events: prefix, worktreeRoot: Self.root)
+            #expect(Self.unitsEqual(incremental.summarizableUnits(events: prefix),
+                                    TranscriptProjection.summarizableUnits(prefix)))
+        }
+    }
+
+    /// A root change refolds the display consumer but must not disturb the units consumer (the
+    /// units fold has no root input) — both stay equivalent through the flip, on one instance.
+    @Test func rootChangeLeavesUnitsIntact() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "edit")
+        s.textFinal("m0", "editing")
+        s.edit("e1", path: "\(Self.root)/src/a.swift")
+        s.note("Lock acquired on src/a.swift.", lockEvent: true,
+               lock: NoteLock(state: .acquired, paths: ["src/a.swift"]))
+        s.textFinal("m1", "done")
+        s.turn()
+        s.user("u1", "…")
+        s.textFinal("m2", "next")
+        s.turn()
+
+        let incremental = IncrementalTranscriptProjection()
+        _ = incremental.update(events: s.events, worktreeRoot: Self.root)
+        #expect(Self.unitsEqual(incremental.summarizableUnits(events: s.events),
+                                TranscriptProjection.summarizableUnits(s.events)))
+        for root in [nil, "/elsewhere", Self.root] as [String?] {
+            let live = incremental.update(events: s.events, worktreeRoot: root)
+            let full = TranscriptProjection.items(s.events, worktreeRoot: root)
+            #expect(live.items == full.items && live.lockLines == full.lockLines)
+            #expect(Self.unitsEqual(incremental.summarizableUnits(events: s.events),
+                                    TranscriptProjection.summarizableUnits(s.events)))
+        }
+    }
+
     // MARK: - Fuzz
 
     /// Deterministic fuzz: compose random pattern blocks (turns, tool runs, subagents, locks,
@@ -668,15 +879,20 @@ import Testing
                     s.note("Lock acquired on \(path).", lockEvent: true,
                            lock: NoteLock(state: .acquired, paths: [path]))
                     editPaths.append(path)
-                case 7:      // subagent
+                case 7:      // subagent — occasionally a longer run left open (interrupted, or
+                             // still streaming when the turn is cut), so seams and scope sealers
+                             // see open scopes too
                     let id = "task\(tool)"; tool += 1
                     s.toolStart(id, "Task"); s.toolComplete(id, "Task")
                     s.textFinal("c\(msg)", "child prose", parent: id); msg += 1
-                    let child = "ct\(tool)"; tool += 1
-                    s.toolStart(child, "Read", parent: id)
-                    s.toolComplete(child, "Read", parent: id)
-                    s.result(child)
-                    s.result(id, .string("subagent done"))
+                    for _ in 0..<Int(rng.next(in: 1...5)) {
+                        let child = "ct\(tool)"; tool += 1
+                        s.toolStart(child, "Read", parent: id)
+                        s.toolComplete(child, "Read", parent: id)
+                        if rng.next(in: 0...5) > 0 { s.result(child) }
+                        s.textFinal("c\(msg)", "child update", parent: id); msg += 1
+                    }
+                    if rng.next(in: 0...3) > 0 { s.result(id, .string("subagent done")) }
                 case 8:      // a long-held lock releases against some sealed edit
                     if let path = editPaths.randomElement(using: &rng.generator) {
                         s.note("Lock released on \(path).", lockEvent: true,
