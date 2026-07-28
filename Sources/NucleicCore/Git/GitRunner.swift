@@ -32,10 +32,16 @@ public enum GitError: Error, Sendable, Equatable {
 public struct GitRunner: Sendable {
     public var executable: String
 
-    /// Serializes the pipe-create → fork/exec window across every `git` spawn (process-wide) so a
-    /// concurrent spawn can't inherit and hold open another invocation's pipe write-ends — the fd
-    /// race that otherwise wedges `readToEnd` on `read()` forever. See `run(_:in:env:)`.
-    private static let spawnLock = NSLock()
+    /// The dedicated serial queue every fork/exec runs on. Two jobs in one:
+    /// (1) `process.run()` blocks in `posix_spawn` for real milliseconds. Executed inline it ran on
+    ///     the *calling* Swift cooperative-pool thread, and a reconcile/diff storm of concurrent git
+    ///     invocations parked enough of the fixed-width pool to stall every async subsystem in the
+    ///     app (the 2026-07-28 hang reports). Callers now suspend on a continuation while the queue
+    ///     does the blocking work; no cooperative thread ever waits on a spawn.
+    /// (2) Being serial, it *is* the process-wide serialization of the pipe-create → fork/exec
+    ///     window — the fd-inheritance race documented at `run(_:in:env:)` — which an `NSLock`
+    ///     previously provided (by blocking whoever contended on it).
+    private static let spawnQueue = DispatchQueue(label: "nucleic.gitrunner.spawn")
 
     public init(executable: String = "git") {
         self.executable = executable
@@ -87,7 +93,7 @@ public struct GitRunner: Sendable {
         let outPipe: Pipe
         let errPipe: Pipe
         do {
-            (outPipe, errPipe) = try Self.spawn(process)
+            (outPipe, errPipe) = try await Self.spawn(process)
         } catch {
             process.terminationHandler = nil
             throw GitError.spawnFailed("\(executable): \(error.localizedDescription)")
@@ -212,7 +218,7 @@ public struct GitRunner: Sendable {
                 outHandle = h
                 process.standardOutput = h
             }
-            errPipe = try Self.spawnRedirected(process)
+            errPipe = try await Self.spawnRedirected(process)
         } catch {
             process.terminationHandler = nil
             try? inHandle?.close()
@@ -266,15 +272,22 @@ public struct GitRunner: Sendable {
             stderr: String(decoding: err, as: UTF8.self))
     }
 
-    /// `spawn(_:)`'s sibling for file-redirected IO: only stderr gets a pipe, created inside
-    /// the same process-wide lock so no concurrent spawn inherits its write end.
-    private static func spawnRedirected(_ process: Process) throws -> Pipe {
-        spawnLock.lock()
-        defer { spawnLock.unlock() }
-        let errPipe = Pipe()
-        process.standardError = errPipe
-        try process.run()
-        return errPipe
+    /// `spawn(_:)`'s sibling for file-redirected IO: only stderr gets a pipe, created on the same
+    /// serial spawn queue so no concurrent spawn inherits its write end.
+    private static func spawnRedirected(_ process: Process) async throws -> Pipe {
+        let box = ProcessBox(process)
+        return try await withCheckedThrowingContinuation { continuation in
+            spawnQueue.async {
+                let errPipe = Pipe()
+                box.process.standardError = errPipe
+                do {
+                    try box.process.run()
+                    continuation.resume(returning: errPipe)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     /// Runs a command and returns trimmed stdout, throwing `GitError.commandFailed`
@@ -295,30 +308,73 @@ public struct GitRunner: Sendable {
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Create the stdio pipes and fork/exec `process`, serialized process-wide so no concurrent
-    /// spawn can inherit this invocation's pipe write-ends during the exec window. Synchronous on
-    /// purpose — `NSLock` is unavailable from async contexts, and the whole critical section
-    /// (pipe-create → `run()`) is non-async — so `run` funnels the spawn through here.
-    private static func spawn(_ process: Process) throws -> (out: Pipe, err: Pipe) {
-        spawnLock.lock()
-        defer { spawnLock.unlock() }
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
-        try process.run()
-        return (outPipe, errPipe)
-    }
-
-    private static func readToEnd(_ handle: FileHandle) async -> Data {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
-                let data = (try? handle.readToEnd()) ?? Data()
-                continuation.resume(returning: data)
+    /// Create the stdio pipes and fork/exec `process` on `spawnQueue` — serialized process-wide so
+    /// no concurrent spawn can inherit this invocation's pipe write-ends during the exec window,
+    /// and off the cooperative pool so the caller suspends instead of blocking in `posix_spawn`.
+    private static func spawn(_ process: Process) async throws -> (out: Pipe, err: Pipe) {
+        let box = ProcessBox(process)
+        return try await withCheckedThrowingContinuation { continuation in
+            spawnQueue.async {
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                box.process.standardOutput = outPipe
+                box.process.standardError = errPipe
+                box.process.standardInput = FileHandle.nullDevice
+                do {
+                    try box.process.run()
+                    continuation.resume(returning: (outPipe, errPipe))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
+
+    /// Handler queue for the `DispatchIO` pipe drains — short chunk-append callbacks only.
+    private static let ioQueue = DispatchQueue(label: "nucleic.gitrunner.io")
+
+    /// Drain `handle` to EOF without pinning a thread. The previous implementation parked a
+    /// libdispatch *global-pool* worker in a blocking `read()` per pipe for the whole life of the
+    /// command — two threads per invocation, which under a git storm (dozens of concurrent
+    /// invocations) exhausted the 64-thread dispatch pool and stalled unrelated queue work (the
+    /// 2026-07-28 hang reports show 30+ workers in this read). `DispatchIO` delivers chunks via
+    /// callbacks instead; an idle pipe costs a kqueue registration, not a thread.
+    private static func readToEnd(_ handle: FileHandle) async -> Data {
+        await withCheckedContinuation { continuation in
+            let accumulated = PipeAccumulator()
+            let io = DispatchIO(
+                type: .stream, fileDescriptor: handle.fileDescriptor, queue: ioQueue
+            ) { _ in
+                // Cleanup owns the fd's end-of-life: runs once DispatchIO is done with it.
+                try? handle.close()
+            }
+            io.setLimit(lowWater: 1)
+            io.read(offset: 0, length: .max, queue: ioQueue) { done, chunk, _ in
+                if let chunk { accumulated.append(chunk) }
+                guard done else { return }
+                // `done` fires exactly once (EOF or error — either way the partial data is the
+                // honest answer, matching the old `(try? readToEnd()) ?? Data()` behavior).
+                io.close()
+                continuation.resume(returning: accumulated.take())
+            }
+        }
+    }
+}
+
+/// Hands a configured `Process` (not `Sendable`) across to the spawn queue. Safe: the caller
+/// finishes configuring before the hop, doesn't touch the process until the continuation resumes,
+/// and every post-spawn read (pid, exit status) happens-after that resume.
+private struct ProcessBox: @unchecked Sendable {
+    let process: Process
+    init(_ process: Process) { self.process = process }
+}
+
+/// Collects pipe chunks across `DispatchIO` callbacks. All access happens on the serial
+/// `GitRunner.ioQueue`, which is what makes the unchecked `Sendable` sound.
+private final class PipeAccumulator: @unchecked Sendable {
+    private var data = Data()
+    func append(_ chunk: DispatchData) { data.append(contentsOf: chunk) }
+    func take() -> Data { data }
 }
 
 /// Lock-guarded one-way flag: set once (by the deadline task or the cancellation handler, both

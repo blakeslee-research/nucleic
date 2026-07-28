@@ -1788,6 +1788,17 @@ public actor SessionController {
         return try await worktreeManager.operationInProgress(of: worktree)
     }
 
+    /// Stat-level fingerprint of the on-disk state the §4.4 landed check depends on (worktree tip
+    /// + index + parent tip + the held working files) — the reconcile poll's "did anything move
+    /// since last pass?" probe. Nil for a worktree-less session, a path that isn't a real git
+    /// worktree, or a directory (area) hold; callers must treat nil as "recompute"
+    /// (`GitWorktreeManager.lockStateFingerprint`).
+    public func lockStateFingerprint(held: [String]) -> String? {
+        guard let worktree, let project else { return nil }
+        return GitWorktreeManager.lockStateFingerprint(
+            worktreePath: worktree.path, parentRef: parentTarget(project).value, heldPaths: held)
+    }
+
     /// The branch this session merges into when it ships — the resolved ship destination
     /// (`Session.shipDestination`): the per-session override, then the project's autoship
     /// branch, else the legacy default (`parentRef` / project default branch). Distinct from

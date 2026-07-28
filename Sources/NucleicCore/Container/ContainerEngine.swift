@@ -2,6 +2,7 @@ import Foundation
 import Containerization
 import ContainerizationOCI
 import ContainerizationExtras
+import NIOPosix
 
 /// Errors surfaced from the in-process container engine.
 public enum ContainerError: Error, Sendable, CustomStringConvertible {
@@ -319,10 +320,19 @@ public actor ContainerEngine {
         // Match the CLI's guest hardening (see apple/container RuntimeService).
         kernel.commandLine.kernelArgs.append("oops=panic")
         kernel.commandLine.kernelArgs.append("lsm=lockdown,capability,landlock,yama,apparmor")
-        let vmm = VZVirtualMachineManager(kernel: kernel, initialFilesystem: initfs)
+        let vmm = VZVirtualMachineManager(
+            kernel: kernel, initialFilesystem: initfs, group: Self.vmEventLoopGroup)
         self.vmm = vmm
         return vmm
     }
+
+    /// One process-wide event-loop group shared by every container VM's vsock channels. Without an
+    /// explicit group each `VZVirtualMachineInstance` builds its own `System.coreCount`-thread group
+    /// and reclaims it only on a perfectly clean `stop()` — so every container boot (and every
+    /// unclean teardown) grew the process by a dozen idle `NIO-ELT` threads: the 2026-07-28 hang
+    /// reports show 4 such groups (48 threads) after one evening. Vsock agent RPC plus exec stdio
+    /// streams are light, multiplexed work; a few shared loops carry any number of VMs.
+    private static let vmEventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 4)
 
     /// Resolve the Linux kernel, acquiring it automatically the first time so users run no setup
     /// step. Resolution order (first hit wins, cached after):
