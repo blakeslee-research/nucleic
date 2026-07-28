@@ -242,7 +242,16 @@ extension VsockProxy {
                     )
                 }
 
-                try relayTo.connect()
+                // [Nucleic vendored patch] A failed backend connect must close the socket it
+                // was dialing from: `closeOnDeinit` is false, so throwing out of here (the
+                // caller closes only `conn`) leaked one PID-1 fd per attempt while the
+                // backend was down — sustained control-plane churn walked toward EMFILE.
+                do {
+                    try relayTo.connect()
+                } catch {
+                    try? relayTo.close()
+                    throw error
+                }
 
                 // [Nucleic vendored patch] BOTH fds must be non-blocking BEFORE either is
                 // registered. `Epoll.add` sets O_NONBLOCK only at registration time, and the first
@@ -365,6 +374,15 @@ extension VsockProxy {
                     }
 
                     if mask.isHangup {
+                        // Full hangup of the client. Before tearing down, make one best-effort
+                        // pass toward the SURVIVING peer: bytes already read off the client may
+                        // be parked in toServer's pipe (its earlier flush EAGAINed), and the
+                        // server is still healthy — dropping them loses a delivered-to-us
+                        // control message. One pass only (no spin risk: a still-full server
+                        // just returns and cleanup proceeds).
+                        if !toServerDone {
+                            _ = apply(Self.relayStep(&toServer, description: "client:hangup:toServer", log: self.log))
+                        }
                         toServerDone = true
                         toClientDone = true
                     } else if mask.isRemoteHangup && !toServerDone {
@@ -404,6 +422,11 @@ extension VsockProxy {
                     }
 
                     if mask.isHangup {
+                        // Mirror of the client handler: flush bytes parked toward the
+                        // surviving client before teardown.
+                        if !toClientDone {
+                            _ = apply(Self.relayStep(&toClient, description: "server:hangup:toClient", log: self.log))
+                        }
                         toServerDone = true
                         toClientDone = true
                     } else if mask.isRemoteHangup && !toClientDone {

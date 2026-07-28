@@ -50,74 +50,82 @@ final class StandardIO: ManagedProcess.IO & Sendable {
     func attach(pid: Int32, fd: Int32) throws {}
 
     func start(process: inout Command) throws {
+        // [Nucleic vendored patch] All-or-nothing: a failure partway (a vsock connect or a
+        // relay registration throwing) used to discard the IO object with earlier pairs
+        // LIVE — the supervisor's handler map retains a registered IOPair forever, so a
+        // dead exec left a relay pumping host stdin into a pipe no child would ever read,
+        // plus its socket, pipe fds, and epoll slot. Dial each socket safely, and on any
+        // failure close every pair created so far before rethrowing.
         try self.state.withLock {
-            if let stdinPort = self.hostStdio.stdin {
-                let inPipe = Pipe()
-                process.stdin = inPipe.fileHandleForReading
-                $0.stdinPipe = inPipe
-
-                let type = VsockType(
-                    port: stdinPort,
-                    cid: VsockType.hostCID
-                )
-                let stdinSocket = try Socket(type: type, closeOnDeinit: false)
-                try stdinSocket.connect()
-
-                let pair = IOPair(
-                    readFrom: stdinSocket,
-                    writeTo: inPipe.fileHandleForWriting,
-                    reason: "StandardIO stdin",
-                    logger: log
-                )
-                $0.stdin = pair
-
-                try pair.relay()
+            func dialHost(port: UInt32) throws -> Socket {
+                let type = VsockType(port: port, cid: VsockType.hostCID)
+                let socket = try Socket(type: type, closeOnDeinit: false)
+                do {
+                    try socket.connect()
+                } catch {
+                    try? socket.close()
+                    throw error
+                }
+                return socket
             }
+            do {
+                if let stdinPort = self.hostStdio.stdin {
+                    let inPipe = Pipe()
+                    process.stdin = inPipe.fileHandleForReading
+                    $0.stdinPipe = inPipe
 
-            if let stdoutPort = self.hostStdio.stdout {
-                let outPipe = Pipe()
-                process.stdout = outPipe.fileHandleForWriting
-                $0.stdoutPipe = outPipe
+                    let pair = IOPair(
+                        readFrom: try dialHost(port: stdinPort),
+                        writeTo: inPipe.fileHandleForWriting,
+                        reason: "StandardIO stdin",
+                        logger: log
+                    )
+                    $0.stdin = pair
 
-                let type = VsockType(
-                    port: stdoutPort,
-                    cid: VsockType.hostCID
-                )
-                let stdoutSocket = try Socket(type: type, closeOnDeinit: false)
-                try stdoutSocket.connect()
+                    try pair.relay()
+                }
 
-                let pair = IOPair(
-                    readFrom: outPipe.fileHandleForReading,
-                    writeTo: stdoutSocket,
-                    reason: "StandardIO stdout",
-                    logger: log
-                )
-                $0.stdout = pair
+                if let stdoutPort = self.hostStdio.stdout {
+                    let outPipe = Pipe()
+                    process.stdout = outPipe.fileHandleForWriting
+                    $0.stdoutPipe = outPipe
 
-                try pair.relay()
-            }
+                    let pair = IOPair(
+                        readFrom: outPipe.fileHandleForReading,
+                        writeTo: try dialHost(port: stdoutPort),
+                        reason: "StandardIO stdout",
+                        logger: log
+                    )
+                    $0.stdout = pair
 
-            if let stderrPort = self.hostStdio.stderr {
-                let errPipe = Pipe()
-                process.stderr = errPipe.fileHandleForWriting
-                $0.stderrPipe = errPipe
+                    try pair.relay()
+                }
 
-                let type = VsockType(
-                    port: stderrPort,
-                    cid: VsockType.hostCID
-                )
-                let stderrSocket = try Socket(type: type, closeOnDeinit: false)
-                try stderrSocket.connect()
+                if let stderrPort = self.hostStdio.stderr {
+                    let errPipe = Pipe()
+                    process.stderr = errPipe.fileHandleForWriting
+                    $0.stderrPipe = errPipe
 
-                let pair = IOPair(
-                    readFrom: errPipe.fileHandleForReading,
-                    writeTo: stderrSocket,
-                    reason: "StandardIO stderr",
-                    logger: log
-                )
-                $0.stderr = pair
+                    let pair = IOPair(
+                        readFrom: errPipe.fileHandleForReading,
+                        writeTo: try dialHost(port: stderrPort),
+                        reason: "StandardIO stderr",
+                        logger: log
+                    )
+                    $0.stderr = pair
 
-                try pair.relay()
+                    try pair.relay()
+                }
+            } catch {
+                // IOPair.close is idempotent and closes both of a pair's fds; pairs whose
+                // relay registration never happened are closed the same way.
+                $0.stdin?.close()
+                $0.stdin = nil
+                $0.stdout?.close()
+                $0.stdout = nil
+                $0.stderr?.close()
+                $0.stderr = nil
+                throw error
             }
         }
     }

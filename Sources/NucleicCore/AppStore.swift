@@ -8546,7 +8546,15 @@ public final class AppStore: ConflictArbiter {
         // that added only prose/thinking deltas — most of a streaming turn — leaves the groups untouched,
         // so skipping the scan there removes an O(n) main-actor pass from the ~12/sec streaming refresh.
         // Force it on turn end as a backstop so a group settling exactly at run end is never missed.
-        if toolStructureMaybeChanged || turnEnded { regenerateToolGroupSummaries() }
+        // Turn end runs the pass directly (a group settling exactly at run end must not
+        // wait out a throttle window); mid-turn structural changes go through the trailing
+        // throttle — the pass refolds the whole open transcript, which at the display
+        // refresher's ~12.5 Hz was a continuous MainActor tax on long tool-heavy sessions.
+        if turnEnded {
+            regenerateToolGroupSummaries()
+        } else if toolStructureMaybeChanged {
+            requestToolGroupSummaryRegen()
+        }
         if turnEnded { regenerateSummary() }
     }
 
@@ -8984,6 +8992,33 @@ public final class AppStore: ConflictArbiter {
         }
         // Seeded history now has its final lines — push them to any peer viewing this session.
         broadcastOpenToolSummaries()
+    }
+
+    /// Trailing-edge throttle for the mid-turn summary pass: run now if the last pass is
+    /// old enough, otherwise schedule exactly one trailing run for when the window expires.
+    /// The trailing run (not a plain drop) matters: the last structural change of a burst —
+    /// a block's final command settling, with only prose streaming afterward — must still
+    /// get summarized without waiting for turn end.
+    private var lastToolSummaryRegenAt: Date = .distantPast
+    private var toolSummaryRegenScheduled = false
+    private static let toolSummaryRegenMinInterval: TimeInterval = 0.4
+
+    private func requestToolGroupSummaryRegen() {
+        let elapsed = now().timeIntervalSince(lastToolSummaryRegenAt)
+        if elapsed >= Self.toolSummaryRegenMinInterval {
+            lastToolSummaryRegenAt = now()
+            regenerateToolGroupSummaries()
+        } else if !toolSummaryRegenScheduled {
+            toolSummaryRegenScheduled = true
+            let delay = Self.toolSummaryRegenMinInterval - elapsed
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self else { return }
+                self.toolSummaryRegenScheduled = false
+                self.lastToolSummaryRegenAt = self.now()
+                self.regenerateToolGroupSummaries()
+            }
+        }
     }
 
     /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are

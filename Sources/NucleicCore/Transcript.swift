@@ -77,6 +77,21 @@ public actor TranscriptWriter {
     private let encoder: JSONEncoder
     public private(set) var lastSeq: UInt64
 
+    /// Run this actor on its own dispatch queue instead of the shared Swift cooperative
+    /// pool. Every method here does BLOCKING file I/O (`write(contentsOf:)`, and
+    /// `synchronize()` — an fsync that can stall for seconds on a struggling disk); on the
+    /// width-limited cooperative pool (one thread per core, non-expandable) a few sessions
+    /// writing to a slow volume parked enough pool threads to starve the entire concurrency
+    /// runtime — decode loops, watchdogs, everything (the app-wide "frozen until stop"
+    /// class, hang-report sweep 2026-07-28). On a private queue a blocked write costs one
+    /// expendable GCD thread. Semantics are unchanged: the queue is serial, so actor
+    /// isolation and operation atomicity hold exactly as before.
+    private nonisolated let ioQueue = DispatchSerialQueue(
+        label: "com.nucleic.transcript-io", qos: .utility)
+    public nonisolated var unownedExecutor: UnownedSerialExecutor {
+        ioQueue.asUnownedSerialExecutor()
+    }
+
     public init(url: URL, header: SessionHeader) throws {
         self.url = url
         try FileManager.default.createDirectory(

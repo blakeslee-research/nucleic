@@ -902,12 +902,31 @@ private struct UserMessageBubble: View {
     private var isLong: Bool {
         text.count > 700 || text.filter(\.isNewline).count >= Self.collapsedLineLimit
     }
+    /// Past this size the message can never fit in `collapsedLineLimit` lines (the bubble
+    /// wraps well under 300 characters per line), so no measurement is needed — and running
+    /// one is what pinned the main thread: the hidden probe typesets the ENTIRE message
+    /// unbounded through CoreText, and a pasted-log-sized message froze the UI for seconds
+    /// per layout pass (hang-reports 2026-07-21, 100% of samples in `truncationProbe`).
+    /// Such messages skip the probe, get the toggle unconditionally, and while collapsed
+    /// render only a prefix — the visible text is clipped to 12 lines anyway, so typesetting
+    /// megabytes behind the clip buys nothing.
+    private static let certainlyLongCharacterCount = 4_000
+    private var certainlyLong: Bool {
+        text.utf8.count > Self.certainlyLongCharacterCount
+            || text.filter(\.isNewline).count >= 100
+    }
+    /// What the bubble actually typesets: the full message, except while a certainly-long
+    /// message is collapsed — then just a comfortably-over-the-clip prefix of it.
+    private var displayText: String {
+        guard certainlyLong, !expanded else { return text }
+        return String(text.prefix(Self.certainlyLongCharacterCount))
+    }
     /// Measured heights of the message clipped to `collapsedLineLimit` vs. unbounded. The
     /// limit only hides something — and the toggle is only meaningful — when the unbounded
     /// text is actually taller. Without this the button could appear yet toggle nothing.
     @State private var collapsedHeight: CGFloat = 0
     @State private var fullHeight: CGFloat = 0
-    private var isTruncated: Bool { fullHeight > collapsedHeight + 0.5 }
+    private var isTruncated: Bool { certainlyLong || fullHeight > collapsedHeight + 0.5 }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -926,14 +945,14 @@ private struct UserMessageBubble: View {
             if !text.isEmpty {
                 HStack {
                     Spacer(minLength: 40)
-                    Text(text)
+                    Text(displayText)
                         .lineSpacing(4)
                         .foregroundStyle(AppTheme.primaryText)
                         .textSelection(.enabled)
                         .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
-                        .background { if isLong { truncationProbe } }
+                        .background { if isLong && !certainlyLong { truncationProbe } }
                         .frame(alignment: .trailing)
                 }
             }
