@@ -14,8 +14,19 @@
 - **Item 4 — incremental projection done; off-main move deferred.**
   `IncrementalTranscriptProjection` (stable-prefix sealing, live-tail refold, full-fold
   fallback on any doubt) is wired into `SessionDetailView.projectedTranscript()`.
-  Prefix-equivalence suite: `IncrementalTranscriptProjectionTests` (21 tests). Moving the
+  Prefix-equivalence suite: `IncrementalTranscriptProjectionTests`. Moving the
   remaining O(tail) fold off the main actor is deferred until measurement shows it matters.
+  Extended 2026-07-28: (a) the store's throttled summary pass
+  (`AppStore.regenerateToolGroupSummaries` and its staleness guards) now derives its units
+  through the same projector (`summarizableUnits(events:)`, a second lazily-primed consumer
+  of the shared seam) instead of refolding the whole open transcript per invocation; (b) the
+  per-read cost during a long subagent run is bounded — the tail's partition is cached and
+  appended to (`TailCache`), each open scope's closed children seal under a per-scope
+  projector (`ScopeChildProjection`, recursive, cursor-verified against late events into
+  result-fenced scopes), and a pinned watermark records *why* it can't advance
+  (`WatermarkHint`) so quiet ticks validate only the new events instead of rescanning the
+  unsealed region. Previously the open Task's whole scope refolded on every display tick —
+  O(scope²) across the run.
 - **Item 5 — done.** Literal `type` payloads over the host surface are bounded
   (`MacVMEngine.typeLongSurfaceText`): text ≤ 64 chars keeps the direct low-latency path;
   longer text routes through the in-guest agent's `type` op when available (typed in-guest,

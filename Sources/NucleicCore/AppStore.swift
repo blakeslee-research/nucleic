@@ -8586,7 +8586,7 @@ public final class AppStore: ConflictArbiter {
             // so its (live) groups summarize normally.
             historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
                 ? []
-                : Set(TranscriptProjection.summarizableUnits(events).map(\.signature))
+                : Set(openSummarizableUnits(events).map(\.signature))
             openSession = snapshot.session
             openApprovals = visibleApprovals(snapshot.pendingApprovals)
             // History is never AFM-summarized, so give its eligible families their final
@@ -8974,7 +8974,7 @@ public final class AppStore: ConflictArbiter {
     private func seedHistoricalToolGroupLines(_ events: [AgentEvent], root: String?) {
         guard summarizeToolCalls else { return }  // off → the view renders heuristics directly
         let scope = toolSummaryScope
-        for unit in TranscriptProjection.summarizableUnits(events)
+        for unit in openSummarizableUnits(events)
         where historicalToolGroupSignatures.contains(unit.signature) {
             for family in HeuristicSummary.families(unit.calls) where family.aiEligible(scope: scope) {
                 let line = HeuristicSummary.line(for: family, relativeTo: root)
@@ -8992,6 +8992,23 @@ public final class AppStore: ConflictArbiter {
         }
         // Seeded history now has its final lines — push them to any peer viewing this session.
         broadcastOpenToolSummaries()
+    }
+
+    /// Incremental units source for the summary pass. Every entry point below re-derives the
+    /// open transcript's summarizable units — the throttled regen, its staleness guards after
+    /// each model call, the open-time history baseline — and the one-shot
+    /// `TranscriptProjection.summarizableUnits` refolds the whole stream each time: an
+    /// O(transcript) MainActor pass per invocation, 10–100ms+ on 30k-event sessions. This
+    /// projector seals the stable prefix's units once and refolds only the live tail; a session
+    /// switch or revert changes the stream identity (`firstSeq`/count), which it detects and
+    /// answers with a self-healing refold, so no explicit reset wiring is needed.
+    private let summaryUnitsProjection = IncrementalTranscriptProjection()
+
+    /// The summarizable units of `events` (the open transcript, or the freshly loaded events
+    /// about to become it) — identical to `TranscriptProjection.summarizableUnits(events)`,
+    /// computed incrementally.
+    private func openSummarizableUnits(_ events: [AgentEvent]) -> [TranscriptProjection.SummarizableUnit] {
+        summaryUnitsProjection.summarizableUnits(events: events)
     }
 
     /// Trailing-edge throttle for the mid-turn summary pass: run now if the last pass is
@@ -9035,7 +9052,7 @@ public final class AppStore: ConflictArbiter {
             }
             return
         }
-        let groups = TranscriptProjection.summarizableUnits(openTranscript)
+        let groups = openSummarizableUnits(openTranscript)
         let scope = toolSummaryScope
         let root = openSession?.worktreePath
 
@@ -9205,7 +9222,7 @@ public final class AppStore: ConflictArbiter {
         guard summarizeToolCalls else { return [] }
         let scope = toolSummaryScope
         var ids = Set<String>()
-        for group in TranscriptProjection.summarizableUnits(openTranscript)
+        for group in openSummarizableUnits(openTranscript)
         where !historicalToolGroupSignatures.contains(group.signature) {
             for family in HeuristicSummary.families(group.calls)
             where family.isBash && family.aiEligible(scope: scope) {
@@ -9221,7 +9238,7 @@ public final class AppStore: ConflictArbiter {
         guard summarizeToolCalls else { return [] }
         let scope = toolSummaryScope
         var sigs = Set<Int>()
-        for group in TranscriptProjection.summarizableUnits(openTranscript)
+        for group in openSummarizableUnits(openTranscript)
         where !historicalToolGroupSignatures.contains(group.signature) {
             for family in HeuristicSummary.families(group.calls)
             where !family.isBash && family.aiEligible(scope: scope) {

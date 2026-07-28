@@ -136,8 +136,9 @@ extension TranscriptItem: Equatable {
 public enum TranscriptProjection {
     /// How deep subagent nesting is followed before deeper descendants are left unattached —
     /// a safety bound on the recursion (a subagent spawning a subagent spawning a subagent …),
-    /// far past any real fan-out depth.
-    private static let maxSubagentDepth = 4
+    /// far past any real fan-out depth. Internal: `IncrementalTranscriptProjection`'s per-scope
+    /// sealers must stop attaching (and snapshotting) descendants at exactly this depth.
+    static let maxSubagentDepth = 4
 
     /// Display items for the main conversation, with each subagent spawn carrying its own
     /// inner activity as nested `children`.
@@ -250,7 +251,7 @@ public enum TranscriptProjection {
     /// segment (a lock released turns later) still folds under the same tool-call id a
     /// whole-stream fold would put it under. Whole-stream callers pass the default `[]`, which
     /// leaves the behavior exactly as before.
-    private static func foldLockNotes(
+    static func foldLockNotes(
         _ flat: [TranscriptItem], worktreeRoot: String?, priorEdits: [PriorEdit] = []
     ) -> (items: [TranscriptItem], lockLines: [String: [NoteLock]]) {
         // Each tool item's repo-relative edited paths (only edit-class tools have any), by index.
@@ -342,7 +343,7 @@ public enum TranscriptProjection {
     /// the nearest card being some other tool) is left untouched — the line still shows, exactly as
     /// before, and no unrelated card is ever removed. Runs on the flat items, before coalescing, so a
     /// dropped card can't first be folded into a `.toolGroup`.
-    private static func dropNarratedToolCards(_ flat: [TranscriptItem]) -> [TranscriptItem] {
+    static func dropNarratedToolCards(_ flat: [TranscriptItem]) -> [TranscriptItem] {
         var drop = Set<Int>()
         for (i, item) in flat.enumerated() {
             guard case .event(let event) = item, case .note(let note) = event.kind,
@@ -428,7 +429,7 @@ public enum TranscriptProjection {
     /// The id of the subagent whose scope this event belongs to, or nil for the main agent's
     /// own turn. Tool calls and the subagent's prose/thinking carry the parent link directly;
     /// a tool result or file change inherits it from the call it references.
-    private static func subagentOwner(of event: AgentEvent, parentOf: [String: String]) -> String? {
+    static func subagentOwner(of event: AgentEvent, parentOf: [String: String]) -> String? {
         switch event.kind {
         case .toolCallStarted(let call), .toolCallCompleted(let call):
             return call.parentToolCallID
@@ -531,11 +532,15 @@ public enum TranscriptProjection {
         return hasher.finalize()
     }
 
+    /// One unit of the summary pass: a coalesced run (or lone call) at the top level, its
+    /// content signature, and whether every call in it has finished.
+    public typealias SummarizableUnit = (signature: Int, calls: [ToolCall], allFinished: Bool)
+
     /// The coalesced tool-call groups of the *main* conversation, for the store's summary
     /// cache: each group's signature, its calls, and whether every call has finished (only
     /// then is it stable enough to summarize). Scoped to the top level — a subagent's inner
     /// calls render literally in its card, so they aren't summarized.
-    public static func toolGroups(_ events: [AgentEvent]) -> [(signature: Int, calls: [ToolCall], allFinished: Bool)] {
+    public static func toolGroups(_ events: [AgentEvent]) -> [SummarizableUnit] {
         coalesceToolRuns(flatItems(topLevelEvents(events))).compactMap { item in
             guard case .toolGroup(_, let signature, let calls) = item else { return nil }
             return (signature, calls.map(\.call), calls.allSatisfy(\.finished))
@@ -548,8 +553,20 @@ public enum TranscriptProjection {
     /// differently — so Bash summarization must reach lone calls too, not just runs of ≥2.
     /// A lone call's signature is `toolGroupSignature([call])`, matching what the view and
     /// the per-block cache derive for it. Scoped to the top level (see `toolGroups`).
-    public static func summarizableUnits(_ events: [AgentEvent]) -> [(signature: Int, calls: [ToolCall], allFinished: Bool)] {
-        coalesceToolRuns(flatItems(topLevelEvents(events))).compactMap { item in
+    ///
+    /// One-shot form: refolds the whole stream. The store's throttled summary pass uses
+    /// `IncrementalTranscriptProjection.summarizableUnits(events:)` instead, which seals the
+    /// stable prefix's units once and refolds only the live tail — this function stays the
+    /// reference the incremental path is test-equated against.
+    public static func summarizableUnits(_ events: [AgentEvent]) -> [SummarizableUnit] {
+        unitsFromCoalesced(coalesceToolRuns(flatItems(topLevelEvents(events))))
+    }
+
+    /// Map already-coalesced top-level items to their summarizable units — the shared tail of
+    /// `summarizableUnits` and the incremental projector's per-segment units fold, so the two
+    /// can never disagree on what counts as a unit.
+    static func unitsFromCoalesced(_ items: [TranscriptItem]) -> [SummarizableUnit] {
+        items.compactMap { item in
             switch item {
             case .toolGroup(_, let signature, let calls):
                 return (signature, calls.map(\.call), calls.allSatisfy(\.finished))
@@ -561,7 +578,7 @@ public enum TranscriptProjection {
         }
     }
 
-    private static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
+    static func flatItems(_ events: [AgentEvent]) -> [TranscriptItem] {
         var items: [TranscriptItem] = []
         var indexByKey: [String: Int] = [:]
         // Streaming text/thinking deltas per message key, joined once at the end (see the
