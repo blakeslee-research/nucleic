@@ -5692,6 +5692,13 @@ public final class AppStore: ConflictArbiter {
             // follow-up (§9.5); for now the operator/target/size is logged.
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
+            // A write redirection is a file edit the agent made with raw shell. The approval gate
+            // already locked the targets it could name statically; this is the ground-truth half —
+            // nash reports the path the shell actually opened — so it holds the lock for anything
+            // that parse missed and lands the bytes in the trunk (docs/NASH.md §5.2, LOCKING §4).
+            if let target, Self.isWriteRedirect(op) {
+                await claimShellWrite(sessionID: sessionID, path: target)
+            }
         case .cmdsub(let bytes, _, _, _):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
@@ -5732,6 +5739,52 @@ public final class AppStore: ConflictArbiter {
                 "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
             )
         }
+    }
+
+    /// Whether a nash redirection operator wrote to its target. `<` and `<<`/`<<<` only read, and
+    /// `<>` is a read-write open the shell uses for coprocess-style plumbing rather than authoring.
+    static func isWriteRedirect(_ op: String) -> Bool {
+        guard !op.hasPrefix("<") else { return false }  // "<", "<<", "<<<", "<>"
+        return op.contains(">")  // ">", ">>", ">|", "2>", "&>"
+    }
+
+    /// A raw-shell write nash observed, brought into the lock system after the fact (docs/NASH.md
+    /// §5.2 → LOCKING §4).
+    ///
+    /// The approval gate is the *primary* half: it names a command's write targets before the
+    /// command runs and arbitrates them, so the common case arrives here already held and this is a
+    /// no-op fast path. This is the backstop for what a static parse cannot see — a path built at
+    /// runtime, a write from inside a script the agent invoked, a shell nested below the tool call.
+    /// For those the write has already happened, so the lock is claimed *non-blocking*: if another
+    /// session holds the file we do not queue (there is nothing left to gate), we leave their lock
+    /// alone and let the residue sweep skip the path, which is exactly what keeps one session's
+    /// commit from swallowing another's in-flight file.
+    private func claimShellWrite(sessionID: SessionID, path: String) async {
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled else { return }
+        guard let worktree = session.worktreePath,
+            let rel = trunkRelativePath(path, in: worktree), !rel.isEmpty,
+            !WorktreeMutationGuard.isEphemeral(rel)
+        else { return }
+
+        if let domain = lockDomain(for: session),
+            !(await lockManager.wouldBlock(sessionID, domain: domain, files: [rel]))
+        {
+            _ = await lockManager.acquire(sessionID, domain: domain, files: [rel])
+        }
+        // Land it the way a structured edit lands: `captureCommandResidue` commits the dirty paths
+        // this session owns as their own trunk commits and already excludes files other sessions
+        // hold. Reused rather than duplicated so a shell write and a crash-recovered one take the
+        // identical path. It matters here specifically because the commands this feature unblocks —
+        // `echo`, `cat`, `sed`, `tee` — all classify as non-mutating, so the exec-driven residue
+        // sweep never fired for them; the redirection is the mutation, and this is where it's seen.
+        // A command with many redirections sweeps more than once, which is cheap by construction:
+        // the sweep is a `git diff`/`ls-files` pair, and `land` is idempotent (a path a previous
+        // sweep already committed comes back `.noop`).
+        guard isNvrsionSession(session, in: project), let trunkPath = session.worktreePath else { return }
+        await captureCommandResidue(
+            sessionID: sessionID, controller: controller, session: session, trunkPath: trunkPath)
     }
 
     /// Land any untracked worktree residue a shell command left behind, attributed to this session

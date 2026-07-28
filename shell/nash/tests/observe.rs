@@ -384,6 +384,12 @@ fn redirect_readback_captures_each_operator() {
     let trunc = redirs.iter().find(|e| e["op"] == ">").expect("truncate redirect");
     assert_eq!(decode_preview(trunc), "first\n");
     assert_eq!(trunc["bytes"], 6);
+    // The target is reported ABSOLUTE (docs/NASH.md §5.2). A redirect event carries no cwd of its
+    // own, and the host maps the path to a worktree file — and therefore to a file lock — so a bare
+    // `d.txt` would be unresolvable there. `run_nash` runs in a fresh temp workspace.
+    let target = trunc["target"].as_str().expect("redirect target");
+    assert!(target.starts_with('/'), "target not absolute: {target}");
+    assert!(target.ends_with("/d.txt"), "target lost its file name: {target}");
 
     let append = redirs.iter().find(|e| e["op"] == ">>").expect("append redirect");
     // Append captures ONLY the added bytes, not the whole file.

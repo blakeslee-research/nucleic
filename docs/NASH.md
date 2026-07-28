@@ -565,6 +565,54 @@ the observed process cannot pull it.
 
 ---
 
+### 5.6 Raw-shell writes join the lock system (instead of being refused)
+
+A shell command that authors a file — `echo … > f`, `cat > f`, `sed -i`, `tee`, `dd of=`,
+`truncate` — emits no `fileChange`, so it used to skip both halves of what a structured edit
+gets: the conflict lock on its paths and the per-edit trunk commit. The approval layer answered
+that by **denying** those commands outright (`WorktreeMutationGuard`) and steering the agent to
+Edit/Write. That was a blunt answer to a real problem: `echo … >> CHANGELOG.md` is ordinary,
+legitimate shell, and refusing it costs a round trip on work the agent had every right to do.
+
+With nash in place there is a better answer — allow them *safely*, through the same stack:
+
+1. **Before the command runs**, the approval gate asks `WorktreeMutationGuard` which worktree
+   files the command writes and arbitrates exactly those paths through
+   `ConflictCoordinator.arbitrateShellWrites` → `AppStore.arbitrate` — the same seam Edit/Write
+   use (LOCKING §4.2). A contended file **queues the Bash call** just as it queues an edit; a
+   defer/cancel comes back as a denial; an update-on-grant re-ground blocks the command once so
+   the agent re-reads before it overwrites (LOCKING §4.5). Relative targets are resolved against
+   the run's workdir (the container workdir, which *is* the canonicalized worktree path), and the
+   walk follows `cd` across `&&`/`;` so `cd Sources && echo x > main.swift` locks
+   `Sources/main.swift` and not a bare `main.swift`.
+2. **After the command runs**, the `redirect` event (§5.2) is the ground truth: nash reports the
+   path the shell actually opened, so `AppStore.claimShellWrite` takes the lock for anything the
+   static parse could not see (a path built at runtime, a write from inside a script, a nested
+   shell) and lands the bytes into the trunk. This half matters on its own: `echo`/`cat`/`sed`/
+   `tee` all classify as non-mutating commands, so the exec-driven residue sweep never fired for
+   them — the *redirection* is the mutation, and this is where it is seen. The post-hoc claim is
+   deliberately **non-blocking**: the write already happened, so there is nothing left to gate,
+   and a file another session holds is left to that session (the residue sweep skips it) rather
+   than queueing behind it.
+
+For this to work the redirect event reports its target as an **absolute** path — a redirect event
+carries no cwd of its own (unlike `exec`), and the host must map the path to a worktree file, and
+thus to a lock. `nash-observe` resolves it against the command's cwd, purely lexically: the target
+of a truncating write may not exist yet, and observation may never stat its way into a slow path.
+
+One denial survives, and it is a statement about *lockability*, not about shell: a mutation whose
+target cannot be named before the command runs — `patch` applying a diff, a glob, an unexpanded
+`$VAR`, a `cd $DIR` the walk can't follow — is refused, because a lock needs a path. `patch` with
+an explicit file operand is fine. Writes outside the worktree (`sudo tee /etc/hosts`) are not
+worktree mutations, so the lock system does not claim them; `HostExecPolicy` and the risk
+classifier remain their gate, per §1's non-goal.
+
+This does **not** turn nash into an enforcement point: the `Gate` still returns `Allow`
+unconditionally, there is still no synchronous host round-trip on the command path, and
+`POST /shell-gate` remains reserved and unbuilt (§4.2). The gating happens where it already
+happened — in the approval layer, before the tool call — using nash's model of what a shell
+command does and nash's report of what it did.
+
 ## 6. Event schema and transport
 
 ### 6.1 Batch shape

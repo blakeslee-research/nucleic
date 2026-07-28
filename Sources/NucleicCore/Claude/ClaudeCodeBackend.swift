@@ -368,6 +368,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var monitorEventSink: MonitorEventSink?
     /// How to spawn monitor commands for this session; set at run start when the tool is registered.
     private var monitorSpawnContext: MonitorSpawnContext?
+    /// The directory the agent's Bash tool runs in — the session container's workdir when
+    /// sandboxed, else the host worktree. Set at run start and used to resolve a shell command's
+    /// relative write targets into lockable paths before the command runs (docs/NASH.md §5.2).
+    private var agentShellWorkdir: String?
     /// Armed monitors by id. Survives `teardownRun()`; cleared only on ``shutdown()``.
     private var activeMonitors: [String: MonitorRun] = [:]
     private var monitorSeq: UInt64 = 0
@@ -402,6 +406,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         sessionID = run.sessionID
         autoApprove = run.autoApprove
         platformToolEventSink = eventSink
+        // The agent's Bash tool runs inside the session container when sandboxed, else on the host
+        // worktree — the same `workdir` the host-exec bridge captures. The container's workdir is
+        // the canonicalized host worktree path, so resolving a shell write target against it yields
+        // a path the arbiter can strip back to repo-relative.
+        agentShellWorkdir = run.container?.workdir ?? run.worktree
     }
 
     /// Register the host, VM, computer-use, lifecycle, and disposable-container MCP tools.
@@ -770,6 +779,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     ) async {
         self.continuation = continuation
         self.sessionID = run.sessionID
+        self.agentShellWorkdir = run.container?.workdir ?? run.worktree
         self.sawRunFinished = false
         self.interruptRequested = false
         self.sawFirstOutput = false
@@ -1506,16 +1516,30 @@ public actor ClaudeCodeBackend: AgentBackend {
                     + "a complete, self-contained worker prompt — it works just like the Task tool.")
         }
 
-        // Structured-edit enforcement: a raw shell command that mutates a workspace file
-        // (`sed -i`, `echo > file`, `tee`, …) bypasses the fileChange→trunk-commit + conflict
-        // path, so deny it and steer the agent to the structured edit tool. Runs ahead of the
-        // always-rule cache and the auto-approve blanket so neither an "allow always" rule nor
-        // auto mode can slip an untracked mutation through. Truly throwaway output (/tmp,
-        // /dev/null) is allowed; the residue-capture backstop covers anything this misses.
-        if call.toolName == "Bash", let command = call.input["command"]?.stringValue,
-            let reason = WorktreeMutationGuard.denialReason(command: command)
-        {
-            return .deny(message: reason)
+        // Raw-shell writes take real locks instead of being refused (docs/NASH.md §5.2). A shell
+        // command that authors a workspace file (`echo … > f`, `cat > f`, `sed -i`, `tee`) used to
+        // be denied outright, because it emits no `fileChange` and so skipped the conflict lock and
+        // the per-edit trunk commit. Now the paths it writes are named up front and arbitrated
+        // exactly like an `Edit`'s — contention queues the command, a defer/cancel denies it — and
+        // nash reports the write afterwards so it lands in the trunk like any other edit. Only a
+        // target too dynamic to name (a `patch`, a glob, an unexpanded `$VAR`) is still refused.
+        // Runs ahead of the always-rule cache and the auto-approve blanket so neither an "allow
+        // always" rule nor auto mode can slip an *unlocked* mutation through.
+        if call.toolName == "Bash", let command = call.input["command"]?.stringValue {
+            // Without a coordinator (tests / early startup) there is no lock to take, so the
+            // unlockable-target refusal is all that's left — it is a rule about the command, not
+            // about contention, and must not fail open with the arbitration.
+            let clearance: ShellWriteClearance
+            if let conflictCoordinator {
+                clearance = await conflictCoordinator.arbitrateShellWrites(
+                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: agentShellWorkdir, toolUseID: call.toolUseID)
+            } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
+                clearance = .deny(reason)
+            } else {
+                clearance = .clear
+            }
+            if case .deny(let reason) = clearance { return .deny(message: reason) }
         }
 
         // Conflict pre-check (internal project management): edit-class tools are routed here

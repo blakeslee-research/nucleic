@@ -93,6 +93,10 @@ public actor ACPBackend: AgentBackend {
     private var decoder = GrokACPDecoder()
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
+    /// The directory the agent's shell runs in (the session container's workdir when sandboxed,
+    /// else the host worktree), used to resolve a raw-shell write's relative target into a lockable
+    /// path before the command runs (docs/NASH.md §5.2).
+    private var agentShellWorkdir: String?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
     private var terminating = false
@@ -218,6 +222,7 @@ public actor ACPBackend: AgentBackend {
     ) async {
         self.continuation = continuation
         self.sessionID = run.sessionID
+        self.agentShellWorkdir = run.container?.workdir ?? run.worktree
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
@@ -630,15 +635,26 @@ public actor ACPBackend: AgentBackend {
             try? await rpc.reply(to: request.id, result: .object(["outcome": outcome]))
         }
 
-        // Structured-edit enforcement (shared with Claude/Codex): deny raw shell that mutates a
-        // workspace file (`sed -i`, `echo > file`, `tee`, …) so it can't bypass the
-        // fileChange→trunk-commit + conflict path. Steers grok to its structured edit tool; the
-        // residue-capture backstop covers anything that doesn't surface a permission request.
-        if toolName == "Bash", let command = input["command"]?.stringValue,
-            let denial = WorktreeMutationGuard.denialReason(command: command)
-        {
-            await reply(.deny(reason: denial))
-            return
+        // Raw-shell writes take real locks instead of being refused (shared with Claude/Codex;
+        // docs/NASH.md §5.2). Every workspace file the command authors is arbitrated exactly like
+        // an edit's paths, so the write is conflict-checked before it happens and lands in the
+        // trunk after; only a target too dynamic to name is still denied. The residue-capture
+        // backstop covers anything that doesn't surface a permission request.
+        if toolName == "Bash", let command = input["command"]?.stringValue {
+            let clearance: ShellWriteClearance
+            if let conflictCoordinator {
+                clearance = await conflictCoordinator.arbitrateShellWrites(
+                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: agentShellWorkdir, toolUseID: toolCallID)
+            } else if let denial = WorktreeMutationGuard.denialReason(command: command) {
+                clearance = .deny(denial)
+            } else {
+                clearance = .clear
+            }
+            if case .deny(let reason) = clearance {
+                await reply(.deny(reason: reason))
+                return
+            }
         }
 
         // Auto-allow Nucleic's own MCP tools (the `nucleic` server): they're already gated by

@@ -85,6 +85,10 @@ public actor CodexAppServerBackend: AgentBackend {
     private var rpc: JSONRPCConnection?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
+    /// The directory the agent's shell runs in (the session container's workdir when sandboxed,
+    /// else the host worktree), used to resolve a raw-shell write's relative target into a lockable
+    /// path before the command runs (docs/NASH.md §5.2).
+    private var agentShellWorkdir: String?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
     /// Nucleic-owned auto policy for the active turn; provider auto-review is never used.
@@ -212,6 +216,7 @@ public actor CodexAppServerBackend: AgentBackend {
     ) async {
         self.continuation = continuation
         self.sessionID = run.sessionID
+        self.agentShellWorkdir = run.container?.workdir ?? run.worktree
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
@@ -592,15 +597,27 @@ public actor CodexAppServerBackend: AgentBackend {
                 : CodexDecisionMapping.reviewReply(for: decision)
         }
 
-        // Structured-edit enforcement (shared with Claude/Grok): deny raw shell that mutates a
-        // workspace file (`sed -i`, `echo > file`, `tee`, …) so it can't bypass the
-        // fileChange→trunk-commit + conflict path. Best-effort at this layer — Codex only asks when
-        // its sandbox/approval policy requires it; the residue-capture backstop covers the rest.
-        if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue,
-            let reason = WorktreeMutationGuard.denialReason(command: command)
-        {
-            try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: reason)))
-            return
+        // Raw-shell writes take real locks instead of being refused (shared with Claude/Grok;
+        // docs/NASH.md §5.2). Every workspace file the command authors is arbitrated exactly like a
+        // fileChange's paths, so the write is conflict-checked before it happens and lands in the
+        // trunk after; only a target too dynamic to name is still denied. Best-effort at this layer
+        // — Codex only asks when its sandbox/approval policy requires it; the residue-capture
+        // backstop covers the rest.
+        if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue {
+            let clearance: ShellWriteClearance
+            if let conflictCoordinator {
+                clearance = await conflictCoordinator.arbitrateShellWrites(
+                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: agentShellWorkdir, toolUseID: request.params["itemId"]?.stringValue)
+            } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
+                clearance = .deny(reason)
+            } else {
+                clearance = .clear
+            }
+            if case .deny(let reason) = clearance {
+                try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: reason)))
+                return
+            }
         }
 
         // Auto-allow Nucleic's own MCP tools: our `nucleic` server already gates each tool through

@@ -81,6 +81,15 @@ public struct ArbitrationOutcome: Sendable, Equatable {
     }
 }
 
+/// Whether a raw-shell write may run, from ``ConflictCoordinator/arbitrateShellWrites(sessionID:command:workdir:toolUseID:)``.
+/// `.clear` means the locks on every worktree file the command writes are held by this session;
+/// `.deny` carries the agent-facing reason (a conflict resolved against it, a re-ground notice, or
+/// a target too dynamic to lock).
+public enum ShellWriteClearance: Sendable, Equatable {
+    case clear
+    case deny(String)
+}
+
 /// The user's button choice in the conflict prompt (maps to a `ConflictResolution`).
 public enum ConflictChoice: Sendable, Equatable {
     case `defer`

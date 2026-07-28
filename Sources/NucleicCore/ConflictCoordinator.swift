@@ -26,6 +26,54 @@ public actor ConflictCoordinator {
         return await arbiter.arbitrate(sessionID: sessionID, task: task, files: files, toolUseID: toolUseID)
     }
 
+    /// Take the file locks a raw-shell write needs *before* the command runs — the Bash-tool twin
+    /// of the edit gate (docs/NASH.md §5.2, docs/LOCKING.md §4.2).
+    ///
+    /// `command` is the shell command about to run and `workdir` the directory it runs in (the
+    /// container workdir for a sandboxed session, else the host worktree), which is what turns the
+    /// command's relative write targets into paths the arbiter can lock. Every named worktree file
+    /// the command writes is arbitrated exactly like an `Edit`: contention queues this call until
+    /// the holder's work lands, a defer/cancel comes back as a denial, and an update-on-grant
+    /// re-ground blocks the command once so the agent re-reads before it overwrites.
+    ///
+    /// A mutation whose target can't be named statically (`patch` applying a diff, a glob, an
+    /// unexpanded `$VAR`) is refused outright: a lock needs a path.
+    public func arbitrateShellWrites(
+        sessionID: SessionID, command: String, workdir: String?, toolUseID: String?
+    ) async -> ShellWriteClearance {
+        if let reason = WorktreeMutationGuard.denialReason(command: command) {
+            return .deny(reason)
+        }
+        let writes = WorktreeMutationGuard.lockableWrites(command: command, workdir: workdir)
+        guard !writes.isEmpty, let arbiter else { return .clear }
+        let outcome = await arbiter.arbitrate(
+            sessionID: sessionID, task: "", files: writes, toolUseID: toolUseID)
+        switch outcome.resolution {
+        case .deferred:
+            return .deny(
+                "This command writes \(Self.pathList(writes)), which conflicts with another active "
+                    + "Nucleic agent; the work was added to the to-do list. Stop now and do not "
+                    + "retry — tell the user it was deferred.")
+        case .cancelled:
+            return .deny(
+                "This command writes \(Self.pathList(writes)), which conflicts with another active "
+                    + "Nucleic agent, and the user cancelled it. Stop now and do not retry.")
+        case .proceed, .noConflict:
+            // Lock held. If update-on-grant pulled a parent change into a file this command is
+            // about to overwrite, block it once with the scoped diff so the agent re-grounds; the
+            // lock is held, so its retry re-grants instantly and runs (LOCKING §4.5).
+            if let notice = outcome.refreshNotice { return .deny(notice) }
+            return .clear
+        }
+    }
+
+    private static func pathList(_ paths: [String]) -> String {
+        let names = paths.map { ($0 as NSString).lastPathComponent }
+        return names.count <= 3
+            ? names.joined(separator: ", ")
+            : "\(names.prefix(3).joined(separator: ", ")) +\(names.count - 3) more"
+    }
+
     /// Forward a git op the interceptor shim observed to the arbiter. Best-effort: dropped when
     /// no arbiter is attached (tests / early startup).
     public func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
