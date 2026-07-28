@@ -961,7 +961,17 @@ public final class AppStore: ConflictArbiter {
     /// edit began, not after autoship" leak). Pruned to the live held set each pass; cleared when the
     /// session releases everything or is forgotten. Turn-end still reaps never-written declarations
     /// via `releaseCompletedSessionLocks`, which is a deliberate lifecycle sweep, not this poll.
-    private var materializedLockWork: [SessionID: Set<String>] = [:]
+    ///
+    /// The value is the **parent-side blob sha** of that path at the moment the divergence was
+    /// observed (`Self.absentFromParent` when the parent didn't have the file). "No longer differs
+    /// from the parent" alone does not mean the work landed — `git reset --hard`, `git restore`,
+    /// `git checkout <parent> -- <path>` and `git stash` all reach that state by *discarding or
+    /// parking* the work, with the parent untouched. Landing is distinguished by the parent having
+    /// **moved**: if the recorded blob still matches the parent's blob, the worktree merely
+    /// reverted to content the parent always had, and the lock is kept (LOCKING §4.4).
+    private var materializedLockWork: [SessionID: [String: String]] = [:]
+    /// `materializedLockWork` value meaning "the parent had no such path". Never a real sha.
+    private static let absentFromParent = ""
     /// A wire-arbitrated session's origin (CARBON_SHARDING §17.5): the device running it and
     /// the project its request named. This is how the authority attributes ledger events for
     /// a session it has no controller for — and why the waiter-reap check must not cull such
@@ -4423,7 +4433,7 @@ public final class AppStore: ConflictArbiter {
         // re-acquires the same file its pre-write window re-arms from scratch and isn't misread as
         // "already landed". Done before the controller guard so it still fires during teardown.
         if case .released(let paths) = event, var m = materializedLockWork[sessionID] {
-            m.subtract(paths)
+            for p in paths { m[p] = nil }
             materializedLockWork[sessionID] = m.isEmpty ? nil : m
         }
         guard let controller = controllers[sessionID] else { return }
@@ -4729,9 +4739,100 @@ public final class AppStore: ConflictArbiter {
     ) async {
         guard await controller.hasWorktree else { return }
         guard let unmerged = try? await controller.unmergedFiles() else { return }
-        let alreadyDiffering = Set(candidates).intersection(unmerged)
+        // Directory-aware, matching `heldPathDisposition` — a declared *area* (or a path inside a
+        // submodule) is diverging when git reports anything overlapping it, never by string equality.
+        let alreadyDiffering = Set(candidates).filter { candidate in
+            unmerged.contains { ConflictDetector.pathsOverlap(candidate, $0) }
+        }
         guard !alreadyDiffering.isEmpty else { return }
-        materializedLockWork[sessionID, default: []].formUnion(alreadyDiffering)
+        // Stamp each with the parent's current blob, so a later "no longer differs" can be told
+        // apart from a discard/stash that reverted to that same blob (LOCKING §4.4).
+        guard let parentBlobs = try? await controller.parentBlobSHAs(Array(alreadyDiffering))
+        else { return }  // fail safe: seed nothing; the poll re-arms on its next pass
+        for path in alreadyDiffering {
+            materializedLockWork[sessionID, default: [:]][path] =
+                parentBlobs[path] ?? Self.absentFromParent
+        }
+    }
+
+    /// How a holder's currently-held paths split for release purposes (LOCKING §4.4) — the one
+    /// place "has this landed?" is decided, shared by the reconcile poll and the turn-end sweep so
+    /// the two can't drift apart (they did: the sweep used a bare `held − unmerged`).
+    private struct HeldPathDisposition {
+        /// Materialized work that no longer differs from the parent **and** whose parent-side blob
+        /// moved to get there — a genuine landing (merge, squash, rebase, or the accepted
+        /// coincidental-identical-parent case, LOCKING §12.2).
+        var landed: Set<String> = []
+        /// Materialized work that no longer differs from the parent, but the parent never moved —
+        /// so nothing landed. The agent reset/restored/stashed it, or edited and reverted. These
+        /// are indistinguishable from content alone, so the two callers bias differently: the poll
+        /// **holds** them (a `git stash` mid-turn is routinely popped straight back, and handing a
+        /// sibling that file is the divergence the lock exists to prevent), while the turn-end
+        /// sweep **reaps** them (the turn is over, so a discarded edit shouldn't pin the file).
+        var settledWithoutLanding: Set<String> = []
+        /// Held paths never observed to differ from the parent: declarations the edit gate or
+        /// `check_conflict` took that the agent never actually wrote. The poll holds these (the
+        /// write may still be coming); the turn-end sweep reaps them.
+        var neverWritten: Set<String> = []
+    }
+
+    /// Split `held` into landed / never-written for `sessionID`, arming and pruning
+    /// `materializedLockWork` as it goes.
+    ///
+    /// **Throws rather than guessing** — every caller must fail CLOSED. A git failure here (an
+    /// `index.lock` race with the agent's own git, a parentRef that won't resolve) must never be
+    /// coerced into "nothing differs ⇒ everything landed", which would free work that never merged.
+    private func heldPathDisposition(
+        _ sessionID: SessionID, controller: SessionController, held: Set<String>
+    ) async throws -> HeldPathDisposition {
+        let unmerged = Set(try await controller.unmergedFiles())
+        var materialized = materializedLockWork[sessionID] ?? [:]
+        defer {
+            materialized = materialized.filter { held.contains($0.key) }  // prune to the live set
+            materializedLockWork[sessionID] = materialized.isEmpty ? nil : materialized
+        }
+        // Does a held path still have unmerged work under (or at) it? Matched by directory-aware
+        // OVERLAP, not string equality, because the two sides speak different vocabularies:
+        //
+        // - A held path can be a DIRECTORY (`check_conflict` invites "files/areas"), and the lock
+        //   table blocks siblings on it via the same overlap rule — but `git --name-only` never
+        //   emits a directory, so exact subtraction always classified it as nothing-to-protect and
+        //   freed it while files under it were unmerged.
+        // - Conversely git reports a SUBMODULE as its gitlink (`sub`), never `sub/foo.txt`, so an
+        //   exact match never fired for a lock on a file inside one.
+        //
+        // `pathsOverlap` is componentwise, so `src` still never matches `src2/x` (Conflict.swift).
+        func diverges(_ heldPath: String) -> Bool {
+            unmerged.contains { ConflictDetector.pathsOverlap(heldPath, $0) }
+        }
+        // Arm: any held path observed diverging now, stamped with the parent's blob at this moment.
+        let newlyDiffering = held.filter { materialized[$0] == nil && diverges($0) }
+        if !newlyDiffering.isEmpty {
+            let blobs = try await controller.parentBlobSHAs(Array(newlyDiffering))
+            for path in newlyDiffering {
+                // A directory resolves to its TREE sha, which is exactly the right thing: it moves
+                // when anything beneath it moves.
+                materialized[path] = blobs[path] ?? Self.absentFromParent
+            }
+        }
+        var result = HeldPathDisposition()
+        result.neverWritten = held.filter { materialized[$0] == nil && !diverges($0) }
+        // Candidates: materialized, still held, no longer differing. Landed only if the PARENT is
+        // what moved — otherwise the worktree was reset/restored/stashed back onto the parent's
+        // own unchanged content and nothing landed at all.
+        let settled = held.filter { materialized[$0] != nil && !diverges($0) }
+        if !settled.isEmpty {
+            let parentNow = try await controller.parentBlobSHAs(Array(settled))
+            for path in settled {
+                if (parentNow[path] ?? Self.absentFromParent) != materialized[path] {
+                    result.landed.insert(path)
+                } else {
+                    result.settledWithoutLanding.insert(path)
+                }
+            }
+        }
+        for path in result.landed { materialized[path] = nil }  // released → re-arm fresh on re-acquire
+        return result
     }
 
     // MARK: - Host-command concurrency (HOST_EXEC §concurrency)
@@ -5304,6 +5405,13 @@ public final class AppStore: ConflictArbiter {
             // but run — and land — on their own host, which detects the landing and proxies
             // the release. Never treat "no local controller" as dead for them.
             guard remoteLockSessions[sid] == nil else { continue }
+            // A session mid-transfer has had its controller detached synchronously
+            // (`moveSession`) while its worktree still holds unmerged work — the transfer quiesce
+            // *commits* that work, it never merges it upward. Treating the missing controller as
+            // "gone" would free those files for the whole transfer, and a pre-tombstone failure
+            // restores the controller without re-acquiring anything. It isn't dead: skip it, as
+            // every other controller sweep here already does.
+            guard !transferringSessions.contains(sid) else { continue }
             let heldPaths = await lockManager.heldPaths(sid)
             guard let controller = controllers[sid] else {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(no-controller) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
@@ -5323,9 +5431,21 @@ public final class AppStore: ConflictArbiter {
                 default: return false
                 }
             }()
-            let staleFavorite = session.favorite && sessionIsCompleted
-                && (autoArchiveIdleInterval.map { session.updatedAt <= now().addingTimeInterval(-$0) } ?? false)
-            if session.status.isTerminal || session.archived || staleFavorite {
+            let idleTooLong =
+                autoArchiveIdleInterval.map { session.updatedAt <= now().addingTimeInterval(-$0) } ?? false
+            let staleFavorite = session.favorite && sessionIsCompleted && idleTooLong
+            // `.error` and `.interrupted` are terminal *statuses* but RESUMABLE *chats*: an errored
+            // turn (a backend crash, an API failure, a rate-limit abort) leaves the agent's dirty,
+            // unmerged edits on disk, and the user retries and keeps working in that same worktree.
+            // Dumping every lock here handed a sibling a file mid-edit — the reported integrity
+            // failure, and a direct violation of LOCKING invariant 4 ("release only on
+            // merge-into-parent"). Such a session falls through to the content-verified landed
+            // check below instead, which frees exactly what has landed and holds the rest. The
+            // idle backstop still applies, so a genuinely abandoned errored chat can't strand a
+            // lock forever — it gives up on the same clock as a stale favorite.
+            let resumableTerminal =
+                (session.status == .error || session.status == .interrupted) && !idleTooLong
+            if (session.status.isTerminal && !resumableTerminal) || session.archived || staleFavorite {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
                 materializedLockWork[sid] = nil
                 await lockManager.releaseAll(sid); continue
@@ -5338,43 +5458,44 @@ public final class AppStore: ConflictArbiter {
             }
             let held = Set(heldPaths)
             guard !held.isEmpty else { continue }
-            // Fail CLOSED: a git failure computing the unmerged set (an `index.lock` race with the
-            // agent's own git in the shared worktree, an unresolvable parentRef mid-operation) must
-            // NOT release a lock. A bare `try? … ?? []` would coerce the error into "nothing
-            // unmerged → release everything", freeing work that never landed (LOCKING invariant 4).
-            // Keep what's held and retry on the next pass.
-            let unmerged: Set<String>
-            do {
-                unmerged = Set(try await controller.unmergedFiles())
-            } catch {
-                lockLog.notice("LOCKTRACE reconcile unmerged-failed keep session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+            // A rebase/merge/cherry-pick/revert in flight checks the target out into the worktree
+            // before replaying, so mid-operation EVERY path the session changed transiently matches
+            // the parent. Releasing on that snapshot would dump the holder's entire lock set on a
+            // state that is about to be undone. The tree isn't authoritative until it settles —
+            // skip this holder and retry next pass. (Also fail closed if we can't even tell.)
+            let gitOp: String?
+            do { gitOp = try await controller.worktreeOperationInProgress() } catch {
+                lockLog.notice("LOCKTRACE reconcile gitop-check-failed keep session=\(sid.rawValue, privacy: .public) error=\(String(describing: error), privacy: .public)")
                 continue
             }
-            // Gate the detected-landing release on the edit having actually **materialized**: a held
-            // file counts as landed only if it was observed to differ from the parent while held and
-            // has *since* matched the parent again (an actual merge). A file that has never differed
-            // is either a pre-write edit-gate acquisition (the lock is taken before the CLI writes,
-            // LOCKING §4.5) or an in-flight re-ground — nothing has landed, so releasing it would let
-            // a sibling grab the file mid-edit and diverge (the non-nvrsion leak). We record what is
-            // currently unmerged, then release only the intersection of "held ∧ ever-materialized"
-            // that no longer differs. (Never-written declarations are still reaped at turn-end by
-            // `releaseCompletedSessionLocks`, a lifecycle sweep — this poll intentionally holds them.)
-            var materialized = materializedLockWork[sid] ?? []
-            materialized.formUnion(unmerged.intersection(held))
-            let landed = held.intersection(materialized).subtracting(unmerged)
-            materialized.subtract(landed)          // released → forget so a re-acquire re-arms fresh
-            materialized.formIntersection(held)    // prune to the live held set
-            materializedLockWork[sid] = materialized.isEmpty ? nil : materialized
-            if !landed.isEmpty {
+            if let gitOp {
+                lockLog.notice("LOCKTRACE reconcile skip(\(gitOp, privacy: .public)-in-progress) session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public)")
+                continue
+            }
+            // Fail CLOSED: a git failure deciding what landed (an `index.lock` race with the
+            // agent's own git in the shared worktree, an unresolvable parentRef mid-operation) must
+            // NOT release a lock — that would coerce the error into "nothing unmerged → release
+            // everything", freeing work that never landed (LOCKING invariant 4). Keep what's held
+            // and retry on the next pass.
+            let disposition: HeldPathDisposition
+            do {
+                disposition = try await heldPathDisposition(sid, controller: controller, held: held)
+            } catch {
+                lockLog.notice("LOCKTRACE reconcile landed-check-failed keep session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+                continue
+            }
+            // Only the genuinely-landed set. Never-written declarations stay held here (the write
+            // may still be coming — the lock is taken *before* the CLI writes, LOCKING §4.5);
+            // turn-end (`releaseCompletedSessionLocks`) is what reaps those.
+            if !disposition.landed.isEmpty {
                 await lockManager.release(
-                    sid, paths: Array(landed),
+                    sid, paths: Array(disposition.landed),
                     requiredHeads: await landedRequiredHeads(for: sid))
             } else {
-                // Still held: either its files still differ from the parent, or their edit hasn't
-                // materialized yet (held pre-write / mid-re-ground). This line reveals *why* a lock
-                // lingers — e.g. `unmerged` still lists them (target/parentRef mismatch), or the work
-                // didn't actually land where we look, or it's a not-yet-written acquisition.
-                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public) materialized=\(materialized.sorted().joined(separator: ","), privacy: .public)")
+                // Still held. This line reveals *why*: the files still differ from the parent, or
+                // their edit hasn't materialized yet (held pre-write / mid-re-ground), or they
+                // stopped differing without the parent moving (a discard/stash, not a landing).
+                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) neverWritten=\(disposition.neverWritten.sorted().joined(separator: ","), privacy: .public)")
             }
         }
         let raw = await lockManager.rawState()
@@ -5386,7 +5507,8 @@ public final class AppStore: ConflictArbiter {
             var heldBySession: [SessionID: Set<String>] = [:]
             for h in raw.holds { heldBySession[h.session, default: []].insert(h.path) }
             materializedLockWork = materializedLockWork.reduce(into: [:]) { acc, entry in
-                let live = entry.value.intersection(heldBySession[entry.key] ?? [])
+                let stillHeld = heldBySession[entry.key] ?? []
+                let live = entry.value.filter { stillHeld.contains($0.key) }
                 if !live.isEmpty { acc[entry.key] = live }
             }
         }
@@ -5577,6 +5699,11 @@ public final class AppStore: ConflictArbiter {
         case .dropped(let count):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
+        case .policy(let lever, let value, let action, _):
+            // A refused lever is an agent trying to switch off the layer recording it (docs/NASH.md
+            // §4.3), so this logs at `error` — it is the one kind here that is never routine.
+            commandLog.error(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=policy action=\(action, privacy: .public) lever=\(lever, privacy: .public) value=\(value, privacy: .public)")
         }
     }
 
@@ -5718,31 +5845,68 @@ public final class AppStore: ConflictArbiter {
     ///   landing (its `unmergedFiles` is empty by construction, and the poll skips it entirely).
     ///   Release everything it holds.
     ///
+    /// Skipped when a NEW turn is already in flight (fail closed — see the guard below).
+    ///
     /// Internal (not private) only so `AppStoreTests` can drive it directly — completion is
     /// classification-driven and awkward to combine with a manual lock acquire in a test.
     func releaseCompletedSessionLocks(_ sessionID: SessionID) async {
+        guard !transferringSessions.contains(sessionID) else { return }  // not gone — see reconcileLocks
         guard let controller = controllers[sessionID] else {
             await lockManager.releaseAll(sessionID); return
         }
+        // Fail CLOSED on a STALE sweep. This is driven from a detached classify task, and a user
+        // follow-up queued mid-turn starts the instant the previous turn ends — so the chat can
+        // already be in a *new* turn by the time this runs. That turn's edit gate acquires a path
+        // BEFORE the CLI writes it (LOCKING §4.5), so the path is legitimately held and
+        // legitimately not-yet-divergent: indistinguishable here from the ended turn's
+        // never-written declaration, and reaping it hands a sibling a file mid-write — the very
+        // divergence the lock exists to prevent. The ended turn's stale declarations are not worth
+        // that; skip, and let the new turn's own end sweep reap both. (`setDisposition` refuses a
+        // stale classification on exactly this signal.) Recoverable by construction: the landed
+        // poll, lifecycle, and the manual button all still release.
+        // Cheap check first: this runs at the head of EVERY turn end, and the overwhelming majority
+        // of turns hold no locks at all (a conversational turn, a non-Control project). Bail before
+        // any controller hop, so the common case costs one actor read and nothing else.
         let held = await lockManager.heldPaths(sessionID)
         guard !held.isEmpty else { return }
+        guard !(await controller.snapshot.session.status.hasTurnInFlight) else {
+            lockLog.notice("LOCKTRACE completion skip(turn-in-flight) session=\(sessionID.rawValue, privacy: .public)")
+            return
+        }
         if await controller.hasWorktree {
-            // Fail CLOSED. The landed set is `held − unmerged`, so if we can't compute what's
-            // still unmerged we must NOT release: a bare `try? … ?? []` coerces a git failure
-            // (an `index.lock` race with the agent's own git in the shared worktree, a parentRef
-            // that won't resolve mid-operation) into "nothing unmerged → everything landed",
-            // dumping every lock on work that never merged (LOCKING invariant 4). Keep the locks
-            // and let the backstop poll retry once git is healthy.
-            let unmerged: Set<String>
-            do {
-                unmerged = Set(try await controller.unmergedFiles())
-            } catch {
-                lockLog.notice("LOCKTRACE completion unmerged-failed keep-all session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+            // Mid-rebase/merge/cherry-pick the working tree is transient and matches the parent for
+            // everything — never sweep on that (see the poll's identical guard). Fail closed.
+            let gitOp: String?
+            do { gitOp = try await controller.worktreeOperationInProgress() } catch {
+                lockLog.notice("LOCKTRACE completion gitop-check-failed keep-all session=\(sessionID.rawValue, privacy: .public) error=\(String(describing: error), privacy: .public)")
                 return
             }
-            let landed = Set(held).subtracting(unmerged)
+            if let gitOp {
+                lockLog.notice("LOCKTRACE completion skip(\(gitOp, privacy: .public)-in-progress) session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
+                return
+            }
+            // Fail CLOSED: if we can't decide what landed we must NOT release — a bare
+            // `try? … ?? []` coerces a git failure (an `index.lock` race with the agent's own git,
+            // a parentRef that won't resolve) into "nothing unmerged → everything landed", dumping
+            // every lock on work that never merged (LOCKING invariant 4). Keep the locks and let
+            // the backstop poll retry once git is healthy.
+            let disposition: HeldPathDisposition
+            do {
+                disposition = try await heldPathDisposition(
+                    sessionID, controller: controller, held: Set(held))
+            } catch {
+                lockLog.notice("LOCKTRACE completion landed-check-failed keep-all session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) error=\(String(describing: error), privacy: .public)")
+                return
+            }
+            // The sweep's remit is broader than the poll's: the turn is over, so nothing is
+            // mid-edit. Free what landed, the declarations the agent never wrote, AND the edits it
+            // discarded/reverted — all of which would otherwise pin a file until relaunch. (The
+            // poll deliberately holds the last two *during* a turn; see `HeldPathDisposition`.)
+            let landed = disposition.landed
+                .union(disposition.neverWritten)
+                .union(disposition.settledWithoutLanding)
             guard !landed.isEmpty else {
-                lockLog.notice("LOCKTRACE completion still-unmerged session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public) unmerged=\(unmerged.sorted().joined(separator: ","), privacy: .public)")
+                lockLog.notice("LOCKTRACE completion still-unmerged session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
                 return
             }
             lockLog.notice("LOCKTRACE completion release-landed session=\(sessionID.rawValue, privacy: .public) landed=\(landed.sorted().joined(separator: ","), privacy: .public)")
@@ -9003,6 +9167,21 @@ public final class AppStore: ConflictArbiter {
         let intelligence = self.intelligence
         intelligenceWorkSeq += 1
         classifyTask = Task {
+            // Turn-end lock sweep — FIRST, before anything that can suspend for seconds. It frees
+            // only paths with no unmerged divergence (already landed, or acquired by the edit gate
+            // and never actually written), so an interrupted/errored turn can't leak a pre-write
+            // lock that blocks sibling chats until relaunch, while genuinely dirty work stays
+            // locked exactly as before (LOCKING invariant 4).
+            //
+            // It runs here rather than at the end of this task for two reasons. (1) Every ending
+            // must sweep, and the paths below `return` early — a turn with no assistant prose (the
+            // canonical "interrupted mid-tool-call" case, precisely the leak this sweep exists to
+            // reap) and the dead-wait continuation both skipped it entirely. (2) Everything below
+            // awaits an on-device classification that takes seconds, during which a queued
+            // follow-up turn starts and its edit gate pre-write-acquires paths; sweeping first
+            // shrinks that staleness window to ~nothing (and the sweep's own in-flight guard
+            // fails closed if it loses the race anyway).
+            await self.releaseCompletedSessionLocks(sessionID)
             let events = await controller.transcriptSoFar()
             // No assistant prose this turn → leave it as plain "awaiting input".
             guard let reply = HeuristicSummary.lastTurn(events).reply,
@@ -9084,12 +9263,6 @@ public final class AppStore: ConflictArbiter {
                 await self.releaseSandboxIfCompleted(sessionID)
                 await self.shipIfCompleted(sessionID)
             }
-            // Turn-end lock sweep — every ending, not just a clean completion. The sweep frees
-            // only paths with no unmerged divergence (already landed, or acquired by the edit
-            // gate and never actually written), so an interrupted/errored turn can't leak a
-            // pre-write lock that blocks sibling chats until relaunch, while genuinely dirty
-            // work stays locked exactly as before (LOCKING invariant 4).
-            await self.releaseCompletedSessionLocks(sessionID)
         }
     }
 
@@ -12004,10 +12177,29 @@ extension AppStore: SyncHostBridge {
     {
         guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
         let sid = SessionID(rawValue: request.sessionID)
-        // Record the session's origin: it has no local controller, so this map is both the
-        // reap exemption (its parked waiter isn't culled as "gone" — its own host re-acquires
-        // after a crash, the LOCKING §6.2 restart argument mesh-wide) and the ledger
-        // attribution source (device + project) for its events.
+        // AUTHORIZATION (§17.5). `sessionID` is attacker-chosen data on the wire, not a
+        // capability, so a peer must not be able to name a session it doesn't own. Two refusals:
+        //
+        // 1. A session running HERE arbitrates locally through `arbitrate` and never routes over
+        //    the wire. Accepting a remote acquire under its id would let a peer record itself as
+        //    that session's origin and then release its locks mid-edit (see `carbonLockRelease`).
+        // 2. A session already claimed by a DIFFERENT device while that device still holds locks
+        //    for it. A stale claim holding nothing stays re-claimable, so a transferred session
+        //    arbitrating from its new host isn't wedged out.
+        guard controllers[sid] == nil else {
+            lockLog.error("LOCKTRACE wire-acquire REFUSED(local-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return .cancelled
+        }
+        if let origin = remoteLockSessions[sid], origin.deviceID != deviceID,
+            !(await lockManager.heldPaths(sid).isEmpty)
+        {
+            lockLog.error("LOCKTRACE wire-acquire REFUSED(owned-by-other) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
+            return .cancelled
+        }
+        // Record the session's origin: it has no local controller, so this map is the reap
+        // exemption (its parked waiter isn't culled as "gone" — its own host re-acquires after a
+        // crash, the LOCKING §6.2 restart argument mesh-wide), the ledger attribution source
+        // (device + project) for its events, AND the authorization record a later release checks.
         remoteLockSessions[sid] = RemoteLockSession(
             deviceID: deviceID, projectUUID: request.projectUUID)
         switch await lockManager.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
@@ -12023,8 +12215,33 @@ extension AppStore: SyncHostBridge {
 
     public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {
         let sid = SessionID(rawValue: request.sessionID)
+        // AUTHORIZATION (§17.5). Releasing is the destructive half of arbitration — it hands the
+        // session's files to whoever is queued behind them — so it is honored ONLY from the device
+        // that owns the session. `deviceID` is the authenticated peer identity; the origin record
+        // is written when that device acquires (which is itself now ownership-checked). Without
+        // this, any control-scope peer could free ANY session's locks by naming its id, including
+        // a session running locally on this host, mid-edit.
+        //
+        // Refusing is safe: it leaves the lock held (fail closed, §17.3). The owning host's own
+        // landing-driven release retries, and the manual force-release remains the escape hatch.
+        guard let origin = remoteLockSessions[sid] else {
+            lockLog.error("LOCKTRACE wire-release REFUSED(not-a-remote-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return
+        }
+        guard origin.deviceID == deviceID else {
+            lockLog.error("LOCKTRACE wire-release REFUSED(wrong-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
+            return
+        }
+        guard origin.projectUUID == request.projectUUID else {
+            lockLog.error("LOCKTRACE wire-release REFUSED(wrong-project) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return
+        }
         // The landing host produced (and replicated) the fence heads before sending; the
         // authority publishes `released(paths, requiredHeads)` with them (§17.4 stage 1).
+        // These are a *liveness* hint, not a proof of landing: they only gate when each device
+        // observes the release. Trusting them from the wire is fine precisely because the release
+        // itself is now authorized above — the worst a malformed set can do is release as
+        // promptly as an unfenced one, i.e. today's single-host behavior.
         let heads = request.requiredHeads ?? []
         if let paths = request.paths {
             await lockManager.release(sid, paths: paths, requiredHeads: heads)

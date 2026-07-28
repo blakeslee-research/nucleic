@@ -80,14 +80,14 @@ public enum CommandInterceptor {
         env["NUCLEIC_SHELL_HOOK_URL"] = "http://\(host):\(port)\(MCPApprovalServer.shellEventPath)"
         env["NUCLEIC_SHELL_CAPTURE"] = shellCapture
         env["NUCLEIC_HOOK_TOKEN"] = token
-        // The nash rollback lever (docs/NASH.md M3): with `legacyShell` on, any nash reached
-        // through a narOS image's /bin/sh divert immediately re-execs the preserved real bash —
-        // the env travels with the agent process to every shell it spawns, so the whole session
-        // degrades to the legacy shell without an image change. `agentShellArgv` honors the same
-        // lever for Nucleic's own exec argv.
-        if ContainerServiceSettings.legacyShell {
-            env["NUCLEIC_NASH_DISABLE"] = "1"
-        }
+        // No `NUCLEIC_NASH_DISABLE` here, deliberately (docs/NASH.md §4.3). The rollback lever
+        // used to ride in this env and reach every shell the agent spawned — but the agent's
+        // environment is the agent's to write, so the same variable was a one-word, silent opt-out
+        // of the layer whose whole job is to observe that agent. nash now reads the lever only
+        // from the trusted, root-owned policy file (``nashPolicyPath``), which
+        // ``ContainerEngine/seed(_:in:)`` writes from this same setting; setting the variable is
+        // reported as an ignored `policy` event instead of honored. `agentShellArgv` still honors
+        // the lever directly for Nucleic's own exec argv.
         // The `BASH_ENV` bash tracer is superseded by nash (docs/NASH.md §1, §7.2) and retired once
         // nash is the default shell; until then it remains opt-in behind `commandTracing`.
         if commandTracing {
@@ -239,6 +239,53 @@ public enum CommandInterceptor {
     /// (`nash-default-shell`'s dpkg-divert — docs/NASH.md §7.1); absent everywhere else.
     public static let realBashPath = "/usr/bin/bash.real"
 
+    /// nash's trusted operator policy (docs/NASH.md §4.3) — the *only* channel nash takes its
+    /// levers from. Root-owned and not group/other-writable, which is the whole point: the agent's
+    /// environment is agent-writable, so levers that lived there (`NUCLEIC_NASH_DISABLE`,
+    /// `NUCLEIC_REAL_BASH`) let the observed process turn its own observation off in one word.
+    /// nash now refuses them from the environment and reports the attempt.
+    public static let nashPolicyPath = "/etc/nucleic/nash.conf"
+
+    /// The trusted policy's contents for a Nucleic-managed container.
+    ///
+    /// `require_observation=1` is the half that closes the *quiet* bypass — with it set, a shell
+    /// that finds its transport env stripped or `NUCLEIC_SHELL_CAPTURE=off` still observes, spooling
+    /// to `/var/spool/nucleic-nash` for the drain rather than running silently.
+    /// `disable` carries the ``ContainerServiceSettings/legacyShell`` rollback lever, which is why
+    /// the seed recipe (``ContainerEngine/seedRecipe``) includes the lever: flipping it re-seeds
+    /// reused containers so the file, not an agent-settable variable, moves the whole session.
+    public static func nashPolicySource(legacyShell: Bool = ContainerServiceSettings.legacyShell)
+        -> String
+    {
+        """
+        # nash operator policy — written by Nucleic (docs/NASH.md §4.3). nash reads its
+        # levers only from this file: it is root-owned and the agent's environment is not.
+        # Editing it by hand is an operator action; nothing an agent's command sets in the
+        # environment reaches these.
+        require_observation=1
+        real_bash=\(realBashPath)
+        disable=\(legacyShell ? "1" : "0")
+        """
+    }
+
+    /// The `sh` snippet that installs ``nashPolicySource(legacyShell:)`` at ``nashPolicyPath``.
+    /// Run as root from the container seed, so the file lands `root:root` — the ownership nash
+    /// checks before honoring a single line of it. `0644`: nash runs as the agent uid and has to
+    /// *read* it, so this is a trust boundary on **writes** only, and the file holds no secret.
+    public static func nashPolicyInstallScript(
+        legacyShell: Bool = ContainerServiceSettings.legacyShell
+    ) -> String {
+        let policyB64 = base64(nashPolicySource(legacyShell: legacyShell))
+        return """
+            mkdir -p \(nashPolicyDir) \
+            && printf %s \(shellQuote(policyB64)) | base64 -d > \(nashPolicyPath) \
+            && chown 0:0 \(nashPolicyPath) && chmod 0644 \(nashPolicyPath)
+            """
+    }
+
+    /// Parent of ``nashPolicyPath``.
+    static let nashPolicyDir = "/etc/nucleic"
+
     /// The argv for running a shell `command` inside a container under the agent shell
     /// (docs/NASH.md §7.2): prefer nash when present (baked into the image or seeded), and
     /// degrade transparently to `/bin/sh` when it isn't (custom images, pre-nash images —
@@ -247,7 +294,7 @@ public enum CommandInterceptor {
     ///
     /// Under the ``ContainerServiceSettings/legacyShell`` rollback lever the preference inverts:
     /// run the preserved real bash where the image has one (narOS divert), else plain `/bin/sh`
-    /// — which `hookEnv`'s `NUCLEIC_NASH_DISABLE=1` makes safe even where `/bin/sh` IS nash.
+    /// — which the seeded policy's `disable=1` (§4.3) makes safe even where `/bin/sh` IS nash.
     public static func agentShellArgv(_ command: String) -> [String] {
         if ContainerServiceSettings.legacyShell {
             return [

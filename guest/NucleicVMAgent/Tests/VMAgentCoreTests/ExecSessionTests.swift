@@ -218,7 +218,7 @@ import Testing
         // the only shell the exec surface runs (docs/NASH.md §7.5 — locked).
         let picked = ExecSession.shellInvocation(
             command: "echo hi", nashPath: nash, environment: ["A": "1"],
-            isExecutable: { $0 == nash })
+            isExecutable: { $0 == nash }, policyDisablesNash: { false })
         #expect(picked?.path == nash)
         #expect(picked?.args == ["-lc", "echo hi"])
         #expect(picked?.environment[ShellSpool.spoolEnvKey] == ShellSpool.defaultDir)
@@ -227,21 +227,30 @@ import Testing
         // No nash → the exec is REFUSED (nil → spawnError), never silently degraded to zsh.
         let absent = ExecSession.shellInvocation(
             command: "echo hi", nashPath: nash, environment: ["A": "1"],
-            isExecutable: { _ in false })
+            isExecutable: { _ in false }, policyDisablesNash: { false })
         #expect(absent == nil)
         #expect(ExecSession.nashMissingMessage.contains(nash))
 
-        // The in-guest operator break-glass is the sole exception: kill switch → zsh.
+        // The in-guest operator break-glass is the sole exception: the trusted policy's kill
+        // switch → zsh. It reads the root-owned file, NOT the environment — an agent that exports
+        // `NUCLEIC_NASH_DISABLE=1` gets nash anyway (docs/NASH.md §4.3).
         let disabled = ExecSession.shellInvocation(
-            command: "x", nashPath: nash,
-            environment: ["NUCLEIC_NASH_DISABLE": "1"], isExecutable: { _ in true })
+            command: "x", nashPath: nash, environment: [:], isExecutable: { _ in true },
+            policyDisablesNash: { true })
         #expect(disabled?.path == "/bin/zsh")
         #expect(disabled?.args == ["-c", "x"])
+
+        let envLever = ExecSession.shellInvocation(
+            command: "x", nashPath: nash,
+            environment: ["NUCLEIC_NASH_DISABLE": "1"], isExecutable: { _ in true },
+            policyDisablesNash: { false })
+        #expect(envLever?.path == nash)
 
         // An existing capture preference is preserved, not clobbered to tap.
         let meta = ExecSession.shellInvocation(
             command: "x", nashPath: nash,
-            environment: [ShellSpool.captureEnvKey: "meta"], isExecutable: { _ in true })
+            environment: [ShellSpool.captureEnvKey: "meta"], isExecutable: { _ in true },
+            policyDisablesNash: { false })
         #expect(meta?.environment[ShellSpool.captureEnvKey] == "meta")
     }
 }

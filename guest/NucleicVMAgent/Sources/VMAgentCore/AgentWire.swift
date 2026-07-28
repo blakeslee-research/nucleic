@@ -53,8 +53,9 @@ public enum AgentWire {
         // There is deliberately NO shell-selection request field: nash is the only shell the exec
         // surface runs (docs/NASH.md §7.5 — locked), so the wire offers nothing to override it
         // with. A legacy host that still sends `"shell"` is ignored. The lone exception is the
-        // in-guest operator break-glass `NUCLEIC_NASH_DISABLE=1` (§4.1), which is environment, not
-        // wire.
+        // in-guest operator break-glass (§4.1) — `disable=1` in the root-owned ``NashPolicy``
+        // file, which is an operator's `sudo` inside the guest, not wire and not environment
+        // (§4.3: an agent-writable channel is not a channel for an operator lever).
     }
 
     /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.5) — the macOS twin of the Linux agent's

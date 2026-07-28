@@ -11,7 +11,8 @@ extension ConnectionHandler {
     /// offers (docs/NASH.md §7.5, locked): a guest without nash replies with an actionable
     /// `spawnError` instead of degrading to another shell (provisioning hard-requires nash, so that
     /// only happens on a stale base). The lone exception is the in-guest operator break-glass
-    /// `NUCLEIC_NASH_DISABLE=1` (§4.1). The toolchain PATH resolves via `/etc/profile.d`, which
+    /// `disable=1` in the root-owned `NashPolicy` file (§4.1, §4.3 — not an env var, which the
+    /// agent could set for itself). The toolchain PATH resolves via `/etc/profile.d`, which
     /// provisioning mirrors from `/etc/zshenv` for nash's `-l` sourcing — so
     /// `xcodebuild`/`brew`/`node` resolve as before. The host has already composed any working
     /// directory + env exports into the script.

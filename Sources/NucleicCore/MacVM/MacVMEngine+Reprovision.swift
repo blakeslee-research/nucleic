@@ -69,7 +69,14 @@ extension MacVMEngine {
     //      (`-downloadComponent MetalToolchain`) is unreachable, and `xcrun` won't resolve `metal`
     //      unless a full Xcode is the selected developer dir. Provisioner Phase 7⅞ now also VERIFIES
     //      the result by compiling a probe kernel. Every v10 base is Metal-less, so force them all.
-    public static let macOSProvisioningRecipe = 11
+    // v12: the baked-in Xcode is now made READY, not just present. Phase 7⅞ accepts its license and
+    //      VERIFIES the acceptance functionally (`xcodebuild -version` as the agent — what a build
+    //      actually hits), falling back from `-license accept` to driving the interactive
+    //      `sudo xcodebuild -license` with its confirmations pre-fed; it also enables developer-tools
+    //      access (`DevToolsSecurity`, `_developer` group) so the first debug/test run doesn't pop an
+    //      auth panel no exec-only agent can answer. v11 bases can still stop at an unaccepted
+    //      license — a prompt with no TTY behind it — so force them all.
+    public static let macOSProvisioningRecipe = 12
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

@@ -1,7 +1,6 @@
 import AppKit
 import NucleicCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Renders the concrete content for a panel instance, keyed so each panel keeps its
 /// own state (terminal process, file selection) across redraws.
@@ -65,14 +64,20 @@ struct PanelContainer: View {
     /// Pane-specific controls placed in the prominent header, left of the close
     /// button (e.g. the editor's Save/Preview icons).
     var headerAccessory: AnyView = AnyView(EmptyView())
+    /// Asks the paneling root where a cursor position would drop this pane. The root owns
+    /// every region's geometry, so it — not the pane — decides what a drag is aimed at.
+    var resolveTarget: (CGPoint) -> PanelDropTarget? = { _ in nil }
     let onClose: () -> Void
 
     @Environment(PanelDragState.self) private var drag
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// This pane's own size, handed to the drag so the floating preview can keep its
+    /// proportions instead of guessing at them.
+    @State private var paneSize: CGSize = .zero
 
     /// True while *this* pane is the one being dragged. The body fades back and settles
-    /// a hair smaller, so the chip under the cursor reads as this pane lifted out of the
-    /// column — and the hole it is about to leave is legible before it lands.
+    /// a hair smaller, so the preview under the cursor reads as this pane lifted out of
+    /// the column — and the hole it is about to leave is legible before it lands.
     private var lifted: Bool { drag.isDragging(instance.id) }
 
     var body: some View {
@@ -84,9 +89,16 @@ struct PanelContainer: View {
             Divider()
             content
         }
-        .opacity(lifted ? 0.4 : 1)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { paneSize = $0 }
+        .opacity(lifted ? 0.35 : 1)
         .scaleEffect(lifted ? 0.985 : 1)
         .animation(PanelMotion.lift(reduceMotion), value: lifted)
+    }
+
+    private var chrome: PanelHeaderChrome {
+        PanelHeaderChrome(
+            instance: instance, subtitle: headerSubtitle, paneSize: paneSize,
+            resolveTarget: resolveTarget, onClose: onClose)
     }
 
     private var content: some View {
@@ -111,7 +123,7 @@ struct PanelContainer: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .background(AppTheme.sidebar)
-        .modifier(PanelHeaderChrome(instance: instance, onClose: onClose))
+        .modifier(chrome)
     }
 
     /// Matches `SessionDetailView`'s header: a headline title over a caption
@@ -131,7 +143,7 @@ struct PanelContainer: View {
         .padding(12)
         .frame(maxWidth: .infinity)
         .background(DetailSurface(layer: .inner))
-        .modifier(PanelHeaderChrome(instance: instance, onClose: onClose))
+        .modifier(chrome)
     }
 
     private var closeButton: some View {
@@ -149,6 +161,9 @@ struct PanelContainer: View {
 /// the only difference between them is how the title itself is drawn.
 private struct PanelHeaderChrome: ViewModifier {
     let instance: PanelInstance
+    let subtitle: String?
+    let paneSize: CGSize
+    let resolveTarget: (CGPoint) -> PanelDropTarget?
     let onClose: () -> Void
 
     @Environment(PanelLayoutStore.self) private var panels
@@ -156,6 +171,10 @@ private struct PanelHeaderChrome: ViewModifier {
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
+
+    private var payload: PanelDrag {
+        PanelDrag(instanceID: instance.id, kind: instance.kind)
+    }
 
     func body(content: Content) -> some View {
         content
@@ -171,26 +190,36 @@ private struct PanelHeaderChrome: ViewModifier {
             .contentShape(Rectangle())
             .onHover { inside in
                 hovering = inside
-                // `.set()` rather than push/pop, matching the resize handles: an
-                // unbalanced pop from a missed exit event leaves the whole window with
-                // the wrong cursor.
+                // Never while a drag is live: the pointer leaving this header mid-drag
+                // would otherwise reset the closed hand the drag put up. `.set()` rather
+                // than push/pop, matching the resize handles — an unbalanced pop from a
+                // missed exit event leaves the whole window with the wrong cursor.
+                guard drag.lift == nil else { return }
                 (inside ? NSCursor.openHand : NSCursor.arrow).set()
             }
             .animation(PanelMotion.hover(reduceMotion), value: hovering)
-            .onDrag {
-                let payload = PanelDrag(instanceID: instance.id, kind: instance.kind)
-                // Record the drag before handing AppKit the provider: the payload only
-                // comes back to us at drop time, but the source pane, the edge rails and
-                // the insertion bar all need to know about the drag right now.
-                MainActor.assumeIsolated { drag.begin(payload) }
-                let data = (try? JSONEncoder().encode(payload)) ?? Data()
-                return NSItemProvider(
-                    item: data as NSData, typeIdentifier: UTType.nucleicPanel.identifier)
-            } preview: {
-                Label(instance.kind.title, systemImage: instance.kind.systemImage)
-                    .font(.caption).padding(6)
-                    .background(AppTheme.surface, in: .rect(cornerRadius: 6))
-            }
+            // A plain gesture rather than `.draggable` / `.onDrag`: AppKit drag-and-drop
+            // needs a declared uniform type identifier, and this app has no bundle to
+            // declare one in — see the note on `PanelDragState`. Measured in the paneling
+            // root's space so the location can be hit-tested against the regions directly.
+            .gesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named(PanelDragState.rootSpace))
+                    .onChanged { value in
+                        if drag.lift == nil {
+                            drag.begin(payload, subtitle: subtitle, paneSize: paneSize,
+                                       at: value.location)
+                        }
+                        drag.move(to: value.location, target: resolveTarget(value.location))
+                    }
+                    .onEnded { value in
+                        // Resolved from the gesture, not from `drag.target`, so the landing
+                        // never depends on the order the state happens to be torn down in.
+                        let landing = resolveTarget(value.location)
+                        drag.end()
+                        if let landing {
+                            panels.drop(payload, into: landing.slot, at: landing.index)
+                        }
+                    })
             .contextMenu { moveMenu }
             .help("Drag to move this panel, or right-click to send it to another region")
     }

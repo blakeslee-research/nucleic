@@ -531,9 +531,19 @@ This is what gives a guest a `metal` compiler, and there is no alternative:
   selected developer dir, so removing Xcode after the download would take `metal` with it.
 
 `provision-macos-guest.sh` §7⅞ then finishes the job once per *base* rather than once per clone:
-`xcode-select` onto it, `-license accept`, `-runFirstLaunch`, `-downloadComponent MetalToolchain`
+`xcode-select` onto it, **accept the license**, `-runFirstLaunch`, `-downloadComponent MetalToolchain`
 (falling back to `-downloadPlatform macOS`), and finally a **verification** — resolve `metal` through
 `xcrun` and compile a probe kernel, because `-downloadComponent` can exit 0 with an unusable toolchain.
+
+The license step matters as much as the download: a *copied* Xcode refuses every `xcodebuild`/`xcrun`
+call with *"You have not agreed to the Xcode license agreements"* until root records the agreement, and
+an exec-only agent has no TTY to answer that prompt in. §7⅞ tries `sudo xcodebuild -license accept`,
+then — if the license is still outstanding — drives the interactive `sudo xcodebuild -license` with its
+confirmations pre-fed on stdin (`q`, `agree`), bounded by `run_timeout`. Acceptance is checked
+*functionally* after each attempt, by running `xcodebuild -version` as the agent (exactly what a build
+hits), because `-license accept` can exit 0 having recorded nothing. It also runs
+`DevToolsSecurity -enable` and adds the agent to the `_developer` group, so the first debug/test run in
+a clone doesn't pop the "Developer Tools Access needs to take control" authentication panel.
 A host with no Xcode in `/Applications` still yields a working base; §7⅞ warns that it has no `metal`.
 Budget roughly **6 GB** of base disk for this (Xcode ≈ 3.6 GB, the Metal toolchain asset ≈ 2.5 GB).
 

@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// The kinds of auxiliary panel that can sit around the chat. Adding a new panel
 /// type is a matter of adding a case here and a branch in `PanelHost`.
@@ -126,20 +125,13 @@ struct PanelLayout: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-/// The payload carried by a panel drag. A drag from the palette creates a new panel
-/// (`instanceID == nil`); a drag from an existing panel's header moves it
-/// (`instanceID` set), so the drop can remove it from its old slot.
-struct PanelDrag: Codable, Transferable, Sendable {
+/// The payload carried by a panel drag. A drag that creates a new panel leaves
+/// `instanceID` nil; a drag from an existing panel's header sets it, so the drop can
+/// remove it from its old slot.
+///
+/// Not `Transferable`: panel drags are gestures inside one window and never touch the
+/// pasteboard, which is what makes them work at all — see `PanelDragState`.
+struct PanelDrag: Equatable, Sendable {
     var instanceID: UUID?
     var kind: PanelKind
-
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: .nucleicPanel)
-    }
-}
-
-extension UTType {
-    /// In-app drag type for panels. Declared dynamically — these drags never leave
-    /// the app, so no Info.plist export is required.
-    static let nucleicPanel = UTType(exportedAs: "com.nucleic.panel")
 }

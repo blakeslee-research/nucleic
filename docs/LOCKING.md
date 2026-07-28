@@ -392,9 +392,25 @@ A lock releases when its file's work has **landed in the parent**, by any path:
                         complement (paths it does NOT list) have landed   # one process per holder
    ```
 
-   The worktree's content for `path` matches the parent ⇒ the work is reflected upstream ⇒
-   release. This is **per-file and content-based**, which is exactly why it is robust where
-   the old footprint was not:
+   **Content equality is necessary but NOT sufficient (2026-07-27).** "The worktree matches the
+   parent" is *also* how a worktree looks after `git reset --hard`, `git restore`,
+   `git checkout <parent> -- <path>` or `git stash` — the work was discarded or parked, the parent
+   never moved, and nothing landed. Releasing there frees a file the agent may `stash pop` straight
+   back onto. So a landing additionally requires **the parent to have moved**: when a path is first
+   observed diverging while held, `materializedLockWork` records the parent-side blob sha for it,
+   and release requires that sha to have *changed*. Merge, squash and rebase all move it; a
+   discard/park does not. The two consumers bias differently on the leftover case (settled, but the
+   parent never moved): the **poll holds** it — mid-turn a park is routinely popped back — while the
+   **turn-end sweep reaps** it, since the turn is over and a discarded edit shouldn't pin a file.
+
+   **Never act on a tree mid-operation (2026-07-27).** A rebase/merge/cherry-pick/revert in flight
+   checks the target out before replaying, so mid-operation *every* path the session changed
+   transiently matches the parent — a snapshot that would dump the holder's whole lock set on state
+   about to be undone. Both consumers skip a worktree with `rebase-merge`/`rebase-apply`/
+   `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD` present and retry once it settles.
+
+   Given those two rules, the check is **per-file and content-based**, which is why it is robust
+   where the old footprint was not:
    - Works for **merge, squash, and rebase** (content lands regardless of commit ancestry).
    - Detects **agent-performed and user-performed merges** — the core leak — because it never
      depended on `forceReleaseLocks` firing.
@@ -407,10 +423,67 @@ A lock releases when its file's work has **landed in the parent**, by any path:
    *Active* uncommitted edits to a locked file also still differ from the parent ⇒ the session
    legitimately keeps holding its own in-flight file (this is "active work," not "residue").
 
-3. **Lifecycle.** A terminal or archived holder releases everything (`releaseAll`), preserving
+   **Held paths and git paths are matched by OVERLAP, not equality (2026-07-27).** Acquisition
+   already blocks siblings with `ConflictDetector.pathsOverlap` (directory-aware), but release
+   compared held paths to `git --name-only` output by exact string, and the two speak different
+   vocabularies:
+
+   - A held path may be a **directory** — `check_conflict` invites "files/areas" — and git never
+     emits a directory, so an area lock was always classified as nothing-to-protect and freed
+     while files under it were unmerged.
+   - Git reports a **submodule** as its gitlink (`sub`), never `sub/foo.txt`, so a lock on a file
+     inside one never matched either.
+
+   Both directions are fixed by asking "does any unmerged path overlap this held path?".
+   `pathsOverlap` is componentwise, so `src` still never matches `src2/x`. A directory's
+   parent-side blob resolves to its **tree** sha, which moves when anything beneath it moves — so
+   the §4.4.2 parent-moved test works unchanged for areas.
+
+   The footprint diffs also run **`--no-renames`** (`GitWorktreeManager.unmergedFiles`): with
+   detection on, `--name-only` prints only a rename's *destination*, so a session that edited
+   `Old.swift` and then `git mv`'d it dropped `Old.swift` from the set, and its lock was freed
+   while that deletion was unmerged. Without detection git reports delete + add and both paths
+   stay accounted for. The set is only ever larger, which is the safe direction here.
+
+   **Known gap — case-only mismatch.** `normalize`/`pathsOverlap` are case-sensitive, so on a
+   case-insensitive filesystem an agent that spells a path `sources/foo.swift` takes a lock that
+   never matches git's `Sources/Foo.swift`. That is a *mutual-exclusion* hole (two sessions can
+   hold "the same" file and not block each other), not a premature release, and fixing it means
+   changing acquisition semantics — tracked separately.
+
+3. **Lifecycle.** An archived or *finished* holder releases everything (`releaseAll`), preserving
    today's behavior that "a finished/put-away session holds nothing."
+
+   **Exception — resumable terminals (2026-07-27).** `.error` and `.interrupted` are terminal
+   *statuses* but resumable *chats*: an errored turn (backend crash, API failure, rate-limit
+   abort) leaves the agent's dirty, unmerged edits on disk, and the user retries and keeps
+   working in that same worktree. Releasing there violated invariant 4 outright and handed a
+   sibling a file mid-edit — the reported integrity failure. Such a holder is **not** swept by
+   lifecycle; it falls through to the content-verified landed check (2, above), which frees
+   exactly what has landed and holds the rest. The idle backstop still applies (the same clock
+   as a stale favorite), so a genuinely abandoned errored chat cannot strand a lock forever.
+   A session **mid-transfer** is likewise not "gone" just because its controller was detached —
+   the transfer quiesce commits its work but never merges it upward, so it is skipped too.
 4. **Manual.** The "Release File Locks" button calls `releaseAll(openSessionID)` — kept as the
    escape hatch.
+
+5. **Turn end (`releaseCompletedSessionLocks`).** A fifth path this doc previously omitted. On
+   every classified turn end it frees the held paths with no unmerged divergence — work that
+   landed, plus edit-gate/`check_conflict` declarations the agent never actually wrote (which
+   would otherwise pin a file until relaunch). Content-verified and fail-closed on a git error,
+   exactly like (2).
+
+   **Ordering + staleness (2026-07-27).** It runs at the *head* of the turn-end task, before the
+   seconds-long disposition classification, for two reasons. It must fire on **every** ending —
+   previously a turn with no assistant prose (the canonical interrupted-mid-tool-call case, the
+   very leak it exists to reap) and the dead-wait continuation both returned before reaching it.
+   And running late made it **stale**: a follow-up turn queued mid-turn starts the instant the
+   previous one ends, and its edit gate acquires a path *before* the CLI writes it (§4.5) — held,
+   not yet divergent, and indistinguishable from a never-written declaration. Reaping that hands
+   a sibling a file mid-write. So the sweep additionally **fails closed while a turn is in
+   flight**: it skips entirely and the next turn's end reaps both turns' declarations. Holding a
+   stale declaration a little longer is recoverable (poll, lifecycle, manual button); releasing a
+   live one is not.
 
 Each release calls `poll(D)` so blocked waiters are granted immediately, not on the next tick.
 
@@ -711,7 +784,14 @@ diff/UI and as the basis of `hasLanded`, not as the lock authority.
 | Session commits but doesn't merge | **Held** | Still differs from parent |
 | Session has uncommitted edits to the file | **Held** | Active work differs from parent |
 | Unrelated untracked file appears | Unaffected | Per-file check ignores it |
-| Session archived / finished / interrupted | Released (all) | Lifecycle |
+| Agent `git stash`es / `reset --hard`s / reverts the edit | **Held** by the poll, reaped at turn end | Content matches the parent but the parent never moved — not a landing (§4.4.2) |
+| Rebase/merge/cherry-pick in progress in the worktree | **Held** | Transient tree — release never acts mid-operation (§4.4.2) |
+| Lock on a directory/area, unmerged file under it | **Held** | Overlap match, not string equality (§4.4.2) |
+| Session `git mv`s a file it edited | **Held** (both paths) | `--no-renames`, so the source path stays visible (§4.4.2) |
+| Session archived / finished | Released (all) | Lifecycle |
+| Session errored / interrupted (resumable), work unmerged | **Held** | Resumable terminal — content check only (§4.4.3) |
+| Session errored / interrupted, then idle past the archive clock | Released (all) | Lifecycle backstop |
+| Session mid-transfer (controller detached) | **Held** | Not gone — quiesce commits, never merges up (§4.4.3) |
 | "Release File Locks" pressed | Released (all) | Manual |
 
 *(2026-07-21: every "Released" above is the release **publication**; a given device

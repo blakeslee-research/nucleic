@@ -143,6 +143,9 @@ extension NashEvent.Kind {
         case .exec, .cd, .export: palette.neutral
         case .fallback: palette.attention
         case .dropped: palette.danger
+        // A refused lever is the strongest signal in this feed — something tried to switch its own
+        // observation off — so it takes the danger accent rather than the softer attention one.
+        case .policy: palette.danger
         }
     }
 }
@@ -184,14 +187,22 @@ private func looksSensitive(_ name: String) -> Bool {
 
 // MARK: - Row
 
-/// One emission: a quiet meta line (kind, time, emitter, size), the kind's own content line, and —
-/// for the kinds that intercepted bytes — a disclosure onto the payload itself.
+/// One emission on **one line**: time, a shell-native glyph for the kind, what happened, and a
+/// trailing metric. Everything else — the working directory, exit code, full target path, hash,
+/// pipeline slot — lives in the expansion.
+///
+/// The one-line rule is the whole layout. A log is scanned vertically, so every line a row spends
+/// is a row the reader doesn't see; `pwd -P` earning three lines (and repeating the same worktree
+/// path on all of them) buried the handful of rows that actually matter. The only row that spends a
+/// second line is one carrying intercepted bytes, which is exactly the row worth spending it on.
 struct NashEventRow: View {
     let event: NashEvent
     /// Resolved stage commands, for a `pipe` row. Empty for every other kind.
     let pipeStages: [Int: NashPipelineStage]
-    /// Only worth a column when the session has more than one emitter; otherwise every row would
-    /// repeat "Agent".
+    /// The session's worktree. A command's cwd is shown only when it *isn't* here — otherwise every
+    /// row repeats the one path the whole panel is already scoped to.
+    let worktreeRoot: String?
+    /// Only worth a glyph when the session has more than one emitter.
     let showsEnvironment: Bool
     let isExpanded: Bool
     let toggle: () -> Void
@@ -214,30 +225,26 @@ struct NashEventRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            metaLine
-            content
-            if let teaser = event.previewTeaser, !isExpanded {
+        VStack(alignment: .leading, spacing: 2) {
+            line
+            // Only the data-flow kinds get a second line, and only to show what actually crossed.
+            if let teaser = event.previewTeaser, !isExpanded, event.kind == .redirect || event.kind == .pipe {
                 Text(teaser)
                     .font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .padding(.leading, Self.gutter)
             }
-            if isExpanded, let preview = event.preview {
-                NashPayloadInspector(event: event, preview: preview, pipeFlow: pipeFlow, tint: accent)
-            }
+            if isExpanded { expansion }
         }
-        .padding(.vertical, 5)
-        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(hovering ? AppTheme.surface.opacity(0.6) : .clear, in: .rect(cornerRadius: 6))
+        .background(hovering ? AppTheme.surface.opacity(0.6) : .clear, in: .rect(cornerRadius: 5))
         .contentShape(.rect)
-        // The whole row is the disclosure target — a 10pt chevron is a poor click target in a
-        // narrow sidebar, and a row with no payload simply has nothing to toggle.
-        .onTapGesture { if hasPayload { toggle() } }
+        .onTapGesture { toggle() }
         .onHover { hovering = $0 }
-        .textSelection(.enabled)
         .contextMenu {
             Button("Copy Summary") { Clipboard.copy(event.summary) }
             if let preview = event.preview {
@@ -246,171 +253,239 @@ struct NashEventRow: View {
         }
     }
 
-    // MARK: Meta line
+    /// Width of the time + glyph gutter, so wrapped/second lines align under the content.
+    private static let gutter: CGFloat = 82
 
-    private var metaLine: some View {
-        HStack(spacing: 5) {
-            Image(systemName: event.kind.systemImage)
-                .font(.system(size: 9))
-                .foregroundStyle(accent)
-            Text(event.kind.badge)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(accent)
-            Text(event.at, format: .dateTime.hour().minute().second())
+    // MARK: The line
+
+    private var line: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(event.at, format: Self.clock)
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.quaternary)
+            // The operator as a shell user would write it — `$`, `>`, `>>`, `|`, `$()`. Denser than
+            // a word and read faster by the audience this panel has.
+            Text(glyph)
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(accent)
+                .frame(width: 24, alignment: .leading)
             if showsEnvironment {
-                Label(event.environment.label, systemImage: event.environment.systemImage)
-                    .font(.caption2)
+                Image(systemName: event.environment.systemImage)
+                    .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .help("Emitted by \(event.environment.label)")
+                    .help(event.environment.label)
             }
+            content
             Spacer(minLength: 4)
-            trailingMeta
-        }
-    }
-
-    @ViewBuilder
-    private var trailingMeta: some View {
-        if let bytes = event.bytes {
-            Text(NashEventLog.formatBytes(bytes))
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(bytes == 0 ? AnyShapeStyle(.tertiary) : AnyShapeStyle(accent))
-                .help(event.truncated
-                    ? "\(bytes) bytes crossed; nash captured only the head"
-                    : "\(bytes) bytes crossed")
-        }
-        if hasPayload {
+            metric
             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(.tertiary)
+                // Always reserved, revealed on hover: a chevron appearing on every row is noise,
+                // but a row whose width shifts on hover is worse.
+                .opacity(hovering || isExpanded ? 1 : 0)
         }
     }
 
-    // MARK: Per-kind content
+    private static let clock = Date.FormatStyle.dateTime
+        .hour(.twoDigits(amPM: .omitted)).minute().second()
+
+    /// The shell's own notation for what this event was.
+    private var glyph: String {
+        switch event.details {
+        case .command: "$"
+        case .directory: "cd"
+        case .environment: "="
+        // The operator as written, fd and all (`2>`), which is the most precise three characters
+        // available for a redirect.
+        case .redirect(let op, let fd, _): fd == 1 || fd == 0 ? op : "\(fd)\(op.drop(while: \.isNumber))"
+        case .substitution: "$()"
+        case .pipe: "|"
+        case .fallback: "!"
+        case .dropped: "✕"
+        case .policy: "⊘"
+        }
+    }
 
     @ViewBuilder
     private var content: some View {
         switch event.details {
-        case .command(let argv, let cwd, let exitCode, let durationMs, let pipeline):
-            commandContent(argv: argv, cwd: cwd, exitCode: exitCode, durationMs: durationMs, pipeline: pipeline)
-        case .directory(let from, let to):
-            primary(Text(to).font(.caption.monospaced()))
-            secondary("from \(from)")
-        case .environment(let op, let names):
-            environmentContent(op: op, names: names)
+        case .command(let argv, let cwd, let exitCode, _, _):
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(argv.first ?? "")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(exitCode == 0 ? AnyShapeStyle(.primary) : AnyShapeStyle(palette.danger))
+                    .layoutPriority(1)
+                if argv.count > 1 {
+                    Text(argv.dropFirst().joined(separator: " "))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if exitCode != 0 {
+                    Text("exit \(exitCode)")
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(palette.danger)
+                        .layoutPriority(1)
+                }
+                // Only when it isn't the worktree the panel is already scoped to.
+                if let elsewhere = cwdIfNotable(cwd) {
+                    Text("in \(elsewhere)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .layoutPriority(1)
+                }
+            }
+        case .directory(_, let to):
+            Text(abbreviate(to)).font(.caption.monospaced())
+        case .environment(_, let names):
+            environmentNames(names)
         case .redirect(let op, let fd, let target):
             let flow = NashRedirectFlow(op: op, fd: fd, target: target)
-            NashFlowLine(source: flow.source, destination: flow.destination, tint: accent)
-            secondary(flow.path.map { "\(flow.verb) \($0)" } ?? flow.verb)
+            // The full path, not the file name — a second line repeating it was the redundancy.
+            NashFlowLine(
+                source: flow.direction == .input ? (flow.path ?? flow.source) : flow.source,
+                destination: flow.direction == .input ? flow.destination : (flow.path ?? flow.destination),
+                tint: accent)
         case .substitution:
-            primary(Text("$( … )").font(.caption.monospaced()).foregroundStyle(accent))
-            secondary("command substitution — a value the transcript never shows")
-        case .pipe:
-            if let flow = pipeFlow {
-                NashFlowLine(source: flow.producer, destination: flow.consumer, tint: accent)
-                secondary(pipeCaption(flow))
-            }
-        case .fallback(let reason, let input):
-            primary(Text("Re-execed the real bash").foregroundStyle(palette.attention))
-            secondary(input.isEmpty ? reason : "\(reason) · \(input)")
-        case .dropped(let count):
-            primary(
-                Text("\(count) event\(count == 1 ? "" : "s") dropped under back-pressure")
-                    .foregroundStyle(palette.danger))
-            secondary("nash's buffer filled faster than it could ship — some emissions are missing")
-        }
-    }
-
-    @ViewBuilder
-    private func commandContent(
-        argv: [String], cwd: String, exitCode: Int, durationMs: Int?, pipeline: NashPipelineSlot?
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-            // argv[0] carries the weight: it's what you scan a column of commands for.
-            Text(argv.first ?? "")
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(exitCode == 0 ? AnyShapeStyle(.primary) : AnyShapeStyle(palette.danger))
-            if argv.count > 1 {
-                Text(argv.dropFirst().joined(separator: " "))
+            // The substituted value *is* the event; showing it inline saves the row a second line.
+            HStack(spacing: 5) {
+                Text(event.previewTeaser ?? "(no value)")
                     .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(event.previewTeaser == nil ? .tertiary : .secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            Spacer(minLength: 0)
-            if exitCode != 0 {
-                Text("exit \(exitCode)")
-                    .font(.caption2.monospacedDigit().weight(.medium))
-                    .foregroundStyle(palette.danger)
+        case .pipe:
+            if let pipeFlow {
+                NashFlowLine(source: pipeFlow.producer, destination: pipeFlow.consumer, tint: accent)
             }
-            if let durationMs {
-                Text(NashEventLog.formatDuration(durationMs))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
+        case .fallback(let reason, _):
+            Text("re-execed bash — \(reason)")
+                .font(.caption).foregroundStyle(palette.attention).lineLimit(1)
+        case .dropped(let count):
+            Text("\(count) event\(count == 1 ? "" : "s") dropped under back-pressure")
+                .font(.caption).foregroundStyle(palette.danger).lineLimit(1)
+        case .policy(let lever, let value, let action, _):
+            Text(
+                action == "honored"
+                    ? "operator lever \(lever)=\(value)"
+                    : "refused \(lever)=\(value) from the environment")
+                .font(.caption).foregroundStyle(palette.danger).lineLimit(1)
         }
-        secondary(commandCaption(cwd: cwd, pipeline: pipeline))
-    }
-
-    private func commandCaption(cwd: String, pipeline: NashPipelineSlot?) -> String {
-        let where_ = abbreviate(cwd)
-        guard let pipeline else { return where_ }
-        return "\(where_) · stage \(pipeline.index + 1) of \(pipeline.length)"
     }
 
     @ViewBuilder
-    private func environmentContent(op: String, names: [String]) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Text(op)
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(.primary)
-            // Wraps rather than truncating: `export A B C D` is a list, and a clipped list hides
-            // exactly the name you might have wanted to see flagged.
-            FlowLayout(spacing: 4) {
-                ForEach(names, id: \.self) { name in
-                    let sensitive = looksSensitive(name)
-                    Text(name)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(sensitive ? palette.attention : .secondary)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(
-                            (sensitive ? palette.attention : Color.secondary).opacity(0.12),
-                            in: .rect(cornerRadius: 3))
-                        .help(sensitive
-                            ? "Credential-shaped name. nash reports names only, never values."
-                            : "nash reports names only, never values.")
-                }
-            }
-            Spacer(minLength: 0)
+    private var metric: some View {
+        if let bytes = event.bytes {
+            Text(NashEventLog.formatBytes(bytes))
+                .font(.caption2.monospacedDigit().weight(.medium))
+                .foregroundStyle(bytes == 0 ? AnyShapeStyle(.quaternary) : AnyShapeStyle(accent))
+                .help(event.truncated ? "\(bytes) bytes crossed; nash captured only the head" : "\(bytes) bytes crossed")
+        } else if case .command(_, _, _, .some(let ms), _) = event.details {
+            Text(NashEventLog.formatDuration(ms))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.quaternary)
         }
     }
 
-    /// No "naming stages…" state any more: the link carries both its own names, so the only thing
-    /// still arriving late is the pipeline's total length (which comes from the stages' exec events).
-    private func pipeCaption(_ flow: NashPipeFlow) -> String {
-        guard let length = flow.length, length > 1 else { return "pipeline \(flow.pipelineID)" }
-        return "pipeline \(flow.pipelineID) · link \(flow.fromIndex + 1) of \(length - 1)"
+    private func environmentNames(_ names: [String]) -> some View {
+        FlowLayout(spacing: 4) {
+            ForEach(names, id: \.self) { name in
+                let sensitive = looksSensitive(name)
+                Text(name)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(sensitive ? palette.attention : .secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(
+                        (sensitive ? palette.attention : Color.secondary).opacity(0.12),
+                        in: .rect(cornerRadius: 3))
+                    .help(sensitive
+                        ? "Credential-shaped name. nash reports names only, never values."
+                        : "nash reports names only, never values.")
+            }
+        }
     }
 
-    // MARK: Building blocks
+    // MARK: Expansion
 
-    private func primary(_ text: Text) -> some View {
-        text.font(.caption).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+    /// Everything the line left out. Every row expands, not just the ones carrying bytes — that is
+    /// what lets the line drop the cwd/exit/path clutter without losing it.
+    private var expansion: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            NashFactList(facts: facts)
+            if let preview = event.preview {
+                NashPayloadInspector(
+                    event: event, preview: preview, pipeFlow: pipeFlow, tint: accent)
+            }
+        }
+        .padding(.leading, Self.gutter)
+        .padding(.top, 2)
     }
 
-    private func secondary(_ string: String) -> some View {
-        Text(string)
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
-            .lineLimit(1)
-            .truncationMode(.middle)
+    private var facts: [(String, String)] {
+        switch event.details {
+        case .command(_, let cwd, let exitCode, let durationMs, let pipeline):
+            // Not the argv: the line above already shows it in full. Only what the line left out.
+            var facts = [("in", cwd)]
+            if exitCode != 0 { facts.append(("exit", "\(exitCode)")) }
+            if let durationMs { facts.append(("took", NashEventLog.formatDuration(durationMs))) }
+            if let pipeline {
+                facts.append(("stage", "\(pipeline.index + 1) of \(pipeline.length)"))
+            }
+            return facts
+        case .directory(let from, let to):
+            return [("from", from), ("to", to)]
+        case .environment(let op, let names):
+            return [("operator", op), ("names", names.joined(separator: " "))]
+        case .redirect(let op, let fd, let target):
+            let flow = NashRedirectFlow(op: op, fd: fd, target: target)
+            return [
+                ("operator", op), ("stream", flow.direction == .input ? flow.destination : flow.source),
+                ("action", flow.verb), ("target", target ?? "inline (no path)"),
+            ] + byteFacts
+        case .substitution:
+            return byteFacts
+        case .pipe(let pipelineID, let fromIndex, let toIndex, _, _):
+            return [("pipeline", "\(pipelineID)"), ("link", "\(fromIndex + 1) → \(toIndex + 1)")]
+                + byteFacts
+        case .fallback(let reason, let input):
+            return [("reason", reason)] + (input.isEmpty ? [] : [("input", input)])
+        case .dropped(let count):
+            return [("dropped", "\(count)")]
+        case .policy(let lever, let value, let action, let note):
+            return [("lever", lever), ("value", value), ("action", action)]
+                + (note.isEmpty ? [] : [("note", note)])
+        }
     }
 
-    /// Home-relative and shortened from the front — the tail of a path is the part that identifies
-    /// it, and the panel is narrow.
+    private var byteFacts: [(String, String)] {
+        var facts: [(String, String)] = []
+        if let bytes = event.bytes {
+            facts.append(("bytes", "\(bytes)\(event.truncated ? " (preview capped)" : "")"))
+        }
+        if let hash = event.hash, !hash.isEmpty { facts.append(("hash", hash)) }
+        return facts
+    }
+
+    // MARK: Paths
+
+    /// The cwd, but only when it is worth a reader's attention: somewhere other than the worktree
+    /// this whole panel is scoped to.
+    private func cwdIfNotable(_ cwd: String) -> String? {
+        guard let worktreeRoot, !worktreeRoot.isEmpty else { return abbreviate(cwd) }
+        guard cwd != worktreeRoot else { return nil }
+        // Inside the worktree: the relative part is the only new information. `./` keeps it from
+        // reading as a bare word ("in sub" vs "in ./sub").
+        if cwd.hasPrefix(worktreeRoot + "/") { return "./" + cwd.dropFirst(worktreeRoot.count + 1) }
+        return abbreviate(cwd)
+    }
+
+    /// Home-relative and shortened from the front — the tail of a path identifies it.
     private func abbreviate(_ path: String) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         // Only at a path boundary — otherwise `/Users/ada2/proj` would render as `~2/proj`.
@@ -419,6 +494,30 @@ struct NashEventRow: View {
         let parts = shortened.split(separator: "/")
         if parts.count > 3 { shortened = "…/" + parts.suffix(2).joined(separator: "/") }
         return shortened
+    }
+}
+
+/// The label/value list an expanded row shows — the facts the one-line layout leaves off.
+private struct NashFactList: View {
+    let facts: [(String, String)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            ForEach(facts, id: \.0) { label, value in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(label)
+                        .font(.caption2)
+                        .foregroundStyle(.quaternary)
+                        .frame(width: 52, alignment: .trailing)
+                    Text(value)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
     }
 }
 
@@ -483,7 +582,9 @@ private struct NashPayloadInspector: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let pipeFlow { chain(pipeFlow) }
+            // Only worth drawing when there is more than this link to show — for `a | b` the chain
+            // would just restate the row's own line.
+            if let pipeFlow, (pipeFlow.length ?? 0) > 2 { chain(pipeFlow) }
             header
             content
             footer
@@ -559,14 +660,17 @@ private struct NashPayloadInspector: View {
                     .foregroundStyle(.tertiary)
                     .help("nash's FNV-1a hash of the captured bytes — rows with the same hash carried the same data")
             }
-            Button {
-                wraps.toggle()
-            } label: {
-                Image(systemName: wraps ? "text.alignleft" : "arrow.left.and.right")
-                    .font(.system(size: 9))
+            // A word, not a glyph: no icon reads unambiguously as "wrap long lines". Built like
+            // `CopyButton` beside it — `.plain`, with the sizing and styling on the label rather
+            // than the Button — which is the shape that rasterizes predictably here.
+            Button { wraps.toggle() } label: {
+                Text(wraps ? "wrap" : "no wrap")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .frame(height: 14)
+                    .contentShape(.rect)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.tertiary)
+            .buttonStyle(.plain)
             .help(wraps ? "Stop wrapping long lines" : "Wrap long lines")
             CopyButton(text: preview, help: "Copy the intercepted bytes", size: 9)
         }

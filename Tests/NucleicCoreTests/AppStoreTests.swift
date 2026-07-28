@@ -166,16 +166,31 @@ struct AppStoreTests {
     /// lock waiter (`arbitrate`) whose grant depends on the release-reconcile poll: the waiter has no
     /// timeout of its own, so if a regression stops the poll from releasing, awaiting it directly
     /// would hang the whole `swift test` run forever. This bounds the wait so it fails fast instead.
+    /// Deliberately does NOT use `withTaskGroup` to race a sleep against `operation`.
+    ///
+    /// That is the obvious spelling and it does not work here: `withTaskGroup` awaits every child
+    /// before it returns, and the thing these call sites await — `Task.value` for a lock waiter —
+    /// is not cancellable (a non-throwing `Task.value` ignores the *awaiter's* cancellation and
+    /// only returns when the task itself finishes, which for a parked `arbitrate` is never). So
+    /// `cancelAll()` cancelled nothing that could act on it, the group blocked on the stuck child,
+    /// and the timeout was decorative — a regression in a release path hung `swift test` outright
+    /// instead of failing. Cost real debugging time; hence this note.
+    ///
+    /// Instead: run `operation` in a detached task that publishes into a box, poll the box, and on
+    /// expiry abandon the task and return nil. Nothing is ever awaited that can't finish.
     private func withTimeout<T: Sendable>(
         _ timeoutMs: Int = 5000, _ operation: @escaping @Sendable () async -> T
     ) async -> T? {
-        await withTaskGroup(of: T?.self) { group in
-            group.addTask { await operation() }
-            group.addTask { try? await Task.sleep(for: .milliseconds(timeoutMs)); return nil }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        let box = LockedBox<T?>(nil)
+        let work = Task { box.set(await operation()) }
+        defer { work.cancel() }  // best-effort; an uncancellable waiter is simply abandoned
+        var elapsed = 0
+        while elapsed < timeoutMs {
+            if let value = box.get() { return value }
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
         }
+        return box.get()  // one last read, so a just-completed operation isn't reported as a timeout
     }
 
     /// Autoship transcript notes (e.g. "merging into main…", "merged into main · abc1234")
@@ -425,7 +440,10 @@ struct AppStoreTests {
 
         // Releasing A grants B — proving they contended in the same domain.
         await store.forceReleaseLocks(a)
-        #expect(await arbitration.value.resolution == .proceed)
+        // Bounded: a regression that stops the release from granting must FAIL this test, not
+        // hang the whole suite — the waiter itself has no timeout by design (LOCKING §4.2).
+        let granted = await withTimeout { await arbitration.value }
+        #expect(granted?.resolution == .proceed)
     }
 
     /// A contended edit parks LOUDLY: the blocked chat gets a VISIBLE transcript note (not the
@@ -468,7 +486,10 @@ struct AppStoreTests {
 
         // The escape hatch the note/banner point at: releasing the holder grants b.
         await store.forceReleaseLocks(a)
-        #expect(await arbitration.value.resolution == .proceed)
+        // Bounded: a regression that stops the release from granting must FAIL this test, not
+        // hang the whole suite — the waiter itself has no timeout by design (LOCKING §4.2).
+        let granted = await withTimeout { await arbitration.value }
+        #expect(granted?.resolution == .proceed)
         #expect(store.lockWaits[b] == nil)
     }
 
@@ -1866,7 +1887,10 @@ struct AppStoreTests {
             return
         }
 
-        #expect(await arbitration.value.resolution == .proceed)
+        // Bounded: a regression that stops the release from granting must FAIL this test, not
+        // hang the whole suite — the waiter itself has no timeout by design (LOCKING §4.2).
+        let granted = await withTimeout { await arbitration.value }
+        #expect(granted?.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
@@ -1894,7 +1918,10 @@ struct AppStoreTests {
         // The doer's lock persists (no merge). Force-releasing it grants the waiter.
         await store.forceReleaseLocks(doer)
 
-        #expect(await arbitration.value.resolution == .proceed)
+        // Bounded: a regression that stops the release from granting must FAIL this test, not
+        // hang the whole suite — the waiter itself has no timeout by design (LOCKING §4.2).
+        let granted = await withTimeout { await arbitration.value }
+        #expect(granted?.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
@@ -1936,7 +1963,8 @@ struct AppStoreTests {
 
         // Clean up the blocked arbitration so the task doesn't outlive the test.
         await store.forceReleaseLocks(doer)
-        _ = await arbitration.value
+        // Bounded: see the grant sites — a stuck waiter must not hang the suite.
+        _ = await withTimeout { await arbitration.value }
     }
 
     @Test func archivingReleasesLocksAndGrantsWaiter() async throws {
@@ -1961,7 +1989,10 @@ struct AppStoreTests {
         // Archiving the doer releases its lock (via the reconcile poll), granting the waiter.
         await store.setSessionArchived(doer, true)
 
-        #expect(await arbitration.value.resolution == .proceed)
+        // Bounded: a regression that stops the release from granting must FAIL this test, not
+        // hang the whole suite — the waiter itself has no timeout by design (LOCKING §4.2).
+        let granted = await withTimeout { await arbitration.value }
+        #expect(granted?.resolution == .proceed)
         await waitFor { store.sessionsWaitingForAccess.isEmpty }
         #expect(store.sessionsWaitingForAccess.isEmpty)
     }
@@ -1988,11 +2019,17 @@ struct AppStoreTests {
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
-        // The doer's made.txt stops differing from the parent (its work "landed") — no Nucleic merge.
+        // The doer's work actually LANDS in the parent, exactly as the agent's own `git merge`
+        // would: commit on its branch, then merge that branch into main. (Deleting the file
+        // instead — which this test used to do — merely *discards* the work: the parent never
+        // moves, and that is no longer read as a landing. See LOCKING §4.4.)
         store.openSessionID = doer
         await waitFor { store.openSession?.id == doer }
         let worktree = try #require(store.openSession?.worktreePath)
-        try FileManager.default.removeItem(atPath: (worktree as NSString).appendingPathComponent("made.txt"))
+        let branch = try #require(store.openSession?.branch)
+        try await repo.run(["add", "-A"], in: worktree)
+        try await repo.run(["commit", "-m", "agent work"], in: worktree)
+        try await repo.run(["merge", "--no-edit", "--no-ff", branch])  // into main, in the repo root
 
         // The reconcile poll detects the file landed and grants the waiter — no mediated merge ran.
         // Bounded so a regression that stops the poll from releasing fails the test rather than
@@ -2039,16 +2076,24 @@ struct AppStoreTests {
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
-        // doer's made.txt stops differing from the parent (its work "landed", agent-merge style).
+        // doer's work lands in the parent, agent-merge style: commit on its branch, merge into
+        // main. (Deleting the file would only *discard* it — the parent never moves, which is no
+        // longer a landing, LOCKING §4.4.)
         store.openSessionID = doer
         await waitFor { store.openSession?.id == doer }
         let worktree = try #require(store.openSession?.worktreePath)
-        try FileManager.default.removeItem(atPath: (worktree as NSString).appendingPathComponent("made.txt"))
+        let doerBranch = try #require(store.openSession?.branch)
+        try await repo.run(["add", "-A"], in: worktree)
+        try await repo.run(["commit", "-m", "agent work"], in: worktree)
+        try await repo.run(["merge", "--no-edit", "--no-ff", doerBranch])  // into main
 
         // The interceptor reports the agent's merge → the held-but-landed lock releases at once,
         // granting the waiter — the poll never fired.
         await store.observeGitOp(sessionID: doer, argv: ["merge", "made"], exitCode: 0)
-        #expect(await arbitration.value.resolution == .proceed)
+        // Bounded: a regression that stops the release from granting must FAIL this test, not
+        // hang the whole suite — the waiter itself has no timeout by design (LOCKING §4.2).
+        let granted = await withTimeout { await arbitration.value }
+        #expect(granted?.resolution == .proceed)
         #expect(store.sessionsWaitingForAccess.isEmpty)
         // `doer` never armed autoship, so an ordinary agent `git merge` must NOT conjure an
         // autoship ship status (which would put it in the Control panel's autoship list as
@@ -2384,18 +2429,26 @@ struct AppStoreTests {
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
 
         // One full acquire → land → detected-release cycle for a lone holder (no contention).
+        // Each round uses its own file, so round 2's content can't already be in main from round 1
+        // (which would leave it never-divergent, hence never materialized, hence never released).
         func landAndExpectRelease(_ title: String) async throws {
+            let path = "made-\(title).txt"
             let s = try await store.createSession(in: project, title: title, prompt: "go")
             await waitFor { store.summaries.first { $0.id == s }?.status == .awaitingInput }
-            #expect(await store.arbitrate(sessionID: s, task: "edit made", files: ["made.txt"]).resolution == .proceed)
-            // It holds made.txt and nobody is queued behind it.
-            await waitForAsync { await store.lockQueueSnapshot().files.contains { $0.path == "made.txt" } }
-            // made.txt stops differing from the parent (its work "landed", agent-merge style).
             store.openSessionID = s
             await waitFor { store.openSession?.id == s }
             let worktree = try #require(store.openSession?.worktreePath)
-            try FileManager.default.removeItem(
-                atPath: (worktree as NSString).appendingPathComponent("made.txt"))
+            let branch = try #require(store.openSession?.branch)
+            try repo.write(path, "by \(title)\n", in: worktree)
+            #expect(await store.arbitrate(sessionID: s, task: "edit made", files: [path]).resolution == .proceed)
+            // It holds the file and nobody is queued behind it.
+            await waitForAsync { await store.lockQueueSnapshot().files.contains { $0.path == path } }
+            // Its work LANDS in the parent, agent-merge style: commit on the branch, merge into
+            // main. (A bare delete would only discard it — the parent wouldn't move, and that is
+            // no longer a landing, LOCKING §4.4.)
+            try await repo.run(["add", "-A"], in: worktree)
+            try await repo.run(["commit", "-m", "work \(title)"], in: worktree)
+            try await repo.run(["merge", "--no-edit", "--no-ff", branch])  // into main, in the repo root
             // The driver detects the landing and releases — with an empty queue — then parks idle.
             await waitForAsync { await store.lockQueueSnapshot().files.isEmpty }
             #expect(await store.lockQueueSnapshot().files.isEmpty)
@@ -2511,9 +2564,14 @@ struct AppStoreTests {
         await store.observeGitOp(sessionID: a, argv: ["commit", "-m", "noop"], exitCode: 0)
         #expect(await heldShared())  // held while unmerged
 
-        // The work lands in the parent (agent-style merge): the file now matches the parent again,
-        // but this time its edit *did* materialize, so the detected-landing release fires.
-        try repo.write("shared.txt", "base\n", in: worktree)  // reverts to parent content = landed
+        // The work lands in the parent (agent-style merge): the file matches the parent again
+        // *because the parent moved to the agent's content*, and its edit did materialize, so the
+        // detected-landing release fires. (Merely rewriting the old content back would be a revert,
+        // not a landing, and no longer releases — LOCKING §4.4.)
+        let branchA = try #require(store.openSession?.branch)
+        try await repo.run(["add", "-A"], in: worktree)
+        try await repo.run(["commit", "-m", "agent edit"], in: worktree)
+        try await repo.run(["merge", "--no-edit", "--no-ff", branchA])  // into main
         await store.observeGitOp(sessionID: a, argv: ["merge", "main"], exitCode: 0)
         await waitForAsync { await !heldShared() }
         #expect(await !heldShared())  // released once landed
@@ -2545,7 +2603,8 @@ struct AppStoreTests {
         #expect(store.sessionsWaitingForAccess.contains(asker))
 
         await store.forceReleaseLocks(doer)  // cleanup the blocked arbitration
-        _ = await arbitration.value
+        // Bounded: see the grant sites — a stuck waiter must not hang the suite.
+        _ = await withTimeout { await arbitration.value }
     }
 
     /// Cascade (LOCKING §5.2): deleting a parent session re-targets its children to the

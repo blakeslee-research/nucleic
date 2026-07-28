@@ -754,7 +754,7 @@ if [ -f "$PKG_INSTALLER" ]; then
 fi
 
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
-# ── Phase 7⅞: FULL Xcode first-launch + Metal toolchain (bake into the base, not per-run) ───────────
+# ── Phase 7⅞: FULL Xcode license + first-launch + Metal toolchain (bake in, not per-run) ────────────
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # Every base gets a FULL Xcode: the host's own /Applications/Xcode[-beta].app is staged automatically
 # alongside the operator's "Included apps" (MacVMEngine+Provision.swift → `addingHostXcode`) and lands
@@ -773,7 +773,7 @@ fi
 # Runs AFTER Phase 7½/7¾ (that's when Xcode.app lands) and is fully guarded + idempotent: no full Xcode
 # in /Applications ⇒ warn and skip (the base stays usable, just Metal-less). `run_timeout` bounds each
 # step so a wedged download can't stall the base build; failures never abort provisioning.
-echo "▸ [7⅞/8] Finalizing full Xcode (first-launch components + Metal toolchain), if present …"
+echo "▸ [7⅞/8] Finalizing full Xcode (license, first-launch components, Metal toolchain), if present …"
 # Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
 # (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
 # /Applications/Xcode*.app that carries a real xcodebuild; prefer stable, then beta, then any other.
@@ -797,16 +797,69 @@ else
   sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR" 2>/dev/null \
     && echo "    ✓ xcode-select → $XCODE_DEVDIR" \
     || echo "    ⚠ could not xcode-select $XCODE_DEVDIR (continuing)." >&2
-  # Accept the license non-interactively (a fresh Xcode refuses to build until its license is accepted).
-  sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -license accept 2>/dev/null \
-    && echo "    ✓ Xcode license accepted" \
-    || echo "    ⚠ 'xcodebuild -license accept' reported an error (continuing)." >&2
+  # Make the copied Xcode immediately usable to LaunchServices too (`open -a Xcode`, `xed`, and the
+  # computer-use path) instead of waiting for the periodic /Applications rescan — same treatment
+  # Chrome for Testing gets in Phase 7⅝. Quarantine was already stripped when it was copied in 7½.
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "$XCODE_APP" >/dev/null 2>&1 || true
+
+  # ── License agreement ───────────────────────────────────────────────────────────────────────────
+  # A just-copied Xcode.app is NOT usable: until the agreement is recorded (by root, system-wide in
+  # /Library/Preferences/com.apple.dt.Xcode), EVERY xcodebuild/xcrun call — and the GUI — stops at
+  # "You have not agreed to the Xcode license agreements", and an agent exec has no TTY to answer
+  # that prompt in. So accept it HERE, once per base, and PROVE it took.
+  #
+  # The proof is functional, not an exit code: `xcodebuild -version` run as the agent (NOT root) is
+  # exactly what a build hits, and it fails while the license is outstanding. Probe with it after
+  # every attempt — `-license accept` can exit 0 having recorded nothing.
+  xcode_license_ok() { "$XCODE_DEVDIR/usr/bin/xcodebuild" -version >/dev/null 2>&1; }
+
+  if xcode_license_ok; then
+    echo "    ✓ Xcode license already accepted."
+  else
+    # 1. The documented non-interactive verb.
+    run_timeout 300 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -license accept >/dev/null 2>&1 || true
+    if xcode_license_ok; then
+      echo "    ✓ Xcode license accepted (-license accept)."
+    else
+      # 2. Fall back to driving the INTERACTIVE `sudo xcodebuild -license` exactly as a human does:
+      #    page out of the agreement pager ("q"), then type the "agree" confirmation (and a "y" for
+      #    any further yes/no confirmation). Stdin is PRE-FED, so it can never block on a keystroke
+      #    nobody is there to type, and `run_timeout` bounds a pager that ignores the feed. `</dev/null`
+      #    is deliberately NOT used: the point is to answer the prompts, not to EOF them.
+      printf 'q\nagree\nagree\ny\n' \
+        | run_timeout 300 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -license >/dev/null 2>&1 || true
+      if xcode_license_ok; then
+        echo "    ✓ Xcode license accepted (interactive 'xcodebuild -license')."
+      else
+        # Every clone of this base will refuse to build until someone accepts it by hand — that is
+        # worth shouting about here rather than surfacing inside an agent's build an hour later.
+        echo "    ✗ Xcode license is STILL not accepted — builds in clones of this base will fail." >&2
+        echo "      Run 'sudo xcodebuild -license accept' in the guest and rebuild the base." >&2
+      fi
+    fi
+  fi
+
+  # ── Further one-time confirmations, so a clone is born build-ready ──────────────────────────────
   # First-launch component install — the exact step the runtime message calls out. Installs Xcode's
   # bundled packages (device support, dsym services, etc.). Bounded so it can't hang the base build.
-  echo "    installing first-launch components (xcodebuild -runFirstLaunch) …"
-  run_timeout 1200 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -runFirstLaunch 2>/dev/null \
-    && echo "    ✓ first-launch components installed" \
-    || echo "    ⚠ -runFirstLaunch reported an error/timeout (continuing)." >&2
+  # `-checkFirstLaunchStatus` exits 0 when nothing is pending, which keeps re-runs cheap.
+  if "$XCODE_DEVDIR/usr/bin/xcodebuild" -checkFirstLaunchStatus >/dev/null 2>&1; then
+    echo "    ✓ first-launch components already installed."
+  else
+    echo "    installing first-launch components (xcodebuild -runFirstLaunch) …"
+    run_timeout 1200 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -runFirstLaunch 2>/dev/null \
+      && echo "    ✓ first-launch components installed" \
+      || echo "    ⚠ -runFirstLaunch reported an error/timeout (continuing)." >&2
+  fi
+  # Developer-tools access: without these, the FIRST debug/test run pops the "Developer Tools Access
+  # needs to take control of another process" authentication panel — another GUI prompt an exec-only
+  # agent cannot answer. `DevToolsSecurity -enable` answers it system-wide; membership in
+  # `_developer` is what that panel is actually gating on for the agent account.
+  sudo /usr/sbin/DevToolsSecurity -enable >/dev/null 2>&1 \
+    && echo "    ✓ developer-tools access enabled (no taskgated auth prompt)" \
+    || echo "    ⚠ DevToolsSecurity -enable reported an error (continuing)." >&2
+  sudo /usr/sbin/dseditgroup -o edit -a "$AGENT_USER" -t user _developer >/dev/null 2>&1 || true
   # Pre-download the Metal toolchain. In Xcode 16+ it's a SEPARATE downloadable component
   # (`-downloadComponent MetalToolchain`); older Xcodes bundle it and lack that verb. Probe first so a
   # base that already has `metal` skips the (network) download and stays idempotent; then try the
