@@ -857,7 +857,7 @@ and safe to start immediately on macOS hardware.
     amd64+arm64 manifest list to GHCR (D10).
 16. **Phi Silica provider** (§9.2), accessibility/theming parity, polish.
 
-Packaging details (item 14): MSIX Identities `ABKSLM.Nucleic[.Dev/.Canary/.Beta/.RC]`
+Packaging details (item 14): MSIX Identities `BLAKESLEE.Nucleic[.Dev/.Canary/.Beta/.RC]`
 mirroring the bundle-ID scheme (`Package.swift:27-35`); `runFullTrust`; payload = three
 exes + `NucleicProtocolC.dll` + Swift runtime DLLs + MinGit; per-arch MSIX with
 `.appinstaller` `<MainPackage ProcessorArchitecture>` selection; feeds
