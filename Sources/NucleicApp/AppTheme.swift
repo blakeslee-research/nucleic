@@ -56,8 +56,32 @@ enum AppTheme {
     /// appearance (driven by `.preferredColorScheme`).
     private static func dynamic(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            AppearanceClassifier.isDark(appearance) ? dark : light
         })
+    }
+}
+
+/// Light-or-dark classification for dynamic-color provider closures. SwiftUI re-resolves every
+/// NSColor-backed dynamic color against the effective appearance on render, so the providers run
+/// en masse on the main thread — and `NSAppearance.bestMatch(from:)` bridges a fresh Swift array
+/// into NSArray and walks the composite appearance on every call (hang samples from Jul 22/28
+/// caught those closures mid-render). The system appearance names are a small closed set, so
+/// classify by name and keep `bestMatch` only as the fallback for a name outside it.
+enum AppearanceClassifier {
+    private static let darkNames: Set<NSAppearance.Name> = [
+        .darkAqua, .vibrantDark,
+        .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantDark,
+    ]
+    private static let lightNames: Set<NSAppearance.Name> = [
+        .aqua, .vibrantLight,
+        .accessibilityHighContrastAqua, .accessibilityHighContrastVibrantLight,
+    ]
+
+    static func isDark(_ appearance: NSAppearance) -> Bool {
+        let name = appearance.name
+        if darkNames.contains(name) { return true }
+        if lightNames.contains(name) { return false }
+        return appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     }
 }
 
@@ -336,7 +360,7 @@ struct AppPalette: Equatable {
                            brightness: min(b, 0.80) * 0.82,
                            alpha: a)
         return Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : ns
+            AppearanceClassifier.isDark(appearance) ? dark : ns
         })
     }
 

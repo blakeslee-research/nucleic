@@ -139,13 +139,13 @@ struct SidebarModeSwitcher: View {
     /// The inactive AI segment's snowflake + label color while frozen. A light icy blue that
     /// keeps strong contrast on the dark sidebar — the night-softened `palette.frozen` resolved
     /// too dim — while dropping to a deeper blue in light mode so it stays legible there.
-    private var frozenTint: Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                ? NSColor(srgbRed: 0.66, green: 0.86, blue: 1.0, alpha: 1)
-                : NSColor(srgbRed: 0.13, green: 0.46, blue: 0.84, alpha: 1)
-        })
-    }
+    /// Static so the dynamic color is built once, not on every render.
+    private var frozenTint: Color { Self.frozenTintColor }
+    private static let frozenTintColor = Color(nsColor: NSColor(name: nil) { appearance in
+        AppearanceClassifier.isDark(appearance)
+            ? NSColor(srgbRed: 0.66, green: 0.86, blue: 1.0, alpha: 1)
+            : NSColor(srgbRed: 0.13, green: 0.46, blue: 0.84, alpha: 1)
+    })
 
     private func helpText(_ m: SidebarMode) -> String {
         switch m {
