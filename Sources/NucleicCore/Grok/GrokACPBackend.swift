@@ -262,9 +262,18 @@ public actor ACPBackend: AgentBackend {
 
             let handle: any ProcessHandle
             if configuration.agent.supportsContainerizedRuns, let containerManager,
-                let cspec = run.container, let controlSock = cspec.controlSocketHostPath
+                let cspec = run.container, cspec.controlSocketHostPath != nil
             {
-                let (name, _) = try await containerManager.ensureRunning(cspec)
+                // The shared control server is resolved BEFORE the container comes up:
+                // ContainerControlPlane binds it first on Windows (gateway TCP baked into the
+                // create env) and after create on macOS (the relayed socket) — see §5.
+                var controlServer: MCPApprovalServer?
+                if let registry = approvalServerRegistry {
+                    controlServer = await registry.server(for: cspec.name)
+                }
+                let ready = try await ContainerControlPlane.bringUp(
+                    spec: cspec, manager: containerManager, server: controlServer)
+                let name = ready.containerName
                 activeContainerName = name
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 // Git/gh/command interceptor: Grok's in-container shims POST observed ops to the
@@ -272,9 +281,7 @@ public actor ACPBackend: AgentBackend {
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
                 // same observation Claude gets. Grok's approvals stay native ACP, so only the report
                 // routes are registered, not the MCP approve tool.
-                if let registry = approvalServerRegistry {
-                    let server = await registry.server(for: cspec.name)
-                    try await server.start(unixSocketPath: controlSock)
+                if let server = controlServer {
                     let token = UUID().uuidString
                     interceptorServer = server
                     interceptorToken = token
