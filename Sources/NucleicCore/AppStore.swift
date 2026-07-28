@@ -981,6 +981,14 @@ public final class AppStore: ConflictArbiter {
     private var materializedLockWork: [SessionID: [String: String]] = [:]
     /// `materializedLockWork` value meaning "the parent had no such path". Never a real sha.
     private static let absentFromParent = ""
+    /// `reconcileLocks` skip cache: holders whose last pass concluded "everything still held",
+    /// keyed to the exact on-disk git state (`SessionController.lockStateFingerprint`) and held
+    /// set that verdict was computed from. While both match, the ~5 git spawns of the landed check
+    /// are skipped for that holder — the poll's answer cannot have changed (release requires a
+    /// ref/index move, which changes the fingerprint). Entries are written only for a still-held
+    /// outcome, invalidated by any release (the held set shrinks), and pruned each pass to
+    /// sessions actually holding locks so a stale entry can't outlive a full release + re-acquire.
+    private var reconcileStillHeld: [SessionID: (fingerprint: String, held: Set<String>)] = [:]
     /// A wire-arbitrated session's origin (CARBON_SHARDING §17.5): the device running it and
     /// the project its request named. This is how the authority attributes ledger events for
     /// a session it has no controller for — and why the waiter-reap check must not cull such
@@ -5492,6 +5500,22 @@ public final class AppStore: ConflictArbiter {
                 lockLog.notice("LOCKTRACE reconcile skip(\(gitOp, privacy: .public)-in-progress) session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public)")
                 continue
             }
+            // Cheap skip before the expensive landed check: that check costs ~5 git spawns per
+            // holder (three `unmergedFiles` diffs + `ls-files`, plus `parentBlobSHAs`), and with a
+            // few stopped-but-holding sessions the 3s poll alone sustained a permanent git storm
+            // (the 2026-07-28 hang reports). The fingerprint pins everything the check reads —
+            // worktree tip, index, parent tip, and the held working files themselves (an
+            // uncommitted write to a held file must recompute: it's what arms
+            // `materializedLockWork`, and a skipped arming would later misread the landing as
+            // never-written) — so while it and the held set match the last pass, that pass's
+            // "still held" verdict is reused whole. Taken BEFORE the check runs: state that moves
+            // mid-check makes the *next* pass's fingerprint differ, so a torn read can only cost
+            // one extra recompute, never a stale skip.
+            let fingerprint = await controller.lockStateFingerprint(held: Array(held))
+            if let fingerprint, let cached = reconcileStillHeld[sid],
+                cached.fingerprint == fingerprint, cached.held == held {
+                continue
+            }
             // Fail CLOSED: a git failure deciding what landed (an `index.lock` race with the
             // agent's own git in the shared worktree, an unresolvable parentRef mid-operation) must
             // NOT release a lock — that would coerce the error into "nothing unmerged → release
@@ -5508,10 +5532,14 @@ public final class AppStore: ConflictArbiter {
             // may still be coming — the lock is taken *before* the CLI writes, LOCKING §4.5);
             // turn-end (`releaseCompletedSessionLocks`) is what reaps those.
             if !disposition.landed.isEmpty {
+                reconcileStillHeld[sid] = nil
                 await lockManager.release(
                     sid, paths: Array(disposition.landed),
                     requiredHeads: await landedRequiredHeads(for: sid))
             } else {
+                // Nothing released, so this exact verdict holds until the fingerprinted state
+                // (or the held set) moves — cache it so quiet passes skip the git spawns above.
+                if let fingerprint { reconcileStillHeld[sid] = (fingerprint, held) }
                 // Still held. This line reveals *why*: the files still differ from the parent, or
                 // their edit hasn't materialized yet (held pre-write / mid-re-ground), or they
                 // stopped differing without the parent moving (a discard/stash, not a landing).
@@ -5531,6 +5559,13 @@ public final class AppStore: ConflictArbiter {
                 let live = entry.value.filter { stillHeld.contains($0.key) }
                 if !live.isEmpty { acc[entry.key] = live }
             }
+        }
+        // Same prune for the still-held skip cache: an entry for a session that released
+        // everything outside this loop (mediated ship, turn-end sweep, manual) must not survive
+        // to skip a pass for a later re-acquire with state the poll never actually examined.
+        if !reconcileStillHeld.isEmpty {
+            let holders = Set(raw.holds.map(\.session))
+            reconcileStillHeld = reconcileStillHeld.filter { holders.contains($0.key) }
         }
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
