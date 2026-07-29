@@ -292,6 +292,7 @@ worktree's `.linux-verify/`.
 | D9 | **Full remote parity:** DNS-SD advertise + QR pairing for the iPhone remote over LAN, the relay transport, AND tailnet (libtailscale built for Windows as a DLL). |
 | D10 | **x64 + ARM64 from day one.** The naros-agent OCI image gains a multi-arch (amd64+arm64) build. |
 | D11 | **Self-hosted Windows CI runners** (one x64 first, ARM64 later) for the container e2e suite; hosted runners lack nested virtualization. |
+| D13 | **Two wslc surfaces, no CLI.** The broker binds the stable compat SDK (`Microsoft.WSL.Containers`) for everything it covers, and the service-internal COM interface (`wslc.idl` — `IWSLCSessionManager`, IID `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760`) for the five things it does not: container enumeration, per-container stats, session/container reattach, pty + resize, and the VM GUID. Shelling out to `wslc.exe` is rejected — a spawn per call, scraped text, no events, and a second mechanism to maintain. The internal ABI is explicitly unstable, so the broker probes it at startup and degrades (reporting through the `capabilities` hello) instead of failing. Everything stays behind `IWslc`. See §13.1. |
 | D12 | **The Windows app is also a remote client.** It can pair with and render any Nucleic host (its own hostd, or a Mac) — host-picker UI, reusing the same pairing/connection code. |
 
 ---
@@ -763,6 +764,12 @@ path is replaced.
    surfaced through the existing `probeControlPlane` seam, with an elevated one-shot
    `New-NetFirewallRule` remediation script if the default-deny case is hit.
 
+> **Superseded in part by D13 (§13.1).** `IWSLCVirtualMachine::GetId` supplies the VM GUID an
+> `AF_HYPERV` bind needs — the missing piece that made hvsocket "upside" below. The ordering
+> should invert at M1 (b): hvsocket primary, gateway TCP fallback. Note also that
+> `ContainerNetworkingMode` is `None | Bridged`, not the NAT/mirrored pair item 4 assumes, and no
+> API surfaces a gateway address (it comes from `GetAdaptersAddresses` over `vEthernet (WSL)`).
+
 **Spike + fallback: Hyper-V sockets (true vsock parity).** Host listens on `AF_HYPERV`
 bound to the WSL VM's VMID + a service GUID derived from the logical port; guest dials
 `AF_VSOCK` CID 2. No firewall exposure, no routing variance. Unknown: whether wslc
@@ -1154,68 +1161,81 @@ precisely what an `AF_HYPERV` bind needs — so §5's "spike + fallback" hvsocke
 upside we might never reach, is directly reachable, and with it true vsock parity with the macOS
 control plane. That is a better answer than gateway TCP, not a worse one.
 
-##### The trade-off, stated honestly
+##### D13 — the split: compat-SDK where it reaches, internal COM where it doesn't
 
-Using the internal interface means taking Microsoft at their word that it can break on any WSL
-update, with no deprecation period and no obligation to us — while the SDK's compat layer is
-contractually stable and the CLI's *command* surface is a de-facto-stable contract. Against that:
-it is in-process (no spawn per call), structured (HRESULTs and JSON, not scraped text), event-
-driven, and it is the only way to get pty, stats, enumeration and the VM GUID at all.
+**Decided.** `WslcFacade` binds to both surfaces, and which one answers a call is invisible above
+`IWslc`:
 
-The mitigation is the one already in place: **`IWslc` is the seam**, and which surface answers a
-call is invisible above it. A sane split is compat-SDK for everything it covers, internal COM for
-the four things it does not, and the CLI kept as an emergency fallback if an update breaks the
-internal ABI mid-release. Marshalling `wslc.idl` from C# is real work — `size_is` arrays,
-`system_handle`, unions — so a small C++/WinRT shim inside the broker is likely cheaper than
-hand-written `ComImport` interop.
+| Path | Surface | Why |
+| --- | --- | --- |
+| session create/terminate, image pull with progress, container create/start/stop/delete, `proc.exec` + event stdio + signals | **compat SDK** (`Microsoft.WSL.Containers`) | The hot path, and the contractually-stable surface. Event-mode stdio is the whole reason to use the SDK at all. |
+| `container.list` / `container.state` sweep on reattach | **internal COM** — `IWSLCSession::ListContainers` | §2.3's reconcile has no compat-surface equivalent. Returns port mappings alongside, which the compat surface never exposes. |
+| `container.stats` | **internal COM** — `IWSLCContainer::Stats` (JSON) | Feeds `ContainerResourceSample`. A cgroup read via `runCapturing` is the escape hatch if this one call proves unstable. |
+| session + container reattach | **internal COM** — `IWSLCSessionManager::OpenSessionByName` / `EnterSession`, `IWSLCSession::OpenContainer`, `IWSLCContainer::Attach` | The mechanism §2.3's broker supervision assumes. `CreateSession` alone cannot re-adopt a running session. |
+| Terminal panel tty (§7) | **internal COM** — `IWSLCProcess::ResizeTty`, `CreateRootNamespaceProcess(…, TtyRows, TtyColumns, …)` | The compat surface has no pty at all, so this is the only way item 12's Terminal panel is real rather than a pipe. |
+| control-plane transport (§5) | **internal COM** — `IWSLCVirtualMachine::GetId` | The VM GUID an `AF_HYPERV` bind needs. See below. |
 
-**This is a decision to take deliberately, not by default.** It is recorded here rather than
-implemented.
+**No CLI arm.** Shelling out to `wslc.exe` was considered and rejected: it would mean a process
+spawn per call, scraped text instead of HRESULTs and JSON, no event notifications, and a second
+mechanism to keep working — for a stability gain that is real but partial, since a WSL update that
+breaks the internal ABI can equally change CLI output. One mechanism, understood and pinned, beats
+two.
 
-#### Where the capability also exists: `wslc.exe`
+##### What this costs, and how it is contained
 
-This is the part the first pass got wrong by looking at one artifact. The three gaps below are
-confirmed by three independent sources — the C# projection, the native `wslcsdk.h` (which has no
-`WslcListContainers` either), and the official [API reference](https://wsl.dev/api-reference/) —
-so they are not an artefact of the projection. **But they are gaps in the *SDK*, not in wslc.**
-The `wslc.exe` CLI that ships in the same WSL build has all three, and addresses containers **by
-name**:
+`wslc.idl` says outright that *"ABI breaking changes in this file are OK, since both client &
+server always ship together"*. We are not both, so this is a genuine risk and the plan owns it
+rather than hoping:
+
+- **Nothing above `IWslc` moves.** `SandboxEngine`, `ContainerManager`, the §3.3 RPC surface and
+  every line of Swift are already written against the seam. A broken ABI is a broker-local repair.
+- **Degrade, don't die.** The broker probes the internal interface at startup and reports what
+  bound in its `capabilities` hello (§2.3). If it fails, the compat SDK still runs sessions,
+  containers and agents — the port loses reattach, stats and the Terminal panel, and hostd is told
+  so, rather than the sandbox failing wholesale. That is a bad day, not a dead host.
+- **Pin and detect.** The WSL version is pinned per release alongside the NuGet, and
+  `windows/spikes/WslcApiDump` grows an IDL-hash check against the pinned revision of
+  `wslc.idl` + `WSLCCompat.idl`, so a drifted interface is caught by a spike run rather than by a
+  user. This is the same posture §15 already takes on the preview NuGet, extended to cover the
+  interface it does not ship.
+- **Cheapest binding.** Marshalling `wslc.idl` from C# is real work — `size_is` arrays,
+  `system_handle`, unions — so a small C++/WinRT shim inside the broker is likely cheaper and
+  safer than hand-written `ComImport` interop.
+
+##### §5 revisited: hvsocket becomes the primary
+
+`IWSLCVirtualMachine::GetId` returns the VM's GUID, which is exactly what binding an `AF_HYPERV`
+listener requires. §5 wrote gateway TCP as primary and hvsocket as "spike + fallback… upside, not
+a dependency", purely because no way to obtain the VMID was known. With one, the ordering should
+invert at M1 (b): hvsocket gives **true vsock parity with the macOS control plane** — no firewall
+exposure, no NAT-versus-bridged variance, no interface-scoped bind to get wrong — which is the
+posture `docs/VSOCK_CONTROL_PLANE.md` describes on Darwin. Gateway TCP (address via
+`GetAdaptersAddresses` over `vEthernet (WSL)`, since no API surfaces it) stays as the fallback.
+Confirm in M1 (b) that vsock traverses a wslc container's namespaces before committing.
+
+#### Why the CLI is not the answer, though it could have been
+
+The gaps are confirmed by three independent sources — the C# projection, the native `wslcsdk.h`
+(no `WslcListContainers` either), and the official [API reference](https://wsl.dev/api-reference/)
+— so they are not an artefact of the projection. They are gaps in `WSLCCompat.idl` itself, and
+the `wslc.exe` CLI shipping in the same WSL build has all of them:
 
 ```powershell
-wslc container ps                 # enumeration — what the SDK has no call for
+wslc container ps                 # enumeration — what the compat surface has no call for
 wslc container stats              # per-container resource usage
 wslc run --rm -it … --name web    # interactive tty, and a name to address it by later
 wslc container stop web           # …addressed by name from a DIFFERENT process
 ```
 
-That last line is the important one: a container created earlier is addressable by name from a
-process that never held its handle, which means container state is **service-backed** — the
-premise §2.3's broker supervision rests on. It also strongly suggests what the native-only
-`WSLC_CONTAINER_START_FLAG_ATTACH` flag is for (attach to the existing container of that name);
-the C# `Container.Start()` takes no flags at all, so the projection is a strict subset of the
-native API here, and a future projection may simply expose it.
+That last line is worth keeping even though the CLI is rejected: a container created earlier is
+addressable from a process that never held its handle, which means container state is
+**service-backed** — the premise §2.3's broker supervision rests on, now evidenced rather than
+assumed.
 
-This is a known, publicly-raised limitation:
-[microsoft/WSL#41024](https://github.com/microsoft/WSL/discussions/41024) — "The WSL Container API
-is missing many features that the wslc.exe command already has" — and it is **unanswered** by
-Microsoft, so parity is not something to plan around.
-
-The CLI remains the *lowest-risk* way to close the gaps (a command surface is a more stable
-contract than an internal ABI), which is why it stays on the table alongside the COM option above.
-
-**So the design does not change; the facade grows a second arm.** `IWslc` stays exactly as it is,
-and `WslcFacade` becomes a hybrid:
-
-| Path | Mechanism | Why |
-| --- | --- | --- |
-| session ensure/terminate, image pull with progress, container create/start/stop/delete, `proc.exec` + event stdio + signals | **SDK** | The hot path. Event-mode stdio is the whole reason to use the SDK — shelling out per agent turn is not viable. |
-| `container.list`, `container.state` on reattach | **`wslc container ps`** | Cold: once per broker start. §2.3's reconcile sweep gets its roster from the CLI instead of from a call that does not exist. |
-| `container.stats` | **`wslc container stats`**, or a cgroup read via `runCapturing` | Periodic and cheap either way. |
-| Terminal panel tty (§7) | **`wslc … -it`** | The SDK has no pty and no resize; the CLI does. Worth confirming resize behaviour before committing item 12 to it. |
-
-Shelling out to a CLI is not elegant, and it is exactly what a broker is for: `IWslc` is the seam
-that keeps this decision from reaching Swift. Nothing above it — `SandboxEngine`,
-`ContainerManager`, the RPC surface — is affected by which of the two arms answers a call.
+The limitation is publicly raised and **unanswered** by Microsoft
+([microsoft/WSL#41024](https://github.com/microsoft/WSL/discussions/41024) — "The WSL Container API
+is missing many features that the wslc.exe command already has"), so compat-surface parity is not
+something to plan around. D13 is the answer instead.
 
 #### The findings themselves
 
@@ -1522,6 +1542,7 @@ rather than porting the libtailscale fd plumbing.
 | Risk | Mitigation |
 |---|---|
 | **wslc preview churn** (API breaks before GA) | All wslc calls isolated in brokerd behind our own RPC; NuGet version-pinned per release; broker `capabilities` hello lets hostd degrade; M1 files gaps early while Microsoft is taking preview feedback. |
+| **Internal COM ABI breaks** (D13 — `wslc.idl` states outright that breaking changes are fine, since Microsoft ships both ends together and we are not both ends) | The blast radius is one class: `WslcFacade`, behind `IWslc`. The broker probes the internal interface at bind time and reports the result in its `capabilities` hello, so a break costs reattach, stats and the Terminal panel — not the sandbox. WSL version pinned per release alongside the NuGet, and `WslcApiDump` hashes the pinned `wslc.idl`/`WSLCCompat.idl` so drift is caught by a spike run rather than a user. |
 | **Swift-Windows toolchain gaps** (corelibs Foundation holes, DLL export quirks, NIO/GRDB linkage, `FileHandle.bytes`-class issues) | M0 front-loads discovery; the Linux build's known-gap map is the checklist; CMake fallback documented for the DLL; a `WindowsFoundationCompat.swift` for point fixes. |
 | **9P NTFS bind-mount performance** (git/npm in mounted worktrees) | M1 measures on real workloads. Mitigations in order: per-directory metadata caching; hot caches (`node_modules`, build dirs) on `ContainerNamedVolume`; repo itself stays NTFS per D8. If numbers are catastrophic, surface to the user for a decision — do not silently move repos into ext4. |
 | **hvsocket-in-container reachability unknown** | Gateway-TCP is primary precisely because it's provable in M1; hvsocket is upside, not a dependency. |
