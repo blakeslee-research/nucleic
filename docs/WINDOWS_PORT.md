@@ -1211,6 +1211,16 @@ which is what the Swift toolchain uses, so the CRT agrees and no `sqlite3.dll` h
 staged beside every test binary. CI does the same thing with explicit flags rather than
 `CPATH`, so hosted runners stay hermetic (`.github/workflows/windows.yml`).
 
+The triplet is ours, not vcpkg's: `windows/vcpkg-triplets/<arch>-windows-static-md-nucleic.cmake`,
+passed with `--overlay-triplets`. It is the stock `-static-md` triplet plus
+**`SQLITE_ENABLE_SNAPSHOT`**. GRDB's system-SQLite path compiles `WALSnapshot.swift` and
+`DatabaseSnapshotPool.swift` unconditionally — it assumes the platform SQLite exposes
+`sqlite3_snapshot_*`, which holds for Apple's system SQLite and typical distro builds but not
+for a stock vcpkg port, where the API is compiled out. Without the define the library resolves
+and links, then fails with four undefined symbols (`sqlite3_snapshot_open/get/free/cmp`) out of
+GRDB — a failure that looks nothing like a missing feature flag. The `-nucleic` suffix keeps
+this tree from colliding with a stock `<arch>-windows-static-md` install in the same vcpkg root.
+
 ### 14.3 Tailnet on Windows: inert by construction, not stubbed
 
 `NucleicTailnet` compiles on Windows and does nothing there, and that needs no Windows-specific
