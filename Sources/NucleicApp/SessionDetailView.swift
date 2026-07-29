@@ -1433,11 +1433,10 @@ struct SessionDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .help("Unarchive this chat to send messages and interact with it")
                 } else {
-                    // Stash (⬆︎) directly above whichever trailing control is showing (send,
-                    // or Stop while a turn runs with an empty box), so setting a prompt aside
-                    // is one click from where you'd have sent it.
+                    // Whichever trailing control is showing (send, or Stop while a turn runs
+                    // with an empty box) on top, then ⬇︎ and the stash box beneath it — the
+                    // prompt visibly drops out of the composer and into the stash.
                     VStack(spacing: 6) {
-                        PromptStashButton(isEnabled: hasStashableDraft, action: stashDraft)
                         if isBusy && !canSend {
                             Button { Task { await store.interruptOpenSession() } } label: {
                                 Image(systemName: "stop.circle.fill").font(.title2)
@@ -1456,6 +1455,9 @@ struct SessionDetailView: View {
                             // per session" contract, matching the disabled field beside it.
                             .disabled(!canSend || remoteTyping != nil)
                         }
+                        PromptStashControls(
+                            accent: composerAccent, canStash: hasStashableDraft,
+                            onStash: stashDraft, onPull: pull)
                     }
                     .frame(width: sendButtonWidth)
                 }
@@ -1476,11 +1478,6 @@ struct SessionDetailView: View {
                 // in an archived chat.
                 ComposerAttachButton(isEnabled: session != nil) { picked in
                     attachments.append(contentsOf: picked)
-                }
-                // The stash: prompts set aside from any composer, pulled back into this chat.
-                // Shows itself only once something is in it.
-                PromptStashTray(accent: composerAccent) { pulled in
-                    appendPulledPrompt(pulled, to: &draft)
                 }
                 Spacer()
                 modelMenu
@@ -1621,17 +1618,27 @@ struct SessionDetailView: View {
         }
     }
 
-    /// Whether the ⬆︎ button has anything to set aside. Attachments stay staged in the
-    /// composer — the stash holds prompts, not files.
+    /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
+    /// attachments on their own (which the stash carries along with the prompt).
     private var hasStashableDraft: Bool {
-        !isArchived && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isArchived && canSend
     }
 
-    /// Set the typed prompt aside and clear the field, tagged with this chat's name so the
-    /// stash list still reads sensibly once it holds prompts from several chats. Clearing the
-    /// draft also ends the mesh typing indicator, exactly as sending does.
+    /// Set the typed prompt (and anything staged with it) aside and clear the composer, tagged
+    /// with this chat's name so the stash still reads sensibly once it holds prompts from
+    /// several chats. Clearing the draft also ends the mesh typing indicator, exactly as
+    /// sending does.
     private func stashDraft() {
-        if PromptStash.shared.stash(draft, origin: session?.title) { draft = "" }
+        guard PromptStash.shared.stash(draft, attachments: attachments, origin: session?.title)
+        else { return }
+        draft = ""
+        attachments = []
+    }
+
+    /// Load a prompt pulled out of the stash back into this composer, media and all.
+    private func pull(_ prompt: StashedPrompt) {
+        appendPulledPrompt(prompt.text, to: &draft)
+        attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
     }
 
     private func send() {

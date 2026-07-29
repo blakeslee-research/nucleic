@@ -180,41 +180,37 @@ struct EphemeralChatWindowView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .bottom, spacing: 8) {
-                ChatInputField(
-                    text: $draft, placeholder: "Message the scratch agent…",
-                    submitMode: submitMode, isEnabled: model.loaded,
-                    height: $composerHeight, onSend: { _ in send() })
-                    .frame(height: composerHeight)
-                    .padding(8)
-                    .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                // Stash (⬆︎) directly above the send key, matching the main composers.
-                VStack(spacing: 6) {
-                    PromptStashButton(isEnabled: hasStashableDraft, action: stashDraft)
-                    Button { send() } label: { SubmitKeyIcon(mode: submitMode) }
-                        .buttonStyle(.plain)
-                        .disabled(!hasStashableDraft)
-                }
-                .frame(width: 28)
+        HStack(alignment: .bottom, spacing: 8) {
+            ChatInputField(
+                text: $draft, placeholder: "Message the scratch agent…",
+                submitMode: submitMode, isEnabled: model.loaded,
+                height: $composerHeight, onSend: { _ in send() })
+                .frame(height: composerHeight)
+                .padding(8)
+                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+            // Send on top, then ⬇︎ and the stash box beneath it, matching the main composers.
+            // A scratch chat has no worktree to stage files into, so the stash hands this
+            // composer text only (`acceptsAttachments: false`).
+            VStack(spacing: 6) {
+                Button { send() } label: { SubmitKeyIcon(mode: submitMode) }
+                    .buttonStyle(.plain)
+                    .disabled(!hasStashableDraft)
+                PromptStashControls(
+                    accent: .accentColor, canStash: hasStashableDraft, acceptsAttachments: false,
+                    onStash: stashDraft, onPull: { appendPulledPrompt($0.text, to: &draft) })
             }
-            // The stash, sharing the app-wide set-aside prompts with every other composer.
-            // Shows itself only once something is in it.
-            PromptStashTray(accent: .accentColor) { pulled in
-                appendPulledPrompt(pulled, to: &draft)
-            }
-            .font(.callout)
+            .frame(width: 28)
         }
         .padding(12)
     }
 
-    /// Whether the ⬆︎ button (and send) has anything to work with.
+    /// Whether the ⬇︎ button (and send) has anything to work with.
     private var hasStashableDraft: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Set the typed prompt aside and clear the field. Tagged "Scratch" so the stash list
-    /// says where it came from once it holds prompts from several composers.
+    /// Set the typed prompt aside and clear the field. Tagged "Scratch" so the stash says
+    /// where it came from once it holds prompts from several composers.
     private func stashDraft() {
         if PromptStash.shared.stash(draft, origin: "Scratch") { draft = "" }
     }

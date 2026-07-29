@@ -1,10 +1,36 @@
 import SwiftUI
 import AppKit
 import Observation
+import UniformTypeIdentifiers
+import NucleicCore
 
-/// One prompt the user set aside from a composer. Codable so the whole stash round-trips
-/// through `UserDefaults` — a stashed prompt is work you meant to send, so it has to
-/// survive a quit as reliably as a draft does.
+/// A file or image that was staged in the composer when its prompt was stashed. Persisted
+/// by path rather than by value: media the composer held in memory (a pasted screenshot) is
+/// copied into the stash's payload directory and *owned* by the stash; a file the composer
+/// merely referenced keeps pointing at the original, which is exactly what the composer chip
+/// did — the stash shouldn't duplicate a 2 GB video to hold a sentence of text.
+struct StashedAttachment: Identifiable, Codable, Equatable {
+    var id: UUID
+    var filename: String
+    /// `UTType.identifier`, so image-ness and the type icon survive a relaunch.
+    var typeIdentifier: String?
+    var path: String
+    /// Whether these bytes are the stash's own copy (and so may be deleted with the entry).
+    var owned: Bool
+
+    var utType: UTType? { typeIdentifier.flatMap { UTType($0) } }
+    var isImage: Bool { utType?.conforms(to: .image) ?? false }
+    var url: URL { URL(fileURLWithPath: path) }
+
+    /// Hand the attachment back to a composer as a live chip.
+    var composerAttachment: ComposerAttachment {
+        ComposerAttachment(filename: filename, payload: .fileURL(url), utType: utType)
+    }
+}
+
+/// One prompt the user set aside from a composer — its text plus whatever was staged
+/// alongside it. Codable so the whole stash round-trips through `UserDefaults`: a stashed
+/// prompt is work you meant to send, so it has to survive a quit as reliably as a draft does.
 struct StashedPrompt: Identifiable, Codable, Equatable {
     var id: UUID
     var text: String
@@ -12,40 +38,78 @@ struct StashedPrompt: Identifiable, Codable, Equatable {
     /// Where it came from — the project/chat name, or "New chat" — shown as the row's
     /// subtitle so a stash gathered across several chats still tells you what's what.
     var origin: String?
+    var attachments: [StashedAttachment]
 
-    init(id: UUID = UUID(), text: String, stashedAt: Date = Date(), origin: String? = nil) {
+    init(id: UUID = UUID(), text: String, stashedAt: Date = Date(), origin: String? = nil,
+         attachments: [StashedAttachment] = []) {
         self.id = id
         self.text = text
         self.stashedAt = stashedAt
         self.origin = origin
+        self.attachments = attachments
     }
 
-    /// First non-blank line, for the popover row's title.
+    /// Hand-written so an entry written before attachments existed still decodes (the
+    /// synthesized initializer would throw on the missing key and drop the whole stash).
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        text = try container.decode(String.self, forKey: .text)
+        stashedAt = try container.decode(Date.self, forKey: .stashedAt)
+        origin = try container.decodeIfPresent(String.self, forKey: .origin)
+        attachments = try container.decodeIfPresent([StashedAttachment].self, forKey: .attachments) ?? []
+    }
+
+    /// First non-blank line, for the row's title.
     var headline: String {
-        text.split(separator: "\n", omittingEmptySubsequences: false)
-            .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            .map(String.init)?
-            .trimmingCharacters(in: .whitespaces) ?? text
+        lines.first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? text
     }
 
-    /// Whether there's more to the prompt than the headline row shows.
-    var isMultiline: Bool { text.contains("\n") }
+    private var lines: [String] {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    }
+
+    var lineCount: Int { lines.count }
+
+    /// Whether the row has anything the collapsed form doesn't already show — more prose
+    /// than the two-line preview, or staged media. Drives the expand chevron.
+    var hasDetail: Bool {
+        !attachments.isEmpty || lineCount > 1 || text.count > 120
+    }
+
+    var images: [StashedAttachment] { attachments.filter(\.isImage) }
+
+    /// One-line size note for the row's metadata ("4 lines · 2 images").
+    var sizeNote: String {
+        var parts: [String] = []
+        if lineCount > 1 {
+            parts.append("\(lineCount) lines")
+        } else {
+            parts.append("\(text.count) characters")
+        }
+        let imageCount = images.count
+        let fileCount = attachments.count - imageCount
+        if imageCount > 0 { parts.append("\(imageCount) image\(imageCount == 1 ? "" : "s")") }
+        if fileCount > 0 { parts.append("\(fileCount) file\(fileCount == 1 ? "" : "s")") }
+        return parts.joined(separator: " · ")
+    }
 }
 
-/// The prompt stash: prompts the user set aside from a composer (the ⬆︎ button beside
-/// send) to pull back into *any* composer later — the same chat, a different chat, or the
-/// ⌘N/⌘⇧N new-chat panel.
+/// The prompt stash: prompts the user set aside from a composer (the ⬇︎ button, which drops
+/// them into the stash box right below it) to pull back into *any* composer later — the same
+/// chat, a different chat, or the ⌘N/⌘⇧N new-chat panel.
 ///
-/// App-wide and persisted to `UserDefaults` as JSON, in the shape of `PanelLayoutStore`.
-/// A single shared instance rather than an environment value because the composers that
-/// use it live in three different window scenes (main window, floating panel, scratch chat
-/// window), only one of which inherits the root view's environment.
+/// App-wide and persisted to `UserDefaults` as JSON, in the shape of `PanelLayoutStore`;
+/// attachment bytes the stash owns live under `<data root>/stash/<entry id>/`. A single
+/// shared instance rather than an environment value because the composers that use it live in
+/// three different window scenes (main window, floating panel, scratch chat window), only one
+/// of which inherits the root view's environment.
 @MainActor
 @Observable
 final class PromptStash {
     static let shared = PromptStash()
 
-    /// Newest first — the order the popover lists them in.
+    /// Newest first — the order the viewer lists them in.
     private(set) var prompts: [StashedPrompt] = []
 
     /// Upper bound on how many prompts are kept; stashing past it drops the oldest. A
@@ -53,51 +117,127 @@ final class PromptStash {
     static let capacity = 100
 
     private let defaults: UserDefaults
+    private let payloadRoot: URL
     private static let storageKey = "nucleic.composer.stash"
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard,
+         payloadRoot: URL = NucleicPaths.dataRoot.appendingPathComponent("stash", isDirectory: true)) {
         self.defaults = defaults
+        self.payloadRoot = payloadRoot
         if let data = defaults.data(forKey: Self.storageKey),
            let stored = try? JSONDecoder().decode([StashedPrompt].self, from: data) {
             prompts = stored
         }
+        pruneOrphanedPayloads()
     }
 
     var isEmpty: Bool { prompts.isEmpty }
     var count: Int { prompts.count }
 
-    /// Set a prompt aside. Blank text is ignored (the button is disabled then anyway), and
-    /// re-stashing text that's already in the stash moves that entry to the top rather than
-    /// piling up duplicates. Returns whether anything was stashed, so the caller only clears
-    /// its composer when the text actually landed.
+    /// Set a prompt aside, taking the composer's staged attachments with it. Blank text with
+    /// nothing staged is ignored (the button is disabled then anyway), and re-stashing plain
+    /// text that's already in the stash moves that entry to the top rather than piling up
+    /// duplicates. Returns whether anything was stashed, so the caller only clears its
+    /// composer when the text actually landed.
     @discardableResult
-    func stash(_ text: String, origin: String? = nil) -> Bool {
+    func stash(_ text: String, attachments: [ComposerAttachment] = [], origin: String? = nil) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        prompts.removeAll { $0.text == trimmed }
-        prompts.insert(StashedPrompt(text: trimmed, origin: origin), at: 0)
-        if prompts.count > Self.capacity { prompts.removeLast(prompts.count - Self.capacity) }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+        let id = UUID()
+        let captured = attachments.compactMap { capture($0, for: id) }
+        // Only collapse duplicates when neither side carries media — two prompts with the same
+        // words but different images are not the same stashed item, and dropping one would
+        // delete media the user still has staged.
+        if captured.isEmpty {
+            for stale in prompts where stale.text == trimmed && stale.attachments.isEmpty {
+                discardPayloads(of: stale)
+            }
+            prompts.removeAll { $0.text == trimmed && $0.attachments.isEmpty }
+        }
+        prompts.insert(
+            StashedPrompt(id: id, text: trimmed, origin: origin, attachments: captured), at: 0)
+        while prompts.count > Self.capacity, let dropped = prompts.popLast() {
+            discardPayloads(of: dropped)
+        }
         persist()
         return true
     }
 
-    /// Take a prompt back out — it leaves the stash and goes to the composer that asked.
+    /// Take a prompt back out. It leaves the stash — except when it carries attachments the
+    /// destination composer can't accept (`takingAttachments: false`, the scratch-chat window),
+    /// where only the text is copied out and the entry stays put rather than silently losing
+    /// its media.
     @discardableResult
-    func pull(_ id: UUID) -> String? {
+    func pull(_ id: UUID, takingAttachments: Bool = true) -> StashedPrompt? {
         guard let index = prompts.firstIndex(where: { $0.id == id }) else { return nil }
-        let prompt = prompts.remove(at: index)
+        let prompt = prompts[index]
+        guard takingAttachments || prompt.attachments.isEmpty else { return prompt }
+        prompts.remove(at: index)
+        // The pulled attachments are now referenced by the composer, so their bytes must
+        // outlive the entry; the orphan sweep at next launch reclaims them.
         persist()
-        return prompt.text
+        return prompt
     }
 
     func remove(_ id: UUID) {
-        prompts.removeAll { $0.id == id }
+        guard let index = prompts.firstIndex(where: { $0.id == id }) else { return }
+        discardPayloads(of: prompts.remove(at: index))
         persist()
     }
 
     func clear() {
+        prompts.forEach(discardPayloads)
         prompts.removeAll()
         persist()
+    }
+
+    // MARK: - Attachment payloads
+
+    /// Take a stashable reference to a staged attachment: media held only in memory (a pasted
+    /// screenshot) is written into the stash's own directory so it survives a quit; a file the
+    /// composer referenced is kept as a reference. A write failure drops that one attachment
+    /// rather than failing the stash — losing the prompt would be the worse outcome.
+    private func capture(_ attachment: ComposerAttachment, for entry: UUID) -> StashedAttachment? {
+        switch attachment.payload {
+        case .fileURL(let url):
+            return StashedAttachment(
+                id: attachment.id, filename: attachment.filename,
+                typeIdentifier: attachment.utType?.identifier, path: url.path, owned: false)
+        case .data(let data):
+            let directory = payloadRoot.appendingPathComponent(entry.uuidString, isDirectory: true)
+            let url = directory.appendingPathComponent(
+                "\(attachment.id.uuidString)-\(attachment.filename)")
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                return nil
+            }
+            return StashedAttachment(
+                id: attachment.id, filename: attachment.filename,
+                typeIdentifier: attachment.utType?.identifier, path: url.path, owned: true)
+        }
+    }
+
+    /// Delete the bytes an entry owned. Referenced (not owned) files are left alone — they're
+    /// the user's own files sitting wherever they live.
+    private func discardPayloads(of prompt: StashedPrompt) {
+        guard prompt.attachments.contains(where: \.owned) else { return }
+        try? FileManager.default.removeItem(
+            at: payloadRoot.appendingPathComponent(prompt.id.uuidString, isDirectory: true))
+    }
+
+    /// Drop payload directories no live entry points at — the residue of prompts pulled into a
+    /// composer in an earlier run (their bytes had to outlive the entry then, but no composer
+    /// holds them across a relaunch), or of a write that raced a crash.
+    private func pruneOrphanedPayloads() {
+        let live = Set(prompts.map(\.id.uuidString))
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: payloadRoot, includingPropertiesForKeys: nil) else { return }
+        for entry in entries where !live.contains(entry.lastPathComponent) {
+            try? FileManager.default.removeItem(at: entry)
+        }
     }
 
     private func persist() {
@@ -106,121 +246,375 @@ final class PromptStash {
     }
 }
 
-/// The ⬆︎ button that stashes what's in the composer. Sits directly above the send
-/// (⌘Return) button in every composer, sized to the same column width so the two read as
-/// one control stack.
-struct PromptStashButton: View {
-    /// Whether there's stashable text in the composer right now.
-    var isEnabled: Bool
-    /// Stash the composer's text and clear it. The host owns the draft, so it does both.
-    var action: () -> Void
+// MARK: - Composer controls
 
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "arrow.up")
-                .font(.system(size: 12, weight: .semibold))
-                // Match the send glyph's footprint so enabling/disabling can't shift the
-                // column, and give the arrow a comfortable click target.
-                .frame(height: 16)
-        }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .help("Stash this prompt (⌘⇧S) — sets it aside without sending; pull it back into any composer from the stash below.")
-        .keyboardShortcut("s", modifiers: [.command, .shift])
-    }
-}
-
-/// The stash itself: a small tray button that sits with the composer's controls row and
-/// opens a list of set-aside prompts. Clicking one pulls it into *this* composer. Hidden
-/// while the stash is empty — there's nothing to pull, and the ⬆︎ button above the send
-/// key is what puts the first prompt in it.
-struct PromptStashTray: View {
+/// The stash's composer-side controls: the ⬇︎ button that drops the current prompt, and the
+/// stash box directly beneath it that catches it — so the gesture reads top to bottom, prompt
+/// falling into the box. Sits under the send (⌘Return) button in the composer's trailing
+/// column; clicking the box opens the stash viewer.
+struct PromptStashControls: View {
     var accent: Color
-    /// Hand a pulled prompt to the composer. The prompt has already left the stash.
-    var onPull: (String) -> Void
+    /// Whether the composer has something to set aside right now.
+    var canStash: Bool
+    /// Whether the host composer can take attachments back. False for the scratch-chat window,
+    /// which has no attachment support — prompts with media stay in the stash there.
+    var acceptsAttachments = true
+    /// Stash the composer's contents and clear it. The host owns the draft, so it does both.
+    var onStash: () -> Void
+    /// A prompt pulled back out, for the host to load into its composer.
+    var onPull: (StashedPrompt) -> Void
 
-    @State private var showing = false
+    @State private var showingViewer = false
+    @State private var hoveringBox = false
     private let stash = PromptStash.shared
 
     var body: some View {
-        if !stash.isEmpty {
-            Button { showing.toggle() } label: {
-                Label {
-                    Text("Stash \(stash.count)")
-                } icon: {
-                    Image(systemName: "tray.full")
-                        .frame(width: 16, height: 16)
-                }
-                .foregroundStyle(accent)
+        VStack(spacing: 3) {
+            Button(action: drop) {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 12, weight: .semibold))
+                    // Bounces downward as the prompt drops into the box below.
+                    .symbolEffect(.bounce.down, value: stash.count)
+                    .frame(height: 14)
             }
-            .buttonStyle(.bordered)
-            .fixedSize()
-            .help("Prompts you've set aside. Click to pull one back into this composer.")
-            .popover(isPresented: $showing, arrowEdge: .bottom) { list }
+            .buttonStyle(.plain)
+            .disabled(!canStash)
+            .help("Stash this prompt (⌘⇧S) — drops it into the stash below instead of sending it.")
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+
+            Button { showingViewer.toggle() } label: {
+                VStack(spacing: 1) {
+                    Image(systemName: stash.isEmpty ? "tray" : "tray.full.fill")
+                        .font(.system(size: 13))
+                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .symbolEffect(.bounce, value: stash.count)
+                        .foregroundStyle(stash.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(accent))
+                    if !stash.isEmpty {
+                        Text("\(stash.count)")
+                            .font(.system(size: 9, weight: .semibold))
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                            .foregroundStyle(accent)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                .scaleEffect(hoveringBox ? 1.15 : 1)
+                .frame(height: 26)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) { hoveringBox = hovering }
+            }
+            .help(stash.isEmpty
+                ? "The stash is empty. Press ⬇︎ (⌘⇧S) to set the current prompt aside."
+                : "\(stash.count) stashed prompt\(stash.count == 1 ? "" : "s") — click to pull one back into this composer.")
+            // Opens upward off the box: the composer sits at the bottom of its window, so the
+            // viewer unfurls over the transcript rather than off the screen edge.
+            .popover(isPresented: $showingViewer, arrowEdge: .top) {
+                PromptStashViewer(accent: accent, acceptsAttachments: acceptsAttachments) { prompt in
+                    showingViewer = false
+                    onPull(prompt)
+                }
+            }
         }
+        // One animation for the whole cluster, so the count, the tray glyph, and the box's
+        // growth from empty to full move together as prompts come and go.
+        .animation(.spring(response: 0.35, dampingFraction: 0.7), value: stash.count)
     }
 
-    private var list: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Stashed prompts").font(.headline)
-                Spacer()
-                Button("Clear All") { stash.clear(); showing = false }
-                    .buttonStyle(.link)
-                    .font(.callout)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+    private func drop() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) { onStash() }
+    }
+}
+
+// MARK: - Viewer
+
+/// The stash viewer: the popover the stash box opens. Rows are compact by default and expand
+/// in place to the full prompt (scrollable, however long it is) and previews of anything
+/// staged with it, so a stash holding a one-liner and a three-page brief with screenshots
+/// stays readable either way.
+struct PromptStashViewer: View {
+    var accent: Color
+    var acceptsAttachments: Bool
+    var onPull: (StashedPrompt) -> Void
+
+    @State private var expanded: Set<UUID> = []
+    private let stash = PromptStash.shared
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(stash.prompts) { prompt in
-                        row(prompt)
-                        if prompt.id != stash.prompts.last?.id { Divider() }
+            if stash.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(stash.prompts) { prompt in
+                            PromptStashRow(
+                                prompt: prompt, accent: accent,
+                                acceptsAttachments: acceptsAttachments,
+                                isExpanded: expanded.contains(prompt.id),
+                                onToggle: { toggle(prompt.id) },
+                                onPull: { pull(prompt) },
+                                onDelete: { delete(prompt) })
+                            .transition(.asymmetric(
+                                insertion: .push(from: .top).combined(with: .opacity),
+                                removal: .scale(scale: 0.92).combined(with: .opacity)))
+                            if prompt.id != stash.prompts.last?.id { Divider() }
+                        }
                     }
                 }
+                // Grows with its content up to a comfortable ceiling, then scrolls — an
+                // expanded row shouldn't push the popover off the screen.
+                .frame(maxHeight: 420)
             }
-            .frame(maxHeight: 320)
         }
-        .frame(width: 360)
+        .frame(width: 420)
+        .animation(.snappy(duration: 0.28), value: stash.prompts)
+        .animation(.snappy(duration: 0.28), value: expanded)
     }
 
-    private func row(_ prompt: StashedPrompt) -> some View {
-        Button {
-            guard let text = stash.pull(prompt.id) else { return }
-            showing = false
-            onPull(text)
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(prompt.headline)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 4) {
-                    Text(prompt.stashedAt, format: .relative(presentation: .named))
-                    if let origin = prompt.origin, !origin.isEmpty {
-                        Text("· \(origin)").lineLimit(1)
-                    }
-                    if prompt.isMultiline {
-                        Text("· more…")
-                    }
-                }
-                .font(.caption)
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "tray.full")
+                .foregroundStyle(accent)
+            Text("Stash").font(.headline)
+            Text("\(stash.count)")
+                .font(.callout)
+                .monospacedDigit()
+                .contentTransition(.numericText())
                 .foregroundStyle(.secondary)
+            Spacer()
+            if !stash.isEmpty {
+                Button("Clear All") {
+                    withAnimation(.snappy) { stash.clear() }
+                }
+                .buttonStyle(.link)
+                .font(.callout)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help(prompt.text)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "tray")
+                .font(.title2)
+                .foregroundStyle(.tertiary)
+            Text("Nothing stashed")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Text("Press ⬇︎ (⌘⇧S) beside the send button to set a prompt aside without sending it.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 22)
+    }
+
+    private func toggle(_ id: UUID) {
+        if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
+    }
+
+    private func pull(_ prompt: StashedPrompt) {
+        let takesAttachments = acceptsAttachments || prompt.attachments.isEmpty
+        guard let pulled = stash.pull(prompt.id, takingAttachments: takesAttachments) else { return }
+        withAnimation(.snappy) { expanded.remove(prompt.id) }
+        onPull(pulled)
+    }
+
+    private func delete(_ prompt: StashedPrompt) {
+        withAnimation(.snappy) {
+            expanded.remove(prompt.id)
+            stash.remove(prompt.id)
+        }
+    }
+}
+
+/// One row of the stash viewer: a thumbnail of whatever media rode along, the prompt's first
+/// line, its metadata, and — once expanded — the whole prompt and its attachment previews.
+private struct PromptStashRow: View {
+    let prompt: StashedPrompt
+    var accent: Color
+    var acceptsAttachments: Bool
+    var isExpanded: Bool
+    var onToggle: () -> Void
+    var onPull: () -> Void
+    var onDelete: () -> Void
+
+    @State private var hovering = false
+
+    /// Whether pulling this prompt would have to leave its media behind (the scratch-chat
+    /// window can't take attachments) — surfaced in the row rather than silently dropped.
+    private var mediaStaysBehind: Bool { !acceptsAttachments && !prompt.attachments.isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                if let image = prompt.images.first {
+                    StashAttachmentThumbnail(attachment: image, side: 30)
+                }
+                Button(action: onPull) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(prompt.headline)
+                            .lineLimit(isExpanded ? 1 : 2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 4) {
+                            Text(prompt.stashedAt, format: .relative(presentation: .named))
+                            if let origin = prompt.origin, !origin.isEmpty {
+                                Text("· \(origin)").lineLimit(1)
+                            }
+                            Text("· \(prompt.sizeNote)")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Pull this prompt into the composer")
+
+                if prompt.hasDetail {
+                    Button(action: onToggle) {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(isExpanded ? "Collapse" : "Show the whole prompt")
+                }
+                Button(action: onDelete) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Delete this stashed prompt")
+                .opacity(hovering ? 1 : 0)
+            }
+            if isExpanded { detail }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(hovering ? accent.opacity(0.10) : .clear)
+        .contentShape(Rectangle())
+        .onHover { hover in
+            withAnimation(.easeOut(duration: 0.15)) { hovering = hover }
+        }
         .contextMenu {
+            Button("Pull into Composer", action: onPull)
             Button("Copy") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(prompt.text, forType: .string)
             }
-            Button("Delete", role: .destructive) { stash.remove(prompt.id) }
+            Divider()
+            Button("Delete", role: .destructive, action: onDelete)
+        }
+    }
+
+    /// The expanded body: the full prompt (scrolling once it's taller than the cap, so a very
+    /// long one can't run the popover off the screen) and previews of everything staged with it.
+    @ViewBuilder
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !prompt.text.isEmpty {
+                ScrollView {
+                    Text(prompt.text)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(maxHeight: 180)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 6))
+            }
+            if !prompt.attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(prompt.attachments) { attachment in
+                            StashAttachmentPreview(attachment: attachment)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                if mediaStaysBehind {
+                    Label(
+                        "This chat can't take attachments — pulling copies the text and leaves the prompt in the stash.",
+                        systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+}
+
+/// Square thumbnail of a stashed image, for the collapsed row.
+private struct StashAttachmentThumbnail: View {
+    let attachment: StashedAttachment
+    var side: CGFloat
+    @State private var image: NSImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+            } else {
+                Rectangle().fill(.quaternary)
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(AppTheme.hairline, lineWidth: 0.5))
+        // Decoded once per row (the file is immutable), matching the composer chip's caching.
+        .task(id: attachment.id) { image = NSImage(contentsOf: attachment.url) }
+    }
+}
+
+/// A larger preview in an expanded row: the picture itself for an image, the system type icon
+/// for anything else, with its filename beneath.
+private struct StashAttachmentPreview: View {
+    let attachment: StashedAttachment
+    @State private var image: NSImage?
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Group {
+                if let image {
+                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                } else {
+                    Image(nsImage: NSWorkspace.shared.icon(for: attachment.utType ?? .data))
+                        .resizable().aspectRatio(contentMode: .fit).padding(14)
+                }
+            }
+            .frame(width: 92, height: 66)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.hairline, lineWidth: 0.5))
+            Text(attachment.filename)
+                .font(.caption2)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(width: 92)
+        }
+        .help(attachment.filename)
+        .task(id: attachment.id) {
+            guard attachment.isImage else { return }
+            image = NSImage(contentsOf: attachment.url)
         }
     }
 }
@@ -231,5 +625,7 @@ struct PromptStashTray: View {
 @MainActor
 func appendPulledPrompt(_ pulled: String, to draft: inout String) {
     let existing = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    draft = existing.isEmpty ? pulled : existing + "\n\n" + pulled
+    let addition = pulled.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !addition.isEmpty else { return }
+    draft = existing.isEmpty ? addition : existing + "\n\n" + addition
 }

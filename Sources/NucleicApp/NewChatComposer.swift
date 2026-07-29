@@ -277,16 +277,18 @@ struct NewChatComposer: View {
                         }
                     }
                     .orchestraGlow(active: isOrchestra)
-                // Stash (⬆︎) directly above the send key, so setting a prompt aside is one
-                // click from where you'd have sent it.
+                // Send on top, then ⬇︎ and the stash box beneath it — the prompt visibly drops
+                // out of the composer and into the stash.
                 VStack(spacing: 6) {
-                    PromptStashButton(isEnabled: hasStashableDraft, action: stashDraft)
                     Button { start(background: background) } label: {
                         SubmitKeyIcon(mode: submitMode)
                     }
                     .buttonStyle(.plain)
                     .help(submitMode.detail)
                     .disabled(!canStart)
+                    PromptStashControls(
+                        accent: composerPalette.accent, canStash: hasStashableDraft,
+                        onStash: stashDraft, onPull: pull)
                 }
                 .frame(width: sendButtonWidth)
             }
@@ -310,11 +312,6 @@ struct NewChatComposer: View {
                 // for an ephemeral chat, which has no project worktree to stage them into.
                 ComposerAttachButton(isEnabled: selectedProject != nil && !ephemeralMode) { picked in
                     attachments.append(contentsOf: picked)
-                }
-                // The stash: prompts set aside from any composer, pulled back into this one.
-                // Shows itself only once something is in it.
-                PromptStashTray(accent: composerPalette.accent) { pulled in
-                    appendPulledPrompt(pulled, to: &draft)
                 }
                 Spacer()
                 modelMenu
@@ -640,17 +637,29 @@ struct NewChatComposer: View {
         return isRemoteProject ? hasText : hasText || !attachments.isEmpty
     }
 
-    /// Whether the ⬆︎ button has anything to set aside. Attachments stay in the composer —
-    /// the stash holds prompts, not staged files.
+    /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
+    /// attachments on their own (which the stash carries along with the prompt).
     private var hasStashableDraft: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
-    /// Set the typed prompt aside and clear the field, tagged with the project it was written
-    /// for so the stash list still reads sensibly days later.
+    /// Set the typed prompt (and anything staged with it) aside and clear the composer, tagged
+    /// with the project it was written for so the stash still reads sensibly days later.
     private func stashDraft() {
         let origin = ephemeralMode ? "Scratch" : (selectedSummary?.name ?? "New chat")
-        if PromptStash.shared.stash(draft, origin: origin) { draft = "" }
+        guard PromptStash.shared.stash(draft, attachments: attachments, origin: origin) else { return }
+        draft = ""
+        attachments = []
+    }
+
+    /// Load a prompt pulled out of the stash back into this composer. Its media comes back as
+    /// staged chips — except where this composer can't stage any (a remote project has no local
+    /// worktree to materialize them into, an ephemeral chat no project at all), where the text
+    /// still lands and the files are left out.
+    private func pull(_ prompt: StashedPrompt) {
+        appendPulledPrompt(prompt.text, to: &draft)
+        guard !isRemoteProject && !ephemeralMode else { return }
+        attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
     }
 
     /// Start the chat. `background` (⌘⇧Return, or the ⌘N button default) fires it off without
