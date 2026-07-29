@@ -1482,6 +1482,8 @@ public actor MCPApprovalServer {
     func debugCancelTCPListenerOutFromUnder() {
         #if canImport(Network)
         listener?.cancel()
+        #elseif os(Windows)
+        nioServerChannel?.close(promise: nil)
         #else
         tcpAcceptSource?.cancel()
         #endif

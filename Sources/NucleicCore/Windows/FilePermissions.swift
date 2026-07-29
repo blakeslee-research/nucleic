@@ -80,8 +80,9 @@ enum WindowsFilePermissions {
     /// the ACL is built and installed *inside* the closure rather than the SID being returned.
     private static func withCurrentUserSID(_ body: (PSID) throws -> Void) throws {
         var token: HANDLE?
-        // `.boolValue` throughout: Win32 `BOOL` imports as `WindowsBool`, not `Bool`, so it can't
-        // stand alone in a condition.
+        // `.boolValue` throughout: older toolchains import Win32 `BOOL` as `WindowsBool`, which
+        // can't stand alone in a condition. See the `Bool.boolValue` shim in WindowsSupport.swift
+        // for why that spelling works on toolchains that import it as plain `Bool` too.
         guard OpenProcessToken(GetCurrentProcess(), DWORD(TOKEN_QUERY), &token).boolValue,
             let token
         else {

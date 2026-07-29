@@ -51,7 +51,7 @@ enum WindowsEnvironment {
             }
         }
         guard read == 0 else { return nil }
-        return String(decodingCString: buffer, as: UTF16.self)
+        return String(decoding: buffer.prefix { $0 != 0 }, as: UTF16.self)
     }
 }
 

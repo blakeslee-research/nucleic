@@ -28,6 +28,14 @@ import Foundation
 // behind platform legs (NIO on Windows / Darwin-only respectively).
 
 #if os(Windows)
+/// Win32 `BOOL` is imported as Swift's own `Bool` by current toolchains, but as the `WindowsBool`
+/// struct by older ones — and `WindowsBool` can't stand alone in a condition, so every Win32 call
+/// site here spells the test `.boolValue`. Giving `Bool` the same member keeps those call sites
+/// compiling under either importer instead of splitting them behind a toolchain check.
+extension Bool {
+    @inline(__always) var boolValue: Bool { self }
+}
+
 /// Resolve a bare executable name against `path` the way `CreateProcess` would if it did the
 /// searching — every `PATH` directory crossed with every `PATHEXT` extension, plus the name as
 /// given (so an explicit `git.exe` still resolves).
