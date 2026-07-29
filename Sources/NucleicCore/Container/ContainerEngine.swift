@@ -221,7 +221,14 @@ public actor ContainerEngine {
     /// decision — if a container misbehaves on it, revert this constant to `…-nucleic3`;
     /// the reference-keyed initfs cache re-pulls on next launch either way.
     /// (`0.34.0` = the upstream vminit version this replaces; `-nucleicN` = our guest-patch revision.)
-    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic4"
+    ///
+    /// `-nucleic5` (2026-07-29, PATCHES.md #15–#17): the fix for the wedge `-nucleic4`'s
+    /// backpressure patch left reachable — the shared-offset splice conflation that spun the
+    /// poller thread into the persistent "accepts connections but never answers" dead control
+    /// plane (4 of the 5 stalls in the 36h before this deploy carried that exact probe verdict) —
+    /// plus loss-free stdio teardown (no more truncated final output lines), epoll registration
+    /// generations (recycled-fd stale events), and the TerminalIO shared-fd collision fix.
+    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic5"
 
     /// In-guest path of the control bridge the init launches when a control socket is relayed in
     /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its
