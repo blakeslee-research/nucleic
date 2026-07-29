@@ -243,21 +243,18 @@ DLL entry points are not.
   — `.ready(Welcome)`, `.connecting` and `.closed` have no `HostMsg`, so they belong on the
   state callback). `np_free` + the header are unchanged.
 
-**M1 spike (a), phase 1 — `windows/spikes/WslcApiDump`. Written [compiles ✓ on .NET 9;
-awaiting a run on WSL hardware].** The reason items 5–7 are the riskiest part of the port is
-that `Wslc/WslcFacade.cs` has never been compiled against the real assembly — it is a
-transcription from documentation, and `-p:UseWslc=true` is the only thing between it and the
-build. A *typed* spike can't survey that: if `Session.CreateOrOpen` is really `Session.Open`,
-the spike fails to compile and we learn one name. So phase 1 is written entirely in
-**reflection** — it cannot fail to build, and one run prints every wrong assumption at once.
-It dumps the full public object model, then checks the ~50 members the facade calls (a
-checked-in list in `FacadeAssumptions.cs`, kept in lockstep with the facade), reporting each
-with *why it matters* and a nearest-name hint. `--session` additionally creates a live session
-and prints its property **values**, because the single most consequential unknown — where the
-WSL gateway address comes from (§5) — cannot be answered from type metadata. Most mismatches
-are a one-line edit behind `IWslc`; three would change the design, and `windows/spikes/README.md`
-names them. Phase 2 (the typed happy path + 9P latency numbers) is deliberately held back until
-phase 1 has run.
+**M1 spike (a), phase 1 — DONE, 2026-07-29. The real wslc API is known; see §13.1.**
+Obtained without Windows hardware: the package is public on nuget.org, so the `.nupkg` was
+downloaded, its C#/WinRT projection assembly extracted, and its metadata read with
+`MetadataLoadContext` in a Linux container. `windows/spikes/WslcApiDump` (reflection-based, so
+it cannot fail to build) remains checked in as the **drift detector** for the next package
+version, with its assumption list retargeted from guesses to the surface actually observed.
+
+The transcription in `Wslc/WslcFacade.cs` was substantially wrong — as expected, which is why
+it sat behind `IWslc` — and, more importantly, three of its errors are not typos but **missing
+capability**. See §13.1 for the full comparison; the headline is that the SDK has no container
+enumeration, no per-container statistics, and no pty, and that the §5 gateway address does not
+come from the SDK at all.
 
 **Not started:** items 11–13, 15–16, M1 (b) hvsocket, and M1 (a) phase 2.
 
@@ -1088,6 +1085,95 @@ Tailnet DLL + Windows leg; Phi Silica provider + fallback; accessibility/theming
 (fall 2026) absorbed behind the broker; beta channel live; winget evaluation.
 *Exit: parity checklist (every §7 screen row + every §9 gap row) green; 14-day dogfood
 with no P0s.*
+
+
+### 13.1 M1 (a) findings — the real `Microsoft.WSL.Containers` (2026-07-29)
+
+**Identity.** Package `Microsoft.WSL.Containers` **2.9.3** — the only version on nuget.org, and
+it tracks WSL's own version scheme, not the `0.1.0-preview.N` this document assumed. Managed
+assembly is `lib/net8.0-windows10.0.19041.0/**wslcsdkcs.dll**` (namespace
+`Microsoft.WSL.Containers`), so the package name is not the assembly name. It also ships a native
+`wslcsdk.dll` + `wslcsdk.h`, a `.winmd` for C++/WinRT, and MSBuild/CMake targets that build
+container images as a build step. Its own README states the preview/breaking-change warning that
+D3 and §15 already assume.
+
+**How to re-derive this** without a Windows box, when the version bumps: fetch
+`https://api.nuget.org/v3-flatcontainer/microsoft.wsl.containers/<version>/microsoft.wsl.containers.<version>.nupkg`,
+unzip, and read `lib/*/wslcsdkcs.dll` with `MetadataLoadContext` (it needs `WinRT.Runtime.dll`
+from `Microsoft.Windows.CsWinRT` on the resolver path). That is exactly what `WslcApiDump` does
+on a real machine, and the two should agree.
+
+#### Mechanical corrections (fixed behind `IWslc`, no design impact)
+
+| `WslcFacade` assumed | Actually |
+| --- | --- |
+| `WslcService.GetServiceVersion()` | `GetVersion()` → `ServiceVersion {Major,Minor,Revision}` |
+| `GetMissingComponents()` → `ComponentFlags` | → `IReadOnlyList<Component>`; `Component` = `VirtualMachinePlatform` \| `WslPackage` \| `SdkNeedsUpdate` (a list, not flags) |
+| `InstallComponentsAsync(flags)` | `InstallWithDependencies()` / `InstallWithDependenciesAsync()` |
+| `Session.CreateOrOpen(settings)` | `new Session(settings)` + `Start()` — **see below** |
+| `SessionSettings.MemoryMB` | `MemorySizeInMB` (`uint?`); `CpuCount` is `uint?`; also `Timeout`, `EnableGpu`, `VhdRequirements`, `StoragePath` |
+| `Session.SessionTerminationHandler` property | `event Terminated` carrying `SessionTerminationReason` = `Unknown` \| `Shutdown` \| `Crashed` |
+| `PullImageOptions.Credentials` = `RegistryCredentials` | `RegistryAuth` is a **`string`**; ctor is `PullImageOptions(uri)` |
+| `PullImageOptions.Progress` event | Progress rides `ImageProgress {Id, Status, CurrentBytes, TotalBytes}` + `ImageProgressStatus` (Pulling/Waiting/Downloading/Verifying/Extracting/Complete), surfaced through the **async** `PullImageAsync` overload |
+| `ImageInfo.Reference/.Digest/.Size` | `.Name` / `.Sha256` / `.Size` (`ulong`) / `.CreatedTimestamp` |
+| `ContainerSettings.Hostname` | `HostName`; image is `ImageName`; also `EnableAutoRemove`, `Privileged`, `EnableGpu`, `PortMappings`, `NamedVolumes`, `DomainName` |
+| `ContainerVolume(host, guest, ro)` | ✓ correct — `ContainerVolume(windowsPath, containerPath, readOnly)` |
+| `Container.RunProcess(settings)` | `CreateProcess(settings)` **then** `process.Start()` — two steps, which is what makes it possible to attach handlers before the process runs. The facade's single call could drop the first output chunk. |
+| `DeleteContainerFlags` | `DeleteContainerOption` |
+| `Signal` as an int | a named enum: `None, SIGHUP, SIGINT, SIGQUIT, SIGKILL, SIGTERM`. The RPC carries POSIX ints, so the broker needs an int→enum map, and anything outside that set (SIGUSR1) is unavailable. |
+| `Process.WriteStdin/CloseStdin` | `GetInputStream()` / `GetOutputStream()` (WinRT streams) |
+| `Process.OutputReceived(stderr, data)` | **two** events — `OutputReceived` and `ErrorReceived`, each `(byte[] data)`. The broker's `ProcOutput(procId, stderr, chunk)` sink is still right; the facade just subscribes twice. |
+| — | `Error` enum (`ImageNotFound`, `ContainerNotFound`, `ContainerNotRunning`, `SessionReserved`, `RegistryBlockedByPolicy`, …) — a better source for `data.kind` than string matching |
+
+#### The three findings that change the design
+
+1. **No container enumeration.** `Session` exposes `CreateContainer` and nothing that lists
+   containers. §2.3's crash-recovery contract — "on reattach, brokerd re-opens the named session
+   and re-enumerates containers, hostd then runs `ContainerManager.reconcile(activeSessions:)`"
+   — has no API behind it, and neither does the `container.list` RPC. Nor is there a
+   create-or-attach: `new Session(settings)` with an existing name either attaches or throws
+   (`Error.SessionReserved` hints at the latter). **Both need a live answer before item 11.**
+   If a restarted broker genuinely cannot rediscover containers, the options are: have hostd
+   persist the container roster itself and re-derive state per name; shell out to the `wslc` CLI
+   for enumeration; or accept that a broker restart tears the sandbox down. This is the single
+   most consequential open question in the port.
+
+2. **No per-container statistics.** There is no `GetStatistics()` — `Container` offers `Id`,
+   `State`, `InitProcess` and `Inspect()` (a string). So `container.stats` →
+   `ContainerResourceSample` has no source, and `sampleResourceUsage` must instead exec
+   `cat /sys/fs/cgroup/...` inside the container and parse it, the way a Linux-native engine
+   would. Recoverable, but it is a different implementation from the one §3.3 sketched.
+
+3. **No pty.** `ProcessSettings` has `CommandLine`, `EnvironmentVariables`, `WorkingDirectory`
+   and `OutputMode` — **no `Terminal`, no resize, and no `UserId`/`GroupId`**. Two consequences:
+   - §7's Terminal panel loses `proc.exec(tty:true)` / `proc.resize`. Either the panel degrades
+     to a pipe-mode shell (no line editing, no ANSI sizing), or the pty is created *inside* the
+     container (run the shell under `script`/`socat`) and resize becomes an in-band message.
+   - The uid question §3.2 flagged is settled the way it hoped: there is no uid setting, so exec
+     wraps argv in `setpriv`/`su agent -c`. Interceptors and nash don't care about the numeric
+     uid, so this costs nothing.
+
+#### §5 control plane: the gateway does not come from wslc
+
+There is no `HostGatewayAddress`, and no address property anywhere on `Session` or `Container`.
+`ContainerNetworkingMode` is `None | Bridged` — not the NAT/mirrored pair §5 assumed. What does
+exist is `ContainerPortMapping(windowsPort, containerPort, protocol)` with a `WindowsAddress`,
+i.e. inbound host→guest forwarding, which is the wrong direction for the control plane.
+
+So §5's primary transport survives, but its address must be obtained from **Windows networking
+APIs on the broker side** (`GetAdaptersAddresses` over the `vEthernet (WSL)` adapter) rather than
+from the SDK — `EnsureSessionAsync` still returns a gateway string, and nothing above `IWslc`
+changes. That needs confirming on hardware in phase 2, along with whether a `Bridged` container
+can reach the host at that address under the default firewall. If it cannot, §5's AF_HYPERV
+fallback stops being upside and becomes the plan.
+
+#### Still unknown (needs a live run — phase 2)
+
+Whether a second `new Session(...)` with an existing name attaches or throws; whether session and
+container state survive the client process exiting (the premise of broker supervision); the
+gateway address and its reachability from a `Bridged` container; 9P latency for `git status` and
+`npm install` on an NTFS `ContainerVolume`; and the exact `PullImageAsync` progress signature
+(its parameter types did not resolve from metadata alone).
 
 ---
 

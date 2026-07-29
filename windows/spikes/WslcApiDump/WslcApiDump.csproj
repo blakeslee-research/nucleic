@@ -11,14 +11,14 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>wslc-api-dump</AssemblyName>
     <RootNamespace>WslcApiDump</RootNamespace>
-    <TargetFramework>net9.0-windows10.0.26100.0</TargetFramework>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- Same pin as the broker (docs/WINDOWS_PORT.md §15). If restore fails because the
          version moved, change it HERE first, find out what the new API looks like, and only
          then bump the broker — that ordering is the whole point of this spike. -->
-    <PackageReference Include="Microsoft.WSL.Containers" Version="[0.1.0-preview.1]" />
+    <PackageReference Include="Microsoft.WSL.Containers" Version="[2.9.3]" />
   </ItemGroup>
 
 </Project>

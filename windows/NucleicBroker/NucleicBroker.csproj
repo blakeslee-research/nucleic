@@ -16,7 +16,10 @@
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(UseWslc)' == 'true'">
-    <TargetFramework>net9.0-windows10.0.26100.0</TargetFramework>
+    <!-- Windows SDK 19041, matching the package's own lib TFM
+         (lib/net8.0-windows10.0.19041.0/wslcsdkcs.dll). Targeting a higher SDK revision
+         (26100) only adds a targeting-pack requirement the package does not need. -->
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
     <DefineConstants>$(DefineConstants);USE_WSLC</DefineConstants>
   </PropertyGroup>
 
@@ -26,8 +29,10 @@
 
   <ItemGroup Condition="'$(UseWslc)' == 'true'">
     <!-- Version-pinned (docs/WINDOWS_PORT.md §15): bump deliberately per release, never
-         float — the API is preview and breaking changes must be absorbed behind IWslc. -->
-    <PackageReference Include="Microsoft.WSL.Containers" Version="[0.1.0-preview.1]" />
+         float — the API is preview and breaking changes must be absorbed behind IWslc.
+         2.9.3 is the ONLY version on nuget.org and it tracks WSL's own version scheme, not
+         a `0.1.0-preview.N` one; the invented pin this replaced could never have restored. -->
+    <PackageReference Include="Microsoft.WSL.Containers" Version="[2.9.3]" />
   </ItemGroup>
 
 </Project>

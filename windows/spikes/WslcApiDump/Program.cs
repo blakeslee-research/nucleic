@@ -20,7 +20,10 @@ namespace WslcApiDump;
 /// </summary>
 internal static class Program
 {
-    private const string AssemblyName = "Microsoft.WSL.Containers";
+    /// The C#/WinRT PROJECTION assembly. The NuGet package is "Microsoft.WSL.Containers" but
+    /// the managed assembly it ships is `lib/net8.0-windows10.0.19041.0/wslcsdkcs.dll`, so
+    /// loading it by package name fails — which is exactly the first thing this tool found.
+    private const string AssemblyName = "wslcsdkcs";
 
     private static int Main(string[] args)
     {
