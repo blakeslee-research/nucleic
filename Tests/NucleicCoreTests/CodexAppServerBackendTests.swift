@@ -28,7 +28,7 @@ import Testing
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .destructive))
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .unknown))
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(
-            autoApprove: true, risk: .write, requiresUserInput: true))
+            autoApprove: true, risk: .write, requiresExplicitUserDecision: true))
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: false, risk: .write))
     }
 

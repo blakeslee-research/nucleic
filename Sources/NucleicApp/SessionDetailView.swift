@@ -1231,11 +1231,13 @@ struct SessionDetailView: View {
     /// most recent transcript event.
     private var progressText: String {
         // Blocked on a human, not the agent: the spinner is a "waiting on you" cue.
-        // AskUserQuestion collects answers; every other gate is an approval decision.
+        // AskUserQuestion collects answers; ExitPlanMode is a three-way plan review.
         if let approval = store.openApprovals.first {
-            return approval.toolName == AskUserQuestion.toolName
-                ? "Waiting for answers…"
-                : "Waiting for approval…"
+            switch approval.toolName {
+            case AskUserQuestion.toolName: return "Waiting for answers…"
+            case ExitPlanMode.toolName: return "Waiting for plan review…"
+            default: return "Waiting for approval…"
+            }
         }
         for event in store.openTranscript.reversed() {
             // Extended-thinking progress pings (`system/thinking_tokens`) arrive as raw events
@@ -1937,6 +1939,12 @@ struct ApprovalBar: View {
     /// "Checking…") and for any non-host-exec request.
     @State private var reasonAudit: HostExecReasonAudit?
 
+    /// `ExitPlanMode` is a three-way review rather than a generic permission prompt. Choosing
+    /// Revise reveals this feedback field; submitting it denies the transition while returning
+    /// the requested changes to Claude so it stays in plan mode.
+    @State private var revisingPlan = false
+    @State private var planRevision = ""
+
     /// The full, untruncated content being granted (full command / path / URL / input).
     /// `request.title` is only a one-line summary capped at 80 chars; the user must be
     /// able to read everything before allowing, so the detail body is shown verbatim.
@@ -2061,6 +2069,11 @@ struct ApprovalBar: View {
             || isOperatorAssist || planToApprove != nil
     }
 
+    /// Kept separate from `planToApprove`: newer Claude builds may omit the Markdown from the
+    /// permission payload. The review must still expose only Accept / Deny / Revise and must never
+    /// fall back to generic Allow Always behavior just because there is no renderable plan body.
+    private var isExitPlanMode: Bool { request.toolName == ExitPlanMode.toolName }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -2144,9 +2157,40 @@ struct ApprovalBar: View {
                 // title (a short command the title already shows in full needs no echo).
                 ApprovalDetailBox(text: detail)
             }
+            if isExitPlanMode, revisingPlan {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("What should Claude change?")
+                        .font(.subheadline.weight(.semibold))
+                    TextField(
+                        "Describe the changes you want in the plan…",
+                        text: $planRevision,
+                        axis: .vertical)
+                        .lineLimit(2...6)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
             HStack(spacing: 8) {
                 Spacer()
-                if hostCommandConflict != nil {
+                if isExitPlanMode {
+                    if revisingPlan {
+                        Button("Cancel") {
+                            planRevision = ""
+                            revisingPlan = false
+                        }
+                        Button("Send Revision") { submitPlanRevision() }
+                            .keyboardShortcut(.defaultAction)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(ExitPlanMode.revisionReason(feedback: planRevision) == nil)
+                    } else {
+                        Button("Deny") {
+                            respond(.deny(reason: ExitPlanMode.rejectionReason))
+                        }
+                        Button("Revise") { revisingPlan = true }
+                        Button("Accept") { respond(.allow()) }
+                            .keyboardShortcut(.defaultAction)
+                            .buttonStyle(.borderedProminent)
+                    }
+                } else if hostCommandConflict != nil {
                     // A conflict override is a one-off judgement call, not a trust grant: "Cancel"
                     // (skip this command, tell the agent to retry), "Wait" (queue behind the running
                     // twin and auto-run once it's clear), or "Run anyway" (it's a false positive).
@@ -2195,6 +2239,10 @@ struct ApprovalBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        .onChange(of: request.id) { _, _ in
+            revisingPlan = false
+            planRevision = ""
+        }
     }
 
     private func respond(_ decision: Decision) {
@@ -2204,6 +2252,11 @@ struct ApprovalBar: View {
         } else {
             Task { await store.respondToOpenApproval(id, decision) }
         }
+    }
+
+    private func submitPlanRevision() {
+        guard let reason = ExitPlanMode.revisionReason(feedback: planRevision) else { return }
+        respond(.deny(reason: reason))
     }
 }
 

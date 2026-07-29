@@ -1597,16 +1597,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
         }
 
-        // `AskUserQuestion` is not a gate — it *collects* the user's choices, which we must
-        // fold into the reply's `updatedInput` (see `AskUserQuestion`). Any short-circuit that
-        // replies `allow` with the input unchanged makes the CLI report "the user did not
-        // answer the questions." So it must always surface (the UI renders it as a picker, not
-        // allow/deny) — never auto-answered by the always-rule cache or the auto-approve
-        // blanket below.
-        let collectsUserInput = call.toolName == AskUserQuestion.toolName
+        // `AskUserQuestion` and `ExitPlanMode` collect deliberate user decisions rather than
+        // merely gating an action. The former needs choices folded into `updatedInput`; the latter
+        // must let the user accept, reject, or return revision feedback. Neither may be answered by
+        // an old "allow always" rule or by Auto mode.
+        let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
+            toolName: call.toolName)
 
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
-        if !collectsUserInput,
+        if !requiresExplicitUserDecision,
             let cached = await approvals.cachedDecision(toolName: call.toolName, input: call.input)
         {
             return ClaudeDecisionMapping.reply(for: cached.decision, originalInput: call.input)
@@ -1617,7 +1616,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         if NucleicApprovalPolicy.shouldAutoApprove(
             autoApprove: autoApprove,
             risk: RiskClassifier.classify(toolName: call.toolName, input: call.input),
-            requiresUserInput: collectsUserInput)
+            requiresExplicitUserDecision: requiresExplicitUserDecision)
         {
             return ClaudeDecisionMapping.reply(for: .allow(), originalInput: call.input)
         }

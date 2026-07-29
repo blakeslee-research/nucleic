@@ -440,6 +440,11 @@ struct SessionDetailView: View {
                 {
                     AskUserQuestionCardView(
                         approval: approval, questions: questions, availableHeight: availableHeight)
+                } else if approval.toolName == ExitPlanMode.toolName {
+                    ExitPlanModeApprovalCardView(
+                        approval: approval,
+                        plan: ExitPlanMode.plan(from: approval.input),
+                        availableHeight: availableHeight)
                 } else {
                     ApprovalCardView(approval: approval, availableHeight: availableHeight)
                         // So a host_exec approval's working-directory line abbreviates the "cd"
@@ -648,9 +653,11 @@ struct SessionDetailView: View {
         // approval card in that state, but a resolved-but-not-yet-cleared gate can flash through
         // here — say what's actually being waited on rather than claiming the agent is working.
         if let approval = store.openApprovals.first {
-            return approval.toolName == AskUserQuestion.toolName
-                ? "Waiting for answers…"
-                : "Waiting for approval…"
+            switch approval.toolName {
+            case AskUserQuestion.toolName: return "Waiting for answers…"
+            case ExitPlanMode.toolName: return "Waiting for plan review…"
+            default: return "Waiting for approval…"
+            }
         }
         for event in store.openEvents.reversed() {
             // Extended-thinking progress pings (`system/thinking_tokens`) arrive as raw events
