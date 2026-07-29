@@ -877,6 +877,19 @@ per-token-registered, so simply don't register handlers), `NucleicMDM` server ro
 `NucleicPowerHelper`, Sparkle, SwiftTerm, `shell/` nash host-side use (nash still ships
 *inside* the containers and is fully used there).
 
+### 9.5 nvrsion pre-land hooks — deferred to the nash port
+
+`NvrsionTrunk.runPrelandHook` runs a trunk's pre-land hook as `/bin/sh -c <command>`; hooks are
+written as `sh` one-liners and Windows has no `sh`. `cmd.exe` was rejected as a stand-in — it
+would run those commands with different semantics, silently, at the moment the hook exists to be
+a safety gate — and Git-for-Windows `bash.exe` was rejected as a second shell to depend on when
+nash is the intended answer.
+
+So on Windows a configured hook **rejects the land** with a message naming the reason (the same
+outcome the POSIX path gives for a hook that can't start, minus the misleading "could not start"
+text). A trunk with no hook configured is unaffected: `land(...)` only calls the hook when
+`prelandHook` is non-nil. Revisit when nash ports to Windows and can execute these directly.
+
 ---
 
 ## 10. Repo layout for new code

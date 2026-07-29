@@ -751,9 +751,24 @@ public actor NvrsionTrunk {
     /// Run `command` via `/bin/sh -c` on the host in the trunk dir, with the edited paths in
     /// `NUCLEIC_NVR_PATHS`. Returns whether it passed (exit 0 within the timeout) and its combined
     /// output (stderr+stdout) to feed back. A timeout or spawn failure counts as a failure.
+    ///
+    /// **Unsupported on Windows** (docs/WINDOWS_PORT.md §9.5): hook commands are `sh` one-liners,
+    /// and there is no `sh` there — `cmd.exe` would run them with different semantics, silently, at
+    /// the exact moment the hook is supposed to be a safety gate. So a configured hook rejects the
+    /// land with a message that says why, rather than failing as an opaque spawn error (which is
+    /// what the POSIX path would have reported, and reads like the hook itself failed). Revisit
+    /// when `nash` ports to Windows and can run these.
     private func runPrelandHook(
         _ command: String, trunkPath: String, paths: [String]
     ) async -> (passed: Bool, output: String) {
+        #if os(Windows)
+        return (
+            false,
+            "pre-land hooks are not supported on Windows yet: the hook is an `sh` command and "
+                + "Windows has no `sh` to run it with. Remove the hook from this trunk's settings "
+                + "to land here, or land from a macOS/Linux host."
+        )
+        #else
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", command]
@@ -807,6 +822,7 @@ public actor NvrsionTrunk {
         case .exited(let status):
             return (status == 0, out)
         }
+        #endif
     }
 
     private static func readToEnd(_ handle: FileHandle) async -> Data {
