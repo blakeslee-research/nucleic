@@ -277,8 +277,8 @@ struct NewChatComposer: View {
                         }
                     }
                     .orchestraGlow(active: isOrchestra)
-                // Send on top, then ⬇︎ and the stash box beneath it — the prompt visibly drops
-                // out of the composer and into the stash.
+                // Send, then the ⬇︎ that drops the prompt into the stash box a row below (on
+                // the model/effort line, same column) — so it reads as falling into the box.
                 VStack(spacing: 6) {
                     Button { start(background: background) } label: {
                         SubmitKeyIcon(mode: submitMode)
@@ -286,9 +286,7 @@ struct NewChatComposer: View {
                     .buttonStyle(.plain)
                     .help(submitMode.detail)
                     .disabled(!canStart)
-                    PromptStashControls(
-                        accent: composerPalette.accent, canStash: hasStashableDraft,
-                        onStash: stashDraft, onPull: pull)
+                    PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                 }
                 .frame(width: sendButtonWidth)
             }
@@ -316,10 +314,14 @@ struct NewChatComposer: View {
                 Spacer()
                 modelMenu
                 effortMenu
+                // The stash box, in the send button's column so the ⬇︎ above drops straight
+                // into it. It takes the place of this row's trailing inset rather than adding
+                // height beside the text field.
+                PromptStashBox(accent: composerPalette.accent, onPull: pull)
+                    .frame(width: sendButtonWidth)
             }
             .animation(layoutAnimationsEnabled ? .easeInOut(duration: 0.25) : nil, value: effectiveAuto)
             .font(.callout)
-            .padding(.trailing, sendButtonWidth + 8)
         }
     }
 

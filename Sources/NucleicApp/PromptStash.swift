@@ -248,83 +248,92 @@ final class PromptStash {
 
 // MARK: - Composer controls
 
-/// The stash's composer-side controls: the ⬇︎ button that drops the current prompt, and the
-/// stash box directly beneath it that catches it — so the gesture reads top to bottom, prompt
-/// falling into the box. Sits under the send (⌘Return) button in the composer's trailing
-/// column; clicking the box opens the stash viewer.
-struct PromptStashControls: View {
-    var accent: Color
+/// The ⬇︎ button that drops the composer's prompt into the stash. Sits directly under the send
+/// (⌘Return) button, at the bottom of the composer's trailing column, pointing down at the
+/// stash box a row below it on the model/effort line.
+struct PromptStashDropButton: View {
     /// Whether the composer has something to set aside right now.
     var canStash: Bool
-    /// Whether the host composer can take attachments back. False for the scratch-chat window,
-    /// which has no attachment support — prompts with media stay in the stash there.
-    var acceptsAttachments = true
     /// Stash the composer's contents and clear it. The host owns the draft, so it does both.
     var onStash: () -> Void
-    /// A prompt pulled back out, for the host to load into its composer.
-    var onPull: (StashedPrompt) -> Void
 
-    @State private var showingViewer = false
-    @State private var hoveringBox = false
     private let stash = PromptStash.shared
 
     var body: some View {
-        VStack(spacing: 3) {
-            Button(action: drop) {
-                Image(systemName: "arrow.down")
-                    .font(.system(size: 12, weight: .semibold))
-                    // Bounces downward as the prompt drops into the box below.
-                    .symbolEffect(.bounce.down, value: stash.count)
-                    .frame(height: 14)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canStash)
-            .help("Stash this prompt (⌘⇧S) — drops it into the stash below instead of sending it.")
-            .keyboardShortcut("s", modifiers: [.command, .shift])
-
-            Button { showingViewer.toggle() } label: {
-                VStack(spacing: 1) {
-                    Image(systemName: stash.isEmpty ? "tray" : "tray.full.fill")
-                        .font(.system(size: 13))
-                        .contentTransition(.symbolEffect(.replace.downUp))
-                        .symbolEffect(.bounce, value: stash.count)
-                        .foregroundStyle(stash.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(accent))
-                    if !stash.isEmpty {
-                        Text("\(stash.count)")
-                            .font(.system(size: 9, weight: .semibold))
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                            .foregroundStyle(accent)
-                            .transition(.scale.combined(with: .opacity))
-                    }
-                }
-                .scaleEffect(hoveringBox ? 1.15 : 1)
-                .frame(height: 26)
+        Button(action: drop) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 12, weight: .semibold))
+                // Bounces downward as the prompt drops into the box below.
+                .symbolEffect(.bounce.down, value: stash.count)
+                .frame(height: 14)
                 .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) { hoveringBox = hovering }
-            }
-            .help(stash.isEmpty
-                ? "The stash is empty. Press ⬇︎ (⌘⇧S) to set the current prompt aside."
-                : "\(stash.count) stashed prompt\(stash.count == 1 ? "" : "s") — click to pull one back into this composer.")
-            // Opens upward off the box: the composer sits at the bottom of its window, so the
-            // viewer unfurls over the transcript rather than off the screen edge.
-            .popover(isPresented: $showingViewer, arrowEdge: .top) {
-                PromptStashViewer(accent: accent, acceptsAttachments: acceptsAttachments) { prompt in
-                    showingViewer = false
-                    onPull(prompt)
-                }
-            }
         }
-        // One animation for the whole cluster, so the count, the tray glyph, and the box's
-        // growth from empty to full move together as prompts come and go.
-        .animation(.spring(response: 0.35, dampingFraction: 0.7), value: stash.count)
+        .buttonStyle(.plain)
+        .disabled(!canStash)
+        .help("Stash this prompt (⌘S) — drops it into the stash box below instead of sending it.")
+        .keyboardShortcut("s", modifiers: .command)
     }
 
     private func drop() {
         withAnimation(.spring(response: 0.35, dampingFraction: 0.7)) { onStash() }
+    }
+}
+
+/// The stash box that catches what the ⬇︎ above drops. Lives on the composer's model/effort
+/// row, in the same trailing column as the send button — one line below the arrow, so the
+/// prompt reads as falling into it. Clicking it opens the stash viewer.
+struct PromptStashBox: View {
+    var accent: Color
+    /// Whether the host composer can take attachments back. False for the scratch-chat window,
+    /// which has no attachment support — prompts with media stay in the stash there.
+    var acceptsAttachments = true
+    /// A prompt pulled back out, for the host to load into its composer.
+    var onPull: (StashedPrompt) -> Void
+
+    @State private var showingViewer = false
+    @State private var hovering = false
+    private let stash = PromptStash.shared
+
+    var body: some View {
+        Button { showingViewer.toggle() } label: {
+            HStack(spacing: 2) {
+                Image(systemName: stash.isEmpty ? "tray" : "tray.full.fill")
+                    .font(.system(size: 13))
+                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .symbolEffect(.bounce, value: stash.count)
+                    .foregroundStyle(stash.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(accent))
+                if !stash.isEmpty {
+                    Text("\(stash.count)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(accent)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .scaleEffect(hovering ? 1.12 : 1)
+            .frame(height: 22)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover in
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) { hovering = hover }
+        }
+        .help(stash.isEmpty
+            ? "The stash is empty. Press ⬇︎ (⌘S) above to set the current prompt aside."
+            : "\(stash.count) stashed prompt\(stash.count == 1 ? "" : "s") — click to pull one back into this composer.")
+        // Opens upward off the box: the composer sits at the bottom of its window, so the
+        // viewer unfurls over the transcript rather than off the screen edge.
+        .popover(isPresented: $showingViewer, arrowEdge: .top) {
+            PromptStashViewer(accent: accent, acceptsAttachments: acceptsAttachments) { prompt in
+                showingViewer = false
+                onPull(prompt)
+            }
+        }
+        // One animation for the box, so the tray glyph and the count move together as prompts
+        // come and go.
+        .animation(.spring(response: 0.35, dampingFraction: 0.7), value: stash.count)
     }
 }
 
@@ -339,8 +348,20 @@ struct PromptStashViewer: View {
     var acceptsAttachments: Bool
     var onPull: (StashedPrompt) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var expanded: Set<UUID> = []
+    /// Live height of the row list, measured from the stack itself. A `ScrollView` proposes
+    /// no ideal height of its own, so left to size itself inside a popover it collapses to a
+    /// sliver regardless of how few rows it holds; measuring the content and pinning the
+    /// scroll view to `min(content, ceiling)` makes the viewer grow with what's in it and only
+    /// start scrolling once it's genuinely tall.
+    @State private var listHeight: CGFloat = 0
+
     private let stash = PromptStash.shared
+
+    /// How tall the list may grow before it scrolls instead — enough for several expanded rows
+    /// without the popover running off a laptop screen.
+    private let listCeiling: CGFloat = 420
 
     var body: some View {
         VStack(spacing: 0) {
@@ -350,7 +371,7 @@ struct PromptStashViewer: View {
                 emptyState
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 0) {
+                    VStack(spacing: 0) {
                         ForEach(stash.prompts) { prompt in
                             PromptStashRow(
                                 prompt: prompt, accent: accent,
@@ -365,15 +386,20 @@ struct PromptStashViewer: View {
                             if prompt.id != stash.prompts.last?.id { Divider() }
                         }
                     }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                 }
-                // Grows with its content up to a comfortable ceiling, then scrolls — an
-                // expanded row shouldn't push the popover off the screen.
-                .frame(maxHeight: 420)
+                .frame(height: min(max(listHeight, 1), listCeiling))
             }
         }
         .frame(width: 420)
+        // Deepen the popover's glass in dark mode: the system material alone reads washed-out
+        // over a dark transcript, and the rows' secondary text with it.
+        .background(colorScheme == .dark ? Color.black.opacity(0.32) : .clear)
         .animation(.snappy(duration: 0.28), value: stash.prompts)
         .animation(.snappy(duration: 0.28), value: expanded)
+        // The measured height arrives a frame after the content changes, so give it its own
+        // animation — otherwise the popover snaps to its new size after the rows have moved.
+        .animation(.snappy(duration: 0.28), value: listHeight)
     }
 
     private var header: some View {
@@ -407,7 +433,7 @@ struct PromptStashViewer: View {
             Text("Nothing stashed")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Text("Press ⬇︎ (⌘⇧S) beside the send button to set a prompt aside without sending it.")
+            Text("Press ⬇︎ (⌘S) beside the send button to set a prompt aside without sending it.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)

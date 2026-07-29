@@ -1434,8 +1434,8 @@ struct SessionDetailView: View {
                     .help("Unarchive this chat to send messages and interact with it")
                 } else {
                     // Whichever trailing control is showing (send, or Stop while a turn runs
-                    // with an empty box) on top, then ⬇︎ and the stash box beneath it — the
-                    // prompt visibly drops out of the composer and into the stash.
+                    // with an empty box), then the ⬇︎ that drops the prompt into the stash box
+                    // a row below (on the model/effort line, same column).
                     VStack(spacing: 6) {
                         if isBusy && !canSend {
                             Button { Task { await store.interruptOpenSession() } } label: {
@@ -1455,9 +1455,7 @@ struct SessionDetailView: View {
                             // per session" contract, matching the disabled field beside it.
                             .disabled(!canSend || remoteTyping != nil)
                         }
-                        PromptStashControls(
-                            accent: composerAccent, canStash: hasStashableDraft,
-                            onStash: stashDraft, onPull: pull)
+                        PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                     }
                     .frame(width: sendButtonWidth)
                 }
@@ -1482,6 +1480,12 @@ struct SessionDetailView: View {
                 Spacer()
                 modelMenu
                 effortMenu
+                // The stash box, in the send button's column so the ⬇︎ above drops straight
+                // into it. It takes the place of this row's trailing inset rather than adding
+                // height beside the text field. Archived chats disable the whole row, the box
+                // with it — there's no live composer to pull a prompt into.
+                PromptStashBox(accent: composerAccent, onPull: pull)
+                    .frame(width: sendButtonWidth)
             }
             .animation(.easeInOut(duration: 0.25), value: autoOn)
             .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
@@ -1497,7 +1501,6 @@ struct SessionDetailView: View {
                 }
             }
             .font(.callout)
-            .padding(.trailing, sendButtonWidth + 8)
             // The mode/model controls go inert (and dim) alongside the field in an
             // archived chat — only Unarchive stays live.
             .disabled(isArchived)
