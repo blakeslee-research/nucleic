@@ -24,6 +24,7 @@ final class PanelLayoutStore {
         static let working = "nucleic.panels.working"
         static let saved = "nucleic.panels.saved"
         static let defaultID = "nucleic.panels.defaultID"
+        static let vmMonitorHome = "nucleic.panels.vmMonitorHome"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -32,6 +33,8 @@ final class PanelLayoutStore {
         let defaultID = defaults.string(forKey: Key.defaultID).flatMap { UUID(uuidString: $0) }
         self.saved = saved
         self.defaultLayoutID = defaultID
+        self.vmMonitorHome = Self.decode(
+            PanelHome.self, from: defaults.data(forKey: Key.vmMonitorHome))
 
         // Prefer the last live arrangement; otherwise fall back to the default layout,
         // otherwise an empty (chat-only) arrangement.
@@ -75,7 +78,17 @@ final class PanelLayoutStore {
     // MARK: - Working arrangement mutations
 
     func add(_ kind: PanelKind, to slot: PanelSlot) {
-        modify(slot) { $0.append(PanelInstance(kind: kind)) }
+        let weight = newPaneWeight(for: slot)
+        modify(slot) { $0.append(PanelInstance(kind: kind, weight: weight)) }
+    }
+
+    /// The weight a pane arriving in `slot` should take: the average of what's already there,
+    /// so it lands on an equal footing with its new siblings however they've been resized —
+    /// rather than a bare `1`, which in a column of hand-sized panes is an arbitrary share.
+    private func newPaneWeight(for slot: PanelSlot) -> CGFloat {
+        let weights = working.instances(in: slot).map { PanelInstance.sanitize($0.weight) }
+        guard !weights.isEmpty else { return 1 }
+        return weights.reduce(0, +) / CGFloat(weights.count)
     }
 
     /// Surface an Editor panel in a side column in response to opening a file from the
@@ -113,12 +126,54 @@ final class PanelLayoutStore {
 
     /// Surface a VM Monitor panel — used by the Control panel's "Observe" action so the user can watch
     /// the just-opened session's macOS guest screen. A monitor already placed anywhere is left where it
-    /// is (it re-roots onto the newly open chat's VM on its own); otherwise a fresh one is docked in the
-    /// right column, where a display reads best.
+    /// is (it re-roots onto the newly open chat's VM on its own); otherwise a fresh one is docked where
+    /// the last monitor stood (see ``vmMonitorHome``), defaulting to the right column, where a display
+    /// reads best.
     func revealVMMonitor() {
         vmMonitorDismissed = false
         guard !hasVMMonitor else { return }
-        add(.vmMonitor, to: .right)
+        dockVMMonitor()
+    }
+
+    /// Where a VM Monitor should reappear when it's docked again: the slot, index, and column
+    /// share it held the last time one was removed. Without it the monitor is appended to the
+    /// bottom of the right column every time it comes back — so a monitor dragged to the top of
+    /// a column, or given most of that column's height, silently loses both each time the user
+    /// clicks between chats and the auto-open driver retracts and re-docks it. Persisted, so the
+    /// position outlives a relaunch as well.
+    private var vmMonitorHome: PanelHome?
+
+    /// A pane's remembered place in the arrangement — see ``vmMonitorHome``.
+    private struct PanelHome: Codable, Equatable, Sendable {
+        var slot: PanelSlot
+        var index: Int
+        var weight: CGFloat
+    }
+
+    /// Place a VM Monitor back where the last one stood (right column, appended, on a first
+    /// run), and hand back the instance so the auto-open driver can remember it as its own.
+    @discardableResult
+    private func dockVMMonitor() -> PanelInstance {
+        let home = vmMonitorHome
+        let slot = home?.slot ?? .right
+        let instance = PanelInstance(
+            kind: .vmMonitor, weight: home?.weight ?? newPaneWeight(for: slot))
+        modify(slot) { items in
+            items.insert(instance, at: min(max(home?.index ?? items.count, 0), items.count))
+        }
+        return instance
+    }
+
+    /// Remember where a monitor stood, just before it leaves the arrangement. Called for every
+    /// removal — the driver's retraction and a hand-close alike — since either way the next
+    /// monitor should come back to the place the user last put this one.
+    private func rememberVMMonitorHome(_ instanceID: UUID) {
+        guard let slot = slot(of: instanceID),
+              let index = working.instances(in: slot).firstIndex(where: { $0.id == instanceID })
+        else { return }
+        vmMonitorHome = PanelHome(
+            slot: slot, index: index, weight: working.instances(in: slot)[index].weight)
+        persistVMMonitorHome()
     }
 
     /// Instance id of the VM Monitor this store opened for the "Automatically open VM monitors" setting,
@@ -135,13 +190,12 @@ final class PanelLayoutStore {
 
     /// Ensure a VM Monitor is visible in the right column for the auto-open-monitors setting. If any
     /// monitor is already placed — auto-opened earlier or added by the user — nothing changes (it
-    /// re-roots onto the open chat's VM on its own). Otherwise a fresh one is docked in the right column
-    /// and remembered as auto-opened. A hand-closed monitor stays closed (see ``vmMonitorDismissed``).
+    /// re-roots onto the open chat's VM on its own). Otherwise a fresh one is docked where the last
+    /// monitor stood — same slot, same index, same share of the column (see ``vmMonitorHome``) — and
+    /// remembered as auto-opened. A hand-closed monitor stays closed (see ``vmMonitorDismissed``).
     func autoRevealVMMonitor() {
         guard !vmMonitorDismissed, !hasVMMonitor else { return }
-        let instance = PanelInstance(kind: .vmMonitor)
-        modify(.right) { $0.append(instance) }
-        autoVMMonitorID = instance.id
+        autoVMMonitorID = dockVMMonitor().id
     }
 
     /// Retract the monitor this store auto-opened (see ``autoRevealVMMonitor()``). A monitor the user
@@ -158,10 +212,12 @@ final class PanelLayoutStore {
 
     func remove(_ instanceID: UUID) {
         // Closing a monitor by hand suppresses the auto-open driver until the condition that opened it
-        // goes away — otherwise the panel reappears on the driver's next trigger.
+        // goes away — otherwise the panel reappears on the driver's next trigger. Its place in the
+        // column is noted first, so whenever it comes back it comes back *here*.
         if PanelSlot.allCases.contains(where: {
             working.instances(in: $0).contains { $0.id == instanceID && $0.kind == .vmMonitor }
         }) {
+            rememberVMMonitorHome(instanceID)
             vmMonitorDismissed = true
         }
         if autoVMMonitorID == instanceID { autoVMMonitorID = nil }
@@ -175,12 +231,17 @@ final class PanelLayoutStore {
     /// is pulled from wherever it was first, then inserted, so dragging within the same
     /// slot reorders it.
     func drop(_ drag: PanelDrag, into slot: PanelSlot, at index: Int? = nil) {
-        var moving = PanelInstance(kind: drag.kind)
+        var moving = PanelInstance(kind: drag.kind, weight: newPaneWeight(for: slot))
         var target = index
         if let id = drag.instanceID {
             for s in PanelSlot.allCases {
                 if let existing = working.instances(in: s).first(where: { $0.id == id }) {
                     moving = existing
+                    // A reorder keeps the height the user gave this pane; a move to a *different*
+                    // region does not — a weight only means anything against its own siblings, so
+                    // carrying one across would let a pane that filled a tall column swallow the
+                    // one it lands in.
+                    if s != slot { moving.weight = newPaneWeight(for: slot) }
                 }
             }
             // `index` was measured against the destination slot as it looks *now*, with
@@ -245,6 +306,22 @@ final class PanelLayoutStore {
         working.bottomHeight = height
     }
 
+    /// Live pane-share updates while a divider *inside* a region is dragged — the same
+    /// no-persist-per-tick rule as ``setWidth(_:for:)``, committed by ``commitSizes()`` on
+    /// release. The two neighbours either side of the divider are handed in together, since a
+    /// drag there trades length between them and leaves every other pane in the column alone.
+    func setPaneWeights(_ weights: [UUID: CGFloat]) {
+        for slot in PanelSlot.allCases {
+            updateInstances(slot) { items in
+                for i in items.indices {
+                    if let weight = weights[items[i].id] {
+                        items[i].weight = PanelInstance.sanitize(weight)
+                    }
+                }
+            }
+        }
+    }
+
     /// Persist the working layout after a resize gesture finishes.
     func commitSizes() { persistWorking() }
 
@@ -254,12 +331,18 @@ final class PanelLayoutStore {
     }
 
     private func modify(_ slot: PanelSlot, _ change: (inout [PanelInstance]) -> Void) {
+        updateInstances(slot, change)
+        persistWorking()
+    }
+
+    /// Mutate a slot *without* writing to `UserDefaults` — for the per-tick edits a live drag
+    /// makes, which persist once at the end (see ``setPaneWeights(_:)``).
+    private func updateInstances(_ slot: PanelSlot, _ change: (inout [PanelInstance]) -> Void) {
         switch slot {
         case .left: change(&working.left)
         case .right: change(&working.right)
         case .bottom: change(&working.bottom)
         }
-        persistWorking()
     }
 
     // MARK: - Saved layouts
@@ -311,6 +394,14 @@ final class PanelLayoutStore {
 
     private func persistWorking() { defaults.set(Self.encode(working), forKey: Key.working) }
     private func persistSaved() { defaults.set(Self.encode(saved), forKey: Key.saved) }
+    private func persistVMMonitorHome() {
+        // Encoded only when there *is* a home: `JSONEncoder` refuses a top-level `nil`.
+        guard let home = vmMonitorHome else {
+            defaults.removeObject(forKey: Key.vmMonitorHome)
+            return
+        }
+        defaults.set(Self.encode(home), forKey: Key.vmMonitorHome)
+    }
     private func persistDefault() {
         if let id = defaultLayoutID { defaults.set(id.uuidString, forKey: Key.defaultID) }
         else { defaults.removeObject(forKey: Key.defaultID) }

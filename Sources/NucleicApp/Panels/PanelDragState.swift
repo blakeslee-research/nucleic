@@ -19,15 +19,18 @@ struct PanelDropResolver {
     var regionFrames: [PanelSlot: CGRect]
     /// The whole paneling area, for the edge bands.
     var rootSize: CGSize
-    /// How many panes each region currently holds.
-    var counts: [PanelSlot: Int]
+    /// Each region's panes as their shares of it, in order (see `PanelLayout.shares(in:)`).
+    /// Shares rather than a plain count because panes are resizable: the boundaries a drop is
+    /// measured against have to be the ones actually on screen, or the insertion bar drifts off
+    /// the divider it is pointing at as soon as a column is split unevenly.
+    var shares: [PanelSlot: [CGFloat]]
 
     /// How generous the bands along the window edges are. An *empty* region is only a
     /// 12–22pt rail, far too small to aim at mid-drag, so it claims a band instead.
     private var sideBand: CGFloat { max(72, rootSize.width * 0.14) }
     private var footBand: CGFloat { max(88, rootSize.height * 0.16) }
 
-    private func count(_ slot: PanelSlot) -> Int { counts[slot] ?? 0 }
+    private func count(_ slot: PanelSlot) -> Int { shares[slot]?.count ?? 0 }
 
     /// Where a pane released at `point` would land, or `nil` for "not over anything" —
     /// which is how releasing over the chat abandons a drag.
@@ -55,30 +58,37 @@ struct PanelDropResolver {
 
     /// Which index a pane released at `point` should take within `slot`'s stack.
     ///
-    /// Panes in a stack all carry `maxWidth/maxHeight: .infinity`, so the region divides
-    /// into equal parts and the boundaries land on pane midpoints — the usual "insert
-    /// before or after whichever pane you're over" rule, which is why the outer halves
-    /// round out to 0 and the count.
+    /// The rule is the usual "insert before or after whichever pane you're over", so the
+    /// boundaries sit at pane *midpoints* and the outer halves round out to 0 and the count.
+    /// Walked over the panes' real shares rather than assuming equal parts: a column split
+    /// 70/30 has its boundary 70% of the way down, not halfway.
     func insertionIndex(at point: CGPoint, in frame: CGRect, slot: PanelSlot) -> Int {
-        let total = count(slot)
-        guard total > 0 else { return 0 }
+        let parts = shares[slot] ?? []
+        guard !parts.isEmpty else { return 0 }
         let vertical = slot != .bottom
         let span = vertical ? frame.height : frame.width
-        guard span > 0 else { return total }
+        guard span > 0 else { return parts.count }
         let offset = vertical ? point.y - frame.minY : point.x - frame.minX
-        let raw = (offset / span) * CGFloat(total)
-        return min(max(Int((raw + 0.5).rounded(.down)), 0), total)
+        let position = offset / span
+        var leading: CGFloat = 0
+        for (index, share) in parts.enumerated() {
+            if position < leading + share {
+                return position < leading + share / 2 ? index : index + 1
+            }
+            leading += share
+        }
+        return parts.count
     }
 
     /// Where along `slot`'s stack the insertion bar for `index` sits, as a distance from
-    /// the region's leading edge along its axis.
+    /// the region's leading edge along its axis — the cumulative share of the panes before it.
     func barOffset(for index: Int, in slot: PanelSlot, barThickness: CGFloat) -> CGFloat {
+        let parts = shares[slot] ?? []
         let vertical = slot != .bottom
         let size = regionFrames[slot]?.size ?? .zero
         let span = vertical ? size.height : size.width
-        let total = count(slot)
-        let unit = total > 0 ? span / CGFloat(total) : 0
-        return min(max(CGFloat(index) * unit, 0), max(0, span - barThickness))
+        let leading = parts.prefix(max(index, 0)).reduce(0, +) * span
+        return min(max(leading, 0), max(0, span - barThickness))
     }
 }
 

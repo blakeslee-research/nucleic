@@ -209,30 +209,47 @@ struct PaneledChatView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The panels in a slot, stacked flush along `axis` and separated by hairline
-    /// dividers (no insets/cards). The whole region is a *positional* drop target: where
-    /// along the stack the pointer sits decides which index a dropped pane lands at, and
-    /// the insertion bar shows that choice while the drag is still in the air.
-    @ViewBuilder
+    /// The panels in a slot, stacked flush along `axis` and separated by draggable dividers
+    /// (no insets/cards). Each pane takes the share of the region its weight earns it, so a
+    /// column split by hand keeps that split — across chats, and across launches, since the
+    /// weights ride along in the persisted working layout.
+    ///
+    /// The whole region is also a *positional* drop target: where along the stack the pointer
+    /// sits decides which index a dropped pane lands at, and the insertion bar shows that
+    /// choice while the drag is still in the air.
     private func panelStack(_ slot: PanelSlot, axis: Axis) -> some View {
         let items = layout.instances(in: slot)
-        Group {
-            if axis == .vertical {
-                VStack(spacing: 0) { panelViews(items) }
-            } else {
-                HStack(spacing: 0) { panelViews(items) }
+        return GeometryReader { geo in
+            // The handles sit *between* the panes, so their thickness comes off the top before
+            // the rest is shared out — otherwise the stack overflows its region by that much.
+            let span = axis == .vertical ? geo.size.height : geo.size.width
+            let gutters = handleThickness * CGFloat(max(items.count - 1, 0))
+            let lengths = PanelLayout.paneLengths(
+                shares: layout.shares(in: slot),
+                available: max(0, span - gutters),
+                minimum: minimumPaneLength(axis))
+            Group {
+                if axis == .vertical {
+                    VStack(spacing: 0) { panelViews(items, axis: axis, lengths: lengths) }
+                } else {
+                    HStack(spacing: 0) { panelViews(items, axis: axis, lengths: lengths) }
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(DetailSurface(layer: .inner))
         .measureRegion(slot, into: $regionFrames)
         .overlay { insertionBar(slot, axis: axis) }
     }
 
     @ViewBuilder
-    private func panelViews(_ items: [PanelInstance]) -> some View {
+    private func panelViews(
+        _ items: [PanelInstance], axis: Axis, lengths: [CGFloat]
+    ) -> some View {
         ForEach(Array(items.enumerated()), id: \.element.id) { index, instance in
-            if index > 0 { Divider() }
+            if index > 0 {
+                paneDivider(items: items, axis: axis, lengths: lengths, after: index - 1)
+            }
             PanelContainer(
                 instance: instance, session: session,
                 headerStyle: .prominent,
@@ -242,9 +259,52 @@ struct PaneledChatView: View {
             ) {
                 panels.remove(instance.id)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Fixed along the stack's axis (that's the pane's share of the region), free
+            // across it (that's the region's own width or height).
+            .frame(width: axis == .horizontal ? lengths[safe: index] : nil,
+                   height: axis == .vertical ? lengths[safe: index] : nil)
+            .frame(maxWidth: axis == .vertical ? .infinity : nil,
+                   maxHeight: axis == .horizontal ? .infinity : nil)
             .transition(PanelMotion.pane(reduceMotion))
         }
+    }
+
+    /// The divider between two stacked panes, and the handle that re-splits them.
+    ///
+    /// A drag here trades length between *these two* neighbours and leaves the rest of the
+    /// column alone — the pair keeps its combined weight, so nothing below the divider shifts
+    /// while you're dragging above it. Same control as the region dividers, so it grows the
+    /// same accent hairline and puts up the same cursor.
+    @ViewBuilder
+    private func paneDivider(
+        items: [PanelInstance], axis: Axis, lengths: [CGFloat], after index: Int
+    ) -> some View {
+        let minimum = minimumPaneLength(axis)
+        let first = lengths[safe: index] ?? minimum
+        let pair = first + (lengths[safe: index + 1] ?? minimum)
+        ResizeHandle(
+            axis: axis == .vertical ? .vertical : .horizontal,
+            sign: 1,
+            value: first,
+            range: minimum ... max(minimum, pair - minimum),
+            onChange: { resplit(items, at: index, firstLength: $0, pair: pair) },
+            onCommit: { panels.commitSizes() }
+        )
+        .frame(width: axis == .horizontal ? handleThickness : nil,
+               height: axis == .vertical ? handleThickness : nil)
+    }
+
+    /// Turn a divider's new position back into a pair of weights. Ratios, not lengths, are
+    /// what get stored: the split then survives the window (or the column) being resized to
+    /// any other size, which storing points would not.
+    private func resplit(
+        _ items: [PanelInstance], at index: Int, firstLength: CGFloat, pair: CGFloat
+    ) {
+        guard pair > 0, items.indices.contains(index), items.indices.contains(index + 1) else { return }
+        let (a, b) = (items[index], items[index + 1])
+        let combined = PanelInstance.sanitize(a.weight) + PanelInstance.sanitize(b.weight)
+        let ratio = (firstLength / pair).clamped(to: 0.02 ... 0.98)
+        panels.setPaneWeights([a.id: combined * ratio, b.id: combined * (1 - ratio)])
     }
 
     // MARK: - Drag targeting
@@ -255,8 +315,8 @@ struct PaneledChatView: View {
         PanelDropResolver(
             regionFrames: regionFrames,
             rootSize: rootSize,
-            counts: Dictionary(
-                uniqueKeysWithValues: PanelSlot.allCases.map { ($0, layout.instances(in: $0).count) }))
+            shares: Dictionary(
+                uniqueKeysWithValues: PanelSlot.allCases.map { ($0, layout.shares(in: $0)) }))
     }
 
     // MARK: - Drop feedback
@@ -331,6 +391,14 @@ struct PaneledChatView: View {
     }
 
     // MARK: - Sizing
+
+    /// The floor a pane can be squeezed to by its neighbour's divider. Down a column that's
+    /// enough to keep its two-line header intact; across the bottom row it's the width below
+    /// which the title and status line start truncating, which is what makes a pane
+    /// unidentifiable rather than merely small.
+    private func minimumPaneLength(_ axis: Axis) -> CGFloat {
+        axis == .vertical ? 92 : 180
+    }
 
     private func widthRange(_ container: CGSize) -> ClosedRange<CGFloat> {
         160 ... max(200, container.width * 0.5)
@@ -609,5 +677,13 @@ private struct ResizeHandle: View {
 extension Comparable {
     func clamped(to range: ClosedRange<Self>) -> Self {
         min(max(self, range.lowerBound), range.upperBound)
+    }
+}
+
+extension Collection {
+    /// The element at `index`, or nil when it's out of range — for reading the pane lengths
+    /// alongside the panes themselves without indexing off the end if the two ever disagree.
+    fileprivate subscript(safe index: Index) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }
