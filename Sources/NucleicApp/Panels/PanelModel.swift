@@ -57,6 +57,24 @@ enum PanelSlot: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// The kinds sharing the region (column or bottom row) a panel is rendered in, itself included.
+/// Published by the paneling root so a panel can stand down a feature another pane beside it
+/// already covers — the VM Monitor drops its embedded shell log when a full Nash Viewer sits in the
+/// same region, since the two would otherwise show the same rows a few inches apart.
+///
+/// Empty outside the paneling root, which is what the PiP monitor gets: a floating window has no
+/// region and therefore no siblings to defer to.
+private struct PanelRegionKindsKey: EnvironmentKey {
+    static let defaultValue: Set<PanelKind> = []
+}
+
+extension EnvironmentValues {
+    var panelRegionKinds: Set<PanelKind> {
+        get { self[PanelRegionKindsKey.self] }
+        set { self[PanelRegionKindsKey.self] = newValue }
+    }
+}
+
 /// A concrete placed panel. The `id` lets the same `kind` appear in more than one
 /// slot and lets a drag identify *which* panel is being moved.
 struct PanelInstance: Codable, Identifiable, Equatable, Hashable, Sendable {

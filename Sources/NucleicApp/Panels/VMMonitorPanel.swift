@@ -20,6 +20,10 @@ struct VMMonitorPanel: View {
     /// captured twice.
     var isPictureInPicture = false
     @Environment(AppStore.self) private var store
+    /// The panel kinds sharing this monitor's column or bottom row. A full Nash Viewer among them
+    /// already shows every row the under-screen log would, so the monitor gives its space back to
+    /// the screen rather than printing the same stream twice a few inches apart.
+    @Environment(\.panelRegionKinds) private var regionKinds
 
     /// Full Glass mode (Settings → Appearance). When on, the docked monitor's black stage gives way to
     /// the detail pane's glass so the blank canvas around the letterboxed guest joins the single sheet of
@@ -32,11 +36,12 @@ struct VMMonitorPanel: View {
     /// screen is static but it's busy. Drives the translucent "Working in the background…" overlay so a
     /// frozen-looking frame doesn't read as a hang. Only meaningful while a live frame is showing.
     @State private var workingInBackground = false
-    /// A rolling tail of the guest's recent `mac_vm_exec` output (stdout/stderr + `$ command` echoes),
-    /// newest last. Shown in a console *under* the screen while ``workingInBackground`` holds, so a
-    /// headless-busy guest reveals *what* it's running instead of just a frozen frame. Docked monitor
-    /// only — the frameless PiP has no room for it. Cleared whenever the guest isn't working in background.
-    @State private var backgroundLog: [MacVMLogLine] = []
+    /// The nash environment of whichever guest this monitor is currently showing — `mac-vm:<name>` or
+    /// `linux-vm:<name>`, the same identity `ClaudeCodeBackend` attributes that VM's drained shell
+    /// events to. It is what scopes the under-screen ``NashViewerPanel`` to this guest's shell, so it
+    /// tracks the running VM rather than the session (a session has a name reserved for both guests,
+    /// but only the one that is actually up has a shell to show). Nil when no VM is running.
+    @State private var vmEnvironment: NashEnvironment?
     /// The guest is suspended (frozen in RAM) via a `mac_vm_control`/`linux_vm_control` `suspend`. Its
     /// screen is a still grabbed the instant it paused; we lay a dark "Paused" overlay over it so
     /// the frozen frame reads as deliberately stopped, not hung. Only meaningful over a live frame.
@@ -73,9 +78,10 @@ struct VMMonitorPanel: View {
     /// nothing while dormant (nobody can see it), so this is just the wake-up latency when the window
     /// returns — short enough to feel instant.
     private static let dormantPollInterval: Duration = .milliseconds(500)
-    /// Preserve the console's previous useful minimum in short/wide panels; in taller panels it expands
-    /// to consume all space left below the aspect-correct monitor.
-    private static let backgroundConsoleMinimumHeight: CGFloat = 150
+    /// Preserve the log's previous useful minimum in short/wide panels, plus the height of the Nash
+    /// Viewer's filter row so its first rows are still visible at the minimum; in taller panels it
+    /// expands to consume all space left below the aspect-correct monitor.
+    private static let shellLogMinimumHeight: CGFloat = 180
 
     /// What the monitor is currently showing / waiting on. Drives the placeholder when there's no frame.
     private enum Status: Equatable {
@@ -94,44 +100,66 @@ struct VMMonitorPanel: View {
         return [MacVMManager.vmName(for: session.id), MacVMManager.linuxVMName(for: session.id)]
     }
 
+    /// The nash environment a running guest's shell events are filed under. Told apart by name rather
+    /// than by asking the manager for the guest's OS: the two names are what the session reserved, and
+    /// `ClaudeCodeBackend` builds the environment from the same pair — so this is the identity the log
+    /// actually holds, not a re-derivation of it.
+    private static func nashEnvironment(forVM name: String, session: Session?) -> NashEnvironment {
+        guard let session, name == MacVMManager.linuxVMName(for: session.id) else {
+            return .macVM(name: name)
+        }
+        return .linuxVM(name: name)
+    }
+
     var body: some View {
-        // While the guest works headless, stack a live-output console under its (static-looking) screen so
-        // the user can see what it's running. Only the docked monitor splits like this — the PiP window is
-        // sized to the guest's exact aspect and has nowhere to put a console.
+        // Stack this guest's shell log under its screen, so what the VM is *doing* is legible even when
+        // its screen isn't moving. Only the docked monitor splits like this — the PiP window is sized to
+        // the guest's exact aspect and has nowhere to put a log.
         Group {
-            if showBackgroundLog {
+            if showShellLog {
                 GeometryReader { geometry in
                     VStack(spacing: 0) {
                         // Keep the screen at its real aspect instead of letting its black stage greedily
-                        // consume the panel's vertical space. The console below then receives every point
+                        // consume the panel's vertical space. The log below then receives every point
                         // left in the panel, which is especially useful in a tall side-column monitor.
                         monitorStage
                             .frame(height: min(
                                 max(
                                     0,
-                                    geometry.size.height - Self.backgroundConsoleMinimumHeight
+                                    geometry.size.height - Self.shellLogMinimumHeight
                                 ),
                                 geometry.size.width / monitorAspectRatio
                             ))
                         Divider()
-                        backgroundLogConsole
+                        shellLog
                     }
                 }
             } else {
                 monitorStage
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: showBackgroundLog)
+        .animation(.easeInOut(duration: 0.2), value: showShellLog)
         // Track whether the hosting window is on screen, so `poll()` can stand down when it isn't.
         .background(WindowVisibilityReader(isVisible: $windowVisible))
         // Restart polling when the open chat changes (a different chat means a different VM).
         .task(id: session?.id) { await poll() }
     }
 
-    /// Whether to show the under-screen background-output console: the docked monitor only, while the guest
-    /// is doing headless work and has actually produced some output to show.
-    private var showBackgroundLog: Bool {
-        !isPictureInPicture && workingInBackground && !backgroundLog.isEmpty
+    /// Whether to show the under-screen shell log: the docked monitor only (the PiP is sized to the
+    /// guest's aspect and has nowhere to put it), no Nash Viewer already open beside it, a guest
+    /// actually running, and something to show — either nash has already reported from this guest, or
+    /// it's working headless and about to.
+    ///
+    /// Deliberately *not* gated on ``workingInBackground`` alone, the way the old `mac_vm_exec` console
+    /// was: nash's spool is drained on an interval as well as at each exec's return (docs/NASH.md §6.2),
+    /// so the rows for a long command keep landing after it finishes — and a log that retracted the
+    /// instant the guest went idle would take them away exactly when they became readable.
+    private var showShellLog: Bool {
+        guard !isPictureInPicture, !regionKinds.contains(.nashViewer),
+            let session, let vmEnvironment
+        else { return false }
+        return workingInBackground
+            || store.nashEvents.environments(for: session.id).contains(vmEnvironment)
     }
 
     /// The live framebuffer's aspect, with the VM's standard 16:10 display as the pre-frame fallback.
@@ -201,60 +229,19 @@ struct VMMonitorPanel: View {
         }
     }
 
-    /// A compact terminal-style console under the screen, mirroring the guest's live `mac_vm_exec`
-    /// output while it works headless. Dark regardless of app theme (it reads as a terminal), monospaced,
-    /// stderr and the `$ command` echoes tinted apart from stdout, and auto-scrolled to the newest line.
-    private var backgroundLogConsole: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "terminal")
-                Text("Background output")
-                Spacer()
-                ProgressView().controlSize(.mini)
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-
-            Divider()
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        // Blank lines render as a space so they still take a row (an empty `Text` collapses).
-                        ForEach(backgroundLog) { line in
-                            Text(line.text.isEmpty ? " " : line.text)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(logLineColor(line.kind))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .id(line.id)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                }
-                // Follow the tail: whenever a new line lands, scroll it into view.
-                .onChange(of: backgroundLog.last?.id) { _, id in
-                    guard let id else { return }
-                    withAnimation(.linear(duration: 0.08)) { proxy.scrollTo(id, anchor: .bottom) }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(white: 0.09))
-        .environment(\.colorScheme, .dark)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
-    }
-
-    /// Per-line color: dim white for stdout, a soft red for stderr, a cyan for the `$ command` echoes.
-    private func logLineColor(_ kind: MacVMLogLine.Kind) -> Color {
-        switch kind {
-        case .stdout: .white.opacity(0.85)
-        case .stderr: Color(red: 1.0, green: 0.6, blue: 0.55)
-        case .command: Color(red: 0.55, green: 0.85, blue: 1.0)
-        }
+    /// The guest's shell, under the guest's screen: a ``NashViewerPanel`` pinned to this VM's nash
+    /// environment, so the rows are exactly what nash saw inside *this* guest.
+    ///
+    /// It replaces the `mac_vm_exec` output tail this panel used to mirror here. That console could only
+    /// show the stdout/stderr of commands the agent ran through the exec tool, as flat text; nash's own
+    /// gates see every command the guest runs — including the ones a script or a GUI action spawns, which
+    /// no tool call announces — plus the data crossing each pipe, redirect, and `$(…)`, one click away
+    /// (docs/NASH.md §5). The viewer's filters and search come with it, so a busy guest is narrowable
+    /// instead of a wall of scrolling text.
+    private var shellLog: some View {
+        NashViewerPanel(session: session, pinnedEnvironment: vmEnvironment)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     private func removeClickFlash(_ id: UUID) {
@@ -304,7 +291,7 @@ struct VMMonitorPanel: View {
     private func poll() async {
         frame = nil
         workingInBackground = false
-        backgroundLog = []
+        vmEnvironment = nil
         paused = false
         waiting = false
         let candidates = candidateVMNames
@@ -332,7 +319,7 @@ struct VMMonitorPanel: View {
             if !isPictureInPicture, let session, VMMonitorPiPState.shared.visibleSessionID == session.id {
                 frame = nil
                 workingInBackground = false
-                backgroundLog = []
+                vmEnvironment = nil
                 paused = false
                 waiting = false
                 status = .handedToPiP
@@ -347,6 +334,10 @@ struct VMMonitorPanel: View {
             // by its real name — the two never run at once for one session.
             if let entry = running.first(where: { candidates.contains($0.name) }) {
                 notFoundStreak = 0
+                // Scope the under-screen log to the guest that's actually up. Assign only on a change so
+                // an unchanged environment doesn't invalidate the log's view every capture tick.
+                let environment = Self.nashEnvironment(forVM: entry.name, session: session)
+                if vmEnvironment != environment { vmEnvironment = environment }
                 if let data = await store.captureMacVMScreenData(name: entry.name),
                     let image = await Self.decode(data) {
                     frame = image
@@ -368,17 +359,6 @@ struct VMMonitorPanel: View {
                 workingInBackground = frame != nil && !paused
                     ? await store.macVMWorkingInBackground(name: entry.name)
                     : false
-                // Feed the under-screen console while (and only while) it's working headless — the docked
-                // monitor is the only copy that shows it. Assign only on a real change (by tail id + count)
-                // so an unchanged tail doesn't churn the list every capture tick.
-                if !isPictureInPicture && workingInBackground {
-                    let latest = await store.macVMBackgroundLog(name: entry.name)
-                    if latest.count != backgroundLog.count || latest.last?.id != backgroundLog.last?.id {
-                        backgroundLog = latest
-                    }
-                } else if !backgroundLog.isEmpty {
-                    backgroundLog = []
-                }
             } else {
                 notFoundStreak += 1
                 // Hold the last frame through a single miss on a PiP card (a rebuild/role-swap race);
@@ -387,7 +367,7 @@ struct VMMonitorPanel: View {
                     frame = nil
                     status = .notRunning
                     workingInBackground = false
-                    backgroundLog = []
+                    vmEnvironment = nil
                     paused = false
                     waiting = false
                 }

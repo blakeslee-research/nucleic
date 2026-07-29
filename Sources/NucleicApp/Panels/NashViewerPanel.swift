@@ -23,8 +23,17 @@ import NucleicCore
 /// commands, and managed containers work — and, because that log is durable (docs/NASH.md §9.4),
 /// opening a chat from a previous run shows the history it recorded then rather than an empty
 /// panel. "Clear Retained Rows" is what drops it, on disk as well as on screen.
+///
+/// ``pinnedEnvironment`` narrows the whole panel to one emitter, which is how the VM Monitor shows
+/// a guest's shell under that guest's screen.
 struct NashViewerPanel: View {
     let session: Session?
+    /// Scope the whole panel to one emitter, for the copies embedded in another panel that are
+    /// *about* a single environment — the VM Monitor's, which sits under that guest's screen and so
+    /// may only ever show that guest's shell. A pinned panel filters the stream at the source, so
+    /// its kind counts, search, and empty state all describe the pinned environment alone, and the
+    /// emitter picker becomes a label naming it (there is nothing left for it to choose between).
+    var pinnedEnvironment: NashEnvironment? = nil
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
 
@@ -39,11 +48,14 @@ struct NashViewerPanel: View {
 
     private var allEvents: [NashEvent] {
         guard let session else { return [] }
-        return store.nashEvents.events(for: session.id)
+        let events = store.nashEvents.events(for: session.id)
+        guard let pinnedEnvironment else { return events }
+        return events.filter { $0.environment == pinnedEnvironment }
     }
 
     private var environments: [NashEnvironment] {
         guard let session else { return [] }
+        if let pinnedEnvironment { return [pinnedEnvironment] }
         var available = Set(store.nashEvents.environments(for: session.id))
         // Keep the session's primary environment available before its first emission and after a
         // clear. Also retain the current choice if clearing removed its last retained event.
@@ -155,10 +167,15 @@ struct NashViewerPanel: View {
     }
 
     /// Which environment's nash emitted the row. Only offered when the session has more than one —
-    /// a lone "Agent" menu is a control that can't change anything.
+    /// a lone "Agent" menu is a control that can't change anything. A pinned panel spends the same
+    /// slot on a plain label, so the scoped stream still says whose shell it is showing.
     @ViewBuilder
     private func emitterMenu(_ tallies: Tallies, total: Int) -> some View {
-        if environments.count > 1 {
+        if let pinnedEnvironment {
+            menuLabel(pinnedEnvironment.label, systemImage: pinnedEnvironment.systemImage)
+                .fixedSize()
+                .help("Showing only what \(pinnedEnvironment.label)'s shell emitted")
+        } else if environments.count > 1 {
             let counts = tallies.byEnvironment
             Menu {
                 menuChoice(
@@ -228,7 +245,12 @@ struct NashViewerPanel: View {
             Button("Collapse All") { expanded.removeAll() }
             Button("Copy Visible Rows") { Clipboard.copy(transcript(visible)) }
             Divider()
-            Button("Clear Retained Rows", role: .destructive) {
+            // Retention is per session, not per environment, so a pinned panel says so rather than
+            // implying the button drops only the rows it is showing.
+            Button(
+                pinnedEnvironment == nil ? "Clear Retained Rows" : "Clear All Retained Rows",
+                role: .destructive
+            ) {
                 if let id = session?.id { store.nashEvents.clear(sessionID: id) }
                 expanded.removeAll()
             }
@@ -320,7 +342,14 @@ struct NashViewerPanel: View {
         if retainedCount == 0 {
             placeholder(
                 title: "Nothing from nash yet",
-                message: """
+                message: pinnedEnvironment.map { environment in
+                    """
+                    nash is the shell inside \(environment.label). Every command run there shows up \
+                    here — along with the data crossing every pipe, redirect, and $(…), which \
+                    nothing else in the app sees.
+                    """
+                }
+                    ?? """
                     nash is the agent's shell. Every command it runs shows up here — along with the \
                     data crossing every pipe, redirect, and $(…), which nothing else in the app sees.
                     """)

@@ -240,6 +240,9 @@ struct PaneledChatView: View {
         .background(DetailSurface(layer: .inner))
         .measureRegion(slot, into: $regionFrames)
         .overlay { insertionBar(slot, axis: axis) }
+        // Hand every pane the company it is keeping, so one can stand down a feature a
+        // neighbour already covers — see ``EnvironmentValues/panelRegionKinds``.
+        .environment(\.panelRegionKinds, Set(items.map(\.kind)))
     }
 
     @ViewBuilder
