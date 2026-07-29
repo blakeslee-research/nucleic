@@ -86,7 +86,12 @@ public sealed class BrokerService : IBrokerEvents
         {
             case "hello":
             {
+                // Two kinds of capability in one list: the RPC families this broker serves, and
+                // what the facade underneath can actually do (docs/WINDOWS_PORT.md D13). hostd
+                // needs both — "proc" says the methods exist, "tty" says proc.exec(tty:true)
+                // will work rather than failing `unsupported` at the Terminal panel.
                 var caps = new List<string> { "components", "session", "image", "container", "proc" };
+                caps.AddRange(wslc.Capabilities);
                 if (ai.IsAvailable) caps.Add("ai");
                 return new
                 {

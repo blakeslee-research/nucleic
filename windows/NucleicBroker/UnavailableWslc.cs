@@ -10,6 +10,9 @@ public sealed class UnavailableWslc : IWslc
 {
     public string? WslcVersion => null;
 
+    /// Nothing bound, so nothing is capable — the empty list IS the capability report.
+    public IReadOnlyList<string> Capabilities => [];
+
     public void SetEvents(IBrokerEvents events) { }
 
     private static WslcError Unavailable() =>

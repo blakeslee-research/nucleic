@@ -24,6 +24,12 @@ public sealed class FakeWslc : IWslc
 
     public string? WslcVersion => "9.9-test";
 
+    /// The fake is deliberately fully-capable: it stands in for a facade with BOTH wslc surfaces
+    /// bound, so the broker's happy path is what these tests exercise. Degradation is the
+    /// facade's business (docs/WINDOWS_PORT.md D13), and tests that care set this directly.
+    public List<string> CapabilityList = ["enumerate", "reattach", "tty", "stats"];
+    public IReadOnlyList<string> Capabilities => CapabilityList;
+
     public void SetEvents(IBrokerEvents events) => Events = events;
 
     private void Record(string call)
