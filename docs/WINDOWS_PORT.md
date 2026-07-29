@@ -243,7 +243,18 @@ DLL entry points are not.
   — `.ready(Welcome)`, `.connecting` and `.closed` have no `HostMsg`, so they belong on the
   state callback). `np_free` + the header are unchanged.
 
-**M1 spike (a), phase 1 — DONE, 2026-07-29. The real wslc API is known; see §13.1.**
+**M1 spike (a), phase 1 — DONE and CONFIRMED ON HARDWARE, 2026-07-29.**
+`windows/spikes/WslcApiDump --probe` runs clean on Windows 11 amd64 with WSL 2.9.3: all 54
+recorded members read `ok` against the shipped `wslcsdkcs.dll` (37 API types + 22 ABI
+projection types), and `GetMissingComponents()` returns empty. The surface in §13.1 — derived
+offline from the `.nupkg` — is therefore verified against the real assembly, not just read
+from it. Two environment facts worth keeping: the SDK needs **WSL ≥ 2.9.3, which is
+pre-release-only** (`wsl --update --pre-release`; a plain `wsl --update` will not reach it),
+and an installed-but-too-old WSL answers `ERROR_NOT_SUPPORTED` (0x80070032) rather than the
+`REGDB_E_CLASSNOTREG` (0x80040154) a machine with nothing installed gives — opposite
+diagnoses that look alike.
+
+**The real wslc API is known; see §13.1.**
 Obtained without Windows hardware: the package is public on nuget.org, so the `.nupkg` was
 downloaded, its C#/WinRT projection assembly extracted, and its metadata read with
 `MetadataLoadContext` in a Linux container. `windows/spikes/WslcApiDump` (reflection-based, so
