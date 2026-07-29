@@ -174,9 +174,14 @@ struct CarbonLockFenceTests {
         try await git.checked(["commit", "-m", "c1"], in: ownerRepo)
         let c1 = try await git.checked(["rev-parse", "dev"], in: ownerRepo)
 
-        // Member clone at c1 (the straggler's local state).
+        // Member clone at c1 (the straggler's local state). `clone` does not carry the source's
+        // LOCAL config, so the identity has to be set again here — this repo commits below
+        // ("local divergence"), and without it the commit fails on any machine with no global
+        // git identity (a fresh CI runner, or a dev box that has never set one).
         let memberRepo = root.appendingPathComponent("member-repo").path
         try await git.checked(["clone", "--branch", "dev", ownerRepo, memberRepo], in: root.path)
+        try await git.checked(["config", "user.name", "Fixture"], in: memberRepo)
+        try await git.checked(["config", "user.email", "fixture@test.local"], in: memberRepo)
 
         // Owner lands c2 and produces the base-history manifest at the landing site (§6.6).
         try Data("two\n".utf8).write(to: URL(fileURLWithPath: ownerRepo).appendingPathComponent("b.txt"))
