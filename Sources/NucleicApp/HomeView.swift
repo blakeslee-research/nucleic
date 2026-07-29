@@ -18,12 +18,15 @@ struct HomeView: View {
     /// Below this content width the usage card drops beneath the activity card instead
     /// of being squeezed up over it.
     private let dashboardStackThreshold: CGFloat = 600
-    /// Widest the dashboard column gets before it stops growing and centers instead — a
-    /// readable measure, so a wide window frames the page rather than stretching it.
-    private let contentWidth: CGFloat = 1040
-    /// The composer is narrower still, near the width of the ⌘⇧N floating panel (720), so
-    /// it reads as one entry field rather than a page-wide bar.
-    private let composerWidth: CGFloat = 780
+    /// Widest the dashboard column gets before it stops growing and centers instead. Sized so
+    /// the composer — which spans the full column, like everything else — lands near the width
+    /// of the ⌘⇧N floating panel (720) instead of stretching across the window. One measure for
+    /// the whole page: capping the composer alone left it inset from its neighbours, so the page
+    /// read as three different widths stacked up.
+    private let contentWidth: CGFloat = 860
+    /// How tall the composer's text entry opens on the home page — several lines rather than
+    /// one, so it's the largest thing on the page and unmistakably its subject.
+    private let heroEntryHeight: CGFloat = 72
 
     /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
     /// consecutive days with at least one message, where a banked freeze (one earned per five
@@ -47,23 +50,35 @@ struct HomeView: View {
         // streak and which days a freeze bridged without recomputing it several times.
         let streak = streakState
         return ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Hi, \(firstName)")
-                            .font(.system(size: 36, weight: .bold))
-                        Text(subtitle).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 32) {
+                // The hero: greeting and composer as one block, so the page opens on its
+                // primary action instead of on a wall of statistics. The dashboard's panels
+                // follow underneath, at the same measure.
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Hi, \(firstName)")
+                                .font(.system(size: 36, weight: .bold))
+                            Text(subtitle).foregroundStyle(.secondary)
+                        }
+                        if showStreak {
+                            Spacer(minLength: 16)
+                            StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
+                        }
                     }
-                    if showStreak {
-                        Spacer(minLength: 16)
-                        StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
-                    }
-                }
 
-                // Offers to ride out a provider outage on a comparable model from another
-                // provider (and to switch back on recovery). Hidden unless the default
-                // model's provider is reporting an incident or a failover is in effect.
-                ModelFailoverBanner()
+                    // Offers to ride out a provider outage on a comparable model from another
+                    // provider (and to switch back on recovery). Hidden unless the default
+                    // model's provider is reporting an incident or a failover is in effect.
+                    ModelFailoverBanner()
+
+                    // The "start a new chat" composer — the same one the ⌘⇧N floating panel
+                    // presents, bound here to the persisted home draft. It used to be pinned to
+                    // the window's bottom edge, where it read as an afterthought. Given the
+                    // page's full measure, several lines of height, and a lifting shadow, it's
+                    // the largest and nearest element on the page rather than one more card.
+                    composer(draft: $store.homeDraft)
+                }
 
                 dashboardRow(frozenDays: streak.frozenDays)
 
@@ -81,25 +96,11 @@ struct HomeView: View {
                         help: "\(stats.tokens.formatted()) tokens used across all chats")
                 }
 
-                // The dashboard's "start a new chat" composer — the same one the ⌘⇧N floating
-                // panel presents, bound here to the persisted home draft. It sits mid-page,
-                // between the rollup stats and the to-do inbox, rather than pinned to the
-                // window's bottom edge where it read as an afterthought; landing near the
-                // vertical center puts the page's primary action within easy reach.
-                //
-                // Held to a text-entry width and centered rather than stretched across the
-                // page: a full-width field on a wide window put its send button a screen
-                // away from the caret and left the controls row marooned at either edge.
-                NewChatComposer(draft: $store.homeDraft)
-                    .background(AppTheme.surface, in: .rect(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(AppTheme.hairline, lineWidth: 1))
-                    .frame(maxWidth: composerWidth)
-                    .frame(maxWidth: .infinity)
-
                 TodoSection()
             }
-            .padding(32)
+            .padding(.horizontal, 32)
+            .padding(.top, 40)
+            .padding(.bottom, 32)
             // Cap the dashboard's measure and center it: at full window width the activity
             // grid, stat cards and to-do rows all sprawled, which is what made the page read
             // as busy. A no-op on a narrow window.
@@ -109,6 +110,16 @@ struct HomeView: View {
         .scrollContentBackground(.hidden)
         .task { await store.loadDashboard() }
         .task { await store.loadTodos() }
+    }
+
+    /// The hero composer. Same chrome family as the dashboard's cards — surface, hairline,
+    /// rounded — but lifted off the page with a shadow and opened several lines tall, so it
+    /// reads as the thing you came here to use rather than as another panel of information.
+    private func composer(draft: Binding<String>) -> some View {
+        NewChatComposer(draft: draft, minEntryHeight: heroEntryHeight)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.22), radius: 16, y: 5)
     }
 
     /// Activity and usage cards: side by side when there's room, but once the row

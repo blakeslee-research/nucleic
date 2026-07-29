@@ -30,6 +30,11 @@ struct NewChatComposer: View {
     /// Seed the composer straight into ephemeral (Scratch) chat mode — set by the "New Scratch
     /// Chat" command. Applied once on appear so the user can still toggle it off.
     var initialEphemeral = false
+    /// Floor under the text entry's height. The home dashboard opens its composer several lines
+    /// tall so the page reads as "start a chat here" rather than as a dashboard that happens to
+    /// carry an input bar; everywhere else leaves it at `ChatInputField.restingHeight`. The field
+    /// still grows past this with the text.
+    var minEntryHeight: CGFloat = 0
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
@@ -256,7 +261,7 @@ struct NewChatComposer: View {
                     // the mesh start verb / have no worktree (the attach button is already disabled).
                     onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
-                    .frame(height: composerHeight)
+                    .frame(height: max(composerHeight, minEntryHeight))
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     // A persistent lavender ring cues a Nucleic Control project. When Orchestra
