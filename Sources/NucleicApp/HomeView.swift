@@ -18,6 +18,12 @@ struct HomeView: View {
     /// Below this content width the usage card drops beneath the activity card instead
     /// of being squeezed up over it.
     private let dashboardStackThreshold: CGFloat = 600
+    /// Widest the dashboard column gets before it stops growing and centers instead — a
+    /// readable measure, so a wide window frames the page rather than stretching it.
+    private let contentWidth: CGFloat = 1040
+    /// The composer is narrower still, near the width of the ⌘⇧N floating panel (720), so
+    /// it reads as one entry field rather than a page-wide bar.
+    private let composerWidth: CGFloat = 780
 
     /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
     /// consecutive days with at least one message, where a banked freeze (one earned per five
@@ -80,15 +86,25 @@ struct HomeView: View {
                 // between the rollup stats and the to-do inbox, rather than pinned to the
                 // window's bottom edge where it read as an afterthought; landing near the
                 // vertical center puts the page's primary action within easy reach.
+                //
+                // Held to a text-entry width and centered rather than stretched across the
+                // page: a full-width field on a wide window put its send button a screen
+                // away from the caret and left the controls row marooned at either edge.
                 NewChatComposer(draft: $store.homeDraft)
                     .background(AppTheme.surface, in: .rect(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12)
                         .strokeBorder(AppTheme.hairline, lineWidth: 1))
+                    .frame(maxWidth: composerWidth)
+                    .frame(maxWidth: .infinity)
 
                 TodoSection()
             }
             .padding(32)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // Cap the dashboard's measure and center it: at full window width the activity
+            // grid, stat cards and to-do rows all sprawled, which is what made the page read
+            // as busy. A no-op on a narrow window.
+            .frame(maxWidth: contentWidth)
+            .frame(maxWidth: .infinity)
         }
         .scrollContentBackground(.hidden)
         .task { await store.loadDashboard() }

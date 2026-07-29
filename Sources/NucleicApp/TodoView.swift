@@ -173,25 +173,37 @@ private struct IdeaEditor: View {
 /// dashboard's other panels — with a titled header bar (count, filter, triage, add) over
 /// hairline-separated project groups. It used to be a bare section whose every project
 /// carried its own bordered card, which read as a pile of loose boxes rather than one list.
+///
+/// It's a *peek*, not the whole inbox: only the first `peekLimit` ideas render until the
+/// footer is clicked, and each row is a single line (see `TodoRow`'s `compact`). An inbox
+/// of a hundred-odd captured ideas otherwise ran for screens and buried the dashboard.
 struct TodoSection: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     /// Filters the to-do inbox against the separate to-do index (text + summary), independent
     /// of the sidebar omnisearch.
     @State private var searchText = ""
+    /// Whether the full inbox is showing. Collapsed to `peekLimit` rows by default so the
+    /// home page stays a dashboard; the footer button toggles it.
+    @State private var expanded = false
+    /// Ideas shown while collapsed, counted across all project groups.
+    private let peekLimit = 6
 
     var body: some View {
         let allGroups = store.todoGroups
         let query = SearchQuery(searchText)
         // Filter each group's ideas to the search, dropping groups left with nothing.
-        let groups: [TodoGroup] = query.isEmpty ? allGroups : allGroups.compactMap { group in
+        let matching: [TodoGroup] = query.isEmpty ? allGroups : allGroups.compactMap { group in
             let matched = group.todos.filter { store.todoMatches($0, query) }
             guard !matched.isEmpty else { return nil }
             var copy = group
             copy.todos = matched
             return copy
         }
-        let total = allGroups.reduce(0) { $0 + $1.todos.count }
+        // The count in the header tracks what the filter matched, so it agrees with the
+        // rows below it rather than reporting the unfiltered inbox.
+        let total = matching.reduce(0) { $0 + $1.todos.count }
+        let groups = expanded ? matching : Self.peek(matching, limit: peekLimit)
         VStack(alignment: .leading, spacing: 0) {
             header(total: total, hasIdeas: !allGroups.isEmpty)
             Divider()
@@ -206,14 +218,52 @@ struct TodoSection: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                         if index > 0 { Divider() }
-                        TodoGroupView(group: group)
+                        // Peeked groups are truncated, so the header count comes from the
+                        // untruncated group rather than from the rows on screen.
+                        TodoGroupView(group: group, totalCount: matching[index].todos.count)
                     }
                 }
+                if total > peekLimit { footer(total: total) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+    }
+
+    /// The first `limit` ideas in group order — each group keeps its own ordering, and the
+    /// groups past the cut drop out entirely.
+    private static func peek(_ groups: [TodoGroup], limit: Int) -> [TodoGroup] {
+        var remaining = limit
+        var kept: [TodoGroup] = []
+        for group in groups {
+            guard remaining > 0 else { break }
+            var copy = group
+            copy.todos = Array(group.todos.prefix(remaining))
+            remaining -= copy.todos.count
+            kept.append(copy)
+        }
+        return kept
+    }
+
+    /// Expands the peek to the whole inbox and back.
+    private func footer(total: Int) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Text(expanded ? "Show fewer" : "Show all \(total)")
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
+                }
+            }
+            .buttonStyle(.borderless)
+            .font(.callout)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     /// The card's title bar: the section name with a total count, and — once there's
@@ -329,7 +379,16 @@ private struct TodoGroupView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     let group: TodoGroup
+    /// Ideas in the *whole* group, which is more than `group.todos` holds when the home
+    /// peek truncated it — so the header pill still reports the real total.
+    let totalCount: Int
     @State private var dropTargeted = false
+
+    /// The elided group summary in full, on hover — bounded, since a summary that came back
+    /// malformed can run to thousands of characters and would open as a wall of a tooltip.
+    private var summaryTooltip: String {
+        group.summary.count <= 400 ? group.summary : group.summary.prefix(400) + "…"
+    }
 
     var body: some View {
         // A group is a titled band inside the inbox card (`TodoSection`), not a card of its
@@ -341,26 +400,28 @@ private struct TodoGroupView: View {
                 Image(systemName: group.projectID == nil ? "tray" : "folder")
                     .font(.caption).foregroundStyle(.secondary)
                 Text(group.projectName).font(.subheadline.weight(.semibold))
-                Text("\(group.todos.count)")
+                Text("\(totalCount)")
                     .font(.caption2.monospacedDigit())
                     .padding(.horizontal, 6).padding(.vertical, 1)
                     .background(.quaternary.opacity(0.6), in: .capsule)
                     .foregroundStyle(.secondary)
+                // One line, ellipsized: the group blurb is a nicety, and a long (or
+                // malformed) summary must not be allowed to push the rows off the page.
+                if !group.summary.isEmpty {
+                    Text(group.summary)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(summaryTooltip)
+                }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, group.summary.isEmpty ? 4 : 2)
-            if !group.summary.isEmpty {
-                Text(group.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 4)
-            }
+            .padding(.top, 9)
+            .padding(.bottom, 5)
             LazyVStack(spacing: 0) {
                 ForEach(group.todos) { todo in
-                    TodoRow(todo: todo)
+                    TodoRow(todo: todo, compact: true)
                     // Inset from the leading edge so the separators read as row dividers
                     // within the group rather than as breaks between groups.
                     if todo.id != group.todos.last?.id { Divider().padding(.leading, 12) }
@@ -388,6 +449,10 @@ private struct TodoRow: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     let todo: Todo
+    /// One-line rendering for the home dashboard's inbox peek: the idea's title only (no
+    /// second line of raw prompt text) and no inline model chevron — that moves into the
+    /// overflow menu. The project page keeps the roomier two-line form.
+    var compact = false
 
     private var taggedProject: Project? {
         todo.projectID.flatMap { store.project($0) }
@@ -421,16 +486,20 @@ private struct TodoRow: View {
                                 .font(.caption2)
                                 .foregroundStyle(palette.accent)
                                 .help("Summarized — the full text below is used as the prompt")
-                            Text(summary).lineLimit(2)
+                            Text(summary).lineLimit(compact ? 1 : 2)
                         }
                         // The original prompt text: smaller and dimmer, but still shown
-                        // since it's what gets dispatched as the agent's prompt.
-                        Text(todo.text)
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(2)
+                        // since it's what gets dispatched as the agent's prompt. Dropped
+                        // from the compact row — the summary already says what this is,
+                        // and the raw text is a paragraph often enough to triple its height.
+                        if !compact {
+                            Text(todo.text)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(2)
+                        }
                     } else {
-                        Text(todo.text).lineLimit(2)
+                        Text(todo.text).lineLimit(compact ? 1 : 2)
                     }
                 }
             }
@@ -440,13 +509,26 @@ private struct TodoRow: View {
             dispatchControl
             overflowMenu
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, compact ? 6 : 12)
     }
 
     /// Secondary actions folded into a single "…" menu so the row stays uncluttered
     /// with only Dispatch prominent: edit, move to another project, mark done, delete.
     private var overflowMenu: some View {
         Menu {
+            // The compact row drops the inline model chevron, so the pick-a-model dispatch
+            // lands here instead of disappearing.
+            if compact, let project = taggedProject {
+                Menu {
+                    modelItems { model in
+                        Task { await store.dispatchTodo(todo.id, in: project, model: model, follow: false) }
+                    }
+                } label: {
+                    Label("Dispatch with…", systemImage: "paperplane")
+                }
+                Divider()
+            }
             Button {
                 store.editingTodoID = todo.id
             } label: {
@@ -491,7 +573,9 @@ private struct TodoRow: View {
 
     /// "Dispatch" fires an agent on the idea. If a project is tagged, one click runs
     /// it there; otherwise the user picks a project from the menu. A trailing chevron
-    /// lets the user override the model for just this dispatch (see `modelItems`).
+    /// lets the user override the model for just this dispatch (see `modelItems`) —
+    /// except on the compact row, where it lives in the overflow menu instead so the
+    /// list isn't three controls wide on every line.
     @ViewBuilder
     private var dispatchControl: some View {
         if let project = taggedProject {
@@ -509,22 +593,26 @@ private struct TodoRow: View {
                 // prominent tint; that override went away when this stopped being a menu, so the
                 // teal crept back. Tinting gray restores the intended look.
                 .tint(.gray)
+                .controlSize(compact ? .small : .regular)
                 .help("Start an agent on this in \(project.name)")
-                Menu {
-                    modelItems { model in
-                        Task { await store.dispatchTodo(todo.id, in: project, model: model, follow: false) }
+                if !compact {
+                    Menu {
+                        modelItems { model in
+                            Task { await store.dispatchTodo(todo.id, in: project, model: model, follow: false) }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down").font(.caption2)
                     }
-                } label: {
-                    Image(systemName: "chevron.down").font(.caption2)
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .help("Dispatch to \(project.name) with a specific model")
                 }
-                .menuStyle(.button)
-                .menuIndicator(.hidden)
-                .help("Dispatch to \(project.name) with a specific model")
             }
             .fixedSize()
         } else if store.projects.isEmpty {
             Button {} label: { Label("Dispatch", systemImage: "paperplane.fill") }
                 .buttonStyle(.bordered)
+                .controlSize(compact ? .small : .regular)
                 .disabled(true)
                 .help("Add a project first")
         } else {
@@ -549,6 +637,7 @@ private struct TodoRow: View {
             }
             .menuStyle(.button)
             .menuIndicator(.hidden)
+            .controlSize(compact ? .small : .regular)
             .fixedSize()
             .help("Pick a project and model to start an agent on this idea")
         }
