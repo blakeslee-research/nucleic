@@ -1423,7 +1423,8 @@ struct SessionDetailView: View {
                     .orchestraGlow(active: showsOrchestraGlow, peakBrightness: 0.6)
                 if isArchived {
                     // Read-only chat: the send/cmd-return control is replaced by Unarchive,
-                    // the only way to make the composer and messages interactive again.
+                    // the only way to make the composer and messages interactive again. No
+                    // stash button either — there's nothing to type, so nothing to set aside.
                     Button(action: unarchive) {
                         Text("Unarchive")
                             .font(.callout.weight(.medium))
@@ -1431,25 +1432,32 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .help("Unarchive this chat to send messages and interact with it")
-                } else if isBusy && !canSend {
-                    Button { Task { await store.interruptOpenSession() } } label: {
-                        Image(systemName: "stop.circle.fill").font(.title2)
-                    }
-                    .buttonStyle(.plain)
-                    .frame(width: sendButtonWidth)
-                    .help("Interrupt the running turn")
                 } else {
-                    Button(action: send) {
-                        SubmitKeyIcon(mode: submitMode)
+                    // Stash (⬆︎) directly above whichever trailing control is showing (send,
+                    // or Stop while a turn runs with an empty box), so setting a prompt aside
+                    // is one click from where you'd have sent it.
+                    VStack(spacing: 6) {
+                        PromptStashButton(isEnabled: hasStashableDraft, action: stashDraft)
+                        if isBusy && !canSend {
+                            Button { Task { await store.interruptOpenSession() } } label: {
+                                Image(systemName: "stop.circle.fill").font(.title2)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Interrupt the running turn")
+                        } else {
+                            Button(action: send) {
+                                SubmitKeyIcon(mode: submitMode)
+                            }
+                            .buttonStyle(.plain)
+                            .help(isBusy
+                                ? "Queue this message — it sends when the agent finishes its turn"
+                                : submitMode.detail)
+                            // Locked while another device is typing here — the mesh-wide "one typer
+                            // per session" contract, matching the disabled field beside it.
+                            .disabled(!canSend || remoteTyping != nil)
+                        }
                     }
-                    .buttonStyle(.plain)
                     .frame(width: sendButtonWidth)
-                    .help(isBusy
-                        ? "Queue this message — it sends when the agent finishes its turn"
-                        : submitMode.detail)
-                    // Locked while another device is typing here — the mesh-wide "one typer
-                    // per session" contract, matching the disabled field beside it.
-                    .disabled(!canSend || remoteTyping != nil)
                 }
             }
             HStack(spacing: 8) {
@@ -1468,6 +1476,11 @@ struct SessionDetailView: View {
                 // in an archived chat.
                 ComposerAttachButton(isEnabled: session != nil) { picked in
                     attachments.append(contentsOf: picked)
+                }
+                // The stash: prompts set aside from any composer, pulled back into this chat.
+                // Shows itself only once something is in it.
+                PromptStashTray(accent: composerAccent) { pulled in
+                    appendPulledPrompt(pulled, to: &draft)
                 }
                 Spacer()
                 modelMenu
@@ -1606,6 +1619,19 @@ struct SessionDetailView: View {
         if let worktree = session?.worktreePath {
             attachments = removed.attachments.map { .fromQueued($0, worktreeRoot: worktree) }
         }
+    }
+
+    /// Whether the ⬆︎ button has anything to set aside. Attachments stay staged in the
+    /// composer — the stash holds prompts, not files.
+    private var hasStashableDraft: Bool {
+        !isArchived && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Set the typed prompt aside and clear the field, tagged with this chat's name so the
+    /// stash list still reads sensibly once it holds prompts from several chats. Clearing the
+    /// draft also ends the mesh typing indicator, exactly as sending does.
+    private func stashDraft() {
+        if PromptStash.shared.stash(draft, origin: session?.title) { draft = "" }
     }
 
     private func send() {
