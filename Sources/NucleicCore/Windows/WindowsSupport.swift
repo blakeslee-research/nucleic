@@ -52,13 +52,25 @@ func windowsResolveExecutable(_ name: String, path: String?) -> String? {
     let hasExtension = extensions.contains {
         name.lowercased().hasSuffix($0.lowercased())
     }
-    let candidates = hasExtension ? [name] : [name] + extensions.map { name + $0 }
+    // PATHEXT candidates FIRST, the bare name last. `CreateProcess` can only launch a real binary,
+    // and cmd resolves a bare `git` by trying the PATHEXT extensions — so preferring the
+    // extension-less name would pick a same-named script or data file that can't be launched.
+    let candidates = hasExtension ? [name] : extensions.map { name + $0 } + [name]
 
     for directory in (path ?? "").split(separator: ";", omittingEmptySubsequences: true) {
         let base = String(directory)
         for candidate in candidates {
             let full = (base as NSString).appendingPathComponent(candidate)
-            if fm.isExecutableFile(atPath: full) { return full }
+            // `fileExists`, NOT `isExecutableFile`: corelibs-foundation's Windows
+            // `isExecutableFile(atPath:)` answers from the PATHEXT-style extension rather than the
+            // file, returning true for paths that do not exist. That resolved `git` to a
+            // `git.COM` in whatever directory happens to be first on PATH — `Process.run()` then
+            // failed with "The file doesn't exist", naming a file nothing had ever created.
+            // A directory is excluded too: `<dir>\git\` must not shadow `<dir>\git.exe`.
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: full, isDirectory: &isDirectory), !isDirectory.boolValue {
+                return full
+            }
         }
     }
     return nil
