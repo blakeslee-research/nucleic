@@ -254,6 +254,12 @@ and an installed-but-too-old WSL answers `ERROR_NOT_SUPPORTED` (0x80070032) rath
 `REGDB_E_CLASSNOTREG` (0x80040154) a machine with nothing installed gives — opposite
 diagnoses that look alike.
 
+**`--session` has also now run** (§13.1, "live session findings"): a session is created and
+started against the real service, and the second same-named construction **did not refuse** —
+which is the opposite of what D13 inferred from `wslc.idl`, and is not yet proof of anything.
+Also worth noting for D13's drift concern: the service is **2.9.4** while the NuGet is pinned
+at 2.9.3 — the two version independently, and already have.
+
 **The real wslc API is known; see §13.1.**
 Obtained without Windows hardware: the package is public on nuget.org, so the `.nupkg` was
 downloaded, its C#/WinRT projection assembly extracted, and its metadata read with
@@ -1182,7 +1188,7 @@ control plane. That is a better answer than gateway TCP, not a worse one.
 | session create/terminate, image pull with progress, container create/start/stop/delete, `proc.exec` + event stdio + signals | **compat SDK** (`Microsoft.WSL.Containers`) | The hot path, and the contractually-stable surface. Event-mode stdio is the whole reason to use the SDK at all. |
 | `container.list` / `container.state` sweep on reattach | **internal COM** — `IWSLCSession::ListContainers` | §2.3's reconcile has no compat-surface equivalent. Returns port mappings alongside, which the compat surface never exposes. |
 | `container.stats` | **internal COM** — `IWSLCContainer::Stats` (JSON) | Feeds `ContainerResourceSample`. A cgroup read via `runCapturing` is the escape hatch if this one call proves unstable. |
-| session + container reattach | **internal COM** — `IWSLCSessionManager::OpenSessionByName` / `EnterSession`, `IWSLCSession::OpenContainer`, `IWSLCContainer::Attach` | The mechanism §2.3's broker supervision assumes. `CreateSession` alone cannot re-adopt a running session. |
+| session + container reattach | **internal COM** — `IWSLCSessionManager::OpenSessionByName` / `EnterSession`, `IWSLCSession::OpenContainer`, `IWSLCContainer::Attach` | The mechanism §2.3's broker supervision assumes. **Partly in question:** a second same-named `Session` constructs and starts without refusing on 2.9.4 (§13.1 live findings), so the *session* half may be compat-reachable — pending a `wslc session ls` count. The *container* half is not: there is no enumeration on the compat surface at all. |
 | Terminal panel tty (§7) | **internal COM** — `IWSLCProcess::ResizeTty`, `CreateRootNamespaceProcess(…, TtyRows, TtyColumns, …)` | The compat surface has no pty at all, so this is the only way item 12's Terminal panel is real rather than a pipe. |
 | control-plane transport (§5) | **internal COM** — `IWSLCVirtualMachine::GetId` | The VM GUID an `AF_HYPERV` bind needs. See below. |
 
@@ -1297,6 +1303,32 @@ which is what `windows/spikes/WslcApiDump` is for, and why it stays checked in.
 One thing the docs did answer that metadata could not: pull progress is
 `session.PullImageAsync(options)` returning an async operation whose `.Progress` handler receives
 `(operation, ImageProgress)`. That closes the last mechanical unknown in `PullImageAsync`.
+
+#### Live session findings (2026-07-29, WSL 2.9.4)
+
+`WslcApiDump --session` on real hardware:
+
+- **The session constructor works and `Start()` succeeds.** The compat SDK boots a real WSL VM
+  from `new Session(new SessionSettings(name, storagePath))` + `Start()`, exactly as transcribed.
+- **A SECOND `Session` with the same name CONSTRUCTED, and its `Start()` also succeeded.** No
+  `WSLC_E_SESSION_RESERVED`. This contradicts what D13 inferred from the IDL — that the compat
+  surface cannot re-adopt a session and reattach must therefore go through
+  `IWSLCSessionManager::OpenSessionByName`.
+- **But it is not yet proof of attachment.** A constructed object is not an attached session:
+  construction may be lazy, and `WSLC_E_SESSION_RESERVED` exists in `wslc.idl`, so it fires under
+  *some* condition (a different user, a conflicting storage path, a session held by another
+  process). The compat surface has no enumeration, so identity cannot be settled from inside the
+  process that created them. The decisive check is `wslc session ls`: one entry means it attached,
+  two means the name is not an identity.
+- **The service and the SDK version independently.** `GetVersion()` reports 2.9.4 against a NuGet
+  pinned at 2.9.3 — a newer service with an older package, which is the benign direction, but it
+  confirms the two move separately and that §15's pinning has to track both.
+
+**What this does to D13.** Nothing, yet, and at most one of its five justifications. If
+`wsl session ls` shows one session, the *session* half of §2.3 reattach may be reachable from the
+compat surface and that row of D13's table softens. The *container* half is untouched either way:
+there is still no container enumeration, no stats, and no pty on `WSLCCompat.idl`, which is what
+the other four rows rest on. Record the answer here before touching `WslcFacade`.
 
 #### Still unknown (needs a live run — phase 2)
 
