@@ -1553,11 +1553,29 @@ sound in *where* it lives; they are gated only on the CLSID/QI question above. N
 since been served another way — the facade's cgroup read — so the internal arm's remaining value
 is enumeration, reattach and the Terminal panel.
 
-**What to do next, in order:** (a) run the QI probe on the dev box; (b) if it binds, write the
-internal arm for `ListContainers` / `OpenSessionByName` / `OpenContainer` / `ResizeTty`, which is
-what makes broker restart survivable; (c) if it does not, reopen D13 — the realistic alternatives
-are keeping a durable roster host-side and accepting a `wsl --shutdown` on broker restart, or
-revisiting the rejected CLI arm for enumeration only.
+**What to do next, in order.** The probe is written and checked in
+(`windows/spikes/WslcApiDump/InternalComProbe.cs`):
+
+```powershell
+dotnet run --project windows\spikes\WslcApiDump -- --internal        # QI only — cannot crash
+dotnet run --project windows\spikes\WslcApiDump -- --internal-call   # also calls through
+```
+
+`--internal` activates each of the four registered coclasses in WSL's IDLs
+(`WSLCCompatSessionManager`, its factory, `LxssUserSession`, `LxssUserSessionInBox`) and QIs each
+for `IWSLCSessionManager`, `IWSLCSession` and `IWSLCVirtualMachine`. It never calls a method, so a
+vtable mismatch cannot take it down, and QI alone answers the entry-point question.
+`--internal-call` then calls `GetVersion` (slot 3) and `ListSessions` to confirm the vtable really
+is the IDL's — that one *can* crash, which is itself the finding, and is why it is opt-in.
+
+Then: (a) if `IWSLCSessionManager` binds, record which CLSID answered here and write the internal
+arm for `ListContainers` / `OpenSessionByName` / `OpenContainer` / `ResizeTty` — that is what makes
+a broker restart survivable; (b) if it does not, reopen D13. The realistic alternatives are a
+durable host-side roster plus an accepted `wsl --shutdown` on broker restart, or revisiting the
+rejected CLI arm for enumeration only.
+
+The `IWSLCVirtualMachine` QI is expected to fail and is probed anyway: §13.1's retraction turned on
+reading the IDL, and a decision reversed on a reading deserves confirming against the machine.
 
 ---
 
