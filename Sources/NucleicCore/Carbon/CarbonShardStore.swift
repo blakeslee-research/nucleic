@@ -36,6 +36,9 @@ public actor CarbonShardStore {
     private let keyProvider: KeyProvider
     /// heads.json contents per project, loaded lazily and kept authoritative in memory.
     private var headsCache: [UUID: [CarbonStreamKey: CarbonHead]] = [:]
+    /// Last computed ``usage(project:now:)`` per project, with when it was walked — see
+    /// ``usageCacheTTL``. Purely a rate limiter on the directory walk; never a source of truth.
+    private var usageCache: [UUID: (usage: CarbonStoreUsage, computedAt: Date)] = [:]
 
     public init(root: URL, keyProvider: @escaping KeyProvider) {
         self.root = root
@@ -204,6 +207,63 @@ public actor CarbonShardStore {
         return report
     }
 
+    // MARK: - Usage (spec §12 — what the Carbon Viewer reports)
+
+    /// How long a computed usage tally is served before the directories are walked again.
+    /// The viewer polls faster than this on purpose: heads and peer lag stay live, while the
+    /// blob counts — which move slowly and cost a full directory walk on a store holding tens
+    /// of thousands of blobs — refresh on their own, slower cadence.
+    static let usageCacheTTL: TimeInterval = 10
+
+    /// Blob counts + bytes on disk for one project. A directory walk, never a decrypt: this
+    /// needs no project key, so a keyless mirror can still report honestly what it is holding.
+    ///
+    /// Recomputed from the filesystem at most every ``usageCacheTTL``, so a viewer polling on a
+    /// short cadence can't starve the producer of this actor — and because each refresh is a
+    /// fresh walk rather than a running total, the figures can never drift from what's on disk.
+    public func usage(project: UUID, now: Date = Date()) -> CarbonStoreUsage {
+        if let cached = usageCache[project],
+            now.timeIntervalSince(cached.computedAt) < Self.usageCacheTTL
+        {
+            return cached.usage
+        }
+        let objects = tally(objectsDir(project))
+        let manifests = tally(manifestsDir(project))
+        let usage = CarbonStoreUsage(
+            shardCount: objects.live,
+            manifestCount: manifests.live,
+            quarantinedCount: objects.quarantined + manifests.quarantined,
+            bytes: objects.bytes + manifests.bytes)
+        usageCache[project] = (usage, now)
+        return usage
+    }
+
+    /// Recursive count/size of a fan-out directory, splitting `quarantine/` out from the live
+    /// blobs — quarantined bytes are still on disk, but this holder has stopped claiming them
+    /// (§7.2), so they must not inflate the "held" counts.
+    private func tally(_ dir: URL) -> (live: Int, quarantined: Int, bytes: UInt64) {
+        let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey]
+        guard let walker = FileManager.default.enumerator(
+            at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+        else { return (0, 0, 0) }
+        var live = 0
+        var quarantined = 0
+        var bytes: UInt64 = 0
+        for case let url as URL in walker {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                values.isRegularFile == true,
+                !url.lastPathComponent.hasPrefix(".tmp-")
+            else { continue }
+            bytes += UInt64(values.fileSize ?? 0)
+            if url.deletingLastPathComponent().lastPathComponent == "quarantine" {
+                quarantined += 1
+            } else {
+                live += 1
+            }
+        }
+        return (live, quarantined, bytes)
+    }
+
     /// Every project this store holds anything for (its top-level directories) — how a
     /// serve-all-heads request enumerates without a separate registry.
     public func knownProjects() -> [UUID] {
@@ -215,6 +275,7 @@ public actor CarbonShardStore {
     /// Drop everything held for a project — a directory drop (spec §7.1).
     public func evict(project: UUID) throws {
         headsCache[project] = nil
+        usageCache[project] = nil  // the directory is about to go; never serve its old tally
         let dir = projectDir(project)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
@@ -365,6 +426,31 @@ public struct CarbonRetention: Sendable {
         self.projectUnretained = projectUnretained
         self.sweepMinAge = sweepMinAge
     }
+}
+
+/// What one project occupies in a member's store (spec §12's read-only view). Counts are of
+/// *blobs held*, so a quarantined blob is tallied apart from the live ones even though its
+/// bytes are still on disk — `bytes` is the honest disk footprint, `shardCount` the honest claim.
+public struct CarbonStoreUsage: Sendable, Equatable {
+    public var shardCount: Int
+    public var manifestCount: Int
+    public var quarantinedCount: Int
+    /// Total bytes across shards, manifests, and quarantine (excludes `heads.json`, which is
+    /// bookkeeping, not held content).
+    public var bytes: UInt64
+
+    public init(
+        shardCount: Int = 0, manifestCount: Int = 0, quarantinedCount: Int = 0, bytes: UInt64 = 0
+    ) {
+        self.shardCount = shardCount
+        self.manifestCount = manifestCount
+        self.quarantinedCount = quarantinedCount
+        self.bytes = bytes
+    }
+
+    /// Nothing held at all — the viewer's genuine empty state, as opposed to the hardcoded one
+    /// it used to show unconditionally.
+    public var isEmpty: Bool { shardCount == 0 && manifestCount == 0 && quarantinedCount == 0 }
 }
 
 public struct CarbonGCReport: Sendable, Equatable {

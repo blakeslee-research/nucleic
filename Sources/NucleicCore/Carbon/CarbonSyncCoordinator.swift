@@ -134,6 +134,11 @@ public actor CarbonSyncCoordinator {
     /// payload — for the durability chip.
     public func chainsAwaitingDirectLink() -> Set<CarbonStreamKey> { deferredAwaitingDirect }
 
+    /// What gossip says each peer holds (§8.2: heads are *state*) — the same input `durability`
+    /// scores, exposed read-only for the Carbon Viewer's per-member rows. A peer absent here has
+    /// simply never gossiped to us; that is "nothing reported", not "holds nothing".
+    public func peerHeadState() -> [String: [CarbonStreamKey: CarbonHead]] { peerHeads }
+
     // MARK: - Chain sync
 
     private func recordPeerHead(_ head: CarbonHead, peer: String) {

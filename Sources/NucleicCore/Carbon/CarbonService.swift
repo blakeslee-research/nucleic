@@ -417,6 +417,44 @@ public final class CarbonService {
         await coordinator.reconcile(projectUUID: nil, peers: peers)
     }
 
+    // MARK: - Viewer snapshot (§12 — read-only)
+
+    /// Assemble ``CarbonStoreSnapshot`` for `peers` (the mesh members that can hold Copies).
+    public func storeSnapshot(peers: [String]) async -> CarbonStoreSnapshot {
+        var projects: [CarbonStoreSnapshot.ProjectHoldings] = []
+        var localHeads: [CarbonStreamKey: CarbonHead] = [:]
+        for uuid in await store.knownProjects() {
+            let heads = await store.heads(projectUUID: uuid)
+            localHeads.merge(heads) { a, _ in a }
+            projects.append(CarbonStoreSnapshot.ProjectHoldings(
+                uuid: uuid,
+                usage: await store.usage(project: uuid),
+                heads: heads.values.sorted {
+                    ($0.key.stream.rawValue, $0.key.sessionID ?? "")
+                        < ($1.key.stream.rawValue, $1.key.sessionID ?? "")
+                }))
+        }
+
+        let gossip = await coordinator?.peerHeadState() ?? [:]
+        let peerRows = peers.map { deviceID -> CarbonStoreSnapshot.PeerHoldings in
+            let theirs = gossip[deviceID]
+            var caughtUp = 0
+            for (key, ours) in localHeads
+            where CarbonStoreSnapshot.isAtOrPast(theirs?[key], ours) { caughtUp += 1 }
+            return CarbonStoreSnapshot.PeerHoldings(
+                deviceID: deviceID, reported: theirs != nil, caughtUp: caughtUp,
+                behind: localHeads.count - caughtUp)
+        }
+
+        return CarbonStoreSnapshot(
+            projects: projects.sorted { $0.uuid.uuidString < $1.uuid.uuidString },
+            blocked: enrollment.compactMap { uuid, state in
+                guard case .blocked(let reason) = state else { return nil }
+                return CarbonStoreSnapshot.BlockedProject(uuid: uuid, reason: reason)
+            }.sorted { $0.uuid.uuidString < $1.uuid.uuidString },
+            peers: peerRows.sorted { $0.deviceID < $1.deviceID })
+    }
+
     // MARK: - Serving (the SyncHostBridge surface)
 
     /// A stable UUID for a legacy non-UUID project id: the first 16 bytes of its SHA-256,
@@ -442,5 +480,98 @@ public final class CarbonService {
             all.append(contentsOf: await store.heads(projectUUID: uuid).values)
         }
         return all
+    }
+}
+
+// MARK: - Viewer snapshot (spec §12)
+
+/// Everything the Carbon Viewer renders, in one pass: what this member actually holds per
+/// project, which projects are enrollment-blocked, and what gossip says each peer holds.
+/// Purely a read — assembling it never produces a snapshot or touches the wire.
+///
+/// Top-level rather than nested in ``CarbonService`` so these stay outside the service's
+/// `@MainActor` isolation: `Identifiable`'s `id` is a nonisolated requirement, which a
+/// global-actor-inferred property can't satisfy.
+public struct CarbonStoreSnapshot: Sendable {
+    /// One project's holdings on this member.
+    public struct ProjectHoldings: Sendable, Identifiable {
+        public let uuid: UUID
+        public let usage: CarbonStoreUsage
+        /// This member's head per stream, ordered by stream then session for stable rows.
+        public let heads: [CarbonHead]
+
+        public init(uuid: UUID, usage: CarbonStoreUsage, heads: [CarbonHead]) {
+            self.uuid = uuid
+            self.usage = usage
+            self.heads = heads
+        }
+
+        /// Set when this member holds the chain but not the project key (§4.3): it can mirror,
+        /// not restore. Surfaced rather than silently shown as healthy.
+        public var keyMissing: Bool { heads.contains(where: \.keyMissing) }
+        public var id: UUID { uuid }
+    }
+
+    /// A project Carbon can't protect because of its repo shape (§17.6) — never an opt-out,
+    /// always an honest inability, so the viewer explains the absence instead of hiding it.
+    public struct BlockedProject: Sendable, Identifiable {
+        public let uuid: UUID
+        public let reason: String
+
+        public init(uuid: UUID, reason: String) {
+            self.uuid = uuid
+            self.reason = reason
+        }
+
+        public var id: UUID { uuid }
+    }
+
+    /// One mesh member's holdings *as gossip reports them* (§8.2: heads are state). A member
+    /// that has never gossiped reports nothing here — "unknown", not "holds nothing".
+    public struct PeerHoldings: Sendable, Identifiable {
+        public let deviceID: String
+        /// Whether this peer has gossiped *any* head to us. False means we know nothing about
+        /// its holdings — which is not the same as knowing it holds nothing, and must not be
+        /// rendered as a lag figure.
+        public let reported: Bool
+        /// Streams where this peer's gossiped head is at or past ours.
+        public let caughtUp: Int
+        /// Streams we hold a head for that this peer's gossip does not cover at our level.
+        public let behind: Int
+
+        public init(deviceID: String, reported: Bool, caughtUp: Int, behind: Int) {
+            self.deviceID = deviceID
+            self.reported = reported
+            self.caughtUp = caughtUp
+            self.behind = behind
+        }
+
+        public var id: String { deviceID }
+    }
+
+    public let projects: [ProjectHoldings]
+    public let blocked: [BlockedProject]
+    public let peers: [PeerHoldings]
+
+    public init(
+        projects: [ProjectHoldings], blocked: [BlockedProject], peers: [PeerHoldings]
+    ) {
+        self.projects = projects
+        self.blocked = blocked
+        self.peers = peers
+    }
+
+    public var totalShards: Int { projects.reduce(0) { $0 + $1.usage.shardCount } }
+    public var totalManifests: Int { projects.reduce(0) { $0 + $1.usage.manifestCount } }
+    public var totalBytes: UInt64 { projects.reduce(0) { $0 + $1.usage.bytes } }
+    public var totalQuarantined: Int { projects.reduce(0) { $0 + $1.usage.quarantinedCount } }
+
+    /// The §10 fencing comparison, reused for read-only lag accounting: is `candidate` at or
+    /// past `ours`? A missing candidate head is never caught up.
+    static func isAtOrPast(_ candidate: CarbonHead?, _ ours: CarbonHead) -> Bool {
+        guard let candidate else { return false }
+        return candidate.ownerGeneration > ours.ownerGeneration
+            || (candidate.ownerGeneration == ours.ownerGeneration
+                && candidate.snapshotSeq >= ours.snapshotSeq)
     }
 }

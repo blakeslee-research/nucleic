@@ -11081,6 +11081,20 @@ public final class AppStore: ConflictArbiter {
             uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
     }
 
+    /// The Carbon Viewer's data source (spec §12): what this Mac holds plus what gossip says the
+    /// mesh holds, scoped to the members that can actually mirror (Macs + runners, never phones).
+    /// Read-only and on demand — the viewer polls it, it never drives production.
+    public func carbonStoreSnapshot() async -> CarbonStoreSnapshot {
+        await carbonService.storeSnapshot(
+            peers: meshPeers.filter { $0.kind.canOwnSessions }.map(\.deviceID))
+    }
+
+    /// The display name for a Carbon project UUID — the store keys by UUID, the viewer shows
+    /// names. nil for a project this Mac no longer has (evicted, or held purely as a mirror).
+    public func carbonProjectName(for uuid: UUID) -> String? {
+        projects.first { carbonProjectInput(for: $0)?.uuid == uuid }?.name
+    }
+
     /// Reconcile Carbon chains against reachable peers (heads are state — §8.2 step 4). Bulk
     /// backfill stays off the metered relay, exactly like transcript sync.
     private func reconcileCarbonSync() async {

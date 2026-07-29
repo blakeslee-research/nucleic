@@ -207,6 +207,88 @@ struct CarbonServiceTests {
         #expect(box.attempts == 2)
     }
 
+    // MARK: - Viewer snapshot (§12)
+
+    /// The Carbon Viewer reads `storeSnapshot`, not the raw store — so a real produce pass must
+    /// show up in it. This is the regression guard for the viewer having reported "no Copies
+    /// stored on this Mac" while the store held thousands of shards.
+    @MainActor
+    @Test func storeSnapshotReportsWhatWasActuallyProduced() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let session = try await makeSession(f)
+        await service.tickSession(session)
+
+        let snapshot = await service.storeSnapshot(peers: [])
+        let project = try #require(snapshot.projects.first { $0.uuid == projectUUID })
+        #expect(snapshot.projects.count == 1)
+        #expect(!project.usage.isEmpty)
+        #expect(project.usage.shardCount > 0)
+        #expect(project.usage.manifestCount > 0)
+        #expect(project.usage.bytes > 0)
+        #expect(!project.keyMissing)
+        #expect(snapshot.totalShards == project.usage.shardCount)
+        #expect(snapshot.totalBytes == project.usage.bytes)
+        // A tick produces the worktree + history streams, so heads back the usage numbers.
+        #expect(!project.heads.isEmpty)
+        #expect(project.heads.contains { $0.key.stream == .worktreeSnapshot })
+    }
+
+    /// An empty store is the *honest* empty state — distinguishable from the old hardcoded one
+    /// only because it now moves when the store does (covered above).
+    @MainActor
+    @Test func storeSnapshotOfEmptyStoreIsEmpty() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let snapshot = await makeService(f).storeSnapshot(peers: [])
+        #expect(snapshot.projects.isEmpty)
+        #expect(snapshot.blocked.isEmpty)
+        #expect(snapshot.totalShards == 0)
+        #expect(snapshot.totalBytes == 0)
+    }
+
+    /// A repo Carbon can't shard is surfaced in the snapshot rather than silently missing —
+    /// otherwise the viewer shows an unexplained gap where a project should be (§17.6).
+    @MainActor
+    @Test func storeSnapshotSurfacesBlockedProjects() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let shallowPath = f.root.appendingPathComponent("shallow").path
+        try await f.sh(
+            ["clone", "--quiet", "--depth", "1", "file://\(f.repo)", shallowPath],
+            in: f.root.path)
+
+        let service = makeService(f)
+        let blockedUUID = UUID()
+        _ = await service.enrollmentState(
+            for: CarbonService.ProjectInput(
+                uuid: blockedUUID, rootPath: shallowPath, defaultBranch: "main"))
+
+        let snapshot = await service.storeSnapshot(peers: [])
+        #expect(snapshot.blocked.map(\.uuid) == [blockedUUID])
+        #expect(snapshot.blocked.first?.reason == "shallow clone")
+    }
+
+    /// Peer rows come from gossip, so a peer that has told us nothing must read as *unknown*
+    /// (`reported == false`) rather than as a peer we've confirmed holds nothing — the viewer
+    /// keys its "No Copies reported yet" wording (and its neutral tint) off exactly this.
+    @MainActor
+    @Test func storeSnapshotMarksSilentPeersUnreported() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let session = try await makeSession(f)
+        await service.tickSession(session)
+
+        let snapshot = await service.storeSnapshot(peers: ["host-B"])
+        let peer = try #require(snapshot.peers.first)
+        #expect(peer.deviceID == "host-B")
+        #expect(!peer.reported)
+        #expect(peer.caughtUp == 0)
+        #expect(peer.behind > 0)  // it covers none of the chains we hold
+    }
+
     @Test func derivedLegacyUUIDIsStableAndWellFormed() {
         let a = CarbonService.derivedUUID(fromLegacyID: "legacy-project-id")
         let b = CarbonService.derivedUUID(fromLegacyID: "legacy-project-id")
