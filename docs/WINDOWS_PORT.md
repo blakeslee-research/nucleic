@@ -1187,10 +1187,14 @@ cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (
 member-by-member against the shipped assembly on WSL 2.9.4, the compat/internal split is
 established (D13), session reattach is settled, and uid semantics are answered (no uid on
 `ProcessSettings` → `setpriv` wrapper).
-(a2) **wslc happy path — TODO** (`windows/spikes/WslcSpike`): GHCR pull of naros-agent →
-container with an NTFS `ContainerVolume` → `exec git status` in the bind-mounted worktree →
-stdio round-trip → SIGTERM; **measure** `git status` and `npm install` latency on a real repo
-vs. native. Now writable against a known-good API rather than guesses.
+(a2) **wslc happy path — WRITTEN, not yet run** (`windows/spikes/WslcSpike`): GHCR pull of
+naros-agent → container with an NTFS `ContainerVolume` → exec in the bind-mounted worktree →
+stdio round-trip → signal → teardown, plus the 9P measurement (`git status` on the mount vs. a
+copy on container-local ext4, same container and repo) and a live D13 Tier 1 recovery test that
+kills the broker mid-session. It drives **`nucleic-brokerd` over its real NDJSON surface** rather
+than calling wslc itself — its csproj is plain `net9.0` with no wslc reference, so it cannot drift
+into a second implementation, and a passing run is evidence about the shipping code. This is the
+first execution of *anything* in the container subsystem.
 (b) **Gateway-TCP reachability — TODO, and it is the control-plane spike that matters** (§13.2
 retracted the hvsocket inversion: `IWSLCVirtualMachine` is unreachable from a client, so there is
 no VMID to bind `AF_HYPERV` to). Measure whether a `Bridged` wslc container can reach the host at
@@ -2026,7 +2030,7 @@ rather than porting the libtailscale fd plumbing.
 | **wslc preview churn** (API breaks before GA) | All wslc calls isolated in brokerd behind our own RPC; NuGet version-pinned per release; broker `capabilities` hello lets hostd degrade; M1 files gaps early while Microsoft is taking preview feedback. |
 | **Internal COM ABI breaks** (D13 — `wslc.idl` states outright that breaking changes are fine, since Microsoft ships both ends together and we are not both ends) | The blast radius is one class: `WslcFacade`, behind `IWslc`. The broker probes the internal interface at bind time and reports the result in its `capabilities` hello, so a break costs reattach, stats and the Terminal panel — not the sandbox. WSL version pinned per release alongside the NuGet, and `WslcApiDump` hashes the pinned `wslc.idl`/`WSLCCompat.idl` so drift is caught by a spike run rather than a user. |
 | **Swift-Windows toolchain gaps** (corelibs Foundation holes, DLL export quirks, NIO/GRDB linkage, `FileHandle.bytes`-class issues) | M0 front-loads discovery; the Linux build's known-gap map is the checklist; CMake fallback documented for the DLL; a `WindowsFoundationCompat.swift` for point fixes. |
-| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) | M1 measures on real workloads. Mitigations in order: per-directory metadata caching; hot caches (`node_modules`, build dirs) on `ContainerNamedVolume`; repo itself stays NTFS per D8. If numbers are catastrophic, surface to the user for a decision — do not silently move repos into ext4. |
+| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) | `windows/spikes/WslcSpike` measures it: the same `git status`, in the same container on the same repo, on the mount vs. a copy on container-local ext4 — so the mount is the only variable. Mitigations in order: per-directory metadata caching; hot caches (`node_modules`, build dirs) on `ContainerNamedVolume`; repo itself stays NTFS per D8. If numbers are catastrophic, surface to the user for a decision — do not silently move repos into ext4, which is why the spike reports the ratio and changes nothing. |
 | **hvsocket-in-container reachability unknown** | Gateway-TCP is primary precisely because it's provable in M1; hvsocket is upside, not a dependency. |
 | **Firewall / networking-mode variance** (NAT vs mirrored, DNS tunneling, enterprise policy) | Broker auto-detects and reports the reachable host address; interface-scoped bind; onboarding connectivity self-test through `probeControlPlane` with actionable remediation. |
 | **Published docs disagreeing with the shipped package** (Microsoft Learn's C# sample uses `MemoryMB`, `CmdLine`, `DeleteContainerFlags`; none exist in 2.9.3) | Read the metadata, never the docs: `windows/spikes/WslcApiDump` dumps the real surface and checks every member the facade calls. Run it after any package bump — that is now its whole job. §1.5 records the measured model, not the documented one. |
