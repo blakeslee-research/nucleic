@@ -1347,9 +1347,13 @@ rather than hoping:
   `wslc.idl` + `WSLCCompat.idl`, so a drifted interface is caught by a spike run rather than by a
   user. This is the same posture §15 already takes on the preview NuGet, extended to cover the
   interface it does not ship.
-- **Cheapest binding.** Marshalling `wslc.idl` from C# is real work — `size_is` arrays,
+- **Cheapest binding.** ~~Marshalling `wslc.idl` from C# is real work — `size_is` arrays,
   `system_handle`, unions — so a small C++/WinRT shim inside the broker is likely cheaper and
-  safer than hand-written `ComImport` interop.
+  safer than hand-written `ComImport` interop.~~ **Measured instead (§13.2): hand-written
+  `ComImport` works.** `IWSLCSessionManager` binds and calls correctly from C# with `[PreserveSig]`
+  and `IntPtr` placeholders for unused parameters. The shim stays in reserve for the one case that
+  would still justify it — a reattached handle that cannot be projected back onto the compat
+  surface, so that every operation needs hand-marshalling rather than just the lookup.
 
 ##### §5 revisited: hvsocket does NOT become the primary (corrected 2026-07-29)
 
@@ -1565,12 +1569,50 @@ Two subsidiary results from the same run:
   *returned by* `OpenSessionByName` / `EnterSession` / `CreateSession`, not QI'd off the manager.
   It confirms the manager is a manager rather than a do-everything object.
 
-**Still unproven: that the vtable matches the IDL.** A successful QI means the object recognises
-the IID, not that its method layout is the one `wslc.idl` publishes — and that IDL says outright
-that breaking changes to it are fine. `--internal-call` settles it by calling `GetVersion`
-(slot 3, cross-checkable against the compat `WslcService.GetVersion()`) and then `ListSessions`.
-Run that before writing any interop; a mismatch there is the difference between a working arm and
-a broker that corrupts memory in the field.
+**The vtable matches the IDL — confirmed by `--internal-call` on the same box.**
+`GetVersion()` (slot 3) returned **2.9.4**, agreeing with the compat `WslcService.GetVersion()`
+printed in the same run — so it is not merely a well-formed call, it is *the same service*
+answering through both faces. `ListSessions()` (slot 6) then returned S_OK. Slots 3–6 of
+`IWSLCSessionManager` are therefore the ones `wslc.idl` publishes.
+
+**This retires the C++/WinRT shim idea.** §13.1 guessed that "a small C++/WinRT shim inside the
+broker is likely cheaper and safer than hand-written `ComImport` interop". For the manager that is
+now measured, and hand-written `ComImport` simply works — `[PreserveSig]`, `IntPtr` placeholders
+for the parameters we don't use, and slot order taken from the IDL. Keep the shim in reserve for
+the one case that would still justify it (see the handoff question below), not as the default.
+
+**One thing `--internal-call` did NOT prove:** `ListSessions` returned **0 entries**, so the
+`WSLCSessionListEntry` layout — two DWORDs followed by two *inline* `wchar_t` buffers, not
+pointers — was never unmarshalled. `ListContainers` uses the same `size_is(, *Count)`
+double-pointer shape and a similar inline-buffer entry (`WSLCContainerEntry`: `Name[256]`,
+`Image[256]`, `Id[65]`, two `ULONGLONG`s, a state enum), so that layout is still untested. The
+probe now says so rather than letting an S_OK read as full validation; run
+`--session --keep --internal-call` to exercise it with a session up.
+
+##### The handoff question — what actually sizes the internal arm
+
+`IWSLCSession` (internal, `EF0661E4-…`) and `IWSLCCompatSession` (SDK-facing, `DD7B2EF9-…`) are
+distinct interfaces. `WSLCCompatSessionManager` has already proved that one object can wear both
+faces, so the question is whether the session handed back by `OpenSessionByName` does too:
+
+- **If it QIs to `IWSLCCompatSession`** → pass the pointer to `Session.FromAbi()` and a re-adopted
+  session is driven by the **existing** facade code. The internal arm shrinks to *find, then hand
+  off*: `OpenSessionByName` + `ListContainers` + `OpenContainer`, and nothing else in
+  `WslcFacade` changes. Same trick should then apply to containers via `IWSLCCompatContainer`
+  (`8C3C91FA-D550-41B9-AD9D-23DCBF96F549`) and `Container.FromAbi()`.
+- **If it does not** → every re-adopted handle is internal-only, and start/stop/delete/exec each
+  need a second hand-marshalled path. That is a far bigger arm, and the case where the C++/WinRT
+  shim earns its keep after all.
+
+The probe tests this (`ProbeSessionHandoff`), but it needs a live session, so it only runs when a
+name is supplied:
+
+```powershell
+dotnet run --project windows\spikes\WslcApiDump -- --session --keep --internal-call
+```
+
+That creates `nucleic-spike`, leaves it running, then re-adopts it through the internal interface
+— §2.3's whole reattach story in one run. Tear down afterwards with `wsl --shutdown`.
 
 #### Why the arm was blocked before that run
 
