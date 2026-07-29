@@ -69,10 +69,10 @@ default `ContainerEngine()` only where Containerization imports). Added beyond t
 flow needs.
 
 **Item 5 — C# broker. Done for the compat surface [Linux ✓ — 18/18 xUnit on .NET 9, AND the real
-`WslcFacade.cs` now COMPILES against the real `Microsoft.WSL.Containers` 2.9.3]. The D13
-internal-COM arm is NOT written, but it is now UNBLOCKED: its entry point was the missing piece and
-§13.2 records it — `WSLCCompatSessionManager` answers a QI for `IWSLCSessionManager`, confirmed on
-hardware. One `--internal-call` vtable check stands between that and writing it.**
+`WslcFacade.cs` now COMPILES against the real `Microsoft.WSL.Containers` 2.9.3]. D13's
+internal-COM arm now has its **Tier 1 ("recover") half written** — `Wslc/WslcInternal.cs`, which
+auto-clears a session orphaned by a dead broker instead of leaving the user a `wsl --shutdown`.
+Tier 2 ("adopt", keeping containers alive across a restart) is blocked; see §13.2.**
 `Wslc/WslcFacade.cs` was rewritten from the transcription against the surface dumped from the
 shipped assembly (§13.2) — every mechanical correction in §13.1's table, plus four things that
 table did not have: `Session.Authenticate` (the producer of the `RegistryAuth` string, without
@@ -87,10 +87,10 @@ tests, because the tests never compile the one file that touches the SDK.
 
 Landed with it: `IWslc.Capabilities`, merged into the `hello` list (§2.3), so hostd learns from
 the handshake that this facade cannot enumerate, reattach or allocate a pty — with
-`WslcError.Unsupported` / `.SessionExists` as the matching call-site answers. A compat-only broker
-reports exactly `["stats"]`, and stats are real: there is no `GetStatistics()`, so
-`container.stats` execs a cgroup v2 read in the guest (`cat` and `echo` only — no awk, because the
-image is the user's).
+`WslcError.Unsupported` / `.SessionExists` as the matching call-site answers. Stats are real:
+there is no `GetStatistics()`, so `container.stats` execs a cgroup v2 read in the guest (`cat` and
+`echo` only — no awk, because the image is the user's). A broker reports `["stats", "recover"]`
+when D13's Tier 1 arm bound and `["stats"]` when it did not.
  `windows/Nucleic.sln`, `windows/props/Directory.Build.props`
 (+ channel defines), `windows/NucleicBroker` (`nucleic-brokerd`): the full §3.3 NDJSON
 JSON-RPC surface behind an internal `IWslc`; `OutboundWriter` queues + coalesces stdio
@@ -1662,8 +1662,31 @@ already proven on hardware; only Tier 2 depends on the question above.
 
 | Tier | What it does | Status |
 | --- | --- | --- |
-| **1 — recover** | On broker restart: `OpenSessionByName` the orphaned session, `ListContainers` for reporting, then `IWSLCSession::Terminate` and create a fresh session through the compat SDK. Turns "broker restart ⇒ dead sandbox needing a manual `wsl --shutdown`" into automatic clean recovery. Containers do not survive — but they do not survive today either, and `ContainerManager.reconcile` already handles an empty sandbox. | **Fully evidenced.** Entry point, vtable, impersonation and `OpenSessionByName` all confirmed. Enough for M2. |
+| **1 — recover** | On broker restart: `OpenSessionByName` the orphaned session, `ListContainers` for reporting, then `IWSLCSession::Terminate` and create a fresh session through the compat SDK. Turns "broker restart ⇒ dead sandbox needing a manual `wsl --shutdown`" into automatic clean recovery. Containers do not survive — but they do not survive today either, and `ContainerManager.reconcile` already handles an empty sandbox. | **WRITTEN** — `windows/NucleicBroker/Wslc/WslcInternal.cs`, compiles against the real NuGet; 19/19 broker tests. Not yet exercised against a live orphaned session. |
 | **2 — adopt** | Keep containers *running* across a broker restart and re-attach to their stdio. | Blocked on the handoff above. If the identity test says "different objects", this needs exec/stdio driven entirely through internal COM (`IWSLCContainer::Exec`, `IWSLCProcess::GetStdHandle`) — handle-based rather than event-based, and the point at which the C++/WinRT shim earns its keep after all. |
+
+**Tier 1 as built** (`Wslc/WslcInternal.cs`), and the four things in it that are not obvious:
+
+1. **Entry point is the *compat* coclass.** `CoCreateInstance(WSLCCompatSessionManager,
+   a9b7a1b9-0671-405c-95f1-e0612cb4ce8f)` asking directly for
+   `IID_IWSLCSessionManager` — `wslc.idl` has no activatable class of its own.
+2. **`CoInitializeSecurity(RPC_C_IMP_LEVEL_IMPERSONATE)` runs before the first COM call**, from
+   `WslcFacade.Create()` rather than `Program.cs`, so the ordering constraint sits next to the
+   code that depends on it. `Program.cs` calls `Create()`, never `new WslcFacade()` — the latter
+   compiles fine and silently costs recovery. A per-proxy `CoSetProxyBlanket` backs it up, since
+   the process-wide call is order-dependent and the per-proxy one is not.
+3. **`ListContainers` is method #19 behind 18 placeholders.** Vtable slots are fixed by
+   declaration order, so the four predecessors taking a by-value `WSLCHandle` union are declared
+   as `IntPtr` and never marshalled. The interface carries a "do not reorder, do not delete an
+   unused entry" warning, because either silently shifts every slot below it. Options are passed
+   with `Flags = All`, or stopped containers vanish from the recovery report.
+4. **Every failure degrades to "no recovery."** `TryBind` returning null is normal on a machine
+   without WSL (`REGDB_E_CLASSNOTREG` is reported as the onboarding state, not a fault), and the
+   facade then throws `session_exists` naming `wsl --shutdown` exactly as before. `recover` joins
+   the `hello` capabilities only when the arm actually bound.
+
+Restart is retried after `Terminate()` rather than reported as a failure: the service tears the VM
+down asynchronously, so the next `Start()` can still see the old name for a moment.
 
 Had the handoff worked, the arm would have taken this shape — kept here because Tier 2 revisits it:
 
