@@ -1192,11 +1192,19 @@ Two mechanisms, and the choice between them is not stylistic:
   with no flags, from any shell or editor. Do **not** use `%INCLUDE%` for this: clang stops
   auto-detecting the whole platform header set as soon as `%INCLUDE%` names one existing
   directory (`clang/lib/Driver/ToolChains/MSVC.cpp`, `if (Found) return;`).
-- **`-Xlinker -LIBPATH:` for `sqlite3.lib`,** passed per invocation. `%LIB%` carries the
+- **`-Xlinker /LIBPATH:` for `sqlite3.lib`,** passed per invocation. `%LIB%` carries the
   *same* trap in the other direction — clang omits its own `-libpath:` for the VC, UCRT and
   Windows SDK directories the moment `%LIB%` is set (same file, `if (!GetEnv("LIB") || ...)`),
   so a `%LIB%` holding only SQLite silently strips the entire platform link path. Only
   linking needs it (tests and executables); a library build resolves purely through `CPATH`.
+
+  **Spell it `/LIBPATH:`, never `-LIBPATH:`.** The dash form is swallowed by the driver's
+  GNU-style `-L` flag: `-LIBPATH:C:\…\lib` is read as `-L` with the value `IBPATH:C:\…\lib`
+  and re-emitted to the linker as `-libpath:IBPATH:C:\…\lib`. Nothing warns — the only symptom
+  is `lld-link: error: could not open 'sqlite3.lib'`, which reads exactly like a missing
+  library, and `-v` shows the mangled path only if you look at the linker's own argument list
+  (the `-out:…` line, not the clang line). MSVC-style flags whose first letter isn't a driver
+  option — `/FORCE:MULTIPLE` — survive either way, which makes the failure look selective.
 
 The `-static-md` triplet is deliberate: SQLite links statically against the *dynamic* CRT,
 which is what the Swift toolchain uses, so the CRT agrees and no `sqlite3.dll` has to be
