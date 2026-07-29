@@ -59,7 +59,10 @@ final class EphemeralChatModel {
     private func refreshSnapshot(store: AppStore) async {
         guard let snapshot = await store.liveSnapshot(sessionID) else { return }
         session = snapshot.session
-        pendingApprovals = snapshot.pendingApprovals
+        // Drop anything already answered from this window: the controller keeps a request in its
+        // pending set until the blocked handler's `approvalResolved` completes its round-trip, and
+        // re-showing an answered card in the meantime reads as an Allow button that did nothing.
+        pendingApprovals = store.visibleApprovals(snapshot.pendingApprovals)
     }
 }
 

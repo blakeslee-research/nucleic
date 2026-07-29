@@ -11,8 +11,18 @@ import NucleicCore
 /// `source ──▸ destination` flow with the captured payload one click away, a pipe link names the
 /// commands either side of it rather than bare stage indices, and the kinds that merely narrate
 /// shell state stay gray behind them. Two dropdowns (emitter, kinds) and a search narrow the
-/// stream. Reads straight off `AppStore.nashEvents`, so it fills in as the agent, its VMs, host
-/// commands, and managed containers work.
+/// stream.
+///
+/// A command that hasn't returned yet is a row too — nash announces anything still running after a
+/// moment (docs/NASH.md §5.1), so a long build appears while it is still building, spinning, with
+/// its elapsed time counting up, and becomes its own finished row in place when it exits. Without
+/// that the panel went quiet during exactly the commands worth watching, and the row for a
+/// five-minute build showed up only once the build was over.
+///
+/// Reads straight off `AppStore.nashEvents`, so it fills in as the agent, its VMs, host
+/// commands, and managed containers work — and, because that log is durable (docs/NASH.md §9.4),
+/// opening a chat from a previous run shows the history it recorded then rather than an empty
+/// panel. "Clear Retained Rows" is what drops it, on disk as well as on screen.
 struct NashViewerPanel: View {
     let session: Session?
     @Environment(AppStore.self) private var store
@@ -234,7 +244,10 @@ struct NashViewerPanel: View {
     private func transcript(_ visible: [NashEvent]) -> String {
         visible.map { event in
             let time = event.at.formatted(date: .omitted, time: .standard)
-            return "\(time)  \(event.kind.badge.padding(toLength: 6, withPad: " ", startingAt: 0))  \(event.summary)"
+            let badge = event.kind.badge.padding(toLength: 6, withPad: " ", startingAt: 0)
+            // The spinner has no text form, and a pasted row that silently dropped "this hadn't
+            // finished" would read as a command that completed successfully.
+            return "\(time)  \(badge)  \(event.summary)\(event.isRunning ? "  (running)" : "")"
         }
         .joined(separator: "\n")
     }

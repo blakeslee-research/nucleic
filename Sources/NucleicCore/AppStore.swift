@@ -289,7 +289,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
-        if status == .awaitingInput, disposition == .waitingBackground { return "Waiting…" }
+        if status == .awaitingInput, disposition == .waitingBackground { return "Monitoring…" }
         return status.displayName
     }
 
@@ -343,6 +343,15 @@ public struct TodoGroup: Identifiable, Sendable, Equatable {
         self.todos = todos
         self.summary = summary
     }
+}
+
+/// Holds a block-based NotificationCenter observer token and removes it when released — a
+/// `@MainActor` class can't remove the token from its nonisolated `deinit` (the token type
+/// isn't Sendable), so ownership of the removal lives here instead.
+private final class NotificationObserverToken: @unchecked Sendable {
+    private let token: any NSObjectProtocol
+    init(_ token: any NSObjectProtocol) { self.token = token }
+    deinit { NotificationCenter.default.removeObserver(token) }
 }
 
 /// The top-level UI state and object-graph root (RUNTIME §1). `@MainActor` +
@@ -546,6 +555,15 @@ public final class AppStore: ConflictArbiter {
     /// version cannot collide.
     public private(set) var openTranscriptVersion: Int = 0
     public private(set) var openApprovals: [ApprovalRequest] = []
+    /// Approvals the user has answered here but whose authoritative `approvalResolved` hasn't come
+    /// back yet. Answering travels a long way — main actor → controller → backend → the approval
+    /// coordinator → the blocked tool handler → back through the run stream → ingest → projector →
+    /// main actor — and until it lands the controller still reports the request as pending. Without
+    /// this set the card the user just clicked stays on screen for the whole round-trip (and any
+    /// snapshot-driven refresh landing in that window would re-add it even after an optimistic
+    /// removal), which reads as a dead button. `visibleApprovals` filters these out; the matching
+    /// `approvalResolved` — or the request simply leaving the pending set — clears them.
+    private var answeredApprovalIDs: Set<ApprovalID> = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
     /// Model-generated "what just happened" blurb for the open session's summary card.
@@ -972,6 +990,14 @@ public final class AppStore: ConflictArbiter {
     private var materializedLockWork: [SessionID: [String: String]] = [:]
     /// `materializedLockWork` value meaning "the parent had no such path". Never a real sha.
     private static let absentFromParent = ""
+    /// `reconcileLocks` skip cache: holders whose last pass concluded "everything still held",
+    /// keyed to the exact on-disk git state (`SessionController.lockStateFingerprint`) and held
+    /// set that verdict was computed from. While both match, the ~5 git spawns of the landed check
+    /// are skipped for that holder — the poll's answer cannot have changed (release requires a
+    /// ref/index move, which changes the fingerprint). Entries are written only for a still-held
+    /// outcome, invalidated by any release (the held set shrinks), and pruned each pass to
+    /// sessions actually holding locks so a stale entry can't outlive a full release + re-acquire.
+    private var reconcileStillHeld: [SessionID: (fingerprint: String, held: Set<String>)] = [:]
     /// A wire-arbitrated session's origin (CARBON_SHARDING §17.5): the device running it and
     /// the project its request named. This is how the authority attributes ledger events for
     /// a session it has no controller for — and why the waiter-reap check must not cull such
@@ -1245,8 +1271,10 @@ public final class AppStore: ConflictArbiter {
 
     /// Everything the nash agent shell emitted, per session (NashEventLog.swift) — the Nash Viewer
     /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
-    /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor.
-    public let nashEvents = NashEventLog()
+    /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor. Backed
+    /// by the `nash_event` table when the metadata store persists them, so a chat's shell history
+    /// outlives the app run that produced it (`hydrateNashEvents`).
+    public let nashEvents: NashEventLog
 
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
@@ -1500,6 +1528,17 @@ public final class AppStore: ConflictArbiter {
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
     /// it as the cause of a slow first response). Refreshed by `refreshContainerDownload()`.
     public private(set) var containerDownload: ContainerDownloadProgress?
+    /// Cached `ContainerServiceSettings.serviceEnabled` for `refreshContainerDownload`, which a
+    /// busy chat polls once a second on the main actor — the `UserDefaults` `bool(forKey:)`
+    /// behind the live accessor showed up 24 samples deep in a Jul 22 main-thread hang sample.
+    /// `nil` means "read it on next use" (so the read still resolves the task-local defaults
+    /// tests bind); any defaults change invalidates it via the observer installed in `init`.
+    @ObservationIgnored private var containerServiceEnabledCache: Bool?
+    /// Token for the `UserDefaults.didChangeNotification` observer that invalidates
+    /// `containerServiceEnabledCache` (both the Settings toggle and `enableService()` write
+    /// through UserDefaults, so every flip posts it). Boxed so the observer is removed when
+    /// the store is released without needing an isolated `deinit`.
+    @ObservationIgnored private var defaultsChangeObserver: NotificationObserverToken?
     /// True while Nucleic is driving a Claude browser sign-in.
     public private(set) var claudeLoginInProgress = false
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
@@ -1534,6 +1573,9 @@ public final class AppStore: ConflictArbiter {
         backendFactory: @escaping BackendFactory
     ) {
         self.database = database
+        // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
+        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4).
+        self.nashEvents = NashEventLog(store: database as? NashEventPersisting)
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
@@ -1552,6 +1594,11 @@ public final class AppStore: ConflictArbiter {
                 await self?.observeAppScopedShellEvent(origin: origin, call: call)
             }
         }
+        defaultsChangeObserver = NotificationObserverToken(NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.containerServiceEnabledCache = nil }
+        })
     }
 
     // MARK: - Claude authentication
@@ -3528,8 +3575,14 @@ public final class AppStore: ConflictArbiter {
         _ approvalID: ApprovalID, _ decision: Decision, inSession id: SessionID
     ) async {
         guard let controller = controllers[id] else { return }
+        // Same optimistic retirement as `respondToOpenApproval` — the popup can be answering the
+        // chat that's also open in the main window, whose bar must not outlive the click.
+        markApprovalAnswered(approvalID)
         do { try await controller.respondToApproval(approvalID, decision, by: localResponderID) }
-        catch { lastError = "Approval failed: \(error)" }
+        catch {
+            lastError = "Approval failed: \(error)"
+            await unmarkApprovalAnswered(approvalID, controller)
+        }
     }
 
     /// Interrupt the running turn of a specific session — the popup's Stop button.
@@ -4802,9 +4855,14 @@ public final class AppStore: ConflictArbiter {
         //   exact match never fired for a lock on a file inside one.
         //
         // `pathsOverlap` is componentwise, so `src` still never matches `src2/x` (Conflict.swift).
-        func diverges(_ heldPath: String) -> Bool {
-            unmerged.contains { ConflictDetector.pathsOverlap(heldPath, $0) }
-        }
+        //
+        // Computed ONCE as a set, not as a `held × unmerged` scan per query: this method runs on
+        // the MainActor every reconcile pass (3s cadence while any lock is held) and used to ask
+        // the overlap question three times per held path — on a heavily diverged trunk that pinned
+        // the main thread for tens of seconds per pass, freezing transcripts and starving the
+        // spawn path into its 60s no-output watchdog (hang-reports 2026-07-28).
+        let divergent = Self.divergentHeldPaths(held: held, unmerged: unmerged)
+        func diverges(_ heldPath: String) -> Bool { divergent.contains(heldPath) }
         // Arm: any held path observed diverging now, stamped with the parent's blob at this moment.
         let newlyDiffering = held.filter { materialized[$0] == nil && diverges($0) }
         if !newlyDiffering.isEmpty {
@@ -4832,6 +4890,62 @@ public final class AppStore: ConflictArbiter {
             }
         }
         for path in result.landed { materialized[path] = nil }  // released → re-arm fresh on re-acquire
+        return result
+    }
+
+    /// The subset of `held` overlapping some unmerged path — same componentwise semantics as
+    /// `ConflictDetector.pathsOverlap` (a held path diverges when unmerged work sits at it, under
+    /// it, or at a path above it, e.g. a submodule gitlink), but computed in
+    /// O((held + unmerged) · depth) with two hash sets instead of the `held × unmerged`
+    /// cross-product the reconcile poll used to burn the main thread on.
+    nonisolated static func divergentHeldPaths(
+        held: Set<String>, unmerged: Set<String>
+    ) -> Set<String> {
+        guard !held.isEmpty, !unmerged.isEmpty else { return [] }
+        // The form `pathsOverlap` effectively compares: components joined by single slashes.
+        // Paths from git and the lock table are already canonical; only allocate when not.
+        func canonical(_ p: String) -> String {
+            if !p.hasPrefix("/") && !p.hasSuffix("/") && !p.contains("//") { return p }
+            return p.split(separator: "/").joined(separator: "/")
+        }
+        var unmergedCanon = Set<String>(minimumCapacity: unmerged.count)
+        var unmergedAncestors = Set<String>()  // every proper component-prefix of an unmerged path
+        // An all-slash path has zero components, which `pathsOverlap` treats as a universal prefix.
+        var unmergedMatchesAll = false
+        for u in unmerged {
+            guard !u.isEmpty else { continue }
+            let cu = canonical(u)
+            guard !cu.isEmpty else {
+                unmergedMatchesAll = true
+                continue
+            }
+            unmergedCanon.insert(cu)
+            var searchFrom = cu.startIndex
+            while let slashIdx = cu[searchFrom...].firstIndex(of: "/") {
+                unmergedAncestors.insert(String(cu[..<slashIdx]))
+                searchFrom = cu.index(after: slashIdx)
+            }
+        }
+        var result: Set<String> = []
+        for h in held {
+            guard !h.isEmpty else { continue }
+            let ch = canonical(h)
+            if unmergedMatchesAll || ch.isEmpty  // zero-component held path: universal prefix
+                || unmergedCanon.contains(ch)  // exact file/gitlink match
+                || unmergedAncestors.contains(ch) {  // held DIRECTORY with unmerged work under it
+                result.insert(h)
+                continue
+            }
+            // Held path INSIDE a path git reported (a file within a submodule's gitlink).
+            var searchFrom = ch.startIndex
+            while let slashIdx = ch[searchFrom...].firstIndex(of: "/") {
+                if unmergedCanon.contains(String(ch[..<slashIdx])) {
+                    result.insert(h)
+                    break
+                }
+                searchFrom = ch.index(after: slashIdx)
+            }
+        }
         return result
     }
 
@@ -5472,6 +5586,22 @@ public final class AppStore: ConflictArbiter {
                 lockLog.notice("LOCKTRACE reconcile skip(\(gitOp, privacy: .public)-in-progress) session=\(sid.rawValue, privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public)")
                 continue
             }
+            // Cheap skip before the expensive landed check: that check costs ~5 git spawns per
+            // holder (three `unmergedFiles` diffs + `ls-files`, plus `parentBlobSHAs`), and with a
+            // few stopped-but-holding sessions the 3s poll alone sustained a permanent git storm
+            // (the 2026-07-28 hang reports). The fingerprint pins everything the check reads —
+            // worktree tip, index, parent tip, and the held working files themselves (an
+            // uncommitted write to a held file must recompute: it's what arms
+            // `materializedLockWork`, and a skipped arming would later misread the landing as
+            // never-written) — so while it and the held set match the last pass, that pass's
+            // "still held" verdict is reused whole. Taken BEFORE the check runs: state that moves
+            // mid-check makes the *next* pass's fingerprint differ, so a torn read can only cost
+            // one extra recompute, never a stale skip.
+            let fingerprint = await controller.lockStateFingerprint(held: Array(held))
+            if let fingerprint, let cached = reconcileStillHeld[sid],
+                cached.fingerprint == fingerprint, cached.held == held {
+                continue
+            }
             // Fail CLOSED: a git failure deciding what landed (an `index.lock` race with the
             // agent's own git in the shared worktree, an unresolvable parentRef mid-operation) must
             // NOT release a lock — that would coerce the error into "nothing unmerged → release
@@ -5488,10 +5618,14 @@ public final class AppStore: ConflictArbiter {
             // may still be coming — the lock is taken *before* the CLI writes, LOCKING §4.5);
             // turn-end (`releaseCompletedSessionLocks`) is what reaps those.
             if !disposition.landed.isEmpty {
+                reconcileStillHeld[sid] = nil
                 await lockManager.release(
                     sid, paths: Array(disposition.landed),
                     requiredHeads: await landedRequiredHeads(for: sid))
             } else {
+                // Nothing released, so this exact verdict holds until the fingerprinted state
+                // (or the held set) moves — cache it so quiet passes skip the git spawns above.
+                if let fingerprint { reconcileStillHeld[sid] = (fingerprint, held) }
                 // Still held. This line reveals *why*: the files still differ from the parent, or
                 // their edit hasn't materialized yet (held pre-write / mid-re-ground), or they
                 // stopped differing without the parent moving (a discard/stash, not a landing).
@@ -5511,6 +5645,13 @@ public final class AppStore: ConflictArbiter {
                 let live = entry.value.filter { stillHeld.contains($0.key) }
                 if !live.isEmpty { acc[entry.key] = live }
             }
+        }
+        // Same prune for the still-held skip cache: an entry for a session that released
+        // everything outside this loop (mediated ship, turn-end sweep, manual) must not survive
+        // to skip a pass for a later re-acquire with state the poll never actually examined.
+        if !reconcileStillHeld.isEmpty {
+            let holders = Set(raw.holds.map(\.session))
+            reconcileStillHeld = reconcileStillHeld.filter { holders.contains($0.key) }
         }
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
@@ -5659,6 +5800,13 @@ public final class AppStore: ConflictArbiter {
         nashEvents.record(sessionID: sessionID, call: call, at: now())
 
         switch call.kind {
+        case .execStart(let argv, let cwd, _, _):
+            // Announcement only (docs/NASH.md §5.1) — the command hasn't returned, so there is no
+            // outcome to route: no git/gh op to record, nothing to classify for the command feed,
+            // no residue to capture. The Nash Viewer's in-flight row above is the whole point of
+            // it; here it is a trace line, and the `exec` that follows does the real work.
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
         case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
             if head == "git" {
@@ -5687,6 +5835,13 @@ public final class AppStore: ConflictArbiter {
             // follow-up (§9.5); for now the operator/target/size is logged.
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
+            // A write redirection is a file edit the agent made with raw shell. The approval gate
+            // already locked the targets it could name statically; this is the ground-truth half —
+            // nash reports the path the shell actually opened — so it holds the lock for anything
+            // that parse missed and lands the bytes in the trunk (docs/NASH.md §5.2, LOCKING §4).
+            if let target, Self.isWriteRedirect(op) {
+                await claimShellWrite(sessionID: sessionID, path: target)
+            }
         case .cmdsub(let bytes, _, _, _):
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
@@ -5727,6 +5882,52 @@ public final class AppStore: ConflictArbiter {
                 "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
             )
         }
+    }
+
+    /// Whether a nash redirection operator wrote to its target. `<` and `<<`/`<<<` only read, and
+    /// `<>` is a read-write open the shell uses for coprocess-style plumbing rather than authoring.
+    static func isWriteRedirect(_ op: String) -> Bool {
+        guard !op.hasPrefix("<") else { return false }  // "<", "<<", "<<<", "<>"
+        return op.contains(">")  // ">", ">>", ">|", "2>", "&>"
+    }
+
+    /// A raw-shell write nash observed, brought into the lock system after the fact (docs/NASH.md
+    /// §5.2 → LOCKING §4).
+    ///
+    /// The approval gate is the *primary* half: it names a command's write targets before the
+    /// command runs and arbitrates them, so the common case arrives here already held and this is a
+    /// no-op fast path. This is the backstop for what a static parse cannot see — a path built at
+    /// runtime, a write from inside a script the agent invoked, a shell nested below the tool call.
+    /// For those the write has already happened, so the lock is claimed *non-blocking*: if another
+    /// session holds the file we do not queue (there is nothing left to gate), we leave their lock
+    /// alone and let the residue sweep skip the path, which is exactly what keeps one session's
+    /// commit from swallowing another's in-flight file.
+    private func claimShellWrite(sessionID: SessionID, path: String) async {
+        guard let controller = controllers[sessionID] else { return }
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled else { return }
+        guard let worktree = session.worktreePath,
+            let rel = trunkRelativePath(path, in: worktree), !rel.isEmpty,
+            !WorktreeMutationGuard.isEphemeral(rel)
+        else { return }
+
+        if let domain = lockDomain(for: session),
+            !(await lockManager.wouldBlock(sessionID, domain: domain, files: [rel]))
+        {
+            _ = await lockManager.acquire(sessionID, domain: domain, files: [rel])
+        }
+        // Land it the way a structured edit lands: `captureCommandResidue` commits the dirty paths
+        // this session owns as their own trunk commits and already excludes files other sessions
+        // hold. Reused rather than duplicated so a shell write and a crash-recovered one take the
+        // identical path. It matters here specifically because the commands this feature unblocks —
+        // `echo`, `cat`, `sed`, `tee` — all classify as non-mutating, so the exec-driven residue
+        // sweep never fired for them; the redirection is the mutation, and this is where it's seen.
+        // A command with many redirections sweeps more than once, which is cheap by construction:
+        // the sweep is a `git diff`/`ls-files` pair, and `land` is idempotent (a path a previous
+        // sweep already committed comes back `.noop`).
+        guard isNvrsionSession(session, in: project), let trunkPath = session.worktreePath else { return }
+        await captureCommandResidue(
+            sessionID: sessionID, controller: controller, session: session, trunkPath: trunkPath)
     }
 
     /// Land any untracked worktree residue a shell command left behind, attributed to this session
@@ -6129,7 +6330,14 @@ public final class AppStore: ConflictArbiter {
     /// open, and a busy chat while its turn waits on the container). Clears the value when the
     /// container service is off or no manager is wired.
     public func refreshContainerDownload() async {
-        guard ContainerServiceSettings.serviceEnabled, let containerManager else {
+        let serviceEnabled: Bool
+        if let cached = containerServiceEnabledCache {
+            serviceEnabled = cached
+        } else {
+            serviceEnabled = ContainerServiceSettings.serviceEnabled
+            containerServiceEnabledCache = serviceEnabled
+        }
+        guard serviceEnabled, let containerManager else {
             if containerDownload != nil { containerDownload = nil }
             return
         }
@@ -7203,19 +7411,54 @@ public final class AppStore: ConflictArbiter {
         return collapsed.count <= 64 ? collapsed : String(collapsed.prefix(61)) + "..."
     }
 
+    /// The approvals the open chat should actually show: what the controller still reports as
+    /// pending, minus the ones the user has already answered here. A snapshot is authoritative
+    /// about what the *backend* is still blocked on, not about what the user has already acted
+    /// on — the answer is in flight for the length of the round-trip described on
+    /// `answeredApprovalIDs`, and every writer of `openApprovals` goes through this so none of
+    /// them can put an answered card back on screen mid-flight.
+    public func visibleApprovals(_ pending: [ApprovalRequest]) -> [ApprovalRequest] {
+        guard !answeredApprovalIDs.isEmpty else { return pending }
+        return pending.filter { !answeredApprovalIDs.contains($0.id) }
+    }
+
+    /// Record that the local user just answered `id`, and retire its card now. The authoritative
+    /// `approvalResolved` clears the record when it lands (see `ingestUI` / the remote stream).
+    private func markApprovalAnswered(_ id: ApprovalID) {
+        answeredApprovalIDs.insert(id)
+        openApprovals.removeAll { $0.id == id }
+    }
+
+    /// Undo `markApprovalAnswered` after the answer failed to reach the backend, so the card
+    /// comes back rather than leaving the user believing they answered a still-blocked agent.
+    private func unmarkApprovalAnswered(_ id: ApprovalID, _ controller: SessionController) async {
+        answeredApprovalIDs.remove(id)
+        guard let sessionID = openSessionID, controllers[sessionID] === controller else { return }
+        let pending = await controller.snapshot.pendingApprovals
+        guard sessionID == openSessionID else { return }
+        openApprovals = visibleApprovals(pending)
+    }
+
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner
         // over the mesh, optimistically dropping it from the open strip (the owner confirms
         // via its approvalResolved broadcast). Mirrors `respondToApproval`'s remote branch —
         // without this the approval bar silently no-ops for a remote session.
         if let hostID = openHostID {
+            markApprovalAnswered(id)
             await peerClient?.respondRemoteApproval(id, decision, on: hostID)
-            openApprovals.removeAll { $0.id == id }
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        // Retire the card on the click, not on the round-trip: a local answer is just as much a
+        // decision as a remote one, and the request stays in the controller's pending set until
+        // the blocked tool handler emits its `approvalResolved` back through the run stream.
+        markApprovalAnswered(id)
         do { try await controller.respondToApproval(id, decision, by: localResponderID) }
-        catch { lastError = "Approval failed: \(error)" }
+        catch {
+            lastError = "Approval failed: \(error)"
+            await unmarkApprovalAnswered(id, controller)
+        }
     }
 
     public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async {
@@ -7329,7 +7572,7 @@ public final class AppStore: ConflictArbiter {
         openTranscript = history
         openTranscriptVersion &+= 1
         openSession = snapshot.session
-        openApprovals = snapshot.pendingApprovals
+        openApprovals = visibleApprovals(snapshot.pendingApprovals)
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // Fan the revert out to the mesh so subscribed devices (phones + peer Macs) shrink their
@@ -8147,7 +8390,7 @@ public final class AppStore: ConflictArbiter {
                 if finished.waitingOnBackground {
                     // The agent armed a background watch (`nucleic_monitor`) and ended its turn to
                     // wait for it to fire — neither done nor blocked on the user. Stamp the turn
-                    // "Waiting…" synchronously, BEFORE the summary broadcast below, so the phone's
+                    // "Monitoring…" synchronously, BEFORE the summary broadcast below, so the phone's
                     // notification gate sees `.waitingBackground` on the first `.awaitingInput`
                     // summary and stays silent. This also skips the AI disposition classifier and the
                     // dead-wait continuation nudge — the agent has a real re-invocation mechanism.
@@ -8229,6 +8472,9 @@ public final class AppStore: ConflictArbiter {
             // Viewer. Sentinel resolvers (session teardown's "system" deny, an always-rule) aren't user
             // responses — skip them so the feed only reflects deliberate human answers.
             if case .approvalResolved(let res) = event.kind {
+                // The answer completed its round-trip: the controller has dropped it from
+                // `pendingApprovals`, so the in-flight record isn't needed to keep it off screen.
+                answeredApprovalIDs.remove(res.id)
                 recordApprovalResponse(res, session: snapshot.session)
             }
             if case .runFinished(let finished) = event.kind, finished.outcome == .errored {
@@ -8360,13 +8606,22 @@ public final class AppStore: ConflictArbiter {
         // transcript without changing the session record or the approval queue.
         if openSession != snapshot.session { openSession = snapshot.session }
         let toolStructureMaybeChanged = applyOpenTranscript(history, for: sessionID)
-        if openApprovals != snapshot.pendingApprovals { openApprovals = snapshot.pendingApprovals }
+        let approvals = visibleApprovals(snapshot.pendingApprovals)
+        if openApprovals != approvals { openApprovals = approvals }
         // Only re-run the O(transcript) tool-summary pass when the events just applied could actually
         // have changed a tool group (a tool started/finished, a note/file/approval landed, …). A refresh
         // that added only prose/thinking deltas — most of a streaming turn — leaves the groups untouched,
         // so skipping the scan there removes an O(n) main-actor pass from the ~12/sec streaming refresh.
         // Force it on turn end as a backstop so a group settling exactly at run end is never missed.
-        if toolStructureMaybeChanged || turnEnded { regenerateToolGroupSummaries() }
+        // Turn end runs the pass directly (a group settling exactly at run end must not
+        // wait out a throttle window); mid-turn structural changes go through the trailing
+        // throttle — the pass refolds the whole open transcript, which at the display
+        // refresher's ~12.5 Hz was a continuous MainActor tax on long tool-heavy sessions.
+        if turnEnded {
+            regenerateToolGroupSummaries()
+        } else if toolStructureMaybeChanged {
+            requestToolGroupSummaryRegen()
+        }
         if turnEnded { regenerateSummary() }
     }
 
@@ -8386,6 +8641,11 @@ public final class AppStore: ConflictArbiter {
         // the heuristic seed or the summary pass runs — so a reopened chat renders its real
         // lines instead of re-summarizing (or degrading to the deterministic merge).
         await hydrateToolSummaries(sessionID)
+        // Same idea for the Nash Viewer: restore the shell emissions previous runs recorded for
+        // this chat, so opening it shows its history rather than starting from empty. Done on open
+        // rather than at launch because it is per-session work — the panel only ever renders the
+        // open chat's feed (docs/NASH.md §9.4).
+        await nashEvents.hydrate(sessionID: sessionID)
         if sessionID == openSessionID {
             // Baseline the tool groups present at open as "history" for a chat carried
             // over from a previous run, so opening it doesn't retroactively AI-summarize
@@ -8393,9 +8653,9 @@ public final class AppStore: ConflictArbiter {
             // so its (live) groups summarize normally.
             historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
                 ? []
-                : Set(TranscriptProjection.summarizableUnits(events).map(\.signature))
+                : Set(openSummarizableUnits(events).map(\.signature))
             openSession = snapshot.session
-            openApprovals = snapshot.pendingApprovals
+            openApprovals = visibleApprovals(snapshot.pendingApprovals)
             // History is never AFM-summarized, so give its eligible families their final
             // heuristic line up front — otherwise the view's loading placeholder would spin
             // forever waiting on an AI line that's never generated.
@@ -8519,7 +8779,7 @@ public final class AppStore: ConflictArbiter {
                 let known = Set(openTranscript.map(\.seq))
                 let merged = openTranscript + snap.recentEvents.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
-                openApprovals = snap.pendingApprovals
+                openApprovals = visibleApprovals(snap.pendingApprovals)
                 // Seed the owner's already-computed Bash summary lines (mesh session sync) so a
                 // card collapsed on the owner reads the same here, not a spinning placeholder.
                 applyRemoteToolSummaries(snap.toolSummaries, for: sessionID)
@@ -8532,8 +8792,12 @@ public final class AppStore: ConflictArbiter {
                 let merged = openTranscript + batch.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
             case .approvalRequested(let req):
-                if !openApprovals.contains(where: { $0.id == req.id }) { openApprovals.append(req) }
+                if !answeredApprovalIDs.contains(req.id),
+                   !openApprovals.contains(where: { $0.id == req.id }) {
+                    openApprovals.append(req)
+                }
             case .approvalResolved(let res):
+                answeredApprovalIDs.remove(res.id)
                 openApprovals.removeAll { $0.id == res.id }
             case .toolSummaries(let lines):
                 // Live update as the owner (re)computes a line for this session.
@@ -8777,7 +9041,7 @@ public final class AppStore: ConflictArbiter {
     private func seedHistoricalToolGroupLines(_ events: [AgentEvent], root: String?) {
         guard summarizeToolCalls else { return }  // off → the view renders heuristics directly
         let scope = toolSummaryScope
-        for unit in TranscriptProjection.summarizableUnits(events)
+        for unit in openSummarizableUnits(events)
         where historicalToolGroupSignatures.contains(unit.signature) {
             for family in HeuristicSummary.families(unit.calls) where family.aiEligible(scope: scope) {
                 let line = HeuristicSummary.line(for: family, relativeTo: root)
@@ -8797,6 +9061,50 @@ public final class AppStore: ConflictArbiter {
         broadcastOpenToolSummaries()
     }
 
+    /// Incremental units source for the summary pass. Every entry point below re-derives the
+    /// open transcript's summarizable units — the throttled regen, its staleness guards after
+    /// each model call, the open-time history baseline — and the one-shot
+    /// `TranscriptProjection.summarizableUnits` refolds the whole stream each time: an
+    /// O(transcript) MainActor pass per invocation, 10–100ms+ on 30k-event sessions. This
+    /// projector seals the stable prefix's units once and refolds only the live tail; a session
+    /// switch or revert changes the stream identity (`firstSeq`/count), which it detects and
+    /// answers with a self-healing refold, so no explicit reset wiring is needed.
+    private let summaryUnitsProjection = IncrementalTranscriptProjection()
+
+    /// The summarizable units of `events` (the open transcript, or the freshly loaded events
+    /// about to become it) — identical to `TranscriptProjection.summarizableUnits(events)`,
+    /// computed incrementally.
+    private func openSummarizableUnits(_ events: [AgentEvent]) -> [TranscriptProjection.SummarizableUnit] {
+        summaryUnitsProjection.summarizableUnits(events: events)
+    }
+
+    /// Trailing-edge throttle for the mid-turn summary pass: run now if the last pass is
+    /// old enough, otherwise schedule exactly one trailing run for when the window expires.
+    /// The trailing run (not a plain drop) matters: the last structural change of a burst —
+    /// a block's final command settling, with only prose streaming afterward — must still
+    /// get summarized without waiting for turn end.
+    private var lastToolSummaryRegenAt: Date = .distantPast
+    private var toolSummaryRegenScheduled = false
+    private static let toolSummaryRegenMinInterval: TimeInterval = 0.4
+
+    private func requestToolGroupSummaryRegen() {
+        let elapsed = now().timeIntervalSince(lastToolSummaryRegenAt)
+        if elapsed >= Self.toolSummaryRegenMinInterval {
+            lastToolSummaryRegenAt = now()
+            regenerateToolGroupSummaries()
+        } else if !toolSummaryRegenScheduled {
+            toolSummaryRegenScheduled = true
+            let delay = Self.toolSummaryRegenMinInterval - elapsed
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self else { return }
+                self.toolSummaryRegenScheduled = false
+                self.lastToolSummaryRegenAt = self.now()
+                self.regenerateToolGroupSummaries()
+            }
+        }
+    }
+
     /// Summarize the open transcript's tool-call groups family-by-family. Bash blocks are
     /// summarized live (map each new command, re-merge the running gist list) so the
     /// collapsed line tracks the block as it grows; every other eligible family is merged
@@ -8811,7 +9119,7 @@ public final class AppStore: ConflictArbiter {
             }
             return
         }
-        let groups = TranscriptProjection.summarizableUnits(openTranscript)
+        let groups = openSummarizableUnits(openTranscript)
         let scope = toolSummaryScope
         let root = openSession?.worktreePath
 
@@ -8981,7 +9289,7 @@ public final class AppStore: ConflictArbiter {
         guard summarizeToolCalls else { return [] }
         let scope = toolSummaryScope
         var ids = Set<String>()
-        for group in TranscriptProjection.summarizableUnits(openTranscript)
+        for group in openSummarizableUnits(openTranscript)
         where !historicalToolGroupSignatures.contains(group.signature) {
             for family in HeuristicSummary.families(group.calls)
             where family.isBash && family.aiEligible(scope: scope) {
@@ -8997,7 +9305,7 @@ public final class AppStore: ConflictArbiter {
         guard summarizeToolCalls else { return [] }
         let scope = toolSummaryScope
         var sigs = Set<Int>()
-        for group in TranscriptProjection.summarizableUnits(openTranscript)
+        for group in openSummarizableUnits(openTranscript)
         where !historicalToolGroupSignatures.contains(group.signature) {
             for family in HeuristicSummary.families(group.calls)
             where !family.isBash && family.aiEligible(scope: scope) {
@@ -12579,8 +12887,8 @@ extension AppStore: SyncHostBridge {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
         // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
         if let hostID = openHostID {
+            markApprovalAnswered(id)
             await peerClient?.respondRemoteApproval(id, decision, on: hostID)
-            openApprovals.removeAll { $0.id == id }
             return
         }
         // Route by finding the controller whose pending set holds this approval. If none
@@ -12588,7 +12896,15 @@ extension AppStore: SyncHostBridge {
         for (_, controller) in controllers {
             let pending = await controller.snapshot.pendingApprovals
             if pending.contains(where: { $0.id == id }) {
-                try await controller.respondToApproval(id, decision, by: responder)
+                // Retire the card here too (the operator-assist popup answers through this
+                // entry): the request stays pending on the controller for the length of the
+                // resolution's round-trip back through the run stream.
+                markApprovalAnswered(id)
+                do { try await controller.respondToApproval(id, decision, by: responder) }
+                catch {
+                    await unmarkApprovalAnswered(id, controller)
+                    throw error
+                }
                 return
             }
         }

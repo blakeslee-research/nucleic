@@ -283,7 +283,7 @@ public struct RunFinished: Sendable, Codable, Equatable {
     public let durationMs: Int?
     /// The turn ended with a background watch (`nucleic_monitor`) still armed: the agent isn't
     /// done and isn't blocked on the user — it's waiting to be re-invoked when the watch fires.
-    /// Refines the settled `.awaitingInput` into a "Waiting…" disposition and suppresses the
+    /// Refines the settled `.awaitingInput` into a "Monitoring…" disposition and suppresses the
     /// turn-end notification (see `TurnDisposition.waitingBackground`). Defaults false; only the
     /// Claude backend — the only one with monitors — ever sets it true.
     public let waitingOnBackground: Bool

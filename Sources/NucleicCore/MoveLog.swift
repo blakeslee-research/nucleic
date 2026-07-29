@@ -15,11 +15,9 @@ public enum MoveDiagnostics {
     }
 
     /// `~/Library/Application Support/Nucleic/` — the same base the app store persists under
-    /// (see `NucleicApp.supportDirectory`), recomputed here so `NucleicCore` needn't be told.
-    public static var supportDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("Nucleic", isDirectory: true)
-    }
+    /// (see `NucleicApp.supportDirectory`), resolved through ``NucleicPaths`` so a relocated
+    /// host root (Windows `%APPDATA%\Nucleic<channel>`, `NUCLEIC_DATA_DIR`) takes the logs with it.
+    public static var supportDirectory: URL { NucleicPaths.logsDirectory }
 
     /// The rolling Smart Move log file, created lazily by `MoveLog` when logging is on.
     public static var logFileURL: URL {

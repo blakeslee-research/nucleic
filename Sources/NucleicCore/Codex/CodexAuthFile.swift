@@ -56,7 +56,7 @@ public enum CodexAuthFile {
         let current = try? String(contentsOfFile: to, encoding: .utf8)
         guard shouldReplace(candidate: source, current: current) else { return }
         guard (try? source.write(toFile: to, atomically: true, encoding: .utf8)) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: to)
+        try? SecretFile.restrictToOwner(path: to, isDirectory: false)
     }
 
     /// Whether `candidate` should replace `current`. The I/O-free core of the newest-wins rule

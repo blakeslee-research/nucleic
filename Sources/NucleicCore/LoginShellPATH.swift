@@ -23,7 +23,26 @@ import Foundation
 /// curated safety-net of well-known install dirs) at the single host-spawn chokepoint
 /// (``ChildProcess``), so the augmentation is independent of how `ProcessInfo`'s environment is
 /// cached and covers every host backend and probe uniformly.
+///
+/// **On Windows** the premise is different and the mechanics change with it (docs/WINDOWS_PORT.md
+/// §4.3). A Windows GUI app inherits the *full* user + machine environment from Explorer, so there
+/// is no minimal-PATH bug to fix and no login shell to probe. What survives is the narrower
+/// problem this type also solves: an installer that appends to `Path` writes the **registry**, and
+/// already-running processes keep their stale copy until relaunch — so a `git` installed after
+/// `nucleic-hostd` started would be invisible. The Windows leg therefore reads
+/// `HKCU\Environment` / `HKLM\…\Session Manager\Environment` instead of running a shell, and the
+/// PATH list separator is `;`, not `:` (splitting a Windows PATH on `:` would shred every
+/// `C:\…` entry into `C` plus a path).
 enum LoginShellPATH {
+    /// The platform's PATH list separator.
+    static let separator: Character = {
+        #if os(Windows)
+        return ";"
+        #else
+        return ":"
+        #endif
+    }()
+
     /// Result of running the login shell: its exit status and captured stdout.
     typealias ShellResult = (status: Int32, stdout: String)
     /// Injectable shell runner (real one by default; tests substitute a stub).
@@ -61,7 +80,8 @@ enum LoginShellPATH {
         var ordered: [String] = []
         func add(_ raw: String?) {
             guard let raw else { return }
-            for entry in raw.split(separator: ":", omittingEmptySubsequences: true).map(String.init)
+            for entry in raw.split(separator: separator, omittingEmptySubsequences: true)
+                .map(String.init)
             where !ordered.contains(entry) {
                 ordered.append(entry)
             }
@@ -69,7 +89,7 @@ enum LoginShellPATH {
         add(loginPATH)
         add(currentPATH)
         for dir in wellKnownDirs(home: home) where !ordered.contains(dir) { ordered.append(dir) }
-        return ordered.joined(separator: ":")
+        return ordered.joined(separator: String(separator))
     }
 
     /// Directories where the agent CLIs commonly install, appended so a resolution miss (an exotic
@@ -77,7 +97,23 @@ enum LoginShellPATH {
     /// native installer's location — exactly the `claude` that goes missing in the GUI-launch bug.
     /// Nonexistent entries on PATH are harmless, so this list need not be filtered against the disk.
     static func wellKnownDirs(home: String) -> [String] {
-        [
+        #if os(Windows)
+        // Windows equivalents: no Homebrew, and the agent CLIs themselves live in the WSL
+        // container (D2), so this list only has to cover the *host* tools a session shells out
+        // to — git, gh, node-based helpers — for the case where the registry read missed.
+        let env = ProcessInfo.processInfo.environment
+        let appData = env["APPDATA"] ?? "\(home)\\AppData\\Roaming"
+        let localAppData = env["LOCALAPPDATA"] ?? "\(home)\\AppData\\Local"
+        let programFiles = env["ProgramFiles"] ?? "C:\\Program Files"
+        return [
+            "\(appData)\\npm",                        // npm global prefix
+            "\(localAppData)\\Microsoft\\WindowsApps", // Store/winget shims
+            "\(home)\\.local\\bin",                   // pipx / user installs
+            "\(programFiles)\\Git\\cmd",              // Git for Windows
+            "\(programFiles)\\GitHub CLI",            // gh
+        ]
+        #else
+        return [
             "\(home)/.claude/local",    // Claude Code native installer
             "/opt/homebrew/bin",        // Homebrew (Apple silicon)
             "/usr/local/bin",           // Homebrew (Intel) / common installs
@@ -85,6 +121,7 @@ enum LoginShellPATH {
             "\(home)/.npm-global/bin",  // npm global prefix
             "\(home)/bin",
         ]
+        #endif
     }
 
     // MARK: - Resolution
@@ -96,6 +133,13 @@ enum LoginShellPATH {
         shell: String? = ProcessInfo.processInfo.environment["SHELL"],
         runner: ShellRunner = Self.runLoginShell
     ) -> String? {
+        #if os(Windows)
+        // No shell probe (see the type doc): the authoritative PATH is the registry's, which is
+        // what a freshly launched process would have inherited.
+        _ = shell
+        _ = runner
+        return WindowsEnvironment.registryPATH()
+        #else
         let shellPath = (shell?.isEmpty == false ? shell! : "/bin/zsh")
         // `-l` sources login files (`~/.zprofile`/`~/.bash_profile`); `-i` sources interactive ones
         // (`~/.zshrc`/`~/.bashrc`) — the Claude native installer and many users add PATH in the
@@ -106,6 +150,7 @@ enum LoginShellPATH {
             return nil
         }
         return extractPATH(from: result.stdout)
+        #endif
     }
 
     /// Pull the PATH value from between the sentinels in shell stdout (tolerating any rc noise that

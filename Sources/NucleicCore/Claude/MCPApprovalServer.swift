@@ -2,7 +2,10 @@ import Foundation
 
 // Network.framework carries the TCP listener on Darwin; on Linux the TCP path is a BSD-socket
 // mirror of the AF_UNIX path below (CLOUD_RUNTIME §3.1's approval-server seam) — same accept
-// source, same `ByteConn` pipeline, so the HTTP/JSON-RPC dispatch is byte-identical.
+// source, same `ByteConn` pipeline, so the HTTP/JSON-RPC dispatch is byte-identical. On
+// Windows the TCP path rides SwiftNIO instead (docs/WINDOWS_PORT.md §4.3 — Winsock SOCKETs
+// aren't POSIX fds, so the BSD mirror can't serve there), and the AF_UNIX transport doesn't
+// exist at all: the control plane is gateway TCP end-to-end (§5).
 #if canImport(Network)
 import Network
 #endif
@@ -11,13 +14,21 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+#if os(Windows)
+import NIOCore
+import NIOPosix
+#endif
 
 // The libc socket surface differs in spelling across platforms; alias the few call sites the
 // server needs so both bind paths read the same. `bind`/`close` are qualified through helpers
 // because actor methods (`bind(host:)`) and connection methods (`close()`) shadow them.
 // Three C libraries: Darwin (Apple), Glibc (Linux distro builds), Musl (the static-linux SDK —
-// the runner image's fully-static amd64 build).
-#if canImport(Darwin)
+// the runner image's fully-static amd64 build). Windows has none of them and needs none: every
+// caller of these helpers is a BSD-socket or AF_UNIX path that `#if !os(Windows)` already
+// excludes there, so the whole ladder is skipped rather than falling into the Glibc arm.
+#if os(Windows)
+// (no POSIX socket helpers — the Windows transport is NIO, see `performNIOBind`)
+#elseif canImport(Darwin)
 private let sockStreamType: Int32 = SOCK_STREAM
 private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
     Darwin.bind(fd, addr, len)
@@ -633,6 +644,16 @@ public actor MCPApprovalServer {
             case exec(
                 argv: [String], cwd: String, exitCode: Int, durationMs: Int?,
                 pipeline: NashPipelineSlot?)
+            /// A command nash has been running for a while that has **not returned** (docs/NASH.md
+            /// §5.1). Purely an "it is still in flight" announcement: there is no exit code or
+            /// duration yet, and the matching ``exec`` arrives when the command finally returns,
+            /// carrying the same ``ShellReportCall/execToken``. Only commands that outlive nash's
+            /// announce threshold are reported this way — a fast command is reported once, on exit.
+            ///
+            /// `elapsedMs` is how long it had already been running when nash announced it, which is
+            /// what lets a row show elapsed time from when the command *started* rather than from
+            /// when the host heard about it.
+            case execStart(argv: [String], cwd: String, elapsedMs: Int, pipeline: NashPipelineSlot?)
             /// A successful `cd`.
             case cd(from: String, to: String)
             /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
@@ -674,19 +695,27 @@ public actor MCPApprovalServer {
         /// The emitting nash process (`shellId` on the batch envelope). Scopes that process's
         /// pipeline counter, which restarts at 1 in every shell — see ``NashPipelineKey``.
         public let shellID: String?
+        /// nash's gate token for this command, carried by the ``Kind/execStart`` that announced it
+        /// as still running and by the ``Kind/exec`` that later reports how it ended. Together with
+        /// ``shellID`` it identifies one command run, which is what lets the in-flight row become
+        /// the finished row instead of the two appearing as separate commands. Nil for every other
+        /// kind, and for a batch from a nash that predates the announcement.
+        public let execToken: Int?
         public init(
             kind: Kind, sessionID: String?, environment: NashEnvironment? = nil,
-            shellID: String? = nil
+            shellID: String? = nil, execToken: Int? = nil
         ) {
             self.kind = kind
             self.sessionID = sessionID
             self.environment = environment
             self.shellID = shellID
+            self.execToken = execToken
         }
 
         public func attributed(to environment: NashEnvironment) -> ShellReportCall {
             ShellReportCall(
-                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID,
+                execToken: execToken)
         }
     }
 
@@ -866,6 +895,10 @@ public actor MCPApprovalServer {
 
     #if canImport(Network)
     private var listener: NWListener?
+    #elseif os(Windows)
+    /// The live NIO server channel (the Windows mirror of `listener` — docs/WINDOWS_PORT.md
+    /// §4.3). Bound only to the WSL-facing interface, never 0.0.0.0 (§5).
+    private var nioServerChannel: Channel?
     #else
     /// The listening TCP socket fd + its accept source (the Linux BSD-socket mirror of
     /// `listener`; same shape as the AF_UNIX pair below).
@@ -945,7 +978,9 @@ public actor MCPApprovalServer {
     /// The bound unix-socket path when started via ``start(unixSocketPath:)`` (nil for a TCP
     /// bind). Recorded so ``stop()`` can unlink the socket file it created.
     public private(set) var boundUnixSocketPath: String?
+    #if !os(Windows)
     /// The listening AF_UNIX socket fd + its accept source, for the unix-socket transport.
+    /// (No unix-socket transport on Windows — the control plane is gateway TCP, §5.)
     private var unixListenFD: Int32?
     private var unixAcceptSource: DispatchSourceRead?
     /// `(dev, ino)` of the bound unix socket node, captured at bind time. Compared against the live
@@ -953,6 +988,7 @@ public actor MCPApprovalServer {
     /// reaper, a container teardown) or replaced by a different inode — the desync that used to
     /// permanently brick a shared control server. Nil when no unix socket is bound.
     private var boundUnixSocketInode: (dev: dev_t, ino: ino_t)?
+    #endif
 
     /// `sseKeepaliveInterval` defaults to the production cadence; a test passes a short value to see
     /// several keepalive frames within its window (see ``sseKeepaliveInterval``).
@@ -986,6 +1022,20 @@ public actor MCPApprovalServer {
         tcpStartTask = task
         defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
         return try await task.value
+        #elseif os(Windows)
+        // Windows (docs/WINDOWS_PORT.md §4.3): same self-heal contract over a NIO listener.
+        // A set channel is live only while `isActive`; a channel that died post-bind (network
+        // stack reset) rebinds here instead of publishing its stale port.
+        if let existing = nioServerChannel {
+            let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
+            if existing.isActive, port != 0, servesHost { return port }
+            invalidateNIOListener(existing)  // dead or too-narrow bind — rebind below
+        }
+        if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
+        let task = Task { [self] in try await performNIOBind(host: host) }
+        tcpStartTask = task
+        defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
+        return try await task.value
         #else
         // Linux (runner): same self-heal contract over a BSD listener — the fd is only ever
         // closed by stop()/teardownTCPListener(), so a set fd is live; rebind when the cached
@@ -1016,6 +1066,50 @@ public actor MCPApprovalServer {
         port = 0
         boundTCPHost = nil
         dead.cancel()
+    }
+    #elseif os(Windows)
+    /// Windows counterpart of `invalidateTCPListener`: close the dead/too-narrow NIO server
+    /// channel and clear the cached bind so the next ``start(host:)`` rebinds. Identity-checked
+    /// like the Darwin path so a replaced listener can't clobber its successor.
+    private func invalidateNIOListener(_ dead: Channel) {
+        guard nioServerChannel === dead else { return }
+        nioServerChannel = nil
+        port = 0
+        boundTCPHost = nil
+        dead.close(promise: nil)
+    }
+
+    /// One shared event-loop group for the approval servers' listeners + connections; sized
+    /// small — the control plane is a handful of long-lived connections per container.
+    private static let nioGroup = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+
+    /// NIO TCP bind (the Windows mirror of `bind(host:)`/`performTCPBind(host:)`): every
+    /// accepted child channel becomes an ``NIOByteConn`` driving the same transport-agnostic
+    /// `adopt` → `serve` HTTP/JSON-RPC pipeline. Publishes `nioServerChannel`/`port`/
+    /// `boundTCPHost` only after the bind resolves, so no caller observes a half-bound state.
+    private func performNIOBind(host: String) async throws -> UInt16 {
+        let bootstrap = ServerBootstrap(group: Self.nioGroup)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel in
+                let conn = NIOByteConn(channel: channel)
+                return channel.pipeline.addHandler(NIOByteConnHandler(conn: conn)).map {
+                    [weak self] in
+                    guard let self else {
+                        channel.close(promise: nil)
+                        return
+                    }
+                    Task { await self.adopt(conn) }
+                }
+            }
+        let channel = try await bootstrap.bind(host: host, port: 0).get()
+        guard let boundPort = channel.localAddress?.port, boundPort > 0 else {
+            channel.close(promise: nil)
+            throw UnixSocketError("NIO bind(\(host):0) resolved with no local port")
+        }
+        nioServerChannel = channel
+        port = UInt16(boundPort)
+        boundTCPHost = host
+        return UInt16(boundPort)
     }
     #else
     /// Linux counterpart of `invalidateTCPListener`: cancel the accept source (its cancel handler
@@ -1111,6 +1205,11 @@ public actor MCPApprovalServer {
     /// crash) is removed first, since `bind` fails if the path already exists. Returns the bound path.
     @discardableResult
     public func start(unixSocketPath path: String) async throws -> String {
+        #if os(Windows)
+        // No vsock-relayed unix socket on Windows — the control plane is gateway TCP
+        // (docs/WINDOWS_PORT.md §5); backends take the `start(host:)` path there.
+        throw UnixSocketError("the unix-socket control transport does not exist on Windows")
+        #else
         // Self-heal (the core fix). A control container's approval server is long-lived and shared by
         // every session in the box, reached through this ONE socket; a single desync used to brick the
         // whole container — every new session's `claude` failing MCP init ("Available MCP tools: none")
@@ -1129,8 +1228,10 @@ public actor MCPApprovalServer {
         }
         try performUnixBind(path: path)
         return path
+        #endif
     }
 
+    #if !os(Windows)
     /// Bind + listen a fresh AF_UNIX socket at `path` and wire its accept source, publishing
     /// `unixListenFD` / `unixAcceptSource` / `boundUnixSocketPath` / `boundUnixSocketInode`. The
     /// single bind site for both the first `start(unixSocketPath:)` and every self-heal rebind, so
@@ -1217,6 +1318,12 @@ public actor MCPApprovalServer {
     public func isUnixSocketListening(atPath path: String) -> Bool {
         boundUnixSocketPath == path && unixListenerIsHealthy(path: path)
     }
+    #else
+    /// Windows: no unix-socket transport exists, so nothing is ever listening at a path.
+    public func isUnixSocketListening(atPath path: String) -> Bool { false }
+    #endif
+
+    #if !os(Windows)
 
     /// Whether the current unix listener is still usable for `path`: we hold the listening fd AND the
     /// file at `path` is still the very socket node we bound (not unlinked, not replaced). The fd
@@ -1248,6 +1355,7 @@ public actor MCPApprovalServer {
         guard stat(path, &st) == 0 else { return nil }
         return (st.st_dev, st.st_ino)
     }
+    #endif
 
     #if canImport(Network)
     /// Bind a TCP listener and resume once it is `.ready` (or throw on failure). The connection-
@@ -1326,16 +1434,21 @@ public actor MCPApprovalServer {
         #if canImport(Network)
         listener?.cancel()
         listener = nil
+        #elseif os(Windows)
+        nioServerChannel?.close(promise: nil)
+        nioServerChannel = nil
         #else
         tcpAcceptSource?.cancel()  // its cancel handler closes the listening fd
         tcpAcceptSource = nil
         tcpListenFD = nil
         #endif
         boundTCPHost = nil
+        #if !os(Windows)
         unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
         unixAcceptSource = nil
         unixListenFD = nil
         boundUnixSocketInode = nil
+        #endif
         if let path = boundUnixSocketPath {
             try? FileManager.default.removeItem(atPath: path)
             boundUnixSocketPath = nil
@@ -2758,9 +2871,13 @@ public actor MCPApprovalServer {
                                 + "`fflush()`; never `| head`); prefer `ws` over "
                                 + "`command: 'websocat …'` when a WebSocket feed exists. Pass "
                                 + "`persistent: true` for a session-length watch, or `timeout_ms` to "
-                                + "auto-stop a bounded one (default 300000, max 3600000). The watch "
-                                + "runs outside your turn and survives until the source ends, the "
-                                + "timeout lapses, or the session ends. Returns an armed "
+                                + "auto-stop a bounded one (default 300000, max 3600000). "
+                                + "`timeout_ms` is the EARLIEST the watch may auto-stop, not a hard "
+                                + "kill: past it, the watch is reaped only once the source also goes "
+                                + "idle (no output and near-zero CPU/disk I/O), so a build that "
+                                + "simply takes longer than the timeout keeps running to completion. "
+                                + "The watch runs outside your turn and survives until the source "
+                                + "ends, it is reaped as idle, or the session ends. Returns an armed "
                                 + "confirmation with a monitor id."),
                         "inputSchema": .object([
                             "type": .string("object"),
@@ -2799,8 +2916,10 @@ public actor MCPApprovalServer {
                                 "timeout_ms": .object([
                                     "type": .string("integer"),
                                     "description": .string(
-                                        "Auto-stop after this many ms (default 300000, max "
-                                            + "3600000). Ignored when persistent."),
+                                        "Earliest auto-stop, in ms (default 300000, max 3600000). "
+                                            + "After this the watch stops only once the source is "
+                                            + "also idle; work still in progress is never cut off. "
+                                            + "Ignored when persistent."),
                                 ]),
                                 "persistent": .object([
                                     "type": .string("boolean"),
@@ -3292,6 +3411,22 @@ public actor MCPApprovalServer {
         min(max(raw ?? 0, 0), maxPipelineStages)
     }
 
+    /// The pipeline slot on an `exec` / `exec-start` event, or nil when the command didn't run as
+    /// a stage of one — absent for a standalone command, which is the overwhelming majority, so a
+    /// missing object means "not in a pipeline", not a malformed event.
+    ///
+    /// A stage index must fall inside its own pipeline. These bound loops and arithmetic in the
+    /// viewer, so a nonsensical slot is dropped here rather than trusted downstream — a negative
+    /// `len` reached a SwiftUI range and trapped. Dropping the slot costs only the stage's
+    /// pipeline attribution.
+    static func pipelineSlot(_ slot: JSONValue?) -> NashPipelineSlot? {
+        guard let slot, let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
+            let length = slot["len"]?.intValue,
+            length > 0, length <= maxPipelineStages, index >= 0, index < length
+        else { return nil }
+        return NashPipelineSlot(id: id, index: index, length: length)
+    }
+
     /// Decode a nash `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
     /// entry, skipping any event whose `kind` is unknown or whose required fields are absent.
     static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
@@ -3306,25 +3441,24 @@ public actor MCPApprovalServer {
             let kind: ShellReportCall.Kind
             switch event["kind"]?.stringValue {
             case "exec":
-                // `pipeline` is absent for a standalone command — the overwhelming majority — so a
-                // missing object means "not in a pipeline", not a malformed event.
-                let pipeline = event["pipeline"].flatMap { slot -> NashPipelineSlot? in
-                    guard let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
-                        let length = slot["len"]?.intValue,
-                        // A stage index must fall inside its own pipeline. These bound loops and
-                        // arithmetic in the viewer, so a nonsensical slot is dropped here rather
-                        // than trusted downstream — a negative `len` reached a SwiftUI range and
-                        // trapped. Dropping the slot costs only the stage's pipeline attribution.
-                        length > 0, length <= maxPipelineStages, index >= 0, index < length
-                    else { return nil }
-                    return NashPipelineSlot(id: id, index: index, length: length)
-                }
                 kind = .exec(
                     argv: (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue },
                     cwd: event["cwd"]?.stringValue ?? "",
                     exitCode: event["exitCode"]?.intValue ?? 0,
                     durationMs: event["durationMs"]?.intValue,
-                    pipeline: pipeline)
+                    pipeline: pipelineSlot(event["pipeline"]))
+            case "exec-start":
+                // The in-flight half of an exec (docs/NASH.md §5.1). A command with no argv says
+                // nothing a viewer could render as a running row, and the `exec` that follows will
+                // report it anyway, so drop it rather than spin an empty row.
+                let argv = (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                guard !argv.isEmpty else { return nil }
+                kind = .execStart(
+                    argv: argv, cwd: event["cwd"]?.stringValue ?? "",
+                    // Back-dates the row's clock, so it is clamped to a day: a garbage value would
+                    // otherwise stamp a live command with a timestamp from an arbitrary past.
+                    elapsedMs: min(max(event["elapsedMs"]?.intValue ?? 0, 0), 86_400_000),
+                    pipeline: pipelineSlot(event["pipeline"]))
             case "cd":
                 kind = .cd(
                     from: event["from"]?.stringValue ?? "",
@@ -3381,7 +3515,8 @@ public actor MCPApprovalServer {
                 return nil
             }
             return ShellReportCall(
-                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID)
+                kind: kind, sessionID: sessionID, environment: environment, shellID: shellID,
+                execToken: event["token"]?.intValue)
         }
     }
 
@@ -3749,6 +3884,7 @@ private final class NWByteConn: ByteConn, @unchecked Sendable {
 /// a global-queue thread forever on — and stealing bytes from — an unrelated stream. Those zombie
 /// threads/reads accumulated until every container session's stdio stalled at once (the "produced
 /// no output within 60s / stdio transport stalled" lockup).
+#if !os(Windows)
 private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
@@ -3845,8 +3981,119 @@ private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
         shutdown(fd, Int32(SHUT_RDWR))  // Glibc spells the constant as Int; Int32 on both platforms
     }
 }
+#endif
 
-/// Failure binding/listening the control-plane unix socket.
+#if os(Windows)
+/// ``ByteConn`` over an accepted NIO child channel (the Windows TCP transport —
+/// docs/WINDOWS_PORT.md §4.3). ``NIOByteConnHandler`` feeds inbound bytes from the event
+/// loop; `receive` drains the buffer or parks exactly one waiter; channel-inactive is EOF.
+/// The serve loop issues one receive at a time, so a single waiter slot suffices.
+private final class NIOByteConn: ByteConn, @unchecked Sendable {
+    private let channel: Channel
+    private let lock = NSLock()
+    private var buffered = Data()
+    private var eof = false
+    private var pendingError: Error?
+    private var waiter: CheckedContinuation<Data?, Error>?
+
+    init(channel: Channel) {
+        self.channel = channel
+    }
+
+    func receive(maxLength: Int) async throws -> Data? {
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if !buffered.isEmpty {
+                let chunk = Data(buffered.prefix(maxLength))
+                buffered.removeFirst(chunk.count)
+                lock.unlock()
+                cont.resume(returning: chunk)
+            } else if let error = pendingError {
+                pendingError = nil
+                lock.unlock()
+                cont.resume(throwing: error)
+            } else if eof {
+                lock.unlock()
+                cont.resume(returning: nil)
+            } else {
+                waiter = cont
+                lock.unlock()
+            }
+        }
+    }
+
+    func send(_ data: Data) async throws {
+        var buffer = channel.allocator.buffer(capacity: data.count)
+        buffer.writeBytes(data)
+        try await channel.writeAndFlush(buffer).get()
+    }
+
+    func close() {
+        channel.close(promise: nil)
+    }
+
+    // Fed by the handler on the channel's event loop.
+
+    func push(_ data: Data) {
+        lock.lock()
+        if let cont = waiter {
+            waiter = nil
+            lock.unlock()
+            cont.resume(returning: data)
+            return
+        }
+        buffered.append(data)
+        lock.unlock()
+    }
+
+    func pushEOF() {
+        lock.lock()
+        eof = true
+        let cont = waiter
+        waiter = nil
+        lock.unlock()
+        cont?.resume(returning: nil)
+    }
+
+    func pushError(_ error: Error) {
+        lock.lock()
+        let cont = waiter
+        waiter = nil
+        if cont == nil { pendingError = error }
+        lock.unlock()
+        cont?.resume(throwing: error)
+    }
+}
+
+/// Pipeline handler pairing one accepted channel with its ``NIOByteConn``.
+private final class NIOByteConnHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = ByteBuffer
+    private let conn: NIOByteConn
+
+    init(conn: NIOByteConn) {
+        self.conn = conn
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        var buffer = unwrapInboundIn(data)
+        if let bytes = buffer.readBytes(length: buffer.readableBytes) {
+            conn.push(Data(bytes))
+        }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        conn.pushEOF()
+        context.fireChannelInactive()
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        conn.pushError(error)
+        context.close(promise: nil)
+    }
+}
+#endif
+
+/// Failure binding/listening the control-plane socket (unix on Darwin/Linux, NIO TCP on Windows).
 private struct UnixSocketError: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }

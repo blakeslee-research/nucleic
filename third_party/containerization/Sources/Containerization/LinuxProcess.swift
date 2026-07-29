@@ -270,11 +270,33 @@ extension LinuxProcess {
     func startStdinRelay(handle: FileHandle) {
         guard let stdin = self.ioSetup.stdin else { return }
 
+        // [Nucleic vendored patch] The stdin fd is BLOCKING (only the read fds get
+        // O_NONBLOCK), and `FileHandle.write` parks its thread for as long as the guest
+        // isn't reading once the vsock buffer fills — with a large prompt line that can be
+        // forever, and the old direct call parked a *width-limited Swift cooperative-pool
+        // thread*, non-cancellably. A few wedged sessions starved the entire concurrency
+        // runtime: every exec's decode loop, first-output watchdogs, all of it — an
+        // app-wide stall. Offload each write to a per-process GCD queue so the pool thread
+        // suspends instead; a wedged write now costs one expendable GCD thread, and
+        // process deletion closing the fd still unwedges it.
+        let writeQueue = DispatchQueue(label: "com.nucleic.stdin-relay")
+        // The handle is used from one queue at a time (writes are serialized on writeQueue;
+        // the close paths run after the relay ends or via _closeStdin's own lock).
+        nonisolated(unsafe) let handle = handle
         self.state.withLock {
             $0.stdinRelay = Task {
                 for await data in stdin.reader.stream() {
                     do {
-                        try handle.write(contentsOf: data)
+                        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                            writeQueue.async {
+                                do {
+                                    try handle.write(contentsOf: data)
+                                    c.resume()
+                                } catch {
+                                    c.resume(throwing: error)
+                                }
+                            }
+                        }
                     } catch {
                         self.logger?.error("failed to write to stdin: \(error)")
                         break

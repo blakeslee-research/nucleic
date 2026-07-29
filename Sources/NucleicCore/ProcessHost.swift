@@ -229,6 +229,12 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
     private let stdinHandle: FileHandle?
     private let stdinLock = NSLock()
     private var stdinClosed = false
+    #if os(Windows)
+    /// The child's Job Object — assigned right after launch, released when this handle dies
+    /// (which kills any survivor). Nil only if the job couldn't be created, in which case
+    /// termination degrades to the single-pid path POSIX uses.
+    private var job: WindowsJobObject?
+    #endif
 
     let stdoutLines: AsyncThrowingStream<Data, Error>
     let stderrLines: AsyncThrowingStream<Data, Error>
@@ -245,6 +251,24 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 
     init(spec: ProcessSpec) throws {
         let process = Process()
+        #if os(Windows)
+        // No `/usr/bin/env` to lean on, and `Process` does not PATH-search: a bare name would be
+        // resolved against the cwd and fail. Do the lookup ourselves over PATH × PATHEXT (below),
+        // against the SAME widened PATH the child will receive — otherwise a `git` that only the
+        // augmented PATH can see would be declared missing here.
+        let isPath = spec.executable.contains("/") || spec.executable.contains("\\")
+        if isPath {
+            process.executableURL = URL(fileURLWithPath: spec.executable)
+        } else {
+            let searchPath = LoginShellPATH.augment(
+                ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new })["PATH"]
+            guard let resolved = windowsResolveExecutable(spec.executable, path: searchPath) else {
+                throw BackendError.spawnFailed("\(spec.executable): not found on PATH")
+            }
+            process.executableURL = URL(fileURLWithPath: resolved)
+        }
+        process.arguments = spec.args
+        #else
         if spec.executable.contains("/") {
             process.executableURL = URL(fileURLWithPath: spec.executable)
             process.arguments = spec.args
@@ -253,6 +277,7 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = [spec.executable] + spec.args
         }
+        #endif
         process.currentDirectoryURL = URL(fileURLWithPath: spec.cwd)
         // Widen PATH to the user's login-shell PATH (+ well-known install dirs) before spawning.
         // A GUI-launched app inherits launchd's minimal PATH, which omits where `claude`/`codex`/
@@ -304,6 +329,13 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
             throw BackendError.spawnFailed("\(spec.executable): \(error.localizedDescription)")
         }
         self.process = process
+        #if os(Windows)
+        // Bind the child (and everything it goes on to spawn) to a Job Object, so SIGKILL can
+        // reap the whole tree and so nothing survives this handle being released — the Windows
+        // stand-in for the POSIX process-group semantics the shared code assumes. See
+        // `Windows/ProcessTree.swift`.
+        job = WindowsJobObject(attaching: process.processIdentifier)
+        #endif
     }
 
     private static func lineStream(
@@ -352,6 +384,14 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
     func sendSignal(_ sig: Int32) {
         let pid = process.processIdentifier
         guard pid > 0 else { return }
+        #if os(Windows)
+        // A tree-wide kill is the whole point of the job; fall through to the single-pid
+        // `TerminateProcess` only when there is no job.
+        if sig == SIGKILL, let job {
+            job.terminate()
+            return
+        }
+        #endif
         kill(pid, sig)
     }
 
@@ -480,6 +520,9 @@ private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] {
     }
     return table
 }
+#elseif os(Windows)
+/// (pid, ppid) for every process, from a Toolhelp snapshot — see `Windows/ProcessTree.swift`.
+private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] { windowsProcessTable() }
 #else
 private func hostProcessTable() -> [(pid: pid_t, ppid: pid_t)] { [] }
 #endif
@@ -529,6 +572,9 @@ private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 {
     let hz = UInt64(max(sysconf(Int32(_SC_CLK_TCK)), 1))
     return (utime &+ stime) &* 1_000_000_000 / hz
 }
+#elseif os(Windows)
+/// One process's cumulative user+kernel CPU nanoseconds via `GetProcessTimes`.
+private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 { windowsProcessCPUNanos(pid) }
 #else
 private func hostProcessCPUNanos(_ pid: pid_t) -> UInt64 { 0 }
 #endif
@@ -573,6 +619,9 @@ private func hostProcessIOBytes(_ pid: pid_t) -> UInt64 {
     }
     return total
 }
+#elseif os(Windows)
+/// One process's cumulative I/O bytes via `GetProcessIoCounters`.
+private func hostProcessIOBytes(_ pid: pid_t) -> UInt64 { windowsProcessIOBytes(pid) }
 #else
 private func hostProcessIOBytes(_ pid: pid_t) -> UInt64 { 0 }
 #endif

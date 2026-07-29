@@ -313,7 +313,7 @@ public enum TurnDisposition: String, Sendable, Codable {
     case completed
     /// The turn ended with a background watch (`nucleic_monitor`) still armed — the agent is
     /// waiting to be re-invoked when it fires, not done and not blocked on the user. Neither
-    /// "Done" nor "needs you": the sidebar reads "Waiting…", it doesn't pull the eye, and the
+    /// "Done" nor "needs you": the sidebar reads "Monitoring…", it doesn't pull the eye, and the
     /// turn-end notification is suppressed (each monitor tick would otherwise re-alert).
     case waitingBackground
 }

@@ -1640,7 +1640,7 @@ extension SessionStatus {
     func label(disposition: TurnDisposition?) -> String {
         if self == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`), not on you.
-        if self == .awaitingInput, disposition == .waitingBackground { return "Waiting…" }
+        if self == .awaitingInput, disposition == .waitingBackground { return "Monitoring…" }
         return displayName
     }
 }

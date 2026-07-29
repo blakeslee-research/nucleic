@@ -1,9 +1,5 @@
 import Foundation
 
-#if canImport(Security)
-import Security
-#endif
-
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)
 import os
@@ -169,43 +165,22 @@ public enum GitHubCredentialStore {
     public static func saveManagedPrivateKey(_ value: String) { write(managedKeyAccount, value) }
     public static func deleteManagedPrivateKey() { delete(managedKeyAccount) }
 
-    // MARK: Keychain primitives (0600-file secret store on Linux)
-
-    #if canImport(Security)
-    private static func identity(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
-    }
+    // MARK: Secret-store primitives (Keychain on macOS, 0600 files on Linux — `SecretStores`)
 
     private static func readString(_ account: String) -> String? {
-        guard let data = KeychainOwnedAccess.copyData(identity(account)) else { return nil }
+        guard let data = SecretStores.default.get(service: nil, account: account) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
     private static func write(_ account: String, _ value: String) {
         // Silent read-back for Nucleic (which reads the managed Git key host-side when it provisions
         // a (control) container), gated against every other process. See `KeychainOwnedAccess`.
-        var add = identity(account)
-        add[kSecValueData as String] = Data(value.utf8)
-        KeychainOwnedAccess.set(add, label: "Nucleic Git credential")
+        SecretStores.default.set(service: nil, account: account, data: Data(value.utf8))
     }
 
     private static func delete(_ account: String) {
-        KeychainOwnedAccess.remove(identity(account))
+        SecretStores.default.remove(service: nil, account: account)
     }
-    #else
-    private static func readString(_ account: String) -> String? {
-        guard let data = LinuxSecretStore.read(account: account) else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    private static func write(_ account: String, _ value: String) {
-        LinuxSecretStore.write(account: account, data: Data(value.utf8))
-    }
-
-    private static func delete(_ account: String) {
-        LinuxSecretStore.remove(account: account)
-    }
-    #endif
 }
 
 /// A Nucleic-owned SSH key (`.managed` mode): Nucleic mints an ed25519 keypair with `ssh-keygen`,
@@ -236,9 +211,7 @@ public enum ManagedSSHKey {
         let fm = FileManager.default
         let dir = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("nucleic-keygen-\(UUID().uuidString)")
-        try fm.createDirectory(
-            atPath: dir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
+        try SecretFile.createDirectory(at: URL(fileURLWithPath: dir, isDirectory: true))
         defer { try? fm.removeItem(atPath: dir) }
         let keyPath = (dir as NSString).appendingPathComponent("id_ed25519")
 
@@ -748,9 +721,7 @@ public enum GitHubCredentialProvisioner {
         guard config.isActive else { return ([:], {}) }
         let dir = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("nucleic-githost-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(
-            atPath: dir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
+        try? SecretFile.createDirectory(at: URL(fileURLWithPath: dir, isDirectory: true))
         // On the host the secret dir *is* the path the env references (no bind-mount remap), so the
         // host home and the "container" home are the same directory. `provision` already makes the
         // ssh command hermetic — `-F /dev/null` (no user config) or `-F <that file>` (user config) —
@@ -788,9 +759,7 @@ public enum GitHubCredentialProvisioner {
 
         let dir = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("nucleic-gitsign-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(
-            atPath: dir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
+        try? SecretFile.createDirectory(at: URL(fileURLWithPath: dir, isDirectory: true))
         let keyPath = (dir as NSString).appendingPathComponent(sshKeyFile)
         // ssh-keygen signs with the private key at `user.signingkey`; OpenSSH needs it 0600.
         writeSecret(key.hasSuffix("\n") ? key : key + "\n", to: keyPath)
@@ -895,11 +864,8 @@ public enum GitHubCredentialProvisioner {
     /// Write `contents` to `path` with 0600 permissions, enforcing the mode even if the file
     /// already existed (a prior turn's copy). Best-effort, matching the credential-export path.
     private static func writeSecret(_ contents: String, to path: String) {
-        let fm = FileManager.default
-        fm.createFile(
-            atPath: path, contents: Data(contents.utf8),
-            attributes: [.posixPermissions: 0o600])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        FileManager.default.createFile(atPath: path, contents: Data(contents.utf8))
+        try? SecretFile.restrictToOwner(path: path, isDirectory: false)
     }
 
     /// Like `writeSecret` but 0700 — the file is meant to be executed (the askpass helper).

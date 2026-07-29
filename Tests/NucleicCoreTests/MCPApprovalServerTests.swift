@@ -1488,6 +1488,47 @@ import Testing
                     pipeline: nil))
     }
 
+    /// The in-flight half of a command (docs/NASH.md §5.1): announced while it runs, joined to its
+    /// completion by the gate token both events carry.
+    @Test func decodesExecStartEvent() throws {
+        let calls = MCPApprovalServer.parseShellBatch(
+            batch([
+                .object([
+                    "kind": .string("exec-start"), "seq": .number(1), "ts": .number(1),
+                    "token": .number(9), "elapsedMs": .number(413),
+                    "argv": .array([.string("make"), .string("-j8")]),
+                    "cwd": .string("/workspace"),
+                    "pipeline": .object(["id": .number(2), "index": .number(0), "len": .number(2)]),
+                ]),
+                .object([
+                    "kind": .string("exec"), "token": .number(9),
+                    "argv": .array([.string("make"), .string("-j8")]),
+                    "cwd": .string("/workspace"), "exitCode": .number(0),
+                    "durationMs": .number(61_000),
+                ]),
+                // No argv is nothing a running row could name, and the completion reports it anyway.
+                .object(["kind": .string("exec-start"), "token": .number(10), "cwd": .string("/")]),
+                // An elapsed time that would back-date the row into the distant past is clamped;
+                // it stamps a row the panel counts up from.
+                .object([
+                    "kind": .string("exec-start"), "token": .number(11),
+                    "elapsedMs": .number(-5_000_000_000), "argv": .array([.string("ls")]),
+                    "cwd": .string("/"),
+                ]),
+            ]))
+        #expect(calls.count == 3)
+        #expect(
+            calls[0].kind
+                == .execStart(
+                    argv: ["make", "-j8"], cwd: "/workspace", elapsedMs: 413,
+                    pipeline: NashPipelineSlot(id: 2, index: 0, length: 2)))
+        #expect(calls[2].kind == .execStart(argv: ["ls"], cwd: "/", elapsedMs: 0, pipeline: nil))
+        // The join: same shell, same token, so the row that was spinning becomes the finished one.
+        #expect(calls[0].execToken == 9)
+        #expect(calls[1].execToken == 9)
+        #expect(calls[0].shellID == calls[1].shellID)
+    }
+
     /// A stage of `a | b | c` carries the slot that joins its exec event to the pipeline's `pipe`
     /// events, and the batch's `shellId` scopes the per-process pipeline counter.
     @Test func decodesExecPipelineSlotAndShellID() throws {

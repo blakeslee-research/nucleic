@@ -346,8 +346,11 @@ public actor SessionController {
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
-    /// (Node/npm, Python/pip, make/gcc — see containers/nucleic-sandbox/Dockerfile) and routes
-    /// Swift/macOS builds to the host via `host_exec` when that's permitted.
+    /// (Node/npm, Python/pip, make/gcc, and — since narOS 26.07 — a Linux Swift toolchain at
+    /// `/opt/swift`; see os/images/agent/Dockerfile) and routes *Apple-SDK* builds (SwiftUI/AppKit,
+    /// `xcodebuild`, `codesign`) to the host via `host_exec` when that's permitted. The Swift split
+    /// is the point: pure-Swift packages build in-container, anything importing an Apple framework
+    /// cannot, because Linux has no Apple SDKs.
     static func sandboxBuildGuidance(
         allowHostExec: Bool, allowMacVMExec: Bool = false, allowMacVMComputer: Bool = false,
         allowLinuxVMExec: Bool = false, allowLinuxVMComputer: Bool = false,
@@ -359,7 +362,11 @@ public actor SessionController {
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
             host. The container has Node/npm, Python 3 (python3/pip), and a C/C++ toolchain \
             (make, gcc, g++) — use these to build and test JavaScript, Python, and C/C++ code \
-            directly. It does NOT have the Swift or Xcode toolchain installed.
+            directly. It also has a Linux Swift toolchain (swiftc, SwiftPM, swift-testing, \
+            sourcekit-lsp), so a pure-Swift package builds and tests in-container. What it does \
+            NOT have is Xcode or any Apple SDK: a target that imports SwiftUI, AppKit, UIKit or \
+            another Apple framework — and anything needing `xcodebuild`, `xcrun` or `codesign` — \
+            cannot be built here, however much Swift is installed.
             """
         // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
         // body below, so the agent learns it has an isolated Mac available for end-to-end work.
@@ -563,10 +570,12 @@ public actor SessionController {
                 — building or running a Swift package, a SwiftUI/AppKit app, or an \
                 `xcodebuild`/`codesign`/`xcrun` step. Use it freely for that: the tool is safe to \
                 call because the user approves each invocation before it runs, so calling it is \
-                never the wrong move when the task needs the host toolchain. Don't run `swift`, \
-                `xcodebuild`, or swift-backed `make` targets directly in the container — those \
-                tools aren't installed there and fail with "command not found"; run them via \
-                host_exec instead.
+                never the wrong move when the task needs the host toolchain. Don't run \
+                `xcodebuild`, or a `swift`/`make` build of an app or package that imports Apple \
+                frameworks, directly in the container: the container's Swift is a Linux \
+                toolchain with no Apple SDKs, so those fail on missing imports (or a missing \
+                `xcodebuild`) rather than building. Run them via host_exec instead — and keep \
+                using the container for Swift that really is portable.
 
                 The one thing to remember: calling host_exec IS how you request permission. The \
                 call itself surfaces the approval prompt to the user — nothing runs on the host \
@@ -587,10 +596,12 @@ public actor SessionController {
                 """ + tail
         }
         return base + " " + """
-            Host execution is disabled for this session, so the Swift/Xcode toolchain is \
-            unavailable: Swift packages and macOS apps cannot be built, run, or tested here. Do \
-            not attempt `swift` or `xcodebuild` in the container — they are not installed. If a \
-            task requires building or running a Swift/macOS target, say so rather than guessing.
+            Host execution is disabled for this session, so no Apple toolchain is reachable: \
+            macOS/iOS apps and any target importing SwiftUI, AppKit or UIKit cannot be built, \
+            run, or tested here, and `xcodebuild` does not exist in the container. The \
+            container's Linux Swift toolchain still builds and tests portable Swift packages, so \
+            reach for it when the target really is platform-independent. If a task requires \
+            building or running a macOS/iOS target, say so rather than guessing.
             """ + tail
     }
 
@@ -835,8 +846,17 @@ public actor SessionController {
         env["PATH"] =
             "/usr/local/bin:/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin"
             + ":/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+        #if os(Windows)
+        // No POSIX identity to mirror: the host has no uid, and the guest runs under WSL rather
+        // than under a mount owned by the host user. Use the uid/gid narOS bakes for its `agent`
+        // user, so the passwd entry the image already carries matches and no entry has to be
+        // appended (docs/NAROS.md §6.1, docs/WINDOWS_PORT.md §3.2).
+        let hostUID = ContainerSpec.narosAgentUID
+        let hostGID = ContainerSpec.narosAgentUID
+        #else
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
+        #endif
 
         // App-level Managed Git credentials: write the configured token / SSH key into this session's
         // bind-mounted claude-home and point the container's git/ssh at it (the files live in
@@ -967,7 +987,7 @@ public actor SessionController {
                 atPath: (source as NSString).appendingPathComponent(entry),
                 toPath: (dest as NSString).appendingPathComponent(entry))
         }
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dest)
+        try? SecretFile.restrictToOwner(path: dest, isDirectory: true)
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a
@@ -1010,7 +1030,7 @@ public actor SessionController {
         let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude.json")
         let payload = claudeConfigSeed(fromHostConfig: try? Data(contentsOf: URL(fileURLWithPath: source)))
         guard (try? payload.write(to: URL(fileURLWithPath: dest))) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest)
+        try? SecretFile.restrictToOwner(path: dest, isDirectory: false)
     }
 
     /// The seed contents for a sandbox `.claude.json`, derived from the host's config `data`:
@@ -1766,6 +1786,17 @@ public actor SessionController {
     public func worktreeOperationInProgress() async throws -> String? {
         guard let worktreeManager, let worktree else { return nil }
         return try await worktreeManager.operationInProgress(of: worktree)
+    }
+
+    /// Stat-level fingerprint of the on-disk state the §4.4 landed check depends on (worktree tip
+    /// + index + parent tip + the held working files) — the reconcile poll's "did anything move
+    /// since last pass?" probe. Nil for a worktree-less session, a path that isn't a real git
+    /// worktree, or a directory (area) hold; callers must treat nil as "recompute"
+    /// (`GitWorktreeManager.lockStateFingerprint`).
+    public func lockStateFingerprint(held: [String]) -> String? {
+        guard let worktree, let project else { return nil }
+        return GitWorktreeManager.lockStateFingerprint(
+            worktreePath: worktree.path, parentRef: parentTarget(project).value, heldPaths: held)
     }
 
     /// The branch this session merges into when it ships — the resolved ship destination

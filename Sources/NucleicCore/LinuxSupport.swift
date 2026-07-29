@@ -2,62 +2,13 @@ import Foundation
 
 // Linux substitutes for the Apple-only surface NucleicCore leans on (docs/COVALENCE_RUNNER.md
 // §9, CLOUD_RUNTIME §3.1). Everything here is `#if`-gated to compile ONLY where the Apple
-// original is absent, so Darwin builds are untouched.
+// original is absent, so Darwin builds are untouched. The Windows build (docs/WINDOWS_PORT.md)
+// shares these stand-ins too, with one exception: Windows compiles the REAL
+// `Container/ContainerManager.swift` (retargeted onto `SandboxEngine`), so the stub
+// `ContainerManager` below is additionally gated `!os(Windows)`.
 
-// MARK: - os.Logger shim
-
-#if !canImport(os)
-/// The narrow slice of `os.Logger` NucleicCore uses (module-level loggers + privacy-annotated
-/// interpolation), emitted to stderr with the subsystem/category label. Structured logging can
-/// replace this with swift-log later; the call sites won't change.
-public struct Logger: Sendable {
-    public struct Message: ExpressibleByStringInterpolation, Sendable {
-        public struct Privacy: Sendable {
-            public static let `public` = Privacy()
-            public static let `private` = Privacy()
-            public static let auto = Privacy()
-            public static let sensitive = Privacy()
-        }
-
-        public struct StringInterpolation: StringInterpolationProtocol, Sendable {
-            var rendered = ""
-            public init(literalCapacity: Int, interpolationCount: Int) {
-                rendered.reserveCapacity(literalCapacity + interpolationCount * 8)
-            }
-            public mutating func appendLiteral(_ literal: String) { rendered += literal }
-            public mutating func appendInterpolation<T>(_ value: @autoclosure () -> T) {
-                rendered += String(describing: value())
-            }
-            public mutating func appendInterpolation<T>(
-                _ value: @autoclosure () -> T, privacy: Privacy
-            ) {
-                rendered += String(describing: value())
-            }
-        }
-
-        let rendered: String
-        public init(stringLiteral value: String) { rendered = value }
-        public init(stringInterpolation: StringInterpolation) {
-            rendered = stringInterpolation.rendered
-        }
-    }
-
-    let label: String
-    public init(subsystem: String, category: String) { label = "\(subsystem).\(category)" }
-
-    public func trace(_ message: Message) { emit("trace", message) }
-    public func debug(_ message: Message) { emit("debug", message) }
-    public func info(_ message: Message) { emit("info", message) }
-    public func notice(_ message: Message) { emit("notice", message) }
-    public func warning(_ message: Message) { emit("warning", message) }
-    public func error(_ message: Message) { emit("error", message) }
-    public func fault(_ message: Message) { emit("fault", message) }
-
-    private func emit(_ level: String, _ message: Message) {
-        FileHandle.standardError.write(Data("[\(label)] \(level): \(message.rendered)\n".utf8))
-    }
-}
-#endif
+// The `os.Logger` shim lives in PortableLogging.swift (shared with the Windows build —
+// docs/WINDOWS_PORT.md §4.3).
 
 // MARK: - File-based secret store (the Keychain's Linux stand-in)
 
@@ -73,8 +24,15 @@ enum LinuxSecretStore {
         {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        #if os(Windows)
+        // Windows has no XDG convention and no dot-dir habit: secrets belong in the same
+        // per-channel data root as the store (docs/WINDOWS_PORT.md §4.2/§4.4), owner-only via
+        // the DACL that `SecretFile` applies below.
+        return NucleicPaths.secretsDirectory
+        #else
         let home = FileManager.default.homeDirectoryForCurrentUser
         return home.appendingPathComponent(".config/nucleic/secrets", isDirectory: true)
+        #endif
     }
 
     private static func url(for account: String) -> URL {
@@ -92,13 +50,8 @@ enum LinuxSecretStore {
     static func write(account: String, data: Data) -> Bool {
         let dir = baseDirectory
         do {
-            try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            let target = url(for: account)
-            try data.write(to: target, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o600], ofItemAtPath: target.path)
+            try SecretFile.createDirectory(at: dir)
+            try SecretFile.write(data, to: url(for: account))
             return true
         } catch {
             return false
@@ -150,6 +103,49 @@ public struct ContainerKillDiagnosis: Sendable, Equatable {
     }
 }
 
+/// Namespace mirror of the Darwin engine, carrying the one nested type the shared backend
+/// surface names (`ControlPlaneProbe`, returned by `probeControlPlane`). Keep in lockstep with
+/// `Container/ContainerEngine.swift`. Windows uses this mirror too: the real engine file is
+/// excluded there and the wslc engine is its own type (docs/WINDOWS_PORT.md §3.2).
+public enum ContainerEngine {
+    public enum ControlPlaneProbe: Sendable, Equatable {
+        case responsive
+        case bridgeUnreachable(String)
+        case unresponsive
+        case probeFailed(String)
+    }
+}
+
+/// Mirror of the Darwin engine's error surface (same file), shared by the Windows wslc
+/// engine so call sites keep one error taxonomy cross-platform. Keep in lockstep.
+public enum ContainerError: Error, Sendable, CustomStringConvertible {
+    case unavailable(String)
+    case notRunning(String)
+    case imagePullFailed(String)
+    case rootfsBuildFailed(String)
+    case startFailed(String)
+    case gatewayUnavailable
+
+    public var description: String {
+        switch self {
+        case let .unavailable(why):
+            return "Container runtime unavailable: \(why)"
+        case let .notRunning(name):
+            return "Container \"\(name)\" isn't running."
+        case let .imagePullFailed(msg):
+            return "Failed to pull the sandbox base image: \(msg)"
+        case let .rootfsBuildFailed(msg):
+            return "Failed to build the sandbox root filesystem: \(msg)"
+        case let .startFailed(msg):
+            return "Failed to start the container VM: \(msg)"
+        case .gatewayUnavailable:
+            return "Couldn't determine the host gateway address for the container."
+        }
+    }
+}
+#endif
+
+#if !canImport(Containerization) && !os(Windows)
 /// Linux stand-in for the Apple-containerization sandbox orchestrator. On a runner the
 /// container IS the sandbox (`RunSpec.container` stays nil — CLOUD_RUNTIME §0), so the
 /// service is never enabled and the throwing members are never reached; they exist so the
@@ -157,6 +153,8 @@ public struct ContainerKillDiagnosis: Sendable, Equatable {
 /// Tier-1 session sandboxes on Linux arrive later via the RunnerPool acquire seam
 /// (docs/COVALENCE_RUNNER.md §4), not through this type. The pure naming statics mirror the
 /// Darwin originals exactly (same channel defines), so names stay identical cross-platform.
+/// Not compiled on Windows, which builds the real `Container/ContainerManager.swift` against
+/// the `SandboxEngine` protocol instead (docs/WINDOWS_PORT.md §3.1).
 public actor ContainerManager {
     public struct LinuxUnsupported: Error, CustomStringConvertible {
         public let description = "the Apple-containerization sandbox service does not exist on Linux"
@@ -256,22 +254,11 @@ public actor ContainerManager {
     public func updateAgentCLIs() async -> [AgentCLIUpdateResult] { [] }
     public func checkImageUpdate() async -> ImageUpdateStatus { .idle }
     public func reclaimMemoryNow() async {}
+    public func sessionHostGateway() async throws -> String? { nil }
     public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {
         .probeFailed("the Apple-containerization sandbox service does not exist on Linux")
     }
     public func requestControlPlaneRecovery(name: String) async {}
-}
-
-/// Namespace mirror of the Darwin engine, carrying the one nested type the shared backend
-/// surface names (`ControlPlaneProbe`, returned by `probeControlPlane`). Keep in lockstep with
-/// `Container/ContainerEngine.swift`.
-public enum ContainerEngine {
-    public enum ControlPlaneProbe: Sendable, Equatable {
-        case responsive
-        case bridgeUnreachable(String)
-        case unresponsive
-        case probeFailed(String)
-    }
 }
 #endif
 
@@ -354,8 +341,16 @@ public actor MacVMManager {
 
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        timeoutNanos: UInt64? = nil
+        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        throw LinuxUnsupported()
+    }
+
+    /// Mirrors ``MacVMManager/revalidateBaseMDMPolicy()``. Returns `Void` rather than the Darwin
+    /// `MacVMEngine.MDMOutcome` (the engine type doesn't exist here); the shared call site
+    /// (`AppStore.revalidateMacVMBaseMDMPolicy`) discards the result, and no VM service exists to
+    /// reach this anyway.
+    public func revalidateBaseMDMPolicy() async throws {
         throw LinuxUnsupported()
     }
 

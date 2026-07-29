@@ -589,6 +589,25 @@ The `Defer` / `Cancel` / `Wait for Access` prompt choices map onto: file a to-do
 enter the queue. `lockQueueSnapshot()` reads from `LockManager.snapshot(domain:)` instead of
 `gatherActiveWork`.
 
+**Raw-shell writes acquire through the same seam (2026-07-28; NASH §5.6).** The structured edit
+tools are no longer the only callers. A Bash command that authors a worktree file (`echo … > f`,
+`cat > f`, `sed -i`, `tee`, `dd of=`, `truncate`) used to be *denied* by
+`WorktreeMutationGuard` — it emitted no `fileChange`, so it would otherwise have written a file
+nobody held. It now names its write targets, resolves them against the run's workdir (following
+`cd` across the command line), and arbitrates them through
+`ConflictCoordinator.arbitrateShellWrites` → `arbitrate`. Everything in this section then applies
+unchanged: a contended path queues the Bash call, `.deferred`/`.cancelled` come back as a tool
+denial, and a `refreshNotice` blocks the command once for a re-ground (§4.5). Release is likewise
+unchanged — the write lands in the trunk and the content-verified reconcile (§4.4) frees it.
+
+Two boundaries. A target that can't be named *before* the command runs (`patch` reading a diff, a
+glob, an unexpanded `$VAR`) is still denied, because a lock needs a path. And a write **outside**
+the worktree isn't a worktree mutation, so no lock is taken — the approval prompt and
+`HostExecPolicy` remain its gate. What a static parse misses is caught after the fact by nash's
+`redirect` event (`AppStore.claimShellWrite`), which claims the lock **non-blocking**: the write
+has already happened, so there is nothing left to gate, and a path another session holds is left
+alone rather than queued behind.
+
 ---
 
 ## 5. Nested worktrees (end-to-end)

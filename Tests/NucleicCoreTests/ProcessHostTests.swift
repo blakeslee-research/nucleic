@@ -223,6 +223,31 @@ import Testing
         #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("some-cmd | head -6"))
         #expect(!ClaudeCodeBackend.terminalStageBuffersOutput("swift build"))
     }
+
+    /// A monitor's closing note re-invokes the agent as a full turn, so it may only buy one when it is
+    /// the sole remaining thing that can wake it. The case that motivated this: several superseded
+    /// watches tear down while a replacement watch is running, and each teardown notice woke the agent
+    /// for a turn whose whole content was "nothing to act on".
+    @Test func parksMonitorNoticesThatWouldBuyAPointlessTurn() {
+        // Superseded watch ends quietly while a replacement is armed — the replacement will wake the
+        // agent, so the notice rides along with it instead of costing a turn.
+        #expect(
+            ClaudeCodeBackend.monitorNoticeCanBeParked(
+                hasTrailingOutput: false, otherMonitorsArmed: true))
+        // Last watch ends with nothing left armed: the note is the only remaining wake-up, so it must
+        // go now — otherwise the agent waits on a watch that is already dead.
+        #expect(
+            !ClaudeCodeBackend.monitorNoticeCanBeParked(
+                hasTrailingOutput: false, otherMonitorsArmed: false))
+        // Trailing output means the wake is already happening; the note rides out in that same turn
+        // rather than being parked for a later one.
+        #expect(
+            !ClaudeCodeBackend.monitorNoticeCanBeParked(
+                hasTrailingOutput: true, otherMonitorsArmed: true))
+        #expect(
+            !ClaudeCodeBackend.monitorNoticeCanBeParked(
+                hasTrailingOutput: true, otherMonitorsArmed: false))
+    }
 }
 
 /// A `ProcessHandle` whose `wait()` never resolves (unless told to exit on the first signal), used to

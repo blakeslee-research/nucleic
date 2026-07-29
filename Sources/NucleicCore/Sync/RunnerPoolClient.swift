@@ -1,9 +1,6 @@
 import Foundation
 import NucleicProtocol
 
-#if canImport(Security)
-import Security
-#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -361,33 +358,12 @@ public enum RunnerPoolCredentialStore {
         (try? JSONEncoder().encode(credential)) ?? Data()
     }
 
-    #if canImport(Security)
-    private static var identity: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-        ]
-    }
-
     public static func load() -> RunnerPoolCredential? {
-        guard let data = KeychainOwnedAccess.copyData(identity) else { return nil }
+        guard let data = SecretStores.default.get(service: nil, account: account) else { return nil }
         return decode(data)
     }
 
     public static func save(_ credential: RunnerPoolCredential) {
-        var base = identity
-        base[kSecValueData as String] = encode(credential)
-        KeychainOwnedAccess.set(base)
+        SecretStores.default.set(service: nil, account: account, data: encode(credential))
     }
-    #else
-    // Linux: the 0600-file secret store (CLOUD_RUNTIME §3.1's Keychain seam).
-    public static func load() -> RunnerPoolCredential? {
-        guard let data = LinuxSecretStore.read(account: account) else { return nil }
-        return decode(data)
-    }
-
-    public static func save(_ credential: RunnerPoolCredential) {
-        LinuxSecretStore.write(account: account, data: encode(credential))
-    }
-    #endif
 }

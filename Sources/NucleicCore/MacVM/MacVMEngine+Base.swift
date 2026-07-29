@@ -109,10 +109,15 @@ extension MacVMEngine {
             // responsible moment, so a missed launch migration or manually damaged bundle cannot cut
             // an unreachable/prompting clone. User-supplied prebuilt bundles bypass this managed-base
             // gate above; every engine-built bundle, including a pre-metadata one, must migrate.
+            // Either policy lane satisfies admission, mirroring `baseIsUsable`
+            // (docs/MACOS_VM_POLICY_ALTERNATIVE.md): a Lane B (datastore) base carries verified TCC
+            // grants and has no host MDM identity artifact; a Lane A (MDM) base needs enrollment +
+            // profiles AND the persisted host MDM identity on disk.
             let status = readBaseStatus(built)
-            if !Self.baseStatusReadyForRecipe(status)
-                || !FileManager.default.fileExists(atPath: built.mdmStateURL.path)
-            {
+            let admissible = Self.baseStatusReadyForRecipe(status, lane: .datastore)
+                || (Self.baseStatusReadyForRecipe(status, lane: .mdm)
+                    && FileManager.default.fileExists(atPath: built.mdmStateURL.path))
+            if !admissible {
                 if baseIsBusy {
                     throw MacVMError.baseBusy(
                         "the base image is being (re)provisioned right now — retry once it finishes")

@@ -165,8 +165,9 @@ fn header(buf: &[u8], name: &str) -> Option<String> {
         })
 }
 
-fn run_nash(sink: &Sink, script: &str) -> std::process::ExitStatus {
-    Command::new(env!("CARGO_BIN_EXE_nash"))
+fn nash_command(sink: &Sink, script: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nash"));
+    command
         .args(["-c", script])
         .env("NUCLEIC_SHELL_SOCKET", sink.socket())
         .env("NUCLEIC_HOOK_TOKEN", "test-token")
@@ -174,9 +175,12 @@ fn run_nash(sink: &Sink, script: &str) -> std::process::ExitStatus {
         .env("NUCLEIC_SHELL_ENVIRONMENT_KIND", "agent")
         .env("NUCLEIC_SHELL_ENVIRONMENT_ID", "agent")
         .env("NUCLEIC_SHELL_ENVIRONMENT_LABEL", "Agent")
-        .env_remove("NUCLEIC_SHELL_PARENT")
-        .status()
-        .unwrap()
+        .env_remove("NUCLEIC_SHELL_PARENT");
+    command
+}
+
+fn run_nash(sink: &Sink, script: &str) -> std::process::ExitStatus {
+    nash_command(sink, script).status().unwrap()
 }
 
 fn find<'a>(
@@ -208,6 +212,54 @@ fn exec_events_flow() {
 
     let false_ev = find(&events, "exec", |e| e["argv"][0] == "false").expect("false exec event");
     assert_eq!(false_ev["exitCode"], 1);
+
+    // A command that returns promptly is reported once, on exit. Announcing every command as
+    // "running" would double the exec traffic to say so about commands already long over.
+    assert!(
+        find(&events, "exec-start", |_| true).is_none(),
+        "fast commands must not be announced as running"
+    );
+}
+
+/// A command that has not returned is reported while it runs (docs/NASH.md §5.1) — otherwise the
+/// host hears nothing at all during exactly the commands worth watching, and a five-minute build
+/// first appears once it is over.
+#[test]
+fn long_running_command_announced_before_it_returns() {
+    let sink = Sink::start();
+    // Spawned, not run to completion: the point of the event is that it arrives *mid-command*.
+    let mut child = nash_command(&sink, "sleep 3").spawn().unwrap();
+
+    let events = sink.events_until(|evs| find(evs, "exec-start", |e| e["argv"][0] == "sleep").is_some());
+    let start = find(&events, "exec-start", |e| e["argv"][0] == "sleep")
+        .expect("exec-start while the command is still running");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the announcement arrived only after the command had already returned"
+    );
+    assert_eq!(start["argv"][1], "3");
+    assert!(start["cwd"].is_string());
+    // How long it had *already* been running, so a host counts elapsed time from the command's
+    // own start rather than from the moment the batch reached it.
+    let elapsed = start["elapsedMs"].as_u64().expect("elapsedMs on exec-start");
+    assert!((400..3_000).contains(&elapsed), "elapsedMs was {elapsed}");
+    // Nothing about how it ended — that is what the exec event is for.
+    assert!(start.get("exitCode").is_none());
+    assert!(start.get("durationMs").is_none());
+    let token = start["token"].as_u64().expect("gate token on exec-start");
+
+    child.wait().unwrap();
+    let rest = sink.events_until(|evs| find(evs, "exec", |e| e["argv"][0] == "sleep").is_some());
+    let done = find(&rest, "exec", |e| e["argv"][0] == "sleep").expect("exec event on return");
+    // The join a host folds the two into one row on: same command run, same token.
+    assert_eq!(done["token"].as_u64(), Some(token));
+    assert_eq!(done["exitCode"], 0);
+    // Announced once, however many sweeps the command outlived — a row that re-announced itself
+    // every quarter second would be a new row every quarter second.
+    let announcements = events.iter().chain(rest.iter()).filter(|e| {
+        e["kind"] == "exec-start" && e["argv"][0] == "sleep"
+    });
+    assert_eq!(announcements.count(), 1);
 }
 
 #[test]
@@ -384,6 +436,12 @@ fn redirect_readback_captures_each_operator() {
     let trunc = redirs.iter().find(|e| e["op"] == ">").expect("truncate redirect");
     assert_eq!(decode_preview(trunc), "first\n");
     assert_eq!(trunc["bytes"], 6);
+    // The target is reported ABSOLUTE (docs/NASH.md §5.2). A redirect event carries no cwd of its
+    // own, and the host maps the path to a worktree file — and therefore to a file lock — so a bare
+    // `d.txt` would be unresolvable there. `run_nash` runs in a fresh temp workspace.
+    let target = trunc["target"].as_str().expect("redirect target");
+    assert!(target.starts_with('/'), "target not absolute: {target}");
+    assert!(target.ends_with("/d.txt"), "target lost its file name: {target}");
 
     let append = redirs.iter().find(|e| e["op"] == ">>").expect("append redirect");
     // Append captures ONLY the added bytes, not the whole file.

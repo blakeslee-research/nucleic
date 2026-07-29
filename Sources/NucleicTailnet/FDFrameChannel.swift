@@ -12,16 +12,23 @@ import NucleicProtocol
 /// makes it unit-testable with an ordinary socketpair.
 // The libc close(2), qualified through a free function because `FDFrameChannel.close()` shadows
 // the unqualified name inside the type. Darwin on Apple platforms, Glibc/Musl on Linux (the
-// static-linux SDK targets musl — the runner image's fully-static amd64 build).
+// static-linux SDK targets musl — the runner image's fully-static amd64 build), and the CRT's
+// `_close` on Windows. Windows has no tsnet node to hand out an fd (TailscaleKit is a Darwin
+// xcframework), so nothing reaches this there — but NucleicTailnet is in the Windows manifest
+// as a NucleicCore dependency, so it still has to compile, and closing for real beats a
+// no-op that would leak the descriptor if this ever did get wired up.
 #if canImport(Darwin)
 import Darwin
 private func closeDescriptor(_ fd: Int32) { _ = Darwin.close(fd) }
 #elseif canImport(Musl)
 import Musl
 private func closeDescriptor(_ fd: Int32) { _ = Musl.close(fd) }
-#else
+#elseif canImport(Glibc)
 import Glibc
 private func closeDescriptor(_ fd: Int32) { _ = Glibc.close(fd) }
+#elseif os(Windows)
+import ucrt
+private func closeDescriptor(_ fd: Int32) { _ = _close(fd) }
 #endif
 
 public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
@@ -40,7 +47,10 @@ public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
         var cont: AsyncStream<Data>.Continuation!
         stream = AsyncStream(bufferingPolicy: .unbounded) { cont = $0 }
         continuation = cont
-        io = DispatchIO(type: .stream, fileDescriptor: fd, queue: queue) { _ in
+        // The fd parameter is `dispatch_fd_t`, which is Int32 on POSIX but Int on Windows, so
+        // a raw Int32 doesn't type-check there. `numericCast` infers the destination width
+        // instead of naming the type — the typealias itself isn't in scope on Linux.
+        io = DispatchIO(type: .stream, fileDescriptor: numericCast(fd), queue: queue) { _ in
             closeDescriptor(fd)
         }
         io.setLimit(lowWater: 1)

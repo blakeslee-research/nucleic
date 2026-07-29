@@ -70,3 +70,13 @@ python3-venv
 python3-pip
 nodejs
 npm
+
+# Swift, from forky's own swiftlang (6.2.3 in the pinned snapshot) rather than the swift.org
+# release tarball the container image bakes (6.3.3, os/images/agent/Dockerfile). Not a
+# preference for older — the upstream builds are simply unloadable here: every swift.org slice
+# links libxml2.so.2, and forky replaced libxml2 with libxml2-16 (soname .so.16, no versioned
+# symbols to alias), so swift-build/swift-test die in the loader. Debian's package is built
+# against forky's own libxml2-16 and python3.14, which also means its LLDB works — the piece
+# the container layer has to strip. Same rule as the GNOME stack above: one coherent pocket,
+# no trixie/forky ABI mixing. ~2.6 GB installed.
+swiftlang

@@ -4,8 +4,10 @@ import Foundation
 import Darwin
 #elseif canImport(Musl)
 import Musl
-#else
+#elseif canImport(Glibc)
 import Glibc
+#elseif os(Windows)
+import WinSDK
 #endif
 
 /// One way a peer might reach this device's punch socket directly (SYNC_PROTOCOL §3.3) —
@@ -78,10 +80,11 @@ public struct DirectSelect: Sendable, Codable, Equatable {
     }
 }
 
-/// Gathers this device's candidate set for one punch attempt: interface addresses via
-/// getifaddrs (portable — the NAT sim exercises this on Linux) + the STUN reflexive
-/// mapping for the v4 socket. Probing order is encoded in the returned array: v6 first
-/// (cheapest win), then reflexive (the actual hole punch), then locals.
+/// Gathers this device's candidate set for one punch attempt: interface addresses (via
+/// getifaddrs on POSIX, GetAdaptersAddresses on Windows — the NAT sim exercises this on
+/// Linux) + the STUN reflexive mapping for the v4 socket. Probing order is encoded in the
+/// returned array: v6 first (cheapest win), then reflexive (the actual hole punch), then
+/// locals.
 public enum DirectCandidateGatherer {
     public struct Sockets: Sendable {
         public let v4: UDPSocket
@@ -156,34 +159,11 @@ public enum DirectCandidateGatherer {
         }
     }
 
+    /// Deferred to ``DirectSock`` because the two platforms have nothing in common here:
+    /// POSIX walks `getifaddrs`, Windows has no such call and must page through
+    /// `GetAdaptersAddresses`. Both return up, non-loopback unicast addresses, de-duplicated
+    /// in interface order.
     private static func interfaceAddresses(family: Int32) -> [String] {
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let start = head else { return [] }
-        defer { freeifaddrs(head) }
-
-        var results: [String] = []
-        var node: UnsafeMutablePointer<ifaddrs>? = start
-        while let current = node {
-            defer { node = current.pointee.ifa_next }
-            guard let sa = current.pointee.ifa_addr, Int32(sa.pointee.sa_family) == family,
-                  (UInt32(current.pointee.ifa_flags) & UInt32(IFF_UP)) != 0
-            else { continue }
-            if family == AF_INET {
-                var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
-                    results.append(UDPSocket.ipString(buf))
-                }
-            } else {
-                var addr = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
-                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                if inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) != nil {
-                    results.append(UDPSocket.ipString(buf))
-                }
-            }
-        }
-        // Deduplicate (an address can appear on several logical interfaces), keep order.
-        var seen = Set<String>()
-        return results.filter { seen.insert($0).inserted }
+        DirectSock.interfaceAddresses(family: family)
     }
 }

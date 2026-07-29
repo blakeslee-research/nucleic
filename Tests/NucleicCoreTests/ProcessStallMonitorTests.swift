@@ -239,6 +239,64 @@ import Testing
         #expect(await fires(within: 2_000_000_000, resumed))
     }
 
+    /// The verdict `host_exec`'s wall-clock ceiling and a bounded monitor's age both consult before
+    /// reaping anything: it must read false while the tree is working, and only flip once the process
+    /// is confirmed wedged. A ceiling that fires on `isStalled == false` would be the old
+    /// kill-a-slow-build bug.
+    @Test func isStalledReportsTheLiveVerdict() async {
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 1_000_000_000)
+        let stalled = Latch()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig, cpuSampler: nil,
+            onStall: { _ in stalled.fire() }, onResolve: { _ in })
+        #expect(monitor.isStalled == false)  // nothing sampled yet
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 1_000_000_000, stalled))
+        #expect(monitor.isStalled)
+    }
+
+    /// A busy-but-silent tree is NOT stalled, however long it has been running — the case that used to
+    /// get killed at the timeout. CPU keeps climbing, so the ceiling must never see a stall verdict.
+    @Test func isStalledStaysFalseWhileTheTreeBurnsCPU() async {
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 1_000_000_000)
+        let cpu = ManagedAtomicNanos()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig,
+            cpuSampler: { cpu.advance(by: 1_000_000_000) },
+            onStall: { _ in }, onResolve: { _ in })
+        monitor.start()
+        defer { monitor.cancel() }
+        // Well past several sample intervals and the sustain window.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        #expect(monitor.isStalled == false)
+    }
+
+    /// Recovery clears the verdict, so a command that goes quiet and then resumes work is spared by a
+    /// ceiling that happens to land in between.
+    @Test func isStalledClearsWhenOutputReturns() async {
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 5_000_000_000)
+        let stalled = Latch()
+        let resumed = Latch()
+        let config = ProcessStallConfig(
+            sampleIntervalNanos: 20_000_000, idleThresholdNanos: 300_000_000,
+            cpuFractionThreshold: 0.02, lowCPUSustainNanos: 40_000_000)
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: config, cpuSampler: nil,
+            onStall: { _ in stalled.fire() },
+            onResolve: { resolution in if resolution == .resumed { resumed.fire() } })
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 2_000_000_000, stalled))
+        #expect(monitor.isStalled)
+        handle.bump()
+        #expect(await fires(within: 2_000_000_000, resumed))
+        #expect(monitor.isStalled == false)
+    }
+
     /// Minimal monotonic counter for the CPU sampler.
     final class ManagedAtomicNanos: @unchecked Sendable {
         private let lock = NSLock()

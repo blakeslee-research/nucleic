@@ -16,11 +16,11 @@ export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 # where the interactive `mise activate` hook would not run.
 export MISE_DATA_DIR=/opt/mise
 
-# Baked toolchains (§6.2): cargo/rustup bins, Go, and the mise shims ahead of them all
-# so `mise use` versions win per-project. Idempotent (guarded) — profile.d can be
-# sourced more than once per session.
+# Baked toolchains (§6.2): cargo/rustup bins, Go, the swift.org toolchain at
+# /opt/swift/usr/bin, and the mise shims ahead of them all so `mise use` versions win
+# per-project. Idempotent (guarded) — profile.d can be sourced more than once per session.
 case ":$PATH:" in
   *:/opt/mise/shims:*) ;;
-  *) PATH="/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin:$PATH" ;;
+  *) PATH="/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin:/opt/swift/usr/bin:$PATH" ;;
 esac
 export PATH

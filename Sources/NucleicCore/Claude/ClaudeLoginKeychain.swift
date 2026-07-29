@@ -1,10 +1,6 @@
 import Foundation
 import NucleicProtocol
 
-#if canImport(Security)
-import Security
-#endif
-
 /// Nucleic's own Claude subscription credential store.
 ///
 /// Nucleic mediates the OAuth flow itself (``ClaudeOAuth`` via ``ClaudeCredentialBroker``): sign-in
@@ -20,14 +16,6 @@ public enum ClaudeLoginKeychain {
     #if canImport(Security)
     private static let ownedService = "xyz.blakeslee.nucleic.credentials"
     private static let ownedAccount = "claude-oauth"
-
-    private static var ownedIdentity: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: ownedService,
-            kSecAttrAccount as String: ownedAccount,
-        ]
-    }
     #endif
 
     /// Serializes the read-compare-write across sessions: every `SessionController` lives in one
@@ -112,7 +100,7 @@ public enum ClaudeLoginKeychain {
         let existing = try? String(contentsOfFile: path, encoding: .utf8)
         guard shouldExport(keychain: json, toExistingFile: existing) else { return }
         guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        try? SecretFile.restrictToOwner(path: path, isDirectory: false)
     }
 
     /// Remove the full OAuth credential after a broker operation. Session processes authenticate
@@ -134,7 +122,7 @@ public enum ClaudeLoginKeychain {
     /// store — signing in through Nucleic is the supported path, not adopting an external CLI login.
     static func read() -> String? {
         guard !disabled else { return nil }
-        return KeychainOwnedAccess.copyData(ownedIdentity)
+        return SecretStores.default.get(service: ownedService, account: ownedAccount)
             .flatMap { String(data: $0, encoding: .utf8) }
     }
 
@@ -142,16 +130,14 @@ public enum ClaudeLoginKeychain {
     @discardableResult
     static func write(_ json: String) -> Bool {
         guard !disabled, isValidLogin(json), let data = json.data(using: .utf8) else { return false }
-        var owned = ownedIdentity
-        owned[kSecValueData as String] = data
-        return KeychainOwnedAccess.set(owned, label: "Nucleic Claude login") == errSecSuccess
+        return SecretStores.default.set(service: ownedService, account: ownedAccount, data: data)
     }
 
     /// Delete Nucleic's own login item (mesh-wide credential deletion — a tombstone landed).
     /// Claude Code's external Keychain item is never touched.
     static func removeLogin() {
         guard !disabled else { return }
-        KeychainOwnedAccess.remove(ownedIdentity)
+        SecretStores.default.remove(service: ownedService, account: ownedAccount)
     }
     #else
     // Linux (runner): the shared source of truth is Claude's OWN credentials file —
@@ -184,8 +170,7 @@ public enum ClaudeLoginKeychain {
         }
         do {
             try Data(json.utf8).write(to: linuxCredentialsFile, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600], ofItemAtPath: linuxCredentialsFile.path)
+            try? SecretFile.restrictToOwner(path: linuxCredentialsFile.path, isDirectory: false)
             return true
         } catch {
             return false

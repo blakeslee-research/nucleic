@@ -250,6 +250,11 @@ jobs:
             python3 --version > /dev/null; pip3 --version > /dev/null
             rustc --version > /dev/null; cargo --version > /dev/null
             go version > /dev/null
+            swift --version > /dev/null; swiftc --version > /dev/null
+            # LLDB is pruned from the Swift layer on purpose (libpython3.11 is absent on
+            # trixie) — assert it stays pruned so a toolchain bump can not silently re-add
+            # 338 MB of binaries that cannot load.
+            test ! -e /opt/swift/usr/bin/lldb
             mise --version > /dev/null
             rg --version > /dev/null; fd --version > /dev/null
             jq --version > /dev/null; yq --version > /dev/null
@@ -262,7 +267,7 @@ jobs:
             test -x /usr/sbin/naros-init
             test "$npm_config_cache" = /opt/cache/npm
             test "$CARGO_HOME" = /opt/cache/cargo
-            naros info --json | jq -e ".tier == \"agent\" and .toolchains.go != null" > /dev/null'
+            naros info --json | jq -e ".tier == \"agent\" and .toolchains.go != null and .toolchains.swift != null" > /dev/null'
       # A real Chromium launch (§10.3), native arch only — under qemu it is minutes-slow
       # and prone to emulation flakes that say nothing about the image.
       - name: Playwright launch test
@@ -270,6 +275,21 @@ jobs:
         run: |
           docker run --rm naros-agent-test /usr/bin/nash -lc \
             'NODE_PATH="$(npm root -g)" node -e "require(\"playwright\").chromium.launch({args:[\"--no-sandbox\"]}).then(b => b.close())"'
+      # A real Swift build + test + link, native arch only (same reasoning as Playwright
+      # above — SwiftPM under qemu is minutes-slow). `swift --version` in the smoke block
+      # only proves the driver loads; this proves the stdlib, Foundation and swift-testing
+      # actually link and run, which is where a distro/soname drift would surface.
+      - name: Swift build test
+        if: ${{ matrix.arch == 'amd64' }}
+        run: |
+          docker run --rm naros-agent-test /usr/bin/nash -lc '
+            set -e
+            cd "$(mktemp -d)"
+            swift package init --type library --name Smoke > /dev/null
+            swift build
+            swift test
+            printf "import Foundation\nprint(ProcessInfo.processInfo.processName)\n" > f.swift
+            swiftc f.swift -o f && ./f > /dev/null'
       # Tool-inventory parity vs the image naros-agent replaces (N2 exit criterion):
       # anything on v7's PATH or npm-global set must exist here or be allowlisted.
       - name: Parity sweep vs nucleic-sandbox:v7

@@ -73,6 +73,13 @@ public final class Epoll: Sendable {
     /// An event returned by `wait()`.
     public struct Event: Sendable {
         public let fd: Int32
+        /// [Nucleic vendored patch] The `generation` value passed to `add` for this fd's
+        /// current registration, echoed back through `epoll_data`. Lets a dispatcher detect
+        /// a stale event: one queued for a PREVIOUS registration of a recycled fd number
+        /// (the old fd was closed and a new one with the same number registered between
+        /// `epoll_wait` returning and the event being dispatched). Without it, a stale
+        /// EPOLLHUP could tear down a brand-new healthy connection that inherited the number.
+        public let generation: UInt32
         public let mask: Mask
     }
 
@@ -115,9 +122,13 @@ public final class Epoll: Sendable {
         close(eventFD)
     }
 
-    /// Register a file descriptor for edge-triggered monitoring.
-    public func add(_ fd: Int32, mask: Mask) throws {
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
+    /// Register a file descriptor for edge-triggered monitoring. `generation` is echoed
+    /// back in every `Event` for this registration (see `Event.generation`).
+    public func add(_ fd: Int32, mask: Mask, generation: UInt32 = 0) throws {
+        // [Nucleic vendored patch] OR O_NONBLOCK into the existing flags — a bare F_SETFL
+        // REPLACED the whole flag set, silently clearing e.g. O_APPEND on anything registered.
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
             throw POSIXError.fromErrno()
         }
 
@@ -125,7 +136,7 @@ public final class Epoll: Sendable {
 
         var event = epoll_event()
         event.events = events
-        event.data.fd = fd
+        event.data.u64 = UInt64(generation) << 32 | UInt64(UInt32(bitPattern: fd))
 
         try withUnsafeMutablePointer(to: &event) { ptr in
             if epoll_ctl(self.epollFD, EPOLL_CTL_ADD, fd, ptr) == -1 {
@@ -167,11 +178,19 @@ public final class Epoll: Sendable {
             var result: [Event] = []
             result.reserveCapacity(Int(n))
             for i in 0..<Int(n) {
-                let fd = events[i].data.fd
+                // [Nucleic vendored patch] fd rides the low 32 bits of `epoll_data`, the
+                // registration generation the high 32 (see `add`). The eventFD is registered
+                // via `data.fd` on a zeroed struct, so it decodes as generation 0 + its fd.
+                let data = events[i].data.u64
+                let fd = Int32(bitPattern: UInt32(truncatingIfNeeded: data))
                 if fd == self.eventFD {
                     return nil
                 }
-                result.append(Event(fd: fd, mask: Mask(rawValue: events[i].events)))
+                result.append(
+                    Event(
+                        fd: fd,
+                        generation: UInt32(truncatingIfNeeded: data >> 32),
+                        mask: Mask(rawValue: events[i].events)))
             }
             return result
         }

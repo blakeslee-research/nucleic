@@ -6,10 +6,6 @@ import CryptoKit
 #else
 import Crypto
 #endif
-#if canImport(Security)
-import Security
-#endif
-
 /// The device half of the credential mesh (docs/COVALENCE_RUNNER.md §6, §0.2 item 5): the seam
 /// a Mac (or any holding device) uses to answer a runner's `HostMsg.credentialNeeded` from the
 /// credentials it already holds — the Keychain OAuth blob, the managed GitHub token — sealing
@@ -115,8 +111,7 @@ public struct CredentialProvider: Sendable {
                         atPath: (hostAuth as NSString).deletingLastPathComponent,
                         withIntermediateDirectories: true)
                     if (try? json.write(toFile: hostAuth, atomically: true, encoding: .utf8)) != nil {
-                        try? FileManager.default.setAttributes(
-                            [.posixPermissions: 0o600], ofItemAtPath: hostAuth)
+                        try? SecretFile.restrictToOwner(path: hostAuth, isDirectory: false)
                         landed.append(.codexAuth)
                     }
                 }
@@ -344,18 +339,8 @@ private enum DeviceSealingKeyStore {
         return fresh
     }
 
-    #if canImport(Security)
-    private static var identity: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account]
-    }
-    private static func load() -> Data? { KeychainOwnedAccess.copyData(identity) }
+    private static func load() -> Data? { SecretStores.default.get(service: nil, account: account) }
     private static func save(_ data: Data) {
-        var base = identity
-        base[kSecValueData as String] = data
-        KeychainOwnedAccess.set(base)
+        SecretStores.default.set(service: nil, account: account, data: data)
     }
-    #else
-    private static func load() -> Data? { LinuxSecretStore.read(account: account) }
-    private static func save(_ data: Data) { _ = LinuxSecretStore.write(account: account, data: data) }
-    #endif
 }

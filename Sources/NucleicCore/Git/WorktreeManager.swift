@@ -510,6 +510,96 @@ public actor GitWorktreeManager: WorktreeManaging {
         return nil
     }
 
+    /// Stat-level fingerprint of everything the §4.4 landed check reads from git's on-disk state
+    /// for `worktreePath` against `parentRef` — the reconcile poll's cheap "did anything move?"
+    /// probe. Pure file reads (like `operationInProgress`, and for the same reason: this runs for
+    /// every holder on every pass, where the checks it guards cost ~5 subprocesses each).
+    ///
+    /// Pins: `HEAD` (detached sha / which branch), the worktree branch's loose ref (its tip), the
+    /// index file (staged state), the parent ref's tip — with `packed-refs` as the stamp for any
+    /// ref not loose — and a stat of each **held path's working file**. Any commit, merge, rebase,
+    /// reset, checkout, or parent advance — on either side — changes one of the git stamps; an
+    /// uncommitted agent write to a held file (which touches neither HEAD, index, nor any ref, yet
+    /// is exactly what *arms* the landed check's divergence memory) changes that file's own stamp.
+    /// Held sets are small, so the per-file stats stay cheap.
+    ///
+    /// Returns nil when the path isn't a git worktree (or its metadata is unreadable), and when a
+    /// held path is a DIRECTORY — an area lock, whose divergence can move with any nested write; a
+    /// stat can't pin that and a recursive walk is unbounded. The caller must treat nil as "always
+    /// recompute", failing open toward the expensive-but-correct path.
+    public static func lockStateFingerprint(
+        worktreePath: String, parentRef: String, heldPaths: [String]
+    ) -> String? {
+        let fm = FileManager.default
+        let dotGit = (worktreePath as NSString).appendingPathComponent(".git")
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: dotGit, isDirectory: &isDirectory) else { return nil }
+        var gitDir = dotGit
+        if !isDirectory.boolValue {
+            guard let contents = try? String(contentsOfFile: dotGit, encoding: .utf8),
+                let line = contents.split(separator: "\n").first(where: { $0.hasPrefix("gitdir:") })
+            else { return nil }
+            let pointer = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+            gitDir = pointer.hasPrefix("/")
+                ? pointer
+                : (worktreePath as NSString).appendingPathComponent(pointer)
+        }
+        // Shared refs (refs/heads, packed-refs) live in the COMMON dir; a linked worktree's
+        // `commondir` file points there, the main worktree's git dir is its own common dir.
+        var commonDir = gitDir
+        let commonPointerPath = (gitDir as NSString).appendingPathComponent("commondir")
+        if let pointer = (try? String(contentsOfFile: commonPointerPath, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !pointer.isEmpty {
+            commonDir = pointer.hasPrefix("/")
+                ? pointer
+                : (gitDir as NSString).appendingPathComponent(pointer)
+        }
+
+        func stamp(_ path: String) -> String {
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                let mtime = attrs[.modificationDate] as? Date
+            else { return "absent" }
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+            return "\(mtime.timeIntervalSinceReferenceDate)/\(size)"
+        }
+        // A loose ref's content IS its tip; a ref that's packed (or a raw sha, which no file
+        // matches) falls back to the packed-refs stamp, which moves on any repack or packed update.
+        func refStamp(_ ref: String) -> String {
+            let candidates =
+                ref.hasPrefix("refs/") ? [ref] : ["refs/heads/\(ref)", "refs/remotes/\(ref)"]
+            for candidate in candidates {
+                let path = (commonDir as NSString).appendingPathComponent(candidate)
+                if let sha = try? String(contentsOfFile: path, encoding: .utf8) {
+                    return sha.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            return "packed:" + stamp((commonDir as NSString).appendingPathComponent("packed-refs"))
+        }
+
+        let headPath = (gitDir as NSString).appendingPathComponent("HEAD")
+        guard let head = try? String(contentsOfFile: headPath, encoding: .utf8) else { return nil }
+        let headContent = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = [headContent]
+        if headContent.hasPrefix("ref:") {
+            let ref = headContent.dropFirst("ref:".count).trimmingCharacters(in: .whitespaces)
+            parts.append(refStamp(ref))
+        }
+        parts.append(stamp((gitDir as NSString).appendingPathComponent("index")))
+        parts.append(refStamp(parentRef))
+        // The held working files themselves — absent stamps to "absent", so creating a
+        // previously-unwritten held file (the classic pre-write edit-gate hold) changes the print.
+        for held in heldPaths.sorted() {
+            let path = (worktreePath as NSString).appendingPathComponent(held)
+            var heldIsDirectory: ObjCBool = false
+            if fm.fileExists(atPath: path, isDirectory: &heldIsDirectory),
+                heldIsDirectory.boolValue {
+                return nil  // area lock: un-pinnable, recompute every pass
+            }
+            parts.append("\(held)=\(stamp(path))")
+        }
+        return parts.joined(separator: "|")
+    }
+
     private func diffStat(of worktree: Worktree) async throws -> DiffStat {
         var files = Set<String>()
         var added = 0

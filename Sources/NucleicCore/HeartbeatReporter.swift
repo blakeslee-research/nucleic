@@ -1,9 +1,6 @@
 import Foundation
 import NucleicProtocol
 
-#if canImport(Security)
-import Security
-#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -91,31 +88,13 @@ public enum HeartbeatReporter {
 
     private static let installAccount = "com.nucleic.host.installid"
 
-    #if canImport(Security)
-    private static var identity: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: installAccount]
-    }
-
     private static func installID() -> String {
-        if let data = KeychainOwnedAccess.copyData(identity),
+        if let data = SecretStores.default.get(service: nil, account: installAccount),
            let id = String(data: data, encoding: .utf8) {
             return id
         }
         let id = UUID().uuidString
-        var add = identity
-        add[kSecValueData as String] = Data(id.utf8)
-        KeychainOwnedAccess.set(add)
+        SecretStores.default.set(service: nil, account: installAccount, data: Data(id.utf8))
         return id
     }
-    #else
-    private static func installID() -> String {
-        if let data = LinuxSecretStore.read(account: installAccount),
-           let id = String(data: data, encoding: .utf8) {
-            return id
-        }
-        let id = UUID().uuidString
-        LinuxSecretStore.write(account: installAccount, data: Data(id.utf8))
-        return id
-    }
-    #endif
 }

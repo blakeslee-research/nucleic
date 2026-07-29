@@ -70,9 +70,10 @@ struct PaneledChatView: View {
         }
     }
 
-    /// The Nash Viewer header's status line: how many shell emissions this chat has produced since
-    /// launch (the lifetime total, not the retained ring — it keeps counting past the trim), plus
-    /// how many bytes nash intercepted crossing pipes, redirects, and `$(…)`. That byte figure is
+    /// The Nash Viewer header's status line: how many shell emissions this chat has produced (the
+    /// lifetime total, not the retained ring — it keeps counting past the trim, and includes what
+    /// previous runs left in the durable feed), plus how many bytes nash intercepted crossing
+    /// pipes, redirects, and `$(…)`. That byte figure is
     /// the panel's whole claim — data nothing else in the app can see — so it belongs in the header
     /// rather than costing a row of the narrow panel to display.
     private var nashViewerSubtitle: String {

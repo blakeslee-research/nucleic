@@ -57,15 +57,8 @@ struct Nucleicd {
     static func main() async {
         let env = ProcessInfo.processInfo.environment
 
-        // A daemon launched by launchd/a supervisor inherits the same blank-API-key hazard the
-        // GUI app scrubs: Claude/Grok/ACP CLIs prefer the env var over their logins, so a blank
-        // inherited key would 401 every session. Purge blanks; real keys stay.
-        for key in [
-            "ANTHROPIC_API_KEY", "XAI_API_KEY", "OPENCODE_API_KEY", "CURSOR_API_KEY",
-            "HERMES_API_KEY",
-        ] where SessionController.isBlankAPIKey(env[key]) {
-            unsetenv(key)
-        }
+        // Blank inherited API keys would 401 every session — scrub them (shared with hostd).
+        NucleicHeadless.scrubBlankAPIKeys(environment: env)
 
         let support = dataDirectory(env: env)
         do {
@@ -76,7 +69,7 @@ struct Nucleicd {
 
         let store: AppStore
         do {
-            store = try makeStore(support: support)
+            store = try NucleicHeadless.makeStore(support: support)
         } catch {
             fail("could not open the runner store at \(support.path): \(error)")
         }
@@ -140,12 +133,7 @@ struct Nucleicd {
         }
 
         // The same startup choreography as the cockpit's `.task`, minus UI concerns.
-        await store.activateConflictArbitration()
-        await store.loadProjects()
-        await store.loadSessions()
-        store.sweepOrphanedScratchDirs()
-        await store.recoverInterruptedTransfers()
-        await store.loadTodos()
+        await NucleicHeadless.loadPersistentState(store)
 
         // Interim project seeding (COVALENCE_RUNNER §0.2 item 1a): a fresh runner's store is
         // empty, and neither `startChat` nor a session transfer can target a project that isn't
@@ -299,73 +287,6 @@ struct Nucleicd {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first ?? FileManager.default.homeDirectoryForCurrentUser
         return base.appendingPathComponent("NucleicRunner", isDirectory: true)
-    }
-
-    /// The cockpit's object graph (NucleicApp.init), headless: same stores, same backend
-    /// factory, no AppKit, no `AppleIntelligenceProvider` — intelligence stays on the Core
-    /// default (heuristics) until the runner providers land (COVALENCE_RUNNER §5: agent-backed
-    /// or mesh-delegated, both falling back to exactly this default).
-    private static func makeStore(support: URL) throws -> AppStore {
-        let database = try GRDBMetadataStore(
-            path: support.appendingPathComponent("nucleic.sqlite").path)
-        let worktrees = GitWorktreeManager()
-        let transcriptsDir = support.appendingPathComponent("sessions", isDirectory: true)
-        let approvalServerRegistry = ApprovalServerRegistry()
-        let containerManager = ContainerManager(
-            onSharedContainerRemoved: { name in
-                await approvalServerRegistry.teardown(containerName: name)
-            })
-        let macVMManager = MacVMManager()
-        let conflictCoordinator = ConflictCoordinator()
-        let store = AppStore(
-            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-            containerManager: containerManager,
-            // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): a headless runner brokers the
-            // OAuth flows with NO local browser or loopback — the initiating device presents the
-            // consent URL and captures the redirect, so no `openURL`/`promptForCode` is injected.
-            // This is what lets a phone credential a fresh runner before any Mac holds a login;
-            // the landed files then ride the existing per-turn seeding + mirror-back sweep.
-            claudeCredentialBroker: ClaudeCredentialBroker(containerManager: containerManager),
-            codexCredentialBroker: CodexCredentialBroker(),
-            macVMManager: macVMManager,
-            conflictCoordinator: conflictCoordinator
-        ) { session in
-            switch session.backend {
-            case .codex:
-                return CodexAppServerBackend(
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
-            case .codexExec:
-                return CodexExecBackend(
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
-            case .claudeCode:
-                return ClaudeCodeBackend(
-                    configuration: .init(closeStdinAfterPrompt: true),
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
-            case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-                let agent = ACPAgent.forBackend(session.backend) ?? .grok
-                return ACPBackend(
-                    configuration: .init(agent: agent),
-                    conflictCoordinator: conflictCoordinator,
-                    containerManager: containerManager,
-                    macVMManager: macVMManager,
-                    approvalServerRegistry: approvalServerRegistry)
-            }
-        }
-        // The new-chat *defaults* (`ModelCatalog.stored*`) live in the App layer and don't apply
-        // headlessly: a runner receives model/effort explicitly in each dispatched
-        // `StartChatRequest`, so `AppStore`'s own field defaults are the right fallback and the
-        // phone's picker uses its built-in list (an empty `Welcome.modelCatalog` decodes to that
-        // fallback by design). Nothing to seed here.
-        return store
     }
 
     private static func log(_ message: String) {

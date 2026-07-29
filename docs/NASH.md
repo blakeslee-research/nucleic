@@ -479,6 +479,32 @@ command substitutions, and `source`d files:
 - This strictly supersedes the bash tracer's `{line, cwd, exitCode, durationMs}` — richer
   (structured argv vs. raw line) and reliable (no `BASH_ENV` inheritance games).
 
+**In-flight commands (`exec-start`).** An exec event is by construction a *past-tense* event: it
+carries the exit code, so it cannot exist until the command is over. That left the feed silent for
+the whole duration of exactly the commands worth watching — a five-minute build appeared as a row
+five minutes after it started. So a command that is still running after `ANNOUNCE_AFTER` (400 ms)
+is announced with `{kind: "exec-start", token, elapsedMs, argv, cwd, pipeline?}` — argv and cwd
+only, because nothing else is known yet, plus how long it has been running so far. `elapsedMs` is
+what lets a viewer count elapsed time from the command's own start: a row clocked from the moment
+the event *arrived* would under-report by the announce threshold plus the flush it waited on, and
+would carry that error for as long as it counted. Both halves carry the gate `token`, unique per nash process
+(pair it with the batch's `shellId`), and that join is what lets a host show **one** row that
+starts as in-flight and becomes the finished row in place rather than two rows per command.
+
+Two properties make this cheap enough to be on by default:
+
+- **Only slow commands pay.** The announcement is swept out of the pending-exec map by the flusher
+  thread, not emitted from the gate, so a command that returns inside 400 ms costs no extra event
+  at all — the common case adds nothing to the wire. The sweep ticks only while an un-announced
+  command is actually in flight; an idle shell parks exactly as it did before.
+- **Never on the command's path.** The sweep runs on the flusher thread and takes only the same
+  `pending` lock the gate already uses, so a contended or slow sweep can delay an event, never a
+  command (§5.5).
+
+A host must treat the announcement as *provisional*: a shell killed mid-command (`SIGKILL`, a VM
+torn down) never sends the completion, so an in-flight row is a claim about a live process and
+nothing more — it is never persisted, and never restored into a later run (§9.4).
+
 ### 5.2 Redirection taps (`capture = tap`)
 
 The user-visible requirement: *intercept data flowing through redirection operators to
@@ -565,6 +591,54 @@ the observed process cannot pull it.
 
 ---
 
+### 5.6 Raw-shell writes join the lock system (instead of being refused)
+
+A shell command that authors a file — `echo … > f`, `cat > f`, `sed -i`, `tee`, `dd of=`,
+`truncate` — emits no `fileChange`, so it used to skip both halves of what a structured edit
+gets: the conflict lock on its paths and the per-edit trunk commit. The approval layer answered
+that by **denying** those commands outright (`WorktreeMutationGuard`) and steering the agent to
+Edit/Write. That was a blunt answer to a real problem: `echo … >> CHANGELOG.md` is ordinary,
+legitimate shell, and refusing it costs a round trip on work the agent had every right to do.
+
+With nash in place there is a better answer — allow them *safely*, through the same stack:
+
+1. **Before the command runs**, the approval gate asks `WorktreeMutationGuard` which worktree
+   files the command writes and arbitrates exactly those paths through
+   `ConflictCoordinator.arbitrateShellWrites` → `AppStore.arbitrate` — the same seam Edit/Write
+   use (LOCKING §4.2). A contended file **queues the Bash call** just as it queues an edit; a
+   defer/cancel comes back as a denial; an update-on-grant re-ground blocks the command once so
+   the agent re-reads before it overwrites (LOCKING §4.5). Relative targets are resolved against
+   the run's workdir (the container workdir, which *is* the canonicalized worktree path), and the
+   walk follows `cd` across `&&`/`;` so `cd Sources && echo x > main.swift` locks
+   `Sources/main.swift` and not a bare `main.swift`.
+2. **After the command runs**, the `redirect` event (§5.2) is the ground truth: nash reports the
+   path the shell actually opened, so `AppStore.claimShellWrite` takes the lock for anything the
+   static parse could not see (a path built at runtime, a write from inside a script, a nested
+   shell) and lands the bytes into the trunk. This half matters on its own: `echo`/`cat`/`sed`/
+   `tee` all classify as non-mutating commands, so the exec-driven residue sweep never fired for
+   them — the *redirection* is the mutation, and this is where it is seen. The post-hoc claim is
+   deliberately **non-blocking**: the write already happened, so there is nothing left to gate,
+   and a file another session holds is left to that session (the residue sweep skips it) rather
+   than queueing behind it.
+
+For this to work the redirect event reports its target as an **absolute** path — a redirect event
+carries no cwd of its own (unlike `exec`), and the host must map the path to a worktree file, and
+thus to a lock. `nash-observe` resolves it against the command's cwd, purely lexically: the target
+of a truncating write may not exist yet, and observation may never stat its way into a slow path.
+
+One denial survives, and it is a statement about *lockability*, not about shell: a mutation whose
+target cannot be named before the command runs — `patch` applying a diff, a glob, an unexpanded
+`$VAR`, a `cd $DIR` the walk can't follow — is refused, because a lock needs a path. `patch` with
+an explicit file operand is fine. Writes outside the worktree (`sudo tee /etc/hosts`) are not
+worktree mutations, so the lock system does not claim them; `HostExecPolicy` and the risk
+classifier remain their gate, per §1's non-goal.
+
+This does **not** turn nash into an enforcement point: the `Gate` still returns `Allow`
+unconditionally, there is still no synchronous host round-trip on the command path, and
+`POST /shell-gate` remains reserved and unbuilt (§4.2). The gating happens where it already
+happened — in the approval layer, before the tool call — using nash's model of what a shell
+command does and nash's report of what it did.
+
 ## 6. Event schema and transport
 
 ### 6.1 Batch shape
@@ -583,7 +657,10 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
   "shellId": "…",              // random per nash process; correlates events
   "parentShell": "…|null",     // shellId inherited via env → process tree of shells
   "events": [
-    { "kind": "exec", "seq": 1, "ts": 1721…, "argv": ["git","push"],
+    // Only for a command still running after ANNOUNCE_AFTER; joined to its `exec` by `token` (§5.1).
+    { "kind": "exec-start", "seq": 0, "ts": 1721…, "token": 12, "elapsedMs": 412,
+      "argv": ["git","push"], "cwd": "/workspace", "pipeline": null },
+    { "kind": "exec", "seq": 1, "ts": 1721…, "token": 12, "argv": ["git","push"],
       "resolvedPath": "/usr/local/bin/git", "cwd": "/workspace", "pid": 412,
       "exitCode": 0, "durationMs": 812,
       "pipeline": null, "nesting": {"depth": 0, "kind": "top"} },
@@ -607,9 +684,14 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
 Batching (locked decision: **near-live batching**): flush every 200 events / 500 ms / at
 shell exit — matching the tracer's tuning (`CommandInterceptor.swift:122-127`) so host-side
 pacing assumptions hold. This makes the feed feel live for typical commands without a
-persistent streaming channel; long-running pipes update once per flush. `seq` is strictly
-ordered per `shellId`, so a true streaming transport can be swapped in later without
-changing the event model.
+persistent streaming channel; long-running pipes update once per flush, and a command that
+outlives a flush window announces itself as in-flight rather than waiting for its own exit
+(`exec-start`, §5.1). `seq` is strictly ordered per `shellId`, so a true streaming transport
+can be swapped in later without changing the event model.
+
+A surface whose transport is the spool-and-drain (the Linux and macOS VMs, §6.2) delivers the
+announcement only when the host next drains, so an in-flight row there is as live as the drain
+is — the event model is the same, the liveness is a property of the transport.
 
 ### 6.2 Transport per surface
 
@@ -1018,6 +1100,20 @@ coordinator → AppStore → feed):
      searchable audit history — redacted previews included — alongside an in-memory
      capped ring for the live feed. Retention: per-session row cap + a global
      size budget with oldest-first eviction; both configurable (§9.6).
+
+     **As shipped**, the durable half generalized past the two data-flow kinds: *every*
+     emission the Nash Viewer shows is persisted, since a redirect's history is worth
+     little without the commands around it. `NashEventLog` (the in-memory ring, §9.5)
+     writes each row through `NashEventPersisting` into the `nash_event` table
+     (`GRDBMetadataStore+NashEvents.swift`, migration v35) and reads a session's previous
+     runs back when its chat is opened, so the panel opens on history instead of empty.
+     Writes are buffered and flushed in batches — a transaction per row would put SQLite
+     in the path of every pipe the agent opens. Retention is `NashRetention`: a
+     per-session row cap plus a global preview-byte budget, both oldest-first, applied in
+     the same transaction as the insert. Rows carry the app run that wrote them, which is
+     what keeps a session that emitted while its chat was closed from being restored on
+     top of the live rows it already has. No `nucleic.container.shellRetention` setting
+     yet — the bounds are defaults on `NashRetention`.
 5. **UI (locked decision: feed rows + detail popover)**: `ControlPanelView.swift` activity
    feed gains expandable rows for data-flow events — operator glyph, target path, byte
    count, and preview (monospace, redacted, truncation badge) — with a click-through

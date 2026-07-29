@@ -1,9 +1,5 @@
 import Foundation
 
-#if canImport(Security)
-import Security
-#endif
-
 // Secure stores for the user-supplied API keys Nucleic Control sessions use when the
 // corresponding `ContainerServiceSettings.*AuthMode == .apiKey`. On macOS these are Keychain
 // generic-password items Nucleic owns (never UserDefaults, a plist, or a command line); on
@@ -13,60 +9,44 @@ import Security
 
 /// Shared shape of the two control-key stores: load/save/clear one secret string.
 private enum ControlKeyBacking {
-    #if canImport(Security)
+    /// The platform's `SecretStore` key for an item. Darwin items have always lived under
+    /// `(service, account)` (e.g. `("Nucleic Control API Key", "anthropic")`) while the
+    /// Linux/Windows file store keys by the reverse-DNS `linuxAccount` — both mappings predate
+    /// the `SecretStore` seam and must be preserved so existing installs keep their keys.
+    private static func storeKey(
+        service: String, account: String, linuxAccount: String
+    ) -> (service: String?, account: String) {
+        #if canImport(Security)
+        return (service, account)
+        #else
+        return (nil, linuxAccount)
+        #endif
+    }
+
     static func load(service: String, account: String, linuxAccount: String) -> String? {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        guard let data = KeychainOwnedAccess.copyData(base),
-              let key = String(data: data, encoding: .utf8),
-              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let key = storeKey(service: service, account: account, linuxAccount: linuxAccount)
+        guard let data = SecretStores.default.get(service: key.service, account: key.account),
+              let value = String(data: data, encoding: .utf8),
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
-        return key
+        return value
     }
 
     static func save(service: String, account: String, linuxAccount: String, key: String) -> Bool {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return clear(service: service, account: account, linuxAccount: linuxAccount) }
-        var add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        add[kSecValueData as String] = Data(trimmed.utf8)
-        return KeychainOwnedAccess.set(add, label: service) == errSecSuccess
+        guard !trimmed.isEmpty else {
+            return clear(service: service, account: account, linuxAccount: linuxAccount)
+        }
+        let storeKey = storeKey(service: service, account: account, linuxAccount: linuxAccount)
+        return SecretStores.default.set(
+            service: storeKey.service, account: storeKey.account, data: Data(trimmed.utf8))
     }
 
     static func clear(service: String, account: String, linuxAccount: String) -> Bool {
-        KeychainOwnedAccess.remove([
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ])
+        let key = storeKey(service: service, account: account, linuxAccount: linuxAccount)
+        SecretStores.default.remove(service: key.service, account: key.account)
         return true
     }
-    #else
-    static func load(service: String, account: String, linuxAccount: String) -> String? {
-        guard let data = LinuxSecretStore.read(account: linuxAccount),
-              let key = String(data: data, encoding: .utf8),
-              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return nil }
-        return key
-    }
-
-    static func save(service: String, account: String, linuxAccount: String, key: String) -> Bool {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return clear(service: service, account: account, linuxAccount: linuxAccount) }
-        return LinuxSecretStore.write(account: linuxAccount, data: Data(trimmed.utf8))
-    }
-
-    static func clear(service: String, account: String, linuxAccount: String) -> Bool {
-        LinuxSecretStore.remove(account: linuxAccount)
-        return true
-    }
-    #endif
 }
 
 /// Store for the user-supplied Anthropic API key (`controlAuthMode == .apiKey`).
