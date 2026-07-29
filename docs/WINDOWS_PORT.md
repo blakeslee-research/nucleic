@@ -1095,8 +1095,12 @@ provider is `apt(["libsqlite3-dev"])`, and a systemLibrary resolves through C he
 library **search paths**, not the SwiftPM module graph — so no change to `Package.swift` can
 satisfy it, and `NucleicCore` cannot build until SQLite exists on disk and is discoverable.
 
-`windows/build.ps1` does that: it installs `sqlite3` once via vcpkg (cloning vcpkg into
-`%LOCALAPPDATA%` if the machine has none) and runs the requested leg.
+`windows/build.ps1` does that: it installs `sqlite3` once via vcpkg and runs the requested leg.
+It finds an existing vcpkg via `-VcpkgRoot`, `%VCPKG_INSTALLATION_ROOT%`, the
+`%LOCALAPPDATA%\vcpkg\vcpkg.path.txt` breadcrumb, `%LOCALAPPDATA%\Programs\vcpkg`,
+`%USERPROFILE%\vcpkg` or `C:\vcpkg`, and clones one into `%LOCALAPPDATA%\Programs\vcpkg` if the
+machine has none. Note that `%LOCALAPPDATA%\vcpkg` itself is vcpkg's per-user *data* directory
+(registries, downloads, that breadcrumb), not an install root — it is only ever read.
 
 ```powershell
 ./windows/build.ps1 -Target protocol -Test    # the required leg
