@@ -19,8 +19,9 @@
 Work executed in worktree `keen-river-gecko-yexx`. Verification tiers used below:
 **[macOS ✓]** full host build and/or named suites green on a real Mac; **[Linux ✓]**
 `nucleicd` build + `NucleicProtocolTests`/`NucleicCarbonTests` green under Swift 6.2.1
-Linux; **[CI-pending]** Windows-only compile, checked only once `windows.yml` first runs
-(no Windows hardware was reachable during this stretch). The full macOS suite state:
+Linux; **[Windows ✓]** built and/or tested on a real Windows 11 amd64 box via
+`windows/build.ps1` (the tier that replaced the old **[CI-pending]** marker once hardware
+became available, 2026-07-29). The full macOS suite state:
 1448/1449 pass — the one failure (`MacVMTests/ensureBaseBundleRefusesAnIncompleteControlPlane`)
 requires a built macOS-VM base image the dev machine lacks; environmental, unrelated to the
 port. NucleicProtocolTests on Linux: green except `RUDPTests/liveLoopbackReliableInOrderDelivery`
@@ -125,7 +126,10 @@ rendezvous file + local renderer loopback listener (blocked on items 10–11), D
 advertise (item 13), PowerBlocker (item 9), and the post-reattach
 `ContainerManager.reconcile` sweep.
 
-**Item 14 (partial) — CI. Authored; first run pending push.** `.github/workflows/windows.yml`:
+**Item 14 (partial) — CI. WITHDRAWN, 2026-07-29 — see §14.0.** The authored
+`.github/workflows/windows.yml` was deleted rather than enabled; `windows/build.ps1` on the
+dev box is the Windows gate. The description below is retained as the design record for
+whenever a hosted/self-hosted runner is worth it. It read: `.github/workflows/windows.yml`:
 required `protocol` job (x64 `windows-2025` + `windows-11-arm`, toolchain pinned by
 `windows/props/swift-version.txt`, `NUCLEIC_WINDOWS_PROTOCOL_ONLY=1`); experimental
 continue-on-error `core` job — the M0 gap list, flips to required at M2 (includes vcpkg
@@ -239,8 +243,23 @@ DLL entry points are not.
   — `.ready(Welcome)`, `.connecting` and `.closed` have no `HostMsg`, so they belong on the
   state callback). `np_free` + the header are unchanged.
 
-**Not started:** items 11–13, 15–16, and the M1 spikes
-(which also validate `Wslc/WslcFacade.cs`'s API transcription).
+**M1 spike (a), phase 1 — `windows/spikes/WslcApiDump`. Written [compiles ✓ on .NET 9;
+awaiting a run on WSL hardware].** The reason items 5–7 are the riskiest part of the port is
+that `Wslc/WslcFacade.cs` has never been compiled against the real assembly — it is a
+transcription from documentation, and `-p:UseWslc=true` is the only thing between it and the
+build. A *typed* spike can't survey that: if `Session.CreateOrOpen` is really `Session.Open`,
+the spike fails to compile and we learn one name. So phase 1 is written entirely in
+**reflection** — it cannot fail to build, and one run prints every wrong assumption at once.
+It dumps the full public object model, then checks the ~50 members the facade calls (a
+checked-in list in `FacadeAssumptions.cs`, kept in lockstep with the facade), reporting each
+with *why it matters* and a nearest-name hint. `--session` additionally creates a live session
+and prints its property **values**, because the single most consequential unknown — where the
+WSL gateway address comes from (§5) — cannot be answered from type metadata. Most mismatches
+are a one-line edit behind `IWslc`; three would change the design, and `windows/spikes/README.md`
+names them. Phase 2 (the typed happy path + 9P latency numbers) is deliberately held back until
+phase 1 has run.
+
+**Not started:** items 11–13, 15–16, M1 (b) hvsocket, and M1 (a) phase 2.
 
 **Known Windows gaps opened but not closed by item 9** (each is a listener, not a shim):
 the Claude token proxy has no Windows host listener — `ClaudeTokenProxy`'s TCP and AF_UNIX
@@ -1073,6 +1092,39 @@ with no P0s.*
 ---
 
 ## 14. Verification strategy
+
+### 14.0 There is no Windows GitHub CI — the gate is `windows/build.ps1` (decision, 2026-07-29)
+
+`.github/workflows/windows.yml` was authored (item 14), never enabled, and has now been
+**deleted**. Do not recreate it without asking. The reasons it is off:
+
+- Hosted Windows minutes bill at **2x** and the workflow fanned out to five jobs — §14.1 called
+  this "the leg that empties the budget" before a single run had happened.
+- The self-hosted alternative (D11) is a machine to own, patch and trust; the same box is far
+  more useful running `build.ps1` interactively, where a failure is inspected in seconds rather
+  than in a log tail.
+- The Windows legs are not, today, guarding against unattended drift from many contributors.
+  They guard one port under active development, on one machine, by whoever is doing the porting.
+
+**The gate is therefore `windows/build.ps1` on the dev box**, run before landing anything that
+touches the Windows legs:
+
+```powershell
+./windows/build.ps1 -Target core -Test      # every declared target + NucleicCarbonTests
+./windows/build.ps1 -Target protocol -Test  # the wire layer under the protocol-only manifest
+./windows/build.ps1 -Target broker          # the C# contract tests
+```
+
+It exits non-zero on any failing leg — nothing is excused. That matters more than it sounds:
+the script used to report a failing `core -Test` as "FAIL (expected — items 10+ gap list)" and
+exit 0, and a real `git`-spawn regression read as a known gap for a day because of it.
+
+The macOS suite, which *does* run unattended, remains the regression gate for everything
+cross-platform; the Darwin-first refactors (SecretStore, SandboxEngine, `SecretFile`,
+`NucleicPaths`, `resolvedSpawnTarget`) are deliberately shaped so most Windows work is verifiable
+there first. §14.1 below is kept as the design record for whenever a runner becomes worth it.
+
+### 14.1-and-below: the original CI plan (retained, not in force)
 
 - **Every CI run (from M0):** `NucleicProtocolTests` + `NucleicCarbonTests` on Windows
   x64 + ARM64; the full macOS suite must stay green through the Darwin-first

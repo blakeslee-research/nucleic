@@ -83,7 +83,7 @@ let nonDarwin = onLinux || onWindows
 // Windows manifest to the wire layer — NucleicProtocol + its tests — because `swift test`
 // builds every declared target, and NucleicCore doesn't compile on Windows until the §12
 // item 7–9 shims land. The flag is manifest-eval-time env, like NUCLEIC_CHANNEL, and is set
-// only by .github/workflows/windows.yml's protocol job (the carbon job runs WITHOUT it, so
+// only by `windows/build.ps1 -Target protocol` (the core leg runs WITHOUT it, so
 // the full-core gap list stays visible in CI as the expected-failing leg).
 let windowsProtocolOnly =
     onWindows && Context.environment["NUCLEIC_WINDOWS_PROTOCOL_ONLY"] == "1"

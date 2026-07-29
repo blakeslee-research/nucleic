@@ -11,8 +11,10 @@ import WinSDK
 // on Windows (D2), and those get real POSIX signals through the broker's `proc.signal` RPC, so
 // nothing here is on an agent's Stop path.
 //
-// [CI-pending] Transcribed from the Win32 SDK; first compiled by the `core` job in
-// `.github/workflows/windows.yml`.
+// Verified on Windows 11 amd64 (2026-07-29): compiles and links, and the Carbon suite exercises
+// the `git` spawn path that `kill`/`resolvedSpawnTarget` sit behind. The gate is
+// `windows/build.ps1 -Target core -Test` on the dev box — there is no Windows GitHub CI (see
+// docs/WINDOWS_PORT.md §14).
 
 // MARK: - Signal delivery
 

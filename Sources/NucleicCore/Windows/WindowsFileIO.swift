@@ -11,7 +11,9 @@ import WinSDK
 /// semantics, and `MOVEFILE_WRITE_THROUGH` makes it return only once the move is on disk — the
 /// durability `fsync` was buying.
 ///
-/// [CI-pending] First compiled by the `core` job in `.github/workflows/windows.yml`.
+/// Proven on Windows 11 amd64 (2026-07-29): `NucleicCarbonTests` drives `atomicWrite` through the
+/// shard store, including the idempotent re-write of an already-present blob that a C `rename`
+/// would have rejected.
 enum WindowsAtomicMove {
     struct Failure: Error, CustomStringConvertible {
         let code: DWORD

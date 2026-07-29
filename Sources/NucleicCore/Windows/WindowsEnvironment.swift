@@ -11,7 +11,8 @@ import WinSDK
 /// its own `PATH` never learns about it, so every host spawn keeps reporting "not found" until the
 /// host is restarted. Reading the two authoritative keys closes that gap without a shell probe.
 ///
-/// [CI-pending] First compiled by the `core` job in `.github/workflows/windows.yml`.
+/// Compiles and links on Windows 11 amd64 (2026-07-29); the registry read is not separately
+/// asserted, but a wrong `Path` would surface immediately as a `git` that cannot be found.
 enum WindowsEnvironment {
     /// The persisted `Path`, machine entries first then user entries — the same order Windows
     /// itself composes them in when it builds a new process's environment. `nil` if neither key

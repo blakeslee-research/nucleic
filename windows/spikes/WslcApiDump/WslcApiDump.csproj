@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- M1 spike (a), phase 1 — docs/WINDOWS_PORT.md §13.
+       Reports the REAL Microsoft.WSL.Containers object model, and checks every assumption
+       NucleicBroker/Wslc/WslcFacade.cs makes against it.
+
+       Deliberately NOT in Nucleic.sln: it needs the preview NuGet, which the broker's own
+       contract tests must never require (they run on Linux against FakeWslc). Build it by
+       path — see windows/spikes/README.md. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>wslc-api-dump</AssemblyName>
+    <RootNamespace>WslcApiDump</RootNamespace>
+    <TargetFramework>net9.0-windows10.0.26100.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Same pin as the broker (docs/WINDOWS_PORT.md §15). If restore fails because the
+         version moved, change it HERE first, find out what the new API looks like, and only
+         then bump the broker — that ordering is the whole point of this spike. -->
+    <PackageReference Include="Microsoft.WSL.Containers" Version="[0.1.0-preview.1]" />
+  </ItemGroup>
+
+</Project>
