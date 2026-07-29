@@ -1125,7 +1125,54 @@ on a real machine, and the two should agree.
 | `Process.OutputReceived(stderr, data)` | **two** events — `OutputReceived` and `ErrorReceived`, each `(byte[] data)`. The broker's `ProcOutput(procId, stderr, chunk)` sink is still right; the facade just subscribes twice. |
 | — | `Error` enum (`ImageNotFound`, `ContainerNotFound`, `ContainerNotRunning`, `SessionReserved`, `RegistryBlockedByPolicy`, …) — a better source for `data.kind` than string matching |
 
-#### The SDK's gaps are real — but the capability exists in `wslc.exe`
+#### There are TWO COM surfaces, and the SDK wraps the smaller one
+
+WSL is open source, which settles this properly. `wslc.exe` is not special and does not have
+private powers: it is a COM client, and both interfaces it can talk to are checked in.
+
+| | `WSLCCompat.idl` | `wslc.idl` |
+| --- | --- | --- |
+| Purpose | **SDK-facing.** `wslcsdk.dll` — and therefore the C# projection — wraps exactly this. | **Service-internal.** What `wslc.exe` itself calls. |
+| Stability | *"Changes in this file must maintain backwards compatibility"* | *"ABI breaking changes in this file are OK, since both client & server always ship together. The WSLC SDK must not use this file"* |
+| Entry point | `WSLCCompatSessionManager`, CLSID `a9b7a1b9-0671-405c-95f1-e0612cb4ce8f` | `IWSLCSessionManager`, IID `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760` |
+| Container list | — | `IWSLCSession::ListContainers(options, …, portMappings, …)` |
+| Container stats | — | `IWSLCContainer::Stats([out] LPSTR* Output)` (JSON) |
+| Attach to existing | — | `IWSLCSession::OpenContainer(Id)`, `IWSLCContainer::Attach(DetachKeys, StdIn, StdOut, StdErr)` |
+| Session attach | `CreateSession` only | `OpenSessionByName(DisplayName)`, `EnterSession(name, storagePath, …)`, `ListSessions()` |
+| pty | — | `IWSLCProcess::ResizeTty(Rows, Columns)`; `CreateRootNamespaceProcess(…, TtyRows, TtyColumns, …)` |
+| VM identity | — | `IWSLCVirtualMachine::GetId([out] GUID* VmId)`, `AcceptConnection`, `ConfigureNetworking`, `MapVirtioNetPort` |
+| Events | progress/warning/crash callbacks | + `IWSLCPluginNotifier`: `OnContainerStarted(InspectJson)`, `OnContainerStopping`, `OnImageCreated`, `OnImageDeleted` |
+
+So the earlier conclusions were both wrong, in opposite directions. The SDK is not hiding anything
+— `WSLCCompat.idl` genuinely lacks all of it, and the native `wslcsdk.dll` export table is exactly
+the 60 documented functions plus `DllGetActivationFactory`, with nothing undocumented. **But
+shelling out to `wslc.exe` is not the only alternative**: the internal interface is ordinary COM
+with published IIDs, and calling it directly is what the CLI does.
+
+**`IWSLCVirtualMachine::GetId` deserves its own line.** It hands back the VM's GUID, which is
+precisely what an `AF_HYPERV` bind needs — so §5's "spike + fallback" hvsocket path, filed as
+upside we might never reach, is directly reachable, and with it true vsock parity with the macOS
+control plane. That is a better answer than gateway TCP, not a worse one.
+
+##### The trade-off, stated honestly
+
+Using the internal interface means taking Microsoft at their word that it can break on any WSL
+update, with no deprecation period and no obligation to us — while the SDK's compat layer is
+contractually stable and the CLI's *command* surface is a de-facto-stable contract. Against that:
+it is in-process (no spawn per call), structured (HRESULTs and JSON, not scraped text), event-
+driven, and it is the only way to get pty, stats, enumeration and the VM GUID at all.
+
+The mitigation is the one already in place: **`IWslc` is the seam**, and which surface answers a
+call is invisible above it. A sane split is compat-SDK for everything it covers, internal COM for
+the four things it does not, and the CLI kept as an emergency fallback if an update breaks the
+internal ABI mid-release. Marshalling `wslc.idl` from C# is real work — `size_is` arrays,
+`system_handle`, unions — so a small C++/WinRT shim inside the broker is likely cheaper than
+hand-written `ComImport` interop.
+
+**This is a decision to take deliberately, not by default.** It is recorded here rather than
+implemented.
+
+#### Where the capability also exists: `wslc.exe`
 
 This is the part the first pass got wrong by looking at one artifact. The three gaps below are
 confirmed by three independent sources — the C# projection, the native `wslcsdk.h` (which has no
@@ -1152,6 +1199,9 @@ This is a known, publicly-raised limitation:
 [microsoft/WSL#41024](https://github.com/microsoft/WSL/discussions/41024) — "The WSL Container API
 is missing many features that the wslc.exe command already has" — and it is **unanswered** by
 Microsoft, so parity is not something to plan around.
+
+The CLI remains the *lowest-risk* way to close the gaps (a command surface is a more stable
+contract than an internal ABI), which is why it stays on the table alongside the COM option above.
 
 **So the design does not change; the facade grows a second arm.** `IWslc` stays exactly as it is,
 and `WslcFacade` becomes a hybrid:
