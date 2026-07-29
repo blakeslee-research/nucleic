@@ -40,53 +40,57 @@ struct HomeView: View {
         // Computed once per render and threaded down, so the badge and the grid agree on the
         // streak and which days a freeze bridged without recomputing it several times.
         let streak = streakState
-        return VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    HStack(alignment: .center, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Hi, \(firstName)")
-                                .font(.system(size: 36, weight: .bold))
-                            Text(subtitle).foregroundStyle(.secondary)
-                        }
-                        if showStreak {
-                            Spacer(minLength: 16)
-                            StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
-                        }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Hi, \(firstName)")
+                            .font(.system(size: 36, weight: .bold))
+                        Text(subtitle).foregroundStyle(.secondary)
                     }
-
-                    // Offers to ride out a provider outage on a comparable model from another
-                    // provider (and to switch back on recovery). Hidden unless the default
-                    // model's provider is reporting an incident or a failover is in effect.
-                    ModelFailoverBanner()
-
-                    dashboardRow(frozenDays: streak.frozenDays)
-
-                    // Mesh session sync: fold connected peer Macs' counts into the union, so every
-                    // Mac in the mesh shows the same totals (`meshDashboard` == local when solo).
-                    let stats = store.meshDashboard
-                    HStack(spacing: 16) {
-                        StatCard(value: stats.projects, label: "Projects", icon: "folder")
-                        StatCard(value: stats.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
-                        StatCard(value: stats.activeChats, label: "Active", icon: "bolt")
-                        StatCard(value: stats.messages, label: "Messages", icon: "paperplane")
-                        StatCard(
-                            values: TokenCount.adaptiveCandidates(stats.tokens),
-                            label: "Tokens", icon: "text.word.spacing",
-                            help: "\(stats.tokens.formatted()) tokens used across all chats")
+                    if showStreak {
+                        Spacer(minLength: 16)
+                        StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
                     }
-
-                    TodoSection()
                 }
-                .padding(32)
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                // Offers to ride out a provider outage on a comparable model from another
+                // provider (and to switch back on recovery). Hidden unless the default
+                // model's provider is reporting an incident or a failover is in effect.
+                ModelFailoverBanner()
+
+                dashboardRow(frozenDays: streak.frozenDays)
+
+                // Mesh session sync: fold connected peer Macs' counts into the union, so every
+                // Mac in the mesh shows the same totals (`meshDashboard` == local when solo).
+                let stats = store.meshDashboard
+                HStack(spacing: 16) {
+                    StatCard(value: stats.projects, label: "Projects", icon: "folder")
+                    StatCard(value: stats.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
+                    StatCard(value: stats.activeChats, label: "Active", icon: "bolt")
+                    StatCard(value: stats.messages, label: "Messages", icon: "paperplane")
+                    StatCard(
+                        values: TokenCount.adaptiveCandidates(stats.tokens),
+                        label: "Tokens", icon: "text.word.spacing",
+                        help: "\(stats.tokens.formatted()) tokens used across all chats")
+                }
+
+                // The dashboard's "start a new chat" composer — the same one the ⌘⇧N floating
+                // panel presents, bound here to the persisted home draft. It sits mid-page,
+                // between the rollup stats and the to-do inbox, rather than pinned to the
+                // window's bottom edge where it read as an afterthought; landing near the
+                // vertical center puts the page's primary action within easy reach.
+                NewChatComposer(draft: $store.homeDraft)
+                    .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(AppTheme.hairline, lineWidth: 1))
+
+                TodoSection()
             }
-            .scrollContentBackground(.hidden)
-            Divider()
-            // The dashboard's pinned "start a new chat" bar — the same composer the ⌘⇧N
-            // floating panel presents, bound here to the persisted home draft.
-            NewChatComposer(draft: $store.homeDraft)
+            .padding(32)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollContentBackground(.hidden)
         .task { await store.loadDashboard() }
         .task { await store.loadTodos() }
     }

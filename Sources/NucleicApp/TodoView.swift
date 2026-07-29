@@ -168,6 +168,11 @@ private struct IdeaEditor: View {
 /// The home dashboard's to-do inbox: open ideas grouped by project, each group
 /// with a one-line summary, and each idea dispatchable as an agent run when the
 /// user chooses (pick the project from the Dispatch menu).
+///
+/// The whole inbox lives in one card — the same surface + hairline chrome as the
+/// dashboard's other panels — with a titled header bar (count, filter, triage, add) over
+/// hairline-separated project groups. It used to be a bare section whose every project
+/// carried its own bordered card, which read as a pile of loose boxes rather than one list.
 struct TodoSection: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
@@ -186,41 +191,68 @@ struct TodoSection: View {
             copy.todos = matched
             return copy
         }
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("To-Do").font(.headline)
-                Spacer()
-                if !allGroups.isEmpty { TriageButton() }
-                Button {
-                    store.presentQuickTodo()
-                } label: {
-                    Label("Add idea", systemImage: "plus")
-                }
-                .buttonStyle(.borderless)
-                .font(.callout)
-                .help("Capture a new idea (⌘T)")
-            }
-            // A filter box appears once there's something to search.
-            if !allGroups.isEmpty {
-                SearchField(text: $searchText, placeholder: "Search to-dos")
-            }
+        let total = allGroups.reduce(0) { $0 + $1.todos.count }
+        VStack(alignment: .leading, spacing: 0) {
+            header(total: total, hasIdeas: !allGroups.isEmpty)
+            Divider()
             if allGroups.isEmpty {
-                Text("No ideas yet — press ⌘T to jot one down.")
-                    .font(.callout).foregroundStyle(.secondary)
+                placeholder("No ideas yet — press ⌘T to jot one down.")
             } else if groups.isEmpty {
-                Text("No to-dos match “\(searchText)”.")
-                    .font(.callout).foregroundStyle(.secondary)
+                placeholder("No to-dos match “\(searchText)”.")
             } else {
                 // Lazy so the home page doesn't build every group's rows (each carrying
                 // NSMenu-backed controls) up front — the render cost no longer scales with
                 // the total to-do count.
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(groups) { group in
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                        if index > 0 { Divider() }
                         TodoGroupView(group: group)
                     }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+    }
+
+    /// The card's title bar: the section name with a total count, and — once there's
+    /// anything to act on — the filter box, the triage toggle, and Add idea.
+    private func header(total: Int, hasIdeas: Bool) -> some View {
+        HStack(spacing: 10) {
+            Text("To-Do").font(.headline)
+            if total > 0 {
+                Text("\(total)")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.6), in: .capsule)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 12)
+            // The filter rides in the header rather than as a full-width bar below it, so
+            // the card opens straight onto the ideas themselves.
+            if hasIdeas {
+                SearchField(text: $searchText, placeholder: "Search to-dos")
+                    .frame(maxWidth: 220)
+                TriageButton()
+            }
+            Button {
+                store.presentQuickTodo()
+            } label: {
+                Label("Add idea", systemImage: "plus")
+            }
+            .buttonStyle(.borderless)
+            .font(.callout)
+            .help("Capture a new idea (⌘T)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func placeholder(_ text: String) -> some View {
+        Text(text)
+            .font(.callout).foregroundStyle(.secondary)
+            .padding(.horizontal, 12).padding(.vertical, 14)
     }
 }
 
@@ -300,7 +332,11 @@ private struct TodoGroupView: View {
     @State private var dropTargeted = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        // A group is a titled band inside the inbox card (`TodoSection`), not a card of its
+        // own: a project header over its rows, with the parent drawing the hairlines between
+        // groups. The drop target is cued by tinting the band rather than by a border, since
+        // there is no longer one to thicken.
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: group.projectID == nil ? "tray" : "folder")
                     .font(.caption).foregroundStyle(.secondary)
@@ -311,26 +347,31 @@ private struct TodoGroupView: View {
                     .background(.quaternary.opacity(0.6), in: .capsule)
                     .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, group.summary.isEmpty ? 4 : 2)
             if !group.summary.isEmpty {
                 Text(group.summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 4)
             }
             LazyVStack(spacing: 0) {
                 ForEach(group.todos) { todo in
                     TodoRow(todo: todo)
-                    if todo.id != group.todos.last?.id { Divider() }
+                    // Inset from the leading edge so the separators read as row dividers
+                    // within the group rather than as breaks between groups.
+                    if todo.id != group.todos.last?.id { Divider().padding(.leading, 12) }
                 }
             }
             // Slide rows into place when the order changes (triage toggle or a
             // background re-rank), so it's visible they actually reorganized.
             .animation(.spring(response: 0.38, dampingFraction: 0.82), value: group.todos.map(\.id))
-            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(dropTargeted ? palette.accent : AppTheme.hairline,
-                              lineWidth: dropTargeted ? 2 : 1))
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(dropTargeted ? palette.accent.opacity(0.12) : .clear)
         // Drop a dragged todo here to reassign it to this group's project.
         .dropDestination(for: String.self) { ids, _ in
             guard !ids.isEmpty else { return false }
