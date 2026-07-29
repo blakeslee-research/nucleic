@@ -125,7 +125,11 @@ jobs:
       - name: Build NucleicProtocol
         run: swift build --target NucleicProtocol
       - name: Run NucleicProtocolTests
-        run: swift test --filter NucleicProtocolTests
+        # /FORCE:MULTIPLE is TEMPORARY — the CCryptoBoringSSL / CNIOBoringSSL
+        # `p_thread_callback_boringssl` collision (docs/WINDOWS_PORT.md §14.1.1). It bites here
+        # even under NUCLEIC_WINDOWS_PROTOCOL_ONLY, because NucleicProtocol itself links both
+        # Crypto and NIOSSL on Windows. Drop it when one copy prefixes the symbol.
+        run: swift test --filter NucleicProtocolTests -Xlinker "/FORCE:MULTIPLE"
 
   core:
     name: Full core (${{ matrix.arch }})
@@ -200,7 +204,8 @@ jobs:
         # declared target, so this covers nucleic-hostd / NucleicProtocolC / nucleic-smoke —
         # §12 items 10+ — not just the suite it names. Flips to required with those items.
         continue-on-error: true
-        run: swift test --filter NucleicCarbonTests -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "-LIBPATH:$env:SQLITE_LIB"
+        # /FORCE:MULTIPLE as in the protocol job — see §14.1.1.
+        run: swift test --filter NucleicCarbonTests -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "-LIBPATH:$env:SQLITE_LIB" -Xlinker "/FORCE:MULTIPLE"
 
   broker:
     name: Broker contract tests
