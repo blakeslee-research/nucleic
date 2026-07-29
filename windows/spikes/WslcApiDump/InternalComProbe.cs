@@ -52,7 +52,10 @@ internal static class InternalComProbe
         ("IWSLCSessionManager", new Guid("82A7ABC8-6B50-43FC-AB96-15FBBE7E8760"),
             "THE one that matters — OpenSessionByName/EnterSession/ListSessions, i.e. reattach"),
         ("IWSLCSession", new Guid("EF0661E4-6364-40EA-B433-E2FDF11F3519"),
-            "ListContainers/OpenContainer — enumeration and the container half of reattach"),
+            "ListContainers/OpenContainer. EXPECTED to fail here, and its failure is not a gap: a "
+            + "session is RETURNED BY the manager (OpenSessionByName/EnterSession/CreateSession), "
+            + "not QI'd off it. Probed only to confirm the manager is a manager and not a "
+            + "do-everything object"),
         ("IWSLCVirtualMachine", new Guid("B5E2D8F1-9A3C-4E6B-8D1F-7C4A2E9B6D3A"),
             "GetId → the VM GUID an AF_HYPERV bind needs. Per the IDL only a factory the SYSTEM "
             + "service owns can produce one, so this is EXPECTED to fail — probed anyway, "

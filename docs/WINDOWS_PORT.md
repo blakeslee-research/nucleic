@@ -70,7 +70,9 @@ flow needs.
 
 **Item 5 — C# broker. Done for the compat surface [Linux ✓ — 18/18 xUnit on .NET 9, AND the real
 `WslcFacade.cs` now COMPILES against the real `Microsoft.WSL.Containers` 2.9.3]. The D13
-internal-COM arm is NOT written, and §13.2 explains why it is blocked rather than merely pending.**
+internal-COM arm is NOT written, but it is now UNBLOCKED: its entry point was the missing piece and
+§13.2 records it — `WSLCCompatSessionManager` answers a QI for `IWSLCSessionManager`, confirmed on
+hardware. One `--internal-call` vtable check stands between that and writing it.**
 `Wslc/WslcFacade.cs` was rewritten from the transcription against the surface dumped from the
 shipped assembly (§13.2) — every mechanical correction in §13.1's table, plus four things that
 table did not have: `Session.Authenticate` (the producer of the `RegistryAuth` string, without
@@ -302,8 +304,8 @@ enumeration, no per-container statistics, and no pty, and that the §5 gateway a
 come from the SDK at all.
 
 **Not started:** items 11–13, 15–16, M1 (b), and M1 (a) phase 2. The D13 internal-COM arm is
-**blocked rather than pending** — see §13.2 for the CLSID/QI probe that unblocks it and the
-alternatives if it fails.
+unblocked and unwritten — §13.2 records its entry point (confirmed on hardware) and the one
+vtable check that should precede writing it.
 
 **Known Windows gaps opened but not closed by item 9** (each is a listener, not a shim):
 the Claude token proxy has no Windows host listener — `ClaudeTokenProxy`'s TCP and AF_UNIX
@@ -359,7 +361,7 @@ which is how §13.2's findings were obtained).
 | D9 | **Full remote parity:** DNS-SD advertise + QR pairing for the iPhone remote over LAN, the relay transport, AND tailnet (libtailscale built for Windows as a DLL). |
 | D10 | **x64 + ARM64 from day one.** The naros-agent OCI image gains a multi-arch (amd64+arm64) build. |
 | D11 | **Self-hosted Windows CI runners** (one x64 first, ARM64 later) for the container e2e suite; hosted runners lack nested virtualization. |
-| D13 | **Two wslc surfaces, no CLI.** The broker binds the stable compat SDK (`Microsoft.WSL.Containers`) for everything it covers, and the service-internal COM interface (`wslc.idl` — `IWSLCSessionManager`, IID `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760`) for the five things it does not: container enumeration, per-container stats, session/container reattach, pty + resize, and the VM GUID. Shelling out to `wslc.exe` is rejected — a spawn per call, scraped text, no events, and a second mechanism to maintain. The internal ABI is explicitly unstable, so the broker probes it at startup and degrades (reporting through the `capabilities` hello) instead of failing. Everything stays behind `IWslc`. See §13.1. **Amended 2026-07-29 (§13.2):** the compat arm is written and the degradation reporting is live, but the internal arm is *blocked on an entry point* — `wslc.idl` declares no activatable class, so binding `IWSLCSessionManager` depends on the compat coclass also answering a QI for it (an unrun one-line probe). Its control-plane row is void outright: `IWSLCVirtualMachine` is unreachable from a client. |
+| D13 | **Two wslc surfaces, no CLI.** The broker binds the stable compat SDK (`Microsoft.WSL.Containers`) for everything it covers, and the service-internal COM interface (`wslc.idl` — `IWSLCSessionManager`, IID `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760`) for the five things it does not: container enumeration, per-container stats, session/container reattach, pty + resize, and the VM GUID. Shelling out to `wslc.exe` is rejected — a spawn per call, scraped text, no events, and a second mechanism to maintain. The internal ABI is explicitly unstable, so the broker probes it at startup and degrades (reporting through the `capabilities` hello) instead of failing. Everything stays behind `IWslc`. See §13.1. **Amended 2026-07-29 (§13.2):** the compat arm is written and the degradation reporting is live. The internal arm's entry point is **confirmed on hardware** — `wslc.idl` declares no activatable class, but `WSLCCompatSessionManager` (`a9b7a1b9-0671-405c-95f1-e0612cb4ce8f`, the same class the SDK activates) answers a QI for `IWSLCSessionManager`. One row of D13 is void permanently, though: `IWSLCVirtualMachine` is unreachable from a client, so the control-plane/VM-GUID row is withdrawn and §5 keeps gateway TCP. |
 | D12 | **The Windows app is also a remote client.** It can pair with and render any Nucleic host (its own hostd, or a Mac) — host-picker UI, reusing the same pairing/connection code. |
 
 ---
@@ -754,8 +756,10 @@ implementation and must come from the internal COM interface:
 | `proc.resize` (and `proc.exec` with `tty: true`) | `IWSLCProcess::ResizeTty`; the compat surface has no pty at all. **Today: `unsupported`**, with `tty` absent from the `hello` capabilities. |
 | session reattach on broker restart | `IWSLCSessionManager::OpenSessionByName` / `EnterSession` — confirmed necessary on hardware, since the compat `Session` constructor is lazy and its `Start()` refuses an existing name. **Today: `session.ensure` fails `session_exists`**, naming `wsl --shutdown` as the manual remedy. |
 
-**All four are gated on an unrun probe** — `wslc.idl` declares no activatable class, so there is
-no CLSID to `CoCreateInstance`. See §13.2.
+**Entry point confirmed on hardware:** `CoCreateInstance(WSLCCompatSessionManager,
+a9b7a1b9-0671-405c-95f1-e0612cb4ce8f)` then `QueryInterface(IWSLCSessionManager,
+82A7ABC8-6B50-43FC-AB96-15FBBE7E8760)`. `wslc.idl` names no coclass, so this pairing is the thing
+to remember. See §13.2.
 
 Everything else — `session.ensure`/`terminate`, `image.*`, `container.create`/`start`/`stop`/
 `delete`, `proc.exec`/`stdin`/`signal` and the event stdio — rides the compat SDK.
@@ -1128,8 +1132,10 @@ and safe to start immediately on macOS hardware.
    `ContainerManager` and backend references (§3.1). macOS tests must stay green.
 5. **Broker** — `windows/NucleicBroker` full RPC surface (§3.3) + fake-`IWslc` tests. *Done for
    the compat surface: RPC surface, tests (18/18), and `WslcFacade.cs` rewritten against the real
-   API and compiling against the real NuGet (§13.2). The D13 internal-COM arm is blocked on the
-   CLSID/QI probe in §13.2 — that probe is the next task in the container subsystem.*
+   API and compiling against the real NuGet (§13.2). The D13 internal-COM arm is unwritten but
+   unblocked — its entry point is confirmed on hardware (§13.2), and writing it (enumeration,
+   reattach, pty) is the next task in the container subsystem, after one `--internal-call` vtable
+   check.*
 6. **Swift wslc client** — `WslcBrokerClient` / `WslcContainerEngine` /
    `WslcProcessHandle` + tests against a scripted fake broker exe (mirror the
    `fake-claude` adapter-contract pattern).
@@ -1532,30 +1538,59 @@ The API surface was re-derived the same way §13.1 describes (read `wslcsdkcs.dl
    two-line property group, and the reflection-only `WslcApiDump` spike hits none of them (it
    binds no SDK type at compile time), which is why this surfaced only when real code was written.
 
-#### The D13 internal-COM arm is blocked, not merely unwritten
+#### ANSWERED ON HARDWARE, 2026-07-29: the internal arm has an entry point
 
-D13 routes five capabilities to the service-internal `wslc.idl`. Reading that IDL directly (it and
-`WSLCCompat.idl` are in the open-source WSL repo, and both were fetched and read for this pass)
-turns up two obstacles that D13 assumed away. Neither is fatal, but both must be settled *before*
-any interop is written, or the work is speculative:
+`WslcApiDump --internal` on Windows 11 amd64 (WSL 2.9.4):
 
-- **There is no CLSID for `IWSLCSessionManager`.** The only registered coclasses in the whole set
-  are `WSLCCompatSessionManager` (`a9b7a1b9-0671-405c-95f1-e0612cb4ce8f`),
-  `WSLCCompatSessionManagerFactory` (`9fcd2067-9fc6-4efa-9eb0-698169ebf7d3`) and the WSL service's
-  own `LxssUserSession` (`a9b7a1b9-…-ce7e`). `wslc.idl` declares interfaces and no activatable
-  class, so `CoCreateInstance` has nothing to name. The likely answer — and it is a **one-line
-  probe on hardware**, which is the right next step — is that the compat coclass also implements
-  the internal interface: `CoCreateInstance(CLSID_WSLCCompatSessionManager)` then
-  `QueryInterface(IID_IWSLCSessionManager, 82A7ABC8-6B50-43FC-AB96-15FBBE7E8760)`. If that QI
-  fails, D13's internal arm has no entry point from a normal client and the decision needs
-  reopening.
-- **`IWSLCVirtualMachine` is not reachable from a client** (see the retraction in §13.1), so the
-  control-plane row of D13's table — the VM GUID for an `AF_HYPERV` bind — is void regardless.
+| Class | `IWSLCSessionManager` |
+| --- | --- |
+| **`WSLCCompatSessionManager`** `{a9b7a1b9-0671-405c-95f1-e0612cb4ce8f}` | **YES** |
+| `WSLCCompatSessionManagerFactory` `{9fcd2067-…}` | `E_NOINTERFACE` |
+| `LxssUserSession` `{a9b7a1b9-…-ce7e}` | `E_NOINTERFACE` |
+| `LxssUserSessionInBox` `{4f476546-…}` | `REGDB_E_CLASSNOTREG` (not registered on this box) |
 
-The other four rows (enumeration, stats, reattach, pty) remain correct in *what* they need and
-sound in *where* it lives; they are gated only on the CLSID/QI question above. Note that stats has
-since been served another way — the facade's cgroup read — so the internal arm's remaining value
-is enumeration, reattach and the Terminal panel.
+**So the entry point is the compat coclass itself** — the same class `wslcsdkcs.dll` activates for
+the stable SDK surface also implements the service-internal manager. One object, two faces, which
+is the ordinary COM pattern and exactly what `wslc.exe` must be doing. `CoCreateInstance` the
+compat CLSID, then `QueryInterface` for `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760`. **Record that
+CLSID as the internal arm's entry point; it is not written down in `wslc.idl`, which is what made
+this a question at all.**
+
+Two subsidiary results from the same run:
+
+- **`IWSLCVirtualMachine` is refused by every class**, which confirms §13.1's retraction *on
+  hardware* rather than by reading an IDL. The hvsocket-primary inversion was genuinely
+  unfounded, and §5's gateway-TCP ordering is now evidenced rather than merely restored.
+- **`IWSLCSession` is refused by the manager**, which is expected and not a gap: a session is
+  *returned by* `OpenSessionByName` / `EnterSession` / `CreateSession`, not QI'd off the manager.
+  It confirms the manager is a manager rather than a do-everything object.
+
+**Still unproven: that the vtable matches the IDL.** A successful QI means the object recognises
+the IID, not that its method layout is the one `wslc.idl` publishes — and that IDL says outright
+that breaking changes to it are fine. `--internal-call` settles it by calling `GetVersion`
+(slot 3, cross-checkable against the compat `WslcService.GetVersion()`) and then `ListSessions`.
+Run that before writing any interop; a mismatch there is the difference between a working arm and
+a broker that corrupts memory in the field.
+
+#### Why the arm was blocked before that run
+
+D13 routes five capabilities to the service-internal `wslc.idl`, and reading that IDL directly (it
+and `WSLCCompat.idl` are in the open-source WSL repo, and both were fetched and read for this
+pass) turned up two obstacles it had assumed away:
+
+- **There is no CLSID for `IWSLCSessionManager`.** `wslc.idl` declares interfaces and no
+  activatable class, so `CoCreateInstance` had nothing to name. The only registered coclasses
+  anywhere in the set belong to the compat surface and to the WSL service proper. **Resolved by
+  the run above:** the compat coclass answers the QI.
+- **`IWSLCVirtualMachine` is not reachable from a client** — only
+  `IWSLCVirtualMachineFactory::CreateVirtualMachine` produces one, and the SYSTEM service owns the
+  factory. **Confirmed by the run above**, so the control-plane row of D13's table is void
+  permanently, not pending.
+
+The other four rows (enumeration, stats, reattach, pty) were always correct in *what* they need
+and sound in *where* it lives. Note that stats has since been served another way — the facade's
+cgroup read — so the internal arm's remaining value is **enumeration, reattach and the Terminal
+panel**.
 
 **What to do next, in order.** The probe is written and checked in
 (`windows/spikes/WslcApiDump/InternalComProbe.cs`):
@@ -1585,14 +1620,9 @@ vtable mismatch cannot take it down, and QI alone answers the entry-point questi
 `--internal-call` then calls `GetVersion` (slot 3) and `ListSessions` to confirm the vtable really
 is the IDL's — that one *can* crash, which is itself the finding, and is why it is opt-in.
 
-Then: (a) if `IWSLCSessionManager` binds, record which CLSID answered here and write the internal
-arm for `ListContainers` / `OpenSessionByName` / `OpenContainer` / `ResizeTty` — that is what makes
-a broker restart survivable; (b) if it does not, reopen D13. The realistic alternatives are a
-durable host-side roster plus an accepted `wsl --shutdown` on broker restart, or revisiting the
-rejected CLI arm for enumeration only.
-
-The `IWSLCVirtualMachine` QI is expected to fail and is probed anyway: §13.1's retraction turned on
-reading the IDL, and a decision reversed on a reading deserves confirming against the machine.
+**Both have now been run** — see the answer above. `--internal` said yes (via
+`WSLCCompatSessionManager`); `--internal-call` is the remaining step, and it must precede any
+interop, because a QI proves the IID is recognised and says nothing about the method layout.
 
 ---
 
