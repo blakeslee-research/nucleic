@@ -1125,18 +1125,57 @@ on a real machine, and the two should agree.
 | `Process.OutputReceived(stderr, data)` | **two** events — `OutputReceived` and `ErrorReceived`, each `(byte[] data)`. The broker's `ProcOutput(procId, stderr, chunk)` sink is still right; the facade just subscribes twice. |
 | — | `Error` enum (`ImageNotFound`, `ContainerNotFound`, `ContainerNotRunning`, `SessionReserved`, `RegistryBlockedByPolicy`, …) — a better source for `data.kind` than string matching |
 
-#### The three findings that change the design
+#### The SDK's gaps are real — but the capability exists in `wslc.exe`
 
-1. **No container enumeration.** `Session` exposes `CreateContainer` and nothing that lists
-   containers. §2.3's crash-recovery contract — "on reattach, brokerd re-opens the named session
-   and re-enumerates containers, hostd then runs `ContainerManager.reconcile(activeSessions:)`"
-   — has no API behind it, and neither does the `container.list` RPC. Nor is there a
-   create-or-attach: `new Session(settings)` with an existing name either attaches or throws
-   (`Error.SessionReserved` hints at the latter). **Both need a live answer before item 11.**
-   If a restarted broker genuinely cannot rediscover containers, the options are: have hostd
-   persist the container roster itself and re-derive state per name; shell out to the `wslc` CLI
-   for enumeration; or accept that a broker restart tears the sandbox down. This is the single
-   most consequential open question in the port.
+This is the part the first pass got wrong by looking at one artifact. The three gaps below are
+confirmed by three independent sources — the C# projection, the native `wslcsdk.h` (which has no
+`WslcListContainers` either), and the official [API reference](https://wsl.dev/api-reference/) —
+so they are not an artefact of the projection. **But they are gaps in the *SDK*, not in wslc.**
+The `wslc.exe` CLI that ships in the same WSL build has all three, and addresses containers **by
+name**:
+
+```powershell
+wslc container ps                 # enumeration — what the SDK has no call for
+wslc container stats              # per-container resource usage
+wslc run --rm -it … --name web    # interactive tty, and a name to address it by later
+wslc container stop web           # …addressed by name from a DIFFERENT process
+```
+
+That last line is the important one: a container created earlier is addressable by name from a
+process that never held its handle, which means container state is **service-backed** — the
+premise §2.3's broker supervision rests on. It also strongly suggests what the native-only
+`WSLC_CONTAINER_START_FLAG_ATTACH` flag is for (attach to the existing container of that name);
+the C# `Container.Start()` takes no flags at all, so the projection is a strict subset of the
+native API here, and a future projection may simply expose it.
+
+This is a known, publicly-raised limitation:
+[microsoft/WSL#41024](https://github.com/microsoft/WSL/discussions/41024) — "The WSL Container API
+is missing many features that the wslc.exe command already has" — and it is **unanswered** by
+Microsoft, so parity is not something to plan around.
+
+**So the design does not change; the facade grows a second arm.** `IWslc` stays exactly as it is,
+and `WslcFacade` becomes a hybrid:
+
+| Path | Mechanism | Why |
+| --- | --- | --- |
+| session ensure/terminate, image pull with progress, container create/start/stop/delete, `proc.exec` + event stdio + signals | **SDK** | The hot path. Event-mode stdio is the whole reason to use the SDK — shelling out per agent turn is not viable. |
+| `container.list`, `container.state` on reattach | **`wslc container ps`** | Cold: once per broker start. §2.3's reconcile sweep gets its roster from the CLI instead of from a call that does not exist. |
+| `container.stats` | **`wslc container stats`**, or a cgroup read via `runCapturing` | Periodic and cheap either way. |
+| Terminal panel tty (§7) | **`wslc … -it`** | The SDK has no pty and no resize; the CLI does. Worth confirming resize behaviour before committing item 12 to it. |
+
+Shelling out to a CLI is not elegant, and it is exactly what a broker is for: `IWslc` is the seam
+that keeps this decision from reaching Swift. Nothing above it — `SandboxEngine`,
+`ContainerManager`, the RPC surface — is affected by which of the two arms answers a call.
+
+#### The findings themselves
+
+1. **No container enumeration in the SDK.** `Session` exposes `CreateContainer` and nothing
+   that lists containers; the native header has no `WslcListContainers` either. Resolved by the
+   CLI arm above (`wslc container ps`). What still needs a live answer is the *session* half:
+   whether `new Session(settings)` with an existing name attaches or throws
+   (`Error.SessionReserved` hints at the latter), and whether
+   `WSLC_CONTAINER_START_FLAG_ATTACH` — native-only, unexposed in C# — is the in-SDK reattach
+   primitive.
 
 2. **No per-container statistics.** There is no `GetStatistics()` — `Container` offers `Id`,
    `State`, `InitProcess` and `Inspect()` (a string). So `container.stats` →
@@ -1167,13 +1206,25 @@ changes. That needs confirming on hardware in phase 2, along with whether a `Bri
 can reach the host at that address under the default firewall. If it cannot, §5's AF_HYPERV
 fallback stops being upside and becomes the plan.
 
+#### The published docs are stale against the shipped package
+
+Microsoft Learn's own C# sample uses `MemoryMB`, `CmdLine` and `DeleteContainerFlags`; the
+assembly in 2.9.3 has `MemorySizeInMB`, `CommandLine` and `DeleteContainerOption`. The native
+header references a `WslcCanRun` that it does not declare. **Read the metadata, not the docs** —
+which is what `windows/spikes/WslcApiDump` is for, and why it stays checked in.
+
+One thing the docs did answer that metadata could not: pull progress is
+`session.PullImageAsync(options)` returning an async operation whose `.Progress` handler receives
+`(operation, ImageProgress)`. That closes the last mechanical unknown in `PullImageAsync`.
+
 #### Still unknown (needs a live run — phase 2)
 
-Whether a second `new Session(...)` with an existing name attaches or throws; whether session and
-container state survive the client process exiting (the premise of broker supervision); the
-gateway address and its reachability from a `Bridged` container; 9P latency for `git status` and
-`npm install` on an NTFS `ContainerVolume`; and the exact `PullImageAsync` progress signature
-(its parameter types did not resolve from metadata alone).
+Whether a second `new Session(...)` with an existing name attaches or throws; whether a session
+(as opposed to a container) survives the creating process exiting; whether `wslc container ps`
+sees containers the SDK created, and in what output format (a `--json`-style flag would save
+parsing); whether `wslc … -it` supports resize; the gateway address and its reachability from a
+`Bridged` container under the default firewall; and 9P latency for `git status` and `npm install`
+on an NTFS `ContainerVolume`.
 
 ---
 
