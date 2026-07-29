@@ -16,7 +16,7 @@
       CPATH                 — additive. clang appends it to the header search path without
                               disturbing MSVC/SDK auto-detection, so plain `swift build`
                               works afterwards with no flags at all.
-      -Xlinker -LIBPATH:    — passed per-invocation rather than via %LIB%. Setting %LIB%
+      -Xlinker /LIBPATH:    — passed per-invocation rather than via %LIB%. Setting %LIB%
                               would be actively harmful: clang skips emitting its own
                               -libpath: for the VC, UCRT *and* Windows SDK directories the
                               moment %LIB% is set (clang/lib/Driver/ToolChains/MSVC.cpp,
@@ -25,13 +25,23 @@
 
 .PARAMETER Target
     protocol — the wire layer only (the required CI leg; needs no SQLite).
-    core     — NucleicCore, the full Windows manifest. EXPECTED TO FAIL until the §12
-               item 7-9 shims land; its output is the M0 gap list, not a regression.
+    core     — NucleicCore, the full Windows manifest. With -Test it builds EVERY declared
+               target (nucleic-hostd, NucleicProtocolC, nucleic-smoke) and runs
+               NucleicCarbonTests. Both build and test are green on Windows 11 amd64 as of
+               2026-07-29, so a failure here is a REGRESSION, not a gap — this leg used to
+               be reported as expected-to-fail and that wording is exactly what let a real
+               `git` spawn bug read as an items-10+ gap for a day.
     broker   — the C# nucleic-brokerd contract tests (no Swift involved).
     all      — all three, continuing past a failing leg.
 
 .PARAMETER Test
     Run the leg's tests instead of just building it.
+
+.PARAMETER VcpkgRoot
+    An existing vcpkg checkout to use. Otherwise the script looks at %VCPKG_INSTALLATION_ROOT%,
+    the %LOCALAPPDATA%\vcpkg\vcpkg.path.txt breadcrumb, %LOCALAPPDATA%\Programs\vcpkg,
+    %USERPROFILE%\vcpkg and C:\vcpkg, and clones one into %LOCALAPPDATA%\Programs\vcpkg if none
+    of those hold a vcpkg.exe.
 
 .PARAMETER Persist
     Also save CPATH to your *user* environment, so future shells and editors resolve
@@ -65,32 +75,57 @@ function Initialize-SQLite {
     if (-not $Triplet) {
         # -static-md links SQLite statically against the DYNAMIC CRT — matching what the
         # Swift toolchain uses, so the CRT agrees and there's no sqlite3.dll to place
-        # beside every test binary.
+        # beside every test binary. `-nucleic` is our overlay triplet (windows/vcpkg-triplets):
+        # same thing plus SQLITE_ENABLE_SNAPSHOT, which GRDB's system-SQLite path requires and
+        # the stock port compiles out.
         $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
-        $script:Triplet = "$arch-windows-static-md"
+        $script:Triplet = "$arch-windows-static-md-nucleic"
     }
+    $overlay = Join-Path $repo 'windows\vcpkg-triplets'
 
-    $root = $VcpkgRoot
-    if (-not $root) { $root = $env:VCPKG_INSTALLATION_ROOT }
-    if (-not $root -or -not (Test-Path (Join-Path $root 'vcpkg.exe'))) {
-        $root = Join-Path $env:LOCALAPPDATA 'vcpkg'
-    }
+    # `%LOCALAPPDATA%\vcpkg` is NOT a candidate install root, and must never be a clone target:
+    # that path is vcpkg's own per-user DATA directory (registries, downloads, and the
+    # `vcpkg.path.txt` breadcrumb naming the real root), so it exists — non-empty, no `.git` —
+    # on any machine where vcpkg has merely *run* once. Cloning into it fails with "destination
+    # path already exists and is not an empty directory". We only ever read it, for that
+    # breadcrumb; a clone of our own goes to the conventional per-user install location.
+    $breadcrumb = Join-Path $env:LOCALAPPDATA 'vcpkg\vcpkg.path.txt'
+    $known = @(
+        $VcpkgRoot
+        $env:VCPKG_INSTALLATION_ROOT
+        $(if (Test-Path $breadcrumb) { (Get-Content $breadcrumb -Raw).Trim() })
+        (Join-Path $env:LOCALAPPDATA 'Programs\vcpkg')
+        (Join-Path $env:USERPROFILE 'vcpkg')
+        'C:\vcpkg'
+    )
+    $root = $known | Where-Object { $_ -and (Test-Path (Join-Path $_ 'vcpkg.exe')) } | Select-Object -First 1
 
-    if (-not (Test-Path (Join-Path $root '.git'))) {
-        Write-Step "Cloning vcpkg to $root (one time)"
-        git clone --depth 1 https://github.com/microsoft/vcpkg $root | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
-    }
-    if (-not (Test-Path (Join-Path $root 'vcpkg.exe'))) {
+    if (-not $root) {
+        # Nothing usable found. Clone into the per-user install location — unless the caller
+        # named a root, in which case honour it (they may be pointing at a fresh directory).
+        $root = if ($VcpkgRoot) { $VcpkgRoot } else { Join-Path $env:LOCALAPPDATA 'Programs\vcpkg' }
+        if (-not (Test-Path (Join-Path $root '.git'))) {
+            # `git clone` refuses a non-empty destination, and the resulting error says nothing
+            # about what to do — so diagnose it here, where the remedy is known.
+            if ((Test-Path $root) -and (Get-ChildItem $root -Force | Select-Object -First 1)) {
+                throw ("$root exists, is not empty, and holds neither vcpkg.exe nor a git " +
+                    "checkout. Point the script at your vcpkg with -VcpkgRoot <path>, or " +
+                    "remove that directory.")
+            }
+            Write-Step "Cloning vcpkg to $root (one time)"
+            git clone --depth 1 https://github.com/microsoft/vcpkg $root | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
+        }
         Write-Step 'Bootstrapping vcpkg (one time)'
         & (Join-Path $root 'bootstrap-vcpkg.bat') -disableMetrics | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
     }
+    Write-Note "vcpkg root: $root"
 
     $prefix = Join-Path $root "installed\$Triplet"
     if (-not (Test-Path (Join-Path $prefix 'include\sqlite3.h'))) {
         Write-Step "Installing sqlite3:$Triplet (one time, a few minutes)"
-        & (Join-Path $root 'vcpkg.exe') install "sqlite3:$Triplet" | Out-Host
+        & (Join-Path $root 'vcpkg.exe') install "sqlite3:$Triplet" "--overlay-triplets=$overlay" | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "vcpkg install sqlite3:$Triplet failed" }
     }
 
@@ -125,9 +160,28 @@ function Invoke-Swift([string[]]$SwiftArgs, [hashtable]$Sql) {
     # depends on clang honouring CPATH — if it didn't, the failure would be an inscrutable
     # "'sqlite3.h' file not found" from inside GRDB's module build. -Xlinker only matters
     # when something actually links (tests, executables); a library build needs just the -I.
+    #
+    # TEMPORARY — /FORCE:MULTIPLE (docs/WINDOWS_PORT.md §14.1.1). swift-crypto's
+    # CCryptoBoringSSL and swift-nio-ssl's CNIOBoringSSL both land in every Windows link, and
+    # `p_thread_callback_boringssl` (crypto/thread_win.cc) collides between them: BoringSSL's
+    # prefix maps are generated by building on a POSIX host, so symbols from the Windows-only
+    # translation units are never prefixed. The same pair links clean on Linux, where the
+    # equivalent file is thread_pthread.c and IS prefixed. Drop this flag the moment one copy
+    # carries the prefix — it is global, so it also downgrades any FUTURE duplicate to a
+    # warning. Read the warnings.
     $full = @($SwiftArgs) + @(
+        # Index-while-building costs real per-file work (`-index-store-path` +
+        # `-index-system-modules` on every frontend job) and nothing consumes the store from a
+        # command-line build — it exists for editors. Off here; CI leaves it at the default,
+        # where a cold index nothing reads costs nothing either way.
+        '--disable-index-store',
         '-Xcc', "-I$($Sql.Include)",
-        '-Xlinker', "-LIBPATH:$($Sql.Lib)")
+        # `/LIBPATH:`, NOT `-LIBPATH:`. A leading `-L` is claimed by the driver's GNU-style
+        # library-path flag, so `-LIBPATH:C:\…\lib` is read as `-L` + `IBPATH:C:\…\lib` and
+        # re-emitted to the linker as `-libpath:IBPATH:C:\…\lib` — a directory that exists
+        # nowhere, and the only symptom is `lld-link: could not open 'sqlite3.lib'`.
+        '-Xlinker', "/LIBPATH:$($Sql.Lib)",
+        '-Xlinker', '/FORCE:MULTIPLE')
     Write-Note "swift $($full -join ' ')"
     # Out-Host, not the pipeline: a native command's stdout would otherwise become this
     # function's return value, and the caller's exit-code check would see an array.
@@ -154,7 +208,9 @@ function Build-Protocol([hashtable]$sql) {
 
 function Build-Core([hashtable]$sql) {
     Write-Step 'core: building NucleicCore (full Windows manifest)'
-    Write-Note 'Expected to fail until the §12 item 7-9 shims land — the errors ARE the M0 gap list.'
+    if ($Test) {
+        Write-Note '-Test builds EVERY target (hostd, NucleicProtocolC, smoke) and runs NucleicCarbonTests.'
+    }
     # NucleicCore only EXISTS when NUCLEIC_WINDOWS_PROTOCOL_ONLY is absent: with it set,
     # Package.swift narrows the manifest to [NucleicProtocol, NucleicProtocolTests] and this
     # fails with "no target named 'NucleicCore'". CI never sets it for this job, but a local
@@ -200,16 +256,15 @@ try {
 
     Write-Host ''
     Write-Step 'Summary'
+    # No leg is excused any more. Every one of them has been green on Windows at least once,
+    # so a red leg is a regression to look at — not a status quo to scroll past.
     foreach ($k in $results.Keys) {
         $ok = $results[$k] -eq 0
-        # core is the known-failing gap probe; don't report it as a red build.
-        $label = if ($ok) { 'PASS' } elseif ($k -eq 'core') { 'FAIL (expected — gap list)' } else { 'FAIL' }
-        $color = if ($ok) { 'Green' } elseif ($k -eq 'core') { 'Yellow' } else { 'Red' }
-        Write-Host ("    {0,-9} {1}" -f $k, $label) -ForegroundColor $color
+        Write-Host ("    {0,-9} {1}" -f $k, $(if ($ok) { 'PASS' } else { 'FAIL' })) `
+            -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
     }
 
-    # core's failure is informational; anything else failing is a real build break.
-    $hard = @($results.Keys | Where-Object { $_ -ne 'core' -and $results[$_] -ne 0 })
+    $hard = @($results.Keys | Where-Object { $results[$_] -ne 0 })
     if ($hard.Count -gt 0) { exit 1 }
     exit 0
 } finally {

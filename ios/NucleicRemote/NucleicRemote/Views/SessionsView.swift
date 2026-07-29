@@ -127,8 +127,9 @@ struct SessionsView: View {
         }
     }
 
-    /// One tappable session row with its favorite / delete / archive swipe actions. Shared by
-    /// the live sections (Needs you / Running / Done) and the collapsible Archived section.
+    /// One tappable session row with its mark-done / favorite / delete / archive swipe actions.
+    /// Shared by the live sections (Needs you / Running / Done) and the collapsible Archived
+    /// section.
     @ViewBuilder
     private func sessionRow(_ summary: WireSessionSummary) -> some View {
         NavigationLink(value: summary.sessionID) {
@@ -141,6 +142,17 @@ struct SessionsView: View {
             } label: {
                 Label("Favorite", systemImage: summary.favorite ? "star.slash" : "star.fill")
             }.tint(.yellow)
+            // "Mark Done" rides behind Favorite deliberately. The leading edge's *first* button is
+            // also its full-swipe action, and marking done is the same declaration the classifier
+            // makes — on an autoship-armed chat it enqueues the merge — so it must take a
+            // deliberate tap, not a flick. Favorite keeps the full swipe it always had.
+            if store.canMarkDone(summary) {
+                Button {
+                    store.markSessionDone(summary.sessionID)
+                } label: {
+                    Label("Mark Done", systemImage: "checkmark.circle")
+                }.tint(Palette.success)
+            }
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {

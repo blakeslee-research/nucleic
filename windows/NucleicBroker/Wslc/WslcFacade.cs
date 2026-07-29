@@ -4,10 +4,43 @@ using Microsoft.WSL.Containers;
 namespace NucleicBroker.Wslc;
 
 // The REAL Microsoft.WSL.Containers adapter (docs/WINDOWS_PORT.md §1.5, §3.2), compiled
-// only with -p:UseWslc=true on Windows. The API is public preview (GA fall 2026) and its
-// exact shapes are validated by the M1 wslc spike — every mapping below that spikes prove
-// wrong gets fixed HERE, never above the IWslc seam. Until M1 runs on real hardware, treat
-// this file as the best-effort transcription of the documented object model:
+// only with -p:UseWslc=true on Windows.
+//
+// !! KNOWN WRONG AS WRITTEN — DO NOT BUILD ON IT. !!
+//
+// M1 spike (a) has run (docs/WINDOWS_PORT.md §13.1) and the real API differs from this
+// transcription in roughly twenty places. Most are renames that belong exactly here and
+// nowhere else, which is what the IWslc seam is for: GetVersion not GetServiceVersion,
+// `new Session(settings)` + Start() not CreateOrOpen, MemorySizeInMB, HostName, ImageName,
+// CreateProcess-then-Start rather than RunProcess, DeleteContainerOption, a named Signal
+// enum, RegistryAuth as a string, ImageInfo.Name/.Sha256, and two separate output events
+// instead of one with a stderr flag.
+//
+// Four things this SDK cannot do at all — enumerate containers, report per-container stats,
+// allocate/resize a pty, and attach to an existing container or session. That is not the
+// projection hiding them: `wslcsdk.dll` wraps `WSLCCompat.idl`, the deliberately-stable
+// SDK-facing COM surface, and that surface genuinely lacks them.
+//
+// They DO exist on `wslc.idl`, the service-internal COM interface `wslc.exe` itself calls
+// (IWSLCSessionManager, IID 82A7ABC8-6B50-43FC-AB96-15FBBE7E8760) — ListContainers, Stats,
+// ResizeTty, OpenContainer/Attach, OpenSessionByName, and IWSLCVirtualMachine::GetId, which
+// is the VM GUID an AF_HYPERV bind needs. Both IDLs are in the open-source WSL repo. The
+// internal one carries an explicit "ABI breaking changes are OK" warning.
+//
+// D13 (§13.1): this class binds BOTH surfaces — compat SDK for everything it covers, internal
+// COM for those five. Shelling out to `wslc.exe` was considered and rejected (a spawn per call,
+// scraped text, no events, a second mechanism to maintain). Because the internal ABI is
+// explicitly unstable, bind it defensively: probe at startup, report what bound in the
+// `capabilities` hello, and degrade — losing reattach, stats and the Terminal panel — rather
+// than failing the sandbox. All of that lives inside this class: `IWslc` does not change, so
+// nothing on the Swift side knows which surface answered.
+//
+// Also note: `ProcessSettings` has no uid/gid, so exec wraps argv in setpriv/su — which
+// §3.2 already anticipated as the fallback, so it costs nothing.
+//
+// Read §13.1 before touching this file. Fixing it is the next step of item 5, and it is
+// now a fast loop: the package restores, so `dotnet build -p:UseWslc=true` compiles it.
+//
 //   WslcService (components) → Session (VM host, images) → Container → Process.
 public sealed class WslcFacade : IWslc
 {

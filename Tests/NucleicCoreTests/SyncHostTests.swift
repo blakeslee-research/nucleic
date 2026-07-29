@@ -607,6 +607,7 @@ import NucleicProtocol
         await client.send(.dispatchTodo(TodoID(rawValue: "t1"), pid))
         await client.send(.integrate(SessionID(rawValue: "s1"), .squash))
         await client.send(.setArchived(SessionID(rawValue: "s1"), true))
+        await client.send(.markSessionDone(SessionID(rawValue: "s1")))
 
         let chats = await poll { await bridge.startedChats }
         #expect(chats.first?.message == "go")
@@ -614,6 +615,7 @@ import NucleicProtocol
         #expect(await poll { await bridge.dispatchedTodos }.first?.1 == pid)
         #expect(await poll { await bridge.integrations }.first?.1 == .squash)
         #expect(await poll { await bridge.archives }.first?.1 == true)
+        #expect(await poll { await bridge.markedDone }.first == SessionID(rawValue: "s1"))
         await host.stop()
     }
 

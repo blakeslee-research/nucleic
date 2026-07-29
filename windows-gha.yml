@@ -7,10 +7,16 @@ name: Windows
 #     NucleicProtocolTests. Runs with NUCLEIC_WINDOWS_PROTOCOL_ONLY=1 so `swift test`
 #     builds only the wire layer — NucleicCore's Windows shims land with §12 items 7–9.
 #
-#   core (EXPERIMENTAL, continue-on-error) — the same toolchain WITHOUT the flag, driving
-#     the full Windows manifest (NucleicCore + NucleicCarbonTests + nucleic-hostd +
-#     NucleicProtocolC). Expected to fail until the shims land; its log IS the M0
-#     "corelibs/toolchain gap list". Flips to required at M2.
+#   core — the same toolchain WITHOUT the flag, driving the full Windows manifest
+#     (NucleicCore + NucleicCarbonTests + nucleic-hostd + NucleicProtocolC). Two tiers,
+#     because the legs are proven to different depths (docs/WINDOWS_PORT.md §12 item 9):
+#       * the x64 `swift build --target NucleicCore` step is REQUIRED — it builds green on
+#         Windows 11 amd64 as of the item-9 shims, so a regression must turn CI red;
+#       * ARM64 is still `continue-on-error` (no ARM64 hardware has run it), and
+#         NucleicCarbonTests is a per-step probe on both arches, because `swift test`
+#         builds EVERY declared target — nucleic-hostd, NucleicProtocolC, nucleic-smoke —
+#         and those are still §12 items 10+ work. That step's log is what remains of the
+#         M0 "corelibs/toolchain gap list". Both tiers flip to required at M2.
 #
 #   broker (REQUIRED) — the C# nucleic-brokerd contract tests against FakeWslc
 #     (windows/Nucleic.sln, no wslc NuGet — that path needs -p:UseWslc=true and the M1
@@ -119,13 +125,18 @@ jobs:
       - name: Build NucleicProtocol
         run: swift build --target NucleicProtocol
       - name: Run NucleicProtocolTests
-        run: swift test --filter NucleicProtocolTests
+        # /FORCE:MULTIPLE is TEMPORARY — the CCryptoBoringSSL / CNIOBoringSSL
+        # `p_thread_callback_boringssl` collision (docs/WINDOWS_PORT.md §14.1.1). It bites here
+        # even under NUCLEIC_WINDOWS_PROTOCOL_ONLY, because NucleicProtocol itself links both
+        # Crypto and NIOSSL on Windows. Drop it when one copy prefixes the symbol.
+        run: swift test --filter NucleicProtocolTests -Xlinker "/FORCE:MULTIPLE"
 
   core:
-    name: Full core (experimental, ${{ matrix.arch }})
+    name: Full core (${{ matrix.arch }})
     needs: swift-version
-    # The M0 gap list: allowed to fail until §12 items 7–9 land, then flips to required (M2).
-    continue-on-error: true
+    # x64 is required (the NucleicCore build is green there); ARM64 has never run, so it
+    # stays advisory until a box confirms it. See the header note.
+    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
@@ -133,11 +144,13 @@ jobs:
           - arch: x64
             runner: ${{ vars.WINDOWS_X64_RUNNER || 'windows-2025' }}
             build_arch: amd64
-            vcpkg_triplet: x64-windows-static-md
+            vcpkg_triplet: x64-windows-static-md-nucleic
+            experimental: false
           - arch: arm64
             runner: ${{ vars.WINDOWS_ARM64_RUNNER || 'windows-11-arm' }}
             build_arch: arm64
-            vcpkg_triplet: arm64-windows-static-md
+            vcpkg_triplet: arm64-windows-static-md-nucleic
+            experimental: true
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Git line-ending + longpath config
@@ -156,8 +169,9 @@ jobs:
         # supplies sqlite3.h / sqlite3.lib on Windows — hence "including GRDB/SQLite linkage"
         # in the §13 M0 exit criteria. The -static-md triplet links SQLite statically against
         # the DYNAMIC CRT, matching what the Swift toolchain uses: the CRT agrees and there's
-        # no DLL to stage beside the test binaries. Stock features are enough — nothing here
-        # uses FTS or rtree.
+        # no DLL to stage beside the test binaries. Stock vcpkg FEATURES are enough — nothing
+        # here uses FTS or rtree — but the stock BUILD is not: it compiles the snapshot API out,
+        # which GRDB's system-SQLite path needs, hence the overlay triplet below.
         shell: pwsh
         run: |
           # Hosted images ship vcpkg and set VCPKG_INSTALLATION_ROOT; a self-hosted box does
@@ -175,7 +189,9 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
-          & (Join-Path $vcpkg 'vcpkg.exe') install sqlite3:${{ matrix.vcpkg_triplet }}
+          # Overlay triplet = stock -static-md + SQLITE_ENABLE_SNAPSHOT, which GRDB's
+          # system-SQLite path needs and the stock port compiles out (§14.2).
+          & (Join-Path $vcpkg 'vcpkg.exe') install sqlite3:${{ matrix.vcpkg_triplet }} "--overlay-triplets=$env:GITHUB_WORKSPACE\windows\vcpkg-triplets"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $root = Join-Path $vcpkg 'installed\${{ matrix.vcpkg_triplet }}'
           # Deliberately NOT %INCLUDE%/%LIB%: clang's MSVC driver stops auto-detecting the
@@ -184,10 +200,17 @@ jobs:
           # as ordinary -I / -LIBPATH instead.
           "SQLITE_INCLUDE=$root\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "SQLITE_LIB=$root\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Build NucleicCore (gap probe)
-        run: swift build --target NucleicCore -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "-LIBPATH:$env:SQLITE_LIB"
-      - name: Run NucleicCarbonTests
-        run: swift test --filter NucleicCarbonTests -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "-LIBPATH:$env:SQLITE_LIB"
+      - name: Build NucleicCore
+        # `/LIBPATH:`, not `-LIBPATH:` — a leading `-L` is eaten by the driver's GNU-style
+        # library-path flag and the linker ends up searching `IBPATH:C:\…` (§14.2).
+        run: swift build --target NucleicCore -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB"
+      - name: Run NucleicCarbonTests (gap probe)
+        # Advisory on BOTH arches, independently of the job tier: `swift test` builds every
+        # declared target, so this covers nucleic-hostd / NucleicProtocolC / nucleic-smoke —
+        # §12 items 10+ — not just the suite it names. Flips to required with those items.
+        continue-on-error: true
+        # /FORCE:MULTIPLE as in the protocol job — see §14.1.1.
+        run: swift test --filter NucleicCarbonTests -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB" -Xlinker "/FORCE:MULTIPLE"
 
   broker:
     name: Broker contract tests

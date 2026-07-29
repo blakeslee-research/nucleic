@@ -69,6 +69,7 @@ import Testing
             .renameSession(sid, "new title"),
             .setFavorite(sid, true),
             .setArchived(sid, false),
+            .markSessionDone(sid),
             .deleteSession(sid),
             .integrate(sid, .squash),
             .discard(sid),

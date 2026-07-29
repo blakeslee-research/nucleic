@@ -47,6 +47,31 @@ public struct GitRunner: Sendable {
         self.executable = executable
     }
 
+    /// Point `process` at `executable`, resolving a bare name (`"git"`) the way the platform
+    /// expects — through the one shared ``resolvedSpawnTarget(executable:args:path:)`` that every
+    /// host spawn site uses.
+    ///
+    /// Sharing it is the point. This method and `ChildProcess` briefly each had their own copy of
+    /// the rule, the Windows leg landed in only one of them, and every `git` call on Windows failed
+    /// with corelibs' "The file doesn't exist" (13 Carbon tests). One implementation, three callers.
+    ///
+    /// The PATH handed to the search is widened (registry + well-known dirs on Windows); the
+    /// child's own environment is composed by the caller and deliberately left alone, so a git
+    /// subprocess sees exactly what it always has.
+    private func pointAtExecutable(
+        _ process: Process, args: [String], env: [String: String]
+    ) throws {
+        let searchPath = LoginShellPATH.augment(
+            ProcessInfo.processInfo.environment.merging(env) { _, new in new })["PATH"]
+        guard let target = resolvedSpawnTarget(
+            executable: executable, args: args, path: searchPath)
+        else {
+            throw GitError.spawnFailed("\(executable): not found on PATH")
+        }
+        process.executableURL = target.executableURL
+        process.arguments = target.arguments
+    }
+
     /// Wall-clock bound for one invocation. Generous — every local git op finishes orders of
     /// magnitude faster — because it exists to catch the *pathological* hang (a blocking hook, a
     /// wedged credential helper), not to police slow-but-honest work. Network ops (clone/fetch/
@@ -59,13 +84,7 @@ public struct GitRunner: Sendable {
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
         let process = Process()
-        if executable.contains("/") {
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = args
-        } else {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [executable] + args
-        }
+        try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         var environment = ProcessInfo.processInfo.environment
@@ -96,7 +115,13 @@ public struct GitRunner: Sendable {
             (outPipe, errPipe) = try await Self.spawn(process)
         } catch {
             process.terminationHandler = nil
-            throw GitError.spawnFailed("\(executable): \(error.localizedDescription)")
+            // Report what we actually tried to launch, not just the requested name: on Windows
+            // `executable` is a bare `git` while `executableURL` is the PATH × PATHEXT match, and
+            // corelibs' "The file doesn't exist" is otherwise unattributable to either the
+            // resolved binary or the working directory.
+            throw GitError.spawnFailed(
+                "\(process.executableURL?.path ?? executable) (cwd \(cwd)): "
+                    + error.localizedDescription)
         }
 
         // Drain both pipes concurrently *before* awaiting exit: a command that fills
@@ -183,13 +208,7 @@ public struct GitRunner: Sendable {
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
         let process = Process()
-        if executable.contains("/") {
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = args
-        } else {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [executable] + args
-        }
+        try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         var environment = ProcessInfo.processInfo.environment
@@ -223,7 +242,13 @@ public struct GitRunner: Sendable {
             process.terminationHandler = nil
             try? inHandle?.close()
             try? outHandle?.close()
-            throw GitError.spawnFailed("\(executable): \(error.localizedDescription)")
+            // Report what we actually tried to launch, not just the requested name: on Windows
+            // `executable` is a bare `git` while `executableURL` is the PATH × PATHEXT match, and
+            // corelibs' "The file doesn't exist" is otherwise unattributable to either the
+            // resolved binary or the working directory.
+            throw GitError.spawnFailed(
+                "\(process.executableURL?.path ?? executable) (cwd \(cwd)): "
+                    + error.localizedDescription)
         }
         defer {
             try? inHandle?.close()
@@ -339,8 +364,30 @@ public struct GitRunner: Sendable {
     /// invocations) exhausted the 64-thread dispatch pool and stalled unrelated queue work (the
     /// 2026-07-28 hang reports show 30+ workers in this read). `DispatchIO` delivers chunks via
     /// callbacks instead; an idle pipe costs a kqueue registration, not a thread.
+    ///
+    /// Windows takes the blocking path instead, on a thread of its own — see the leg below.
     private static func readToEnd(_ handle: FileHandle) async -> Data {
-        await withCheckedContinuation { continuation in
+        #if os(Windows)
+        // There is no descriptor to give `DispatchIO` here: Foundation's `FileHandle` wraps a Win32
+        // `HANDLE`, and `fileDescriptor` is `@available(Windows, unavailable)` — "cannot perform
+        // non-owning handle to fd conversion" — so the POSIX path can't be spelled at all, never
+        // mind cast into place. Blocking read on a **dedicated** thread: the exhaustion this
+        // function was rewritten to avoid is specifically about parking libdispatch's global pool
+        // (and, from an async caller, the cooperative pool), neither of which a thread of our own
+        // touches. Costs two threads per invocation, parked in `ReadFile` and released at EOF.
+        return await withCheckedContinuation { continuation in
+            let box = HandleBox(handle)
+            let thread = Thread {
+                // Partial data on error is the honest answer, matching the POSIX leg's `done`.
+                let data = (try? box.handle.readToEnd()) ?? nil
+                try? box.handle.close()
+                continuation.resume(returning: data ?? Data())
+            }
+            thread.name = "nucleic.gitrunner.drain"
+            thread.start()
+        }
+        #else
+        return await withCheckedContinuation { continuation in
             let accumulated = PipeAccumulator()
             let io = DispatchIO(
                 type: .stream, fileDescriptor: handle.fileDescriptor, queue: ioQueue
@@ -358,8 +405,18 @@ public struct GitRunner: Sendable {
                 continuation.resume(returning: accumulated.take())
             }
         }
+        #endif
     }
 }
+
+#if os(Windows)
+/// Hands a pipe's `FileHandle` (not `Sendable`) to the drain thread that owns it from there on —
+/// the reader thread is the only thing that touches it, and it closes it before resuming.
+private struct HandleBox: @unchecked Sendable {
+    let handle: FileHandle
+    init(_ handle: FileHandle) { self.handle = handle }
+}
+#endif
 
 /// Hands a configured `Process` (not `Sendable`) across to the spawn queue. Safe: the caller
 /// finishes configuring before the hop, doesn't touch the process until the continuation resumes,

@@ -257,6 +257,11 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// verbs). A mirror must not send any of the four unless this is set; an older peer throws
     /// on the unknown tag (same gating contract as `canTransferOnRequest`). Omitted ⇒ `false`.
     public let canServeCarbon: Bool
+    /// Whether this host accepts `ClientMsg.markSessionDone` — a remote surface hand-marking a chat
+    /// "Done" (its last turn's disposition flips to `.completed`), the wire counterpart of the Mac
+    /// sidebar's "Mark Done". A client must not send it unless this is set; an older host throws on
+    /// the unknown tag (same gating contract as `canServeCarbon`). Omitted ⇒ `false`.
+    public let canMarkSessionDone: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -275,7 +280,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canRevokeCredentials: Bool = false,
         canResolveProcessStall: Bool = false,
         canTransferOnRequest: Bool = false,
-        canServeCarbon: Bool = false
+        canServeCarbon: Bool = false,
+        canMarkSessionDone: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -302,6 +308,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canResolveProcessStall = canResolveProcessStall
         self.canTransferOnRequest = canTransferOnRequest
         self.canServeCarbon = canServeCarbon
+        self.canMarkSessionDone = canMarkSessionDone
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -318,6 +325,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canResolveProcessStall
         case canTransferOnRequest
         case canServeCarbon
+        case canMarkSessionDone
     }
 
     public init(from decoder: Decoder) throws {
@@ -367,6 +375,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
         self.canServeCarbon =
             try c.decodeIfPresent(Bool.self, forKey: .canServeCarbon) ?? false
+        self.canMarkSessionDone =
+            try c.decodeIfPresent(Bool.self, forKey: .canMarkSessionDone) ?? false
     }
 }
 

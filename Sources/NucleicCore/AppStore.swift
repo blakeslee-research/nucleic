@@ -7758,9 +7758,10 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Acknowledge (dismiss) the autoship alarm on a sidebar row. Local-only for now: a peer
-    /// Mac owns its own autoship markers and the mesh wire has no acknowledge verb yet, so a
+    /// Mac owns its own autoship markers and the mesh wire has no acknowledge verb, so a
     /// remote row falls through to a no-op rather than silently doing nothing surprising —
-    /// the caller only offers the menu item on local rows (mirrors "Mark Done").
+    /// the caller only offers the menu item on local rows (as it does for "Mark Done", whose
+    /// wire verb exists but which this sidebar still offers on local rows only).
     public func acknowledgeAutoShipAlarm(_ summary: SessionSummary) async {
         guard summary.hostID == nil else { return }
         await acknowledgeAutoShipAlarm(summary.id)
@@ -11547,7 +11548,10 @@ extension AppStore: SyncHostBridge {
             canTransferOnRequest: true,
             // Carbon replication (CARBON_SHARDING §8.1): every AppStore-backed host holds a
             // shard store and serves heads/manifests/shards — mandatory (D17).
-            canServeCarbon: true)
+            canServeCarbon: true,
+            // Remote "Mark Done": every AppStore-backed host classifies dispositions, so it can
+            // honor a hand-mark from a phone exactly as the sidebar's own does.
+            canMarkSessionDone: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -12784,6 +12788,19 @@ extension AppStore: SyncHostBridge {
     public func setArchived(_ id: SessionID, _ archived: Bool) async throws {
         try await mutateSessionForRemote(id) { await $0.setArchived(archived) }
     }
+    /// A phone's (or peer Mac's) "Mark Done". Routes through the *same* `markSessionDone` the Mac
+    /// sidebar calls rather than a bare `setDisposition`, so a hand-mark from the phone finalizes
+    /// the chat identically — an autoship-armed chat ships, an idle VM suspends — instead of
+    /// only relabeling the row. The controller lookup is the `.unknownSession` gate the other
+    /// remote session verbs share; the summary push is what `mutateSessionForRemote` would have
+    /// done, issued after the finalization so the broadcast carries the settled state.
+    public func markSessionDoneRemote(_ id: SessionID) async throws {
+        guard let controller = controllers[id] else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        await markSessionDone(id)
+        await pushSessionSummary(for: controller, id: id)
+    }
     public func deleteSessionRemote(_ id: SessionID) async throws {
         await deleteSession(id)
         await pushDashboard()
@@ -13001,6 +13018,14 @@ extension AppStore: SyncHostBridge {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         await body(controller)
+        await pushSessionSummary(for: controller, id: id)
+    }
+
+    /// Re-read a session's controller and fan the refreshed summary out — the broadcast half of
+    /// `mutateSessionForRemote`, split out for remote verbs that route through an existing
+    /// `AppStore` action (which already mutates the controller its own way) rather than a bare
+    /// controller setter.
+    private func pushSessionSummary(for controller: SessionController, id: SessionID) async {
         let snapshot = await controller.snapshot
         if id == openSessionID { openSession = snapshot.session }
         // Refresh this Mac's own sidebar too — a favorite/archive/rename arriving over the

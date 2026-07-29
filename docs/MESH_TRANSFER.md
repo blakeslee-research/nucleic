@@ -283,9 +283,12 @@ through one abstraction layer rather than a separate mesh section:
   (new-chat composer picks across the mesh; `RemoteProjectView` is the overview page). Owner-side
   fixes make mirrors converge: `mutateSession`(+`ForRemote`) broadcast `sessionUpdated`, and
   `deleteSession` pushes a fresh `sessionList` (deletions had no broadcast at all).
-- **Still local-only** (hidden, not inert, for remote): Mark Done (no wire verb),
-  project-level rename/archive/delete/convert, branch/worktree/attachments/ship in
-  the composer, and the worktree-rooted chrome (panels, Build/Run, git ops).
+- **Still local-only** (hidden, not inert, for remote): Mark Done (the wire verb
+  `markSessionDone` exists — the phone's Sessions list and chat ⋯ menu use it, gated on
+  `WireCapabilities.canMarkSessionDone` — but this sidebar doesn't track that capability
+  per peer yet, so peer rows stay hidden), project-level rename/archive/delete/convert,
+  branch/worktree/attachments/ship in the composer, and the worktree-rooted chrome
+  (panels, Build/Run, git ops).
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
 

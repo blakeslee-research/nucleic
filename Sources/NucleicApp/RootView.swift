@@ -1270,7 +1270,7 @@ struct RootView: View {
                     // "Acknowledge" to quiet it without opening the chat. Opening already retires a
                     // *failure* marker, but a conflict marker persists until the work lands, so this
                     // is the only by-hand way to dismiss that one. Local-only: the mesh wire has no
-                    // acknowledge verb yet (mirrors "Mark Done").
+                    // acknowledge verb (unlike "Mark Done", which now has one for phones).
                     if summary.hostID == nil, summary.autoShipFailed || summary.autoShipConflict {
                         Button("Acknowledge", systemImage: "checkmark.shield") {
                             Task { await store.acknowledgeAutoShipAlarm(summary) }
@@ -1281,7 +1281,9 @@ struct RootView: View {
                     // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
                     // cleared without sending it another turn. Only offered while the row reads
                     // "Awaiting Input" — hidden once it's already Done or in any other state.
-                    // Local-only: the wire has no disposition verb yet.
+                    // Local rows only: the wire verb (`ClientMsg.markSessionDone`) exists and phones
+                    // use it, but this sidebar doesn't yet track `canMarkSessionDone` per peer, so a
+                    // peer's row stays hidden rather than risking an unknown-tag throw on an old Mac.
                     if summary.hostID == nil, summary.status == .awaitingInput,
                        summary.disposition != .completed {
                         Button("Mark Done", systemImage: "checkmark.circle") {

@@ -86,10 +86,14 @@ public actor TranscriptWriter {
     /// class, hang-report sweep 2026-07-28). On a private queue a blocked write costs one
     /// expendable GCD thread. Semantics are unchanged: the queue is serial, so actor
     /// isolation and operation atomicity hold exactly as before.
-    private nonisolated let ioQueue = DispatchSerialQueue(
+    ///
+    /// Via ``SerialQueueExecutor`` rather than `DispatchSerialQueue`, which exists only in the
+    /// Darwin Dispatch overlay — corelibs-libdispatch doesn't vend it, so the direct spelling
+    /// doesn't compile on Windows or Linux. Same private serial queue either way.
+    private nonisolated let ioExecutor = SerialQueueExecutor(
         label: "com.nucleic.transcript-io", qos: .utility)
     public nonisolated var unownedExecutor: UnownedSerialExecutor {
-        ioQueue.asUnownedSerialExecutor()
+        ioExecutor.asUnownedSerialExecutor()
     }
 
     public init(url: URL, header: SessionHeader) throws {

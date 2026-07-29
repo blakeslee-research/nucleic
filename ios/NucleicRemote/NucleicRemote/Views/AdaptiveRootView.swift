@@ -399,6 +399,16 @@ private struct SplitSidebar: View {
                                     } label: {
                                         Label("Favorite", systemImage: summary.favorite ? "star.slash" : "star.fill")
                                     }.tint(.yellow)
+                                    // Behind Favorite, for the same reason as the compact list:
+                                    // the first leading button is the full-swipe action, and
+                                    // marking done can enqueue an autoship merge.
+                                    if store.canMarkDone(summary) {
+                                        Button {
+                                            store.markSessionDone(summary.sessionID)
+                                        } label: {
+                                            Label("Mark Done", systemImage: "checkmark.circle")
+                                        }.tint(Palette.success)
+                                    }
                                 }
                                 .swipeActions(edge: .trailing) {
                                     Button(role: .destructive) {

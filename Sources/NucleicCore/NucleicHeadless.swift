@@ -1,4 +1,7 @@
 import Foundation
+// For `unsetenv` below: on Windows that name is NucleicProtocol's POSIX stand-in, not libc's.
+// (Every other file here gets NucleicProtocol via a type it names; this one otherwise wouldn't.)
+import NucleicProtocol
 
 /// Shared bring-up for the headless hosts — `nucleicd` (the Covalence runner,
 /// docs/COVALENCE_RUNNER.md §9) and `nucleic-hostd` (the Windows host,

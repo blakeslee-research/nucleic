@@ -28,6 +28,14 @@ import Foundation
 // behind platform legs (NIO on Windows / Darwin-only respectively).
 
 #if os(Windows)
+/// Win32 `BOOL` is imported as Swift's own `Bool` by current toolchains, but as the `WindowsBool`
+/// struct by older ones — and `WindowsBool` can't stand alone in a condition, so every Win32 call
+/// site here spells the test `.boolValue`. Giving `Bool` the same member keeps those call sites
+/// compiling under either importer instead of splitting them behind a toolchain check.
+extension Bool {
+    @inline(__always) var boolValue: Bool { self }
+}
+
 /// Resolve a bare executable name against `path` the way `CreateProcess` would if it did the
 /// searching — every `PATH` directory crossed with every `PATHEXT` extension, plus the name as
 /// given (so an explicit `git.exe` still resolves).
@@ -44,13 +52,25 @@ func windowsResolveExecutable(_ name: String, path: String?) -> String? {
     let hasExtension = extensions.contains {
         name.lowercased().hasSuffix($0.lowercased())
     }
-    let candidates = hasExtension ? [name] : [name] + extensions.map { name + $0 }
+    // PATHEXT candidates FIRST, the bare name last. `CreateProcess` can only launch a real binary,
+    // and cmd resolves a bare `git` by trying the PATHEXT extensions — so preferring the
+    // extension-less name would pick a same-named script or data file that can't be launched.
+    let candidates = hasExtension ? [name] : extensions.map { name + $0 } + [name]
 
     for directory in (path ?? "").split(separator: ";", omittingEmptySubsequences: true) {
         let base = String(directory)
         for candidate in candidates {
             let full = (base as NSString).appendingPathComponent(candidate)
-            if fm.isExecutableFile(atPath: full) { return full }
+            // `fileExists`, NOT `isExecutableFile`: corelibs-foundation's Windows
+            // `isExecutableFile(atPath:)` answers from the PATHEXT-style extension rather than the
+            // file, returning true for paths that do not exist. That resolved `git` to a
+            // `git.COM` in whatever directory happens to be first on PATH — `Process.run()` then
+            // failed with "The file doesn't exist", naming a file nothing had ever created.
+            // A directory is excluded too: `<dir>\git\` must not shadow `<dir>\git.exe`.
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: full, isDirectory: &isDirectory), !isDirectory.boolValue {
+                return full
+            }
         }
     }
     return nil

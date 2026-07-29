@@ -22,6 +22,12 @@ public enum ClientMsg: Sendable, Equatable {
     case renameSession(SessionID, String)
     case setFavorite(SessionID, Bool)
     case setArchived(SessionID, Bool)
+    /// Hand-mark a chat "Done" — flip its last turn's disposition to `.completed` so a chat stuck
+    /// reading "Awaiting Input" drops out of "needs you" (the wire counterpart of the Mac sidebar's
+    /// "Mark Done"). A no-op on the host unless the chat is idle at `.awaitingInput`, the only state
+    /// the disposition refines. `.control` scope. Send only when the host advertised
+    /// `WireCapabilities.canMarkSessionDone`; an older host throws on the unknown tag.
+    case markSessionDone(SessionID)
     case deleteSession(SessionID)
     case integrate(SessionID, IntegrationMode)
     case discard(SessionID)
@@ -520,6 +526,8 @@ extension ClientMsg: Codable {
             self = .setArchived(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decode(Bool.self, forKey: .flag))
+        case "markSessionDone":
+            self = .markSessionDone(try c.decode(SessionID.self, forKey: .sessionID))
         case "deleteSession": self = .deleteSession(try c.decode(SessionID.self, forKey: .sessionID))
         case "integrate":
             self = .integrate(
@@ -690,6 +698,8 @@ extension ClientMsg: Codable {
             try c.encode("setArchived", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encode(flag, forKey: .flag)
+        case .markSessionDone(let id):
+            try c.encode("markSessionDone", forKey: .t); try c.encode(id, forKey: .sessionID)
         case .deleteSession(let id):
             try c.encode("deleteSession", forKey: .t); try c.encode(id, forKey: .sessionID)
         case .integrate(let id, let mode):

@@ -586,6 +586,12 @@ actor ConnectionHandler {
         case .setArchived(let id, let flag):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.setArchived(id, flag) }
+        case .markSessionDone(let id):
+            // The remote surface's "Mark Done" — the same declaration the Mac sidebar's makes, so
+            // the host finalizes it identically (an autoship-armed chat ships). Gated client-side
+            // on `WireCapabilities.canMarkSessionDone`.
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.markSessionDoneRemote(id) }
         case .deleteSession(let id):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.deleteSessionRemote(id) }

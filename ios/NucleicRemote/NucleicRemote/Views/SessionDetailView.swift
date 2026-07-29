@@ -322,6 +322,14 @@ struct SessionDetailView: View {
 
     @ViewBuilder
     private func sessionActions(_ summary: WireSessionSummary) -> some View {
+        // "Awaiting Input" that's actually done: flip it to "Done" by hand so a chat stuck on the
+        // wrong state clears without spending another turn on it. Offered only while the gate holds
+        // (`store.canMarkDone`), mirroring the Mac sidebar's own condition.
+        if store.canMarkDone(summary) {
+            Button { store.markSessionDone(sessionID) } label: {
+                Label("Mark Done", systemImage: "checkmark.circle")
+            }
+        }
         Button { renameDraft = summary.title; showRename = true } label: {
             Label("Rename", systemImage: "pencil")
         }

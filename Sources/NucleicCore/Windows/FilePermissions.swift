@@ -17,9 +17,9 @@ import WinSDK
 /// inside a hardened directory start out hardened even if a writer forgets to call back here —
 /// the moral equivalent of a 0700 dir.
 ///
-/// [CI-pending] Every call in this file is transcribed from the Win32 SDK and is first exercised
-/// by the `core` job in `.github/workflows/windows.yml`; no Windows hardware was reachable when
-/// it was written.
+/// Compiles and links on Windows 11 amd64 (2026-07-29). The DACL itself is not yet asserted by a
+/// test — nothing in the Carbon suite reads back an ACL — so treat "owner only" here as reviewed
+/// and building, not proven. A round-trip test belongs with the DPAPI `CredentialStore` (§4.2).
 enum WindowsFilePermissions {
     struct Failure: Error, CustomStringConvertible {
         let api: String
@@ -80,8 +80,9 @@ enum WindowsFilePermissions {
     /// the ACL is built and installed *inside* the closure rather than the SID being returned.
     private static func withCurrentUserSID(_ body: (PSID) throws -> Void) throws {
         var token: HANDLE?
-        // `.boolValue` throughout: Win32 `BOOL` imports as `WindowsBool`, not `Bool`, so it can't
-        // stand alone in a condition.
+        // `.boolValue` throughout: older toolchains import Win32 `BOOL` as `WindowsBool`, which
+        // can't stand alone in a condition. See the `Bool.boolValue` shim in WindowsSupport.swift
+        // for why that spelling works on toolchains that import it as plain `Bool` too.
         guard OpenProcessToken(GetCurrentProcess(), DWORD(TOKEN_QUERY), &token).boolValue,
             let token
         else {

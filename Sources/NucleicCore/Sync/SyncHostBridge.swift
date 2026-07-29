@@ -59,6 +59,12 @@ public protocol SyncHostBridge: Sendable {
     func renameSession(_ id: SessionID, to title: String) async throws
     func setFavorite(_ id: SessionID, _ favorite: Bool) async throws
     func setArchived(_ id: SessionID, _ archived: Bool) async throws
+    /// Hand-mark a chat "Done" (`ClientMsg.markSessionDone`, scope ≥ control): flip its last turn's
+    /// disposition to `.completed` so a chat stuck reading "Awaiting Input" drops out of "needs
+    /// you". A no-op unless the chat is idle at `.awaitingInput`. Defaulted no-op so bridges that
+    /// don't classify dispositions keep compiling — they just shouldn't advertise
+    /// `canMarkSessionDone`.
+    func markSessionDoneRemote(_ id: SessionID) async throws
     func deleteSessionRemote(_ id: SessionID) async throws
     func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws
     func discard(_ id: SessionID) async throws
@@ -325,6 +331,7 @@ extension SyncHostBridge {
     /// Default host kind: a Mac. A runner host overrides this to `.cloud`.
     public var hostKind: PeerKind { get async { .mac } }
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
+    public func markSessionDoneRemote(_ id: SessionID) async throws {}
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
