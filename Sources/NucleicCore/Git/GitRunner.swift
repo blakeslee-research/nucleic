@@ -339,14 +339,33 @@ public struct GitRunner: Sendable {
     /// invocations) exhausted the 64-thread dispatch pool and stalled unrelated queue work (the
     /// 2026-07-28 hang reports show 30+ workers in this read). `DispatchIO` delivers chunks via
     /// callbacks instead; an idle pipe costs a kqueue registration, not a thread.
+    ///
+    /// Windows takes the blocking path instead, on a thread of its own — see the leg below.
     private static func readToEnd(_ handle: FileHandle) async -> Data {
-        await withCheckedContinuation { continuation in
+        #if os(Windows)
+        // There is no descriptor to give `DispatchIO` here: Foundation's `FileHandle` wraps a Win32
+        // `HANDLE`, and `fileDescriptor` is `@available(Windows, unavailable)` — "cannot perform
+        // non-owning handle to fd conversion" — so the POSIX path can't be spelled at all, never
+        // mind cast into place. Blocking read on a **dedicated** thread: the exhaustion this
+        // function was rewritten to avoid is specifically about parking libdispatch's global pool
+        // (and, from an async caller, the cooperative pool), neither of which a thread of our own
+        // touches. Costs two threads per invocation, parked in `ReadFile` and released at EOF.
+        return await withCheckedContinuation { continuation in
+            let box = HandleBox(handle)
+            let thread = Thread {
+                // Partial data on error is the honest answer, matching the POSIX leg's `done`.
+                let data = (try? box.handle.readToEnd()) ?? nil
+                try? box.handle.close()
+                continuation.resume(returning: data ?? Data())
+            }
+            thread.name = "nucleic.gitrunner.drain"
+            thread.start()
+        }
+        #else
+        return await withCheckedContinuation { continuation in
             let accumulated = PipeAccumulator()
-            // `numericCast`, not a plain Int32: the parameter is `dispatch_fd_t`, which is Int32
-            // on POSIX but Int on Windows, and the typealias can't be named on Linux. Same idiom
-            // as `FDFrameChannel` (docs/WINDOWS_PORT.md §14.3).
             let io = DispatchIO(
-                type: .stream, fileDescriptor: numericCast(handle.fileDescriptor), queue: ioQueue
+                type: .stream, fileDescriptor: handle.fileDescriptor, queue: ioQueue
             ) { _ in
                 // Cleanup owns the fd's end-of-life: runs once DispatchIO is done with it.
                 try? handle.close()
@@ -361,8 +380,18 @@ public struct GitRunner: Sendable {
                 continuation.resume(returning: accumulated.take())
             }
         }
+        #endif
     }
 }
+
+#if os(Windows)
+/// Hands a pipe's `FileHandle` (not `Sendable`) to the drain thread that owns it from there on —
+/// the reader thread is the only thing that touches it, and it closes it before resuming.
+private struct HandleBox: @unchecked Sendable {
+    let handle: FileHandle
+    init(_ handle: FileHandle) { self.handle = handle }
+}
+#endif
 
 /// Hands a configured `Process` (not `Sendable`) across to the spawn queue. Safe: the caller
 /// finishes configuring before the hop, doesn't touch the process until the continuation resumes,
