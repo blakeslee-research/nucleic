@@ -210,6 +210,42 @@ extension ProcessHandle {
     }
 }
 
+// MARK: - Executable resolution (shared by every host spawn site)
+
+/// What to hand `Process` in order to run `executable` with `args`, resolving a bare name the way
+/// the platform can. `nil` means the name is not on `path` — Windows only.
+///
+/// This exists because there are three host spawn sites (``ChildProcess``, `GitRunner.run`,
+/// `GitRunner.runRedirected`) and they must not each invent their own answer. They did, briefly:
+/// item 9 taught `ChildProcess` to search PATH on Windows and left `GitRunner`'s two copies
+/// pointing at `/usr/bin/env`, so every `git` call on Windows failed with "The file doesn't
+/// exist" — 13 Carbon tests, one missed call site.
+///
+/// - POSIX keeps delegating to `/usr/bin/env`, which does the PATH search itself (and reports its
+///   own exit 127 when it fails), so this never returns nil there.
+/// - Windows has no `env`, and `Process` resolves a relative `executableURL` against the *current
+///   directory* — a bare `git` would try to spawn `<cwd>\git`. So the search happens here, over
+///   PATH × PATHEXT.
+func resolvedSpawnTarget(
+    executable: String, args: [String], path: String?
+) -> (executableURL: URL, arguments: [String])? {
+    #if os(Windows)
+    // Either separator counts as "already a path": a Windows absolute path (`C:\…\git.exe`)
+    // contains no forward slash, and a caller may well hand us either spelling.
+    if executable.contains("/") || executable.contains("\\") {
+        return (URL(fileURLWithPath: executable), args)
+    }
+    guard let resolved = windowsResolveExecutable(executable, path: path) else { return nil }
+    return (URL(fileURLWithPath: resolved), args)
+    #else
+    _ = path
+    if executable.contains("/") {
+        return (URL(fileURLWithPath: executable), args)
+    }
+    return (URL(fileURLWithPath: "/usr/bin/env"), [executable] + args)
+    #endif
+}
+
 /// Spawns and monitors child processes with line-buffered stdio.
 public actor ProcessHost {
     public init() {}
@@ -251,33 +287,17 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 
     init(spec: ProcessSpec) throws {
         let process = Process()
-        #if os(Windows)
-        // No `/usr/bin/env` to lean on, and `Process` does not PATH-search: a bare name would be
-        // resolved against the cwd and fail. Do the lookup ourselves over PATH × PATHEXT (below),
-        // against the SAME widened PATH the child will receive — otherwise a `git` that only the
-        // augmented PATH can see would be declared missing here.
-        let isPath = spec.executable.contains("/") || spec.executable.contains("\\")
-        if isPath {
-            process.executableURL = URL(fileURLWithPath: spec.executable)
-        } else {
-            let searchPath = LoginShellPATH.augment(
-                ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new })["PATH"]
-            guard let resolved = windowsResolveExecutable(spec.executable, path: searchPath) else {
-                throw BackendError.spawnFailed("\(spec.executable): not found on PATH")
-            }
-            process.executableURL = URL(fileURLWithPath: resolved)
+        // Resolve against the SAME widened PATH the child will receive (below) — otherwise a `git`
+        // that only the augmented PATH can see would be declared missing here.
+        let searchPath = LoginShellPATH.augment(
+            ProcessInfo.processInfo.environment.merging(spec.env) { _, new in new })["PATH"]
+        guard let target = resolvedSpawnTarget(
+            executable: spec.executable, args: spec.args, path: searchPath)
+        else {
+            throw BackendError.spawnFailed("\(spec.executable): not found on PATH")
         }
-        process.arguments = spec.args
-        #else
-        if spec.executable.contains("/") {
-            process.executableURL = URL(fileURLWithPath: spec.executable)
-            process.arguments = spec.args
-        } else {
-            // Resolve via PATH.
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [spec.executable] + spec.args
-        }
-        #endif
+        process.executableURL = target.executableURL
+        process.arguments = target.arguments
         process.currentDirectoryURL = URL(fileURLWithPath: spec.cwd)
         // Widen PATH to the user's login-shell PATH (+ well-known install dirs) before spawning.
         // A GUI-launched app inherits launchd's minimal PATH, which omits where `claude`/`codex`/

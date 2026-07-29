@@ -181,7 +181,26 @@ its control endpoint is a BSD-socket listener with a `DispatchSource` signal han
 `swift test` builds every declared target). `FileWatcher` from the §4.3 table proved
 unnecessary — see the table's note.
 
-**M0 gap closed, 2026-07-29 — `NucleicCore` BUILDS ON WINDOWS.**
+**M0 gap closed, 2026-07-29 — the WHOLE Windows manifest builds, and NucleicCarbonTests
+runs.** `build.ps1 -Target core -Test` compiled *every* declared target on Windows 11 amd64
+— `NucleicCore`, `nucleic-hostd`, `NucleicProtocolC`, `nucleic-smoke`, `NucleicCarbonTests`
+— and ran 74 Carbon tests, of which 61 passed on the first attempt. All 13 failures had a
+single cause, and it was a **port bug, not a gap**: `GitRunner` has its own spawn path, and
+item 9 taught only `ChildProcess` to PATH-search, leaving `GitRunner` pointing at
+`/usr/bin/env`. Windows has no such file, so every `git` invocation failed with corelibs'
+"The file doesn't exist". Fixed by giving all three host spawn sites ONE resolver —
+`resolvedSpawnTarget(executable:args:path:)` in `ProcessHost.swift` — rather than a second
+copy of the rule, since a second copy is precisely what caused it. Two `Process` spawns
+elsewhere still hardcode POSIX absolute paths and will need attention before those features
+work on Windows, neither of them test-visible: `NvrsionTrunk.swift`'s `/bin/sh` and
+`GitHubCredentials.swift`'s `/usr/bin/ssh-keygen` fallback.
+
+This also retired an anti-pattern in the tooling: `build.ps1` labelled a failing `core -Test`
+"FAIL (expected — items 10+ gap list)" and exited 0, which is how a real regression read as
+a known gap. No leg is excused now — every one has been green on Windows at least once, so
+red means look.
+
+**`NucleicCore` BUILDS ON WINDOWS.**
 `.\windows\build.ps1 -Target core -Persist` is green on Windows 11 amd64 with the item-9
 shims in place. That was the M0/M2 risk the whole plan was sequenced around, and it is now
 behind us: the port is no longer speculative on the Swift side. Consequences recorded in the

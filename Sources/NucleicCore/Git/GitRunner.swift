@@ -48,38 +48,28 @@ public struct GitRunner: Sendable {
     }
 
     /// Point `process` at `executable`, resolving a bare name (`"git"`) the way the platform
-    /// expects. The POSIX leg defers to `/usr/bin/env`, which does the PATH search for us.
+    /// expects — through the one shared ``resolvedSpawnTarget(executable:args:path:)`` that every
+    /// host spawn site uses.
     ///
-    /// Windows has no `env`, and `Process` doesn't PATH-search — a bare `git` would be resolved
-    /// against the *current directory* and fail with corelibs' "The file doesn't exist". So do
-    /// the lookup here, over PATH × PATHEXT and against the SAME widened PATH the child will
-    /// receive: a `git` that only the augmented PATH can see must not be declared missing.
-    /// Mirrors `ProcessHost`'s Windows leg (`ProcessHost.swift:253`).
+    /// Sharing it is the point. This method and `ChildProcess` briefly each had their own copy of
+    /// the rule, the Windows leg landed in only one of them, and every `git` call on Windows failed
+    /// with corelibs' "The file doesn't exist" (13 Carbon tests). One implementation, three callers.
+    ///
+    /// The PATH handed to the search is widened (registry + well-known dirs on Windows); the
+    /// child's own environment is composed by the caller and deliberately left alone, so a git
+    /// subprocess sees exactly what it always has.
     private func pointAtExecutable(
         _ process: Process, args: [String], env: [String: String]
     ) throws {
-        #if os(Windows)
-        if executable.contains("/") || executable.contains("\\") {
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = args
-        } else {
-            let searchPath = LoginShellPATH.augment(
-                ProcessInfo.processInfo.environment.merging(env) { _, new in new })["PATH"]
-            guard let resolved = windowsResolveExecutable(executable, path: searchPath) else {
-                throw GitError.spawnFailed("\(executable): not found on PATH")
-            }
-            process.executableURL = URL(fileURLWithPath: resolved)
-            process.arguments = args
+        let searchPath = LoginShellPATH.augment(
+            ProcessInfo.processInfo.environment.merging(env) { _, new in new })["PATH"]
+        guard let target = resolvedSpawnTarget(
+            executable: executable, args: args, path: searchPath)
+        else {
+            throw GitError.spawnFailed("\(executable): not found on PATH")
         }
-        #else
-        if executable.contains("/") {
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = args
-        } else {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [executable] + args
-        }
-        #endif
+        process.executableURL = target.executableURL
+        process.arguments = target.arguments
     }
 
     /// Wall-clock bound for one invocation. Generous — every local git op finishes orders of
