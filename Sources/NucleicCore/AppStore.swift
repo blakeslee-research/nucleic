@@ -1543,6 +1543,15 @@ public final class AppStore: ConflictArbiter {
     public private(set) var claudeLoginInProgress = false
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
     public private(set) var codexLoginInProgress = false
+    /// The ChatGPT plan advertised by the current Codex OAuth login (`plus`, `pro`, …). This is
+    /// account metadata decoded from `~/.codex/auth.json`, never inferred from quota size. Unknown
+    /// and API-key auth stay nil so plan-gated UI is fail-closed.
+    public private(set) var codexSubscriptionPlan: String?
+    /// Re-reads the current plan after login and after Codex turns (which may rotate auth.json).
+    private let codexSubscriptionPlanProvider: @Sendable () -> String?
+
+    /// Whether the current Codex ChatGPT login is explicitly a Pro subscription.
+    public var isCodexPro: Bool { codexSubscriptionPlan == "pro" }
 
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
@@ -1569,6 +1578,9 @@ public final class AppStore: ConflictArbiter {
         codexCredentialBroker: CodexCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
+        codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
+            CodexAuthFile.currentSubscriptionPlanType()
+        },
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
@@ -1583,6 +1595,8 @@ public final class AppStore: ConflictArbiter {
         self.codexCredentialBroker = codexCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
+        self.codexSubscriptionPlanProvider = codexSubscriptionPlanProvider
+        self.codexSubscriptionPlan = codexSubscriptionPlanProvider()
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
@@ -1642,6 +1656,7 @@ public final class AppStore: ConflictArbiter {
         await noteToOpenSession("Opening Codex sign-in in your browser\u{2026}", icon: "key.fill")
         switch await codexCredentialBroker.loginInteractively() {
         case .connected:
+            refreshCodexSubscriptionPlan()
             await noteToOpenSession(
                 "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
@@ -1649,6 +1664,12 @@ public final class AppStore: ConflictArbiter {
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
         }
+    }
+
+    /// Refresh account metadata from the same Codex credential every session uses. Public so the
+    /// app can refresh after an externally-driven `codex login` without exposing credential data.
+    public func refreshCodexSubscriptionPlan() {
+        codexSubscriptionPlan = codexSubscriptionPlanProvider()
     }
 
     /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude and
@@ -8403,6 +8424,12 @@ public final class AppStore: ConflictArbiter {
                 codexUsage = usage
                 broadcast(.dashboard(await dashboardSnapshot()))
             }
+            // A Codex turn can refresh/rotate auth.json. Re-read its account claim at the terminal
+            // boundary so a plan change made outside Nucleic is reflected without relaunching.
+            if case .runFinished = event.kind,
+               (event.backend == .codex || event.backend == .codexExec) {
+                refreshCodexSubscriptionPlan()
+            }
             // A finished turn just consumed quota; refresh the precise subscription usage
             // so the indicator reflects it promptly rather than waiting for the next poll.
             if case .runFinished = event.kind, quotaPollTask != nil {
@@ -11696,6 +11723,7 @@ extension AppStore: SyncHostBridge {
     /// A remote device completed a provider sign-in on this host: leave a visible audit line
     /// and push the refreshed auth state so every connected device converges.
     private func remoteAgentLoginSucceeded(_ provider: AgentLoginProvider, from deviceID: String) async {
+        if provider == .codex { refreshCodexSubscriptionPlan() }
         let deviceLabel = pairedDevices.first { $0.deviceID == deviceID }?.label
             ?? "A paired device"
         let providerLabel = provider == .claude ? "Claude"

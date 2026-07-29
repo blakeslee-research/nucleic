@@ -419,11 +419,11 @@ public actor CodexAppServerBackend: AgentBackend {
                 "input": Self.userInput(for: run.prompt),
             ]
             // `effort` is a per-turn override; only forward a value codex accepts as a
-            // `ReasoningEffort` so an unrecognized string (e.g. Nucleic's "max") can't fail the
-            // turn. codex gpt-5.x models support low/medium/high/xhigh.
-            if let effort = run.effort?.lowercased(),
-                ["minimal", "low", "medium", "high", "xhigh"].contains(effort)
-            {
+            // `ReasoningEffort` so an unrecognized string can't fail the turn. `ultra` is the
+            // wire value for the GPT-5.6 Sol option Nucleic labels “Pro”.
+            if let effort = Self.acceptedReasoningEffort(
+                run.effort, model: run.model,
+                codexPro: CodexAuthFile.currentSubscriptionPlanType() == "pro") {
                 turnParams["effort"] = .string(effort)
             }
             let turnResult = try await rpc.request("turn/start", params: .object(turnParams))
@@ -497,6 +497,18 @@ public actor CodexAppServerBackend: AgentBackend {
                 continuation.finish(throwing: error)
             }
         }
+    }
+
+    /// Normalize a UI effort to a Codex-supported wire value. Kept pure for contract tests.
+    nonisolated static func acceptedReasoningEffort(
+        _ effort: String?, model: String?, codexPro: Bool
+    ) -> String? {
+        guard let effort = effort?.lowercased() else { return nil }
+        if effort == "ultra" {
+            return model == "gpt-5.6-sol" && codexPro ? effort : nil
+        }
+        guard ["minimal", "low", "medium", "high", "xhigh"].contains(effort) else { return nil }
+        return effort
     }
 
     private func finishRun(outcome: RunFinished.Outcome) {

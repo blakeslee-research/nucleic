@@ -160,7 +160,8 @@ struct SessionDetailView: View {
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
     private var effectiveEffort: String {
         let raw = ModelCatalog.clampedEffort(
-            session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+            session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort,
+            for: effectiveModel, codexPro: store.isCodexPro)
         // Orchestra requires Nucleic Control; if the session's project isn't under control, fall
         // back to its underlying level so the menu never shows it active where it can't run.
         if ModelCatalog.isOrchestra(raw), !isControlProject {
@@ -433,7 +434,10 @@ struct SessionDetailView: View {
 
     private var effortMenu: some View {
         Menu {
-            ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
+            ForEach(
+                ModelCatalog.efforts(for: effectiveModel, codexPro: store.isCodexPro),
+                id: \.self
+            ) { level in
                 Button { Task { await store.setOpenSessionEffort(level) } } label: {
                     choiceLabel(ModelCatalog.effortDisplayName(level),
                                 isSelected: level == effectiveEffort, isDefault: level == defaultEffort)

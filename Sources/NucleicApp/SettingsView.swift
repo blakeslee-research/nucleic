@@ -2445,7 +2445,10 @@ private struct AgentsSettingsTab: View {
                     }
                 }
                 Picker("Default \(ModelCatalog.effortNoun(for: defaultModel).lowercased())", selection: $defaultEffort) {
-                    ForEach(ModelCatalog.efforts(for: defaultModel), id: \.self) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
+                    ForEach(
+                        ModelCatalog.efforts(for: defaultModel, codexPro: store.isCodexPro),
+                        id: \.self
+                    ) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
             }
@@ -2538,13 +2541,21 @@ private struct AgentsSettingsTab: View {
         }
         .formStyle(.grouped)
         .onAppear {
-            defaultEffort = ModelCatalog.clampedEffort(defaultEffort, for: defaultModel)
+            defaultEffort = ModelCatalog.clampedEffort(
+                defaultEffort, for: defaultModel, codexPro: store.isCodexPro)
             pushDefaults()
         }
         .onChange(of: defaultModel) { _, _ in
             // A new default model may not support the stored effort (e.g. switching to Codex
             // drops "max" → "xhigh").
-            defaultEffort = ModelCatalog.clampedEffort(defaultEffort, for: defaultModel)
+            defaultEffort = ModelCatalog.clampedEffort(
+                defaultEffort, for: defaultModel, codexPro: store.isCodexPro)
+            pushDefaults()
+        }
+        .onChange(of: store.codexSubscriptionPlan) { _, _ in
+            // A login can add or remove Sol's Pro-only level while Settings is already open.
+            defaultEffort = ModelCatalog.clampedEffort(
+                defaultEffort, for: defaultModel, codexPro: store.isCodexPro)
             pushDefaults()
         }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }

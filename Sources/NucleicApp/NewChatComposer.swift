@@ -389,7 +389,8 @@ struct NewChatComposer: View {
     // Clamp to what the chosen model supports, so a stored "max" can't survive onto a Codex model.
     private var effectiveEffort: String {
         let raw = ModelCatalog.clampedEffort(
-            effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+            effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort,
+            for: effectiveModel, codexPro: store.isCodexPro)
         // Orchestra requires Nucleic Control; off-control (e.g. an override carried over when the
         // project picker changes) it falls back to its underlying level, so the menu never shows
         // it active — and a started chat never carries it — where it can't run.
@@ -474,7 +475,10 @@ struct NewChatComposer: View {
 
     private var effortMenu: some View {
         Menu {
-            ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
+            ForEach(
+                ModelCatalog.efforts(for: effectiveModel, codexPro: store.isCodexPro),
+                id: \.self
+            ) { level in
                 Button { effortOverride = level } label: {
                     choiceLabel(ModelCatalog.effortDisplayName(level),
                                 isSelected: level == effectiveEffort, isDefault: level == defaultEffort)

@@ -35,4 +35,17 @@ import Testing
     @Test func interactiveModeSelectsUserReviewer() {
         #expect(CodexAppServerBackend.approvalsReviewer(autoApprove: false) == "user")
     }
+
+    @Test func acceptsSolProWireEffortAndRejectsUnknownValues() {
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "ultra", model: "gpt-5.6-sol", codexPro: true) == "ultra")
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "ultra", model: "gpt-5.6-sol", codexPro: false) == nil)
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "ultra", model: "gpt-5.6-terra", codexPro: true) == nil)
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "pro", model: "gpt-5.6-sol", codexPro: true) == nil)
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "unknown", model: "gpt-5.6-sol", codexPro: true) == nil)
+    }
 }

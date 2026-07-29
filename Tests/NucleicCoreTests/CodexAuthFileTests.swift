@@ -16,6 +16,13 @@ struct CodexAuthFileTests {
         """
     }
 
+    private static func jwt(_ claims: [String: Any]) -> String {
+        let header = CodexOAuth.base64URL(Data(#"{"alg":"none"}"#.utf8))
+        let payload = CodexOAuth.base64URL(
+            try! JSONSerialization.data(withJSONObject: claims))
+        return "\(header).\(payload).sig"
+    }
+
     // MARK: - Parsing
 
     @Test func parsesLastRefreshWithAndWithoutFractionalSeconds() {
@@ -36,6 +43,31 @@ struct CodexAuthFileTests {
         #expect(!CodexAuthFile.isValidLogin(#"{"tokens":{"refresh_token":""}}"#))
         #expect(!CodexAuthFile.isValidLogin("not json"))
         #expect(CodexAuthFile.lastRefresh("not json") == nil)
+    }
+
+    @Test func readsPlanFromNamespacedAccessTokenClaim() {
+        let access = Self.jwt([
+            "https://api.openai.com/auth": ["chatgpt_plan_type": " Pro "],
+        ])
+        let json =
+            #"{"tokens":{"access_token":"\#(access)","id_token":"not-a-jwt","refresh_token":"ref"}}"#
+        #expect(CodexAuthFile.subscriptionPlanType(json) == "pro")
+    }
+
+    @Test func readsPlanFromLegacyIDTokenAndTopLevelClaim() {
+        let id = Self.jwt(["chatgpt_plan_type": "PLUS"])
+        let json =
+            #"{"tokens":{"access_token":"not-a-jwt","id_token":"\#(id)","refresh_token":"ref"}}"#
+        #expect(CodexAuthFile.subscriptionPlanType(json) == "plus")
+    }
+
+    @Test func missingOrMalformedPlanDoesNotGuess() {
+        let noPlan = Self.jwt(["sub": "user-1"])
+        let json =
+            #"{"tokens":{"access_token":"\#(noPlan)","id_token":"broken","refresh_token":"ref"}}"#
+        #expect(CodexAuthFile.subscriptionPlanType(json) == nil)
+        #expect(CodexAuthFile.subscriptionPlanType("not json") == nil)
+        #expect(CodexAuthFile.subscriptionPlanType(#"{"OPENAI_API_KEY":"sk-test"}"#) == nil)
     }
 
     // MARK: - Newest-wins decision

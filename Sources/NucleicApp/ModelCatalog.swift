@@ -29,9 +29,12 @@ enum ModelCatalog {
         "cursor-agent",
         "acp-agent",
     ]
-    /// All effort levels, ordered lowest → highest. A given model supports a *prefix* of
-    /// these (see `efforts(for:)`); the picker should only ever offer the supported ones.
+    /// Ordinary effort levels, ordered lowest → highest. A given model supports a *prefix* of
+    /// these (see `efforts(for:codexPro:)`); the picker should only ever offer supported ones.
     static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
+    /// Codex's wire value for the Pro-only GPT-5.6 Sol mode. The product surface calls this
+    /// reasoning level “Pro”; Codex names the underlying supported effort `ultra`.
+    static let proEffort = "ultra"
 
     /// The single **"Auto"** reasoning mode used by the ACP wrapper agents (Grok/OpenCode/OpenClaw/
     /// Hermes/Cursor): the agent picks the thinking depth itself, so the only API-level choice is `auto` —
@@ -47,13 +50,16 @@ enum ModelCatalog {
         .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp,
     ]
 
-    /// The effort levels `sku` actually supports. The ACP wrapper agents expose only their single
-    /// "Auto" reasoning (`autoEfforts`); Codex models top out at "xhigh" (confirmed from `codex
-    /// model/list`: gpt-5.x supports low/medium/high/xhigh); Claude models support the full range
-    /// incl. "max".
-    static func efforts(for sku: String) -> [String] {
+    /// The effort levels `sku` actually supports for this account. The ACP wrapper agents expose
+    /// only their single "Auto" reasoning (`autoEfforts`); ordinary Codex models top out at
+    /// "xhigh"; a ChatGPT Pro account additionally gets Sol's `ultra` wire mode, displayed as
+    /// “Pro”. Claude models support the full ordinary range including "max".
+    static func efforts(for sku: String, codexPro: Bool = false) -> [String] {
         if let backend = BackendID.forModel(sku), autoReasoningBackends.contains(backend) {
             return autoEfforts
+        }
+        if sku == "gpt-5.6-sol", codexPro {
+            return Array(efforts.prefix(4)) + [proEffort]
         }
         guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
             return efforts
@@ -70,9 +76,9 @@ enum ModelCatalog {
     /// leave an unsupported level selected (e.g. "max" carried onto a Codex model → "xhigh").
     /// Orchestra is an orchestration mode, not an API level — valid for every model (it
     /// resolves to a supported effort, `xhigh`, on the host), so it's always preserved.
-    static func clampedEffort(_ effort: String, for sku: String) -> String {
+    static func clampedEffort(_ effort: String, for sku: String, codexPro: Bool = false) -> String {
         if isOrchestra(effort) { return effort }
-        let supported = efforts(for: sku)
+        let supported = efforts(for: sku, codexPro: codexPro)
         return supported.contains(effort) ? effort : (supported.last ?? fallbackEffort)
     }
 
@@ -140,6 +146,7 @@ enum ModelCatalog {
     static func effortDisplayName(_ effort: String) -> String {
         if isOrchestra(effort) { return "Orchestra" }
         if effort == "auto" { return "Auto" }
+        if effort == proEffort { return "Pro" }
         return effort
     }
 
@@ -330,10 +337,14 @@ enum ModelCatalog {
     /// falls through `providerDefaults` (Claude → Codex → Grok) to the highest-priority connected
     /// provider, so the default is never a model whose backend the user can't reach. With nothing
     /// connected, keeps the stored/`fallback` default so the picker always has *a* selection.
-    static func resolvedDefault(connected: Set<BackendID>) -> (model: String, effort: String) {
+    static func resolvedDefault(
+        connected: Set<BackendID>, codexPro: Bool = false
+    ) -> (model: String, effort: String) {
         let storedModel = storedDefaultModel
         if let backend = BackendID.forModel(storedModel), connected.contains(backend) {
-            return (storedModel, clampedEffort(storedDefaultEffort, for: storedModel))
+            return (
+                storedModel,
+                clampedEffort(storedDefaultEffort, for: storedModel, codexPro: codexPro))
         }
         if let pick = providerDefaults.first(where: { connected.contains($0.backend) }) {
             return (pick.model, pick.effort)
@@ -344,7 +355,7 @@ enum ModelCatalog {
     /// The wire projection sent to paired phones (SYNC §5.2) so their composer/header pickers
     /// mirror this catalog — same per-backend effort caps, context windows, and grouping —
     /// without re-deriving any backend rules on-device. Built from this single source of truth.
-    static var wireCatalog: WireModelCatalog {
+    static func wireCatalog(codexPro: Bool) -> WireModelCatalog {
         let groups: [[WireModelCatalog.Model]] = modelGroups.map { group in
             group.map { sku in
                 WireModelCatalog.Model(
@@ -353,7 +364,7 @@ enum ModelCatalog {
                     backend: BackendID.forModel(sku) ?? .claudeCode,
                     contextBadge: contextBadge(for: sku),
                     contextWindow: contextWindow(for: sku),
-                    efforts: efforts(for: sku),
+                    efforts: efforts(for: sku, codexPro: codexPro),
                     effortNoun: effortNoun(for: sku))
             }
         }
@@ -361,7 +372,8 @@ enum ModelCatalog {
         // orchestra sentinel; the phone shows the raw level for everything else.
         var effortNames: [String: String] = [:]
         for sku in models {
-            for level in efforts(for: sku) where effortDisplayName(level) != level {
+            for level in efforts(for: sku, codexPro: codexPro)
+                where effortDisplayName(level) != level {
                 effortNames[level] = effortDisplayName(level)
             }
         }
