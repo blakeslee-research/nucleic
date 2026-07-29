@@ -181,8 +181,46 @@ its control endpoint is a BSD-socket listener with a `DispatchSource` signal han
 `swift test` builds every declared target). `FileWatcher` from the §4.3 table proved
 unnecessary — see the table's note.
 
-**Not started:** item 10 (protocol DLL JSON bridge + golden
-fixtures — only `np_free` + the header exist), items 11–13, 15–16, and the M1 spikes
+**M0 gap closed, 2026-07-29 — `NucleicCore` BUILDS ON WINDOWS.**
+`.\windows\build.ps1 -Target core -Persist` is green on Windows 11 amd64 with the item-9
+shims in place. That was the M0/M2 risk the whole plan was sequenced around, and it is now
+behind us: the port is no longer speculative on the Swift side. Consequences recorded in the
+tooling — the `core` job's `swift build --target NucleicCore` step is **required** on x64
+(ARM64 stays `continue-on-error`, no ARM64 box has run it), and `build.ps1` no longer bills a
+core failure as an expected gap. `swift test --filter NucleicCarbonTests` stays a per-step
+probe on both arches, because it builds EVERY declared target — `nucleic-hostd`,
+`NucleicProtocolC`, `nucleic-smoke` — which are items 10+ work, not NucleicCore.
+
+**Item 10 (in progress) — Protocol DLL.** The JSON bridge and its tag surface are done
+[macOS ✓, 77 tests across `ProtocolJSONTests` + the two wire suites]; the fixtures and the
+DLL entry points are not.
+- `Sources/NucleicProtocol/Sync/ProtocolJSON.swift` — **divergence from §6, deliberate**: the
+  bridge lives in `NucleicProtocol`, not "in the DLL layer only" as §6 sketched. §6 was written
+  assuming a hand-written per-case JSON mapping; in fact `ClientMsg`/`HostMsg` are already
+  `Codable` (tagged `{"t": …}`) and the CBOR wire codec *is* a `Codable` implementation, so the
+  JSON view rides the same conformance and there is no per-case mapping to write — or to drift.
+  Putting it in NucleicProtocol makes it testable by `NucleicProtocolTests`, which already runs
+  on macOS, Linux AND the required Windows CI leg; in the DLL it would only be reachable from a
+  Windows-only target. The DLL becomes a veneer.
+- What that leaves as real decisions, all pinned and tested: keys `.useDefaultKeys`; dates as
+  seconds-since-2001 `Double` (what CBOR already emits, so a date reads identically on both
+  sides — not ISO8601, not Unix epoch); `Data` as base64 (the one deliberate divergence from
+  CBOR, which emits a byte array — a 4 KB blob as 4,096 JSON numbers is hostile to `byte[]`);
+  non-conforming floats as `"Infinity"`/`"-Infinity"`/`"NaN"` rather than a throw; output
+  `.sortedKeys` + `.withoutEscapingSlashes` so fixtures compare byte-for-byte.
+- `ProtocolJSON.tag(of:)` — the `"t"` discriminator as an **exhaustive** switch over both enums
+  (115 cases). Adding a message kind is now a compile error until it is named, and a test
+  cross-checks every label against the `"t"` the encoder actually emits, so the switch cannot
+  silently disagree with the wire. This is the surface a C# discriminator keys on.
+- **Still open in item 10:** the `fixtures/protocol-abi/` golden corpus (one paired CBOR↔JSON
+  vector per kind — ~68 of the 115 already have constructed values inside
+  `Tests/NucleicProtocolTests`' message arrays and should be lifted rather than rewritten), and
+  the `np_client_*` / `np_projection_*` entry points, which need a NIO TCP `FrameChannel` and a
+  `SyncClient.Event` → `HostMsg` mapping (the event enum is not quite 1:1 with the message enum
+  — `.ready(Welcome)`, `.connecting` and `.closed` have no `HostMsg`, so they belong on the
+  state callback). `np_free` + the header are unchanged.
+
+**Not started:** items 11–13, 15–16, and the M1 spikes
 (which also validate `Wslc/WslcFacade.cs`'s API transcription).
 
 **Known Windows gaps opened but not closed by item 9** (each is a listener, not a shim):
@@ -741,8 +779,9 @@ rendezvous PSK auto-approves local pairing, §2.4). Callbacks fire from one dedi
 thread; C# marshals to its dispatcher.
 
 **The one real work item:** JSON encode/decode for `ClientMsg`/`HostMsg` at the ABI
-boundary (they are CBOR-coded on the wire). Implement in the DLL layer only. Lock it with
-**golden fixtures**: `fixtures/protocol-abi/` holds paired CBOR↔JSON vectors for every
+boundary (they are CBOR-coded on the wire). *Landed as `NucleicProtocol/Sync/ProtocolJSON.swift`
+rather than in the DLL — see the item-10 note in the execution status for why, and for the list
+of coder decisions it pins.* Lock it with **golden fixtures**: `fixtures/protocol-abi/` holds paired CBOR↔JSON vectors for every
 message kind, tested from Swift (`Tests/NucleicProtocolCTests`) and from C# (xUnit in
 `windows/NucleicApp.Tests`) on every CI run, so the two views cannot drift. The envelope
 already carries protocol versioning — bump fixtures with it.
@@ -894,9 +933,10 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 
 ## 12. Work breakdown
 
-> Progress: items **1–9 are implemented** (plus the item-14 CI workflow) — see "Execution
-> status" at the top of this document for per-item verification state, divergences, and
-> known gaps. Items 10–13 and 15–16 remain.
+> Progress: items **1–9 are implemented**, item **10 is half-landed** (JSON bridge + tag
+> surface done; fixtures + DLL entry points open), plus the item-14 CI workflow — see
+> "Execution status" at the top of this document for per-item verification state,
+> divergences, and known gaps. Items 11–13 and 15–16 remain.
 
 Ordered; items 1–4 are **Darwin-first refactors** verifiable by the existing macOS suite
 and safe to start immediately on macOS hardware.
