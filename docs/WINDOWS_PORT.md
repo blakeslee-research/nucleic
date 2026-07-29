@@ -1581,13 +1581,39 @@ now measured, and hand-written `ComImport` simply works — `[PreserveSig]`, `In
 for the parameters we don't use, and slot order taken from the IDL. Keep the shim in reserve for
 the one case that would still justify it (see the handoff question below), not as the default.
 
-**One thing `--internal-call` did NOT prove:** `ListSessions` returned **0 entries**, so the
-`WSLCSessionListEntry` layout — two DWORDs followed by two *inline* `wchar_t` buffers, not
-pointers — was never unmarshalled. `ListContainers` uses the same `size_is(, *Count)`
-double-pointer shape and a similar inline-buffer entry (`WSLCContainerEntry`: `Name[256]`,
-`Image[256]`, `Id[65]`, two `ULONGLONG`s, a state enum), so that layout is still untested. The
-probe now says so rather than letting an S_OK read as full validation; run
-`--session --keep --internal-call` to exercise it with a session up.
+**Enumeration is proven end-to-end.** Re-run as `--session --keep --internal-call` (create a
+session, then re-adopt it through the internal interface — §2.3's reattach story in one process),
+`ListSessions` returned `#6 "nucleic-spike" (creator pid 10720)`. The name came back **correct**,
+so the `WSLCSessionListEntry` layout — two DWORDs followed by two *inline* `wchar_t` buffers, not
+pointers — marshals as declared. `WSLCContainerEntry` (`Name[256]`, `Image[256]`, `Id[65]`, two
+`ULONGLONG`s, a state enum) is the same shape behind the same `size_is(, *Count)` double pointer,
+so `ListContainers` should follow directly.
+
+##### `OpenSessionByName` needs IMPERSONATE — brokerd will hit this
+
+The same run failed `OpenSessionByName("nucleic-spike")` with **`0x80070542`** — on the session
+`ListSessions` had *just listed by name*. That is `HRESULT_FROM_WIN32(1346)` =
+**`ERROR_BAD_IMPERSONATION_LEVEL`**, and it is a COM security failure, not a missing object: the
+service impersonates the caller to resolve a **per-user** session, and a .NET COM client is handed
+`RPC_C_IMP_LEVEL_IDENTIFY` by default — enough for the server to check who we are, not to act as
+us. `GetVersion` and `ListSessions` never impersonate, which is precisely why those two succeeded
+and made this look like a per-method capability gap.
+
+Two fixes, and the choice differs by process:
+
+- **The spike** now calls `CoSetProxyBlanket(proxy, …, RPC_C_IMP_LEVEL_IMPERSONATE, …)` on the
+  manager right after the QI. Surgical, per-proxy, and works after marshalling has happened.
+- **`nucleic-brokerd` should call `CoInitializeSecurity` with
+  `RPC_C_IMP_LEVEL_IMPERSONATE` once at startup, before its first COM call** — it covers every
+  proxy the process will ever hold, including ones handed back by other calls. It must genuinely
+  come first, or it fails `RPC_E_TOO_LATE`. Note the ordering hazard: the compat SDK makes COM
+  calls of its own, so this has to precede any `WslcService`/`Session` use in `Program.cs`, not
+  merely precede the internal arm.
+
+This is worth flagging loudly because the failure is so misleading — a security error that reads
+as "not found", on a per-user object, only on the methods that matter for reattach. The probe used
+to print "expected if no session of that name is running" underneath it; it now decodes the code
+and refuses to blame absence.
 
 ##### The handoff question — what actually sizes the internal arm
 
@@ -1604,8 +1630,9 @@ faces, so the question is whether the session handed back by `OpenSessionByName`
   need a second hand-marshalled path. That is a far bigger arm, and the case where the C++/WinRT
   shim earns its keep after all.
 
-The probe tests this (`ProbeSessionHandoff`), but it needs a live session, so it only runs when a
-name is supplied:
+The probe tests this (`ProbeSessionHandoff`), but it needs a live session AND the impersonation
+fix above, so it is **still unanswered** — the first attempt never reached the QI, because
+`OpenSessionByName` failed on the proxy blanket. Re-run now that the blanket is raised:
 
 ```powershell
 dotnet run --project windows\spikes\WslcApiDump -- --session --keep --internal-call
