@@ -5,7 +5,8 @@ import NucleicProtocol
 
 /// The **Covalence Mesh Viewer** — a standalone diagnostics window over the mesh (docs/COVALENCE_QUEUE.md,
 /// OBSERVABILITY §A.4's "in-app Diagnostics panel", scoped to Covalence). Top pane: live mesh state —
-/// every known host's presence card + connection truth, the Covalence-managed sessions on this Mac,
+/// every known host's presence card + connection truth (as a list or as a node/link graph of the
+/// mesh), the Covalence-managed sessions on this Mac,
 /// the parked dispatch queue, and in-flight transfers. Bottom pane: the structural mesh event log
 /// (`AppStore.meshDiagnostics`), filterable by category, for diagnosing why a dispatch parked, a
 /// rebalance declined, or a peer flapped. Read-only by design (the "Reset Covalence…" escape hatch
@@ -160,167 +161,106 @@ private struct MeshHealthSummaryRow: View {
 
 // MARK: - Hosts
 
-/// One row per mesh host: this Mac, every dialed peer, every host known only through a mirrored
-/// presence card, and every paired device — notably the iPhones/iPads, which only ever connect
-/// *inbound* and never cast a presence card, so the three dispatcher-facing sources miss them.
-/// Rows for the same physical Mac reached through several stale identities (re-pair / "Reset
-/// Covalence…") are collapsed to one, a display-side safety net over `reconcileSupersededMacIdentities`.
+/// The mesh's hosts, in either of two readings of the same `AppStore.meshGraph` snapshot: a list
+/// (one row per host — this Mac, every dialed peer, every host known only through a mirrored
+/// presence card, and every paired device, notably the iPhones/iPads that only ever connect
+/// *inbound* and never cast a card), or a graph (the hosts as nodes with the links between them).
+/// The list answers "what does each host look like"; the graph answers "what is connected to what".
 private struct MeshHostsSection: View {
     @Environment(AppStore.self) private var store
 
-    private struct HostEntry: Identifiable {
-        let id: String
-        let presence: RunnerPresence?
-        let peer: PeerClient.PeerPresence?
-        /// The paired-device record, when we have one — the only source of a phone's kind + name.
-        let device: PairedDevice?
-        let isSelf: Bool
-        let inbound: Bool
+    /// Which reading is showing. Remembered across window opens — a diagnostics surface someone
+    /// keeps returning to shouldn't reset the view they chose.
+    @AppStorage("nucleic.meshViewer.hostsMode") private var modeRaw = Mode.list.rawValue
+    /// The node the graph has selected, for its detail card. Not persisted: a selection is about
+    /// the question being asked right now.
+    @State private var graphSelection: String?
 
-        /// The device family, preferring the richest source that carries it.
-        var kind: PeerKind { presence?.kind ?? peer?.kind ?? device?.kind ?? .mac }
-        /// Reachable right now: this Mac itself, a live outbound dial, or a live inbound connection.
-        var online: Bool { isSelf || peer?.connected == true || inbound }
-    }
-
-    private var entries: [HostEntry] {
-        let selfID = store.syncHostID
-        let deviceByID = Dictionary(
-            store.pairedDevices.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
-        var ids: [String] = []
-        var seen: Set<String> = []
-        // Self first, then dialed peers, then presence-only hosts, then any other paired device
-        // (iPhones/iPads have no peer entry and no presence card — this is the only way they show).
-        if let selfID, seen.insert(selfID).inserted { ids.append(selfID) }
-        for peer in store.meshPeers where seen.insert(peer.deviceID).inserted {
-            ids.append(peer.deviceID)
-        }
-        for hostID in store.runnerPresenceByHost.keys.sorted()
-        where seen.insert(hostID).inserted {
-            ids.append(hostID)
-        }
-        for device in store.pairedDevices where seen.insert(device.deviceID).inserted {
-            ids.append(device.deviceID)
-        }
-        let all = ids.map { id in
-            HostEntry(
-                id: id,
-                presence: store.runnerPresenceByHost[id],
-                peer: store.meshPeers.first { $0.deviceID == id },
-                device: deviceByID[id],
-                isSelf: id == selfID,
-                inbound: store.inboundConnectedDeviceIDs.contains(id))
-        }
-        return collapsed(all)
-    }
-
-    /// Fold a Mac's superseded identities into one row: an offline session-owning host whose name
-    /// matches an *online* one is that same Mac's stale key → hidden; two offline same-named Macs
-    /// collapse to the one with the fresher card. Phones and distinct online Macs are untouched, so
-    /// two genuinely different Macs that share a name (both online) stay separate.
-    private func collapsed(_ entries: [HostEntry]) -> [HostEntry] {
-        func name(_ e: HostEntry) -> String {
-            let raw = e.isSelf ? store.syncHostName
-                : (e.device.map(\.label).flatMap { $0.isEmpty ? nil : $0 } ?? store.meshHostLabel(e.id))
-            return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }
-        func freshness(_ e: HostEntry) -> Date {
-            if let updated = e.presence?.updatedAt { return updated }
-            if let seen = e.device?.lastSeenAt { return seen }
-            return .distantPast
-        }
-        let liveMacNames = Set(entries
-            .filter { $0.kind.canOwnSessions && $0.online }
-            .map(name))
-
-        var result: [HostEntry] = []
-        var offlineIndexByName: [String: Int] = [:]
-        for e in entries {
-            // Keep self, phones, and every online host as-is.
-            guard e.kind.canOwnSessions, !e.online, !e.isSelf else { result.append(e); continue }
-            let n = name(e)
-            guard !n.isEmpty else { result.append(e); continue }
-            if liveMacNames.contains(n) { continue }  // superseded by a live identity — hide it
-            if let idx = offlineIndexByName[n] {
-                if freshness(e) > freshness(result[idx]) { result[idx] = e }  // keep the fresher card
-                continue
+    private enum Mode: String, CaseIterable {
+        case list, graph
+        var label: String {
+            switch self {
+            case .list: "List"
+            case .graph: "Graph"
             }
-            offlineIndexByName[n] = result.count
-            result.append(e)
         }
-        return result
+        var symbol: String {
+            switch self {
+            case .list: "list.bullet"
+            case .graph: "point.3.filled.connected.trianglepath.dotted"
+            }
+        }
     }
+
+    private var mode: Mode { Mode(rawValue: modeRaw) ?? .list }
+
+    /// The graph, minus the hosts we only know by hearsay — a peer's peer isn't a row this Mac
+    /// can say anything useful about, but it *is* a node worth drawing.
+    private var graph: MeshGraph { store.meshGraph }
+    private var rows: [MeshGraph.Node] { graph.nodes.filter { !$0.isIndirect } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Hosts").font(.headline)
-            if entries.isEmpty {
+            HStack {
+                Text("Hosts").font(.headline)
+                Spacer()
+                Picker("View", selection: Binding(
+                    get: { mode }, set: { modeRaw = $0.rawValue })) {
+                    ForEach(Mode.allCases, id: \.self) { mode in
+                        Label(mode.label, systemImage: mode.symbol).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            if rows.isEmpty {
                 Text("No mesh hosts known yet — is Covalence on and a device paired?")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(entries) { entry in
-                MeshHostRow(
-                    hostID: entry.id, presence: entry.presence, peer: entry.peer,
-                    device: entry.device, kind: entry.kind, isSelf: entry.isSelf,
-                    inbound: entry.inbound)
-                Divider()
+            switch mode {
+            case .list:
+                ForEach(rows) { node in
+                    MeshHostRow(node: node)
+                    Divider()
+                }
+            case .graph:
+                if !rows.isEmpty {
+                    MeshGraphView(graph: graph, selection: $graphSelection)
+                }
             }
         }
     }
 }
 
 private struct MeshHostRow: View {
-    @Environment(AppStore.self) private var store
-    let hostID: String
-    let presence: RunnerPresence?
-    let peer: PeerClient.PeerPresence?
-    let device: PairedDevice?
-    let kind: PeerKind
-    let isSelf: Bool
-    let inbound: Bool
-
-    /// Reachable right now: this Mac itself, a live outbound dial, or a live inbound connection.
-    private var online: Bool { isSelf || peer?.connected == true || inbound }
+    let node: MeshGraph.Node
 
     private var name: String {
-        if isSelf { return "\(store.syncHostName) (this Mac)" }
-        // A phone has no presence card / peer label — its paired-device record is the only name.
-        if let label = device?.label, !label.isEmpty,
-           store.meshHostLabel(hostID) == String(hostID.prefix(8)) {
-            return label
-        }
-        return store.meshHostLabel(hostID)
-    }
-
-    private var kindSymbol: String {
-        switch kind {
-        case .iphone: "iphone"
-        case .cloud: "cloud"
-        default: "desktopcomputer"
-        }
+        node.isSelf ? "\(node.label) (this Mac)" : node.label
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Circle()
-                    .fill(online ? Color.green : Color.secondary.opacity(0.4))
+                    .fill(node.online ? Color.green : Color.secondary.opacity(0.4))
                     .frame(width: 7, height: 7)
                 Label {
-                    Text(name).fontWeight(isSelf ? .semibold : .regular)
+                    Text(name).fontWeight(node.isSelf ? .semibold : .regular)
                 } icon: {
-                    Image(systemName: kindSymbol)
+                    Image(systemName: MeshGraphStyle.symbol(for: node))
                 }
-                if let transport = peer?.transport?.label {
+                if let transport = node.transport?.label {
                     Text("via \(transport)").font(.caption).foregroundStyle(.secondary)
-                } else if inbound, !isSelf {
+                } else if node.inbound, !node.isSelf {
                     Text("inbound").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if let presence {
-                    capabilityBadges(presence)
-                    loadGauge(presence)
-                } else if kind.canOwnSessions {
+                if node.hasPresenceCard {
+                    capabilityBadges
+                    loadGauge
+                } else if node.kind.canOwnSessions {
                     // A session-owning host (Mac/cloud) with no card can't be a dispatch candidate.
                     Text("no presence card").font(.caption).foregroundStyle(.secondary)
                         .help("This host hasn't cast a runner-presence card yet — "
@@ -328,20 +268,20 @@ private struct MeshHostRow: View {
                 } else {
                     // A phone/iPad is a mesh member and a controller, never a dispatch candidate —
                     // so "no presence card" would be misleading. Show its role instead.
-                    Text(online ? "connected" : "offline")
+                    Text(node.online ? "connected" : "offline")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .font(.callout)
             // A second line for what needs more room: presence age, projects, and any dial error.
             HStack(spacing: 10) {
-                if let presence {
-                    Text("\(presence.projects.count) project(s)")
-                    if presence.updatedAt > .distantPast {
-                        Text("card updated \(presence.updatedAt, style: .relative) ago")
+                if node.hasPresenceCard {
+                    Text("\(node.projectCount) project(s)")
+                    if let updated = node.presenceUpdatedAt, updated > .distantPast {
+                        Text("card updated \(updated, style: .relative) ago")
                     }
                 }
-                if let error = peer?.lastError {
+                if let error = node.lastError {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                         .lineLimit(1)
@@ -355,17 +295,17 @@ private struct MeshHostRow: View {
     }
 
     @ViewBuilder
-    private func capabilityBadges(_ presence: RunnerPresence) -> some View {
+    private var capabilityBadges: some View {
         HStack(spacing: 5) {
-            if presence.acceptsMeshDispatch {
+            if node.acceptsMeshDispatch {
                 Image(systemName: "paperplane")
                     .help("Accepts Covalence-dispatched chats")
             }
-            if peer?.canReceiveSessionTransfer == true {
+            if node.canReceiveSessionTransfer {
                 Image(systemName: "arrow.down.doc")
                     .help("Can receive session transfers (a rebalance destination)")
             }
-            if presence.canCreateProjects {
+            if node.canCreateProjects {
                 Image(systemName: "plus.square.on.square")
                     .help("Can clone a repo at dispatch time")
             }
@@ -375,15 +315,15 @@ private struct MeshHostRow: View {
     }
 
     @ViewBuilder
-    private func loadGauge(_ presence: RunnerPresence) -> some View {
-        let ratio = MeshDispatchScorer.loadRatio(presence)
-        let cap = presence.maxConcurrent.map(String.init) ?? "∞"
+    private var loadGauge: some View {
+        let ratio = node.loadRatio ?? 0
+        let cap = node.maxConcurrent.map(String.init) ?? "∞"
         HStack(spacing: 6) {
             ProgressView(value: min(ratio, 1))
                 .progressViewStyle(.linear)
-                .tint(ratio < 0.5 ? .green : (ratio < 1 ? .orange : .red))
+                .tint(MeshGraphStyle.loadColor(ratio))
                 .frame(width: 56)
-            Text("\(presence.activeSessionCount)/\(cap)")
+            Text("\(node.activeSessionCount)/\(cap)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
