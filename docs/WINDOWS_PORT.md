@@ -254,9 +254,10 @@ and an installed-but-too-old WSL answers `ERROR_NOT_SUPPORTED` (0x80070032) rath
 `REGDB_E_CLASSNOTREG` (0x80040154) a machine with nothing installed gives — opposite
 diagnoses that look alike.
 
-**`--session` has also now run** (§13.1, "live session findings"): a session is created and
-started against the real service, and the second same-named construction **did not refuse** —
-which is the opposite of what D13 inferred from `wslc.idl`, and is not yet proof of anything.
+**`--session` has also now run** (§13.1, "live session findings"), and it **confirms D13**: the
+`Session` constructor is lazy (a second one with the same name constructs fine), but `Start()`
+refuses with `ERROR_ALREADY_EXISTS`. The compat surface cannot re-adopt a running session, so
+§2.3 reattach does need the internal COM interface.
 Also worth noting for D13's drift concern: the service is **2.9.4** while the NuGet is pinned
 at 2.9.3 — the two version independently, and already have.
 
@@ -1188,7 +1189,7 @@ control plane. That is a better answer than gateway TCP, not a worse one.
 | session create/terminate, image pull with progress, container create/start/stop/delete, `proc.exec` + event stdio + signals | **compat SDK** (`Microsoft.WSL.Containers`) | The hot path, and the contractually-stable surface. Event-mode stdio is the whole reason to use the SDK at all. |
 | `container.list` / `container.state` sweep on reattach | **internal COM** — `IWSLCSession::ListContainers` | §2.3's reconcile has no compat-surface equivalent. Returns port mappings alongside, which the compat surface never exposes. |
 | `container.stats` | **internal COM** — `IWSLCContainer::Stats` (JSON) | Feeds `ContainerResourceSample`. A cgroup read via `runCapturing` is the escape hatch if this one call proves unstable. |
-| session + container reattach | **internal COM** — `IWSLCSessionManager::OpenSessionByName` / `EnterSession`, `IWSLCSession::OpenContainer`, `IWSLCContainer::Attach` | The mechanism §2.3's broker supervision assumes. **Partly in question:** a second same-named `Session` constructs and starts without refusing on 2.9.4 (§13.1 live findings), so the *session* half may be compat-reachable — pending a `wslc session ls` count. The *container* half is not: there is no enumeration on the compat surface at all. |
+| session + container reattach | **internal COM** — `IWSLCSessionManager::OpenSessionByName` / `EnterSession`, `IWSLCSession::OpenContainer`, `IWSLCContainer::Attach` | The mechanism §2.3's broker supervision assumes, **confirmed on hardware** (§13.1 live findings): a second same-named `Session` constructs — the constructor is lazy — but its `Start()` refuses with `ERROR_ALREADY_EXISTS`. The compat surface cannot re-adopt a running session, and has no container enumeration at all. |
 | Terminal panel tty (§7) | **internal COM** — `IWSLCProcess::ResizeTty`, `CreateRootNamespaceProcess(…, TtyRows, TtyColumns, …)` | The compat surface has no pty at all, so this is the only way item 12's Terminal panel is real rather than a pipe. |
 | control-plane transport (§5) | **internal COM** — `IWSLCVirtualMachine::GetId` | The VM GUID an `AF_HYPERV` bind needs. See below. |
 
@@ -1310,25 +1311,27 @@ One thing the docs did answer that metadata could not: pull progress is
 
 - **The session constructor works and `Start()` succeeds.** The compat SDK boots a real WSL VM
   from `new Session(new SessionSettings(name, storagePath))` + `Start()`, exactly as transcribed.
-- **A SECOND `Session` with the same name CONSTRUCTED, and its `Start()` also succeeded.** No
-  `WSLC_E_SESSION_RESERVED`. This contradicts what D13 inferred from the IDL — that the compat
-  surface cannot re-adopt a session and reattach must therefore go through
-  `IWSLCSessionManager::OpenSessionByName`.
-- **But it is not yet proof of attachment.** A constructed object is not an attached session:
-  construction may be lazy, and `WSLC_E_SESSION_RESERVED` exists in `wslc.idl`, so it fires under
-  *some* condition (a different user, a conflicting storage path, a session held by another
-  process). The compat surface has no enumeration, so identity cannot be settled from inside the
-  process that created them. The decisive check is `wslc session ls`: one entry means it attached,
-  two means the name is not an identity.
+- **The `Session` CONSTRUCTOR IS LAZY.** A second `Session` with the same name constructs
+  happily — it only captures settings. Its success means nothing, which is exactly how the first
+  reading of this probe got it wrong.
+- **`Start()` is where identity is enforced, and it REFUSES.** The second `Start()` fails with
+  **`ERROR_ALREADY_EXISTS` (0x800700B7)**, "Cannot create a file when that file already exists".
+  So the compat surface **cannot re-adopt a running session**, and reattach does need
+  `IWSLCSessionManager::OpenSessionByName` / `EnterSession` on the internal interface. **D13's
+  reattach row is confirmed on hardware**, not merely inferred from an IDL.
+- Note the code: `ERROR_ALREADY_EXISTS`, *not* `WSLC_E_SESSION_RESERVED` (0x80040607). The
+  reserved code exists in `wslc.idl` but evidently means something narrower — do not key on it.
+- A read on an unstarted `Session` throws `E_ILLEGAL_METHOD_CALL` (0x8000000E, "Session has not
+  been started"), which is a useful state signal for the facade.
 - **The service and the SDK version independently.** `GetVersion()` reports 2.9.4 against a NuGet
   pinned at 2.9.3 — a newer service with an older package, which is the benign direction, but it
   confirms the two move separately and that §15's pinning has to track both.
 
-**What this does to D13.** Nothing, yet, and at most one of its five justifications. If
-`wsl session ls` shows one session, the *session* half of §2.3 reattach may be reachable from the
-compat surface and that row of D13's table softens. The *container* half is untouched either way:
-there is still no container enumeration, no stats, and no pty on `WSLCCompat.idl`, which is what
-the other four rows rest on. Record the answer here before touching `WslcFacade`.
+**What this does to D13: confirms it.** The row that was in question — session reattach — is
+settled in D13's favour, and the other four never depended on this. The lesson for
+`WslcFacade` is a design one: **the constructor is not a session; `Start()` is.** Anything the
+broker does to detect or adopt an existing session must go through the internal interface, and
+the facade must not treat a constructed `Session` as evidence that one exists.
 
 #### Still unknown (needs a live run — phase 2)
 
