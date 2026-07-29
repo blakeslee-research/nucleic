@@ -106,6 +106,7 @@ extension ProtocolJSON {
         case .renameSession: "renameSession"
         case .setFavorite: "setFavorite"
         case .setArchived: "setArchived"
+        case .markSessionDone: "markSessionDone"
         case .deleteSession: "deleteSession"
         case .integrate: "integrate"
         case .discard: "discard"

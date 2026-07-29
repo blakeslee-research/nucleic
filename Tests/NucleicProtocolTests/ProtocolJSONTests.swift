@@ -52,6 +52,7 @@ import Testing
         try check(ClientMsg.listSessions)
         try check(ClientMsg.unsubscribe(sid))
         try check(ClientMsg.setFavorite(sid, true))
+        try check(ClientMsg.markSessionDone(sid))
         try check(ClientMsg.hello(Hello(deviceID: "d", deviceLabel: "PC")))
         try check(HostMsg.pong)
         try check(HostMsg.directGo)
