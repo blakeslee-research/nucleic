@@ -256,6 +256,15 @@
 8. **Hardening tail:** NucleicCoreTests on Linux (only the protocol suite runs there today —
    the fakes need `FileHandle.bytes` alternatives); checkpoint/restore to R2 (CLOUD_RUNTIME
    §3.5); golden-transcript conformance; weekly image-rebuild CI.
+9. **Mesh remote environments (§4.1).** The environment-provider seam grows a *mesh leg*: an
+   agent leases containers/VMs on other mesh members when its own host can't serve the class
+   or arch — a Windows host's agent gets a macOS VM from a Mac; an Apple-silicon host gets a
+   native x86_64 machine from an amd64 member (and vice versa); a Cloudflare runner borrows
+   tier-2 desktops and macOS VMs from the user's own Macs. Pieces: the additive
+   `environmentProfile` on the `RunnerPresence` cast; `env*` wire verbs behind
+   `WireCapabilities.canServeEnvironments` (the §11.4 recipe); fenced, idle-reaped
+   `EnvironmentLease`s; per-member/per-class serving opt-in with local caps enforced by the
+   serving member; bundle-based workspace seeding. Full design in §4.1.
 
 ## 1. Thesis
 
@@ -349,6 +358,7 @@ The runner mirrors the concept on Linux infrastructure:
 |---|---|---|---|
 | 0 — in-place | shared `nucleic-control` container | agent runs in the runner's own container (`RunSpec.container = nil`) | now |
 | 2 — Linux desktop VMs (GUI orchestration) | `linux_vm_exec` / `linux_vm_computer` | **future** — Cloudflare Containers cannot nest KVM, so tier 2 lands with self-host (QEMU/KVM on the operator's box) or an alternate provider slotted behind the same `RunnerSandboxProvider` seam | future, planned-for |
+| R — remote (any tier, another mesh member) | the same agent tools, served by a different member | `MeshEnvironmentBroker` leases the environment on a peer advertising the class/arch (§4.1) | planned (§0.2 item 9) |
 
 Scaling on the runner is by **number of runner peers**, not by fanning sessions across sandbox
 containers inside one peer: each runner runs its chats in-place (tier 0) in its own container, and
@@ -360,6 +370,67 @@ T"; the Cloudflare provider serves T0 today and rejects T2 with a typed "unsuppo
 provider" the UI can explain; a self-host provider maps T2 to a desktop VM. Agent-facing tools
 stay identical (`linux_container` now; `linux_vm_*` when tier 2 exists), so sessions are portable
 between a Mac host and a runner.
+
+### 4.1 Mesh remote environments — planned (added 2026-07-29)
+
+The tiering above is *local*: what one host can virtualize on its own silicon. The mesh adds
+the missing axis — **an agent on any mesh member can lease an environment on any other member**,
+run as a remote container/VM, whenever its own host cannot provide the class or architecture
+asked for:
+
+- a **Windows or Linux host's** agent gets a real **macOS VM** from a Mac in the mesh — macOS
+  guests exist only on Apple-silicon Virtualization.framework, so the subsystem WINDOWS_PORT
+  excludes as "cannot exist on Windows" becomes *reachable* instead of impossible;
+- an **Apple-silicon** host's agent gets a **native x86_64** Linux VM/container from an amd64
+  member (a naros box, a Windows machine, a self-host runner) instead of qemu emulation — and
+  an amd64 member borrows native arm64 the other way;
+- a **Cloudflare runner** (which cannot nest KVM — tier 2 above is "future" there) borrows
+  tier-2 Linux desktops and macOS VMs from the user's own Macs: the cloud borrowing from home,
+  the inverse of every other Covalence flow.
+
+Design — every piece reuses an existing discipline; nothing here is a new protocol:
+
+- **The seam is the same sandbox provider.** A tool call the local provider answers with the
+  typed "unsupported on this provider" (wrong class, wrong arch, caps exhausted) falls through
+  to a `MeshEnvironmentBroker`, which consults presence and leases the environment remotely.
+  Agent-facing tools are unchanged (`mac_vm_exec`/`mac_vm_computer`, `linux_vm_*`,
+  `linux_container` — they may simply be served by a different member), so sessions stay
+  portable between hosts with different local abilities.
+- **Presence carries an environment profile** — an additive field on the `RunnerPresence` cast
+  (the presence-card extension COVALENCE_QUEUE §6 anticipated): classes served
+  (`linuxContainer`, `linuxVM`, `macVM`; `windowsVM` later), native + emulated arches,
+  per-class capacity and in-use counts. Placement prefers native arch over emulation and a
+  LAN/tailnet path over the relay (computer-use frames are heavy), then least-loaded — the
+  same `MeshDispatchScorer` discipline that places sessions.
+- **Wire: the §11.4 additive recipe.** `ClientMsg.envOpen`/`envExec`/`envAction`/`envRelease`
+  gated on a new `WireCapabilities.canServeEnvironments` (client→host tags must be
+  capability-gated — `ClientMsg` decode throws on unknowns); `HostMsg.envOpened`/`envOutput`/
+  `envFrame`/`envClosed` stream results back (exec chunks, screenshots) over the same E2EE
+  Noise channel. The relay carries ciphertext only, as everywhere else.
+- **Leases, not sessions.** The session does NOT move — no Covalence-queue invariant applies,
+  and the *issuing* device is a legitimate serving target (your desk Mac serving a macOS VM to
+  a cloud runner's session is the point). The borrowing host holds an `EnvironmentLease
+  {leaseID, class, arch, epoch, idleTimeout}`, renewed by use; the serving member reaps stale
+  leases exactly the way the pool reaps runners (fencing epoch, idle timeout, never evicting
+  live work), so a dead borrower can never pin a VM slot.
+- **Caps and consent stay with the owner of the metal.** Remote leases count against the same
+  local caps as local work (`nucleic.macvm.maxConcurrent`, container caps); serving is opt-in
+  per member and per class (Settings ▸ Covalence ▸ "Serve environments to the mesh").
+  Approval semantics are unchanged: an environment tool call surfaces on the *owning*
+  session's approval pipeline (first-responder-wins) before anything reaches the serving
+  member.
+- **Workspace materialization is the transfer engine's bundle path, not a network mount.**
+  `envOpen` seeds the session's worktree into the remote environment via a
+  prerequisite-based git bundle (`haveSHAs`), and release syncs changes back the same way;
+  non-git scratch is explicitly copied, never implicitly mounted (there is no virtiofs across
+  machines).
+
+Honesty notes: a macOS guest can only ever be served by Apple silicon (Virtualization.framework
+plus Apple's license terms) — the mesh routes around that constraint, it does not dissolve it.
+A leased environment runs on someone's real machine: the trust tier is the same as dispatching
+a session to that member (§10 — a trusted endpoint, never "E2EE execution"). And interactive
+computer-use over the relay will be latency-bound; the profile's path preference exists for
+exactly that reason.
 
 ## 5. Intelligence: replacing Apple Foundation Models in the cloud — **implemented (item 6)**
 

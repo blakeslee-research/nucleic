@@ -118,3 +118,36 @@ compact.
 - The queued (parked) dispatch is durable on Macs only; a phone with zero reachable hosts
   reports "No Covalence host can take this chat" rather than parking (its host connections are
   the queue's substrate — a follow-up could park in `CastCache`-style local storage).
+
+## 7. Remote environments (planned — added 2026-07-29)
+
+The queue above moves whole *sessions*; Covalence's planned second service moves
+*environments*. An agent keeps running exactly where it is, but the containers/VMs its tools
+ask for may be served by **another mesh member** as remote environments: a Windows host's
+agent leases a real macOS VM from a Mac in the mesh (the one subsystem WINDOWS_PORT can never
+have locally); an Apple-silicon host leases a *native* x86_64 Linux VM/container from an amd64
+member instead of emulating under qemu (and an amd64 member borrows native arm64 the other
+way); a cloud runner leases tier-2 desktops and macOS VMs from the user's own Macs.
+
+How it relates to the queue's rules — deliberately different on each point:
+
+- **The issuing device IS a legitimate target.** Invariant §1.1 ("Covalence never selects the
+  issuing device") is about *where work runs*; here the session stays put, and the Mac in
+  front of you serving a VM to a cloud session is precisely the feature.
+- **Nothing changes ownership.** The unit is a fenced, idle-reaped **lease** on the serving
+  member, not a session transfer — a dead borrower can never pin a VM slot, and the serving
+  member's own caps (`nucleic.macvm.maxConcurrent`, container caps) plus a per-class
+  Settings opt-in govern what it will serve.
+- **Placement reuses the scorer, plus two preferences.** Candidates come from an additive
+  `environmentProfile` on the `RunnerPresence` card (the presence-field extension §6
+  anticipated: classes served, native/emulated arches, per-class capacity); the broker
+  prefers native arch over emulation and LAN/tailnet paths over the relay (computer-use
+  frames are heavy), then falls back to the same least-loaded discipline as dispatch.
+- **Wire and approvals follow the house recipe.** Capability-gated additive `env*` verbs
+  (`WireCapabilities.canServeEnvironments`), E2EE end to end, and every environment tool call
+  still surfaces on the *owning* session's approval pipeline before touching the serving
+  member.
+
+Full design — broker seam, lease shape, workspace seeding via the transfer engine's git
+bundles, honesty notes — lives in [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §4.1 (work-queue
+item §0.2/9).
