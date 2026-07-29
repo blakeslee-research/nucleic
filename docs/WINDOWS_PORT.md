@@ -1305,9 +1305,10 @@ One thing the docs did answer that metadata could not: pull progress is
 `session.PullImageAsync(options)` returning an async operation whose `.Progress` handler receives
 `(operation, ImageProgress)`. That closes the last mechanical unknown in `PullImageAsync`.
 
-#### Live session findings (2026-07-29, WSL 2.9.4)
+#### Live session findings (2026-07-29, WSL 2.9.4) — CONFIRMED ON HARDWARE
 
-`WslcApiDump --session` on real hardware:
+`WslcApiDump --session` on Windows 11 amd64, WSL 2.9.4. Every line below is an observed result,
+not an inference; M1 (a) is complete:
 
 - **The session constructor works and `Start()` succeeds.** The compat SDK boots a real WSL VM
   from `new Session(new SessionSettings(name, storagePath))` + `Start()`, exactly as transcribed.
