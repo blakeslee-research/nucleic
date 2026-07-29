@@ -1187,7 +1187,7 @@ cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (
 member-by-member against the shipped assembly on WSL 2.9.4, the compat/internal split is
 established (D13), session reattach is settled, and uid semantics are answered (no uid on
 `ProcessSettings` → `setpriv` wrapper).
-(a2) **wslc happy path — WRITTEN, not yet run** (`windows/spikes/WslcSpike`): GHCR pull of
+(a2) **wslc happy path — PARTIALLY RUN, 2026-07-29. See §13.3 for what it proved.** (`windows/spikes/WslcSpike`): GHCR pull of
 naros-agent → container with an NTFS `ContainerVolume` → exec in the bind-mounted worktree →
 stdio round-trip → signal → teardown, plus the 9P measurement (`git status` on the mount vs. a
 copy on container-local ext4, same container and repo) and a live D13 Tier 1 recovery test that
@@ -1781,6 +1781,49 @@ is the IDL's — that one *can* crash, which is itself the finding, and is why i
 **Both have now been run** — see the answer above. `--internal` said yes (via
 `WSLCCompatSessionManager`); `--internal-call` is the remaining step, and it must precede any
 interop, because a QI proves the IID is recognised and says nothing about the method layout.
+
+### 13.3 First execution of the container subsystem (2026-07-29)
+
+`windows/spikes/WslcSpike` driving `nucleic-brokerd` against the live wslc service on Windows 11
+amd64 / WSL 2.9.4. Everything in §3 had compiled and **none of it had ever run**; this is the
+first evidence any of it works. Run over ssh from the dev Mac to the Windows box, with the broker
+built from a staged copy (the files were not yet on `origin/dev`).
+
+**Confirmed working, in order:**
+
+| Step | Result |
+| --- | --- |
+| `hello` | `brokerd 1.0.0, wslc 2.9.4`; capabilities `components, session, image, container, proc, stats, recover` |
+| **D13 Tier 1 bound** | `recover` is present — `WSLCCompatSessionManager` → QI `IWSLCSessionManager` works from the *broker*, not just the spike, and `CoInitializeSecurity` ran early enough |
+| `components.missing` | empty |
+| `session.ensure` | started a session and **resolved the §5 gateway to `172.30.16.1`** |
+| `image.pull` | `docker.io/library/alpine:latest` in 4.5s, with progress phases `Pulling → Downloading → Verifying → Extracting → Complete` arriving as notifications |
+| `container.create` | succeeded with an NTFS `ContainerVolume` and `NetworkingMode = Bridged` |
+
+**§5's gateway question is answered: `172.30.16.1`.** No wslc API surfaces this — the facade
+derives it from the WSL vEthernet adapter — and the whole control plane depends on it. It is a
+real, private, non-loopback address, which is what the gateway-TCP transport needs. What remains
+for M1 (b) is only whether a `Bridged` container can *reach* the host there under the default
+firewall.
+
+**The error-translation design is validated by an unhappy path.** A failed `proc.exec` came back
+as `kind=not_running` even though the COM message was the useless *"The text associated with this
+error code could not be found."* — because `Translate` keys on the HRESULT number and never on
+the message text. That was a deliberate choice in §13.2; this is the run that shows it mattering.
+
+**One bug, in the spike rather than the port:** the run stopped at the first `exec` with
+`not_running`, because alpine's PID 1 is `/bin/sh`, which exits immediately without a tty — so the
+container was `Exited` before the exec, and `container.state` had already said `stopped`. narOS
+does not have this problem (`naros-init` is PID 1 and stays up, `docs/NAROS.md`). Fixed two ways:
+a `--sleep-init` flag that supplies a long-running init, and a state check immediately after
+`container.start` that fails with that explanation — because "PID 1 exited" and "the container
+failed to start" look identical and have nothing in common as remedies.
+
+**Not yet exercised:** exec/stdio round-trip, the `setpriv` uid drop, the mounted worktree, the
+9P-vs-ext4 measurement, `container.stats`, teardown, and the live D13 Tier 1 recovery test. All of
+those sit after the step that failed. The naros-agent image also has not been pulled — it is on
+GHCR and likely private, and the spike does not yet pass `RegistryAuth` (the facade supports it
+via `Session.Authenticate`; the spike needs a `--registry-token` flag to use it).
 
 ---
 
