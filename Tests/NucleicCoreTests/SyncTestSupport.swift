@@ -212,6 +212,7 @@ actor FakeSyncBridge: SyncHostBridge {
     private(set) var renamedSessions: [(SessionID, String)] = []
     private(set) var favorites: [(SessionID, Bool)] = []
     private(set) var archives: [(SessionID, Bool)] = []
+    private(set) var markedDone: [SessionID] = []
     private(set) var deletedSessions: [SessionID] = []
     private(set) var integrations: [(SessionID, IntegrationMode)] = []
     private(set) var discards: [SessionID] = []
@@ -231,6 +232,7 @@ actor FakeSyncBridge: SyncHostBridge {
     func renameSession(_ id: SessionID, to title: String) async throws { renamedSessions.append((id, title)) }
     func setFavorite(_ id: SessionID, _ favorite: Bool) async throws { favorites.append((id, favorite)) }
     func setArchived(_ id: SessionID, _ archived: Bool) async throws { archives.append((id, archived)) }
+    func markSessionDoneRemote(_ id: SessionID) async throws { markedDone.append(id) }
     func deleteSessionRemote(_ id: SessionID) async throws { deletedSessions.append(id) }
     func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws { integrations.append((id, mode)) }
     func discard(_ id: SessionID) async throws { discards.append(id) }

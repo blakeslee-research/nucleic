@@ -99,8 +99,9 @@ the project's default branch the moment its work is done — no human babysittin
   session enqueues a `ShipRequest` onto the `MergeQueue` (`AppStore.shipIfCompleted`, the same
   signal that frees a finished session's sandbox). Two callers reach it, because they are the
   same declaration that the work is finished: the model's own classification
-  (`AppStore.classifyDisposition`), and the user's **Mark Done** from the sidebar
-  (`AppStore.markSessionDone`) — the manual override for a chat the classifier left stuck on
+  (`AppStore.classifyDisposition`), and the user's **Mark Done** from the sidebar or the phone
+  (`AppStore.markSessionDone`, reached over the wire by `ClientMsg.markSessionDone` →
+  `markSessionDoneRemote`) — the manual override for a chat the classifier left stuck on
   "Awaiting Input". It never fires mid-turn or while the agent is still asking a question:
   `shipIfCompleted` re-reads the live session and bails unless it is idle at `.awaitingInput`
   with `.completed` as its last disposition, so a Mark Done that `setDisposition` rejected
