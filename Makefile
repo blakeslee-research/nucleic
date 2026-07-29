@@ -36,8 +36,10 @@ BUILDSYS :=
 # distribution — scripts/build-tailscalekit.sh builds it from a pinned libtailscale commit into
 # third_party/TailscaleKit/ (untracked, ~100 MB, needs Go + Xcode). Package.swift declares the
 # binary target only when the xcframework exists; without it the app builds but reports "not
-# built in" from the Settings transport picker. Treat it as a build prerequisite so every
-# channel links Tailscale support; the file target means it's built once and skipped thereafter.
+# built in" from the Settings transport picker. Development builds deliberately keep that fallback:
+# a fresh checkout (including a disposable macOS VM session) must be able to compile the SwiftUI app
+# without first cloning libtailscale, downloading a Go toolchain, and building three Xcode slices.
+# Shipped/package targets still require the framework so release artifacts keep Tailnet support.
 TAILSCALE_XCFRAMEWORK := third_party/TailscaleKit/TailscaleKit.xcframework
 
 $(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
@@ -52,12 +54,12 @@ $(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
 ## tailscalekit: build the vendored TailscaleKit.xcframework (Tailnet sync transport)
 tailscalekit: $(TAILSCALE_XCFRAMEWORK)
 
-## dev: build the dev channel (process: nucleic-local)
-dev: $(TAILSCALE_XCFRAMEWORK)
+## dev: build the dev channel (process: nucleic-local; Tailnet is optional — `make tailscalekit` to include it)
+dev:
 	NUCLEIC_CHANNEL=dev swift build $(SCRATCH) $(BUILDSYS) --product nucleic-local
 
-## run: build + launch the dev channel
-run: $(TAILSCALE_XCFRAMEWORK)
+## run: build + launch the dev channel (Tailnet is optional — `make tailscalekit` to include it)
+run:
 	NUCLEIC_CHANNEL=dev swift run $(SCRATCH) $(BUILDSYS) nucleic-local
 
 ## canary: build the canary channel, release-optimized (process: nucleic-canary)

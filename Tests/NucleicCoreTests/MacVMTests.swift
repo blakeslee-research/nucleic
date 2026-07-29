@@ -1505,7 +1505,8 @@ import UniformTypeIdentifiers
         let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
         let script = try String(contentsOf: provisioner, encoding: .utf8)
 
-        let includedAppsInstalled = try #require(script.range(of: "sudo cp -R \"$app\" \"$dest\""))
+        let includedAppsInstalled = try #require(
+            script.range(of: "sudo /usr/bin/ditto \"$app\" \"$dest\""))
         let commonPackagesInstalled = try #require(
             script.range(of: "/bin/bash \"$PKG_INSTALLER\""))
         let metalDownloaded = try #require(
@@ -1530,6 +1531,29 @@ import UniformTypeIdentifiers
         let probeCompiled = try #require(script.range(of: "probe.metal", options: .backwards))
         #expect(metalDownloaded.upperBound < probeCompiled.lowerBound)
         #expect(script.contains("--find metal"))
+    }
+
+    @Test func macOSGuestProvisionerRequiresAUsableXcodeAndSwiftUIFrontend() throws {
+        // A base build must fail at provisioning time instead of publishing a clone source that
+        // cannot compile Apple-platform code. The copy is bundle-aware, and both missing Xcode and
+        // an SDK/SwiftUI failure are fatal.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        #expect(script.contains(#"sudo /usr/bin/ditto "$app" "$dest""#))
+        #expect(script.contains("no full Xcode in /Applications — refusing to publish"))
+        #expect(script.contains("xcodebuild is missing"))
+        #expect(script.contains("import SwiftUI"))
+        #expect(script.contains("-typecheck \"$SWIFTUI_PROBE/Probe.swift\""))
+        #expect(script.contains("could not typecheck a SwiftUI frontend probe"))
+        // The promised non-Apple toolchains are also resolved before the base is sealed.
+        #expect(script.contains("required development tools are missing"))
+        for tool in ["node", "npm", "python3", "rustc", "cargo", "go", "git", "cmake"] {
+            #expect(script.contains(" \(tool)"))
+        }
     }
 
     /// A copied-in Xcode is unusable until its license is accepted by root, and an agent exec has no
@@ -2702,11 +2726,11 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 12)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 13)
     }
 
-    /// Clone-time admission duplicates the recipe-v8 publication invariant: neither an agentless
-    /// base nor one missing mandatory MDM policy may produce a session clone.
+    /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale
+    /// base, an agentless base, nor one missing mandatory policy may produce a session clone.
     @Test func ensureBaseBundleRefusesAnIncompleteControlPlane() async throws {
         // A fresh defaults suite so a developer machine's `basePrebuiltPath` can't reroute the lookup.
         let suite = UserDefaults(suiteName: "macvm-base-\(UUID().uuidString)")!
@@ -2725,11 +2749,14 @@ import UniformTypeIdentifiers
                 try Data().write(to: artifact)
             }
 
-            func writeStatus(agentInstalled: Bool, mdmReady: Bool) throws {
+            func writeStatus(
+                agentInstalled: Bool, mdmReady: Bool,
+                recipe: Int = MacVMEngine.macOSProvisioningRecipe
+            ) throws {
                 let json: [String: Any] = [
                     "installed": true, "accountProvisioned": true, "provisioned": true,
                     "agentInstalled": agentInstalled, "mdmEnrolled": mdmReady,
-                    "profilesInstalled": mdmReady, "provisioningRecipe": 8,
+                    "profilesInstalled": mdmReady, "provisioningRecipe": recipe,
                 ]
                 try JSONSerialization.data(withJSONObject: json).write(to: bundle.metadataURL)
             }
@@ -2743,7 +2770,18 @@ import UniformTypeIdentifiers
                 _ = try await engine.ensureBaseBundle(for: .macOS)
             }
 
+            // Even a complete old control plane cannot race ahead of recipe-13 Xcode verification.
+            try writeStatus(
+                agentInstalled: true, mdmReady: true,
+                recipe: MacVMEngine.macOSProvisioningRecipe - 1)
+            try Data("persisted MDM identity fixture".utf8).write(to: bundle.mdmStateURL)
+            await #expect(throws: MacVMError.self) {
+                _ = try await engine.ensureBaseBundle(for: .macOS)
+            }
+
             try writeStatus(agentInstalled: true, mdmReady: true)
+            // This pass now fails only because its host MDM identity fixture was removed.
+            try FileManager.default.removeItem(at: bundle.mdmStateURL)
             await #expect(throws: MacVMError.self) {
                 _ = try await engine.ensureBaseBundle(for: .macOS)
             }

@@ -104,7 +104,7 @@ extension MacVMEngine {
         }
         let built = MacVMBundle(root: builtBaseDir)
         if built.isComplete {
-            // A recipe-v8 engine-built base is cloneable only when its complete control plane and
+            // An engine-built base is cloneable only when its current-recipe control plane and
             // mandatory MDM policy landed. This duplicates the publication metadata gate at the last
             // responsible moment, so a missed launch migration or manually damaged bundle cannot cut
             // an unreachable/prompting clone. User-supplied prebuilt bundles bypass this managed-base
@@ -114,19 +114,26 @@ extension MacVMEngine {
             // grants and has no host MDM identity artifact; a Lane A (MDM) base needs enrollment +
             // profiles AND the persisted host MDM identity on disk.
             let status = readBaseStatus(built)
-            let admissible = Self.baseStatusReadyForRecipe(status, lane: .datastore)
-                || (Self.baseStatusReadyForRecipe(status, lane: .mdm)
-                    && FileManager.default.fileExists(atPath: built.mdmStateURL.path))
+            // The control-plane flags alone are not enough: a prior recipe could set every one of
+            // them while still publishing an unusable Xcode (v12 did exactly that). Clone only the
+            // current recipe. Launch-time reprovisioning runs asynchronously, so this is also the
+            // last-responsible-moment gate that prevents a session racing ahead of that migration.
+            let recipeCurrent =
+                status.provisioningRecipe == Self.macOSProvisioningRecipe
+            let admissible = recipeCurrent
+                && (Self.baseStatusReadyForRecipe(status, lane: .datastore)
+                    || (Self.baseStatusReadyForRecipe(status, lane: .mdm)
+                        && FileManager.default.fileExists(atPath: built.mdmStateURL.path)))
             if !admissible {
                 if baseIsBusy {
                     throw MacVMError.baseBusy(
                         "the base image is being (re)provisioned right now — retry once it finishes")
                 }
                 throw MacVMError.baseImageMissing(
-                    "the engine-built macOS base is missing a required account, toolchain, agent, "
-                        + "User-Approved MDM enrollment, or policy profile. It will be re-provisioned "
-                        + "automatically at the next app launch, or run Settings ▸ Virtual Machines "
-                        + "▸ Build base image now.")
+                    "the engine-built macOS base is stale or missing a required account, verified "
+                        + "Xcode/SwiftUI toolchain, agent, User-Approved MDM enrollment, or policy "
+                        + "profile. It will be re-provisioned automatically at the next app launch, "
+                        + "or run Settings ▸ Virtual Machines ▸ Build base image now.")
             }
             return built
         }

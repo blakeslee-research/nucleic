@@ -14,8 +14,8 @@
 #
 #   1. Enables Remote Login (sshd) so Nucleic can reach the guest as agent@<ip>.
 #   2. Authorizes Nucleic's host public key in ~agent/.ssh/authorized_keys.
-#   3. Installs the Xcode Command Line Tools (the minimum toolchain) and documents the FULL-Xcode
-#      path via `xcodes` (full Xcode + simulators need an Apple ID / manual download).
+#   3. Installs the Xcode Command Line Tools (the bootstrap toolchain). A full Xcode staged from the
+#      host is required and verified near the end before the base can be published.
 #   4. Installs Homebrew + the major dev toolchains (node, python/pip, rust, go), build systems
 #      (cmake/make/pkg-config/autotools), git, and common CLI dev tools — baked into the base.
 #   5. CRITICAL: appends the toolchain PATH to /etc/zshenv so NON-login, non-interactive SSH shells
@@ -27,7 +27,8 @@
 #      + its LaunchAgent) when the app is staged alongside this script — see
 #      docs/MACOS_VM_NATIVE_AGENT.md. It grants NO TCC: the default computer-use path is host-side
 #      virtual IO (framebuffer + virtual HID), which needs nothing from the guest, and SIP stays on.
-#   8. Shuts the guest DOWN cleanly so the base can be cloned.
+#   8. Verifies the promised CLI tools plus a real SwiftUI/Metal compile, then shuts the guest DOWN
+#      cleanly so only a build-ready base can be cloned.
 #
 # Run it as the `agent` user (it will `sudo` for the system-level bits). It's idempotent — safe to
 # re-run. Some steps (Remote Login, first-launch) may prompt or need Full Disk Access for Terminal.
@@ -137,9 +138,9 @@ else
 fi
 
 # ── Phase 3: Xcode Command Line Tools (the minimum toolchain) ────────────────────────────────────
-# The CLT give us clang, git, and (crucially) `xcodebuild`/`xcrun`/`simctl`. FULL Xcode + iOS
-# simulators are a separate, larger, Apple-ID-gated download — automated below via `xcodes` but left
-# for the operator to trigger, since it needs credentials.
+# The CLT bootstrap clang/git/xcrun before the full staged Xcode is copied into place. Full Xcode is
+# required later for xcodebuild, Apple SDKs, Metal, and SwiftUI; iOS simulator runtimes remain an
+# optional, Apple-ID-gated download.
 echo "▸ [3/8] Installing the Xcode Command Line Tools …"
 # CLT are "present" only when the developer dir is set AND clang is actually resolvable. `xcode-select
 # -p` alone can succeed against a half-registered dir, so check `xcrun --find clang` too.
@@ -250,24 +251,23 @@ echo "  installing packages via brew …"
 if command -v rustup >/dev/null 2>&1; then
   rustup default stable 2>/dev/null || rustup toolchain install stable 2>/dev/null || true
 fi
-# OPTIONAL tooling for the FULL Xcode path (documented below): `xcodes` + `aria2` for fast, resumable
-# downloads. Purely best-effort — `xcodes` has no prebuilt bottle on beta macOS, so Homebrew would try
-# to build it from source and fail (harmless `make` error); we don't need it for the base to work.
+# OPTIONAL tooling for extra Xcode simulator runtimes: `xcodes` + `aria2` for fast, resumable
+# downloads. The full Xcode app itself is already staged from the host and is a required invariant.
+# Purely best-effort — `xcodes` has no prebuilt bottle on beta macOS, so Homebrew may try to build it
+# from source and fail (harmless `make` error); we don't need it for the base to work.
 # Keep it fully quiet so a build-from-source failure never looks like a provisioning error.
 if "$BREW" install --quiet aria2 xcodesorg/made/xcodes >/dev/null 2>&1; then
-  echo "  ✓ installed xcodes + aria2 (optional full-Xcode helpers)."
+  echo "  ✓ installed xcodes + aria2 (optional simulator-runtime helpers)."
 else
-  echo "  (skipped xcodes — optional, only for the manual full-Xcode install; no beta bottle. aria2 …)"
+  echo "  (skipped xcodes — optional simulator-runtime helper; no beta bottle. aria2 …)"
   "$BREW" install --quiet aria2 >/dev/null 2>&1 || true
 fi
 
 cat <<'EOF'
-  ── FULL Xcode + iOS simulators (optional, needs an Apple ID) ─────────────────────────────────
-  The CLT above are the MINIMUM. To build/run iOS apps in this guest you need full Xcode + a
-  simulator runtime. That download is Apple-ID-gated, so it can't be fully unattended here. With
-  `xcodes` + `aria2` now installed, run (inside the guest, as agent):
-        xcodes install --latest          # prompts for your Apple ID; installs & selects Xcode
-        sudo xcodebuild -runFirstLaunch  # installs bundled components
+  ── iOS simulator runtimes (optional, needs an Apple ID) ──────────────────────────────────────
+  Full Xcode is staged from the host and verified later in this provisioning pass. To run iOS apps
+  in this guest you also need a simulator runtime; that download is Apple-ID-gated. If xcodes was
+  installed above, run (inside the guest, as agent):
         xcodes runtimes --include-unreleased | grep iOS
         xcodes runtimes install "iOS 18.0"   # or whatever simulator runtime you need
   ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -307,6 +307,22 @@ export PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:\$HOME/.cargo/bin:\$HOME/go/bin:
 $END_MARKER
 EOF
 echo "  ✓ PATH written to $ZSHENV (prefix: $BREW_PREFIX)."
+
+# Homebrew installation is intentionally one parallel transaction, but `brew install … || true`
+# above can return after one failed formula while leaving the rest installed. Do not turn that partial
+# result into a golden base whose clones discover missing compilers one session at a time. These are
+# the core tools Phase 4 promises; optional helpers such as xcodes/aria2 are deliberately excluded.
+echo "  verifying required Homebrew toolchains …"
+MISSING_TOOLS=()
+for tool in node npm python3 pip3 rustc cargo go git cmake pkg-config; do
+  command -v "$tool" >/dev/null 2>&1 || MISSING_TOOLS+=("$tool")
+done
+if [ "${#MISSING_TOOLS[@]}" -ne 0 ]; then
+  echo "  ✗ required development tools are missing: ${MISSING_TOOLS[*]}" >&2
+  echo "    Homebrew provisioning was incomplete; retry the base build instead of publishing it." >&2
+  exit 1
+fi
+echo "  ✓ required Homebrew toolchains resolve in the provisioning shell."
 
 # ── Phase 5⅓: nash — the Nucleic agent shell (docs/NASH.md §7.5) ─────────────────────────────────
 # nash is the ONLY shell agent commands run under in a virtualized guest (locked decision: no zsh
@@ -645,9 +661,10 @@ echo "  ────────────────────────
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # Nucleic stages any .app bundles the operator picked in Settings ("Base image" → "Included apps")
 # into a `user-apps/` subdir of the provisioning share; bake each into the base's /Applications so
-# every session clone has them. Best effort + idempotent: no share/subdir (a hands-on run) or a bad
-# bundle just logs and moves on. Quarantine is stripped so the copied apps launch without Gatekeeper
-# prompting inside the (disposable, NAT-isolated) guest.
+# every session clone has them. Optional apps remain best effort, but Xcode is a required base
+# invariant: a failed or incomplete Xcode copy aborts provisioning. `ditto` is bundle-aware and
+# preserves symlinks, executable bits, and signatures across virtiofs. Quarantine is stripped so
+# copied apps launch without Gatekeeper prompting inside the (disposable, NAT-isolated) guest.
 USER_APPS_DIR="$PROVISION_SHARE/user-apps"
 if [ -d "$USER_APPS_DIR" ]; then
   echo "▸ Installing user-provided apps into /Applications …"
@@ -655,11 +672,21 @@ if [ -d "$USER_APPS_DIR" ]; then
   for app in "$USER_APPS_DIR"/*.app; do
     name="$(basename "$app")"
     dest="/Applications/$name"
-    if sudo rm -rf "$dest" && sudo cp -R "$app" "$dest"; then
+    required=0
+    case "$name" in Xcode*.app) required=1 ;; esac
+    if sudo rm -rf "$dest" && sudo /usr/bin/ditto "$app" "$dest"; then
       sudo xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+      if [ "$required" -eq 1 ] && [ ! -x "$dest/Contents/Developer/usr/bin/xcodebuild" ]; then
+        echo "  ✗ installed $name is incomplete (xcodebuild is missing) — aborting." >&2
+        exit 1
+      fi
       echo "  ✓ installed $dest"
     else
-      echo "  ⚠ failed to install $name — skipping." >&2
+      if [ "$required" -eq 1 ]; then
+        echo "  ✗ failed to install required $name — aborting instead of publishing a broken base." >&2
+        exit 1
+      fi
+      echo "  ⚠ failed to install optional $name — skipping." >&2
     fi
   done
   shopt -u nullglob
@@ -770,10 +797,10 @@ fi
 # resolve `metal` unless a full Xcode is the selected developer dir. Hence the verification at the end:
 # a base that can't compile a shader should say so HERE, not inside some agent's build an hour later.
 #
-# Runs AFTER Phase 7½/7¾ (that's when Xcode.app lands) and is fully guarded + idempotent: no full Xcode
-# in /Applications ⇒ warn and skip (the base stays usable, just Metal-less). `run_timeout` bounds each
-# step so a wedged download can't stall the base build; failures never abort provisioning.
-echo "▸ [7⅞/8] Finalizing full Xcode (license, first-launch components, Metal toolchain), if present …"
+# Runs AFTER Phase 7½/7¾ (that's when Xcode.app lands) and is idempotent. Every verification here is
+# a publication gate: a base without a working Apple SDK is not a successful macOS development base.
+# `run_timeout` bounds network/toolchain steps so a wedged download fails the build rather than hanging.
+echo "▸ [7⅞/8] Finalizing and verifying required full Xcode (license, SDK, SwiftUI, Metal) …"
 # Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
 # (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
 # /Applications/Xcode*.app that carries a real xcodebuild; prefer stable, then beta, then any other.
@@ -783,20 +810,20 @@ for cand in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/X
 done
 
 if [ -z "$XCODE_APP" ]; then
-  # The host had no /Applications/Xcode[-beta].app to stage (or the copy failed). Everything else in
-  # this base still works — but nothing in it can compile a `.metal` file, so say so plainly rather
-  # than letting an agent discover it mid-build.
-  echo "  ⚠ no full Xcode in /Applications — this base has NO 'metal' compiler." >&2
-  echo "    (Install Xcode on the HOST, in /Applications, and rebuild the base image; the Command" >&2
-  echo "     Line Tools alone can neither install nor resolve the Metal toolchain.)" >&2
+  echo "  ✗ no full Xcode in /Applications — refusing to publish a base without Apple SDKs." >&2
+  echo "    Install Xcode on the host (or select a full Xcode.app under Included apps) and rebuild." >&2
+  exit 1
 else
   XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
   echo "  ▸ Using $XCODE_APP"
   # Point the toolchain at full Xcode (overrides the CLT selected in Phase 3) so xcodebuild/xcrun and
   # every agent shell resolve into it — and so first-launch/Metal act on THIS Xcode, not the CLT.
-  sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR" 2>/dev/null \
-    && echo "    ✓ xcode-select → $XCODE_DEVDIR" \
-    || echo "    ⚠ could not xcode-select $XCODE_DEVDIR (continuing)." >&2
+  if sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR"; then
+    echo "    ✓ xcode-select → $XCODE_DEVDIR"
+  else
+    echo "    ✗ could not select $XCODE_DEVDIR — agent shells would use the wrong SDK." >&2
+    exit 1
+  fi
   # Make the copied Xcode immediately usable to LaunchServices too (`open -a Xcode`, `xed`, and the
   # computer-use path) instead of waiting for the periodic /Applications rescan — same treatment
   # Chrome for Testing gets in Phase 7⅝. Quarantine was already stripped when it was copied in 7½.
@@ -836,6 +863,7 @@ else
         # worth shouting about here rather than surfacing inside an agent's build an hour later.
         echo "    ✗ Xcode license is STILL not accepted — builds in clones of this base will fail." >&2
         echo "      Run 'sudo xcodebuild -license accept' in the guest and rebuild the base." >&2
+        exit 1
       fi
     fi
   fi
@@ -848,9 +876,16 @@ else
     echo "    ✓ first-launch components already installed."
   else
     echo "    installing first-launch components (xcodebuild -runFirstLaunch) …"
-    run_timeout 1200 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -runFirstLaunch 2>/dev/null \
+    run_timeout 1200 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -runFirstLaunch \
       && echo "    ✓ first-launch components installed" \
-      || echo "    ⚠ -runFirstLaunch reported an error/timeout (continuing)." >&2
+      || {
+        echo "    ✗ -runFirstLaunch failed/timed out — refusing to publish an incomplete Xcode." >&2
+        exit 1
+      }
+    if ! "$XCODE_DEVDIR/usr/bin/xcodebuild" -checkFirstLaunchStatus >/dev/null 2>&1; then
+      echo "    ✗ Xcode still reports pending first-launch components after installation." >&2
+      exit 1
+    fi
   fi
   # Developer-tools access: without these, the FIRST debug/test run pops the "Developer Tools Access
   # needs to take control of another process" authentication panel — another GUI prompt an exec-only
@@ -869,12 +904,13 @@ else
     echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
   else
     echo "    downloading the Metal toolchain …"
-    if run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent MetalToolchain 2>/dev/null; then
+    if run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent MetalToolchain; then
       echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
-    elif run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadPlatform macOS 2>/dev/null; then
+    elif run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadPlatform macOS; then
       echo "    ✓ Metal toolchain downloaded (-downloadPlatform macOS fallback)."
     else
-      echo "    ⚠ Metal toolchain download failed/timed out — the first agent build may re-attempt it." >&2
+      echo "    ✗ Metal toolchain download failed/timed out — refusing to defer this to every clone." >&2
+      exit 1
     fi
   fi
   # VERIFY, don't assume. `-downloadComponent` can exit 0 while `metal` still isn't usable, and the
@@ -884,17 +920,41 @@ else
   METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
   if [ -z "$METAL_BIN" ]; then
     echo "    ✗ 'metal' is STILL unresolvable via xcrun — this base cannot compile shaders." >&2
+    exit 1
   else
     METAL_PROBE="$(mktemp -d)"
     printf '#include <metal_stdlib>\nkernel void nucleic_probe() {}\n' > "$METAL_PROBE/probe.metal"
     if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx metal \
-         -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air" 2>/dev/null; then
+         -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air"; then
       echo "    ✓ metal verified — $METAL_BIN compiled a probe kernel."
     else
       echo "    ✗ 'metal' resolves ($METAL_BIN) but failed to compile a trivial kernel." >&2
+      rm -rf "$METAL_PROBE"
+      exit 1
     fi
     rm -rf "$METAL_PROBE"
   fi
+
+  # A working xcodebuild and a Metal compiler still do not prove the Swift frontend can see the
+  # macOS SDK. Typecheck a minimal SwiftUI view through this exact selected Xcode; this catches a
+  # missing/corrupt SDK, an incompatible copied Xcode, and a broken developer-dir selection before
+  # the base is sealed.
+  SWIFTUI_PROBE="$(mktemp -d)"
+  cat > "$SWIFTUI_PROBE/Probe.swift" <<'SWIFT'
+import SwiftUI
+struct NucleicSwiftUIProbe: View {
+    var body: some View { Text("Nucleic") }
+}
+SWIFT
+  if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx swiftc \
+       -typecheck "$SWIFTUI_PROBE/Probe.swift"; then
+    echo "    ✓ SwiftUI verified — the selected Xcode typechecked a frontend probe."
+  else
+    echo "    ✗ the selected Xcode could not typecheck a SwiftUI frontend probe." >&2
+    rm -rf "$SWIFTUI_PROBE"
+    exit 1
+  fi
+  rm -rf "$SWIFTUI_PROBE"
 fi
 
 echo ""

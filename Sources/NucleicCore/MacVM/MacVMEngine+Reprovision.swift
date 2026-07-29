@@ -76,7 +76,13 @@ extension MacVMEngine {
     //      access (`DevToolsSecurity`, `_developer` group) so the first debug/test run doesn't pop an
     //      auth panel no exec-only agent can answer. v11 bases can still stop at an unaccepted
     //      license — a prompt with no TTY behind it — so force them all.
-    public static let macOSProvisioningRecipe = 12
+    // v13: Xcode and the promised Homebrew toolchains are now publication invariants, not best-effort
+    //      extras. Host-side Xcode staging errors propagate instead of being swallowed; the in-guest
+    //      copy uses ditto and missing/incomplete Xcode, license/first-launch failures, an unusable
+    //      Metal toolchain, or a failed SwiftUI typecheck abort provisioning. Core brew tools are also
+    //      resolved before sealing. v12 could stamp a base usable after any of those failures, so
+    //      force every such base through the verified recipe.
+    public static let macOSProvisioningRecipe = 13
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
@@ -118,7 +124,7 @@ extension MacVMEngine {
         case noBase              // nothing built to check
         case prebuilt            // a user-supplied prebuilt base — not ours to re-provision
         case upToDate            // recipe matches; nothing to do
-        case grandfathered       // base predates recipe tracking — stamped current, not reprovisioned
+        case grandfathered       // Linux base predates recipe tracking — stamped current
         case busy                // a build/Recovery is already in flight — skip this launch
         case reprovisioned       // was stale; re-provisioned to the current recipe
         case reprovisionFailed(String)  // was stale; the re-provision attempt threw
@@ -126,9 +132,9 @@ extension MacVMEngine {
 
     /// On launch, bring the **engine-built** base for `os` up to the current provisioning recipe.
     /// A configured *prebuilt* base is never touched (the user owns it). A base with no recorded recipe
-    /// is grandfathered — stamped with the current recipe **without** reprovisioning, so the release
-    /// that introduces recipe tracking doesn't trigger a reprovision storm on everyone's existing base;
-    /// only a *later* bump forces the work.
+    /// is grandfathered on Linux — stamped with the current recipe **without** reprovisioning. macOS
+    /// bases are never grandfathered now: recipe 13 made a verified Xcode/SwiftUI toolchain a
+    /// publication invariant, and a missing stamp cannot prove that invariant.
     @discardableResult
     public func reprovisionStaleBaseIfNeeded(for os: GuestOS) async -> BaseRecipeCheck {
         // A user-supplied prebuilt base isn't ours to reprovision (we didn't build it, and its path may
@@ -154,10 +160,12 @@ extension MacVMEngine {
             && (os != .macOS || status.policyGrantsVerified
                 || FileManager.default.fileExists(atPath: bundle.mdmStateURL.path))
 
-        // Grandfather a pre-tracking base: record the current recipe, don't reprovision. Only for a
-        // usable base — grandfathering a half-provisioned one (e.g. a fresh install whose provisioning
-        // pass failed before ever stamping a recipe) would permanently wedge it as "up to date".
+        // A missing macOS stamp cannot prove the recipe-13 Xcode/SwiftUI invariant, so run the same
+        // verified provision path as any stale base. Linux retains the original grandfathering policy.
         guard let recorded = status.provisioningRecipe else {
+            if os == .macOS {
+                return await reprovision(os: os, bundle: bundle, status: status)
+            }
             guard usable else {
                 return await reprovision(os: os, bundle: bundle, status: status)
             }

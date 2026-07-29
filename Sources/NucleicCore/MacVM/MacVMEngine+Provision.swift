@@ -785,16 +785,59 @@ extension MacVMEngine {
         // the only supported Metal installer, is unreachable) and `xcrun` can't resolve `metal` unless a
         // full Xcode is the selected developer dir, so a CLT-only clone simply cannot build a shader.
         // Not recorded in `installedAppPaths`: this is re-derived from the host on every build rather
-        // than an operator choice to carry forward, so a host that later loses Xcode honestly yields a
-        // base without one. No host Xcode ⇒ nothing added, and the provisioner skips Phase 7⅞ loudly.
-        let stagedApps = Self.addingHostXcode(userApps, hostXcode: Self.preferredHostXcode())
+        // than an operator choice to carry forward. A missing host Xcode is fatal: publishing a base
+        // without the Apple SDKs merely defers the failure to every session clone and defeats the
+        // macOS build surface. Fail while building the base, where the remedy is actionable.
+        let hostXcode = Self.preferredHostXcode()
+        let operatorXcode = userApps.first { path in
+            let leaf = URL(fileURLWithPath: path).lastPathComponent
+            return leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app")
+                && FileManager.default.isExecutableFile(
+                    atPath: URL(fileURLWithPath: path)
+                        .appendingPathComponent("Contents/Developer/usr/bin/xcodebuild").path)
+        }
+        guard let requiredXcode = operatorXcode ?? hostXcode else {
+            throw MacVMError.provisionFailed(
+                "a full Xcode is required for macOS VM builds, but no usable "
+                    + "/Applications/Xcode.app or Xcode-beta.app was found on the host. "
+                    + "Install Xcode on the host (or select a full Xcode.app under Included apps), "
+                    + "then rebuild the macOS base image.")
+        }
+        // Always stage exactly one known-good Xcode. Drop named-but-incomplete operator bundles
+        // instead of letting their leaf name suppress the usable host copy.
+        let optionalApps = userApps.filter { path in
+            let leaf = URL(fileURLWithPath: path).lastPathComponent
+            return !(leaf.hasPrefix("Xcode") && leaf.hasSuffix(".app"))
+        }
+        let stagedApps = optionalApps + [requiredXcode]
         if !stagedApps.isEmpty {
             let userAppsDir = stageDir.appendingPathComponent("user-apps", isDirectory: true)
-            try? fm.createDirectory(at: userAppsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: userAppsDir, withIntermediateDirectories: true)
             for path in stagedApps {
                 let src = URL(fileURLWithPath: path)
-                try? fm.copyItem(
-                    at: src, to: userAppsDir.appendingPathComponent(src.lastPathComponent))
+                let destination = userAppsDir.appendingPathComponent(src.lastPathComponent)
+                do {
+                    try fm.copyItem(at: src, to: destination)
+                } catch {
+                    try? fm.removeItem(at: destination)
+                    if path == requiredXcode {
+                        throw MacVMError.provisionFailed(
+                            "could not stage the required \(src.lastPathComponent) into the macOS "
+                                + "base provisioning share: \(error)")
+                    }
+                    let message =
+                        "skipping optional included app \(src.path): \(String(describing: error))"
+                    provisionLog.warning("\(message, privacy: .public)")
+                }
+            }
+            let stagedXcodebuild = userAppsDir
+                .appendingPathComponent(URL(fileURLWithPath: requiredXcode).lastPathComponent)
+                .appendingPathComponent("Contents/Developer/usr/bin/xcodebuild")
+            guard fm.isExecutableFile(atPath: stagedXcodebuild.path) else {
+                throw MacVMError.provisionFailed(
+                    "the staged \(URL(fileURLWithPath: requiredXcode).lastPathComponent) is "
+                        + "incomplete (Contents/Developer/usr/bin/xcodebuild is missing); "
+                        + "the macOS base was not published.")
             }
         }
 
