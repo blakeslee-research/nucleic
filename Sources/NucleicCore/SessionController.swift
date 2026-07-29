@@ -358,12 +358,21 @@ public actor SessionController {
         defaultComputerUseVMType: ComputerUseVMType = .linux,
         maxConcurrentVMs: Int = MacVMSettings.defaultMaxConcurrentVMs
     ) -> String {
+        // What to do with the in-container toolchain. When the agent can create its own containers,
+        // the heavy work belongs in one of those rather than here — a big build in the session's own
+        // container competes with the agent process itself and can take the session down with it.
+        let toolchainClause =
+            allowAgentContainers
+            ? ", so JavaScript, Python and C/C++ build and test on Linux — but run the build or "
+                + "test suite itself in a scratch `linux_container`, not in this session container "
+                + "(see below)"
+            : " — use these to build and test JavaScript, Python, and C/C++ code directly"
         let base = """
             Build environment: you are running inside a Linux container sandbox, not on the macOS \
             host. The container has Node/npm, Python 3 (python3/pip), and a C/C++ toolchain \
-            (make, gcc, g++) — use these to build and test JavaScript, Python, and C/C++ code \
-            directly. It also has a Linux Swift toolchain (swiftc, SwiftPM, swift-testing, \
-            sourcekit-lsp), so a pure-Swift package builds and tests in-container. What it does \
+            (make, gcc, g++)\(toolchainClause). It also has a Linux Swift toolchain \
+            (swiftc, SwiftPM, swift-testing, sourcekit-lsp), so a pure-Swift package builds and \
+            tests in-container. What it does \
             NOT have is Xcode or any Apple SDK: a target that imports SwiftUI, AppKit, UIKit or \
             another Apple framework — and anything needing `xcodebuild`, `xcrun` or `codesign` — \
             cannot be built here, however much Swift is installed.
@@ -469,6 +478,13 @@ public actor SessionController {
             """ : ""
         // Agent-created containers: the lightest isolation, cheaper than any VM. Introduced before the
         // Linux-VM block so the ladder reads container → Linux VM → macOS VM.
+        //
+        // The heavy-process rule is the load-bearing part. The agent process itself runs inside the
+        // session container, so a build/test suite/dev server started there competes with it for that
+        // container's CPU and memory — enough of them and the session dies mid-task. A scratch
+        // container mounts the same worktree at the same absolute path (see
+        // `handleLinuxContainerCall`), so moving the heavy command there costs nothing: it sees the
+        // same files and writes its artifacts back to the same tree.
         let container = allowAgentContainers ? "\n\n" + """
             You can spin up your OWN throwaway Linux containers with the `linux_container` tool — the \
             LIGHTEST isolation available, far cheaper than any VM. Reach for it when you want \
@@ -486,14 +502,26 @@ public actor SessionController {
             and needs NO approval, and `exec` already runs as root, so you can install packages and \
             change system files freely (you rarely even need to type `sudo`). When a step needs root, \
             create a container and run it there instead of waiting on an approval prompt.
+
+            IMPORTANT — run HEAVY processes in a scratch container, never in this session container. \
+            Your own agent process runs inside this session container and shares its CPU and memory, \
+            so a build, a full test suite, a bundler, a long compile, a big install, or a \
+            long-running server started here starves the session and can crash it mid-task, losing \
+            your work in progress. The fix is cheap: `create` a container once, then `exec` the heavy \
+            command in it. A scratch container mounts your worktree at the SAME absolute path and \
+            starts in it, so the build sees exactly the files you just edited and its artifacts land \
+            in the same tree — you do not copy anything in or out, and you can keep reusing that one \
+            container for every build in the task. Keep in this session container only the light \
+            work: reading and editing files, search, git, and short scripts that finish in a moment.
             """ : ""
         let linuxVM = allowLinuxVMExec ? "\n\n" + """
             You also have a `linux_vm_exec` tool: it runs a command inside THIS session's own isolated \
             Linux VM — a real, disposable Linux machine with its own kernel, separate from both this \
             container and any container you create. Use it ONLY for Linux dev work a container CANNOT \
             do: things that need a real kernel (custom kernel modules, systemd, nested virtualization, \
-            low-level networking) or a full desktop/GUI. For ordinary build/test/scripting, stay in \
-            this container or a `linux_container` — the VM is heavier. Like the other tools, calling it \
+            low-level networking) or a full desktop/GUI. For ordinary build/test/scripting, \
+            \(allowAgentContainers ? "a `linux_container` covers it" : "stay in this container") — \
+            the VM is heavier. Like the other tools, calling it \
             IS how you request approval; pass a `reason` for why a container can't do this. The first \
             call boots the VM (a minute or two); later calls reuse it.
             """ : ""
@@ -532,9 +560,10 @@ public actor SessionController {
         // The escalation ladder — a short policy that ties the rungs together, naming only the tools
         // actually exposed this run so it never points the agent at an unavailable tool.
         var rungs: [String] = [
-            "this container"
-                + (allowAgentContainers ? " (or a `linux_container` you create)" : "")
-                + " for ordinary build, test, and scripting",
+            allowAgentContainers
+                ? "a `linux_container` you create for ordinary build, test, and scripting (this "
+                    + "session container only for light work — edits, search, git, short scripts)"
+                : "this container for ordinary build, test, and scripting",
         ]
         if allowLinuxVMExec {
             rungs.append(
@@ -587,9 +616,11 @@ public actor SessionController {
                 project's Makefile targets, e.g. `make` / `make test`, which invoke swift). If the \
                 user denies a call, adapt rather than re-requesting the same command.
 
-                For everything else, the container is already equipped and faster: it builds and \
+                For everything else, Linux is already equipped and faster: it builds and \
                 tests JavaScript/TypeScript, Python, and C/C++, and handles all ordinary shell, \
-                file, search, and network work — do that here rather than on the host. Skip \
+                file, search, and network work — do that in the sandbox\(allowAgentContainers
+                    ? " (the heavy builds and test suites in a scratch `linux_container`, per below)"
+                    : "") rather than on the host. Skip \
                 host_exec for work the container can do, for installing software, or for \
                 `git`/`gh` (host git/gh is blocked — it bypasses the shared-trunk version control; \
                 run git in the container instead).

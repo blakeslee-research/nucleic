@@ -770,6 +770,28 @@ struct ContainerSandboxTests {
         #expect(!off.contains("sudo"))
     }
 
+    /// The agent process itself runs in the session container, so a build or test suite started
+    /// there competes with it and can take the session down mid-task. When the agent can create its
+    /// own containers the guidance must send that heavy work to a scratch one — and must not, in the
+    /// same breath, invite builds to "stay in this container" (the pre-container wording) — while
+    /// saying the worktree is mounted there, without which the agent won't believe a build is even
+    /// possible in a scratch container.
+    @Test func containerGuidanceRoutesHeavyProcessesOutOfTheSessionContainer() {
+        let on = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowLinuxVMExec: true, allowAgentContainers: true)
+        #expect(on.contains("HEAVY processes in a scratch container"))
+        #expect(on.contains("never in this session container"))
+        #expect(on.contains("SAME absolute path"))
+        // The escalation ladder's lightest rung must name the scratch container, not this one.
+        #expect(on.contains("a `linux_container` you create for ordinary build, test, and scripting"))
+        #expect(!on.contains("stay in this container"))
+        // Without the tool there is nowhere else to go, so the old in-container wording stands.
+        let off = SessionController.sandboxBuildGuidance(
+            allowHostExec: true, allowLinuxVMExec: true)
+        #expect(off.contains("stay in this container"))
+        #expect(!off.contains("HEAVY"))
+    }
+
     // MARK: - nvrsion version-control guidance (NVRSION)
 
     /// An nvrsion chat edits a *shared, live-committed* trunk, so the guidance must correct the
