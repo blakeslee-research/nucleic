@@ -437,7 +437,9 @@ struct PromptStashViewer: View {
             Text("Nothing stashed")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Text("Press ⬇︎ (⌘S) beside the send button to set a prompt aside without sending it.")
+            // The composer's own `arrow.down` glyph inline, not a Unicode stand-in — the
+            // sentence points at a specific button, so it should show that button's symbol.
+            Text("Press \(Image(systemName: "arrow.down")) (⌘S) beside the send button to set a prompt aside without sending it.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
