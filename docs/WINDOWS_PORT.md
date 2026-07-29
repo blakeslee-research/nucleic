@@ -269,7 +269,11 @@ DLL entry points are not.
 **M1 spike (a), phase 1 — DONE and CONFIRMED ON HARDWARE, 2026-07-29.**
 `windows/spikes/WslcApiDump --probe` runs clean on Windows 11 amd64 with WSL 2.9.3: all 54
 recorded members read `ok` against the shipped `wslcsdkcs.dll` (37 API types + 22 ABI
-projection types), and `GetMissingComponents()` returns empty. The surface in §13.1 — derived
+projection types), and `GetMissingComponents()` returns empty. **Re-confirmed after the item-5
+facade rewrite:** the assumption list grew to 59 as the facade took on `Session.Authenticate`,
+`Container.Id`, `InstallProgress.*`, `ContainerState.Deleted` and `Process.GetInputStream`, and
+all 59 read `ok` on hardware — so every member the rewritten facade calls exists in the shipped
+package, not just in the metadata dump it was written from. The surface in §13.1 — derived
 offline from the `.nupkg` — is therefore verified against the real assembly, not just read
 from it. Two environment facts worth keeping: the SDK needs **WSL ≥ 2.9.3, which is
 pre-release-only** (`wsl --update --pre-release`; a plain `wsl --update` will not reach it),
@@ -1560,6 +1564,19 @@ is enumeration, reattach and the Terminal panel.
 dotnet run --project windows\spikes\WslcApiDump -- --internal        # QI only — cannot crash
 dotnet run --project windows\spikes\WslcApiDump -- --internal-call   # also calls through
 ```
+
+> **The first run of this probe (2026-07-29) is VOID — do not treat its output as evidence.** It
+> reported "IWSLCSessionManager is NOT reachable from any known coclass", and that conclusion was
+> a bug in the probe, not a fact about WSL. It activated with `typeof(object).GUID` believing that
+> to be `IID_IUnknown`; it is not (it is the CLR's type GUID for `System.Object`,
+> `ff77e388-6558-35eb-89cb-5ef50f4b9be2`), so every class factory was asked for an interface that
+> does not exist and correctly answered `E_NOINTERFACE` **at activation**. That reads exactly like
+> a real capability answer, which is what made it dangerous. Fixed, plus the probe now shouts if
+> it ever sees `E_NOINTERFACE` from an IUnknown activation — an impossible combination, since
+> every COM object implements `IUnknown` — and falls back to activating each internal IID
+> directly, because a class factory may legitimately refuse IUnknown-first activation.
+> The one salvageable line from that run: `LxssUserSessionInBox` answered `REGDB_E_CLASSNOTREG`,
+> which precedes any IID check, so that class really is unregistered on the dev box.
 
 `--internal` activates each of the four registered coclasses in WSL's IDLs
 (`WSLCCompatSessionManager`, its factory, `LxssUserSession`, `LxssUserSessionInBox`) and QIs each
