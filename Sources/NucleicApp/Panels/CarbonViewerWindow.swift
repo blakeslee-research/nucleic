@@ -157,8 +157,11 @@ struct CarbonViewerView: View {
 
     // MARK: Summary
 
+    /// Flowed, not an `HStack`: six chips don't fit the window's natural width, and an HStack
+    /// answers that by compressing them until their labels hyphenate mid-word ("Car-bon on").
+    /// `FlowLayout` gives each chip its intrinsic width and wraps the overflow to the next line.
     private var summaryRow: some View {
-        HStack(spacing: 10) {
+        FlowLayout(spacing: 8) {
             chip("Carbon on", systemImage: "atom", tint: .green)
             chip(
                 "This Mac: \(storageMode.label)",
@@ -179,17 +182,21 @@ struct CarbonViewerView: View {
                 "\(copyHolders.count) other holder(s)",
                 systemImage: "externaldrive.connected.to.line.below",
                 tint: copyHolders.isEmpty ? .orange : .green)
-            Spacer()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// One capsule. `lineLimit(1)` + `fixedSize` keep the label on a single line at its natural
+    /// width — a chip that has to wrap or truncate to fit belongs on the next row instead.
     private func chip(_ text: String, systemImage: String, tint: Color) -> some View {
         Label(text, systemImage: systemImage)
             .font(.caption)
+            .lineLimit(1)
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(tint.opacity(0.12), in: Capsule())
+            .fixedSize()
     }
 
     // MARK: Banners

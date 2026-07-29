@@ -116,8 +116,12 @@ private struct MeshHealthSummaryRow: View {
         return store.inboundConnectedDeviceIDs.intersection(phoneIDs).count
     }
 
+    /// Flowed, not an `HStack`: this strip runs to seven chips once phones, transports, the queue
+    /// and transfers are all live, and the transport chip's label grows with every active method.
+    /// An HStack answers that by compressing them until their labels hyphenate mid-word, so the
+    /// overflow wraps to the next line instead (the Carbon Viewer's summary row does the same).
     var body: some View {
-        HStack(spacing: 10) {
+        FlowLayout(spacing: 8) {
             chip(
                 store.syncRunning ? "Mesh on" : "Mesh off",
                 systemImage: "antenna.radiowaves.left.and.right",
@@ -145,17 +149,21 @@ private struct MeshHealthSummaryRow: View {
             if covalenceSessionCount > 0 {
                 chip("\(covalenceSessionCount) Covalence chat(s)", systemImage: "point.3.connected.trianglepath.dotted", tint: .purple)
             }
-            Spacer()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// One capsule. `lineLimit(1)` + `fixedSize` keep the label on a single line at its natural
+    /// width — a chip that has to wrap or truncate to fit belongs on the next row instead.
     private func chip(_ text: String, systemImage: String, tint: Color) -> some View {
         Label(text, systemImage: systemImage)
             .font(.caption)
+            .lineLimit(1)
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(tint.opacity(0.12), in: Capsule())
+            .fixedSize()
     }
 }
 

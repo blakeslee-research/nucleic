@@ -771,9 +771,11 @@ private struct NashPayloadInspector: View {
 
 // MARK: - Layout
 
-/// Wraps its subviews onto as many lines as they need. Used for the variable-length list of
-/// environment-variable names, where truncating could hide the one credential-shaped name worth
-/// noticing.
+/// Wraps its subviews onto as many lines as they need, each at its intrinsic size. For runs of
+/// short, variable-length elements where the alternative — an `HStack` compressing them to fit —
+/// hides or mangles content: the environment-variable names here (truncating could hide the one
+/// credential-shaped name worth noticing), and the Carbon and Covalence Mesh viewers' summary
+/// chip strips (an over-full `HStack` hyphenates their labels mid-word).
 struct FlowLayout: Layout {
     var spacing: CGFloat = 4
 
