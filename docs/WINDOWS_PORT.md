@@ -1630,9 +1630,42 @@ faces, so the question is whether the session handed back by `OpenSessionByName`
   need a second hand-marshalled path. That is a far bigger arm, and the case where the C++/WinRT
   shim earns its keep after all.
 
-**ANSWERED ON HARDWARE: yes.** With the proxy blanket raised,
-`OpenSessionByName("nucleic-spike")` opened the running session, and the returned `IWSLCSession`
-**QI'd successfully to `IWSLCCompatSession`**. So D13's internal arm takes the small shape:
+**Partly answered, and the encouraging half was misleading.** With the proxy blanket raised,
+`OpenSessionByName("nucleic-spike")` opened the running session and the returned `IWSLCSession`
+**QI'd successfully to `IWSLCCompatSession`**. But the step that actually matters —
+`Session.FromAbi(ptr)` — threw `InvalidCastException`, so the handoff **does not work as
+written**, and the "small shape" below is not yet available.
+
+The likely cause is that there are **three** layers, not the two this document has assumed
+throughout:
+
+| Layer | Where it lives | Interface |
+| --- | --- | --- |
+| service-internal COM | the WSL service | `IWSLCSessionManager`, `IWSLCSession` (`wslc.idl`) |
+| compat COM | the WSL service | `IWSLCCompatSession` (`WSLCCompat.idl`) — **our QI hit this** |
+| **WinRT** | **`wslcsdk.dll`, client-side** | what `Microsoft.WSL.Containers.Session` projects |
+
+`wslcsdk.dll` exports `DllGetActivationFactory`, so its `Session` is an **in-process wrapper**
+that *holds* compat COM proxies rather than being one — and `FromAbi` QIs for the WinRT default
+interface, which a service-side pointer will never implement. The C# projection is a projection of
+layer 3, not of layer 2, and nothing in the SDK converts a compat pointer into a WinRT wrapper
+(`Session`'s only constructor takes `SessionSettings`).
+
+The probe now settles this decisively without needing the WinRT IID: it compares **COM identity**
+(the canonical `IUnknown` pointer) of the SDK-created `Session` against the one
+`OpenSessionByName` returned, and separately asks whether the SDK's own object implements
+`IWSLCCompatSession`. Different objects confirms the client-side-wrapper reading; the same object
+means `FromAbi` failed for some other reason and the hypothesis is wrong.
+
+**Sequence the arm in two tiers so M2 does not wait on this.** Tier 1 needs nothing that is not
+already proven on hardware; only Tier 2 depends on the question above.
+
+| Tier | What it does | Status |
+| --- | --- | --- |
+| **1 — recover** | On broker restart: `OpenSessionByName` the orphaned session, `ListContainers` for reporting, then `IWSLCSession::Terminate` and create a fresh session through the compat SDK. Turns "broker restart ⇒ dead sandbox needing a manual `wsl --shutdown`" into automatic clean recovery. Containers do not survive — but they do not survive today either, and `ContainerManager.reconcile` already handles an empty sandbox. | **Fully evidenced.** Entry point, vtable, impersonation and `OpenSessionByName` all confirmed. Enough for M2. |
+| **2 — adopt** | Keep containers *running* across a broker restart and re-attach to their stdio. | Blocked on the handoff above. If the identity test says "different objects", this needs exec/stdio driven entirely through internal COM (`IWSLCContainer::Exec`, `IWSLCProcess::GetStdHandle`) — handle-based rather than event-based, and the point at which the C++/WinRT shim earns its keep after all. |
+
+Had the handoff worked, the arm would have taken this shape — kept here because Tier 2 revisits it:
 
 ```
 CoInitializeSecurity(RPC_C_IMP_LEVEL_IMPERSONATE)          // brokerd startup, before ANY COM call
@@ -1642,12 +1675,11 @@ CoCreateInstance(WSLCCompatSessionManager) → QI IWSLCSessionManager
   IWSLCSession::OpenContainer(id) → IWSLCContainer → QI IWSLCCompatContainer → Container.FromAbi()
 ```
 
-Internal COM is used **only to find things**; everything is then driven by the existing compat
-code. Nothing in `WslcFacade`'s operation paths changes — reattach becomes a lookup that
-repopulates the roster, and the roster's entries are ordinary `Sdk.Session`/`Sdk.Container`
-objects afterwards.
+Internal COM would be used **only to find things**, with everything then driven by the existing
+compat code and nothing in `WslcFacade`'s operation paths changing. `FromAbi` is the load-bearing
+step, and it is the one that failed.
 
-Two implementation notes that follow from this, both cheap to get wrong:
+Two implementation notes that survive regardless of tier, both cheap to get wrong:
 
 - **Vtable slots are fixed by declaration ORDER, not by signature.** `ListContainers` is
   `IWSLCSession`'s 19th method, and the 18 ahead of it include four taking `WSLCHandle` — a
@@ -1655,18 +1687,15 @@ Two implementation notes that follow from this, both cheap to get wrong:
   marshalled: declare the predecessors as `IntPtr` placeholders and give precise signatures only
   to `OpenContainer` and `ListContainers`. The probe already relies on this (it called
   `ListSessions` at slot 6 with placeholders ahead of it).
-- **`FromAbi` ownership is unverified** and is the difference between a leak and a
-  use-after-free: `QueryInterface` hands us one reference, and whether `Session.FromAbi` adds its
-  own or borrows ours decides if we must `Release`. The probe now measures it directly
-  (`AddRef`/`Release` return the new count, so a pair straddling the call reads the delta) and
-  also calls `GetImages()` on the projection to prove a re-adopted session is genuinely usable
-  rather than merely constructible.
+- **A successful QI is not a usable object.** `IWSLCCompatSession` QI'd fine and `FromAbi` still
+  threw — the lesson being that these three layers share an object graph in ways that QI alone
+  does not reveal. Any future "we can just project it" step needs the same end-to-end check
+  (construct it, then *call* something on it) rather than stopping at the cast.
 
 The container-level handoff (`IWSLCContainer` → `IWSLCCompatContainer`,
-`8C3C91FA-D550-41B9-AD9D-23DCBF96F549`) is **strongly implied but not yet observed** — same
-dual-face pattern, same service, one level down. It needs a container to exist, so M1 (a2)'s
-`WslcSpike` is the natural place to confirm it. Guard it at runtime and degrade to the
-broker-local roster if the QI fails, rather than assuming.
+`8C3C91FA-D550-41B9-AD9D-23DCBF96F549`) was going to be the same trick one level down, and is now
+expected to fail the same way. It is only worth re-testing if the identity probe overturns the
+client-side-wrapper reading.
 
 ```powershell
 dotnet run --project windows\spikes\WslcApiDump -- --session --keep --internal-call
