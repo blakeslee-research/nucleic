@@ -57,31 +57,9 @@ enum WindowsEnvironment {
 
 // MARK: - POSIX environment mutation
 
-// `setenv`/`unsetenv` are POSIX and absent from `ucrt`; the shared code (the blank-API-key scrub
-// in `NucleicHeadless`, the runner credential vault's env landings, both headless hosts' transport
-// default) calls them by those names. Supplying them here is the same stand-in move as
-// `WindowsSignals.swift` — the call sites stay platform-free.
-//
-// `SetEnvironmentVariableW` rather than the CRT's `_putenv_s` because the Win32 environment block
-// is what corelibs-foundation's `ProcessInfo.environment` reads and what `CreateProcess` hands a
-// child; the CRT's private copy is read by nothing Nucleic runs.
-
-/// POSIX `setenv`. Returns 0 on success, -1 on failure.
-@discardableResult
-public func setenv(_ name: String, _ value: String, _ overwrite: Int32) -> Int32 {
-    if overwrite == 0, ProcessInfo.processInfo.environment[name] != nil { return 0 }
-    let ok = name.withCString(encodedAs: UTF16.self) { nameW in
-        value.withCString(encodedAs: UTF16.self) { valueW in
-            SetEnvironmentVariableW(nameW, valueW)
-        }
-    }
-    return ok.boolValue ? 0 : -1
-}
-
-/// POSIX `unsetenv`. A nil value deletes the variable on Windows.
-@discardableResult
-public func unsetenv(_ name: String) -> Int32 {
-    let ok = name.withCString(encodedAs: UTF16.self) { SetEnvironmentVariableW($0, nil) }
-    return ok.boolValue ? 0 : -1
-}
+// `setenv`/`unsetenv` used to live here. They moved to
+// `Sources/NucleicProtocol/WindowsEnvironment.swift` — `NucleicProtocolTests` calls them, and that
+// suite builds under `NUCLEIC_WINDOWS_PROTOCOL_ONLY=1`, where NucleicCore isn't in the manifest at
+// all. NucleicCore re-exports NucleicProtocol, so call sites here are unaffected as long as the
+// file importing them can see that module.
 #endif
