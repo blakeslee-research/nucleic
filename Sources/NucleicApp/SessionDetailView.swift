@@ -187,6 +187,12 @@ struct SessionDetailView: View {
             usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
     }
 
+    /// Whose subscription quota the composer pill reports. Inferred from the effective model —
+    /// the model picker doubles as the backend selector, so switching a chat to a GPT SKU should
+    /// switch the pill to Codex usage even before the session's recorded backend catches up —
+    /// falling back to that recorded backend for SKUs the catalog doesn't map.
+    private var quotaBackend: BackendID? { BackendID.forModel(effectiveModel) ?? session?.backend }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -1368,7 +1374,9 @@ struct SessionDetailView: View {
                 if showsStatusIndicator {
                     StatusFeedIndicator(palette: palette, monochrome: true)
                 }
-                QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
+                QuotaIndicator(
+                    palette: palette, contextUsage: contextUsage, backend: quotaBackend,
+                    monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
             // Follow-ups the user submitted while the agent is still working, held to send the
