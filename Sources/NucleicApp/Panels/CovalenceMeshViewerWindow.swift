@@ -17,9 +17,22 @@ final class CovalenceMeshViewerWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
 
+    /// Default height for the list reading of the hosts section — enough for the state pane and a
+    /// useful slice of the event log.
+    private static let listHeight: CGFloat = 700
+    /// What the graph reading needs before the canvas starts losing its outer ring: the graph
+    /// pane's own minimum (`CovalenceMeshViewerView.graphPaneMinHeight`) plus the event log's, the
+    /// divider, and the title bar.
+    private static let graphHeight: CGFloat = 900
+    /// The height the window had before the graph grew it, so switching back to the list hands it
+    /// back — unless the user resized in the meantime, in which case their size wins.
+    private var heightBeforeGraph: CGFloat?
+
     private override init() { super.init() }
 
-    /// Open (or refocus) the viewer. One window per app — reopening brings it forward.
+    /// Open (or refocus) the viewer. One window per app — reopening brings it forward. Opens at
+    /// whichever height the remembered hosts reading needs, so a viewer last left on the graph
+    /// doesn't come back clipped.
     func open(store: AppStore) {
         if let window {
             window.makeKeyAndOrderFront(nil)
@@ -28,8 +41,10 @@ final class CovalenceMeshViewerWindowController: NSObject, NSWindowDelegate {
         let content = CovalenceMeshViewerView()
             .environment(store)
             .frame(minWidth: 560, minHeight: 480)
+        let height = Self.fits(
+            MeshHostsMode.remembered == .graph ? Self.graphHeight : Self.listHeight)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: height),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered, defer: false)
         window.title = "Covalence Mesh Viewer"
@@ -41,9 +56,47 @@ final class CovalenceMeshViewerWindowController: NSObject, NSWindowDelegate {
         self.window = window
     }
 
+    /// Grow the window when the graph opens — the canvas needs roughly twice the vertical room a
+    /// list row does, and at the list's height most of it falls outside the pane. Switching back
+    /// returns the height the user had, so the graph borrows the space rather than keeping it.
+    func matchHeight(toGraphMode isGraph: Bool) {
+        guard let window else { return }
+        if isGraph {
+            let target = Self.fits(Self.graphHeight)
+            guard window.frame.height < target else { return }
+            heightBeforeGraph = window.frame.height
+            setHeight(target, of: window)
+        } else {
+            guard let previous = heightBeforeGraph else { return }
+            heightBeforeGraph = nil
+            // Only give it back if the window is still the size we made it — once the user has
+            // sized the window themselves, that's the size they want.
+            guard abs(window.frame.height - Self.fits(Self.graphHeight)) < 1 else { return }
+            setHeight(previous, of: window)
+        }
+    }
+
+    /// Resize about the title bar (the top edge stays put, as dragging the bottom edge would),
+    /// then nudge back onto the screen if that pushed the window off it.
+    private func setHeight(_ height: CGFloat, of window: NSWindow) {
+        var frame = window.frame
+        frame.origin.y -= height - frame.height
+        frame.size.height = height
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            frame.origin.y = max(visible.minY, min(frame.origin.y, visible.maxY - height))
+        }
+        window.setFrame(frame, display: true, animate: true)
+    }
+
+    /// A window taller than the screen is worse than a slightly cramped one.
+    private static func fits(_ height: CGFloat) -> CGFloat {
+        min(height, NSScreen.main?.visibleFrame.height ?? height)
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
         window = nil
+        heightBeforeGraph = nil
     }
 }
 
@@ -58,6 +111,16 @@ struct CovalenceMeshViewerView: View {
     @State private var queued: [MeshDispatchRecord] = []
     @State private var transfers: [SessionTransferLock] = []
     @State private var covalenceSessions: [CovalenceSessionDiagnostic] = []
+
+    /// Read here as well as in the hosts section itself: the state pane's minimum height and the
+    /// window's own height both depend on which reading is showing.
+    @AppStorage(MeshHostsMode.storageKey) private var hostsModeRaw = MeshHostsMode.list.rawValue
+    private var hostsMode: MeshHostsMode { MeshHostsMode(rawValue: hostsModeRaw) ?? .list }
+
+    /// What the state pane needs with the graph in it: the canvas, the legend and the summary
+    /// strip above it, plus room for a selected node's detail card. Below this the split view
+    /// starts eating the canvas, which is why it's a floor and not a preference.
+    static let graphPaneMinHeight: CGFloat = 560
 
     var body: some View {
         VSplitView {
@@ -83,9 +146,12 @@ struct CovalenceMeshViewerView: View {
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minHeight: 220)
+            .frame(minHeight: hostsMode == .graph ? Self.graphPaneMinHeight : 220)
             MeshEventLogPane()
                 .frame(minHeight: 160)
+        }
+        .onChange(of: hostsMode) { _, mode in
+            CovalenceMeshViewerWindowController.shared.matchHeight(toGraphMode: mode == .graph)
         }
         .task {
             while !Task.isCancelled {
@@ -169,6 +235,36 @@ private struct MeshHealthSummaryRow: View {
 
 // MARK: - Hosts
 
+/// Which reading of the hosts section is showing. Remembered across window opens — a diagnostics
+/// surface someone keeps returning to shouldn't reset the view they chose — and read by the window
+/// controller too, since the graph needs a taller window than the list.
+enum MeshHostsMode: String, CaseIterable {
+    case list, graph
+
+    static let storageKey = "nucleic.meshViewer.hostsMode"
+
+    /// The stored choice, for the window controller's initial sizing (it has no view to read
+    /// `@AppStorage` from, and the window is sized before the content ever lays out).
+    @MainActor static var remembered: MeshHostsMode {
+        UserDefaults.standard.string(forKey: storageKey)
+            .flatMap(MeshHostsMode.init(rawValue:)) ?? .list
+    }
+
+    var label: String {
+        switch self {
+        case .list: "List"
+        case .graph: "Graph"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .list: "list.bullet"
+        case .graph: "point.3.filled.connected.trianglepath.dotted"
+        }
+    }
+}
+
 /// The mesh's hosts, in either of two readings of the same `AppStore.meshGraph` snapshot: a list
 /// (one row per host — this Mac, every dialed peer, every host known only through a mirrored
 /// presence card, and every paired device, notably the iPhones/iPads that only ever connect
@@ -177,30 +273,12 @@ private struct MeshHealthSummaryRow: View {
 private struct MeshHostsSection: View {
     @Environment(AppStore.self) private var store
 
-    /// Which reading is showing. Remembered across window opens — a diagnostics surface someone
-    /// keeps returning to shouldn't reset the view they chose.
-    @AppStorage("nucleic.meshViewer.hostsMode") private var modeRaw = Mode.list.rawValue
+    @AppStorage(MeshHostsMode.storageKey) private var modeRaw = MeshHostsMode.list.rawValue
     /// The node the graph has selected, for its detail card. Not persisted: a selection is about
     /// the question being asked right now.
     @State private var graphSelection: String?
 
-    private enum Mode: String, CaseIterable {
-        case list, graph
-        var label: String {
-            switch self {
-            case .list: "List"
-            case .graph: "Graph"
-            }
-        }
-        var symbol: String {
-            switch self {
-            case .list: "list.bullet"
-            case .graph: "point.3.filled.connected.trianglepath.dotted"
-            }
-        }
-    }
-
-    private var mode: Mode { Mode(rawValue: modeRaw) ?? .list }
+    private var mode: MeshHostsMode { MeshHostsMode(rawValue: modeRaw) ?? .list }
 
     /// The graph, minus the hosts we only know by hearsay — a peer's peer isn't a row this Mac
     /// can say anything useful about, but it *is* a node worth drawing.
@@ -214,7 +292,7 @@ private struct MeshHostsSection: View {
                 Spacer()
                 Picker("View", selection: Binding(
                     get: { mode }, set: { modeRaw = $0.rawValue })) {
-                    ForEach(Mode.allCases, id: \.self) { mode in
+                    ForEach(MeshHostsMode.allCases, id: \.self) { mode in
                         Label(mode.label, systemImage: mode.symbol).tag(mode)
                     }
                 }

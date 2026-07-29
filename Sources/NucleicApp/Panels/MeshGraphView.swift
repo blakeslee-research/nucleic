@@ -44,7 +44,7 @@ struct MeshGraphView: View {
                     }
                 }
             }
-            .frame(height: 320)
+            .frame(height: 360)
             .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
             MeshGraphLegend(graph: graph)
             if let selected = selection.flatMap(graph.node) {
