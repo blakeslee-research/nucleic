@@ -259,7 +259,10 @@
 9. **Mesh remote environments (§4.1).** The environment-provider seam grows a *mesh leg*: an
    agent leases containers/VMs on other mesh members when its own host can't serve the class
    or arch — a Windows host's agent gets a macOS VM from a Mac; an Apple-silicon host gets a
-   native x86_64 machine from an amd64 member (and vice versa); a Cloudflare runner borrows
+   native x86_64 machine from an amd64 member (and vice versa); any member gets a Windows VM
+   from a Windows member (Hyper-V — each OS served natively by its own platform), whose WSL
+   engine also serves the Linux classes and whose WSA/Android-Emulator serves an `android`
+   class; a Cloudflare runner borrows
    tier-2 desktops and macOS VMs from the user's own Macs. Pieces: the additive
    `environmentProfile` on the `RunnerPresence` cast (native + emulated arches, native
    preferred); `env*` wire verbs behind `WireCapabilities.canServeEnvironments` (the §11.4
@@ -386,6 +389,11 @@ asked for:
 - an **Apple-silicon** host's agent gets a **native x86_64** Linux VM/container from an amd64
   member (a naros box, a Windows machine, a self-host runner) instead of qemu emulation — and
   an amd64 member borrows native arm64 the other way;
+- **any member's** agent gets a **Windows VM** from a Windows member — Hyper-V on Windows
+  metal is the native, efficient home for a Windows guest (anywhere else it is emulated,
+  arch-constrained, or licensing-awkward). This generalizes the macOS rule into the design's
+  placement principle: **each OS is served natively by its own platform**, and the presence
+  profile encodes who that is;
 - a **Cloudflare runner** (which cannot nest KVM — tier 2 above is "future" there) borrows
   tier-2 Linux desktops and macOS VMs from the user's own Macs: the cloud borrowing from home,
   the inverse of every other Covalence flow.
@@ -400,10 +408,20 @@ Design — every piece reuses an existing discipline; nothing here is a new prot
   portable between hosts with different local abilities.
 - **Presence carries an environment profile** — an additive field on the `RunnerPresence` cast
   (the presence-card extension COVALENCE_QUEUE §6 anticipated): classes served
-  (`linuxContainer`, `linuxVM`, `macVM`; `windowsVM` later), native + emulated arches,
-  per-class capacity and in-use counts. Placement prefers native arch over emulation and a
-  LAN/tailnet path over the relay (computer-use frames are heavy), then least-loaded — the
-  same `MeshDispatchScorer` discipline that places sessions.
+  (`linuxContainer`, `linuxVM`, `macVM`, `windowsVM`, `android`), native + emulated arches,
+  per-class capacity and in-use counts. A class names what the guest *is*; the engine that
+  serves it is the member's own business (Apple containerization / Virtualization.framework
+  on a Mac, KVM/QEMU on a naros box, Hyper-V and WSL on Windows) — the borrower never sees
+  the engine, only the class. Placement prefers the native platform and native arch over
+  emulation, and a LAN/tailnet path over the relay (computer-use frames are heavy), then
+  least-loaded — the same `MeshDispatchScorer` discipline that places sessions.
+- **Windows members are servers, not just borrowers.** `windowsVM` maps to Hyper-V; the Linux
+  classes map to **WSL** — the same wslc engine the Windows port already drives for local
+  containers (WINDOWS_PORT §13.1), so serving them to the mesh reuses that engine rather than
+  adding one. WSL2's utility VM gives near-native amd64 Linux far cheaper than a full
+  Hyper-V guest, and WSLg covers GUI Linux apps without a desktop-VM tier. The `android`
+  class (mobile-app build/test driven over computer-use) can map to Windows Subsystem for
+  Android where it is installed — but see the honesty note below before leaning on it.
 - **Wire: the §11.4 additive recipe.** `ClientMsg.envOpen`/`envExec`/`envAction`/`envRelease`
   gated on a new `WireCapabilities.canServeEnvironments` (client→host tags must be
   capability-gated — `ClientMsg` decode throws on unknowns); `HostMsg.envOpened`/`envOutput`/
@@ -440,6 +458,12 @@ Design — every piece reuses an existing discipline; nothing here is a new prot
 
 Honesty notes: a macOS guest can only ever be served by Apple silicon (Virtualization.framework
 plus Apple's license terms) — the mesh routes around that constraint, it does not dissolve it.
+Windows guests are licensing-bound too (activation is tied to the serving machine; the member's
+own license covers its own guests, not a floating pool). On the `android` class: Microsoft
+**ended WSA support in March 2025**, so the class must not be *designed around* WSA — treat it
+as one engine on members where it survives; the durable mapping is the standard Android
+Emulator (WHPX-, Hypervisor.framework-, or KVM-accelerated), which any desktop-class member
+can advertise.
 A leased environment runs on someone's real machine: the trust tier is the same as dispatching
 a session to that member (§10 — a trusted endpoint, never "E2EE execution"). Interactive
 computer-use over the relay will be latency-bound, and the live mount doubles the stakes —

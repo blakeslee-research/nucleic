@@ -127,7 +127,11 @@ ask for may be served by **another mesh member** as remote environments: a Windo
 agent leases a real macOS VM from a Mac in the mesh (the one subsystem WINDOWS_PORT can never
 have locally); an Apple-silicon host leases a *native* x86_64 Linux VM/container from an amd64
 member instead of emulating under qemu (and an amd64 member borrows native arm64 the other
-way); a cloud runner leases tier-2 desktops and macOS VMs from the user's own Macs.
+way); any member leases a **Windows VM** from a Windows member — Hyper-V on Windows metal,
+the same each-OS-served-natively-by-its-own-platform rule as macOS on Apple silicon — whose
+WSL engine also serves the Linux classes cheaply, and an `android` class (WSA where present,
+the Android Emulator durably) covers mobile-app work; a cloud runner leases tier-2 desktops
+and macOS VMs from the user's own Macs.
 
 How it relates to the queue's rules — deliberately different on each point:
 
