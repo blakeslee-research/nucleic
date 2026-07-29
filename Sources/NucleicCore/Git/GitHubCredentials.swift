@@ -216,7 +216,25 @@ public enum ManagedSSHKey {
         let keyPath = (dir as NSString).appendingPathComponent("id_ed25519")
 
         let proc = Process()
+        #if os(Windows)
+        // There is no `/usr/bin/ssh-keygen`. Windows ships OpenSSH in-box at
+        // `%SystemRoot%\System32\OpenSSH` (normally on PATH), and Git for Windows carries its own
+        // under `<git>\usr\bin` (normally not). Resolve over PATH × PATHEXT, then fall back to the
+        // in-box path — so the failure a caller sees is "no ssh-keygen" rather than corelibs'
+        // "The file doesn't exist", which reads like the key generation itself broke.
+        let searchPath = LoginShellPATH.augment(ProcessInfo.processInfo.environment)["PATH"]
+        let inBox = (ProcessInfo.processInfo.environment["SystemRoot"] ?? #"C:\Windows"#)
+            + #"\System32\OpenSSH\ssh-keygen.exe"#
+        guard
+            let keygen = windowsResolveExecutable("ssh-keygen", path: searchPath)
+                ?? (fm.isExecutableFile(atPath: inBox) ? inBox : nil)
+        else {
+            throw ManagedSSHKeyError.keygenFailed("ssh-keygen not found on PATH")
+        }
+        proc.executableURL = URL(fileURLWithPath: keygen)
+        #else
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+        #endif
         // -N "" → no passphrase (Nucleic owns the key; the sandbox uses it non-interactively).
         proc.arguments = ["-t", "ed25519", "-N", "", "-C", comment, "-f", keyPath]
         let pipe = Pipe()

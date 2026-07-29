@@ -47,6 +47,41 @@ public struct GitRunner: Sendable {
         self.executable = executable
     }
 
+    /// Point `process` at `executable`, resolving a bare name (`"git"`) the way the platform
+    /// expects. The POSIX leg defers to `/usr/bin/env`, which does the PATH search for us.
+    ///
+    /// Windows has no `env`, and `Process` doesn't PATH-search — a bare `git` would be resolved
+    /// against the *current directory* and fail with corelibs' "The file doesn't exist". So do
+    /// the lookup here, over PATH × PATHEXT and against the SAME widened PATH the child will
+    /// receive: a `git` that only the augmented PATH can see must not be declared missing.
+    /// Mirrors `ProcessHost`'s Windows leg (`ProcessHost.swift:253`).
+    private func pointAtExecutable(
+        _ process: Process, args: [String], env: [String: String]
+    ) throws {
+        #if os(Windows)
+        if executable.contains("/") || executable.contains("\\") {
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = args
+        } else {
+            let searchPath = LoginShellPATH.augment(
+                ProcessInfo.processInfo.environment.merging(env) { _, new in new })["PATH"]
+            guard let resolved = windowsResolveExecutable(executable, path: searchPath) else {
+                throw GitError.spawnFailed("\(executable): not found on PATH")
+            }
+            process.executableURL = URL(fileURLWithPath: resolved)
+            process.arguments = args
+        }
+        #else
+        if executable.contains("/") {
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = args
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = [executable] + args
+        }
+        #endif
+    }
+
     /// Wall-clock bound for one invocation. Generous — every local git op finishes orders of
     /// magnitude faster — because it exists to catch the *pathological* hang (a blocking hook, a
     /// wedged credential helper), not to police slow-but-honest work. Network ops (clone/fetch/
@@ -59,13 +94,7 @@ public struct GitRunner: Sendable {
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
         let process = Process()
-        if executable.contains("/") {
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = args
-        } else {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [executable] + args
-        }
+        try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         var environment = ProcessInfo.processInfo.environment
@@ -183,13 +212,7 @@ public struct GitRunner: Sendable {
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
         let process = Process()
-        if executable.contains("/") {
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = args
-        } else {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [executable] + args
-        }
+        try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         var environment = ProcessInfo.processInfo.environment
