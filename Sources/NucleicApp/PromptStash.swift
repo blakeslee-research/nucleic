@@ -296,7 +296,11 @@ struct PromptStashBox: View {
 
     var body: some View {
         Button { showingViewer.toggle() } label: {
-            HStack(spacing: 2) {
+            // Count *under* the tray rather than beside it: the tray glyph has to stay on the
+            // column's centerline — the send button and the ⬇︎ above it are centered there — and
+            // an inline count would push the glyph off-center whenever the stash is non-empty
+            // (or, pinned to an edge, leave it off-center when the stash is empty).
+            VStack(spacing: 0) {
                 Image(systemName: stash.isEmpty ? "tray" : "tray.full.fill")
                     .font(.system(size: 13))
                     .contentTransition(.symbolEffect(.replace.downUp))
@@ -304,7 +308,7 @@ struct PromptStashBox: View {
                     .foregroundStyle(stash.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(accent))
                 if !stash.isEmpty {
                     Text("\(stash.count)")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .monospacedDigit()
                         .contentTransition(.numericText())
                         .foregroundStyle(accent)
@@ -312,8 +316,8 @@ struct PromptStashBox: View {
                 }
             }
             .scaleEffect(hovering ? 1.12 : 1)
-            .frame(height: 22)
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .frame(height: 26)
+            .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
