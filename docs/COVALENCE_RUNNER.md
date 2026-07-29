@@ -261,10 +261,12 @@
    or arch — a Windows host's agent gets a macOS VM from a Mac; an Apple-silicon host gets a
    native x86_64 machine from an amd64 member (and vice versa); a Cloudflare runner borrows
    tier-2 desktops and macOS VMs from the user's own Macs. Pieces: the additive
-   `environmentProfile` on the `RunnerPresence` cast; `env*` wire verbs behind
-   `WireCapabilities.canServeEnvironments` (the §11.4 recipe); fenced, idle-reaped
-   `EnvironmentLease`s; per-member/per-class serving opt-in with local caps enforced by the
-   serving member; bundle-based workspace seeding. Full design in §4.1.
+   `environmentProfile` on the `RunnerPresence` cast (native + emulated arches, native
+   preferred); `env*` wire verbs behind `WireCapabilities.canServeEnvironments` (the §11.4
+   recipe), computer-use included in v1; fenced, idle-reaped `EnvironmentLease`s;
+   per-class serving opt-in with local caps enforced by the serving member; and the **live
+   mesh-mounted workspace** (owner-answered file service bridged into the guest via
+   FUSE→virtiofs — the long pole; build it first). Full design in §4.1.
 
 ## 1. Thesis
 
@@ -406,7 +408,10 @@ Design — every piece reuses an existing discipline; nothing here is a new prot
   gated on a new `WireCapabilities.canServeEnvironments` (client→host tags must be
   capability-gated — `ClientMsg` decode throws on unknowns); `HostMsg.envOpened`/`envOutput`/
   `envFrame`/`envClosed` stream results back (exec chunks, screenshots) over the same E2EE
-  Noise channel. The relay carries ciphertext only, as everywhere else.
+  Noise channel. The relay carries ciphertext only, as everywhere else. **Computer-use ships
+  in v1, not as a follow-up**: the macOS-VM case — the headline (a Windows host driving
+  Xcode, simulators, visual debugging) — is mostly *about* the GUI surface, so exec-only
+  would defer exactly the flows the feature exists for.
 - **Leases, not sessions.** The session does NOT move — no Covalence-queue invariant applies,
   and the *issuing* device is a legitimate serving target (your desk Mac serving a macOS VM to
   a cloud runner's session is the point). The borrowing host holds an `EnvironmentLease
@@ -419,18 +424,30 @@ Design — every piece reuses an existing discipline; nothing here is a new prot
   Approval semantics are unchanged: an environment tool call surfaces on the *owning*
   session's approval pipeline (first-responder-wins) before anything reaches the serving
   member.
-- **Workspace materialization is the transfer engine's bundle path, not a network mount.**
-  `envOpen` seeds the session's worktree into the remote environment via a
-  prerequisite-based git bundle (`haveSHAs`), and release syncs changes back the same way;
-  non-git scratch is explicitly copied, never implicitly mounted (there is no virtiofs across
-  machines).
+- **The workspace is a live mount over the mesh, not a copy.** A local VM sees the worktree
+  over virtiofs; a remote environment gets the same semantics, so host-side edits are visible
+  in the guest mid-lease and guest writes land in the real worktree as they happen — no
+  seed/sync-back divergence, no stale snapshot. The lease carries a **mesh file service** in
+  the intelligence-delegation direction (the serving member asks, the owner answers):
+  `HostMsg.envFsRequest` from the serving member, answered by `ClientMsg.envFsReply`, gated on
+  a `WireClientCapabilities.canServeWorkspace` the borrowing host advertised at hello —
+  streamed over the same E2EE channel as everything else. The serving member bridges it into
+  the guest as an ordinary filesystem: FUSE on the member → the existing virtiofs share into a
+  VM, a bind mount for a container — the guest never knows the files live elsewhere.
+  Consistency is close-to-open (NFS-style): read caching keyed on the owner's change signal,
+  write-through on close, with the practical single-writer discipline the session already has
+  (one agent turn drives the guest; the owner's host is read-mostly during a lease).
 
 Honesty notes: a macOS guest can only ever be served by Apple silicon (Virtualization.framework
 plus Apple's license terms) — the mesh routes around that constraint, it does not dissolve it.
 A leased environment runs on someone's real machine: the trust tier is the same as dispatching
-a session to that member (§10 — a trusted endpoint, never "E2EE execution"). And interactive
-computer-use over the relay will be latency-bound; the profile's path preference exists for
-exactly that reason.
+a session to that member (§10 — a trusted endpoint, never "E2EE execution"). Interactive
+computer-use over the relay will be latency-bound, and the live mount doubles the stakes —
+every cold read is a mesh round trip, so a build that stats thousands of files feels the path
+it runs over; the profile's LAN/tailnet preference exists for exactly these two, and the FUSE
+bridge's cache is the knob that makes remote builds tolerable. The mount is also the one piece
+here that is genuinely *new* machinery (a mesh file protocol + a FUSE bridge), not a reuse —
+it is the long pole of item 9 and should be built and load-tested first.
 
 ## 5. Intelligence: replacing Apple Foundation Models in the cloud — **implemented (item 6)**
 

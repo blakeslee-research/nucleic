@@ -142,12 +142,17 @@ How it relates to the queue's rules — deliberately different on each point:
   `environmentProfile` on the `RunnerPresence` card (the presence-field extension §6
   anticipated: classes served, native/emulated arches, per-class capacity); the broker
   prefers native arch over emulation and LAN/tailnet paths over the relay (computer-use
-  frames are heavy), then falls back to the same least-loaded discipline as dispatch.
+  frames are heavy, and the live workspace mount pays a round trip per cold read), then
+  falls back to the same least-loaded discipline as dispatch.
 - **Wire and approvals follow the house recipe.** Capability-gated additive `env*` verbs
   (`WireCapabilities.canServeEnvironments`), E2EE end to end, and every environment tool call
   still surfaces on the *owning* session's approval pipeline before touching the serving
   member.
 
-Full design — broker seam, lease shape, workspace seeding via the transfer engine's git
-bundles, honesty notes — lives in [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §4.1 (work-queue
-item §0.2/9).
+- **The workspace rides the lease as a live mount.** The environment sees the session's real
+  worktree with local-virtiofs semantics — an owner-answered mesh file service the serving
+  member bridges into the guest (FUSE → virtiofs / bind mount) — not a snapshot copied in and
+  synced back.
+
+Full design — broker seam, lease shape, the mesh file service, computer-use in v1, honesty
+notes — lives in [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §4.1 (work-queue item §0.2/9).
