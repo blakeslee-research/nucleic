@@ -1,7 +1,9 @@
 # WINDOWS_PORT — Nucleic for Windows, full implementation plan
 
-> **Status:** In execution, 2026-07-28 — **§12 work items 1–9 implemented** plus the M0 CI
-> workflow; see "Execution status" below for what is verified vs. compile-pending. This
+> **Status:** In execution, 2026-07-29 — **§12 work items 1–9 implemented**, item 10 half-landed,
+> and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
+> passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
+> status" below for per-item state, and §13.1 for the wslc findings. This
 > document is the working spec for the native Windows port. It is written to be
 > self-contained: an agent picking up any work item below should be able to execute it from
 > this document plus the referenced source files, without access to the planning conversation.
@@ -66,8 +68,13 @@ default `ContainerEngine()` only where Containerization imports). Added beyond t
 `sessionHostGateway()` (default nil; see item 7) — the pre-container gateway the Windows
 flow needs.
 
-**Item 5 — C# broker. Done, tests green (16/16 xUnit on Linux arm64 .NET 9; exe
-smoke-tested over stdio).** `windows/Nucleic.sln`, `windows/props/Directory.Build.props`
+**Item 5 — C# broker. Broker logic done, tests green (16/16 xUnit on Linux arm64 .NET 9; exe
+smoke-tested over stdio). `Wslc/WslcFacade.cs` is KNOWN WRONG and is the next piece of work** —
+it was transcribed from documentation and M1 (a) showed the real API differs in ~20 places (§13.1).
+It now has a precise target: the corrected compat-surface mapping, plus the internal-COM arm D13
+requires for enumeration, stats, pty and reattach. The fix is a fast loop — the package restores,
+so `dotnet build -p:UseWslc=true` compiles it.
+ `windows/Nucleic.sln`, `windows/props/Directory.Build.props`
 (+ channel defines), `windows/NucleicBroker` (`nucleic-brokerd`): the full §3.3 NDJSON
 JSON-RPC surface behind an internal `IWslc`; `OutboundWriter` queues + coalesces stdio
 notifications (WinRT event threads never block; `proc.exit` can never overtake output;
@@ -444,29 +451,61 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
 
 ### 1.5 The WSL Container API (wslc) — facts
 
-Source: learn.microsoft.com/windows/wsl/wsl-container, wsl.dev/api-reference,
-samples at aka.ms/wslc-samples.
+> **Measured, not read.** Everything below is verified against the shipped assembly and a live
+> service on Windows 11 amd64 (WSL 2.9.4) — see §13.1 for how, and for the parts that are still
+> open. **Do not trust Microsoft Learn over this section**: its C# sample uses `MemoryMB`,
+> `CmdLine` and `DeleteContainerFlags`, none of which exist in the shipped package.
 
-- NuGet **`Microsoft.WSL.Containers`** (C# projection + C++/WinRT headers). Namespace
-  `Microsoft.WSL.Containers`. **Public preview; breaking changes possible; GA fall 2026.**
-  CLI twin: `wslc.exe` (docker-like: `wslc run / image ls / container ps / stop`, `-p`, `-v`).
-- Object model: `WslcService` (static entry: `GetMissingComponents() → ComponentFlags`,
-  component install, service version) → **`Session`** (a WSL-backed VM host;
-  `SessionSettings(name, dataDir)` + `CpuCount`, `MemoryMB`, timeout, VHD via
-  `VhdOptions`; manages images: `PullImageAsync(PullImageOptions)` with progress,
-  import/load/push/tag/delete; `session.CreateContainer(...)`; `session.Terminate()`) →
-  **`Container`** (`ContainerSettings(image)` + `Name`, `InitProcess`, networking mode
-  (`ContainerNetworkingMode`), hostname/domain, volumes (`ContainerVolume`,
-  `ContainerNamedVolume`), port mappings (`ContainerPortMapping`); `Start()`,
-  `Stop(Signal, TimeSpan)`, `Delete(DeleteContainerFlags)`, state queries, run additional
-  processes) → **`Process`** (`ProcessSettings`: `CmdLine`, env, workdir,
-  `OutputMode = ProcessOutputMode.Event`; `OutputReceived` events, stdin writes, signals
-  (SIGTERM/SIGKILL/...), exit events (`ProcessExitHandler`), crash info
-  (`ProcessCrashInformation`)).
-- OCI images pulled directly from registries (docker.io, GHCR); multi-arch manifests
-  resolve per host arch. GPU access supported. Interactive stdin/stdout streaming supported.
-- Session-level termination handler (`SessionTerminationHandler`); wslc objects are
-  service-backed (state survives a client-process crash — verify in M1 spike).
+**Identity.** NuGet **`Microsoft.WSL.Containers`**, version **2.9.3** — the only one published,
+and it tracks WSL's own version scheme. The managed assembly is
+`lib/net8.0-windows10.0.19041.0/**wslcsdkcs.dll**` (namespace `Microsoft.WSL.Containers`), so the
+package name is *not* the assembly name. It also ships a native `wslcsdk.dll` + `wslcsdk.h`, a
+`.winmd` for C++/WinRT, and MSBuild/CMake targets. **Public preview; breaking changes possible;
+GA fall 2026.** Requires **WSL ≥ 2.9.3, which is pre-release-only** (`wsl --update --pre-release`).
+CLI twin: `wslc.exe` — *not on PATH by default*; it ships beside `wsl.exe`.
+
+**Two COM surfaces, and the SDK wraps the smaller one** (§13.1, D13). `wslcsdkcs.dll` projects
+`WSLCCompat.idl`, the backwards-compatible SDK surface. The service-internal `wslc.idl` — what
+`wslc.exe` itself calls — has everything the compat surface lacks. Both are in the open-source WSL
+repo. The object model *of the compat surface*:
+
+- **`WslcService`** (statics): `GetVersion() → ServiceVersion {Major,Minor,Revision}`,
+  `GetMissingComponents() → IReadOnlyList<Component>` (a **list**, not flags; `Component` =
+  `VirtualMachinePlatform | WslPackage | SdkNeedsUpdate`), `InstallWithDependencies()`.
+  `GetMissingComponents` answers from OS feature state and works even when the service class is
+  unregistered, which makes it the call that explains every other failure.
+- **`Session`** — `new Session(SessionSettings(name, storagePath))` then **`Start()`**. There is no
+  `CreateOrOpen`. **The constructor is lazy**: it only captures settings, always succeeds, and is
+  *not* evidence a session exists. `Start()` is where the service is consulted, and it refuses a
+  name that is already running with `ERROR_ALREADY_EXISTS` (0x800700B7) — so the compat surface
+  **cannot re-adopt a running session**. Settings: `CpuCount`, `MemorySizeInMB` (not `MemoryMB`),
+  `Timeout`, `EnableGpu`, `VhdRequirements`. Images: `PullImage` / `PullImageAsync` (the async form
+  carries `ImageProgress` through a `.Progress` handler), `GetImages` → `ImageInfo {Name, Sha256,
+  Size, CreatedTimestamp}`, import/load/push/tag/delete. `CreateContainer(...)`, `Terminate()`,
+  `event Terminated(SessionTerminationReason)`. **No container enumeration.**
+- **`Container`** — `ContainerSettings(imageName)` + `Name`, `HostName` (capital N), `InitProcess`,
+  `NetworkingMode` (`ContainerNetworkingMode` = **`None | Bridged`** — not NAT/mirrored),
+  `Volumes` (`ContainerVolume(windowsPath, containerPath, readOnly)`), `NamedVolumes`,
+  `PortMappings`, `EnableAutoRemove`, `EnableGpu`, `Privileged`, `DomainName`. Then `Start()`,
+  `Stop(Signal, TimeSpan)`, `Delete(DeleteContainerOption)`, `State`, `Inspect() → string`,
+  `CreateProcess(...)`. **No statistics call.**
+- **`Process`** — `container.CreateProcess(settings)` **then** `process.Start()`: two steps, which
+  is what lets handlers attach before the process runs (a single call would drop the first chunk).
+  `ProcessSettings`: `CommandLine` (not `CmdLine`), `EnvironmentVariables` (not `Environment`),
+  `WorkingDirectory`, `OutputMode = ProcessOutputMode.Event`. **No uid/gid and no pty**, so exec
+  wraps argv in `setpriv`/`su` (§3.2 anticipated this) and the Terminal panel needs the internal
+  interface. Events `OutputReceived` and `ErrorReceived` are **separate** (no stderr flag), plus
+  `Exited`; stdin is `GetInputStream()`, not a write call; `Signal(Signal)` where `Signal` is a
+  named enum limited to `None, SIGHUP, SIGINT, SIGQUIT, SIGKILL, SIGTERM`.
+- Errors arrive as COM HRESULTs, frequently with an **empty message**. The `WSLC_E_*` range is
+  documented in `wslc.idl` (0x8004060x). Codes seen in practice: `REGDB_E_CLASSNOTREG`
+  (0x80040154, nothing installed), `ERROR_NOT_SUPPORTED` (0x80070032, installed but too old),
+  `ERROR_ALREADY_EXISTS` (0x800700B7, session name in use), `E_ILLEGAL_METHOD_CALL` (0x8000000E,
+  session not started).
+- OCI images pulled directly from registries (docker.io, GHCR); multi-arch manifests resolve per
+  host arch. GPU access supported. Interactive stdin/stdout streaming supported.
+- **Service state is service-backed** — containers created earlier are addressable by name from a
+  process that never held their handle, which is the premise §2.3's broker supervision rests on.
 
 ---
 
@@ -617,15 +656,15 @@ Concept mapping:
 
 | Nucleic concept (macOS) | wslc equivalent |
 |---|---|
-| One microVM per container (Apple containerization) | **One wslc `Session` per channel** (`SessionSettings("nucleic-<channel>", dataDir: %LOCALAPPDATA%\Nucleic\<channel>\wslc)`, `CpuCount`/`MemoryMB` from settings) hosting **all** Nucleic containers as siblings. |
+| One microVM per container (Apple containerization) | **One wslc `Session` per channel** (`new SessionSettings("nucleic-<channel>", storagePath: %LOCALAPPDATA%\Nucleic\<channel>\wslc)`, `CpuCount`/`MemorySizeInMB` from settings, then `Start()`) hosting **all** Nucleic containers as siblings. |
 | `ContainerSpec.name/image` | `ContainerSettings(image)` + `.Name` (keep existing naming statics incl. `channelSuffix` so dev/canary/stable coexist). |
 | `spec.mounts` (host worktree → guest path) | `ContainerVolume { hostPath: NTFS path, guestPath: mount.container, readOnly }`. |
-| `spec.cpus/memoryGiB` | Session-level `CpuCount`/`MemoryMB` (wslc resources are per-session). Per-container limits: cgroup exec inside the container if needed later. |
-| Memory balloon (`MemoryBalloon.swift`) | No per-container balloon. `reclaimMemoryNow()` → WSL autoreclaim / drop-caches exec; `MemoryMB` resize applies **after sandbox restart** — surface in Settings exactly like the existing restart-shared flow. |
-| `runAsUID: 501` | Pass through exec settings; M1 spike verifies uid semantics. If wslc runs container processes as root only, fall back to a `setpriv`/`su agent -c` wrapper argv — interceptors and nash don't care about the numeric uid. |
-| Rootfs pull + ext4 clone (`+Rootfs.swift`) | `session.PullImageAsync(PullImageOptions("ghcr.io/abkslm/naros-agent:<tag>"))` with progress → `controlDownloadProgress` plumbing. **No kernel/vminitd artifacts.** |
+| `spec.cpus/memoryGiB` | Session-level `CpuCount`/`MemorySizeInMB` (wslc resources are per-session). Per-container limits: cgroup exec inside the container if needed later. |
+| Memory balloon (`MemoryBalloon.swift`) | No per-container balloon. `reclaimMemoryNow()` → WSL autoreclaim / drop-caches exec; `SessionSettings.MemorySizeInMB` resize applies **after sandbox restart** — surface in Settings exactly like the existing restart-shared flow. |
+| `runAsUID: 501` | **Settled by M1 (a): `ProcessSettings` has no uid/gid**, so exec wraps argv in `setpriv`/`su agent -c` — the fallback §3.2 always named. Interceptors and nash don't care about the numeric uid. |
+| Rootfs pull + ext4 clone (`+Rootfs.swift`) | `session.PullImageAsync(new PullImageOptions(ref))`, progress via the returned operation's `.Progress` handler (`ImageProgress`) → `controlDownloadProgress` plumbing; `RegistryAuth` is a plain **string**. **No kernel/vminitd artifacts.** |
 | Shim seeding (`seed(_:in:)`, base64 install) | Prefer baking into the multi-arch narOS image (already the case); keep idempotent re-seed via `runCapturing` for legacy-image support. |
-| `ensureRunning` returns `hostGateway` | Broker reports the session's WSL vEthernet gateway address (see §5). |
+| `ensureRunning` returns `hostGateway` | **No API surfaces one** (§13.1). Either the broker derives it from `GetAdaptersAddresses` over `vEthernet (WSL)`, or — per D13/§5 — the control plane moves to hvsocket on the VM GUID from `IWSLCVirtualMachine::GetId` and the returned value becomes the VMID instead. Decide at M1 (b). |
 
 ### 3.3 Broker RPC surface (`windows/NucleicBroker`)
 
@@ -653,8 +692,22 @@ Notifications (broker → hostd):
 
 Broker implementation notes: .NET 9, single-file publish per arch; all wslc calls behind an
 internal `IWslc` interface so unit tests run against a fake; version-pin the NuGet; map
-`ProcessOutputMode.Event` → `proc.stdout` notifications; batch/flush stdout notifications
-(agents emit high-rate NDJSON — coalesce writes, never block the WinRT event thread).
+`ProcessOutputMode.Event` → `proc.stdout` notifications (`OutputReceived` and `ErrorReceived` are
+two separate events, so subscribe twice); batch/flush stdout notifications (agents emit high-rate
+NDJSON — coalesce writes, never block the WinRT event thread).
+
+**Which surface serves which RPC (D13, §13.1).** Four of the calls above have no compat-SDK
+implementation and must come from the internal COM interface:
+
+| RPC | Served by |
+| --- | --- |
+| `container.list`, and the reattach roster behind `container.state` | `IWSLCSession::ListContainers` / `OpenContainer` |
+| `container.stats` | `IWSLCContainer::Stats` (JSON), or a cgroup read via exec |
+| `proc.resize` (and `proc.exec` with `tty: true`) | `IWSLCProcess::ResizeTty`; the compat surface has no pty at all |
+| session reattach on broker restart | `IWSLCSessionManager::OpenSessionByName` / `EnterSession` — confirmed necessary on hardware, since the compat `Session` constructor is lazy and its `Start()` refuses an existing name |
+
+Everything else — `session.ensure`/`terminate`, `image.*`, `container.create`/`start`/`stop`/
+`delete`, `proc.exec`/`stdin`/`signal` and the event stdio — rides the compat SDK.
 
 ---
 
@@ -884,7 +937,7 @@ Screens (parity targets from `Sources/NucleicApp` and `ios/.../Views`):
 | Terminal panel | `Panels/TerminalPanel.swift` (SwiftTerm) | **In-container shell** (D2): hostd intent → broker `proc.exec(tty:true)` of `agentShellArgv` (nash) in the session container; bytes ride a per-terminal loopback side-channel vended by hostd; rendered in the Windows Terminal control; `proc.resize` on layout. No host ConPTY needed. |
 | Editor / diff | `Panels/EditorPanel.swift`, `SyntaxHighlighting.swift`, diff tab | Monaco in WebView2 (read-only diff-first); native later if desired. |
 | Build & Run | `BuildRunPanel.swift` | Host process spawn via hostd intent (ChildProcess + Job Objects). |
-| Settings | `SettingsView.swift` (2,995), `RemoteAccessView.swift`, `ModelCatalog.swift`, `QuotaIndicator.swift` | Sections that apply: agents/accounts (OAuth via loopback listener), sandbox (CPU/MemoryMB, restart-shared), remote access (QR pairing display, transports), updates (channel display; App Installer drives updates). |
+| Settings | `SettingsView.swift` (2,995), `RemoteAccessView.swift`, `ModelCatalog.swift`, `QuotaIndicator.swift` | Sections that apply: agents/accounts (OAuth via loopback listener), sandbox (CPU/memory, restart-shared), remote access (QR pairing display, transports), updates (channel display; App Installer drives updates). |
 | Attention | `DockBounce.swift`, sound hooks (`AppStore.swift:668-681`) | `AppNotificationManager` toasts + `FlashWindowEx` + optional sound, wired to the same AppStore hook events over the wire. |
 | Accessibility/theming | 4 color-vision palettes + 5 text sizes (app-wide) | Resource dictionaries keyed off host-synced settings (`SyncedSettings.swift`); honor Windows high-contrast. |
 
@@ -1022,7 +1075,9 @@ and safe to start immediately on macOS hardware.
    backend can land later with the Windows build.
 4. **SandboxEngine seam** — protocol + `ContainerEngine` conformance + retype
    `ContainerManager` and backend references (§3.1). macOS tests must stay green.
-5. **Broker** — `windows/NucleicBroker` full RPC surface (§3.3) + fake-`IWslc` tests.
+5. **Broker** — `windows/NucleicBroker` full RPC surface (§3.3) + fake-`IWslc` tests. *RPC
+   surface and tests done; `WslcFacade.cs` still needs rewriting against the real API (§13.1)
+   as the D13 hybrid — this is the next task in the container subsystem.*
 6. **Swift wslc client** — `WslcBrokerClient` / `WslcContainerEngine` /
    `WslcProcessHandle` + tests against a scripted fake broker exe (mirror the
    `fake-claude` adapter-contract pattern).
@@ -1041,7 +1096,7 @@ and safe to start immediately on macOS hardware.
     Settings → Panels (Terminal, Diff, Build&Run, Todos) → RemoteAccess/host picker.
 13. **Remote parity** — DNS-SD advertise + QR (reuse the `mintPairingCode()` path), relay
     (portable already), tailnet DLL + `NucleicTailnet` Windows leg.
-14. **Packaging/CI/release** — `windows.yml`, MSIX projects, appinstaller templates,
+14. **Packaging/release** — MSIX projects, appinstaller templates,
     `cloud/nucleic-updates` `/win/<channel>/latest` routes, `release-windows.ps1`,
     Trusted Signing.
 15. **naros multi-arch** — extend `os/` + `.github/workflows/naros.yml` to push an
@@ -1070,16 +1125,24 @@ cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (
 *Exit: `windows.yml` green on both arches; corelibs/toolchain gap list filed as issues.*
 
 **M1 — De-risking spikes (parallel, checked into `windows/spikes/`).**
-(a) **wslc**: C# console — Session create → GHCR pull of naros-agent → container with an
-NTFS `ContainerVolume` → exec `git status` in the bind-mounted worktree → stdio round-trip
-→ SIGTERM; **measure** `git status` and `npm install` latency on a real repo vs. native;
-verify uid semantics and broker-crash/service-state survival.
-(b) **hvsocket**: AF_HYPERV host listener ↔ AF_VSOCK dial from *inside* a wslc container;
-also verify gateway-TCP reachability + default-firewall behavior in NAT and mirrored modes.
+(a1) **wslc API — DONE** (`windows/spikes/WslcApiDump`, §13.1). The surface is verified
+member-by-member against the shipped assembly on WSL 2.9.4, the compat/internal split is
+established (D13), session reattach is settled, and uid semantics are answered (no uid on
+`ProcessSettings` → `setpriv` wrapper).
+(a2) **wslc happy path — TODO** (`windows/spikes/WslcSpike`): GHCR pull of naros-agent →
+container with an NTFS `ContainerVolume` → `exec git status` in the bind-mounted worktree →
+stdio round-trip → SIGTERM; **measure** `git status` and `npm install` latency on a real repo
+vs. native. Now writable against a known-good API rather than guesses.
+(b) **hvsocket — TODO, and now the PRIMARY control-plane spike** (D13, §5's banner): bind an
+AF_HYPERV listener on the VM GUID from `IWSLCVirtualMachine::GetId` and dial AF_VSOCK from
+*inside* a wslc container. Measure gateway-TCP reachability + default-firewall behaviour in the
+same run so the fallback stays evidenced. `ContainerNetworkingMode` is `None | Bridged`, so the
+NAT/mirrored matrix this originally called for does not exist.
 (c) **DLL**: SwiftPM-built `NucleicProtocolC.dll`, C# P/Invoke connect-pair-echo round-trip
 against a Swift test host; settle symbol-export strategy.
-*Exit: written go/no-go on control-plane primary (TCP vs hvsocket); 9P perf numbers with
-mitigation decision; wslc API gaps filed upstream while preview feedback still lands.*
+*Exit: (a1) ✓. Remaining — 9P perf numbers with a mitigation decision; hvsocket-in-container
+reachability confirmed or the fallback promoted back; wslc API gaps filed upstream while preview
+feedback still lands (microsoft/WSL#41024 is the existing report, unanswered).*
 
 **M2 — Headless host runs an agent.**
 NucleicCore compiles on Windows (work items 1–9); hostd boots, GRDB at `%APPDATA%`,
@@ -1594,6 +1657,7 @@ rather than porting the libtailscale fd plumbing.
 | **9P NTFS bind-mount performance** (git/npm in mounted worktrees) | M1 measures on real workloads. Mitigations in order: per-directory metadata caching; hot caches (`node_modules`, build dirs) on `ContainerNamedVolume`; repo itself stays NTFS per D8. If numbers are catastrophic, surface to the user for a decision — do not silently move repos into ext4. |
 | **hvsocket-in-container reachability unknown** | Gateway-TCP is primary precisely because it's provable in M1; hvsocket is upside, not a dependency. |
 | **Firewall / networking-mode variance** (NAT vs mirrored, DNS tunneling, enterprise policy) | Broker auto-detects and reports the reachable host address; interface-scoped bind; onboarding connectivity self-test through `probeControlPlane` with actionable remediation. |
+| **Published docs disagreeing with the shipped package** (Microsoft Learn's C# sample uses `MemoryMB`, `CmdLine`, `DeleteContainerFlags`; none exist in 2.9.3) | Read the metadata, never the docs: `windows/spikes/WslcApiDump` dumps the real surface and checks every member the facade calls. Run it after any package bump — that is now its whole job. §1.5 records the measured model, not the documented one. |
 | **DLL↔C# JSON drift** | Golden fixtures in `fixtures/protocol-abi/` run from both languages on every CI run; DTOs reviewed against `WireMessages.swift` on protocol version bumps. |
 | **App Installer UX limits** (no delta updates, prompt fatigue) | In-app update check reads the same feed; keep MSIX payload lean (Swift runtime + MinGit are the big items); winget post-beta. |
 | **ARM64 tail risks** (Go c-shared for windows/arm64, wslc-on-ARM less trodden) | ARM64 is in CI from M0 so breakage is visible immediately; tailnet DLL is M5 scope. |
@@ -1626,6 +1690,8 @@ rather than porting the libtailscale fd plumbing.
 | Git layer | `Sources/NucleicCore/Git/{GitRunner,WorktreeManager,GitHubCredentials}.swift` |
 | Persistence | `Sources/NucleicCore/Persistence/GRDBMetadataStore.swift` |
 | Intelligence seam | `Sources/NucleicCore/Intelligence.swift`, `AFMRequestQueue.swift` |
+| wslc API — measured surface + findings | `docs/WINDOWS_PORT.md` §1.5, §13.1; `windows/spikes/WslcApiDump/FacadeAssumptions.cs` |
+| wslc COM interfaces (open source) | `microsoft/WSL`: `src/windows/service/inc/WSLCCompat.idl` (stable, SDK-facing) and `src/windows/service/inc/wslc.idl` (internal, what the CLI uses) |
 | Contracts docs | `docs/VSOCK_CONTROL_PLANE.md`, `docs/CONTAINER_ISOLATION.md`, `docs/NAROS.md`, `docs/NASH.md`, `docs/RUNTIME_ARCHITECTURE.md`, `docs/COVALENCE_RUNNER.md` |
 | Release pipeline references | `scripts/package-app.sh`, `scripts/release-macos.sh`, `cloud/nucleic-updates`, `.github/workflows/{naros,sandbox-image}.yml` |
 
