@@ -342,8 +342,11 @@ public struct GitRunner: Sendable {
     private static func readToEnd(_ handle: FileHandle) async -> Data {
         await withCheckedContinuation { continuation in
             let accumulated = PipeAccumulator()
+            // `numericCast`, not a plain Int32: the parameter is `dispatch_fd_t`, which is Int32
+            // on POSIX but Int on Windows, and the typealias can't be named on Linux. Same idiom
+            // as `FDFrameChannel` (docs/WINDOWS_PORT.md §14.3).
             let io = DispatchIO(
-                type: .stream, fileDescriptor: handle.fileDescriptor, queue: ioQueue
+                type: .stream, fileDescriptor: numericCast(handle.fileDescriptor), queue: ioQueue
             ) { _ in
                 // Cleanup owns the fd's end-of-life: runs once DispatchIO is done with it.
                 try? handle.close()
