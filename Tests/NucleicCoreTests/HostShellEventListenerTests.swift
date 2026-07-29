@@ -39,9 +39,9 @@ import Testing
         #expect(await listener.register(origin: "buildrun:p1") == nil)
 
         // A tiny async inbox so the test can await delivery without polling shared state.
-        let inbox = AsyncStream.makeStream(of: (String, MCPApprovalServer.ShellReportCall).self)
-        await listener.install { origin, call in
-            inbox.continuation.yield((origin, call))
+        let inbox = AsyncStream.makeStream(of: (String, [MCPApprovalServer.ShellReportCall]).self)
+        await listener.install { origin, calls in
+            inbox.continuation.yield((origin, calls))
         }
 
         let registration = try #require(await listener.register(origin: "buildrun:p1"))
@@ -57,8 +57,9 @@ import Testing
         var iterator = inbox.stream.makeAsyncIterator()
         let delivered = try #require(await iterator.next())
         #expect(delivered.0 == "buildrun:p1")
+        #expect(delivered.1.count == 1)
         #expect(
-            delivered.1.kind
+            delivered.1.first?.kind
                 == .exec(
                     argv: ["swift", "build"], cwd: "/proj", exitCode: 0, durationMs: 5,
                     pipeline: nil))
@@ -71,9 +72,9 @@ import Testing
 
     @Test func concurrentSpawnsKeepDistinctOrigins() async throws {
         let listener = HostShellEventListener()
-        let inbox = AsyncStream.makeStream(of: (String, MCPApprovalServer.ShellReportCall).self)
-        await listener.install { origin, call in
-            inbox.continuation.yield((origin, call))
+        let inbox = AsyncStream.makeStream(of: (String, [MCPApprovalServer.ShellReportCall]).self)
+        await listener.install { origin, calls in
+            inbox.continuation.yield((origin, calls))
         }
         let a = try #require(await listener.register(origin: "buildrun:alpha"))
         let b = try #require(await listener.register(origin: "buildrun:beta"))

@@ -923,14 +923,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // The nash agent shell's exec gate reports to `/shell-event` under the same
                 // gate/token (docs/NASH.md §6) — ground-truth exec/cd/export/fallback events for
                 // the feeds. Same fire-and-forget contract.
-                await server.registerShellReport(token: token) { [weak self] call in
-                    Task { await self?.handleShellReport(call) }
+                await server.registerShellReport(token: token) { [weak self] calls in
+                    Task { await self?.handleShellReport(calls) }
                 }
             } else if run.container != nil {
                 // Non-Control sandbox runs do not install the git/gh/command shims, but their
                 // default `linux_container` children can still reuse this control socket for nash.
-                await server.registerShellReport(token: token) { [weak self] call in
-                    Task { await self?.handleShellReport(call) }
+                await server.registerShellReport(token: token) { [weak self] calls in
+                    Task { await self?.handleShellReport(calls) }
                 }
             }
             let mcpConfig = server.mcpConfigJSON(host: controlHost, port: port, token: token)
@@ -2850,10 +2850,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         guard let manager = macVMManager, let sessionID, let conflictCoordinator else { return }
         let batches = await manager.drainShellEvents(name: vmName)
         for batch in batches {
-            for call in MCPApprovalServer.parseShellBatch(batch) {
-                await conflictCoordinator.observeShellEvent(
-                    sessionID: sessionID, call: call.attributed(to: environment))
-            }
+            let calls = MCPApprovalServer.parseShellBatch(batch).map { $0.attributed(to: environment) }
+            await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
         }
     }
 
@@ -3229,8 +3227,8 @@ public actor ClaudeCodeBackend: AgentBackend {
                 if spec.controlSocketHostPath != nil, let server = runServer,
                     let token = serverToken
                 {
-                    await server.registerShellReport(token: token) { [weak self] call in
-                        Task { await self?.handleShellReport(call) }
+                    await server.registerShellReport(token: token) { [weak self] calls in
+                        Task { await self?.handleShellReport(calls) }
                     }
                     env = CommandInterceptor.hookEnv(
                         host: "127.0.0.1", port: ContainerSpec.controlBridgePort,
@@ -3820,9 +3818,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `ConflictCoordinator` — the same seam as `handleCommandReport`. `AppStore` owns the
     /// semantics: converge exec events onto the command/git/gh feeds and log shell state changes
     /// (docs/NASH.md §9). Best-effort: dropped when there's no coordinator (pipeline tests).
-    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+    private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
+        await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
     }
 
     /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).

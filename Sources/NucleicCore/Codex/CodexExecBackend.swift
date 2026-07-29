@@ -279,8 +279,8 @@ public actor CodexExecBackend: AgentBackend {
                         await server.registerCommandReport(token: token) { [weak self] call in
                             Task { await self?.handleCommandReport(call) }
                         }
-                        await server.registerShellReport(token: token) { [weak self] call in
-                            Task { await self?.handleShellReport(call) }
+                        await server.registerShellReport(token: token) { [weak self] calls in
+                            Task { await self?.handleShellReport(calls) }
                         }
                         env.merge(
                             CommandInterceptor.hookEnv(
@@ -433,9 +433,9 @@ public actor CodexExecBackend: AgentBackend {
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
-    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+    private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
+        await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
     }
 }
 

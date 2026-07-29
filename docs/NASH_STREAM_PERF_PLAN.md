@@ -1,7 +1,11 @@
 # Nash stream performance: findings & optimization plan
 
-*Investigated 2026-07-29. Companion to [NASH.md](NASH.md) (§5 data-flow taps, §6 transport,
-§9 host ingest) and [MAIN_THREAD_PERFORMANCE_PLAN.md](MAIN_THREAD_PERFORMANCE_PLAN.md).*
+*Investigated 2026-07-29; P1–P4 and the regression guard implemented 2026-07-29. Companion to
+[NASH.md](NASH.md) (§5 data-flow taps, §6 transport, §9 host ingest) and
+[MAIN_THREAD_PERFORMANCE_PLAN.md](MAIN_THREAD_PERFORMANCE_PLAN.md).*
+
+**Status: all four phases shipped.** What landed, and where it deviates from the plan below, is
+recorded in [§4 Outcome](#4-outcome).
 
 Nash's observation stream was suspected of significantly affecting performance. This doc
 records what was measured, where the cost actually is, and a prioritized plan to reduce it.
@@ -143,3 +147,71 @@ Extend `shell/corpus/overhead.py`:
 
 - `on_cmdsub` coverage gap for substitutions in assignments (`x=$(…)`).
 - Brush's ~+35% bare-exec baseline vs bash (spawn-path work, independent of observation).
+
+---
+
+## 4. Outcome
+
+### What shipped
+
+**P1 — batch-preserving host ingest.** `ShellReportHandler` takes `[ShellReportCall]`;
+`handleShellEvent` delivers one parsed batch per POST, through one `Task` and one MainActor hop,
+to `ConflictArbiter.observeShellEvents(sessionID:calls:)` →
+`AppStore.observeShellEvents`. `NashEventLog.record(sessionID:calls:…)` lands the whole batch in
+a single in-place mutation of the session ring (`withRing`, which threads `_modify` through the
+`@Observable` property and the dictionary subscript), with one trim and one invalidation for the
+batch instead of per event — and no copy-on-write of the 1000-row buffer, which the old
+read-modify-write did on *every* event. `HostShellEventListener`'s app-scoped sink and the VM
+spool drain are batch-shaped too. Per-event `CMDTRACE` lines dropped to `.debug`; `fallback`,
+`dropped` and `policy` — the rare ones — kept their levels.
+
+**P2 — cheaper tee.** After the 64 KiB prefix, a tapped link is moved with `splice(2)` on Linux
+(pipe-to-pipe in the kernel, byte count from the same call), falling back to a 128 KiB
+read/write loop on macOS or on `EINVAL`/`ENOSYS`/`EPERM`. Both pipes are grown with
+`F_SETPIPE_SZ` where permitted, and copier threads are pooled per process (≤4 idle, 512 KiB
+stacks) instead of spawned per link — with a pid check so a `fork` can never hand a job to a
+worker that only exists in the parent.
+
+**P3 — encoding off the hot paths.** Data-flow events carry a `Capture` — raw bytes, or a
+measured-but-unread file range — and `Serialize` does the redaction, base64 and FNV hash, which
+means all of it runs on the flusher thread. Binary hex previews are table-driven.
+
+**P4 — transport.** One connection, kept open across every batch of a shell's life
+(`Connection: keep-alive`, responses drained to their `Content-Length` so the socket stays
+framed, one retry on a connection the host has since closed). Plus NASH.md §5.4's per-batch
+preview budget, which was specified but never implemented: 1 MiB of payload per batch, spent in
+arrival order, beyond which events keep their counts and hashes and give up their previews.
+
+**Regression guard.** `overhead.py` reports CPU (rusage) beside wall for every case, adds
+`--stream-mb` throughput cases (one and two links) gated on CPU, defaults `--bash` to
+`/usr/bin/bash.real`, and refuses a baseline that reports `NUCLEIC_NASH=1` (probed with a
+scrubbed environment, since the harness itself usually runs *under* nash).
+
+### Measured (aarch64 Linux container, release build, observed → spool)
+
+| Case | before | after |
+|---|---|---|
+| 256 MB through `a\|b` | +0.2% wall / **+11.9% CPU** | −22.4% wall / **−11.3% CPU** |
+| 256 MB through `a\|b\|c` | +29.8% wall / **+100.9% CPU** | −35.8% wall / **+11.4% CPU** |
+| 300 tiny pipelines | 0.220 s wall / 0.328 s CPU | 0.209 s wall / 0.309 s CPU |
+
+The two-link stream case — the one that doubled CPU — now costs about a tenth of that, and both
+stream cases run *faster than bash* in wall time, because the tee's extra pipe adds pipelining
+the kernel now moves for free. The pipeline-storm case improves ~5% from the thread pool; most of
+what remains there is brush's spawn baseline, which is the separate workstream noted above.
+
+### Deviations from the plan
+
+- **P3.2 measures at exit, reads at flush.** Moving the redirect read-back wholesale to the
+  flusher is wrong, not merely stale: `echo a > f; echo b >> f` flushes as one batch, and by then
+  the truncating write's read-back would report both lines. The command path keeps one `stat`
+  (which also answers "is this a regular file at all"), fixing the range; everything
+  else — open, read, hash, redact, encode — moved. Guarded by
+  `deferred_readback_reads_the_measured_range`.
+- **Hashes are uniformly over the captured prefix.** `cmdsub` used to hash its *entire* output,
+  which meant `x=$(cat 32MB)` hashed 32 MB on the interpreter thread. Carrying those bytes to the
+  flusher to preserve that would have cost more than the hash. Pipes already hashed the prefix;
+  files never exceed it. NASH.md §5.4 now says so.
+- **P1.4 (UI coalescing) not done, and not needed yet.** Batching already reduced the viewer's
+  invalidations to one per POST — at most two per second per shell, which SwiftUI absorbs
+  without a rate limiter. Worth revisiting only if a profile says otherwise.

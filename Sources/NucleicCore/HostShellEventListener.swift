@@ -22,8 +22,10 @@ import Foundation
 public actor HostShellEventListener {
     public static let shared = HostShellEventListener()
 
-    /// Delivery of one decoded shell event, tagged with the registering spawn's origin id.
-    public typealias Sink = @Sendable (String, MCPApprovalServer.ShellReportCall) async -> Void
+    /// Delivery of one decoded shell **batch**, tagged with the registering spawn's origin id.
+    /// Batch-shaped like the session route (docs/NASH_STREAM_PERF_PLAN.md §P1) — the per-delivery
+    /// cost is the actor hop and the viewer's ring append, so a 200-event post pays it once.
+    public typealias Sink = @Sendable (String, [MCPApprovalServer.ShellReportCall]) async -> Void
 
     private let server: MCPApprovalServer
     private var boundPort: UInt16?
@@ -54,8 +56,8 @@ public actor HostShellEventListener {
         guard let port = boundPort, port != 0 else { return nil }
         let token = UUID().uuidString
         origins[token] = origin
-        await server.registerShellReport(token: token) { [weak self] call in
-            Task { await self?.deliver(token: token, call: call) }
+        await server.registerShellReport(token: token) { [weak self] calls in
+            Task { await self?.deliver(token: token, calls: calls) }
         }
         return ("http://127.0.0.1:\(port)\(MCPApprovalServer.shellEventPath)", token)
     }
@@ -66,8 +68,8 @@ public actor HostShellEventListener {
         await server.unregister(token: token)
     }
 
-    private func deliver(token: String, call: MCPApprovalServer.ShellReportCall) async {
+    private func deliver(token: String, calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let origin = origins[token], let sink else { return }
-        await sink(origin, call)
+        await sink(origin, calls)
     }
 }

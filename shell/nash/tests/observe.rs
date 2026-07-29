@@ -48,6 +48,9 @@ fn scratch_dir(prefix: &str) -> std::path::PathBuf {
 struct Sink {
     dir: std::path::PathBuf,
     rx: mpsc::Receiver<(Option<String>, serde_json::Value)>,
+    /// Connections accepted so far — how the keep-alive test tells one reused connection from
+    /// one per batch (docs/NASH_STREAM_PERF_PLAN.md §P4.1).
+    connections: std::sync::Arc<AtomicU32>,
 }
 
 impl Sink {
@@ -59,37 +62,52 @@ impl Sink {
         let listener = UnixListener::bind(&socket_path)
             .unwrap_or_else(|e| panic!("bind {} ({} bytes): {e}", socket_path.display(), socket_path.as_os_str().len()));
         let (tx, rx) = mpsc::channel();
+        let connections = std::sync::Arc::new(AtomicU32::new(0));
+        let accepted = std::sync::Arc::clone(&connections);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
+                accepted.fetch_add(1, Ordering::Relaxed);
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
-                    // Read until headers + declared body length are complete.
+                    // Read until headers + declared body length are complete, answer, and keep
+                    // reading: nash reuses one connection for every batch of a shell's life
+                    // (docs/NASH_STREAM_PERF_PLAN.md §P4.1), exactly as the host's route does.
                     loop {
-                        match stream.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                buf.extend_from_slice(&chunk[..n]);
-                                if let Some(body) = full_body(&buf) {
-                                    let auth = header(&buf, "authorization");
-                                    if let Ok(json) = serde_json::from_slice(body) {
-                                        let _ = tx.send((auth, json));
-                                    }
-                                    let _ = stream.write_all(
-                                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
-                                    );
-                                    break;
+                        if let Some(request) = request_len(&buf) {
+                            let auth = header(&buf, "authorization");
+                            if let Some(body) = full_body(&buf) {
+                                if let Ok(json) = serde_json::from_slice(body) {
+                                    let _ = tx.send((auth, json));
                                 }
                             }
+                            if stream
+                                .write_all(
+                                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                                )
+                                .is_err()
+                            {
+                                break;
+                            }
+                            buf.drain(..request);
+                            continue;
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
                             Err(_) => break,
                         }
                     }
                 });
             }
         });
-        Self { dir, rx }
+        Self {
+            dir,
+            rx,
+            connections,
+        }
     }
 
     fn socket(&self) -> std::path::PathBuf {
@@ -146,6 +164,14 @@ impl Drop for Sink {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Total bytes of the first complete request in `buf` (head + body), or None while it is still
+/// arriving — what lets one connection carry the next batch after this one is answered.
+fn request_len(buf: &[u8]) -> Option<usize> {
+    let headers_end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let len: usize = header(buf, "content-length")?.parse().ok()?;
+    (buf.len() >= headers_end + len).then_some(headers_end + len)
 }
 
 fn full_body(buf: &[u8]) -> Option<&[u8]> {
@@ -868,4 +894,54 @@ fn capture_off_silences_nash_without_a_policy() {
         sink.rx.recv_timeout(Duration::from_millis(750)).is_err(),
         "capture=off with no policy posts nothing"
     );
+}
+
+/// A shell posts a batch every 500 ms for as long as it lives, so the connection is opened once
+/// and kept (docs/NASH_STREAM_PERF_PLAN.md §P4.1) rather than reconnected per batch. Two commands
+/// either side of a flush window are two batches; one connection has to carry both.
+#[test]
+fn one_connection_carries_every_batch() {
+    let sink = Sink::start();
+    let status = run_nash(&sink, "echo one; sleep 0.9; echo two");
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| {
+        find(evs, "exec", |e| e["argv"][0] == "echo" && e["argv"][1] == "two").is_some()
+    });
+    // Both commands were reported…
+    assert!(find(&events, "exec", |e| e["argv"][1] == "one").is_some());
+    assert!(find(&events, "exec", |e| e["argv"][1] == "two").is_some());
+    // …and the shell only ever dialled the sink once.
+    assert_eq!(
+        sink.connections.load(Ordering::Relaxed),
+        1,
+        "batches must share one kept-open connection"
+    );
+}
+
+/// The budget's end-to-end half (docs/NASH.md §5.4): a burst of fat pipes in one batch keeps every
+/// event and every byte count, and gives up only the previews past the allowance.
+#[test]
+fn batch_preview_budget_keeps_counts_and_drops_previews() {
+    let sink = Sink::start();
+    // 24 links × 64 KiB of payload each — comfortably past the 1 MiB per-batch preview budget,
+    // and fast enough that they all land in one 500 ms flush.
+    let status = run_nash(
+        &sink,
+        "for i in $(seq 1 24); do head -c 65536 /dev/zero | cat > /dev/null; done",
+    );
+    assert_eq!(status.code(), Some(0));
+
+    let events = sink.events_until(|evs| evs.iter().filter(|e| e["kind"] == "pipe").count() >= 24);
+    let pipes: Vec<_> = events.iter().filter(|e| e["kind"] == "pipe").collect();
+    assert!(pipes.len() >= 24, "every link is still reported: {}", pipes.len());
+    // Nothing loses its count or its fingerprint…
+    for pipe in &pipes {
+        assert_eq!(pipe["bytes"], 65536);
+        assert_ne!(pipe["hash"], "");
+    }
+    // …and the ones past the budget are the ones without a preview.
+    let dropped = pipes.iter().filter(|p| p["previewB64"] == "").count();
+    assert!(dropped > 0, "the budget dropped no previews");
+    assert!(dropped < pipes.len(), "the budget dropped every preview");
 }

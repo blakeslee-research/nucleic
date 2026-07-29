@@ -545,6 +545,14 @@ toText, bytes, truncated, preview, hash}` via mechanism (b). This surfaces what 
 transcript never shows today — the intermediate data between stages (`curl … | sh`
 becomes *visible*).
 
+**How the copy runs** (docs/NASH_STREAM_PERF_PLAN.md §P2): only the captured prefix passes
+through userspace. Once `CAP` bytes are mirrored the copier switches to `splice(2)` on Linux —
+pipe-to-pipe inside the kernel, with the byte count coming back from the same call that moves
+them — and falls back to a large-buffer read/write loop on macOS or wherever the kernel refuses
+the splice. Both ends of a tapped link are grown with `F_SETPIPE_SZ` where that is allowed, and
+the copier threads are pooled per process rather than spawned per link, since thread creation was
+most of what a tapped pipeline cost to *set up*.
+
 `fromText`/`toText` name the commands either side of the link, rendered from their AST
 when the tee is spawned. They are carried on the link rather than inferred from the
 stages' `exec` events for two reasons: a stage that is a compound command
@@ -568,11 +576,23 @@ double event volume for no new signal.
 ### 5.4 Caps, redaction, volume
 
 - Per-event preview cap (64 KiB), per-command total capture cap (256 KiB), per-batch cap
-  (1 MiB); beyond caps → counts/hashes only, `truncated: true`.
+  (1 MiB); beyond caps → counts/hashes only, `truncated: true`. The per-batch cap is spent in
+  arrival order, so a pipeline storm loses its *tail* of previews and never an event: every link
+  still reports its byte count and its hash.
+- Hashes cover the **captured prefix**, uniformly across the three data-flow kinds. A pipe's
+  full stream is never buffered, so it never could cover more; making the file and cmdsub kinds
+  agree keeps the marker's meaning single ("these previews carried the same bytes") and keeps
+  the hash off the paths a command waits on.
 - Redaction runs *inside nash before bytes leave the guest*: the same posture as
   [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md) — pattern-based masking of
   obvious credential shapes (bearer/PAT/AWS-style tokens, `PRIVATE KEY` blocks) in previews;
   env vars are **never** captured wholesale (exec events carry argv, not environment).
+- **Where that work runs** (docs/NASH_STREAM_PERF_PLAN.md §P3): a command's own path pays only
+  for *capture* — the bytes, plus one `stat` to fix which range of a redirected file this command
+  wrote. Reading that range back, redacting, base64-ing and hashing all happen on the flusher
+  thread as the batch is serialized. The range is measured at exit rather than at flush precisely
+  so that `echo a > f; echo b >> f` still reports one line each: the reading is deferred, the
+  measurement never is.
 - Environment mutations are **names only** (locked decision): `export`/`declare`/`unset`
   produce events carrying the variable name (`export AWS_SECRET_ACCESS_KEY`) and never the
   value — the name alone is the signal that a credential-shaped variable was set, with zero
@@ -704,6 +724,12 @@ is — the event model is the same, the liveness is a property of the transport.
 
 Auth is the existing per-session bearer token (`NUCLEIC_HOOK_TOKEN`); unknown tokens get
 401 and nash stops posting (spools) for that process.
+
+The connection is **kept open** across batches (docs/NASH_STREAM_PERF_PLAN.md §P4.1): a shell
+posts every 500 ms for as long as it lives, and the host's route already answers `Connection:
+keep-alive` with a `Content-Length`. nash reads each response to its end, so the socket stays
+framed for the next batch; a connection the host has since closed costs one retry on a fresh one,
+after which the ordinary spool fallback applies.
 
 ---
 
@@ -1074,7 +1100,14 @@ not scheduled work in this plan.
 ## 9. Host-side integration (Swift)
 
 Follows the existing report pipeline shape exactly (shim → route → struct → backend →
-coordinator → AppStore → feed):
+coordinator → AppStore → feed).
+
+**The unit of delivery is the batch, not the event** (docs/NASH_STREAM_PERF_PLAN.md §P1). One
+POST carries up to 200 events, and every per-delivery cost the host pays — the unstructured
+`Task`, the hop to the main actor, the viewer's ring append and its `@Observable` invalidation —
+is paid once for the whole batch. Delivering per event also silently reordered a batch, because
+unstructured `Task`s do not run in creation order: an `exec` could land ahead of the `exec-start`
+it retires. Handlers therefore take `[ShellReportCall]`, in nash's own order.
 
 1. **Route**: `shellEventPath = "/shell-event"` in `MCPApprovalServer.swift` (beside
    `gitEventPath:649`); dispatch beside lines 1752-1760; `handleShellEvent` parses
@@ -1084,9 +1117,9 @@ coordinator → AppStore → feed):
 2. **Registration**: `registerShellReport(token:handler:)` beside
    `registerCommandReport` (1410-1425); wired in all four backends
    (`ClaudeCodeBackend.swift:2721-2744` and Codex/Grok twins).
-3. **Coordinator**: `ConflictCoordinator.observeShellEvent(sessionID:call:)` forwarding to
+3. **Coordinator**: `ConflictCoordinator.observeShellEvents(sessionID:calls:)` forwarding to
    `AppStore`.
-4. **AppStore**: `observeShellEvent` —
+4. **AppStore**: `observeShellEvents` —
    - `exec` events flow into the existing `observeCommand` path (`AppStore.swift:4666`)
      via `CommandSummary.classify(argv:)`, tagged `source: .nash`, preserving the NVRSION
      residue-capture backstop (4679-4689) and `CMDTRACE` logging;

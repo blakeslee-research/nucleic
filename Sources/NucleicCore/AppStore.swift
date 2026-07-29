@@ -1590,8 +1590,8 @@ public final class AppStore: ConflictArbiter {
         // shared listener so Build/Run spawns under nash can report. Everything stays lazy — the
         // listener binds no port until a spawn actually registers.
         Task {
-            await HostShellEventListener.shared.install { [weak self] origin, call in
-                await self?.observeAppScopedShellEvent(origin: origin, call: call)
+            await HostShellEventListener.shared.install { [weak self] origin, calls in
+                await self?.observeAppScopedShellEvents(origin: origin, calls: calls)
             }
         }
         defaultsChangeObserver = NotificationObserverToken(NotificationCenter.default.addObserver(
@@ -5793,19 +5793,43 @@ public final class AppStore: ConflictArbiter {
     ///
     /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
     /// for the non-git kinds.
-    public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
+    ///
+    /// Delivered one nash batch at a time (docs/NASH_STREAM_PERF_PLAN.md §P1): the viewer's feed
+    /// takes the whole batch in a single append, and only then is each event routed onward. Order
+    /// within the batch is nash's own, which is what keeps an `exec-start` ahead of the `exec` that
+    /// retires it.
+    public func observeShellEvents(
+        sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall]
+    ) async {
         // The Nash Viewer's feed, recorded first and for *every* kind — the routing below is lossy
         // by design (it forwards exec onto the git/command feeds and reduces the rest to a log
         // line), whereas the viewer's promise is the complete emission stream for this session.
-        nashEvents.record(sessionID: sessionID, call: call, at: now())
+        nashEvents.record(sessionID: sessionID, calls: calls, at: now())
+        for call in calls {
+            await routeShellEvent(sessionID: sessionID, call: call)
+        }
+    }
 
+    /// The per-event half of ``observeShellEvents(sessionID:calls:)``: everything downstream of the
+    /// viewer's feed, for one event. Split out so the feed can take the batch whole.
+    ///
+    /// The `CMDTRACE` lines here are at `.debug` rather than `.notice`
+    /// (docs/NASH_STREAM_PERF_PLAN.md §P1.3): nash emits one per pipe link, per redirect and per
+    /// `cd`, so a build storm writes thousands of them a minute per agent — a volume at which
+    /// os_log's public-interpolation formatting is itself measurable, and at which the trail is
+    /// unreadable anyway. The durable feed (`nash_event`) is the record that survives; these are the
+    /// live tail, and `log stream --level debug` still shows them. `.policy` keeps `.error`: it is
+    /// rare and never routine.
+    private func routeShellEvent(
+        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall
+    ) async {
         switch call.kind {
         case .execStart(let argv, let cwd, _, _):
             // Announcement only (docs/NASH.md §5.1) — the command hasn't returned, so there is no
             // outcome to route: no git/gh op to record, nothing to classify for the command feed,
             // no residue to capture. The Nash Viewer's in-flight row above is the whole point of
             // it; here it is a trace line, and the `exec` that follows does the real work.
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
         case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
@@ -5824,16 +5848,16 @@ public final class AppStore: ConflictArbiter {
                     durationMs: durationMs, stdout: "", stderr: "", truncated: false,
                     source: .nash, sessionID: sessionID.rawValue))
         case .cd(let from, let to):
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
         case .export(let op, let names):
             // Names only — values are never reported by nash (docs/NASH.md §5.4).
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
         case .redirect(let op, _, let target, let bytes, _, _, _):
             // Data-flow observation (docs/NASH.md §5.2). Feed rows that render the preview are a
             // follow-up (§9.5); for now the operator/target/size is logged.
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
             // A write redirection is a file edit the agent made with raw shell. The approval gate
             // already locked the targets it could name statically; this is the ground-truth half —
@@ -5843,15 +5867,19 @@ public final class AppStore: ConflictArbiter {
                 await claimShellWrite(sessionID: sessionID, path: target)
             }
         case .cmdsub(let bytes, _, _, _):
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
         case .pipe(_, let fromIndex, let toIndex, _, _, let bytes, _, _, _):
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
         case .fallback(let reason, _):
+            // Rare and structural — nash gave up on an input and re-execed bash. Stays at `.notice`
+            // for the same reason `.policy` stays at `.error`: it is never part of the flood.
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=fallback reason=\(reason, privacy: .public)")
         case .dropped(let count):
+            // Back-pressure: the stream lost events. Also rare, and worth seeing without a debug
+            // filter, since it bounds how much the rest of this trail can be trusted.
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
         case .policy(let lever, let value, let action, _):
@@ -5862,25 +5890,30 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The app-scoped twin of ``observeShellEvent(sessionID:call:)`` (docs/NASH.md §7.7.3): shell
+    /// The app-scoped twin of ``observeShellEvents(sessionID:calls:)`` (docs/NASH.md §7.7.3): shell
     /// events from host spawns with no session — Build/Run today — delivered through
     /// ``HostShellEventListener`` and attributed by a **synthetic origin id**
     /// (`buildrun:<projectID>`) rather than a fake session. They join the Nash Viewer's feed under
     /// that id; none of the session-only semantics apply (git/gh convergence feeds a session's
     /// locks/autoship, residue capture targets a session's worktree — neither exists here), so the
     /// rest is the CMDTRACE log, same as the session path's non-exec kinds.
-    public func observeAppScopedShellEvent(
-        origin: String, call: MCPApprovalServer.ShellReportCall
+    ///
+    /// Batch-shaped for the same reason as the session path (docs/NASH_STREAM_PERF_PLAN.md §P1): a
+    /// Build & Run posts one body per 200 events, and the feed takes it in one append.
+    public func observeAppScopedShellEvents(
+        origin: String, calls: [MCPApprovalServer.ShellReportCall]
     ) async {
         nashEvents.record(
-            sessionID: SessionID(rawValue: origin), call: call,
+            sessionID: SessionID(rawValue: origin), calls: calls,
             environment: .app(
                 origin: origin, label: origin.hasPrefix("buildrun:") ? "Build & Run" : "App"),
             at: now())
-        if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
-            commandLog.notice(
-                "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
-            )
+        for call in calls {
+            if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
+                commandLog.debug(
+                    "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
+                )
+            }
         }
     }
 

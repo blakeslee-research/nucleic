@@ -788,7 +788,13 @@ public actor MCPApprovalServer {
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
     /// As ``GitReportHandler``, for the nash agent shell's exec gate (`POST /shell-event`).
-    public typealias ShellReportHandler = @Sendable (ShellReportCall) -> Void
+    ///
+    /// Takes the **whole batch** rather than one call at a time (docs/NASH_STREAM_PERF_PLAN.md §P1):
+    /// nash posts up to 200 events per body, and a build storm posts thousands per minute across
+    /// every concurrent agent. Delivering per event made each one its own hop to the main actor —
+    /// and, because those hops were unstructured `Task`s, let a batch's rows land out of the order
+    /// nash emitted them (an `exec` overtaking its own `exec-start`). One call per batch fixes both.
+    public typealias ShellReportHandler = @Sendable ([ShellReportCall]) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
@@ -3386,9 +3392,11 @@ public actor MCPApprovalServer {
 
     /// Handle a `POST /shell-event` from the nash agent shell (docs/NASH.md §6.1): bearer-token
     /// gated like `/git-event`. Body is a `shell-batch` (`{type, source:"nash", sessionId, shellId,
-    /// events:[…]}`), fanned out to one ``ShellReportCall`` per event. Fire-and-forget: the handler
-    /// returns immediately. Always 202s a known token (even on a malformed body) so nash never
-    /// retries or stalls; 401s an unknown one (which nash treats as "spool instead").
+    /// events:[…]}`), decoded to one ``ShellReportCall`` per event and delivered to the handler as
+    /// **one batch** — the ingest cost is per delivery, not per event, so a 200-event body must not
+    /// become 200 hops (docs/NASH_STREAM_PERF_PLAN.md §P1). Fire-and-forget: the handler returns
+    /// immediately. Always 202s a known token (even on a malformed body) so nash never retries or
+    /// stalls; 401s an unknown one (which nash treats as "spool instead").
     private func handleShellEvent(_ request: HTTPRequest) -> HTTPResponse {
         let authorization = request.headers["authorization"] ?? ""
         let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
@@ -3398,7 +3406,8 @@ public actor MCPApprovalServer {
                 body: Data(#"{"error":"invalid bearer token"}"#.utf8))
         }
         if let message = try? JSONValue(parsing: request.body) {
-            for call in Self.parseShellBatch(message) { handler(call) }
+            let calls = Self.parseShellBatch(message)
+            if !calls.isEmpty { handler(calls) }
         }
         return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
     }
