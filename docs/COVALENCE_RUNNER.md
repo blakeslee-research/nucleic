@@ -265,11 +265,14 @@
    class; a Cloudflare runner borrows
    tier-2 desktops and macOS VMs from the user's own Macs. Pieces: the additive
    `environmentProfile` on the `RunnerPresence` cast (native + emulated arches, native
-   preferred); `env*` wire verbs behind `WireCapabilities.canServeEnvironments` (the §11.4
-   recipe), computer-use included in v1; fenced, idle-reaped `EnvironmentLease`s;
-   per-class serving opt-in with local caps enforced by the serving member; and the **live
-   mesh-mounted workspace** (owner-answered file service bridged into the guest via
-   FUSE→virtiofs — the long pole; build it first). Full design in §4.1.
+   preferred) plus a measured peer-RTT path signal; `env*` wire verbs behind
+   `WireCapabilities.canServeEnvironments` (the §11.4 recipe), computer-use included in v1;
+   fenced, idle-reaped `EnvironmentLease`s; per-class serving opt-in with local caps enforced
+   by the serving member; the **live mesh-mounted workspace** (owner-answered file service
+   bridged into the guest via FUSE→virtiofs — the long pole; build it first); and the
+   **co-location rebalance** (a scorer term pulling a leased Covalence session toward its
+   serving member between turns, so a high-latency owner streams only the thin steering leg —
+   Here sessions get an offered move, never an automatic one). Full design in §4.1.
 
 ## 1. Thesis
 
@@ -430,7 +433,29 @@ Design — every piece reuses an existing discipline; nothing here is a new prot
   in v1, not as a follow-up**: the macOS-VM case — the headline (a Windows host driving
   Xcode, simulators, visual debugging) — is mostly *about* the GUI surface, so exec-only
   would defer exactly the flows the feature exists for.
-- **Leases, not sessions.** The session does NOT move — no Covalence-queue invariant applies,
+- **When the path is bad, move the agent — not the bytes.** A lease has two very different
+  legs. The agent↔environment leg is *thick*: file-service round trips, exec streams,
+  computer-use frames. The user's steering leg is *thin*: transcript events and approvals —
+  the same stream a phone already follows tolerably over cellular. A session on a
+  hotspot-tethered laptop borrowing the desk Mac's VM must not stream the thick leg across
+  the hotspot; and because sessions and transcripts already replicate across the mesh
+  (transcript mirrors, the transfer engine), the *session* can move instead — to the member
+  with the best path to the serving member, ideally the serving member itself, where the
+  whole apparatus of this section degenerates to the local tiers (the mount is plain
+  virtiofs, no mesh file service, no frames on the wire) and the user keeps steering over
+  the thin link. Mechanics: peers gossip a measured **peer-RTT path signal** on the presence
+  card (additive, beside the environment profile), which gives `MeshDispatchScorer` a
+  **co-location term**; a Covalence-managed session with an active or pending lease is pulled
+  toward the serving member by the ordinary between-turn sweep — every COVALENCE_QUEUE §3
+  gate applies, so never mid-turn: a mid-turn `envOpen` takes the best path available and the
+  next turn boundary fixes placement. A **Here** session is never auto-moved ("Here" is an
+  explicit run-target choice); the UI offers the move — "this environment lives on Desk Mac;
+  run the session there?" — which is just the existing Move-to-Mac flow. Projects that
+  always need a class can carry an environment-class hint (additive) so dispatch places on
+  or near a serving member from turn one instead of learning it at the first lease.
+- **Leases, not sessions.** Leasing itself transfers nothing — opening an environment never
+  changes who owns the session (if co-location moves it, that is the queue's between-turn
+  transfer doing its ordinary job, not the lease) — no Covalence-queue invariant applies,
   and the *issuing* device is a legitimate serving target (your desk Mac serving a macOS VM to
   a cloud runner's session is the point). The borrowing host holds an `EnvironmentLease
   {leaseID, class, arch, epoch, idleTimeout}`, renewed by use; the serving member reaps stale
@@ -468,8 +493,10 @@ A leased environment runs on someone's real machine: the trust tier is the same 
 a session to that member (§10 — a trusted endpoint, never "E2EE execution"). Interactive
 computer-use over the relay will be latency-bound, and the live mount doubles the stakes —
 every cold read is a mesh round trip, so a build that stats thousands of files feels the path
-it runs over; the profile's LAN/tailnet preference exists for exactly these two, and the FUSE
-bridge's cache is the knob that makes remote builds tolerable. The mount is also the one piece
+it runs over. The first-line mitigation is **co-location** (move the agent to the environment
+and stream only the thin steering leg — the bullet above); the profile's LAN/tailnet
+preference is second, and the FUSE bridge's cache is the knob that makes the residual remote
+reads tolerable. The mount is also the one piece
 here that is genuinely *new* machinery (a mesh file protocol + a FUSE bridge), not a reuse —
 it is the long pole of item 9 and should be built and load-tested first.
 
