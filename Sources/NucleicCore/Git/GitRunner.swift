@@ -125,7 +125,13 @@ public struct GitRunner: Sendable {
             (outPipe, errPipe) = try await Self.spawn(process)
         } catch {
             process.terminationHandler = nil
-            throw GitError.spawnFailed("\(executable): \(error.localizedDescription)")
+            // Report what we actually tried to launch, not just the requested name: on Windows
+            // `executable` is a bare `git` while `executableURL` is the PATH × PATHEXT match, and
+            // corelibs' "The file doesn't exist" is otherwise unattributable to either the
+            // resolved binary or the working directory.
+            throw GitError.spawnFailed(
+                "\(process.executableURL?.path ?? executable) (cwd \(cwd)): "
+                    + error.localizedDescription)
         }
 
         // Drain both pipes concurrently *before* awaiting exit: a command that fills
@@ -246,7 +252,13 @@ public struct GitRunner: Sendable {
             process.terminationHandler = nil
             try? inHandle?.close()
             try? outHandle?.close()
-            throw GitError.spawnFailed("\(executable): \(error.localizedDescription)")
+            // Report what we actually tried to launch, not just the requested name: on Windows
+            // `executable` is a bare `git` while `executableURL` is the PATH × PATHEXT match, and
+            // corelibs' "The file doesn't exist" is otherwise unattributable to either the
+            // resolved binary or the working directory.
+            throw GitError.spawnFailed(
+                "\(process.executableURL?.path ?? executable) (cwd \(cwd)): "
+                    + error.localizedDescription)
         }
         defer {
             try? inHandle?.close()
