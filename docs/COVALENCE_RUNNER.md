@@ -272,7 +272,8 @@
    bridged into the guest via FUSE→virtiofs — the long pole; build it first); and the
    **co-location rebalance** (a scorer term pulling a leased Covalence session toward its
    serving member between turns, so a high-latency owner streams only the thin steering leg —
-   Here sessions get an offered move, never an automatic one). Full design in §4.1.
+   Here sessions get an offered move by default, auto-moved only on clear purpose behind the
+   `nucleic.covalence.hereAutoMove` opt-in). Full design in §4.1.
 
 ## 1. Thesis
 
@@ -448,9 +449,15 @@ Design — every piece reuses an existing discipline; nothing here is a new prot
   **co-location term**; a Covalence-managed session with an active or pending lease is pulled
   toward the serving member by the ordinary between-turn sweep — every COVALENCE_QUEUE §3
   gate applies, so never mid-turn: a mid-turn `envOpen` takes the best path available and the
-  next turn boundary fixes placement. A **Here** session is never auto-moved ("Here" is an
-  explicit run-target choice); the UI offers the move — "this environment lives on Desk Mac;
-  run the session there?" — which is just the existing Move-to-Mac flow. Projects that
+  next turn boundary fixes placement. A **Here** session is not auto-moved by default ("Here"
+  is an explicit run-target choice); the UI offers the move — "this environment lives on Desk
+  Mac; run the session there?" — which is just the existing Move-to-Mac flow. A Settings
+  toggle (Settings ▸ Covalence ▸ "Move 'Here' sessions for a clear win",
+  `nucleic.covalence.hereAutoMove`, default off) lets the sweep move Here sessions too — but
+  only on a *clear purpose*, not the ordinary load margin: an active or pending lease whose
+  co-location gain crosses the path-quality threshold (e.g. cutting virtualization/container
+  latency by landing beside the serving member), under every §3 gate, with the move surfaced
+  in the transcript so the user always knows where the session went. Projects that
   always need a class can carry an environment-class hint (additive) so dispatch places on
   or near a serving member from turn one instead of learning it at the first lease.
 - **Leases, not sessions.** Leasing itself transfers nothing — opening an environment never

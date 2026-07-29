@@ -170,8 +170,13 @@ How it relates to the queue's rules — deliberately different on each point:
   mesh-environment machinery drops out entirely — sessions and transcripts already replicate
   across the mesh, so the move is the ordinary between-turn 2PC transfer picking the session
   up where it left off. Every §3 gate applies (never mid-turn, typing veto, cooldown). A
-  **Here** session is never auto-moved — "Here" is an explicit run-target choice — the UI
-  offers the move instead, via the existing Move-to-Mac flow.
+  **Here** session is not auto-moved by default — "Here" is an explicit run-target choice —
+  the UI offers the move instead, via the existing Move-to-Mac flow. An opt-in toggle
+  (Settings ▸ Covalence ▸ "Move 'Here' sessions for a clear win",
+  `nucleic.covalence.hereAutoMove`, default off) extends the sweep to Here sessions on a
+  *clear purpose only* — an active or pending lease whose co-location gain crosses the
+  path-quality threshold (reducing virtualization/container latency), never the ordinary
+  load margin — under every §3 gate, with the move surfaced in the transcript.
 
 Full design — broker seam, lease shape, the mesh file service, computer-use in v1, honesty
 notes — lives in [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §4.1 (work-queue item §0.2/9).
