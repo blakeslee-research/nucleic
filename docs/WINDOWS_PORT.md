@@ -113,10 +113,29 @@ proc/session/pull notifications, exponential-backoff restart + `onReattach`),
 ensure with the same registry-auth rule as the macOS engine, the identical in-guest
 control-plane probe script, stats-delta resource sampling, channel-scoped
 `reconcileDisk`), `WslcProcessHandle` (broker events → the shared `LineSplitter` framing;
-`forceCloseStreams` on broker loss). Known gap: `JSONRPCConnection` drops JSON-RPC
-`error.data`, so the broker's `data.kind` reaches Swift as message text only — a
-Darwin-first `JSONRPCConnection` extension would fix it. `checkDefaultImageUpdate` returns
+`forceCloseStreams` on broker loss). `checkDefaultImageUpdate` returns
 `.idle` until the registry-HEAD logic relocates behind the broker (M2).
+
+**Two fixes after the first live run [Windows ✓ — NucleicCore compiles on titan]:**
+- **`error.data` is no longer dropped.** `JSONRPCConnection.RPCError.server` gained
+  `kind: String?` (populated from `error.data.kind`), and `WslcContainerEngine.callMapped` now
+  branches on it instead of inferring from which method failed — a guess that was sometimes wrong,
+  e.g. a `proc.exec` refused because the image cannot drop privileges is not `notRunning`. The
+  method-based mapping stays as the fallback for an older broker. Only one call site matched that
+  enum case, and the `JSONRPCConnection` tests assert the error *type*, not its payload, so the
+  added associated value is contained. One thing deliberately NOT done: `unsupported` denotes a
+  **permanent** capability gap and `ContainerError` has no case that says so, so it maps to
+  `.startFailed` (which reads as transient) with the reason in the message. A dedicated
+  `.unsupported` case is the right fix and needs the Darwin definition and its `LinuxSupport`
+  mirror to move together — not something to slip in from the Windows side.
+- **A dropped-notification hang, the mirror of the broker bug in §13.3.** `WslcProcessHandle`
+  registers its sinks only *after* `proc.exec` returns, but resolving that request's continuation
+  merely *schedules* it while the notification drain is a separate task already reading the next
+  line. For a command that finishes instantly, `proc.stdout` and `proc.exit` arrived first and
+  `route` silently discarded both — so `wait()` never returned. `runCapturing` was the most
+  exposed path, since every short probe it runs is exactly that case. Fixed by buffering events
+  for not-yet-registered procIds and draining them in `register(procId:sinks:)`, with the exit
+  always kept and the buffer cleared on broker death (procIds restart at 1).
 
 **Item 7 — Control plane. Done end-to-end [macOS ✓ incl. MCPApprovalServerTests 46/46 +
 the 1449-test adapter suites][Linux ✓][Windows leg CI-pending].**
@@ -1854,11 +1873,11 @@ same "roster is process-local" gap in a different costume.
    (`echo`) put `proc.stdout`/`proc.exit` on the ordered outbound queue *ahead* of the response
    carrying the `procId` that names them, so a client waiting for that exit waited forever. Fixed
    by enqueueing the response before `IWslcProcess.StartAsync` — the same reason wslc itself splits
-   `CreateProcess` from `Start`, applied at the RPC boundary. **Note for item 6:**
-   `WslcBrokerClient.swift` should be checked for the mirror-image hazard — completing the
-   response's continuation only *schedules* it, so a reader loop can dispatch the next notification
-   before the procId is recorded. The spike hit exactly that and has to accept notifications for
-   procIds it has not yet learned.
+   `CreateProcess` from `Start`, applied at the RPC boundary. **The mirror-image hazard was then
+   confirmed and fixed in `WslcBrokerClient.swift`** (see item 6): the Swift client had the same
+   hang for the same reason, because completing the response's continuation only *schedules* it
+   while the notification drain is a separate task. It now buffers events for procIds it has not
+   yet learned. The C# spike, being single-flight, takes the simpler route of accepting any procId.
 2. **That fix introduced a double response.** When `StartAsync` then failed, the generic handler
    emitted a JSON-RPC *error* under an id that had already been answered — two responses for one
    id. Now a post-response start failure is reported the way the process itself would: the reason

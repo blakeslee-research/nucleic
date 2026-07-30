@@ -42,7 +42,14 @@ public actor JSONRPCConnection {
 
     public enum RPCError: Error, Sendable, Equatable {
         /// The peer returned an `error` object for one of our requests.
-        case server(code: Int, message: String)
+        ///
+        /// `kind` is `error.data.kind` when the peer sent one, and nil otherwise. The wslc broker
+        /// sets it on every failure (docs/WINDOWS_PORT.md §3.3) so hostd can branch on a stable
+        /// token — `not_running`, `already_exists`, `unsupported` — instead of guessing from which
+        /// method failed or, worse, matching on message text that is often empty or unhelpful
+        /// (§13.3 has a real example: a COM message reading "The text associated with this error
+        /// code could not be found").
+        case server(code: Int, message: String, kind: String?)
         /// The connection closed before the response arrived.
         case connectionClosed
     }
@@ -167,7 +174,8 @@ public actor JSONRPCConnection {
             continuation.resume(
                 throwing: RPCError.server(
                     code: error["code"]?.intValue ?? -1,
-                    message: error["message"]?.stringValue ?? "RPC error"))
+                    message: error["message"]?.stringValue ?? "RPC error",
+                    kind: error["data"]?["kind"]?.stringValue))
         } else {
             continuation.resume(returning: object["result"] ?? .null)
         }
