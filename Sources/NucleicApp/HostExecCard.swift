@@ -306,27 +306,32 @@ struct HostExecToolCard: View {
     /// `$`-prefixed command beneath it as the literal — plus a running spinner and, when there's
     /// detail to reveal, a disclosure chevron.
     private var header: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "desktopcomputer")
-                .font(.caption).foregroundStyle(accent).frame(width: 15)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("HOST")
-                        .font(.caption2.weight(.bold)).foregroundStyle(accent)
-                    if let parsed {
-                        // The command-derived purpose leads as the bold headline — what the call
-                        // looks like it does — rendered with its `code` spans; "HOST" is just a
-                        // quiet tag beside it (the desktop glyph already marks it as a host call).
-                        Text(TranscriptRow.inlineMarkdown(parsed.purpose))
-                            .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
-                            .lineLimit(1).truncationMode(.tail)
-                    } else {
-                        Text("Host")
-                            .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
+        HStack(alignment: .center, spacing: 8) {
+            // Keep the identity and text pinned to the title row, while the trailing controls
+            // center themselves in the full two-line header instead of riding too high beside
+            // the headline.
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "desktopcomputer")
+                    .font(.caption).foregroundStyle(accent).frame(width: 15)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("HOST")
+                            .font(.caption2.weight(.bold)).foregroundStyle(accent)
+                        if let parsed {
+                            // The command-derived purpose leads as the bold headline — what the call
+                            // looks like it does — rendered with its `code` spans; "HOST" is just a
+                            // quiet tag beside it (the desktop glyph already marks it as a host call).
+                            Text(TranscriptRow.inlineMarkdown(parsed.purpose))
+                                .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
+                                .lineLimit(1).truncationMode(.tail)
+                        } else {
+                            Text("Host")
+                                .font(.callout.weight(.semibold)).foregroundStyle(AppTheme.primaryText)
+                        }
                     }
+                    commandLine
                 }
-                commandLine
             }
             Spacer(minLength: 0)
             if !finished, let onSkip {
