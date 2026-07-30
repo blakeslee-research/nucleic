@@ -188,6 +188,10 @@ struct IntelligenceSlider: View {
                 ? maxX + orchestraNubYield * overrunProgress
                 : standardNubX
             let fillWidth = standardNubX + trackHeight / 2 - railLeading
+            let deepGlowProgress = max(0, (standardFraction - 0.5) * 2)
+            // Lift Deep a little without increasing Max's peak: the small ease-out gives
+            // the middle of this ramp more presence while still converging to 1 at Max.
+            let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
             let animating = settled && animationsSettled && isInteractive && energyAnimating
             let nubVisible = activeTier == nil && (dragLane != nil || hoveringTrack)
             let hoveredTier = hoverLocation.flatMap {
@@ -225,7 +229,7 @@ struct IntelligenceSlider: View {
                         radius: 6 * standardFraction)
                     .shadow(
                         color: AppTheme.orchestra.opacity(
-                            max(0, standardFraction - 0.5) * 2 * 0.35),
+                            deepGlowStrength * 0.35),
                         radius: 14 * standardFraction)
                     .allowsHitTesting(false)
 
@@ -497,6 +501,23 @@ private struct IntelligenceEnergyFill: View {
                     Path(rect),
                     with: .linearGradient(
                         base, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)))
+
+                // Preserve the accent as the low-intelligence base, then gently borrow the
+                // destination gold as the level rises. Concentrating this wash at the leading
+                // edge removes the green-to-yellow clash at Max without flattening the gradient.
+                let leadingWarmth = 0.18 * pow(fraction, 2.2)
+                if leadingWarmth > 0 {
+                    let warmth = Gradient(stops: [
+                        .init(color: gold.opacity(leadingWarmth), location: 0),
+                        .init(color: gold.opacity(leadingWarmth * 0.45), location: 0.42),
+                        .init(color: gold.opacity(0), location: 0.78),
+                    ])
+                    graphics.fill(
+                        Path(rect),
+                        with: .linearGradient(
+                            warmth, startPoint: .zero,
+                            endPoint: CGPoint(x: size.width, y: 0)))
+                }
 
                 if animating {
                     // Sweep from fully off the left edge to fully off the right, so the band
