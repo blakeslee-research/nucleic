@@ -32,7 +32,18 @@ is a classic small-model problem.
 4. **Cross-platform:** one canonical model artifact that serves macOS *and* the Windows
    port (WINDOWS_PORT.md), where AFM does not exist. Today Windows parity for
    classification is heuristics + optional agent-CLI escalation only.
-5. **No architectural churn:** the classifier slots into the existing layer stack behind
+5. **Energy efficiency first, speed second:** classification runs on every debounce tick,
+   so per-inference *energy* matters more than shaving milliseconds. Policy: run on the
+   **ANE (Apple) / NPU (Windows) whenever it is at least as power-efficient as CPU** —
+   which for fixed-shape fp16/int8 encoders it essentially always is; that is what those
+   blocks exist for. CPU is the compatibility floor, never the preference. Both shipped
+   models are therefore *designed for accelerator eligibility from day one* (fixed shapes,
+   fp16-friendly ops — §4.2), and scheduling is verified, not assumed (§8).
+6. **Two model sizes, one contract:** a **light** classifier every machine can run, and a
+   **deep** classifier (§4.3) that meaningfully exploits ANE/NPU headroom for higher
+   accuracy on the ambiguous prompts the light model gets wrong. Same labels, same
+   calibration semantics, same wire — machines differ only in which artifact answers.
+7. **No architectural churn:** the classifier slots into the existing layer stack behind
    `PurposeVerdict.Source`; routing, session plumbing, UI, and wire stay as shipped.
 
 **Non-goals:** classifying anything beyond `PromptPurpose.classifiable` (8 labels);
@@ -121,14 +132,23 @@ locked by `PromptPurposeClassifierTests` extensions.
   JSONL under Application Support. Never leaves the machine; harvested manually during
   development as hard-case candidates for the next training round.
 
-### 4.2 Model and training
+### 4.2 The light classifier (`purpose-lite`)
 
 - **Architecture:** MiniLM-class sentence encoder (6-layer, 384-dim) + linear
-  classification head, fine-tuned end-to-end on the 8 labels; int8-quantized. Artifact
-  budget: **≤ 25 MB** on disk, CPU inference ≤ 10 ms for a 128-token input on Apple
-  silicon / modern x64 — no GPU/NPU required (and none requested; see §6).
+  classification head, fine-tuned end-to-end on the 8 labels. Artifact budget: **≤ 25 MB**
+  on disk, inference ≤ 10 ms for a 128-token input on any backend. Runs *everywhere* — it
+  is the parity floor and the fallback when the deep model isn't present.
+- **Accelerator-eligible by construction** (this is what makes the ANE/NPU-first energy
+  policy real rather than aspirational):
+  - **fixed input shape** (batch 1 × 128 tokens, padded/truncated) — dynamic shapes are
+    the #1 cause of silent ANE/NPU fallback to CPU;
+  - **fp16 weights + activations** for the Apple/Core ML artifact (the ANE is an fp16
+    machine; int8 is used where the target EP prefers it — QNN builds take the int8 QDQ
+    variant); export.py emits both quantization variants from one checkpoint;
+  - op set restricted to accelerator-friendly kernels (standard attention/GELU/LayerNorm —
+    no custom ops, no control flow in the graph).
 - **Pipeline:** Python under `ml/purpose-classifier/` (train.py, export.py, eval.py),
-  pinned requirements, one-command retrain. Outputs the canonical artifact + a metrics
+  pinned requirements, one-command retrain. Outputs the canonical artifacts + a metrics
   report the PR must include.
 - **Calibration:** temperature-scale on the validation split; map calibrated top-1
   probability and top-2 margin onto HIGH/MEDIUM/LOW using the same acceptance semantics the
@@ -137,7 +157,44 @@ locked by `PromptPurposeClassifierTests` extensions.
   `MLTextClassifier` on the same dataset for the Apple side only, keeping ONNX for Windows.
   Two artifacts from one dataset — acceptable but second-choice; see parity gate below.
 
-### 4.3 Artifacts, conversion, versioning
+### 4.3 The deep classifier (`purpose-deep`) — the model the ANE/NPU is *for*
+
+A ~22M-parameter encoder saturates quickly on easy prompts but plateaus on the genuinely
+hard ones: mixed intents ("plan and implement…", "update the API docs for the new rate
+limits"), vague drafts, long pasted context where the ask is buried. A second, heavier
+model targets exactly that residual — and is sized so that running it on CPU would be an
+obvious waste, while on ANE/NPU it is still a single-digit-millijoule, sub-60 ms call.
+
+- **Architecture:** ModernBERT-class encoder, **base size (~150M params)**, multi-task
+  heads trained jointly on the same dataset (plus the hard-case slices §4.1 generates):
+  1. **purpose** — the same 8-way softmax (same calibration contract as `purpose-lite`);
+  2. **secondary purpose / mixed-intent** — a second softmax + "is mixed" flag, so a
+     genuinely two-purpose prompt is *known* to be mixed instead of low-confidence; the
+     router's response is defined and conservative: route the primary, but never below the
+     secondary's cost tier at the same level (stays inside the tier-drift bound);
+  3. **difficulty** — a calibrated 0–1 regression head (trained from frontier-model-graded
+     labels in the synthesis pass). *Advisory only* in v1: surfaced in the chip tooltip
+     ("reads like a Deep-level task") and recorded in the routing note. The slider remains
+     the user's budget dial; auto-level is a separate future decision, not smuggled in.
+- **Artifact budget:** ≤ 160 MB (fp16). Too big to bundle: shipped as an on-demand
+  downloadable asset (Settings › Intelligence "Download the deep classifier", plus a
+  first-run offer on eligible hardware), version-pinned alongside the app like the
+  macOS-VM base images are. `purpose-lite` stays bundled so classification never depends
+  on a download.
+- **Same export discipline as 4.2:** fixed 1×256-token shape (longer window than lite —
+  the hard cases are long), fp16, both ONNX and Core ML variants, same tokenizer spec,
+  same threshold JSON schema.
+- **Model selection at runtime** (per machine, decided once per launch and re-checked on
+  asset/hardware change):
+  - deep model present **and** verified accelerator-resident (§5/§6 checks) → **deep is
+    the L1 classifier**; lite stays loaded as the instant-answer for the first keystrokes
+    if deep's asset is still warming;
+  - otherwise → lite is L1 (which is already ≥ the current AFM path).
+  A cascade variant (lite always answers; deep re-scores only low-margin drafts) is the
+  fallback posture if deep-everywhere measures worse on energy than expected — the
+  layering makes either wiring a one-line change in `PromptPurposeService`.
+
+### 4.4 Artifacts, conversion, versioning
 
 - **Canonical artifact: ONNX** (opset ≥ 17), one file, one tokenizer spec (exported
   vocab + normalization rules — no runtime HuggingFace dependency).
@@ -147,7 +204,9 @@ locked by `PromptPurposeClassifierTests` extensions.
   the frozen test set; label agreement ≥ 99.5% and identical accuracy-to-the-gate, or the
   conversion is rejected (this is what makes "one model, two runtimes" honest).
 - **Windows runtime:** the ONNX artifact as-is, via Windows ML (§6).
-- **Versioning:** artifacts named `purpose-classifier-v<N>.<onnx|mlmodelc>`; the version
+- **Naming:** `purpose-lite-v<N>` / `purpose-deep-v<N>` with `.onnx` (canonical, per-EP
+  quantization variants) and `.mlmodelc` (converted) suffixes.
+- **Versioning:** artifacts named `purpose-<lite|deep>-v<N>.<onnx|mlmodelc>`; the version
   string rides `PurposeVerdict.reason` provenance and the session routing note, so field
   behavior is attributable to a model version. Old artifact kept for one release for a fast
   revert (`nucleic.purposeClassifierVersion` defaults key as the pin/kill switch).
@@ -165,8 +224,22 @@ locked by `PromptPurposeClassifierTests` extensions.
 - Loading: lazily on first classification, off the main thread, kept warm per app run.
   Classification stays purely a debounce-time affair; the send path's 400 ms grace and
   synchronous-heuristic fallback are unchanged.
+- **ANE-first compute policy** (goal #5): sessions are created with
+  `MLModelConfiguration.computeUnits = .cpuAndNeuralEngine` — deliberately *not* `.all`,
+  which invites GPU scheduling; for these models the GPU is the worst of both worlds
+  (ANE-level energy is the point, and the CPU floor is already fast). At load, verify
+  placement with `MLComputePlan` (macOS 14+): count ops scheduled on the ANE and record
+  the ratio. If the ANE share is below the artifact's expected floor (a per-version
+  constant emitted by the conversion step), log it to the AFM-queue inspector row and —
+  for the deep model only — fall back to `purpose-lite` rather than burn CPU on a 150M
+  encoder. Scheduling is *verified per machine*, never assumed (Core ML silently
+  re-schedules ineligible ops; that silence is the risk the check closes).
+- The lite model stays loaded even when deep is active (a few MB) so the first
+  keystrokes of a session and any deep-model hiccup degrade to lite, not to nothing.
 - Kill switch: `nucleic.purposeClassifierEnabled` (default true once shipped) — distinct
   from the slider toggle, so support can disable the model layer without losing routing.
+  `nucleic.purposeClassifierModel` (`auto` | `lite` | `deep` | `off`) for support/debug
+  pinning; `auto` is the §4.3 selection ladder.
 
 ---
 
@@ -191,14 +264,25 @@ the half that changed matters:
   ([Supported execution providers](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/supported-execution-providers),
   [EP install/initialize](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/initialize-execution-providers),
   [DirectML status issue](https://github.com/microsoft/onnxruntime/issues/23783))
-- **Plan accordingly:** target Windows ML with the **CPU EP** as the required baseline —
-  a ≤ 25 MB int8 text classifier needs single-digit milliseconds on CPU; NPU/GPU EPs are a
-  free upgrade via `ExecutionProviderCatalog` when present, never a requirement. Do not
-  take a DirectML dependency; do not bundle a private ONNX Runtime (the App SDK's shared
-  runtime is the point). Phi Silica / Foundry Local (Windows' local LLMs) were considered
-  and rejected for this task for the same reason AFM is being demoted: generalist LLMs are
-  the wrong tool for a fixed 8-label classifier (Phi Silica remains the planned Windows
-  analogue for the *generative* soft-AI surfaces per WINDOWS_PORT.md §UI table).
+- **Device policies are the energy knob.** The Windows ML-shipped ONNX Runtime exposes
+  outcome-oriented EP selection via `SessionOptions.SetEpSelectionPolicy` with
+  `OrtExecutionProviderDevicePolicy` values — `MAX_EFFICIENCY`, `PREFER_NPU`,
+  `MAX_PERFORMANCE`, and friends; `MAX_EFFICIENCY`/`PREFER_NPU` pick an NPU when present
+  and fall back to CPU cleanly. ([EP selection](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/select-execution-providers))
+- **Plan accordingly:** the CPU EP remains the required *compatibility floor* (a ≤ 25 MB
+  classifier needs single-digit milliseconds there), but per goal #5 the configured
+  posture is NPU-first: sessions request **`MAX_EFFICIENCY`** (falling back to explicit
+  QNN/OpenVINO/VitisAI EP selection on lines we've validated, per Microsoft's
+  "explicit first, policies once working" guidance), and the **deep model (§4.3) is only
+  activated when an NPU EP actually took the graph** — mirror of the macOS `MLComputePlan`
+  check, read from the session's assigned EP/device after compile. Windows ML's AOT
+  **model compilation** step runs at first use per EP so steady-state launches don't repay
+  graph compilation. Do not take a DirectML dependency; do not bundle a private ONNX
+  Runtime (the App SDK's shared runtime is the point). Phi Silica / Foundry Local
+  (Windows' local LLMs) were considered and rejected for this task for the same reason AFM
+  is being demoted: generalist LLMs are the wrong tool for a fixed 8-label classifier
+  (Phi Silica remains the planned Windows analogue for the *generative* soft-AI surfaces
+  per WINDOWS_PORT.md §UI table).
 
 ### 6.2 Where it runs in the Windows architecture
 
@@ -260,19 +344,34 @@ path to the slider later, for free.
 
 ## 8. Evaluation and rollout gates
 
-1. **Frozen test set** (~500+, incl. the 82 shipped fixtures): accuracy ≥ 95%; per-purpose
-   recall ≥ 85% (no label allowed to rot silently while the average looks fine).
-2. **Tier-drift invariant** re-run over *model* predictions (not just heuristics): every
-   test-set misroute within one cost tier at all levels/lanes. This test already exists —
-   extend it to consume the model's predictions file emitted by eval.py.
-3. **Parity gates:** Core ML↔ONNX label agreement ≥ 99.5% (§4.3); C#↔Swift threshold
-   config is one shared JSON so acceptance semantics can't fork.
-4. **Latency:** p95 ≤ 20 ms (M-series CPU and a mainstream x64 laptop), measured in eval.py
-   and asserted loosely in a perf smoke test.
-5. **Rollout:** ship dark behind `nucleic.purposeClassifierEnabled=false` for one canary
+1. **Frozen test set** (~500+, incl. the 82 shipped fixtures): `purpose-lite` accuracy
+   ≥ 95%; per-purpose recall ≥ 85% (no label allowed to rot silently while the average
+   looks fine). **`purpose-deep`: ≥ 97% overall, and ≥ +5 points over lite on the frozen
+   *hard slice*** (the mixed-intent/ambiguous split §4.1 curates) — if deep can't beat
+   lite where it matters, it doesn't ship, however good its average.
+2. **Tier-drift invariant** re-run over *model* predictions (not just heuristics), for
+   both models: every test-set misroute within one cost tier at all levels/lanes — and for
+   deep's mixed-intent path, the primary+secondary blend rule proven to stay in-bound.
+3. **Parity gates:** Core ML↔ONNX label agreement ≥ 99.5% per model (§4.4); C#↔Swift
+   threshold config is one shared JSON so acceptance semantics can't fork.
+4. **Latency:** lite p95 ≤ 20 ms; deep p95 ≤ 60 ms on the accelerator it's gated to.
+   Measured in eval.py and asserted loosely in a perf smoke test.
+5. **Accelerator-residency gates** (goal #5 made falsifiable):
+   - macOS: `MLComputePlan` ANE-op share ≥ the per-artifact floor emitted at conversion,
+     checked at load on-device (fallback behavior per §5) and once in CI-adjacent tooling
+     on an Apple-silicon host;
+   - Windows: session EP/device recorded after compile; deep requires an NPU EP;
+   - **energy spot-measurement** (one-time per model version, documented in the metrics
+     report): `powermetrics` sampling of a 1,000-classification loop, ANE vs. CPU-pinned
+     on the same Mac — the ANE run must draw less average power *and* less energy per
+     inference, or the compute-unit policy for that artifact is reconsidered. Equivalent
+     spot-check on one NPU-equipped Windows box (HWiNFO/vendor tooling) when §6's item
+     lands. Not a CI gate (hardware-bound), but a required PR artifact.
+6. **Rollout:** ship dark behind `nucleic.purposeClassifierEnabled=false` for one canary
    cycle with A/B logging *locally* (both verdicts recorded in the routing note's reason);
    flip default on when disagreement analysis shows the model ≥ AFM on real drafts; remove
-   the AFM layer (L2 demotion, §5) after two clean releases.
+   the AFM layer (L2 demotion, §5) after two clean releases. Deep rolls out behind the
+   same telemetry one cycle after lite.
 
 ---
 
@@ -287,9 +386,23 @@ path to the slider later, for free.
   multiple generator models, the local override corpus (§4.1), per-purpose recall gates.
 - **NucleicApp resources:** first `resources:` block for the app target (Phase 1) — verify
   `scripts/package-app.sh` carries bundle resources into the packaged .app.
+- **Silent accelerator fallback:** Core ML and Windows ML both reserve the right to
+  re-schedule ineligible ops to CPU without erroring — the residency gates (§8.5) exist
+  precisely because "it runs" and "it runs on the ANE" are different facts. Biggest
+  practical trigger: an op or shape introduced by a future retrain; the per-artifact
+  residency floor makes that regress loudly at conversion time.
+- **Deep-model distribution:** ~160 MB is an on-demand asset, not app payload — needs the
+  download/verify/pin plumbing (reuse the macOS-VM base-image asset pattern) and an
+  offline story (lite covers it).
+- **ANE generation spread:** M1-era ANEs are markedly slower than M3/M4-era ones; the
+  deep model's 60 ms budget is set against the oldest supported silicon, and the §4.3
+  cascade posture is the pre-planned retreat if that budget fails there.
 - **Open:** should the in-session per-turn re-route also use the model on Windows
   renderers, or only at chat start? (Proposed: same as macOS — every turn; the wire
   request is cheap.)
+- **Open:** does the difficulty head (§4.3) ever graduate from advisory tooltip to an
+  auto-level suggestion? Deliberately out of scope here — it changes what the slider
+  *means* and deserves its own decision.
 
 ---
 
@@ -298,13 +411,16 @@ path to the slider later, for free.
 | # | Item | Deliverables |
 |---|---|---|
 | 1 | Phase-1 centroid classifier (Apple) | `PurposeCentroidClassifier`, exemplar JSON resource, `.custom` source case, thresholds locked in tests |
-| 2 | Dataset pipeline | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1, generation manifest |
-| 3 | Training + export | train/export/eval scripts, canonical ONNX ≤ 25 MB, tokenizer spec, calibration JSON, metrics report |
-| 4 | macOS Core ML runtime | ONNX→Core ML conversion in pipeline, parity gate, `PurposeMLClassifier`, lazy warm loading, kill-switch key |
-| 5 | Eval hardening | test-set accuracy + per-purpose recall gates, tier-drift over model predictions, latency smoke |
+| 2 | Dataset pipeline | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
+| 3 | `purpose-lite` training + export | train/export/eval scripts, canonical ONNX ≤ 25 MB (fp16 + int8-QDQ variants), fixed-shape/fp16 accelerator-eligible graph, tokenizer spec, calibration JSON, metrics report |
+| 4 | macOS Core ML runtime | ONNX→Core ML conversion in pipeline, parity gate, `PurposeMLClassifier` with `.cpuAndNeuralEngine` + `MLComputePlan` residency check, lazy warm loading, kill-switch + model-pin keys |
+| 5 | Eval hardening | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
 | 6 | Wire routing verbs | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
-| 7 | Windows ML runtime (with the port's §7 renderer) | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, CPU EP baseline, EP catalog opportunistic), shared threshold JSON, degradation ladder |
-| 8 | Rollout | dark-ship + local A/B logging, default flip, AFM layer retirement |
+| 7 | Windows ML runtime (with the port's §7 renderer) | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, `SetEpSelectionPolicy(MAX_EFFICIENCY)`, explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
+| 8 | `purpose-deep` training + heads | ModernBERT-class multi-task checkpoint (purpose / secondary+mixed / difficulty), ≤ 160 MB fp16 artifacts, hard-slice +5pt gate, mixed-intent blend rule in router + tests |
+| 9 | Deep-model distribution + selection | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
+| 10 | Rollout | dark-ship + local A/B logging, lite default flip, deep one cycle later, AFM layer retirement |
 
 Items 1–5 are independent of the Windows port's schedule; 6 can land any time (additive);
-7 rides the port's renderer milestone.
+7 rides the port's renderer milestone; 8–9 start once item 5's hard slice exists (deep's
+gate is defined against it).
