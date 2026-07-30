@@ -44,6 +44,35 @@ import Testing
         #expect(result.content.stringValue == "boom")
     }
 
+    /// A call Codex rejects itself (its review layer, a disabled tool) reports `failed` with no
+    /// `result`, which rendered as a hazard badge and nothing else — the user saw an empty card and
+    /// the model had nothing to report but that it wasn't "authorized". Keep the reason legible.
+    @Test func rejectedMCPToolCallSurfacesCodexsReasonNotAnEmptyError() {
+        let out = decodeLines("""
+            {"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"nucleic","tool":"mac_vm_exec","status":"failed","error":"MCP tool call blocked by app configuration"}}
+            """)
+        #expect(tags(out) == ["toolCallStarted", "toolCallCompleted", "toolResult"])
+        guard case .toolResult(let result) = out[2].kind else {
+            Issue.record("not toolResult")
+            return
+        }
+        #expect(result.isError == true)
+        #expect(result.content.stringValue == "MCP tool call blocked by app configuration")
+    }
+
+    /// A successful call still prefers `result` — the error fallback must not shadow it.
+    @Test func succeededMCPToolCallKeepsItsResult() {
+        let out = decodeLines("""
+            {"type":"item.completed","item":{"id":"m2","type":"mcp_tool_call","server":"nucleic","tool":"mac_vm_exec","status":"completed","result":"ok"}}
+            """)
+        guard case .toolResult(let result) = out[2].kind else {
+            Issue.record("not toolResult")
+            return
+        }
+        #expect(result.isError == false)
+        #expect(result.content.stringValue == "ok")
+    }
+
     @Test func fileChangeUsesStringKind() {
         // The exec schema's `kind` is a plain string (not the app-server's tagged object).
         let out = decodeLines("""

@@ -291,6 +291,36 @@ The server *calls us*; we reply with the same JSON-RPC `id`. v2 methods (CONFIRM
 - The handler suspends on `ApprovalCoordinator.await` exactly like Claude's — the two backends
   are identical above the adapter.
 
+#### 2.4.1 Codex's own review layer is torn down for containerized runs ✅
+
+Codex ships a **guardian** review layer (`features.guardian_approval` — *stable and ON by default*,
+validated against codex-cli 0.146.0) that assesses actions including `mcp_tool_call` and can deny one
+or demand a grant. Nucleic already gates every tool it exposes (`ApprovalCoordinator` + its own UI),
+so for Nucleic's MCP tools that layer is pure interference — and it was **silently eating the platform
+tools**: under `codex exec --ask-for-approval never` nothing can answer it, so `host_exec` / the VM
+tools / `linux_container` came back as a bare `mcp_tool_call` with `status:"failed"` and no `result`
+— a hazard badge and nothing else in the transcript, which the model reported to the user as the tool
+not being "authorized".
+
+`CodexGateOwnership` supplies the launch overrides, added in the **containerized** branch of both
+Codex backends:
+
+| Override | Why |
+| --- | --- |
+| `-c features.guardian_approval=false` | Nucleic is the only gate; matches the `approvalsReviewer:"user"` we already send per thread. |
+| `-c mcp_servers.nucleic.default_tools_approval_mode="approve"` | Defaults to `auto`, which re-routes every call on our server through the approval layer *even with the guardian off*. Enum: `auto\|prompt\|writes\|approve`. |
+
+Deliberately **not** applied to host runs: there Codex's native command/file approvals are not
+interference, they *are* the seam Nucleic gates commands through, and the container is what makes
+trusting our own gate reasonable in the first place.
+
+`concernsNucleicMCP` is the belt-and-suspenders half — it auto-allows an approval concerning our
+`nucleic` server. It matches nested payloads too, because a guardian permission request identifies
+the call under `permissions[].mcpToolCall.{toolName,connectorName}` (snake_case in the core payloads)
+rather than at the top level. A *bare* `nucleic` is accepted only under a server/connector key: this
+project is itself named "nucleic", so matching a bare `name` could auto-allow an unrelated command
+approval.
+
 ### 2.5 Item/event mapping ✅
 
 Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle is

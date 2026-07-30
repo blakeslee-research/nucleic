@@ -313,15 +313,14 @@ public actor CodexAppServerBackend: AgentBackend {
                             token: token, sessionID: run.sessionID,
                             commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
-                    // Point Codex at our MCP server: streamable HTTP over the in-guest control bridge
-                    // (same endpoint Claude uses), authenticated by the per-session bearer token read
-                    // from the env var — so the token stays out of any config file on disk.
-                    env["NUCLEIC_MCP_TOKEN"] = token
-                    mcpArgs = [
-                        "-c",
-                        "mcp_servers.nucleic.url=\"http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp\"",
-                        "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
-                    ]
+                    // Point Codex at our MCP server (streamable HTTP over the in-guest control
+                    // bridge — the same endpoint Claude uses — bearer token via env var so it stays
+                    // off disk) with the server's tools pre-approved, and strip Codex's own review
+                    // layer: Nucleic already gates every one of these tools. See CodexGateOwnership.
+                    env[CodexGateOwnership.tokenEnvVar] = token
+                    mcpArgs =
+                        CodexGateOwnership.launchArgs
+                        + CodexGateOwnership.nucleicMCPArgs(port: ContainerSpec.controlBridgePort)
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
@@ -796,7 +795,48 @@ public actor CodexAppServerBackend: AgentBackend {
                 return true
             }
         }
-        return false
+        // Nested shapes: a guardian permission request identifies the call under
+        // `permissions[].mcpToolCall.{toolName,connectorName}` (and snake_case in the core payloads)
+        // rather than at the top level, so the checks above missed it entirely and Nucleic's own
+        // tools fell through to a generic "Grant permissions" prompt — or, with no channel able to
+        // answer, to a denial. See CodexGateOwnership for the launch-side half of this.
+        return containsNucleicMCPIdentity(p, depth: 0)
+    }
+
+    /// Keys Codex may carry the *server*/connector identity under, across its camelCase app-server
+    /// protocol and the snake_case guardian payloads. Matched only against an exact `nucleic`.
+    private static let nucleicServerKeys: Set<String> = [
+        "server", "serverName", "server_name", "mcpServer", "mcp_server",
+        "connector", "connectorName", "connector_name", "connectorId", "connector_id",
+    ]
+
+    /// Keys carrying the tool's own name. Matched only against the `mcp__nucleic__` prefix — a bare
+    /// `nucleic` is deliberately NOT accepted here, because keys this generic (`name`) collide with
+    /// unrelated payload fields, and this project is itself named "nucleic"; a bare match could
+    /// auto-allow an unrelated command approval.
+    private static let nucleicToolKeys: Set<String> = [
+        "tool", "toolName", "tool_name", "name", "toolTitle", "tool_title",
+    ]
+
+    /// Recursively look for the `nucleic` MCP server's identity anywhere in an approval payload.
+    /// Depth-bounded so a pathological payload can't spin.
+    private static func containsNucleicMCPIdentity(_ value: JSONValue, depth: Int) -> Bool {
+        guard depth <= 6 else { return false }
+        switch value {
+        case .object(let fields):
+            for (key, field) in fields {
+                if let name = field.stringValue {
+                    if nucleicServerKeys.contains(key), name == "nucleic" { return true }
+                    if nucleicToolKeys.contains(key), name.hasPrefix("mcp__nucleic__") { return true }
+                }
+                if containsNucleicMCPIdentity(field, depth: depth + 1) { return true }
+            }
+            return false
+        case .array(let items):
+            return items.contains { containsNucleicMCPIdentity($0, depth: depth + 1) }
+        default:
+            return false
+        }
     }
 
     /// Map an approval request's params onto a normalized `ApprovalRequest`. A command

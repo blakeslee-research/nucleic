@@ -317,15 +317,14 @@ public actor CodexExecBackend: AgentBackend {
                         Task { await self?.emit(kind, nativeType: nativeType) }
                     }
                     await platformToolRuntime.registerNucleicTools(on: server, token: token, run: run)
-                    // Point Codex at our MCP server: streamable HTTP over the in-guest control bridge,
-                    // authenticated by the per-session bearer token read from the env var — so the token
-                    // stays out of any config file on disk.
-                    env["NUCLEIC_MCP_TOKEN"] = token
-                    mcpArgs = [
-                        "-c",
-                        "mcp_servers.nucleic.url=\"http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp\"",
-                        "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
-                    ]
+                    // Point Codex at our MCP server (streamable HTTP over the in-guest control
+                    // bridge, bearer token via env var so it stays off disk) with the server's tools
+                    // pre-approved, and strip Codex's own review layer: Nucleic owns these gates, and
+                    // `codex exec` has no channel that could answer Codex's — see CodexGateOwnership.
+                    env[CodexGateOwnership.tokenEnvVar] = token
+                    mcpArgs =
+                        CodexGateOwnership.launchArgs
+                        + CodexGateOwnership.nucleicMCPArgs(port: ContainerSpec.controlBridgePort)
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
