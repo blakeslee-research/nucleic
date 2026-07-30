@@ -26,14 +26,14 @@ public enum EffortLadder {
     ]
 
     /// The effort levels `sku` actually supports for this account. ACP wrappers expose only
-    /// "Auto"; ordinary Codex models top out at "xhigh"; a ChatGPT Pro account additionally
-    /// gets Sol's `ultra` wire mode; Claude models support the full range including "max".
+    /// "Auto"; GPT-5.6 models support "max"; a ChatGPT Pro account additionally gets Sol's
+    /// `ultra` wire mode; older Codex models top out at "xhigh".
     public static func efforts(for sku: String, codexPro: Bool = false) -> [String] {
         if let backend = BackendID.forModel(sku), autoReasoningBackends.contains(backend) {
             return autoEfforts
         }
         if sku == "gpt-5.6-sol", codexPro {
-            return Array(efforts.prefix(4)) + [proEffort]
+            return efforts + [proEffort]
         }
         guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
             return efforts
@@ -43,7 +43,8 @@ public enum EffortLadder {
 
     /// Highest effort `sku` supports, or `nil` for the full range.
     private static func effortCap(for sku: String) -> String? {
-        BackendID.forModel(sku) == .codex ? "xhigh" : nil
+        if sku.hasPrefix("gpt-5.6-") { return "max" }
+        return BackendID.forModel(sku) == .codex ? "xhigh" : nil
     }
 
     /// Clamp `effort` to what `sku` supports, so switching to a model with a lower cap can't

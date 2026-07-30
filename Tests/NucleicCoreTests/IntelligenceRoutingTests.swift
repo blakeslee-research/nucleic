@@ -168,6 +168,16 @@ import Testing
 
     // MARK: Constraints
 
+    @Test func gpt56ExposesMaxIndependentOfProPlan() {
+        for sku in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+            #expect(EffortLadder.efforts(for: sku, codexPro: false).last == "max")
+        }
+        #expect(!EffortLadder.efforts(for: "gpt-5.5", codexPro: true).contains("max"))
+        #expect(
+            EffortLadder.efforts(for: "gpt-5.6-sol", codexPro: true)
+                == ["low", "medium", "high", "xhigh", "max", "ultra"])
+    }
+
     @Test func pinRestrictsToThePinnedProvider() {
         for purpose in allPurposes {
             for level in allLevels {

@@ -436,8 +436,8 @@ public actor CodexAppServerBackend: AgentBackend {
                 "input": Self.userInput(for: run.prompt),
             ]
             // `effort` is a per-turn override; only forward a value codex accepts as a
-            // `ReasoningEffort` so an unrecognized string can't fail the turn. `ultra` is the
-            // wire value for the GPT-5.6 Sol option Nucleic labels “Pro”.
+            // `ReasoningEffort` so an unrecognized string can't fail the turn. GPT-5.6 accepts
+            // `max`; `ultra` is the Sol-only option Nucleic labels “Pro”.
             if let effort = Self.acceptedReasoningEffort(
                 run.effort, model: run.model,
                 codexPro: CodexAuthFile.currentSubscriptionPlanType() == "pro") {
@@ -523,6 +523,9 @@ public actor CodexAppServerBackend: AgentBackend {
         guard let effort = effort?.lowercased() else { return nil }
         if effort == "ultra" {
             return model == "gpt-5.6-sol" && codexPro ? effort : nil
+        }
+        if effort == "max" {
+            return model?.hasPrefix("gpt-5.6-") == true ? effort : nil
         }
         guard ["minimal", "low", "medium", "high", "xhigh"].contains(effort) else { return nil }
         return effort
