@@ -33,10 +33,9 @@ struct IntelligenceSlider: View {
     /// The nub is an interaction affordance rather than persistent decoration. The fill,
     /// detents, and label retain the level while it is hidden.
     @State private var hoveringTrack = false
-    /// The shimmer is transient: interaction wakes it, then this gate closes once the nub's
-    /// snap animation has had time to settle.
+    /// The shimmer exists only during a pointer swipe. Ending that gesture freezes directly
+    /// onto the landed level’s base fill, so no delayed cutoff can jolt an idle control.
     @State private var energyAnimating = false
-    @State private var energySettleGeneration = 0
     /// One-runloop-deferred animation gate (the `OrchestraGlow` idiom): without it, the
     /// shimmer's first phase and any level animation can sweep up the control's initial
     /// layout and visibly slide it into place on window restore.
@@ -51,13 +50,17 @@ struct IntelligenceSlider: View {
     /// Fixed footprint in the composer row (label + track); geometry inside adapts.
     static let preferredWidth: CGFloat = 240
     private static let labelWidth: CGFloat = 64
+    /// Preview the magnetized detent during a drag; the binding still commits on release.
+    private var displayedLevel: IntelligenceLevel {
+        dragFraction.map(IntelligenceSliderMath.nearestLevel(fraction:)) ?? level
+    }
 
     var body: some View {
         HStack(spacing: 8) {
             // The level name carries the value for color-vision users and Reduce Motion —
             // fixed width so Quick → Balanced can't reflow the composer row (StreakBadge's
             // pinned-frame rule).
-            Text(level.displayName)
+            Text(displayedLevel.displayName)
                 .font(.caption)
                 .foregroundStyle(enabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
                 .monospacedDigit()
@@ -95,13 +98,6 @@ struct IntelligenceSlider: View {
             "Intelligence: \(level.displayName) — picks the model and effort for each "
                 + "prompt from what it's for. Higher levels spend more capability (and cost).")
         .onAppear { DispatchQueue.main.async { settled = true } }
-        .onChange(of: level) { _, _ in restartEnergySettleTimer() }
-        .task(id: energySettleGeneration) {
-            guard energySettleGeneration > 0 else { return }
-            try? await Task.sleep(for: .milliseconds(650))
-            guard !Task.isCancelled, dragFraction == nil else { return }
-            energyAnimating = false
-        }
     }
 
     private var track: some View {
@@ -109,6 +105,8 @@ struct IntelligenceSlider: View {
             let width = geo.size.width
             let fraction = dragFraction ?? level.fraction
             let nubX = inset + (width - inset * 2) * fraction
+            let fillStart = min(width, inset + trackHeight / 2)
+            let fillWidth = fillStart + (width - fillStart) * fraction
             let animating = settled && animationsSettled && enabled && energyAnimating
 
             ZStack(alignment: .leading) {
@@ -131,7 +129,7 @@ struct IntelligenceSlider: View {
                 IntelligenceEnergyFill(
                     fraction: fraction, accent: palette.accent,
                     animating: animating && !reduceMotion)
-                    .frame(width: max(trackHeight, nubX + trackHeight / 2), height: trackHeight)
+                    .frame(width: fillWidth, height: trackHeight)
                     .clipShape(Capsule())
                     .shadow(
                         color: AppTheme.orchestra.opacity(0.10 + 0.35 * fraction * fraction),
@@ -180,25 +178,14 @@ struct IntelligenceSlider: View {
             .onEnded { value in
                 let landed = IntelligenceSliderMath.level(
                     atX: value.location.x, trackWidth: width, inset: inset)
+                energyAnimating = false
                 dragFraction = nil
-                if landed != level {
-                    level = landed
-                } else {
-                    restartEnergySettleTimer()
-                }
+                if landed != level { level = landed }
             }
     }
 
     private func step(_ delta: Int) {
-        if let next = IntelligenceLevel(rawValue: level.rawValue + delta) {
-            energyAnimating = true
-            level = next
-        }
-    }
-
-    private func restartEnergySettleTimer() {
-        energyAnimating = true
-        energySettleGeneration += 1
+        if let next = IntelligenceLevel(rawValue: level.rawValue + delta) { level = next }
     }
 
     /// Accent → orchestra gold crest for the nub (a stacked-opacity blend, so it holds up
