@@ -653,6 +653,14 @@ an explicit file operand is fine. Writes outside the worktree (`sudo tee /etc/ho
 worktree mutations, so the lock system does not claim them; `HostExecPolicy` and the risk
 classifier remain their gate, per §1's non-goal.
 
+**Where step 1 runs, per provider (2026-07-30).** "The approval gate" is Claude's `canUseTool`
+bridge and Grok's `session/request_permission` — both of which see *every* tool call. Codex sees
+neither: it only asks about a command its approval policy doesn't already allow, which under
+Nucleic's config is never (LOCKING §4.6). Its `Bash` calls reach `arbitrateShellWrites` through the
+container's `PreToolUse` hook instead (`CodexToolGate`, ADAPTERS §2.7) — codex normalizes its shell
+tool to `tool_name: "Bash"` with the command line in `tool_input.command`, so everything in this
+section applies verbatim, including the one surviving denial below.
+
 This does **not** turn nash into an enforcement point: the `Gate` still returns `Allow`
 unconditionally, there is still no synchronous host round-trip on the command path, and
 `POST /shell-gate` remains reserved and unbuilt (§4.2). The gating happens where it already

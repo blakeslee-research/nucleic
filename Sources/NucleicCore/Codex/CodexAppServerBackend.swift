@@ -67,9 +67,12 @@ public actor CodexAppServerBackend: AgentBackend {
     private let platformToolRuntime: ClaudeCodeBackend
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
-    /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: a
-    /// file-change approval acquires locks on the edited paths before the patch applies, and the
-    /// interceptor reports merges/commands for release + the activity feed. `nil` → not joined.
+    /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: the
+    /// container's `PreToolUse` hook (``CodexToolGate``, docs/LOCKING.md §4.6) acquires locks on the
+    /// paths each `apply_patch`/`Bash` call writes *before* it runs — the gate that actually fires,
+    /// since codex auto-approves patches inside its writable roots — with the file-change approval
+    /// below as a second gate for runs whose policy does ask. The interceptor reports merges/commands
+    /// for release + the activity feed. `nil` → not joined.
     private let conflictCoordinator: ConflictCoordinator?
     /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native
     /// command/file approvals still arrive over app-server JSON-RPC; Nucleic-owned tools use MCP.
@@ -282,6 +285,21 @@ public actor CodexAppServerBackend: AgentBackend {
                     }
                     await server.registerShellReport(token: token) { [weak self] calls in
                         Task { await self?.handleShellReport(calls) }
+                    }
+                    // The edit gate (docs/LOCKING.md §4.6). Codex has no client-side choke point
+                    // for its internal `apply_patch` — it applies a patch without asking whenever
+                    // the write stays in its writable roots, which under Nucleic is always — so the
+                    // `item/fileChange/requestApproval` arbitration below never fired and Codex
+                    // edits landed unlocked. The container's root-owned managed config points every
+                    // codex here instead, and this handler is where the edit acquires its locks.
+                    // Registered whenever there's a control server (not only when a coordinator is
+                    // attached): the hook fails closed on a token it can't authenticate, so an
+                    // unregistered token would deny the run's tool calls.
+                    await server.registerPreToolUse(token: token) { [weak self] call in
+                        guard let self else {
+                            return .deny(reason: "This Nucleic session has ended; stop editing.")
+                        }
+                        return await self.gatePreToolUse(call)
                     }
                     await platformToolRuntime.configurePlatformToolRuntime(for: run) {
                         [weak self] kind, nativeType in
@@ -559,6 +577,20 @@ public actor CodexAppServerBackend: AgentBackend {
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
     }
 
+    // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
+
+    /// Arbitrate one codex tool call before it runs — reached from the container's `PreToolUse` hook
+    /// rather than an approval request, because codex only *asks* about a patch its approval policy
+    /// doesn't already allow. The contract lives in ``CodexToolGate/arbitrate(_:sessionID:worktreeRoot:coordinator:)``,
+    /// shared with `codex exec`.
+    func gatePreToolUse(_ call: MCPApprovalServer.PreToolUseCall) async
+        -> MCPApprovalServer.PreToolUseDecision
+    {
+        await CodexToolGate.arbitrate(
+            call, sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            worktreeRoot: agentShellWorkdir, coordinator: conflictCoordinator)
+    }
+
     /// Forward a non-git command the interceptor reported (shim or bash tracer) for the command feed.
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
@@ -649,8 +681,12 @@ public actor CodexAppServerBackend: AgentBackend {
         }
 
         // Conflict pre-check (Nucleic Control): a file-change edit acquires locks on its paths before
-        // the patch applies — joining Codex to the lock/arbitration system. Runs ahead of the
-        // always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
+        // the patch applies. **Secondary gate.** Codex sends this approval only when its policy
+        // doesn't already allow the write, which under Nucleic's config (on-request + a container's
+        // danger-full-access) is never — the `PreToolUse` hook (``CodexToolGate``) is the gate that
+        // actually fires. This path still matters for a run whose policy does ask, and double
+        // arbitration is free (a path this session already holds re-grants instantly). Runs ahead of
+        // the always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
         // carries no paths, so use the ones captured from its fileChange item. On deferred/cancelled
         // (or an update-on-grant re-ground) deny, so Codex doesn't apply; its natural retry re-grants.
         if let conflictCoordinator,

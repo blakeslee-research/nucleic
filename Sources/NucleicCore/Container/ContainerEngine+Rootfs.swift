@@ -65,7 +65,9 @@ extension ContainerEngine {
     /// versioned separately by the image tag — see `ProjectSandbox.defaultImage`.)
     ///
     /// `2` adds nash's trusted policy file (docs/NASH.md §4.3).
-    static let seedRecipe = 2
+    /// `3` adds the Codex edit gate — its `PreToolUse` hook program plus the root-owned managed
+    /// config that declares it (``CodexToolGate``, docs/LOCKING.md §4.6).
+    static let seedRecipe = 3
 
     /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
     /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
@@ -244,6 +246,14 @@ extension ContainerEngine {
             script += installShimSnippet(Self.gitInterceptorSource, at: "/usr/local/bin/git")
             script += installShimSnippet(Self.ghInterceptorSource, at: "/usr/local/bin/gh")
             script += "; " + CommandInterceptor.installScript()
+            // The Codex edit gate (docs/LOCKING.md §4.6): a root-owned managed config declaring a
+            // `PreToolUse` hook, so EVERY codex in this box — the app-server backend, `codex exec`,
+            // a nested `codex` the agent runs itself — acquires its file locks before an
+            // `apply_patch` lands, the way Claude's tool bridge does. Installed alongside the
+            // interceptor shims and scoped identically (Nucleic Control containers, which is
+            // locking's scope), and root-owned for the same reason nash's policy is: a gate the
+            // gated party can rewrite is not a gate.
+            script += "; " + CodexToolGate.installScript() + " || true"
         }
         _ = try? await runToCompletion(container, ["sh", "-c", script])
     }

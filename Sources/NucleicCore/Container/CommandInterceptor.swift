@@ -78,6 +78,13 @@ public enum CommandInterceptor {
         // the loopback control bridge, the same transport as the git/gh shims; the direct
         // unix-socket path (`NUCLEIC_SHELL_SOCKET`) is a later container-plumbing optimization.
         env["NUCLEIC_SHELL_HOOK_URL"] = "http://\(host):\(port)\(MCPApprovalServer.shellEventPath)"
+        // Codex edit gate (docs/LOCKING.md §4.6): the `PreToolUse` hook the container's root-owned
+        // managed config installs reads this URL (and `NUCLEIC_HOOK_TOKEN`, set below) to ask the
+        // host whether an `apply_patch`/`Bash` call may proceed. Always wired, like the git/gh
+        // shims: it is the only thing that makes a Codex edit take its file locks, and it is inert
+        // for a backend whose runs don't install the hook. An env without it means "not wired" and
+        // the hook allows — a coordination gap must never block an agent (ConflictCoordinator).
+        env[CodexToolGate.urlEnvKey] = "http://\(host):\(port)\(CodexToolGate.eventPath)"
         env["NUCLEIC_SHELL_CAPTURE"] = shellCapture
         env["NUCLEIC_HOOK_TOKEN"] = token
         // No `NUCLEIC_NASH_DISABLE` here, deliberately (docs/NASH.md §4.3). The rollback lever
