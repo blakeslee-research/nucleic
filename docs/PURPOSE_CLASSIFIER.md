@@ -402,7 +402,8 @@ split decides everything:
   nothing.
 - **Routing stays in hostd (single source of truth).** Add an additive request/response
   pair to the sync protocol: the renderer sends draft-purpose + level
-  (`WireRouteIntelligence { purposeRaw, level, backendLockRaw? }`), hostd answers with the
+  (`WireRouteIntelligence { purposeRaw, level }` — a **new-chat-composer verb**: routing
+  is a creation-time decision, see the resolved note in §9), hostd answers with the
   `IntelligenceRouter` resolution (model, effort, reason) — hostd applies connected
   providers, the pin, live quota exclusions, degradation, codexPro, and clamps, exactly as the macOS composers do
   in-process. The chip renders the answer; send passes the resolved strings through the
@@ -517,9 +518,14 @@ path to the slider later, for free.
   must never *keep* a dGPU awake — sessions on the GPU rung get the same idle-unload
   timer as deep's memory residency, and first-use TensorRT engine compilation happens off
   any user-visible path.
-- **Open:** should the in-session per-turn re-route also use the model on Windows
-  renderers, or only at chat start? (Proposed: same as macOS — every turn; the wire
-  request is cheap.)
+- **Resolved (2026-07-30): routing is chat-creation-only, on every platform.** An
+  earlier draft floated per-turn re-routing in-session; it is ruled out. Switching a
+  running chat's model — or even just its reasoning effort, on providers whose cache
+  keys include it — invalidates the provider's prompt cache, so every later turn
+  re-pays the full accumulated context at uncached input rates. On a long agentic chat
+  that can *multiply* cost, dwarfing anything smart routing saves. The classifier
+  therefore runs for the new-chat composer only; a running chat's model/effort change
+  only by the user's deliberate manual pick (which also clears the routing note).
 - **Open:** does the difficulty head (§4.3) ever graduate from advisory tooltip to an
   auto-level suggestion? Deliberately out of scope here — it changes what the slider
   *means* and deserves its own decision.
