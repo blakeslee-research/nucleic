@@ -556,28 +556,42 @@ struct SessionDetailView: View {
         return degraded
     }
 
-    /// Route the next turn at the current level from `verdict` (or the conservative general
-    /// row), *within this chat's fixed backend*, and apply it through the same setters the
-    /// manual menus use — so downstream (controller latch rules included) is identical.
-    private func applyRoutedSelection(_ verdict: PurposeVerdict?) async {
-        guard let session, backendSupportsRouting else { return }
-        let resolution = IntelligenceRouter.route(
+    /// Resolve the next turn within this chat backend. A provider-wide limit cannot
+    /// switch an existing backend, while a model-family limit can still fall through to the
+    /// nearest model on the same lane.
+    private func routedResolution(for verdict: PurposeVerdict?) -> IntelligenceRouter.Resolution {
+        IntelligenceRouter.route(
             purpose: verdict?.purpose ?? .general,
             level: intelligenceLevel,
             connected: store.connectedProviders,
-            backendLock: session.backend,
+            backendLock: session?.backend,
             degraded: degradedProviders,
+            limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
             fallback: (effectiveModel, effectiveEffort))
+    }
+
+    private var currentRoutedResolution: IntelligenceRouter.Resolution {
+        routedResolution(for: purposeService?.verdict)
+    }
+
+    /// Apply a usable resolution through the same setters as the manual menus. Returning
+    /// false lets the send path stop before it launches against a quota-blocked backend.
+    @discardableResult
+    private func applyRoutedSelection(_ verdict: PurposeVerdict?) async -> Bool {
+        guard let session, backendSupportsRouting else { return false }
+        let resolution = routedResolution(for: verdict)
+        guard resolution.isAvailable else { return false }
         if resolution.model != session.model { await store.setOpenSessionModel(resolution.model) }
         if resolution.effort != session.effort { await store.setOpenSessionEffort(resolution.effort) }
         await store.setOpenSessionRoutingNote(RoutingNote(resolution))
+        return true
     }
 
-    /// The chip beside the in-session slider: what the next turn runs ("→ Opus 5 · medium"),
-    /// why in the tooltip, and — via its menu — the manual escape hatch (same-backend models
-    /// only; the backend is fixed at creation). A manual pick clears the routing note, which
-    /// swaps this row back to the classic menus.
+    /// Compact manual escape hatch beside the in-session slider. The changing routed-model
+    /// label used to resize this menu and push the slider left and right; the current route now
+    /// lives in the tooltip while this button keeps a stable footprint. A manual pick clears
+    /// the routing note, which swaps this row back to the classic menus.
     private var routedChip: some View {
         Menu {
             ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
@@ -593,21 +607,18 @@ struct SessionDetailView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "sparkle").font(.caption2).foregroundStyle(.secondary)
-                Text("\(ModelCatalog.displayName(effectiveModel)) · \(ModelCatalog.effortDisplayName(effectiveEffort))")
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
+            Image(systemName: "slider.horizontal.3")
+                .frame(width: 16, height: 16)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .controlSize(.small)
         .fixedSize()
-        .help((session?.routedReason.map { "\($0). " } ?? "")
-            + "Routed for the next turn — pick a model here to choose manually for this chat.")
+        .accessibilityLabel("Override routed model")
+        .help("Routed to \(ModelCatalog.displayName(effectiveModel)) · "
+            + "\(ModelCatalog.effortDisplayName(effectiveEffort)). "
+            + (session?.routedReason.map { "\($0). " } ?? "")
+            + "Click to override the model for this chat.")
     }
 
     private var autoToggle: some View {
@@ -1458,11 +1469,18 @@ struct SessionDetailView: View {
         return store.statusFeed(for: provider)?.hasActiveIncident == true
     }
 
-    /// Whether there's something to send: typed text, or staged attachments on their own (an
-    /// attachment-only message is allowed — the references become the message body).
-    private var canSend: Bool {
+    private var hasSendableContent: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
+
+    /// An existing routed chat cannot change backend. If that provider is fully limited,
+    /// disable send until its reset; model-family limits still resolve to a nearby model.
+    private var routedRouteAvailable: Bool {
+        !intelligenceRoutingActive || currentRoutedResolution.isAvailable
+    }
+
+    /// Whether there is content and a usable routed destination.
+    private var canSend: Bool { hasSendableContent && routedRouteAvailable }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1568,9 +1586,11 @@ struct SessionDetailView: View {
                                 SubmitKeyIcon(mode: submitMode)
                             }
                             .buttonStyle(.plain)
-                            .help(isBusy
-                                ? "Queue this message — it sends when the agent finishes its turn"
-                                : submitMode.detail)
+                            .help(routedRouteAvailable
+                                ? (isBusy
+                                    ? "Queue this message — it sends when the agent finishes its turn"
+                                    : submitMode.detail)
+                                : currentRoutedResolution.reason)
                             // Locked while another device is typing here — the mesh-wide "one typer
                             // per session" contract, matching the disabled field beside it.
                             .disabled(!canSend || remoteTyping != nil)
@@ -1599,7 +1619,7 @@ struct SessionDetailView: View {
                 }
                 Spacer()
                 if intelligenceRoutingActive {
-                    IntelligenceSlider(level: $intelligenceLevel, enabled: !isArchived)
+                    IntelligenceSlider(level: $intelligenceLevel, enabled: !isArchived && routedRouteAvailable)
                         .onChange(of: intelligenceLevel) { _, _ in
                             // A level change re-routes the next turn right away, so the chip
                             // (and the session's recorded model/effort) never lie.
@@ -1769,7 +1789,7 @@ struct SessionDetailView: View {
     /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
     /// attachments on their own (which the stash carries along with the prompt).
     private var hasStashableDraft: Bool {
-        !isArchived && canSend
+        !isArchived && hasSendableContent
     }
 
     /// Set the typed prompt (and anything staged with it) aside and clear the composer, tagged
@@ -1790,6 +1810,10 @@ struct SessionDetailView: View {
     }
 
     private func send() {
+        guard routedRouteAvailable else {
+            store.lastError = currentRoutedResolution.reason
+            return
+        }
         // Locked while another device is typing here (mirrors the disabled field/button —
         // this guards the keyboard path against a lock landing mid-keystroke).
         guard remoteTyping == nil else { return }
@@ -1814,7 +1838,12 @@ struct SessionDetailView: View {
             // applied through the same setters the menus use, then the send proceeds.
             if intelligenceRoutingActive, let service = purposeService {
                 let verdict = await service.resolveForSend(trimmed)
-                await applyRoutedSelection(verdict)
+                guard await applyRoutedSelection(verdict) else {
+                    draft = trimmed
+                    attachments = staged
+                    store.lastError = routedResolution(for: verdict).reason
+                    return
+                }
             }
             await store.sendToOpenSession(text, attachments: pending)
         }

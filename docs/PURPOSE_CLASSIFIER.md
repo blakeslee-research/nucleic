@@ -19,6 +19,15 @@ is simultaneously overkill (hundreds of ms, a whole LLM) and underfit (no task-s
 training; prompt-engineering ceiling). An 8-way intent classifier over short coding prompts
 is a classic small-model problem.
 
+The existing `IntelligenceRouter.matrix` is also the model ranking: each purpose × level
+cell orders its preferred provider lanes. Runtime quota is a hard availability constraint,
+not another classification signal. A reached Claude/Codex provider window removes that lane;
+a reached Claude model-family window removes that family only. The router then keeps the
+current cell ranking, walks lower same-purpose levels before higher ones for the nearest
+budget-safe match, and temporarily bypasses a provider pin only when that pin is quota-blocked.
+An existing chat keeps its fixed backend, so it may substitute a same-backend model but blocks
+send when the entire backend is limited. All exclusions disappear automatically at reset.
+
 **Goals**
 
 1. **Accuracy:** ≥ 95% on the held-out eval set (vs. the ~90% acceptance gate the layered
@@ -395,7 +404,7 @@ split decides everything:
   pair to the sync protocol: the renderer sends draft-purpose + level
   (`WireRouteIntelligence { purposeRaw, level, backendLockRaw? }`), hostd answers with the
   `IntelligenceRouter` resolution (model, effort, reason) — hostd applies connected
-  providers, the pin, degradation, codexPro, and clamps, exactly as the macOS composers do
+  providers, the pin, live quota exclusions, degradation, codexPro, and clamps, exactly as the macOS composers do
   in-process. The chip renders the answer; send passes the resolved strings through the
   existing `startChat` verb unchanged. (Alternative considered: project the whole matrix
   wire-side like `WireModelCatalog` and route in the renderer — rejected for now; the

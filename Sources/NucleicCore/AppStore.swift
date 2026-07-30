@@ -1058,6 +1058,15 @@ public final class AppStore: ConflictArbiter {
     /// the newest snapshot any running Codex agent has reported (nil until the first one lands,
     /// then held at the last good value). Drives the Codex quota card on the dashboard/settings.
     public private(set) var codexUsage: CodexUsage?
+
+    /// Quota exclusions for Intelligence routing, derived from the same live snapshots the
+    /// dashboard gauges display. Reset-aware window access makes every exclusion temporary.
+    public var intelligenceRoutingLimits: IntelligenceRouter.Limits {
+        IntelligenceRouter.Limits(
+            claudeUsage: subscriptionUsage, codexUsage: codexUsage,
+            claudeRateLimit: latestRateLimit, now: now())
+    }
+
     private var quotaPollTask: Task<Void, Never>?
     /// When the last usage fetch was attempted, to coalesce bursts (every session's
     /// turn end triggers a refresh — without this, parallel sessions stampede the

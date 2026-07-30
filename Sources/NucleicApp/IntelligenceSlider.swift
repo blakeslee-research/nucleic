@@ -35,17 +35,17 @@ struct IntelligenceSlider: View {
     @State private var settled = false
     @FocusState private var focused: Bool
 
-    private let trackHeight: CGFloat = 6
-    private let nubSize: CGFloat = 16
+    private let trackHeight: CGFloat = 8
+    private let nubSize: CGFloat = 20
     /// The nub center's travel inset from the track ends (half the nub, so it never
     /// overhangs the capsule).
     private var inset: CGFloat { nubSize / 2 }
     /// Fixed footprint in the composer row (label + track); geometry inside adapts.
-    static let preferredWidth: CGFloat = 190
-    private static let labelWidth: CGFloat = 60
+    static let preferredWidth: CGFloat = 240
+    private static let labelWidth: CGFloat = 64
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             // The level name carries the value for color-vision users and Reduce Motion —
             // fixed width so Quick → Balanced can't reflow the composer row (StreakBadge's
             // pinned-frame rule).
@@ -56,9 +56,12 @@ struct IntelligenceSlider: View {
                 .frame(width: Self.labelWidth, alignment: .leading)
             track
         }
-        .frame(width: Self.preferredWidth, height: 20)
+        .frame(width: Self.preferredWidth, height: 28)
         .opacity(enabled ? 1 : 0.5)
         .focusable(enabled)
+        // Keep arrow-key adjustment without macOS drawing its persistent blue focus
+        // rectangle around this custom-shaped control after a pointer click.
+        .focusEffectDisabled()
         .focused($focused)
         .onMoveCommand { direction in
             guard enabled else { return }
@@ -184,6 +187,11 @@ private struct IntelligenceEnergyFill: View {
     var fraction: Double
     var accent: Color
     var animating: Bool
+    /// A phase/date anchor lets the animation change speed without changing position.
+    /// Computing `time % period` directly makes every level use a different clock; moving the
+    /// slider then jumps to an unrelated point in the shimmer cycle.
+    @State private var phaseAnchor = 0.5
+    @State private var phaseAnchorDate = Date()
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1 / 30, paused: !animating)) { context in
@@ -203,10 +211,7 @@ private struct IntelligenceEnergyFill: View {
 
                 // Traveling shimmer band. Phase from wall clock; frozen mid-track when not
                 // animating (hold, don't remove — the repo's Reduce Motion convention).
-                let period = 3.0 - 2.1 * fraction
-                let time = context.date.timeIntervalSinceReferenceDate
-                let phase = animating
-                    ? (time.truncatingRemainder(dividingBy: period)) / period : 0.5
+                let phase = animating ? phase(at: context.date, fraction: fraction) : 0.5
                 let bandWidth = max(14, size.width * 0.25)
                 // Sweep from fully off the left edge to fully off the right, so the band
                 // enters and exits cleanly instead of popping.
@@ -224,6 +229,26 @@ private struct IntelligenceEnergyFill: View {
                         endPoint: CGPoint(x: bandCenter + bandWidth, y: 0)))
             }
         }
+        .onChange(of: fraction) { oldFraction, _ in
+            guard animating else { return }
+            // Re-anchor at the current visual position using the old rate. The next frame
+            // continues from exactly here using the new rate instead of phase-jumping.
+            let now = Date()
+            phaseAnchor = phase(at: now, fraction: oldFraction)
+            phaseAnchorDate = now
+        }
+        .onChange(of: animating) { _, _ in
+            // Reduce Motion and unsettled layouts use a stable mid-track highlight. Start
+            // from that same point when motion resumes.
+            phaseAnchor = 0.5
+            phaseAnchorDate = Date()
+        }
+    }
+
+    private func phase(at date: Date, fraction: Double) -> Double {
+        let period = 3.0 - 2.1 * fraction
+        let elapsed = max(0, date.timeIntervalSince(phaseAnchorDate))
+        return (phaseAnchor + elapsed / period).truncatingRemainder(dividingBy: 1)
     }
 }
 

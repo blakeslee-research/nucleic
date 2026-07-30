@@ -318,7 +318,7 @@ struct NewChatComposer: View {
                         SubmitKeyIcon(mode: submitMode)
                     }
                     .buttonStyle(.plain)
-                    .help(submitMode.detail)
+                    .help(routedRouteAvailable ? submitMode.detail : routedResolution.reason)
                     .disabled(!canStart)
                     PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                 }
@@ -349,7 +349,7 @@ struct NewChatComposer: View {
                 if intelligenceRoutingActive {
                     IntelligenceSlider(
                         level: $intelligenceLevel,
-                        enabled: !orchestraSelected,
+                        enabled: !orchestraSelected && routedRouteAvailable,
                         animationsSettled: layoutAnimationsEnabled)
                     orchestraToggle
                     resolvedChip
@@ -615,14 +615,15 @@ struct NewChatComposer: View {
             connected: store.connectedProviders,
             pinned: pinnedProvider,
             degraded: degradedProviders,
+            limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
             fallback: (defaultModel, defaultEffort))
     }
 
-    /// The chip right of the slider showing where routing currently lands ("→ Opus 5 ·
-    /// medium"), with the why in its tooltip. Its menu is the manual escape hatch: picking a
-    /// model pins it (suspending routing for this chat); the menus' own "Use Intelligence
-    /// slider" item is the way back.
+    /// A compact manual escape hatch beside the slider. The routed model used to be the
+    /// menu label, but its changing text width pushed the slider left and right as routing
+    /// changed. Keep the resolved choice in the tooltip and give the row a stable,
+    /// icon-sized override button instead.
     private var resolvedChip: some View {
         let resolution = routedResolution
         let verdict = purposeService?.verdict
@@ -638,22 +639,22 @@ struct NewChatComposer: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: verdict == nil ? "arrow.right" : "sparkle")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text("\(ModelCatalog.displayName(resolution.model)) · \(ModelCatalog.effortDisplayName(resolution.effort))")
-            }
+            Image(systemName: "slider.horizontal.3")
+                .frame(width: 16, height: 16)
         }
-        .menuStyle(.button)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .controlSize(.small)
         .fixedSize()
         .disabled(orchestraSelected)
+        .accessibilityLabel("Override routed model")
         .help(orchestraSelected
             ? "Orchestra runs the supervisor model set in Settings › Agents."
-            : "\(resolution.reason). "
+            : "Routed to \(ModelCatalog.displayName(resolution.model)) · "
+                + "\(ModelCatalog.effortDisplayName(resolution.effort)). \(resolution.reason). "
                 + (verdict.map { "Classified: \($0.purpose.displayName.lowercased()) (\($0.reason))." }
                     ?? "Type a prompt and it re-routes to match. ")
-                + " Pick a model here to choose manually for this chat.")
+                + "Click to override the model for this chat.")
     }
 
     /// Orchestra's own affordance beside the slider (it is not a slider stop): Control-gated,
@@ -701,6 +702,7 @@ struct NewChatComposer: View {
             connected: store.connectedProviders,
             pinned: pinnedProvider,
             degraded: degradedProviders,
+            limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
             fallback: (defaultModel, defaultEffort))
         return (resolution.model, resolution.effort, RoutingNote(resolution))
@@ -817,11 +819,18 @@ struct NewChatComposer: View {
         .help("Base branch the new chat starts from")
     }
 
+    /// Whether quota-aware routing has a usable destination. Orchestra and manual mode
+    /// own their model selection, so only an active Intelligence route is gated here.
+    private var routedRouteAvailable: Bool {
+        !intelligenceRoutingActive || orchestraSelected || routedResolution.isAvailable
+    }
+
     /// Whether the new chat can start: a typed prompt, or staged attachments on their own (an
     /// attachment-only first message is allowed — the references become its body). A remote
     /// project needs text: attachments can't ride the mesh start verb, so they must never be
     /// the thing that lights the send button.
     private var canStart: Bool {
+        guard routedRouteAvailable else { return false }
         let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // An ephemeral chat has no project and no attachments — text is the only requirement.
         if ephemeralMode { return hasText }
@@ -859,6 +868,10 @@ struct NewChatComposer: View {
     /// Start the chat. `background` (⌘⇧Return, or the ⌘N button default) fires it off without
     /// navigating; the default (⌘Return) follows into the new session.
     private func start(background: Bool) {
+        guard routedRouteAvailable else {
+            store.lastError = routedResolution.reason
+            return
+        }
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         // Ephemeral, out-of-project (Scratch) chat: no project/branch/worktree/ship — it runs the
         // full agent in a disposable scratch dir and opens in its own popup window (never the main
