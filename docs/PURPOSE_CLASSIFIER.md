@@ -79,7 +79,7 @@ Layering (see `Sources/NucleicApp/PromptPurposeService.swift`, mirrored in
 | L2 | One-shot `claude -p --model haiku` escalation (`AgentCLIIntelligenceBackend`) | Anywhere with a logged-in agent CLI |
 | L3 | `PurposeVerdict.general` → the deliberately mid-tier routing row | Everywhere |
 
-Shared assets already in place that this plan builds on: the 82-prompt labeled fixture set
+Shared assets already in place that this plan builds on: the 92-prompt labeled fixture set
 (`Tests/NucleicCoreTests/Fixtures/purpose-prompts.json`), the eval harness
 (`PromptPurposeClassifierTests`, incl. the `NUCLEIC_PURPOSE_EVAL=1` end-to-end gate), the
 tier-drift invariant, the additive wire kind `classifyPromptPurpose`, and the
@@ -139,7 +139,7 @@ locked by `PromptPurposeClassifierTests` extensions.
   Store under `ml/purpose-classifier/data/` with a generation manifest (prompts used,
   model, date) so the set is reproducible and auditable.
 - **Curation:** dedupe (near-duplicate embedding filter), spot-check ~10% by hand, keep the
-  82 shipped fixtures **out of training** — they join the held-out eval set.
+  92 shipped fixtures **out of training** — they join the held-out eval set.
 - **Splits:** ~80/10/10 train/val/test, stratified per purpose; test set frozen at ~500+
   prompts and versioned. The CI accuracy gate runs against the frozen test set.
 - **Local feedback corpus (opt-in, local-only):** when a user overrides the resolved chip's
@@ -443,7 +443,7 @@ path to the slider later, for free.
 
 ## 8. Evaluation and rollout gates
 
-1. **Frozen test set** (~500+, incl. the 82 shipped fixtures): `purpose-lite` accuracy
+1. **Frozen test set** (~500+, incl. the 92 shipped fixtures): `purpose-lite` accuracy
    ≥ 95%; per-purpose recall ≥ 85% (no label allowed to rot silently while the average
    looks fine). **`purpose-deep`: ≥ 97% overall, and ≥ +5 points over lite on the frozen
    *hard slice*** (the mixed-intent/ambiguous split §4.1 curates) — if deep can't beat
