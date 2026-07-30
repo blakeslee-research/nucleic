@@ -326,6 +326,12 @@ struct NucleicApp: App {
                     SleepBlocker.shared.recheckHelperApproval()
                 }
         }
+        // SwiftUI otherwise derives a new window's initial size from the root view's fitting
+        // size, which is close to our deliberately small 720×480 resize floor. That makes the
+        // first launch open with most of the sidebar and dashboard clipped. Give fresh windows
+        // a useful working size while leaving the smaller minimum above in place for compact
+        // displays and user-driven resizing. AppKit will constrain this to the visible screen.
+        .defaultSize(width: 1280, height: 800)
         .windowToolbarStyle(.unified)
         .commands {
             // "Check for Updates…" lives in Settings ▸ General now (see GeneralSettingsTab), not
