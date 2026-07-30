@@ -1,6 +1,8 @@
 # PURPOSE_CLASSIFIER — a purpose-built prompt classifier for Intelligence routing
 
-> **Status:** plan, 2026-07-30. Follow-on to the Intelligence slider (the purpose-routed
+> **Status:** implementation in progress, 2026-07-30. Dataset work and the first
+> `purpose-lite` training/evaluation slice are implemented; see the handoff ledger in
+> §11. Follow-on to the Intelligence slider (the purpose-routed
 > model/effort feature in `Sources/NucleicCore/IntelligenceRouting.swift` +
 > `PromptPurpose.swift`). This document specifies replacing the *generic* on-device LLM
 > layer of the purpose classifier with a **purpose-built classifier** — smaller, faster,
@@ -534,21 +536,144 @@ path to the slider later, for free.
 
 ## 10. Work items
 
-| # | Item | Deliverables |
-|---|---|---|
-| 1 | Phase-1 centroid classifier (Apple) | `PurposeCentroidClassifier`, exemplar JSON resource, `.custom` source case, thresholds locked in tests |
-| 2 | Dataset pipeline | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
-| 3 | `purpose-lite` training + export | train/export/eval scripts, canonical ONNX ≤ 25 MB (fp16 + int8-QDQ variants), fixed-shape/fp16 accelerator-eligible graph, tokenizer spec, calibration JSON, metrics report |
-| 4 | macOS Core ML runtime | ONNX→Core ML conversion in pipeline, parity gate, `PurposeMLClassifier` with `.cpuAndNeuralEngine` + `MLComputePlan` residency check, lazy warm loading, kill-switch + model-pin keys |
-| 5 | Eval hardening | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
-| 6 | Wire routing verbs | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
-| 7 | Windows ML runtime (with the port's §7 renderer) | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
-| 8 | `purpose-deep` training + heads | ModernBERT-class multi-task checkpoints at base (~150M) *and* large (~400M), 512-token window, ≤ 850 MB fp16 / ≤ 450 MB int8 artifacts, hard-slice +5pt-over-lite and large-vs-base ablation gates, mixed-intent blend rule in router + tests |
-| 9 | Deep-model distribution + selection | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
-| 10 | Rollout | dark-ship + local A/B logging, lite default flip, deep one cycle later, max one after that, AFM layer retirement |
-| 11 | `purpose-max` (optional tier, after 8–9 prove out) | 1.5–4B LoRA-fine-tuned decoder, masked-label constrained readout + calibration, GenAI-format ONNX + stateful Core ML exports, GPU+memory+AC eligibility gating with live power-transition stepping, async rationale generation, idle-unload |
+Status reflects this worktree as of 2026-07-30; details and continuation commands are in
+§11.
+
+| # | Item | Status | Deliverables |
+|---|---|---|---|
+| 1 | Phase-1 centroid classifier (Apple) | Not started | `PurposeCentroidClassifier`, exemplar JSON resource, `.custom` source case, thresholds locked in tests |
+| 2 | Dataset pipeline | **In progress** | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
+| 3 | `purpose-lite` training + export | **In progress** | train/export/eval scripts, canonical ONNX ≤ 25 MB (fp16 + int8-QDQ variants), fixed-shape/fp16 accelerator-eligible graph, tokenizer spec, calibration JSON, metrics report |
+| 4 | macOS Core ML runtime | Not started | ONNX→Core ML conversion in pipeline, parity gate, `PurposeMLClassifier` with `.cpuAndNeuralEngine` + `MLComputePlan` residency check, lazy warm loading, kill-switch + model-pin keys |
+| 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
+| 6 | Wire routing verbs | Not started | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
+| 7 | Windows ML runtime (with the port's §7 renderer) | Not started | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
+| 8 | `purpose-deep` training + heads | Not started | ModernBERT-class multi-task checkpoints at base (~150M) *and* large (~400M), 512-token window, ≤ 850 MB fp16 / ≤ 450 MB int8 artifacts, hard-slice +5pt-over-lite and large-vs-base ablation gates, mixed-intent blend rule in router + tests |
+| 9 | Deep-model distribution + selection | Not started | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
+| 10 | Rollout | Not started | dark-ship + local A/B logging, lite default flip, deep one cycle later, max one after that, AFM layer retirement |
+| 11 | `purpose-max` (optional tier, after 8–9 prove out) | Not started | 1.5–4B LoRA-fine-tuned decoder, masked-label constrained readout + calibration, GenAI-format ONNX + stateful Core ML exports, GPU+memory+AC eligibility gating with live power-transition stepping, async rationale generation, idle-unload |
 
 Items 1–5 are independent of the Windows port's schedule; 6 can land any time (additive);
 7 rides the port's renderer milestone; 8–9 start once item 5's hard slice exists (deep's
 gate is defined against it); 11 starts only after deep ships and holds its gates — max is
 an *optional* crown, not a dependency of anything.
+
+---
+
+## 11. Implementation ledger and agent handoff
+
+### 11.1 What is implemented
+
+The initial implementation lives under `ml/purpose-classifier/`; its operating notes are
+in `ml/purpose-classifier/README.md`.
+
+- **Source cleanup and provenance:** `data/generation-manifest.json` declares
+  `purpose-prompts.jsonl` and `purpose-prompts-round2.jsonl` as the only canonical source
+  files. The `round2-NN.jsonl` files are retained generation batches that duplicate the
+  round-two aggregate and must not be ingested again. Three exact copies of shipped eval
+  prompts (`make it pop`, `continue`, `do the thing we discussed`) were removed from the
+  round-one source. The fixture count in this document was corrected from 82 to the actual
+  92 records.
+- **Validation and curation:** `validate-data.py` now validates the two canonical files by
+  default. `purpose_data.py` and `prepare_data.py` implement strict schema checks, runtime-
+  compatible whitespace normalization plus NFKC, exact fixture exclusion, conservative
+  word-trigram Jaccard near-deduplication behind SimHash LSH candidate search, deterministic
+  stratification by purpose/slice/primary language, and a fail-closed frozen-test check.
+  Conflicting labels on a detected near-duplicate stop the run for review.
+- **Frozen dataset v1:** 12,214 canonical source records become 12,196 after 18 detected
+  near-duplicate templates are excluded. The logical split is exactly 80/10/10: 9,826
+  train, 1,228 validation, and 1,229 test. The versioned test membership is 1,142 synthetic
+  records in `data/frozen-test-v1.jsonl` plus 87 classifiable records from the shipped
+  fixture. Its five `general` fixtures are excluded because `general` is not a model label.
+  The test set contains 635 synthetic hard-slice records. Counts, distributions, input
+  hashes, output hashes, seed, and the hard-slice definition are locked in
+  `data/dataset-v1-manifest.json`. All 605 `vague-eval` source records are validation/test
+  only.
+- **Training:** `train.py` fine-tunes the commit-pinned
+  `sentence-transformers/all-MiniLM-L6-v2` encoder with the fixed eight-label order and
+  fixed 128-token padding/truncation. It saves the best checkpoint, fits validation-only
+  temperature scaling, and derives nested HIGH/MEDIUM/LOW thresholds from calibrated
+  top-one probability plus top-two margin. Pinned Python dependencies are in
+  `requirements-base.txt` and `requirements.txt`; Linux defaults to the CPU-only PyTorch
+  wheel so a development install does not silently download the CUDA stack.
+- **Evaluation:** `eval.py` combines the frozen synthetic set with the 87 classifiable
+  shipped fixtures and reports overall accuracy, macro/per-purpose recall, confusion
+  matrix, hard-slice accuracy, fixture accuracy, ECE, accepted coverage/precision, and
+  batch-one latency including tokenization. It fails unless overall accuracy is at least
+  95%, every purpose recall is at least 85%, and p95 latency is at most 20 ms (unless
+  `--no-gate` is supplied for diagnostics).
+- **Tests:** the Python suite covers record validation, normalization, exact and near
+  duplicate handling, label-conflict failure, deterministic split membership, vague-eval
+  isolation, frozen-set refresh/verification, classification metrics, ECE, and confidence-
+  threshold nesting.
+
+### 11.2 Verified commands and observed state
+
+Run from the repository root:
+
+```bash
+python3 ml/purpose-classifier/validate-data.py
+python3 ml/purpose-classifier/prepare_data.py
+python3 -m unittest discover -s ml/purpose-classifier/tests -p 'test_*.py' -v
+```
+
+At handoff these produce:
+
+- canonical validation: **12,214 records, 0 errors, 23 warnings**; the warnings are known
+  round-one `pasted-context` rows estimated just below the requested 100-token floor;
+- preparation: **12,196 curated records; 9,826 train, 1,228 validation, 1,229 logical
+  frozen test**; and
+- tests: **15 passed**.
+
+The pinned dependency set was installed in a fresh Linux CPU container and the complete
+train→save→reload→calibrate→frozen-eval path was exercised with only 64 train and 64
+validation records. That intentionally tiny smoke checkpoint scored 6.25% validation and
+10.74% frozen accuracy, with a five-sample PyTorch CPU p95 of 27.75 ms. These numbers are
+**not a baseline or gate result**; they only prove the wiring, and the scratch checkpoint
+was discarded. No trained model artifact is committed.
+
+To reproduce the smoke path:
+
+```bash
+python3 -m venv ml/purpose-classifier/.venv
+ml/purpose-classifier/.venv/bin/pip install -r ml/purpose-classifier/requirements.txt
+ml/purpose-classifier/.venv/bin/python ml/purpose-classifier/train.py \
+  --epochs 1 --max-train-records 64 --max-validation-records 64 \
+  --output-dir ml/purpose-classifier/outputs/smoke --overwrite-output
+ml/purpose-classifier/.venv/bin/python ml/purpose-classifier/eval.py \
+  --model-dir ml/purpose-classifier/outputs/smoke/model \
+  --calibration ml/purpose-classifier/outputs/smoke/calibration.json \
+  --report ml/purpose-classifier/outputs/smoke/frozen-eval.json --no-gate
+```
+
+`.artifacts/`, `.venv/`, and `outputs/` are intentionally gitignored. On an accelerator
+training machine, install the matching `torch==2.13.0` build from PyTorch's platform
+selector, then install `requirements-base.txt` rather than replacing it with the Linux CPU
+wheel.
+
+### 11.3 What remains and where to resume
+
+The next agent should continue work items 2, 3, and 5 in this order:
+
+1. **Finish dataset curation.** Run a semantic embedding duplicate audit (the current
+   dependency-free word-trigram pass is conservative), review the 18 excluded pairs, and
+   record the planned 10% human label/difficulty spot-check. Exact generator model IDs and
+   sampling parameters were not retained when the data was produced; this limitation is
+   recorded rather than guessed in `data/generation-manifest.json`. If reviewed curation
+   changes test membership, inspect the diff and intentionally run
+   `prepare_data.py --refresh-frozen-test`; otherwise the pipeline correctly fails closed.
+2. **Run the first real `purpose-lite` training experiment** on an accelerator with the
+   default full splits (`train.py` with no `--max-*-records` flags), then run `eval.py` and
+   check overall accuracy, every-label recall, the 635-record hard slice, calibration, and
+   fixture-only behavior. Tune data/hyperparameters from evidence; do not treat the smoke
+   numbers above as a starting score.
+3. **Add `export.py`.** Export fixed `1 x 128` ONNX at opset 17 or newer, emit fp16 and
+   int8-QDQ variants, export the tokenizer/normalization spec with golden tokenizations,
+   assert the ≤ 25 MB shipping budget for the chosen lite artifact, and score ONNX rather
+   than the PyTorch checkpoint in the rollout gates.
+4. **Finish eval hardening.** Add tier-drift checks over model predictions, representative
+   ONNX latency measurement, and the energy/residency procedure from §8. Only after those
+   gates pass should work item 4 begin Core ML conversion/runtime integration.
+
+Do not start deep/max work from this handoff: their comparison gates depend on a real lite
+baseline and completed hard-slice evaluation.
