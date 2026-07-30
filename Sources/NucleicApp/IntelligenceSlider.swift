@@ -1,3 +1,4 @@
+import AppKit
 import NucleicCore
 import SwiftUI
 
@@ -93,7 +94,12 @@ struct IntelligenceSlider: View {
             Slider(
                 value: Binding(
                     get: { Double(level.rawValue) },
-                    set: { level = IntelligenceLevel(rawValue: Int($0.rounded())) ?? level }
+                    set: {
+                        guard let next = IntelligenceLevel(rawValue: Int($0.rounded())) else {
+                            return
+                        }
+                        setLevel(next)
+                    }
                 ),
                 in: 1...Double(IntelligenceLevel.allCases.count), step: 1
             ) {
@@ -179,9 +185,13 @@ struct IntelligenceSlider: View {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
                 if dragFraction == nil { energyAnimating = true }
+                let previousLevel = displayedLevel
                 let raw = IntelligenceSliderMath.fraction(
                     atX: value.location.x, trackWidth: width, inset: inset)
-                dragFraction = IntelligenceSliderMath.magnetized(fraction: raw)
+                let nextFraction = IntelligenceSliderMath.magnetized(fraction: raw)
+                let nextLevel = IntelligenceSliderMath.nearestLevel(fraction: nextFraction)
+                dragFraction = nextFraction
+                if nextLevel != previousLevel { performLevelHaptic() }
             }
             .onEnded { value in
                 let landed = IntelligenceSliderMath.level(
@@ -193,7 +203,21 @@ struct IntelligenceSlider: View {
     }
 
     private func step(_ delta: Int) {
-        if let next = IntelligenceLevel(rawValue: level.rawValue + delta) { level = next }
+        guard let next = IntelligenceLevel(rawValue: level.rawValue + delta) else { return }
+        setLevel(next)
+    }
+
+    private func setLevel(_ next: IntelligenceLevel) {
+        guard next != level else { return }
+        level = next
+        performLevelHaptic()
+    }
+
+    /// A discrete level change is the native haptic vocabulary for a slider detent. AppKit
+    /// routes this through the system feedback performer, so unsupported hardware remains
+    /// silent and the user's system haptics preference is respected.
+    private func performLevelHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
     }
 
     /// Accent → orchestra gold crest for the nub (a stacked-opacity blend, so it holds up
