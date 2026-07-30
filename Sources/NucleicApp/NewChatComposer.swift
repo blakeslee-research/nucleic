@@ -5,7 +5,7 @@ import IOKit.ps
 /// The "start a new chat" composer: pick a project (with its model, effort, auto/ship,
 /// and base branch/worktree), type the first message, and start a chat. Shared by two
 /// hosts — pinned inline at the bottom of the home dashboard, and floated over the
-/// window as the ⌘⇧N quick-launch panel (`NewChatComposerSheet`). Both drive the same
+/// window as the ⌘N / ⌘⇧N quick-launch panel (`NewChatComposerSheet`). Both drive the same
 /// state and `start()`, so the two presentations can't drift.
 struct NewChatComposer: View {
     @Environment(AppStore.self) private var store
@@ -971,19 +971,19 @@ struct NewChatComposer: View {
     }
 }
 
-/// Floating ⌘⇧N presentation of the new-chat composer. Owns a transient draft (so a
+/// Floating ⌘N / ⌘⇧N presentation of the new-chat composer. Owns a transient draft (so a
 /// quick-launch message never bleeds into the home bar's persisted draft) and hands
 /// `NewChatComposer` the `floating` flag that adds its titled header and self-dismiss.
 struct NewChatComposerSheet: View {
-    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    let request: NewChatComposerRequest
     @State private var draft = ""
 
     var body: some View {
         NewChatComposer(
             draft: $draft, floating: true,
-            background: store.newChatComposerStartsInBackground,
-            initialEphemeral: store.newChatComposerStartsEphemeral)
+            background: request.background,
+            initialEphemeral: request.ephemeral)
             // The panel keeps its own rounded card chrome; the sheet shrink-wraps it into a
             // compact popover bar (it is not meant to fill the window). The card is backed by
             // the system Liquid Glass material so it samples and refracts the window behind it.

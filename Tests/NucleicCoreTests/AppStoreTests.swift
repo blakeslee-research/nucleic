@@ -152,6 +152,32 @@ struct AppStoreTests {
         }
     }
 
+    @Test func repeatedNewChatShortcutAlwaysCreatesFreshPresentationRequest() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        store.presentNewChatComposer(background: true)
+        let first = try #require(store.newChatComposerRequest)
+        #expect(first.background)
+        #expect(!first.ephemeral)
+
+        // Model the failure that motivated the request identity: presentation was rejected or
+        // torn down, but SwiftUI never cleared the non-nil binding. A second shortcut must still
+        // mutate observed state instead of redundantly assigning `true` to `true`.
+        store.presentNewChatComposer(background: false)
+        let second = try #require(store.newChatComposerRequest)
+        #expect(second.id != first.id)
+        #expect(!second.background)
+        #expect(!second.ephemeral)
+
+        store.presentNewChatComposer(background: true, ephemeral: true)
+        let scratch = try #require(store.newChatComposerRequest)
+        #expect(scratch.id != second.id)
+        #expect(scratch.background)
+        #expect(scratch.ephemeral)
+    }
+
     /// Async analogue of `waitFor`, for conditions that must hop to an actor (e.g. the
     /// `lockQueueSnapshot()` accessor) and so can't run in `waitFor`'s synchronous closure.
     private func waitForAsync(_ condition: @escaping () async -> Bool, timeoutMs: Int = 3000) async {
