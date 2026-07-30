@@ -123,8 +123,9 @@ control-plane probe script, stats-delta resource sampling, channel-scoped
   e.g. a `proc.exec` refused because the image cannot drop privileges is not `notRunning`. The
   method-based mapping stays as the fallback for an older broker. Only one call site matched that
   enum case, and the `JSONRPCConnection` tests assert the error *type*, not its payload, so the
-  added associated value is contained. One thing deliberately NOT done: `unsupported` denotes a
-  **permanent** capability gap and `ContainerError` has no case that says so, so it maps to
+  added associated value is contained. One thing deliberately NOT done: `unsupported` means
+  *this broker build cannot serve the call as asked* — not that it never will — and its useful
+  signal is "retrying will not help". `ContainerError` has no case carrying that, so it maps to
   `.startFailed` (which reads as transient) with the reason in the message. A dedicated
   `.unsupported` case is the right fix and needs the Darwin definition and its `LinuxSupport`
   mirror to move together — not something to slip in from the Windows side.
@@ -323,7 +324,8 @@ capability**. See §13.1 for the full comparison; the headline is that the SDK h
 enumeration, no per-container statistics, and no pty, and that the §5 gateway address does not
 come from the SDK at all.
 
-**Not started:** items 11–13, 15–16, M1 (b), and M1 (a) phase 2. The D13 internal-COM arm is
+**Not started:** items 11–13, 15–16. **M1 is complete** — (a1) the API surface, (a2) the
+live happy path, and (b) gateway reachability are all answered on hardware (§13.2, §13.3). The D13 internal-COM arm is
 unblocked and unwritten — §13.2 records its entry point (confirmed on hardware) and the one
 vtable check that should precede writing it.
 
@@ -377,11 +379,11 @@ which is how §13.2's findings were obtained).
 | D5 | **Distribution:** MSIX packaging + per-channel `.appinstaller` sideload feeds on Cloudflare R2, mirroring the five-channel Sparkle model (dev/canary/beta/rc/stable). Authenticode via Azure Trusted Signing. Store/winget deferred to post-beta. |
 | D6 | **On-device AI assists:** Windows AI Foundry / Phi Silica (Windows App SDK) where hardware supports it; graceful degradation to the existing heuristic fallbacks elsewhere (the same behavior as a Mac without Apple Intelligence). |
 | D7 | **Renderer protocol client = Swift DLL.** `NucleicProtocol` (+ transcript projections) compiled into `NucleicProtocolC.dll` exposing a thin flat C ABI; C# P/Invokes it. No C# reimplementation of CBOR/Noise/envelope. |
-| D8 | **Repos on NTFS.** Control clones + worktrees live at `%USERPROFILE%\.nucleic\control`, bind-mounted into containers via `ContainerVolume`. Host git ops keep using `GitRunner`/`WorktreeManager` with Windows `git.exe` (bundled MinGit), unchanged. **⚠ Measured 2026-07-29: the mount is 164x slower than the container's own filesystem (§13.3). This decision now has a known cost and needs revisiting — options are recorded in §13.3; not relitigated unilaterally.** |
+| D8 | **Repos on NTFS.** Control clones + worktrees live at `%USERPROFILE%\.nucleic\control`, bind-mounted into containers via `ContainerVolume`. Host git ops keep using `GitRunner`/`WorktreeManager` with Windows `git.exe` (bundled MinGit), unchanged. **Measured on naros (§13.3): the mount costs ~15–23x — `git status` 1.5 s vs 65 ms, writes 15x. D8 STANDS; the indicated mitigation is write-hot dirs on a `ContainerNamedVolume`, not relocating the tree. An earlier `find`-based figure of 164x was inflated ~10x.** |
 | D9 | **Full remote parity:** DNS-SD advertise + QR pairing for the iPhone remote over LAN, the relay transport, AND tailnet (libtailscale built for Windows as a DLL). |
 | D10 | **x64 + ARM64 from day one.** The naros-agent OCI image gains a multi-arch (amd64+arm64) build. |
 | D11 | **Self-hosted Windows CI runners** (one x64 first, ARM64 later) for the container e2e suite; hosted runners lack nested virtualization. |
-| D13 | **Two wslc surfaces, no CLI.** The broker binds the stable compat SDK (`Microsoft.WSL.Containers`) for everything it covers, and the service-internal COM interface (`wslc.idl` — `IWSLCSessionManager`, IID `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760`) for the five things it does not: container enumeration, per-container stats, session/container reattach, pty + resize, and the VM GUID. Shelling out to `wslc.exe` is rejected — a spawn per call, scraped text, no events, and a second mechanism to maintain. The internal ABI is explicitly unstable, so the broker probes it at startup and degrades (reporting through the `capabilities` hello) instead of failing. Everything stays behind `IWslc`. See §13.1. **Amended 2026-07-29 (§13.2):** the compat arm is written and the degradation reporting is live. The internal arm's entry point is **confirmed on hardware** — `wslc.idl` declares no activatable class, but `WSLCCompatSessionManager` (`a9b7a1b9-0671-405c-95f1-e0612cb4ce8f`, the same class the SDK activates) answers a QI for `IWSLCSessionManager`. One row of D13 is void permanently, though: `IWSLCVirtualMachine` is unreachable from a client, so the control-plane/VM-GUID row is withdrawn and §5 keeps gateway TCP. |
+| D13 | **Two wslc surfaces, no CLI.** The broker binds the stable compat SDK (`Microsoft.WSL.Containers`) for everything it covers, and the service-internal COM interface (`wslc.idl` — `IWSLCSessionManager`, IID `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760`) for the five things it does not: container enumeration, per-container stats, session/container reattach, pty + resize, and the VM GUID. Shelling out to `wslc.exe` is rejected — a spawn per call, scraped text, no events, and a second mechanism to maintain. The internal ABI is explicitly unstable, so the broker probes it at startup and degrades (reporting through the `capabilities` hello) instead of failing. Everything stays behind `IWslc`. See §13.1. **Amended 2026-07-29 (§13.2):** the compat arm is written and the degradation reporting is live. The internal arm's entry point is **confirmed on hardware** — `wslc.idl` declares no activatable class, but `WSLCCompatSessionManager` (`a9b7a1b9-0671-405c-95f1-e0612cb4ce8f`, the same class the SDK activates) answers a QI for `IWSLCSessionManager`. One row of D13 is withdrawn, though: `IWSLCVirtualMachine` is unreachable from a client in the shipped IDL — only a factory the SYSTEM service owns produces one — so the control-plane/VM-GUID row has no route today and §5 keeps gateway TCP. |
 | D12 | **The Windows app is also a remote client.** It can pair with and render any Nucleic host (its own hostd, or a Mac) — host-picker UI, reusing the same pairing/connection code. |
 
 ---
@@ -734,7 +736,7 @@ Concept mapping:
 | `runAsUID: 501` | **Settled by M1 (a): `ProcessSettings` has no uid/gid**, so exec wraps argv in `setpriv --reuid=<uid> --regid=<gid> --init-groups --` (implemented) — the fallback §3.2 always named, with `su agent -c` as the alternative if an image lacks util-linux. Interceptors and nash don't care about the numeric uid. |
 | Rootfs pull + ext4 clone (`+Rootfs.swift`) | `session.PullImageAsync(new PullImageOptions(ref))`, progress via the returned operation's `.Progress` handler (`ImageProgress`) → `controlDownloadProgress` plumbing; `RegistryAuth` is a plain **string**, minted by `session.Authenticate(registryUri, user, token)` (§13.2). **No kernel/vminitd artifacts.** |
 | Shim seeding (`seed(_:in:)`, base64 install) | Prefer baking into the multi-arch narOS image (already the case); keep idempotent re-seed via `runCapturing` for legacy-image support. |
-| `ensureRunning` returns `hostGateway` | **No API surfaces one** (§13.1), so the broker derives it from `GetAdaptersAddresses` over `vEthernet (WSL)` — implemented in `WslcFacade` via `NetworkInterface`, the managed wrapper over that call, polled because the vNIC appears as the VM boots. The hvsocket alternative is **not** available: `IWSLCVirtualMachine` is unreachable from a client, so there is no VMID (§13.2). M1 (b) measures this path rather than choosing between two. |
+| `ensureRunning` returns `hostGateway` | **No API surfaces one** (§13.1), so the broker derives it from `GetAdaptersAddresses` over `vEthernet (WSL)` — implemented in `WslcFacade` via `NetworkInterface`, the managed wrapper over that call, polled because the vNIC appears as the VM boots. The hvsocket alternative is **not** available: `IWSLCVirtualMachine` is unreachable from a client, so there is no VMID (§13.2). **M1 (b) confirmed it reachable from a container under the default firewall (§13.3).** |
 
 ### 3.3 Broker RPC surface (`windows/NucleicBroker`)
 
@@ -1058,6 +1060,29 @@ LockManager, ConflictCoordinator, nvrsion, Autoship + merge queue, idea inbox, a
 streaks, quota gauges (`SubscriptionUsage.swift` logic), Cast/Mirror, transfer — all pure
 core + GRDB; they work once NucleicCore compiles and DPAPI custody lands. Cover via the
 existing cross-platform test suites plus the M2 e2e.
+
+### 9.4a Deferred is not excluded — read this before writing "unsupported"
+
+Two different things get written up the same way and must not be:
+
+- **Excluded by decision** (§9.4 below): the MacVM computer-use subsystem, `NucleicMDM`,
+  `NucleicPowerHelper`, Sparkle, SwiftTerm. These are D4 calls about what the Windows product *is*.
+- **Deferred until it can no longer be avoided**: everything else that currently answers
+  `unsupported`, degrades, or is missing a capability flag. These are sequencing calls, not product
+  ones, and each has a known route:
+
+| Deferred | Route when it becomes unavoidable | Needed by |
+| --- | --- | --- |
+| pty / `proc.exec(tty:true)` / `proc.resize` | `IWSLCProcess::ResizeTty` + `CreateRootNamespaceProcess` on the internal COM arm (D13) | item 12's Terminal panel, M4 |
+| D13 Tier 2 "adopt" — containers survive a broker restart | internal-COM exec/stdio (`IWSLCContainer::Exec`, `IWSLCProcess::GetStdHandle`), since §13.2 found the compat projection cannot wrap a service-side handle | nothing before M4; Tier 1 covers M2 |
+| service-wide `container.list` (`enumerate`) | `IWSLCSession::ListContainers`, already written and proven for recovery (§13.3) — it just is not wired into the live roster | a fuller `reconcile` than M2 needs |
+| signals outside wslc's six (`SIGUSR1`, `SIGWINCH`) | no route on either surface today; would need Microsoft to widen `WSLCSignal` | nothing known |
+| uid drop on a non-util-linux image | a `su`-based fallback, or documenting util-linux as an image requirement | only custom images; narOS ships it |
+
+So `WslcError.Unsupported` means **"this build does not serve that call, and retrying will not
+help"** — a signal about retry semantics, not a claim about the product. When one of these is
+implemented, the kind stops being returned and the `capabilities` hello gains a flag; nothing above
+`IWslc` changes. Write new gaps up the same way: what it would take, and what needs it.
 
 ### 9.4 Explicitly out of scope (D4)
 `MacVM/` computer-use (mac_vm_* and GUI linux_vm_* tools stay unadvertised — they're
@@ -1396,9 +1421,9 @@ returning does not mean it is up.
 
 hvsocket returns to being upside rather than a plan. Reaching it needs a VMID from outside wslc —
 `HcsEnumerateComputeSystems`, or the WSL VM's registry/HCS identity — which is a separate spike
-with its own stability story, and is **not** a prerequisite for M2. M1 (b) should now measure the
-gateway path (reachability from a `Bridged` container under the default firewall) as the thing
-being committed to, not as the fallback.
+with its own stability story, and is **not** a prerequisite for M2. **M1 (b) has since measured the
+gateway path and it works** (§13.3) — a container reached an interface-scoped host listener under
+the default firewall — so gateway TCP is the committed transport and hvsocket stays unbuilt.
 
 #### Why the CLI is not the answer, though it could have been
 
@@ -1764,8 +1789,9 @@ pass) turned up two obstacles it had assumed away:
   the run above:** the compat coclass answers the QI.
 - **`IWSLCVirtualMachine` is not reachable from a client** — only
   `IWSLCVirtualMachineFactory::CreateVirtualMachine` produces one, and the SYSTEM service owns the
-  factory. **Confirmed by the run above**, so the control-plane row of D13's table is void
-  permanently, not pending.
+  factory. **Confirmed by the run above**, so the control-plane row of D13's table has
+  no route in the shipped IDL — it would take Microsoft exposing the VM object, not work on our
+  side.
 
 The other four rows (enumeration, stats, reattach, pty) were always correct in *what* they need
 and sound in *where* it lives. Note that stats has since been served another way — the facade's
@@ -1825,8 +1851,8 @@ built from a staged copy (the files were not yet on `origin/dev`).
 **§5's gateway question is answered: `172.30.16.1`.** No wslc API surfaces this — the facade
 derives it from the WSL vEthernet adapter — and the whole control plane depends on it. It is a
 real, private, non-loopback address, which is what the gateway-TCP transport needs. What remains
-for M1 (b) is only whether a `Bridged` container can *reach* the host there under the default
-firewall.
+for M1 (b) was only whether a `Bridged` container could *reach* the host there under the default
+firewall — and it can (below).
 
 **The error-translation design is validated by an unhappy path.** A failed `proc.exec` came back
 as `kind=not_running` even though the COM message was the useless *"The text associated with this
@@ -1901,46 +1927,101 @@ privileges. Probing for the *binary* is not enough — BusyBox has one, it just 
 refusal is deliberate: the alternative is running the agent as **root** in the one place the
 sandbox's user separation is enforced, which is a silent privilege escalation, not a degradation.
 
-**Still not exercised:** the naros-agent image itself (it is on GHCR and likely private; the
-facade supports auth via `Session.Authenticate` but the spike needs a `--registry-token` flag),
-`proc.signal`, `proc.stdin`, and anything tty (`unsupported` by design).
+#### The real naros-agent image works, and needs no auth
 
-#### 9P is 164x slower than the container's own filesystem — D8 needs a decision
+`ghcr.io/abkslm/naros-agent:26.07` pulls **publicly** (76 s, no credentials) and resolves on
+amd64, so the `--registry-token` plumbing is not needed and `Session.Authenticate` stays untested.
+On that image:
 
-The §15 risk that had no numbers now has them. Same container, same tree, the only variable being
-which side of the mount it sits on:
+- **`naros-init` runs as PID 1** and the container stays up. The image carries no default CMD —
+  wslc answers `no command specified` without one — which is exactly why both engines name init
+  explicitly (`WslcContainerEngine` passes `initArgv: ["/usr/sbin/naros-init"]` and sets
+  `NAROS_BRIDGE=1`).
+- **The `setpriv` uid drop WORKS**: `id -u; id -g` inside the container returned **501/501**. The
+  §3.2 fallback for wslc's missing `ProcessSettings.UserId` is confirmed on the supported image.
+- **The control plane is reachable from naros** using `node` as the client — which is the real one,
+  since `control-bridge.js` is node. The host saw `PING` and the guest read the response back.
 
-| Tree | `find . -type f \| wc -l` (29,836 files), median of 5 |
-| --- | --- |
-| `/work` — NTFS via the `ContainerVolume` mount | **38,789 ms** (min 38,650 / max 39,422) |
-| `/tmp/ext4` — a copy on the container's own disk | **236 ms** (min 224 / max 257) |
-| ratio | **164x** |
+**One divergence from the macOS engine, not yet closed:** `ContainerEngine` *probes* for
+`/usr/sbin/naros-init` and falls back to `sleep infinity` plus a supervised `node control-bridge.js`
+for non-narOS images (legacy v7, custom). `WslcContainerEngine` hardcodes the naros path, so a
+custom image without it fails to start. Deferred, not excluded (§9.4a): it needs the same
+`/bin/sh -c "if [ -x … ]"` shape, and nothing before custom-image support depends on it.
 
-Per operation that is ~1.3 ms per file across the mount versus ~0.008 ms locally. Copying the tree
-in (`cp -a /work /tmp/ext4`) took 106 s.
+**Still not exercised:** `proc.signal`, `proc.stdin`, and anything tty (`unsupported` for now).
 
-**Read the absolute seconds carefully.** `find -type f` walks *everything*, and titan's checkout
-includes `.build`, so 29,836 files is roughly 15x what `git status` actually stats on this repo
-(1,945 tracked). Extrapolating the per-op cost, `git status` on the mount lands around 2–3 s
-versus ~20 ms locally — a visible pause on every status rather than a 40-second one. The **ratio**
-is the robust finding; the absolute number depends entirely on what is being walked.
+#### M1 (b) ANSWERED: the guest reaches the host at the gateway — M2 is unblocked
 
-Either way this is bad enough to matter, and §15 says explicitly: *surface it to the user for a
-decision, do not silently move repos into ext4*. So, not relitigating D8 here — recording what it
-now costs, and the options:
+```
+==> §5 control plane: can the guest reach the host at the gateway?
+    host listening on 172.30.16.1:52668 (interface-scoped, not 0.0.0.0)
+    guest: printf 'GET / HTTP/1.0\r\n\r\n' | nc -w 5 172.30.16.1 52668
+    REACHABLE — the guest completed a TCP round trip to the host.
+    host saw: GET / HTTP/1.0
+```
 
-- **Keep D8 as written.** Repos stay on NTFS; every per-file operation an agent runs pays ~100x.
-  `npm install`, which writes tens of thousands of small files, is the worst case and would be far
-  worse than a traversal.
-- **Make §15's "hot caches on a `ContainerNamedVolume`" mandatory rather than a mitigation.**
-  `node_modules`, build output and `.git` are the hot spots; moving them off the mount recovers
-  most of the cost while the working tree stays on NTFS per D8.
-- **Move the whole control clone inside the session's ext4**, with the host reaching it over
-  `\\wsl$\...` for the occasional native git operation. This inverts D8's premise — host git on
-  NTFS becomes the slow side instead — so it is a real decision, not a tweak.
-- **Re-measure before committing.** `find` is a metadata-heavy proxy; the honest next step is
-  `git status` and `npm install` on a naros-agent container against a repo *without* `.build` in
-  it, which is what an agent session actually looks like.
+The listener was bound to the WSL-facing address **only**, never `0.0.0.0` — the posture §5
+requires — and a container opened a TCP connection to it and got a response back, under the
+machine's **default** firewall policy with no rule added. That is the whole premise of §5's
+primary transport, and every agent session rides it: MCP approvals, the git/gh interceptor
+endpoints, nash's shell reports.
+
+Consequences:
+
+- **§5's gateway-TCP transport is validated end to end**, so the ordering restored in §13.1's
+  retraction is not merely the fallback — it is a working design.
+- **The AF_HYPERV path is not needed.** Which is fortunate, because §13.2 found no client route to
+  the VM GUID it would require. Had this test failed, the port would have needed a VMID from
+  outside wslc entirely (HCS enumeration) before an agent could run at all.
+- **§5 step 5's firewall remediation stays as onboarding insurance**, not a prerequisite. One
+  machine passing is not every machine passing — enterprise policy is exactly the variance §5
+  flags — so the connectivity self-test and its `New-NetFirewallRule` remedy still earn their
+  place, now with a known-good baseline to compare against.
+
+What is still untested above the transport: an actual HTTP round trip through
+`control-bridge.js` to `MCPApprovalServer` with a bearer token, which is M2's own gate rather than
+M1's.
+
+#### 9P costs ~20x, not ~170x — D8 survives, with a caveat on writes
+
+**The first pass on this overstated the problem by an order of magnitude, and the corrected numbers
+are below.** It measured `find . -type f` on an alpine container, giving 164x and then 177x on a
+re-run, and reported that as the 9P cost. Two things were wrong with it: `find` walks *everything*
+(titan's checkout includes `.build`, so 29,836 files against the 1,945 `git status` actually stats)
+and it has no index, so it pays a per-file lstat that git avoids. The stated caveat — "the ratio is
+the robust finding" — was itself wrong: the *ratio* was the inflated part.
+
+Re-measured on the real **naros-agent** image with real commands, median of 5:
+
+| Operation | `/work` (NTFS via `ContainerVolume`) | `/tmp/ext4` (container-local) | ratio |
+| --- | --- | --- | --- |
+| `git status --porcelain` | **1,510 ms** (1,471–1,563) | **65 ms** | **23x** |
+| write 2,000 small files (the `npm install` shape) | **3,864 ms** | **253 ms** | **15x** |
+
+So the honest figure is **~15–23x, and ~1.5 s per `git status`** — a visible pause on every
+operation rather than the 40-second stall the proxy implied. Writes cost ~1.9 ms per file across
+the mount, which extrapolates to roughly a minute for a 30,000-file `npm install` against ~4 s
+locally. Copying the tree in (`cp -a /work /tmp/ext4`) took 153 s, consistent with that.
+
+**D8 stands.** §15 says surface this rather than silently relocating repos, so it is recorded, not
+acted on — but the reading has changed from "possibly untenable" to "workable with the mitigation
+§15 already anticipated":
+
+- **`node_modules`, build output and other write-hot directories belong on a
+  `ContainerNamedVolume`.** That is where the 15x write cost concentrates and where it hurts most;
+  moving them off the mount is the single highest-value change and does not disturb D8.
+- **The working tree stays on NTFS.** `git status` at 1.5 s is a pause, not a blocker, and keeping
+  it host-visible is what lets `GitRunner`/`WorktreeManager` work unchanged — which is D8's whole
+  point. `.git` cannot move for the same reason.
+- **Moving the clone into the session's ext4** (host access over `\\wsl$`) stays available if
+  dogfooding shows 1.5 s is intolerable, but it inverts D8's premise and is no longer indicated by
+  the numbers.
+- **Still unmeasured:** a real `npm install`, and a repo substantially larger than this one. The
+  write benchmark is a proxy, if a much closer one than `find` was.
+
+The lesson worth keeping: a proxy metric chosen for portability (`find`, so it ran on any image)
+produced a number that would have driven a wrong decision about a locked one. The re-measure on the
+actual image was the right call.
 
 No wslc knob exists to soften this: `ContainerVolume` carries only `(windowsPath, containerPath,
 readOnly)` — no cache mode, no metadata option.
@@ -2193,9 +2274,9 @@ rather than porting the libtailscale fd plumbing.
 | **wslc preview churn** (API breaks before GA) | All wslc calls isolated in brokerd behind our own RPC; NuGet version-pinned per release; broker `capabilities` hello lets hostd degrade; M1 files gaps early while Microsoft is taking preview feedback. |
 | **Internal COM ABI breaks** (D13 — `wslc.idl` states outright that breaking changes are fine, since Microsoft ships both ends together and we are not both ends) | The blast radius is one class: `WslcFacade`, behind `IWslc`. The broker probes the internal interface at bind time and reports the result in its `capabilities` hello, so a break costs reattach, stats and the Terminal panel — not the sandbox. WSL version pinned per release alongside the NuGet, and `WslcApiDump` hashes the pinned `wslc.idl`/`WSLCCompat.idl` so drift is caught by a spike run rather than a user. |
 | **Swift-Windows toolchain gaps** (corelibs Foundation holes, DLL export quirks, NIO/GRDB linkage, `FileHandle.bytes`-class issues) | M0 front-loads discovery; the Linux build's known-gap map is the checklist; CMake fallback documented for the DLL; a `WindowsFoundationCompat.swift` for point fixes. |
-| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) — **MEASURED, and it is the risk that landed: 164x** | Numbers in §13.3: a 29,836-file traversal takes **38.8 s** on the mount vs **236 ms** on the container's own disk, ~1.3 ms vs ~0.008 ms per file. No wslc knob exists to soften it (`ContainerVolume` has no cache or metadata option). §15's "hot caches on a `ContainerNamedVolume`" is therefore promoted from mitigation to requirement, and whether the working tree itself stays on NTFS is now a **D8 decision for the user** — surfaced, not silently changed. Re-measure with `git status`/`npm install` on a naros container before committing; `find` is a metadata-heavy proxy. |
+| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) — **MEASURED on naros: ~15–23x, D8 survives** | §13.3: `git status` **1,510 ms** on the mount vs **65 ms** local (23x); writing 2,000 small files **3,864 ms** vs **253 ms** (15x). An earlier `find`-based proxy said 164–177x and was inflated ~10x — see §13.3 for why. No wslc knob softens it (`ContainerVolume` has no cache or metadata option), so the mitigation is placement: **write-hot dirs (`node_modules`, build output) on a `ContainerNamedVolume`**, working tree stays on NTFS per D8 since `.git` must remain host-visible for `GitRunner`. Still unmeasured: a real `npm install`, and a much larger repo. |
 | **hvsocket-in-container reachability unknown** | Gateway-TCP is primary precisely because it's provable in M1; hvsocket is upside, not a dependency. |
-| **Firewall / networking-mode variance** (NAT vs mirrored, DNS tunneling, enterprise policy) | Broker auto-detects and reports the reachable host address; interface-scoped bind; onboarding connectivity self-test through `probeControlPlane` with actionable remediation. |
+| **Firewall / networking-mode variance** (DNS tunneling, enterprise policy) | **Baseline measured (§13.3): reachable on a default-policy Windows 11 box with no rule added**, via an interface-scoped bind to the WSL gateway. That is one machine, not every machine — enterprise policy remains the variance — so the onboarding connectivity self-test through `probeControlPlane` and its `New-NetFirewallRule` remedy stay, now with a known-good baseline to compare against. Note `ContainerNetworkingMode` is `None \| Bridged`, so the NAT/mirrored matrix this row once assumed does not exist. |
 | **Published docs disagreeing with the shipped package** (Microsoft Learn's C# sample uses `MemoryMB`, `CmdLine`, `DeleteContainerFlags`; none exist in 2.9.3) | Read the metadata, never the docs: `windows/spikes/WslcApiDump` dumps the real surface and checks every member the facade calls. Run it after any package bump — that is now its whole job. §1.5 records the measured model, not the documented one. |
 | **DLL↔C# JSON drift** | Golden fixtures in `fixtures/protocol-abi/` run from both languages on every CI run; DTOs reviewed against `WireMessages.swift` on protocol version bumps. |
 | **App Installer UX limits** (no delta updates, prompt fatigue) | In-app update check reads the same feed; keep MSIX payload lean (Swift runtime + MinGit are the big items); winget post-beta. |

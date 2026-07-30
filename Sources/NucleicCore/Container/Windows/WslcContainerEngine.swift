@@ -398,12 +398,14 @@ public actor WslcContainerEngine: SandboxEngine {
             // `.unavailable` says. `session_exists` additionally implies a manual
             // `wsl --shutdown` when D13 Tier 1 could not clear it — the message carries that.
             case "wslc_unavailable", "session_exists": throw ContainerError.unavailable(message)
-            // `unsupported` is a PERMANENT capability gap (no pty, an unmappable signal, an image
-            // whose setpriv cannot drop privileges), so retrying cannot help — but `ContainerError`
-            // has no case that says so, and `.startFailed` reads as transient. Mapped here for
-            // now with the reason preserved in the message; a dedicated `.unsupported` case is the
-            // right fix and needs the Darwin definition plus its LinuxSupport mirror to move
-            // together, so it is not being slipped in from the Windows side. See §13.3.
+            // `unsupported` means this broker build cannot serve the call as asked — no pty, a
+            // signal outside wslc's six, an image whose setpriv cannot drop uid. Not "impossible":
+            // each has a route that is deprioritized until unavoidable. What matters here is only
+            // that RETRYING will not help, so the caller should surface it instead of backing off.
+            // `ContainerError` has no case carrying that distinction and `.startFailed` reads as
+            // transient; mapped here with the reason preserved in the message. A dedicated
+            // `.unsupported` case is the right fix and needs the Darwin definition plus its
+            // LinuxSupport mirror to move together, so it is not slipped in from the Windows side.
             case "unsupported": throw ContainerError.startFailed(message)
             case "already_exists", "start_failed": throw ContainerError.startFailed(message)
             default:
