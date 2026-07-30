@@ -1596,6 +1596,20 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Record why the Intelligence router picked this session's current model/effort (or
+    /// clear it when the user switches to a manual pick). Transparency only — the routed
+    /// fields never influence a run — so like `setKeywords` it doesn't bump `updatedAt`.
+    public func setRoutingNote(_ note: RoutingNote?) async {
+        guard session.routedPurpose != note?.purpose.rawValue
+            || session.routedLevel != note?.level.rawValue
+            || session.routedReason != note?.reason
+        else { return }
+        session.routedPurpose = note?.purpose.rawValue
+        session.routedLevel = note?.level.rawValue
+        session.routedReason = note?.reason
+        try? await metadataStore?.saveSession(session)
+    }
+
     /// Cache a generated summary on the session (persisted so it survives reopen).
     public func setSummary(_ summary: String) async {
         session.summary = summary

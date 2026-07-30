@@ -2395,6 +2395,10 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
     @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
+    @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
+    @AppStorage(ModelCatalog.defaultIntelligenceLevelKey) private var defaultIntelligenceLevel =
+        IntelligenceLevel.fallback.rawValue
+    @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var intelligencePinnedProvider = ""
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
     @AppStorage(ExternalAgentIntegration.mcp.defaultsKey)
@@ -2436,6 +2440,32 @@ private struct AgentsSettingsTab: View {
 
     var body: some View {
         Form {
+            Section("Intelligence") {
+                Toggle("Intelligence slider", isOn: $intelligenceSliderEnabled)
+                Text(
+                    "Replaces the Model and Effort menus with a single slider: each prompt is "
+                        + "classified by what it's for (planning, backend, frontend, a quick "
+                        + "fix, …) and routed to the model and effort that fit — never an "
+                        + "overpowered model for a simple task. Turn off to pick model and "
+                        + "effort manually.")
+                    .settingsCaption()
+                if intelligenceSliderEnabled {
+                    Picker("Default level", selection: $defaultIntelligenceLevel) {
+                        ForEach(IntelligenceLevel.allCases) { level in
+                            Text(level.displayName).tag(level.rawValue)
+                        }
+                    }
+                    Picker("Providers", selection: $intelligencePinnedProvider) {
+                        Text("Any connected").tag("")
+                        Text("Claude only").tag(BackendID.claudeCode.rawValue)
+                        Text("OpenAI only").tag(BackendID.codex.rawValue)
+                    }
+                    .help("Restrict routing to one provider's models — e.g. to keep every "
+                        + "chat on the subscription you prefer. \"Any connected\" picks the "
+                        + "best lane across every provider you're signed in to.")
+                }
+            }
+
             Section("New chats") {
                 Picker("Default model", selection: $defaultModel) {
                     ForEach(ModelCatalog.models, id: \.self) { sku in
@@ -2449,6 +2479,13 @@ private struct AgentsSettingsTab: View {
                         ModelCatalog.efforts(for: defaultModel, codexPro: store.isCodexPro),
                         id: \.self
                     ) { Text(ModelCatalog.effortDisplayName($0)).tag($0) }
+                }
+                if intelligenceSliderEnabled {
+                    // The manual defaults stay visible (grayed) while routing is on: they
+                    // remain the router's last-resort fallback and the manual-mode seed.
+                    Text("With the Intelligence slider on, the default model and effort are "
+                        + "used only when routing can't resolve (e.g. no provider connected).")
+                        .settingsCaption()
                 }
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
             }

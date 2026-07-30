@@ -38,6 +38,20 @@ private struct ReasonCheckVerdict {
     @Guide(description: "Why, in 12 words or fewer, grounded ONLY in the command and reason given")
     let rationale: String
 }
+
+/// The model's purpose verdict for a draft prompt (the Intelligence slider's routing key) —
+/// guided generation so the label is one of the router's fixed set, never free-form text.
+@available(macOS 26, *)
+@Generable
+private struct PurposeVerdictGen {
+    @Guide(description:
+        "Exactly one of: PLANNING, BACKEND, FRONTEND, QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING")
+    let label: String
+    @Guide(description: "Exactly one of: HIGH, MEDIUM, LOW — how sure you are of the label")
+    let confidence: String
+    @Guide(description: "Why, in 8 words or fewer")
+    let reason: String
+}
 #endif
 
 /// Which model backs the soft-AI features. Persisted in UserDefaults; read live by
@@ -260,6 +274,55 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         }
         // Off / unavailable / ambiguous — fall back to the shape-based heuristic.
         return HeuristicTurnClassifier.classify(lastReply)
+    }
+
+    func classifyPromptPurpose(prompt: String) async -> PurposeVerdict {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .general }
+        let heuristic = HeuristicPurposeClassifier.classify(trimmed)
+        // An unambiguous keyword verdict skips the model entirely — the fast path for
+        // "fix typo in README"-shaped prompts (mirrored by the delegated provider).
+        if heuristic.confidence == .high { return heuristic }
+        #if canImport(FoundationModels)
+        if #available(macOS 26, *) {
+            // The framing signals live in how the user words the ask, which fronts the
+            // prompt — show the model just the head (mirrors `classifyTurn`'s tail
+            // discipline, and keeps the prompt small for the on-device model).
+            let head = String(trimmed.prefix(600))
+            // Same classifier-NOT-assistant framing as `classifyTurn` (see the measurement
+            // note there) — this is the twin of `IntelligenceDelegate.classifyPromptPurpose`;
+            // when you tune the labels here, tune them there.
+            let instructions = """
+                You are a text classifier, NOT an assistant. You are shown the START of a \
+                request a user is about to send to a coding agent. Your ONLY job is to label \
+                what the request is FOR. Never answer the request, never begin the work.
+
+                Labels:
+                PLANNING — architecture, design docs, migration strategy, multi-step planning
+                BACKEND — implementing server/API/data/algorithm/system code
+                FRONTEND — implementing UI, views, styling, components, layout, animation
+                QUICKFIX — a typo, one-liner, config tweak, or small contained bugfix
+                REFACTOR — restructuring code without changing behavior
+                DEBUGGING — diagnosing a failure, crash, stack trace, or regression
+                REVIEW — reviewing, explaining, or answering questions about existing code
+                WRITING — docs, commit messages, summaries, or other prose
+
+                Pick the label for what the request is FOR. Confidence is HIGH only when one \
+                label clearly fits; use LOW when the request is vague or mixes several kinds.
+                """
+            if let gen = await generatePurpose(instructions: instructions, prompt: head),
+                let purpose = PromptPurpose.fromClassifierToken(gen.label) {
+                let confidence = PurposeVerdict.Confidence(rawValue: gen.confidence.lowercased()) ?? .low
+                let verdict = PurposeVerdict(
+                    purpose: purpose, confidence: confidence, source: .afm, reason: gen.reason)
+                // Accept a confident model answer outright; a LOW answer only corroborates —
+                // it must agree with the heuristic to beat it (the layering contract
+                // `PromptPurposeService` escalates on).
+                if confidence > .low || purpose == heuristic.purpose { return verdict }
+            }
+        }
+        #endif
+        return heuristic
     }
 
     func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem] {
@@ -606,6 +669,37 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                     try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
                                                     instructions: instructions)
                         .respond(to: prompt, generating: TriageRanking.self).content
+                }
+            }
+            return nil
+        case .energyAware, .off:
+            return nil
+        }
+    }
+
+    /// Classifies a draft prompt's purpose via guided generation, so the reply is a validated
+    /// `PurposeVerdictGen` (fixed label + confidence tokens) rather than free text. Coalesced
+    /// under one key: the composer re-classifies as the user types, and only the newest draft
+    /// matters. Returns nil if off / unavailable / superseded / on error.
+    @available(macOS 26, *)
+    private func generatePurpose(instructions: String, prompt: String) async -> PurposeVerdictGen? {
+        switch IntelligenceChoice.current.resolved {
+        case .onDevice:
+            let model = SystemLanguageModel.default
+            guard model.isAvailable else { return nil }
+            return await runQueued(.shared, priority: .interactive, coalesceKey: "prompt-purpose",
+                                   label: "Prompt purpose", prompt: prompt) {
+                try? await LanguageModelSession(model: model, instructions: instructions)
+                    .respond(to: prompt, generating: PurposeVerdictGen.self).content
+            }
+        case .privateCloudCompute:
+            if #available(macOS 27, *) {
+                guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
+                return await runQueued(.sharedCloud, priority: .interactive, coalesceKey: "prompt-purpose",
+                                       label: "Prompt purpose", prompt: prompt) {
+                    try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
+                                                    instructions: instructions)
+                        .respond(to: prompt, generating: PurposeVerdictGen.self).content
                 }
             }
             return nil

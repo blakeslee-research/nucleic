@@ -145,6 +145,7 @@ public enum AppleSiliconChip {
 /// - `summarizeToolFamily`:     action lines, `context` = family verb → merged line(s)
 /// - `updateTrunkSummary`:      [previous summary, latest digest] → updated summary line
 /// - `auditHostExecReason`:     [command, reason] → "VERDICT|rationale"
+/// - `classifyPromptPurpose`:   [prompt head] → "LABEL|CONFIDENCE|reason"
 public enum IntelligenceDelegate {
     /// One renderable generation: the system instructions plus the user prompt.
     public struct Job: Sendable, Equatable {
@@ -225,6 +226,49 @@ public enum IntelligenceDelegate {
                     Title: Explore Repository Contents
                     Request: "\(input(0))"
                     Title:
+                    """)
+        case .classifyPromptPurpose:
+            return Job(
+                // Twin of AppleIntelligence.classifyPromptPurpose — when you tune the
+                // labels or few-shots there, tune them here (and vice versa).
+                instructions: """
+                    You are a text classifier, NOT an assistant. You are shown the START of a \
+                    request a user is about to send to a coding agent. Your ONLY job is to label \
+                    what the request is FOR. Never answer the request, never begin the work.
+
+                    Labels:
+                    PLANNING — architecture, design docs, migration strategy, multi-step planning
+                    BACKEND — implementing server/API/data/algorithm/system code
+                    FRONTEND — implementing UI, views, styling, components, layout, animation
+                    QUICKFIX — a typo, one-liner, config tweak, or small contained bugfix
+                    REFACTOR — restructuring code without changing behavior
+                    DEBUGGING — diagnosing a failure, crash, stack trace, or regression
+                    REVIEW — reviewing, explaining, or answering questions about existing code
+                    WRITING — docs, commit messages, summaries, or other prose
+
+                    Reply with exactly one line: LABEL|CONFIDENCE|reason
+                    CONFIDENCE is HIGH, MEDIUM, or LOW — how sure you are of the label. \
+                    The reason is 8 words or fewer.
+                    """,
+                prompt: """
+                    Request: "plan the auth migration to OAuth"
+                    Answer: PLANNING|HIGH|migration strategy request
+                    Request: "add a rate-limited /export endpoint to the API"
+                    Answer: BACKEND|HIGH|new API endpoint
+                    Request: "make the toolbar a bit nicer"
+                    Answer: FRONTEND|HIGH|UI styling request
+                    Request: "fix typo in README"
+                    Answer: QUICKFIX|HIGH|one-word fix
+                    Request: "extract the parsing logic into its own module"
+                    Answer: REFACTOR|HIGH|restructure, behavior unchanged
+                    Request: "app crashes on launch: Fatal error: Index out of range at ContentView.swift:42"
+                    Answer: DEBUGGING|HIGH|crash with stack trace
+                    Request: "what does the SessionController actually do?"
+                    Answer: REVIEW|HIGH|explanation question
+                    Request: "write release notes for v2.3"
+                    Answer: WRITING|HIGH|prose deliverable
+                    Request: "\(input(0))"
+                    Answer:
                     """)
         case .summarizeSession:
             return Job(

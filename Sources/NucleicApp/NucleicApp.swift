@@ -205,10 +205,9 @@ struct NucleicApp: App {
     /// it so Settings and new chats stay in step. (Status-driven failover still layers on top later.)
     @MainActor
     private func reconcileDefaultModel() async {
-        let connected = Set(
-            await ProviderAvailability.probeAll()
-                .filter(\.isConnected)
-                .map(\.backend))
+        // Probe through the store so the composer's Intelligence router shares the result.
+        await store.refreshConnectedProviders()
+        let connected = store.connectedProviders
         let resolved = ModelCatalog.resolvedDefault(
             connected: connected, codexPro: store.isCodexPro)
         guard resolved.model != store.defaultModel || resolved.effort != store.defaultEffort

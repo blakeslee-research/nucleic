@@ -380,6 +380,14 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // Both reads are "this session, newest first", and so is the per-session trim.
             try db.execute(sql: "CREATE INDEX idx_nash_event_session ON nash_event(session_id, id);")
         }
+        migrator.registerMigration("v36-intelligence-routing") { db in
+            // Intelligence-routing provenance (see `Session.routedPurpose`): which classified
+            // purpose + slider level produced the session's model/effort, and the router's
+            // one-line rationale. Transparency only — never read back into a run.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN routed_purpose TEXT;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN routed_level INTEGER;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN routed_reason TEXT;")
+        }
         return migrator
     }
 
@@ -721,6 +729,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var root_spawned_by_session_id: String?
     var model: String?
     var effort: String?
+    var routed_purpose: String?
+    var routed_level: Int?
+    var routed_reason: String?
     var last_seq: Int64
     var revert_epoch: Int64
     var transcript_path: String
@@ -769,6 +780,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         root_spawned_by_session_id = s.rootSpawnedBySessionID?.rawValue
         model = s.model
         effort = s.effort
+        routed_purpose = s.routedPurpose
+        routed_level = s.routedLevel
+        routed_reason = s.routedReason
         last_seq = Int64(s.lastSeq)
         revert_epoch = Int64(s.revertEpoch)
         transcript_path = s.transcriptPath
@@ -822,6 +836,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             rootSpawnedBySessionID: root_spawned_by_session_id.map { SessionID(rawValue: $0) },
             model: model,
             effort: effort,
+            routedPurpose: routed_purpose,
+            routedLevel: routed_level,
+            routedReason: routed_reason,
             lastSeq: UInt64(max(0, last_seq)),
             revertEpoch: UInt64(max(0, revert_epoch)),
             transcriptPath: transcript_path,

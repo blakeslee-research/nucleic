@@ -87,6 +87,16 @@ struct SessionDetailView: View {
     /// Override: under "Only on home view", still surface the pill here when this chat's model's
     /// provider has an active incident (see `showsStatusIndicator`).
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
+    /// Intelligence routing (the slider): on by default; the Settings toggle restores the
+    /// manual Model + Effort menus. A chat only routes if it *started* routed
+    /// (`session.routedPurpose != nil`) — see `intelligenceRoutingActive`.
+    @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
+    /// The slider's level for the next turn. Seeded from the session's recorded routed
+    /// level when the chat opens; changing it re-routes the next turn immediately.
+    @State private var intelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
+    /// Classifies the in-flight draft's purpose (debounced) so the next turn's routing is
+    /// resolved by send time. Created on appear.
+    @State private var purposeService: PromptPurposeService?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -389,6 +399,15 @@ struct SessionDetailView: View {
 
     private var modelMenu: some View {
         Menu {
+            // The way back to routed mode for a chat that left it (or never started in it) —
+            // restores by routing the next turn now, which re-records the provenance flag.
+            if intelligenceSliderEnabled, backendSupportsRouting, !isOrchestra,
+                store.openHostID == nil, session?.routedPurpose == nil {
+                Button("Use Intelligence Slider", systemImage: OrchestraStyle.symbol) {
+                    Task { await applyRoutedSelection(purposeService?.verdict) }
+                }
+                Divider()
+            }
             // A session's backend is fixed at creation, so only offer same-backend models.
             ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button { Task { await store.setOpenSessionModel(sku) } } label: {
@@ -502,6 +521,93 @@ struct SessionDetailView: View {
         } icon: {
             Image(systemName: isOrchestra ? "checkmark" : OrchestraStyle.symbol)
         }
+    }
+
+    // MARK: - Intelligence routing (in-session)
+
+    /// Whether this chat's backend can be routed at all: the matrix only covers the Claude
+    /// and Codex lanes — the ACP wrappers' "reasoning" is cosmetic, so they keep menus.
+    private var backendSupportsRouting: Bool {
+        guard let backend = session?.backend else { return false }
+        return !ModelCatalog.autoReasoningBackends.contains(backend)
+    }
+
+    /// Whether the next turn's model/effort route through the Intelligence slider: the
+    /// feature is on, this chat *started* routed (or was restored to routing — the recorded
+    /// provenance doubles as the per-chat flag), the backend is routable, the chat is local
+    /// (the note doesn't ride the wire), and the Orchestra latch isn't on (its effort is
+    /// fixed; the model menu is the only sensible control there).
+    private var intelligenceRoutingActive: Bool {
+        intelligenceSliderEnabled && backendSupportsRouting && !isOrchestra
+            && store.openHostID == nil && session?.routedPurpose != nil
+    }
+
+    /// Backends whose provider currently reports an unresolved incident (demoted, never
+    /// dropped, by the router).
+    private var degradedProviders: Set<BackendID> {
+        var degraded = Set<BackendID>()
+        for feed in store.statusFeeds where feed.hasActiveIncident {
+            switch feed.provider {
+            case .claude: degraded.insert(.claudeCode)
+            case .openai: degraded.insert(.codex)
+            case .xai: degraded.insert(.grok)
+            }
+        }
+        return degraded
+    }
+
+    /// Route the next turn at the current level from `verdict` (or the conservative general
+    /// row), *within this chat's fixed backend*, and apply it through the same setters the
+    /// manual menus use — so downstream (controller latch rules included) is identical.
+    private func applyRoutedSelection(_ verdict: PurposeVerdict?) async {
+        guard let session, backendSupportsRouting else { return }
+        let resolution = IntelligenceRouter.route(
+            purpose: verdict?.purpose ?? .general,
+            level: intelligenceLevel,
+            connected: store.connectedProviders,
+            backendLock: session.backend,
+            degraded: degradedProviders,
+            codexPro: store.isCodexPro,
+            fallback: (effectiveModel, effectiveEffort))
+        if resolution.model != session.model { await store.setOpenSessionModel(resolution.model) }
+        if resolution.effort != session.effort { await store.setOpenSessionEffort(resolution.effort) }
+        await store.setOpenSessionRoutingNote(RoutingNote(resolution))
+    }
+
+    /// The chip beside the in-session slider: what the next turn runs ("→ Opus 5 · medium"),
+    /// why in the tooltip, and — via its menu — the manual escape hatch (same-backend models
+    /// only; the backend is fixed at creation). A manual pick clears the routing note, which
+    /// swaps this row back to the classic menus.
+    private var routedChip: some View {
+        Menu {
+            ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
+                Button {
+                    Task {
+                        await store.setOpenSessionRoutingNote(nil)
+                        await store.setOpenSessionModel(sku)
+                    }
+                } label: {
+                    choiceLabel(ModelCatalog.displayName(sku),
+                                badge: ModelCatalog.contextBadge(for: sku),
+                                isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "sparkle").font(.caption2).foregroundStyle(.secondary)
+                Text("\(ModelCatalog.displayName(effectiveModel)) · \(ModelCatalog.effortDisplayName(effectiveEffort))")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .fixedSize()
+        .help((session?.routedReason.map { "\($0). " } ?? "")
+            + "Routed for the next turn — pick a model here to choose manually for this chat.")
     }
 
     private var autoToggle: some View {
@@ -1492,8 +1598,18 @@ struct SessionDetailView: View {
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
-                modelMenu
-                effortMenu
+                if intelligenceRoutingActive {
+                    IntelligenceSlider(level: $intelligenceLevel, enabled: !isArchived)
+                        .onChange(of: intelligenceLevel) { _, _ in
+                            // A level change re-routes the next turn right away, so the chip
+                            // (and the session's recorded model/effort) never lie.
+                            Task { await applyRoutedSelection(purposeService?.verdict) }
+                        }
+                    routedChip
+                } else {
+                    modelMenu
+                    effortMenu
+                }
                 // The stash box, in the send button's column so the ⬇︎ above drops straight
                 // into it. It takes the place of this row's trailing inset rather than adding
                 // height beside the text field. Archived chats disable the whole row, the box
@@ -1513,6 +1629,21 @@ struct SessionDetailView: View {
                 if store.openHostID == nil, isControlProject, session?.auto == false {
                     await store.setOpenSessionAuto(true)
                 }
+                // Seed the slider from the chat's recorded routed level (falling back to the
+                // app default), and stand up the purpose classifier for per-turn re-routes.
+                intelligenceLevel = session?.routedLevel.flatMap(IntelligenceLevel.init(rawValue:))
+                    ?? ModelCatalog.storedDefaultIntelligenceLevel
+                if purposeService == nil {
+                    purposeService = PromptPurposeService(intelligence: store.intelligence)
+                }
+            }
+            // Classify-as-you-type for the next turn (debounced via the id-keyed task —
+            // see NewChatComposer's twin).
+            .task(id: PromptPurposeService.normalizedHash(draft)) {
+                guard intelligenceRoutingActive else { return }
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !Task.isCancelled else { return }
+                await purposeService?.draftChanged(draft)
             }
             .font(.callout)
             // The mode/model controls go inert (and dim) alongside the field in an
@@ -1678,6 +1809,13 @@ struct SessionDetailView: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+            // Routed chats re-pick model/effort for this turn from the message's purpose —
+            // resolved from the classify-as-you-type cache (a short grace wait at most),
+            // applied through the same setters the menus use, then the send proceeds.
+            if intelligenceRoutingActive, let service = purposeService {
+                let verdict = await service.resolveForSend(trimmed)
+                await applyRoutedSelection(verdict)
+            }
             await store.sendToOpenSession(text, attachments: pending)
         }
     }

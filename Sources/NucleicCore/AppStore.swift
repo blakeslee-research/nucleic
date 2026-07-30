@@ -774,6 +774,20 @@ public final class AppStore: ConflictArbiter {
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
+    /// Backends the user can actually run right now (installed + authenticated — see
+    /// `ProviderAvailability.isConnected`). Refreshed by `refreshConnectedProviders()` at
+    /// launch and when a composer appears; consumed by the Intelligence router so it never
+    /// offers a model on a provider the user lacks. Empty until the first probe completes —
+    /// the router treats that as "route to the stored default", which self-corrects within
+    /// seconds of launch.
+    public private(set) var connectedProviders: Set<BackendID> = []
+
+    /// Re-probe provider availability into `connectedProviders` (see above).
+    public func refreshConnectedProviders() async {
+        connectedProviders = Set(
+            await ProviderAvailability.probeAll().filter(\.isConnected).map(\.backend))
+    }
+
     /// Idle window after which a *completed* chat is auto-archived, in seconds (set by
     /// the app from Settings). `nil` — the "Never" choice — disables the sweep. Left
     /// `nil` by default so a store that's never configured (tests, headless) doesn't
@@ -3471,6 +3485,7 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
+        routing: RoutingNote? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
         attachments: [PendingAttachment] = [], reveal: Bool = true,
         covalenceOriginDeviceID: String? = nil
@@ -3479,7 +3494,8 @@ public final class AppStore: ConflictArbiter {
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
-                model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                model: model, effort: effort, routing: routing,
+                useWorktree: useWorktree, auto: auto, autoShip: autoShip,
                 attachments: attachments, covalenceOriginDeviceID: covalenceOriginDeviceID)
             if reveal { openSessionID = id }
             return id
@@ -3498,13 +3514,15 @@ public final class AppStore: ConflictArbiter {
     /// in the sidebar and the main window can't render it.
     @discardableResult
     public func startEphemeralChat(
-        message: String, model: String? = nil, effort: String? = nil, auto: Bool? = nil
+        message: String, model: String? = nil, effort: String? = nil,
+        routing: RoutingNote? = nil, auto: Bool? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             return try await createSession(
                 in: ephemeralProject, title: RandomName.generate(), prompt: text,
-                model: model, effort: effort, useWorktree: false, auto: auto, autoShip: false,
+                model: model, effort: effort, routing: routing,
+                useWorktree: false, auto: auto, autoShip: false,
                 ephemeral: true)
         } catch {
             lastError = "New scratch chat failed: \(error)"
@@ -6958,7 +6976,8 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
-        model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
+        model: String? = nil, effort: String? = nil, routing: RoutingNote? = nil,
+        useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil
     ) async throws -> SessionID {
@@ -7058,6 +7077,9 @@ public final class AppStore: ConflictArbiter {
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
             model: resolvedModel, effort: effort ?? defaultEffort,
+            routedPurpose: routing?.purpose.rawValue,
+            routedLevel: routing?.level.rawValue,
+            routedReason: routing?.reason,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
             covalenceOriginDeviceID: covalenceOriginDeviceID,
@@ -7716,6 +7738,13 @@ public final class AppStore: ConflictArbiter {
         if await sendToOpenSessionOwner({ .setSessionEffort($0, effort) },
             onSent: { if var s = openSession { s.effort = effort; openSession = s } }) { return }
         await mutateOpenSession { await $0.setEffort(effort) }
+    }
+
+    /// Record (or clear) the Intelligence router's provenance for the open session's next
+    /// turn. Local-only by design: the note is transparency metadata that doesn't ride the
+    /// wire (additive constraint), so a peer Mac's mirrored chat keeps manual pickers.
+    public func setOpenSessionRoutingNote(_ note: RoutingNote?) async {
+        await mutateOpenSession { await $0.setRoutingNote(note) }
     }
 
     /// Toggle the selected backend's auto-approval mode for the open session's next turn.

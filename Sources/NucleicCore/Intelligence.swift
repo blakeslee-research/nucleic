@@ -77,6 +77,14 @@ public protocol IntelligenceProviding: Sendable {
     /// default (`.notChecked` — fail toward caution, never a spoofable "trusted"); the model-backed
     /// provider overrides it.
     func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit
+    /// Classifies what a draft prompt is *for* — planning vs backend vs frontend
+    /// implementation vs a quick fix, etc. — so the Intelligence slider's router can pick a
+    /// model + effort matched to the task instead of a one-size default. Called from the
+    /// composer as the user types (debounced), never awaited on the send path. Has a
+    /// heuristic default (`HeuristicPurposeClassifier` keyword/shape analysis); the
+    /// model-backed provider overrides it with guided generation over the same fixed label
+    /// set, escalating to a one-shot agent CLI call when the on-device model is unsure.
+    func classifyPromptPurpose(prompt: String) async -> PurposeVerdict
     /// Run one raw text generation on this provider's model — the primitive a mesh-delegated
     /// intelligence request executes through (docs/COVALENCE_RUNNER.md §5): the delegating host
     /// ships a pre-rendered `IntelligenceDelegate` template and this device just generates.
@@ -167,6 +175,12 @@ extension IntelligenceProviding {
     /// an extension default).
     public func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit {
         .notChecked
+    }
+
+    /// Default: the dependency-free keyword/shape verdict (see `summarizeTodos` for why
+    /// this is both a requirement and an extension default).
+    public func classifyPromptPurpose(prompt: String) async -> PurposeVerdict {
+        HeuristicPurposeClassifier.classify(prompt)
     }
 
     /// Default: no model to generate with — the delegated-intelligence executor answers with an

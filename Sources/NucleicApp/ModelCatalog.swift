@@ -31,10 +31,12 @@ enum ModelCatalog {
     ]
     /// Ordinary effort levels, ordered lowest → highest. A given model supports a *prefix* of
     /// these (see `efforts(for:codexPro:)`); the picker should only ever offer supported ones.
-    static let efforts: [String] = ["low", "medium", "high", "xhigh", "max"]
+    /// The capability rules themselves live in Core's `EffortLadder` (shared with the
+    /// Intelligence router and its tests); these wrappers keep the catalog the app-side face.
+    static let efforts: [String] = EffortLadder.efforts
     /// Codex's wire value for the Pro-only GPT-5.6 Sol mode. The product surface calls this
     /// reasoning level “Pro”; Codex names the underlying supported effort `ultra`.
-    static let proEffort = "ultra"
+    static let proEffort = EffortLadder.proEffort
 
     /// The single **"Auto"** reasoning mode used by the ACP wrapper agents (Grok/OpenCode/OpenClaw/
     /// Hermes/Cursor): the agent picks the thinking depth itself, so the only API-level choice is `auto` —
@@ -42,44 +44,20 @@ enum ModelCatalog {
     /// (`effortDisplayName`). The backend never passes a reasoning flag; the selection is cosmetic.
     /// (Orchestra is still offered below it in the menu — an orchestration mode, not a reasoning
     /// level.)
-    static let autoEfforts: [String] = ["auto"]
+    static let autoEfforts: [String] = EffortLadder.autoEfforts
 
     /// The backends whose agents expose only the single "Auto" reasoning (`autoEfforts`) — the ACP
     /// wrapper agents, which don't take a `reasoning_effort`-style flag.
-    static let autoReasoningBackends: Set<BackendID> = [
-        .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp,
-    ]
+    static let autoReasoningBackends: Set<BackendID> = EffortLadder.autoReasoningBackends
 
-    /// The effort levels `sku` actually supports for this account. The ACP wrapper agents expose
-    /// only their single "Auto" reasoning (`autoEfforts`); ordinary Codex models top out at
-    /// "xhigh"; a ChatGPT Pro account additionally gets Sol's `ultra` wire mode, displayed as
-    /// “Pro”. Claude models support the full ordinary range including "max".
+    /// The effort levels `sku` actually supports for this account (see `EffortLadder`).
     static func efforts(for sku: String, codexPro: Bool = false) -> [String] {
-        if let backend = BackendID.forModel(sku), autoReasoningBackends.contains(backend) {
-            return autoEfforts
-        }
-        if sku == "gpt-5.6-sol", codexPro {
-            return Array(efforts.prefix(4)) + [proEffort]
-        }
-        guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
-            return efforts
-        }
-        return Array(efforts[...idx])
+        EffortLadder.efforts(for: sku, codexPro: codexPro)
     }
 
-    /// Highest effort `sku` supports, or `nil` for the full range.
-    private static func effortCap(for sku: String) -> String? {
-        BackendID.forModel(sku) == .codex ? "xhigh" : nil
-    }
-
-    /// Clamp `effort` to what `sku` supports, so switching to a model with a lower cap can't
-    /// leave an unsupported level selected (e.g. "max" carried onto a Codex model → "xhigh").
-    /// Orchestra is an orchestration mode, not an API level — valid for every model (it
-    /// resolves to a supported effort, `xhigh`, on the host), so it's always preserved.
+    /// Clamp `effort` to what `sku` supports (see `EffortLadder.clampedEffort`).
     static func clampedEffort(_ effort: String, for sku: String, codexPro: Bool = false) -> String {
-        if isOrchestra(effort) { return effort }
-        let supported = efforts(for: sku, codexPro: codexPro)
-        return supported.contains(effort) ? effort : (supported.last ?? fallbackEffort)
+        EffortLadder.clampedEffort(effort, for: sku, codexPro: codexPro)
     }
 
     /// The reasoning control's noun in the composer: Codex and Grok call it "Reasoning" (both
@@ -222,7 +200,7 @@ enum ModelCatalog {
     }
 
     static let fallbackModel = "claude-opus-5"
-    static let fallbackEffort = "high"
+    static let fallbackEffort = EffortLadder.fallbackEffort
     static let fallbackSupervisorModel = "claude-fable-5"
     static let fallbackOrchestraWorkerModel = "claude-sonnet-5"
     /// How many Orchestra workers the supervisor may run at once by default. The fan-out
@@ -306,6 +284,15 @@ enum ModelCatalog {
     static let defaultOrchestraMaxWorkersKey = "nucleic.defaultOrchestraMaxConcurrentWorkers"
     static let defaultAutoKey = "nucleic.defaultAuto"
     static let defaultAutoShipKey = "nucleic.defaultAutoShip"
+    /// Whether the composers show the Intelligence slider (purpose-routed model/effort)
+    /// instead of the manual Model + Effort menus. On by default; the Settings toggle
+    /// restores manual selection.
+    static let intelligenceSliderEnabledKey = "nucleic.intelligenceSliderEnabled"
+    /// The Intelligence level new chats start on (raw `IntelligenceLevel` 1–5).
+    static let defaultIntelligenceLevelKey = "nucleic.defaultIntelligenceLevel"
+    /// Restrict Intelligence routing to a single provider (`BackendID` raw value; "" = any
+    /// connected provider). Only providers with routing-matrix presence are offered.
+    static let intelligencePinnedProviderKey = "nucleic.intelligencePinnedProvider"
 
     static var storedDefaultModel: String {
         UserDefaults.standard.string(forKey: defaultModelKey) ?? fallbackModel
@@ -323,6 +310,22 @@ enum ModelCatalog {
     /// `integer(forKey:)`) so an explicit `0` (Unlimited) is preserved rather than read as unset.
     static var storedDefaultOrchestraMaxWorkers: Int {
         UserDefaults.standard.object(forKey: defaultOrchestraMaxWorkersKey) as? Int ?? fallbackOrchestraMaxWorkers
+    }
+    /// On unless explicitly turned off — `object(forKey:)` (not `bool`) so a missing key
+    /// reads as the enabled default rather than false.
+    static var storedIntelligenceSliderEnabled: Bool {
+        UserDefaults.standard.object(forKey: intelligenceSliderEnabledKey) as? Bool ?? true
+    }
+    static var storedDefaultIntelligenceLevel: IntelligenceLevel {
+        IntelligenceLevel(rawValue: UserDefaults.standard.integer(forKey: defaultIntelligenceLevelKey))
+            ?? .fallback
+    }
+    /// The pinned routing provider, or nil for "any connected".
+    static var storedIntelligencePinnedProvider: BackendID? {
+        guard let raw = UserDefaults.standard.string(forKey: intelligencePinnedProviderKey),
+            !raw.isEmpty
+        else { return nil }
+        return BackendID(rawValue: raw)
     }
     static var storedDefaultAuto: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoKey)
