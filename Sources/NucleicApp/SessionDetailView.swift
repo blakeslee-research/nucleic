@@ -1217,7 +1217,10 @@ struct SessionDetailView: View {
                                 ? nil
                                 : { stallID, kill in
                                     Task { await store.resolveOpenSessionStall(stallID, kill: kill) }
-                                })
+                                },
+                            // A delegation plan can dispatch more workers than its card lists
+                            // inline; the rest are in the Subagents panel, which this reveals.
+                            onOpenSubagents: { panels.revealSubagents() })
                             .equatable()
                             .id(item.id)
                     }

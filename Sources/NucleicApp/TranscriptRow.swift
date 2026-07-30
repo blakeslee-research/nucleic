@@ -153,6 +153,10 @@ struct TranscriptRow: View, Equatable {
     /// acts on a "host command looks hung" alert row. `nil` hides the buttons (archived / peer-owned
     /// sessions). Only the stall-alert note surfaces it.
     var onResolveStall: ((String, Bool) -> Void)? = nil
+    /// Invoked when the orchestration card's "view all subagents" button is tapped — reveals the
+    /// Subagents panel, where a plan's whole fan-out is listed. `nil` hides the button (a surface
+    /// with no panels around it, like the ephemeral chat window). Only the plan card uses it.
+    var onOpenSubagents: (() -> Void)? = nil
 
     /// Row identity for SwiftUI's diff (via `.equatable()` at the transcript's ForEach).
     /// The closure properties make the default structural comparison always-false, so every
@@ -171,6 +175,7 @@ struct TranscriptRow: View, Equatable {
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
                 && (lhs.onSkip == nil) == (rhs.onSkip == nil)
                 && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
+                && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
         }
     }
 
@@ -192,7 +197,18 @@ struct TranscriptRow: View, Equatable {
             // A run made entirely of subagent spawns is a multi-agent fan-out — render it
             // as the gold orchestration card (parallel subagents with live status) rather
             // than the generic tool block.
-            if calls.allSatisfy({ Self.isSubagentCall($0.call) }) {
+            if calls.allSatisfy({ DelegatedPlan.isPlanCall($0.call) }) {
+                // Each plan call is already a whole fan-out, so they stack as their own cards
+                // rather than becoming rows of one (a plan carries batches, not a single task).
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(calls, id: \.call.toolCallID) { entry in
+                        OrchestrationPlanCard(
+                            call: entry.call, result: entry.result, finished: entry.finished,
+                            onOpenSubagents: onOpenSubagents)
+                    }
+                }
+                .modifier(NonResponsePadding())
+            } else if calls.allSatisfy({ Self.isSubagentCall($0.call) }) {
                 OrchestrationCard(calls: calls).modifier(NonResponsePadding())
             } else {
                 // The block supplies the single rounded container + padding; its inner
@@ -235,6 +251,12 @@ struct TranscriptRow: View, Equatable {
         } else if let card = hostExecCard(call: call, result: result, finished: finished,
                                           onSkip: skipThisCall) {
             card
+        } else if DelegatedPlan.isPlanCall(call) {
+            // A delegation plan is a fan-out in a single call: it spawns a worker per task across
+            // its batches, so it gets the same "Multiple Subagents" card a Task wave does — built
+            // from the plan's dispatch ack plus each worker session's live state.
+            OrchestrationPlanCard(
+                call: call, result: result, finished: finished, onOpenSubagents: onOpenSubagents)
         } else if Self.isSubagentCall(call) {
             // A lone subagent spawn renders as its own gold subagent card (type, task, and
             // running/done/failed status), making delegated work read distinctly from the
@@ -2084,6 +2106,99 @@ private enum Subagent {
     }
 }
 
+/// One worker dispatched by a `nucleic_delegate_plan` call, read out of the plan's result envelope.
+///
+/// A plan spawns its workers as their own Nucleic sessions and returns only their ids — unlike a
+/// `Task` subagent, nothing about how a worker *fares* comes back through this tool call (results
+/// reach the supervisor later, through `nucleic_supervise`). So the card resolves each worker's live
+/// state from the store by session id; `sessionID` is what makes that lookup possible.
+private struct PlanWorker: Identifiable {
+    let sessionID: SessionID
+    let task: String
+    var id: String { sessionID.rawValue }
+}
+
+/// One batch of a dispatched plan: its name, what it was for, and the workers it spawned. `rejected`
+/// carries tasks Nucleic could not spawn, so a partially-dispatched plan doesn't read as complete.
+private struct PlanBatch: Identifiable {
+    let name: String
+    let purpose: String?
+    let workers: [PlanWorker]
+    let rejected: [String]
+    var id: String { name }
+}
+
+/// Reads the `nucleic_delegate_plan` call + result into the batches the card renders.
+private enum DelegatedPlan {
+    static func isPlanCall(_ call: ToolCall) -> Bool {
+        call.name == MCPApprovalServer.qualifiedOrchestraPlanToolName
+    }
+
+    /// The orchestrator's prose plan, from the call's input.
+    static func planText(_ call: ToolCall) -> String? {
+        let raw = call.input["plan"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    /// Each batch's stated purpose, keyed by batch name — it lives in the *call* (what was asked for),
+    /// while the workers live in the *result* (what was actually spawned).
+    static func purposes(_ call: ToolCall) -> [String: String] {
+        var out: [String: String] = [:]
+        for batch in call.input["batches"]?.arrayValue ?? [] {
+            guard let name = batch["name"]?.stringValue,
+                let purpose = batch["purpose"]?.stringValue?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                !purpose.isEmpty
+            else { continue }
+            out[name] = purpose
+        }
+        return out
+    }
+
+    /// The dispatched batches, or nil while the call is still in flight / the result isn't a plan
+    /// ack. Nil is also what a `{denied:true}` refusal yields — see ``denial(_:)``.
+    static func batches(call: ToolCall, result: ToolResult?) -> [PlanBatch]? {
+        guard let result, let envelope = envelope(result) else { return nil }
+        guard let rawBatches = envelope["batches"] as? [[String: Any]] else { return nil }
+        let purposes = purposes(call)
+        let batches = rawBatches.compactMap { raw -> PlanBatch? in
+            guard let name = raw["batch"] as? String else { return nil }
+            let workers = (raw["workers"] as? [[String: Any]] ?? []).compactMap {
+                worker -> PlanWorker? in
+                guard let id = worker["worker_id"] as? String, !id.isEmpty else { return nil }
+                let task = (worker["task"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                return PlanWorker(
+                    sessionID: SessionID(rawValue: id), task: task ?? "Delegated task")
+            }
+            let rejected = (raw["rejected"] as? [[String: Any]] ?? []).compactMap {
+                $0["task"] as? String
+            }
+            guard !workers.isEmpty || !rejected.isEmpty else { return nil }
+            return PlanBatch(
+                name: name, purpose: purposes[name], workers: workers, rejected: rejected)
+        }
+        return batches.isEmpty ? nil : batches
+    }
+
+    /// The refusal message when the plan was denied outright (no worker spawned), else nil.
+    static func denial(_ result: ToolResult?) -> String? {
+        guard let result, let envelope = envelope(result) else { return nil }
+        if let denied = envelope["denied"] as? Bool, denied {
+            return envelope["message"] as? String ?? "The plan was not dispatched."
+        }
+        return nil
+    }
+
+    private static func envelope(_ result: ToolResult) -> [String: Any]? {
+        let text = TranscriptRow.resultText(result.content)
+        guard let data = text.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            object["ok"] != nil || object["denied"] != nil
+        else { return nil }
+        return object
+    }
+}
+
 /// A small leading status glyph for a subagent — a gold spinner while it works, a green
 /// check or red cross once it settles.
 private struct SubagentStatusGlyph: View {
@@ -2358,5 +2473,282 @@ private struct OrchestrationAgentRow: View {
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
+/// The multi-agent card for a **plan-dispatched** fan-out: one `nucleic_delegate_plan` call that
+/// spawned a whole batched task list at once. Same gold "Multiple Subagents" language as the
+/// `Task`-wave `OrchestrationCard`, but built from a different source — and that difference is the
+/// whole design:
+///
+/// - A `Task` wave is N tool calls, so each agent's status and report live in its own tool result.
+///   A plan is ONE call returning only worker *ids*; results come back later through
+///   `nucleic_supervise`. So each row resolves its worker's **live session state** from the store
+///   instead, which also means the card keeps updating after the call itself has settled.
+/// - Rows are grouped by batch (with its stated purpose), because a batch is the unit the
+///   supervisor acts on — the card should show the same shape the orchestrator planned in.
+///
+/// A plan can dispatch far more workers than belong inline, so the list is capped and the remainder
+/// is handed to the Subagents panel, which is built for exactly this (full session rows, live status,
+/// scrollable). Tapping any row opens that worker's session.
+private struct OrchestrationPlanCard: View {
+    @Environment(\.appPalette) private var palette
+    @Environment(AppStore.self) private var store
+    let call: ToolCall
+    let result: ToolResult?
+    let finished: Bool
+    /// Opens the Subagents panel; nil hides the "view all" affordance (see `TranscriptRow`'s
+    /// `onOpenSubagents` — the ephemeral chat window has no panels to reveal).
+    var onOpenSubagents: (() -> Void)?
+
+    /// How many worker rows the card lists before deferring to the panel. Sized to stay a transcript
+    /// card rather than a scrolling list of its own — the transcript lays out eagerly, so an
+    /// unbounded fan-out rendered inline would stall the main thread the way `SubagentActivityStream`
+    /// guards against.
+    private static let inlineLimit = 8
+
+    private let accent = AppTheme.orchestra
+    @State private var expanded = true
+
+    private var batches: [PlanBatch]? { DelegatedPlan.batches(call: call, result: result) }
+    private var denial: String? { DelegatedPlan.denial(result) }
+    private var workers: [PlanWorker] { (batches ?? []).flatMap(\.workers) }
+
+    /// Live state per worker, resolved from the store — a plan's tool result never carries it.
+    ///
+    /// Built ONCE per render in `body` and threaded down, never re-derived per row: it scans every
+    /// session summary, so evaluating it inside a row (or worse, inside a filter closure) would cost
+    /// O(workers x summaries) on every streaming update. Same discipline as `Subagent.hasReport`'s
+    /// O(1) probe — these cards re-render constantly while a fan-out runs.
+    private var workerStates: [SessionID: SubagentRunState] {
+        let wanted = Set(workers.map(\.sessionID))
+        guard !wanted.isEmpty else { return [:] }
+        var out: [SessionID: SubagentRunState] = [:]
+        for summary in store.summaries where wanted.contains(summary.id) {
+            out[summary.id] = Self.state(of: summary)
+        }
+        return out
+    }
+
+    /// A worker session's lifecycle mapped onto the card's three states. A worker is archived the
+    /// moment it finishes, so "done" has to be read from the run's outcome rather than from the
+    /// chat still being active.
+    private static func state(of summary: SessionSummary) -> SubagentRunState {
+        switch summary.status {
+        case .error, .interrupted: return .failed
+        case .finished: return .done
+        case .awaitingInput: return summary.isCompleted ? .done : .running
+        default: return .running
+        }
+    }
+
+    /// Overall status: a denial or any failed/unspawnable worker fails the card; any worker still
+    /// running keeps it working; otherwise done. A dispatch whose result hasn't landed yet is
+    /// working — the plan is in flight.
+    private func overall(_ states: [SessionID: SubagentRunState]) -> SubagentRunState {
+        if denial != nil { return .failed }
+        guard let batches else { return finished ? .failed : .running }
+        if batches.contains(where: { !$0.rejected.isEmpty }) { return .failed }
+        let resolved = workers.map { states[$0.sessionID] ?? .running }
+        if resolved.contains(where: { if case .failed = $0 { true } else { false } }) { return .failed }
+        if resolved.contains(where: { if case .running = $0 { true } else { false } }) { return .running }
+        return resolved.isEmpty ? .running : .done
+    }
+
+    private func doneCount(
+        _ workers: [PlanWorker], _ states: [SessionID: SubagentRunState]
+    ) -> Int {
+        workers.filter {
+            if case .done = states[$0.sessionID] ?? .running { return true } else { return false }
+        }.count
+    }
+
+    var body: some View {
+        // Resolved once here and threaded down — see `workerStates`.
+        let states = workerStates
+        VStack(alignment: .leading, spacing: 0) {
+            header(states)
+                .contentShape(Rectangle())
+                .onTapGesture { expanded.toggle() }  // un-animated: see ToolCallRow's tap handler
+            if expanded {
+                if let denial {
+                    Divider().overlay(accent.opacity(0.18))
+                    Text(denial)
+                        .font(.callout)
+                        .foregroundStyle(AppTheme.primaryText)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                } else if let batches {
+                    batchList(batches, states: states)
+                }
+            }
+        }
+        .background(accent.opacity(0.08))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.22), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// The batches, in plan order, with worker rows capped across the whole card (not per batch) so a
+    /// plan whose first batch is huge still shows something of the later ones' existence.
+    @ViewBuilder
+    private func batchList(
+        _ batches: [PlanBatch], states: [SessionID: SubagentRunState]
+    ) -> some View {
+        let total = workers.count
+        var budget = Self.inlineLimit
+        // Walk the batches once, handing each its share of what's left of the inline budget.
+        let slices: [(batch: PlanBatch, shown: Int)] = batches.map { batch in
+            let shown = min(batch.workers.count, max(0, budget))
+            budget -= shown
+            return (batch, shown)
+        }
+        let hidden = total - slices.reduce(0) { $0 + $1.shown }
+
+        ForEach(slices, id: \.batch.id) { slice in
+            Divider().overlay(accent.opacity(0.18))
+            batchHeader(slice.batch, states: states, showsCount: batches.count > 1)
+            ForEach(slice.batch.workers.prefix(slice.shown)) { worker in
+                workerRow(worker, state: states[worker.sessionID] ?? .running)
+            }
+            if !slice.batch.rejected.isEmpty {
+                rejectedNote(slice.batch.rejected)
+            }
+        }
+        if hidden > 0 || onOpenSubagents != nil {
+            Divider().overlay(accent.opacity(0.18))
+            viewAll(hidden: hidden, total: total)
+        }
+    }
+
+    /// A batch's own line: name, purpose, and its progress — the group the supervisor waits on.
+    private func batchHeader(
+        _ batch: PlanBatch, states: [SessionID: SubagentRunState], showsCount: Bool
+    ) -> some View {
+        let done = doneCount(batch.workers, states)
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(batch.name.uppercased())
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(accent)
+                .lineLimit(1)
+            if let purpose = batch.purpose {
+                Text("· \(purpose)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            if showsCount, !batch.workers.isEmpty {
+                Text("\(done)/\(batch.workers.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 2)
+    }
+
+    /// One dispatched worker: live status glyph + its task label. Tapping opens that worker's own
+    /// session — the only place its work is visible, since a plan worker reports to the supervisor
+    /// rather than back through this call.
+    private func workerRow(_ worker: PlanWorker, state: SubagentRunState) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            SubagentStatusGlyph(state: state)
+            Text(worker.task)
+                .font(.callout)
+                .foregroundStyle(AppTheme.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 6)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard let summary = store.summaries.first(where: { $0.id == worker.sessionID }) else {
+                return
+            }
+            store.openSession(summary)
+        }
+        .help("Open this subagent's session")
+    }
+
+    /// Tasks Nucleic could not spawn — surfaced so a short plan doesn't silently read as complete.
+    private func rejectedNote(_ rejected: [String]) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(palette.danger)
+                .frame(width: 16)
+            Text(
+                rejected.count == 1
+                    ? "1 task could not be dispatched: \(rejected[0])"
+                    : "\(rejected.count) tasks could not be dispatched")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 6)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    /// The overflow affordance: a plan can spawn far more workers than belong in a transcript card,
+    /// so the rest live in the Subagents panel, which this opens.
+    private func viewAll(hidden: Int, total: Int) -> some View {
+        Button {
+            onOpenSubagents?()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill")
+                Text(hidden > 0
+                    ? "View \(hidden) more in Subagents panel"
+                    : "View all \(total) in Subagents panel")
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption2)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(accent)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(onOpenSubagents == nil)
+    }
+
+    private func header(_ states: [SessionID: SubagentRunState]) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "rectangle.3.group.fill")
+                .font(.body)
+                .foregroundStyle(accent)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Multiple Subagents")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(AppTheme.primaryText)
+                Text(subtitle(states))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            SubagentStatusChip(state: overall(states))
+            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    /// "7 subagents · 3 done · 2 batches" — the plan's shape at a glance. Falls back to the plan
+    /// prose while the dispatch is still in flight, so the card says something useful immediately.
+    private func subtitle(_ states: [SessionID: SubagentRunState]) -> String {
+        guard let batches, !workers.isEmpty else {
+            if denial != nil { return "Plan not dispatched" }
+            return DelegatedPlan.planText(call) ?? "Dispatching plan…"
+        }
+        var parts = [
+            "\(workers.count) subagent\(workers.count == 1 ? "" : "s")",
+            "\(doneCount(workers, states)) done",
+        ]
+        if batches.count > 1 { parts.append("\(batches.count) batches") }
+        return parts.joined(separator: " · ")
     }
 }

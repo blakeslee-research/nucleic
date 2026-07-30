@@ -124,6 +124,18 @@ final class PanelLayoutStore {
         add(.terminal, to: .bottom)
     }
 
+    /// Surface a Subagents panel — used by the orchestration card's "view all" action, when a
+    /// delegation plan spawned more workers than the card lists inline. One already placed anywhere is
+    /// left where it is (it lists the open chat's workers on its own); otherwise a fresh one is docked
+    /// in the right column, where a list of sessions reads like the sidebar it mirrors.
+    func revealSubagents() {
+        let hasSubagents = PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.kind == .subagents }
+        }
+        guard !hasSubagents else { return }
+        add(.subagents, to: .right)
+    }
+
     /// Surface a VM Monitor panel — used by the Control panel's "Observe" action so the user can watch
     /// the just-opened session's macOS guest screen. A monitor already placed anywhere is left where it
     /// is (it re-roots onto the newly open chat's VM on its own); otherwise a fresh one is docked where
