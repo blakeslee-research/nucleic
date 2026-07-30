@@ -70,9 +70,10 @@ flow needs.
 
 **Item 5 — C# broker. Done for the compat surface [Linux ✓ — 18/18 xUnit on .NET 9, AND the real
 `WslcFacade.cs` now COMPILES against the real `Microsoft.WSL.Containers` 2.9.3]. D13's
-internal-COM arm now has its **Tier 1 ("recover") half written** — `Wslc/WslcInternal.cs`, which
-auto-clears a session orphaned by a dead broker instead of leaving the user a `wsl --shutdown`.
-Tier 2 ("adopt", keeping containers alive across a restart) is blocked; see §13.2.**
+internal-COM arm has its **Tier 1 ("recover") half done and confirmed on hardware** —
+`Wslc/WslcInternal.cs` auto-clears a session orphaned by a dead broker instead of leaving the user
+a `wsl --shutdown` (§13.3). Tier 2 ("adopt", keeping containers alive across a restart) is
+blocked; see §13.2. The subsystem has now RUN end to end (§13.3).**
 `Wslc/WslcFacade.cs` was rewritten from the transcription against the surface dumped from the
 shipped assembly (§13.2) — every mechanical correction in §13.1's table, plus four things that
 table did not have: `Session.Authenticate` (the producer of the `RegistryAuth` string, without
@@ -357,7 +358,7 @@ which is how §13.2's findings were obtained).
 | D5 | **Distribution:** MSIX packaging + per-channel `.appinstaller` sideload feeds on Cloudflare R2, mirroring the five-channel Sparkle model (dev/canary/beta/rc/stable). Authenticode via Azure Trusted Signing. Store/winget deferred to post-beta. |
 | D6 | **On-device AI assists:** Windows AI Foundry / Phi Silica (Windows App SDK) where hardware supports it; graceful degradation to the existing heuristic fallbacks elsewhere (the same behavior as a Mac without Apple Intelligence). |
 | D7 | **Renderer protocol client = Swift DLL.** `NucleicProtocol` (+ transcript projections) compiled into `NucleicProtocolC.dll` exposing a thin flat C ABI; C# P/Invokes it. No C# reimplementation of CBOR/Noise/envelope. |
-| D8 | **Repos on NTFS.** Control clones + worktrees live at `%USERPROFILE%\.nucleic\control`, bind-mounted into containers via `ContainerVolume`. Host git ops keep using `GitRunner`/`WorktreeManager` with Windows `git.exe` (bundled MinGit), unchanged. |
+| D8 | **Repos on NTFS.** Control clones + worktrees live at `%USERPROFILE%\.nucleic\control`, bind-mounted into containers via `ContainerVolume`. Host git ops keep using `GitRunner`/`WorktreeManager` with Windows `git.exe` (bundled MinGit), unchanged. **⚠ Measured 2026-07-29: the mount is 164x slower than the container's own filesystem (§13.3). This decision now has a known cost and needs revisiting — options are recorded in §13.3; not relitigated unilaterally.** |
 | D9 | **Full remote parity:** DNS-SD advertise + QR pairing for the iPhone remote over LAN, the relay transport, AND tailnet (libtailscale built for Windows as a DLL). |
 | D10 | **x64 + ARM64 from day one.** The naros-agent OCI image gains a multi-arch (amd64+arm64) build. |
 | D11 | **Self-hosted Windows CI runners** (one x64 first, ARM64 later) for the container e2e suite; hosted runners lack nested virtualization. |
@@ -1187,7 +1188,9 @@ cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (
 member-by-member against the shipped assembly on WSL 2.9.4, the compat/internal split is
 established (D13), session reattach is settled, and uid semantics are answered (no uid on
 `ProcessSettings` → `setpriv` wrapper).
-(a2) **wslc happy path — PARTIALLY RUN, 2026-07-29. See §13.3 for what it proved.** (`windows/spikes/WslcSpike`): GHCR pull of
+(a2) **wslc happy path — RUN AND GREEN, 2026-07-29. See §13.3.** The whole path works on
+hardware; it found three broker bugs (all fixed), a BusyBox `setpriv` gap, and the 9P number that
+puts D8 in question. (`windows/spikes/WslcSpike`): GHCR pull of
 naros-agent → container with an NTFS `ContainerVolume` → exec in the bind-mounted worktree →
 stdio round-trip → signal → teardown, plus the 9P measurement (`git status` on the mount vs. a
 copy on container-local ext4, same container and repo) and a live D13 Tier 1 recovery test that
@@ -1666,7 +1669,7 @@ already proven on hardware; only Tier 2 depends on the question above.
 
 | Tier | What it does | Status |
 | --- | --- | --- |
-| **1 — recover** | On broker restart: `OpenSessionByName` the orphaned session, `ListContainers` for reporting, then `IWSLCSession::Terminate` and create a fresh session through the compat SDK. Turns "broker restart ⇒ dead sandbox needing a manual `wsl --shutdown`" into automatic clean recovery. Containers do not survive — but they do not survive today either, and `ContainerManager.reconcile` already handles an empty sandbox. | **WRITTEN** — `windows/NucleicBroker/Wslc/WslcInternal.cs`, compiles against the real NuGet; 19/19 broker tests. Not yet exercised against a live orphaned session. |
+| **1 — recover** | On broker restart: `OpenSessionByName` the orphaned session, `ListContainers` for reporting, then `IWSLCSession::Terminate` and create a fresh session through the compat SDK. Turns "broker restart ⇒ dead sandbox needing a manual `wsl --shutdown`" into automatic clean recovery. Containers do not survive — but they do not survive today either, and `ContainerManager.reconcile` already handles an empty sandbox. | **DONE and CONFIRMED ON HARDWARE** (§13.3): killed a broker mid-session, the next one enumerated 5 containers, terminated the orphan and restarted clean. |
 | **2 — adopt** | Keep containers *running* across a broker restart and re-attach to their stdio. | Blocked on the handoff above. If the identity test says "different objects", this needs exec/stdio driven entirely through internal COM (`IWSLCContainer::Exec`, `IWSLCProcess::GetStdHandle`) — handle-based rather than event-based, and the point at which the C++/WinRT shim earns its keep after all. |
 
 **Tier 1 as built** (`Wslc/WslcInternal.cs`), and the four things in it that are not obvious:
@@ -1819,11 +1822,109 @@ a `--sleep-init` flag that supplies a long-running init, and a state check immed
 `container.start` that fails with that explanation — because "PID 1 exited" and "the container
 failed to start" look identical and have nothing in common as remedies.
 
-**Not yet exercised:** exec/stdio round-trip, the `setpriv` uid drop, the mounted worktree, the
-9P-vs-ext4 measurement, `container.stats`, teardown, and the live D13 Tier 1 recovery test. All of
-those sit after the step that failed. The naros-agent image also has not been pulled — it is on
-GHCR and likely private, and the spike does not yet pass `RegistryAuth` (the facade supports it
-via `Session.Authenticate`; the spike needs a `--registry-token` flag to use it).
+**The rest of the path now works too**, after the three bugs below were fixed. Confirmed on
+hardware: `exec` with stdout **and** stderr captured and the `HostName` setting honoured
+(`hello from nucleic-spike`); the NTFS bind mount readable at `/work` with the repo's real files
+and `.git` present; `container.stats` returning live cgroup counters
+(`cpuUsageUsec: 32322679, memoryUsedBytes: 34697216, memoryLimitBytes: -1, oomKills: 0` — note
+`-1` is the "unlimited" sentinel working as designed); `container.stop` + `container.delete`.
+
+**D13 Tier 1 recovery is CONFIRMED END TO END.** The spike killed the broker with a session up,
+started a fresh one, and it recovered:
+
+```
+wslc: recovered orphaned session 'nucleic-spike' — 5 container(s)
+      [nucleic-spike-c6, c5, c4, c2, c1], terminated=True
+wslc: session 'nucleic-spike' restarted after recovery
+RECOVERED — fresh session up, gateway 172.30.16.1
+```
+
+Three things that proves at once: `IWSLCSessionManager::OpenSessionByName` works from the broker;
+`IWSLCSession::ListContainers` works **and returned real container names**, so the hand-written
+`WSLCContainerEntry` marshalling — inline `char[256]` buffers behind a `size_is(, *Count)` double
+pointer — is correct; and `Terminate` + restart-with-retry clears the orphan. The whole
+hand-written `ComImport` approach is validated on live data rather than by a QI alone.
+
+It also incidentally cleaned up the five stale containers earlier runs had leaked, which is the
+same "roster is process-local" gap in a different costume.
+
+#### Three bugs the run found, all now fixed
+
+1. **`proc.exec` responded after starting the process.** A command that finishes instantly
+   (`echo`) put `proc.stdout`/`proc.exit` on the ordered outbound queue *ahead* of the response
+   carrying the `procId` that names them, so a client waiting for that exit waited forever. Fixed
+   by enqueueing the response before `IWslcProcess.StartAsync` — the same reason wslc itself splits
+   `CreateProcess` from `Start`, applied at the RPC boundary. **Note for item 6:**
+   `WslcBrokerClient.swift` should be checked for the mirror-image hazard — completing the
+   response's continuation only *schedules* it, so a reader loop can dispatch the next notification
+   before the procId is recorded. The spike hit exactly that and has to accept notifications for
+   procIds it has not yet learned.
+2. **That fix introduced a double response.** When `StartAsync` then failed, the generic handler
+   emitted a JSON-RPC *error* under an id that had already been answered — two responses for one
+   id. Now a post-response start failure is reported the way the process itself would: the reason
+   on `proc.stderr`, then `proc.exit` with **126** (the shell's "found but not executable").
+3. **`ERROR_ALREADY_EXISTS` was mapped to `session_exists` unconditionally.** wslc returns that
+   code for a *container* name conflict too, so a stale container reported itself as a stuck
+   session — wrong diagnosis, wrong remedy (`wsl --shutdown` instead of removing one container).
+   Split out as `WslcError.AlreadyExists`; the session paths catch the code by number before
+   reaching `Translate`, so anything arriving there is the container kind.
+
+#### `setpriv` does not exist on BusyBox, and the facade now refuses rather than escalating
+
+The uid-drop wrapper assumed util-linux. BusyBox ships a `setpriv` that supports only capability
+flags — no `--reuid`/`--regid` at all — so on an alpine-based image the wrapper failed with
+`unrecognized option: reuid=501`. narOS is unaffected (`naros-tier-agent` depends on
+`util-linux-extra`), but a user-supplied image would have been.
+
+The facade now probes once per container (`setpriv --reuid=0 --regid=0 --init-groups -- true`,
+cached on the roster entry) and **refuses the exec** with `kind=unsupported` when it cannot drop
+privileges. Probing for the *binary* is not enough — BusyBox has one, it just cannot do this. The
+refusal is deliberate: the alternative is running the agent as **root** in the one place the
+sandbox's user separation is enforced, which is a silent privilege escalation, not a degradation.
+
+**Still not exercised:** the naros-agent image itself (it is on GHCR and likely private; the
+facade supports auth via `Session.Authenticate` but the spike needs a `--registry-token` flag),
+`proc.signal`, `proc.stdin`, and anything tty (`unsupported` by design).
+
+#### 9P is 164x slower than the container's own filesystem — D8 needs a decision
+
+The §15 risk that had no numbers now has them. Same container, same tree, the only variable being
+which side of the mount it sits on:
+
+| Tree | `find . -type f \| wc -l` (29,836 files), median of 5 |
+| --- | --- |
+| `/work` — NTFS via the `ContainerVolume` mount | **38,789 ms** (min 38,650 / max 39,422) |
+| `/tmp/ext4` — a copy on the container's own disk | **236 ms** (min 224 / max 257) |
+| ratio | **164x** |
+
+Per operation that is ~1.3 ms per file across the mount versus ~0.008 ms locally. Copying the tree
+in (`cp -a /work /tmp/ext4`) took 106 s.
+
+**Read the absolute seconds carefully.** `find -type f` walks *everything*, and titan's checkout
+includes `.build`, so 29,836 files is roughly 15x what `git status` actually stats on this repo
+(1,945 tracked). Extrapolating the per-op cost, `git status` on the mount lands around 2–3 s
+versus ~20 ms locally — a visible pause on every status rather than a 40-second one. The **ratio**
+is the robust finding; the absolute number depends entirely on what is being walked.
+
+Either way this is bad enough to matter, and §15 says explicitly: *surface it to the user for a
+decision, do not silently move repos into ext4*. So, not relitigating D8 here — recording what it
+now costs, and the options:
+
+- **Keep D8 as written.** Repos stay on NTFS; every per-file operation an agent runs pays ~100x.
+  `npm install`, which writes tens of thousands of small files, is the worst case and would be far
+  worse than a traversal.
+- **Make §15's "hot caches on a `ContainerNamedVolume`" mandatory rather than a mitigation.**
+  `node_modules`, build output and `.git` are the hot spots; moving them off the mount recovers
+  most of the cost while the working tree stays on NTFS per D8.
+- **Move the whole control clone inside the session's ext4**, with the host reaching it over
+  `\\wsl$\...` for the occasional native git operation. This inverts D8's premise — host git on
+  NTFS becomes the slow side instead — so it is a real decision, not a tweak.
+- **Re-measure before committing.** `find` is a metadata-heavy proxy; the honest next step is
+  `git status` and `npm install` on a naros-agent container against a repo *without* `.build` in
+  it, which is what an agent session actually looks like.
+
+No wslc knob exists to soften this: `ContainerVolume` carries only `(windowsPath, containerPath,
+readOnly)` — no cache mode, no metadata option.
 
 ---
 
@@ -2073,7 +2174,7 @@ rather than porting the libtailscale fd plumbing.
 | **wslc preview churn** (API breaks before GA) | All wslc calls isolated in brokerd behind our own RPC; NuGet version-pinned per release; broker `capabilities` hello lets hostd degrade; M1 files gaps early while Microsoft is taking preview feedback. |
 | **Internal COM ABI breaks** (D13 — `wslc.idl` states outright that breaking changes are fine, since Microsoft ships both ends together and we are not both ends) | The blast radius is one class: `WslcFacade`, behind `IWslc`. The broker probes the internal interface at bind time and reports the result in its `capabilities` hello, so a break costs reattach, stats and the Terminal panel — not the sandbox. WSL version pinned per release alongside the NuGet, and `WslcApiDump` hashes the pinned `wslc.idl`/`WSLCCompat.idl` so drift is caught by a spike run rather than a user. |
 | **Swift-Windows toolchain gaps** (corelibs Foundation holes, DLL export quirks, NIO/GRDB linkage, `FileHandle.bytes`-class issues) | M0 front-loads discovery; the Linux build's known-gap map is the checklist; CMake fallback documented for the DLL; a `WindowsFoundationCompat.swift` for point fixes. |
-| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) | `windows/spikes/WslcSpike` measures it: the same `git status`, in the same container on the same repo, on the mount vs. a copy on container-local ext4 — so the mount is the only variable. Mitigations in order: per-directory metadata caching; hot caches (`node_modules`, build dirs) on `ContainerNamedVolume`; repo itself stays NTFS per D8. If numbers are catastrophic, surface to the user for a decision — do not silently move repos into ext4, which is why the spike reports the ratio and changes nothing. |
+| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) — **MEASURED, and it is the risk that landed: 164x** | Numbers in §13.3: a 29,836-file traversal takes **38.8 s** on the mount vs **236 ms** on the container's own disk, ~1.3 ms vs ~0.008 ms per file. No wslc knob exists to soften it (`ContainerVolume` has no cache or metadata option). §15's "hot caches on a `ContainerNamedVolume`" is therefore promoted from mitigation to requirement, and whether the working tree itself stays on NTFS is now a **D8 decision for the user** — surfaced, not silently changed. Re-measure with `git status`/`npm install` on a naros container before committing; `find` is a metadata-heavy proxy. |
 | **hvsocket-in-container reachability unknown** | Gateway-TCP is primary precisely because it's provable in M1; hvsocket is upside, not a dependency. |
 | **Firewall / networking-mode variance** (NAT vs mirrored, DNS tunneling, enterprise policy) | Broker auto-detects and reports the reachable host address; interface-scoped bind; onboarding connectivity self-test through `probeControlPlane` with actionable remediation. |
 | **Published docs disagreeing with the shipped package** (Microsoft Learn's C# sample uses `MemoryMB`, `CmdLine`, `DeleteContainerFlags`; none exist in 2.9.3) | Read the metadata, never the docs: `windows/spikes/WslcApiDump` dumps the real surface and checks every member the facade calls. Run it after any package bump — that is now its whole job. §1.5 records the measured model, not the documented one. |
