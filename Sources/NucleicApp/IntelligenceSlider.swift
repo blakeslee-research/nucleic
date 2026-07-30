@@ -1,9 +1,10 @@
 import NucleicCore
 import SwiftUI
 
-/// The composer's Intelligence control: a five-stop slider whose fill "energizes" as the
-/// level rises — the fill behind the nub carries a traveling shimmer that speeds up, and a
-/// glow that brightens, with each stop, cresting into the signature orchestra gold at Max.
+/// The composer's Intelligence control: a five-stop slider whose fill briefly "energizes"
+/// while its level changes — the fill behind the nub carries a traveling shimmer that speeds
+/// up, and a glow that brightens, with each stop, cresting into the signature orchestra gold
+/// at Max. Once the control settles, only the level's base fill remains.
 /// Replaces the Model + Effort menus when Intelligence routing is on.
 ///
 /// Design lineage (deliberate, so it feels native to the app):
@@ -13,7 +14,7 @@ import SwiftUI
 ///   the level and "only ever adds light";
 /// - the glow layering from `OrchestraGlow` — a color crest plus two stacked shadows, with
 ///   the same deferred-`settled` guard so restore-time layout can't sweep the effect into
-///   place; Reduce Motion holds the shimmer steady at a mid phase instead of removing it.
+///   place; Reduce Motion and the settled state leave only the level's base fill.
 ///
 /// The level is never conveyed by hue alone (`ColorVisionMode` palettes vary): fill length,
 /// detent dots, and the fixed-width level name all carry it too.
@@ -21,7 +22,7 @@ struct IntelligenceSlider: View {
     @Binding var level: IntelligenceLevel
     var enabled: Bool = true
     /// Off until the mounting composer has settled its first layout
-    /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer holds still before that.
+    /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
     var animationsSettled: Bool = true
 
     @Environment(\.appPalette) private var palette
@@ -29,6 +30,13 @@ struct IntelligenceSlider: View {
     /// Non-nil while the nub is being dragged — the displayed position, magnetized toward
     /// detents. The binding only commits on release.
     @State private var dragFraction: Double?
+    /// The nub is an interaction affordance rather than persistent decoration. The fill,
+    /// detents, and label retain the level while it is hidden.
+    @State private var hoveringTrack = false
+    /// The shimmer is transient: interaction wakes it, then this gate closes once the nub's
+    /// snap animation has had time to settle.
+    @State private var energyAnimating = false
+    @State private var energySettleGeneration = 0
     /// One-runloop-deferred animation gate (the `OrchestraGlow` idiom): without it, the
     /// shimmer's first phase and any level animation can sweep up the control's initial
     /// layout and visibly slide it into place on window restore.
@@ -87,6 +95,13 @@ struct IntelligenceSlider: View {
             "Intelligence: \(level.displayName) — picks the model and effort for each "
                 + "prompt from what it's for. Higher levels spend more capability (and cost).")
         .onAppear { DispatchQueue.main.async { settled = true } }
+        .onChange(of: level) { _, _ in restartEnergySettleTimer() }
+        .task(id: energySettleGeneration) {
+            guard energySettleGeneration > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled, dragFraction == nil else { return }
+            energyAnimating = false
+        }
     }
 
     private var track: some View {
@@ -94,7 +109,7 @@ struct IntelligenceSlider: View {
             let width = geo.size.width
             let fraction = dragFraction ?? level.fraction
             let nubX = inset + (width - inset * 2) * fraction
-            let animating = settled && animationsSettled && enabled
+            let animating = settled && animationsSettled && enabled && energyAnimating
 
             ZStack(alignment: .leading) {
                 // Rail + detent dots (the dots ahead of the nub stay visible so the number
@@ -135,6 +150,8 @@ struct IntelligenceSlider: View {
                     .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
                     .frame(width: nubSize, height: nubSize)
                     .position(x: nubX, y: geo.size.height / 2)
+                    .opacity(hoveringTrack || dragFraction != nil ? 1 : 0)
+                    .animation(PanelMotion.hover(reduceMotion), value: hoveringTrack)
                     // Snap animations run only for click/keyboard jumps — a drag positions
                     // the nub directly every event (ResizeHandle's rule), and `settled`
                     // keeps the restore-time first layout inert.
@@ -145,6 +162,7 @@ struct IntelligenceSlider: View {
             }
             .contentShape(Rectangle())
             .gesture(dragGesture(width: width), isEnabled: enabled)
+            .onHover { hoveringTrack = $0 }
         }
     }
 
@@ -154,6 +172,7 @@ struct IntelligenceSlider: View {
     private func dragGesture(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
+                if dragFraction == nil { energyAnimating = true }
                 let raw = IntelligenceSliderMath.fraction(
                     atX: value.location.x, trackWidth: width, inset: inset)
                 dragFraction = IntelligenceSliderMath.magnetized(fraction: raw)
@@ -162,12 +181,24 @@ struct IntelligenceSlider: View {
                 let landed = IntelligenceSliderMath.level(
                     atX: value.location.x, trackWidth: width, inset: inset)
                 dragFraction = nil
-                if landed != level { level = landed }
+                if landed != level {
+                    level = landed
+                } else {
+                    restartEnergySettleTimer()
+                }
             }
     }
 
     private func step(_ delta: Int) {
-        if let next = IntelligenceLevel(rawValue: level.rawValue + delta) { level = next }
+        if let next = IntelligenceLevel(rawValue: level.rawValue + delta) {
+            energyAnimating = true
+            level = next
+        }
+    }
+
+    private func restartEnergySettleTimer() {
+        energyAnimating = true
+        energySettleGeneration += 1
     }
 
     /// Accent → orchestra gold crest for the nub (a stacked-opacity blend, so it holds up
@@ -180,9 +211,9 @@ struct IntelligenceSlider: View {
 
 /// The animated fill: a base accent→gold gradient whose gold share grows with the level,
 /// plus a traveling specular band whose period shortens from a lazy 3 s at Quick to a brisk
-/// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp, softened for a persistent
-/// control). `animating == false` (Reduce Motion, unsettled first layout, disabled) holds
-/// the band at a fixed mid phase — the intensity still reads, nothing moves.
+/// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). `animating == false`
+/// (settled, Reduce Motion, initial layout, or disabled) removes the band and leaves the
+/// level's base color undisturbed.
 private struct IntelligenceEnergyFill: View {
     var fraction: Double
     var accent: Color
@@ -209,24 +240,24 @@ private struct IntelligenceEnergyFill: View {
                     with: .linearGradient(
                         base, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)))
 
-                // Traveling shimmer band. Phase from wall clock; frozen mid-track when not
-                // animating (hold, don't remove — the repo's Reduce Motion convention).
-                let phase = animating ? phase(at: context.date, fraction: fraction) : 0.5
-                let bandWidth = max(14, size.width * 0.25)
-                // Sweep from fully off the left edge to fully off the right, so the band
-                // enters and exits cleanly instead of popping.
-                let bandCenter = (size.width + bandWidth * 2) * phase - bandWidth
-                let band = Gradient(stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .white.opacity(0.18 + 0.30 * fraction), location: 0.5),
-                    .init(color: .clear, location: 1),
-                ])
-                graphics.fill(
-                    Path(rect),
-                    with: .linearGradient(
-                        band,
-                        startPoint: CGPoint(x: bandCenter - bandWidth, y: 0),
-                        endPoint: CGPoint(x: bandCenter + bandWidth, y: 0)))
+                if animating {
+                    // Sweep from fully off the left edge to fully off the right, so the band
+                    // enters and exits cleanly instead of popping.
+                    let phase = phase(at: context.date, fraction: fraction)
+                    let bandWidth = max(14, size.width * 0.25)
+                    let bandCenter = (size.width + bandWidth * 2) * phase - bandWidth
+                    let band = Gradient(stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .white.opacity(0.18 + 0.30 * fraction), location: 0.5),
+                        .init(color: .clear, location: 1),
+                    ])
+                    graphics.fill(
+                        Path(rect),
+                        with: .linearGradient(
+                            band,
+                            startPoint: CGPoint(x: bandCenter - bandWidth, y: 0),
+                            endPoint: CGPoint(x: bandCenter + bandWidth, y: 0)))
+                }
             }
         }
         .onChange(of: fraction) { oldFraction, _ in
@@ -238,8 +269,8 @@ private struct IntelligenceEnergyFill: View {
             phaseAnchorDate = now
         }
         .onChange(of: animating) { _, _ in
-            // Reduce Motion and unsettled layouts use a stable mid-track highlight. Start
-            // from that same point when motion resumes.
+            // Every transient wake starts from the same point, while its resting state is
+            // the unadorned base fill.
             phaseAnchor = 0.5
             phaseAnchorDate = Date()
         }
