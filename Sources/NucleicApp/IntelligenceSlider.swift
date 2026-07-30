@@ -71,9 +71,11 @@ struct IntelligenceSlider: View {
 
     private let trackHeight: CGFloat = 8
     private let nubSize: CGFloat = 20
-    /// Horizontal travel after Max. The resisted overrun makes Orchestra feel like pushing
-    /// beyond one agent's ceiling rather than choosing a sixth ordinary level.
+    /// Pointer travel required beyond Max. It is intentionally larger than the visible nub
+    /// yield: the user pushes through a little resistance, but Orchestra still occupies the
+    /// same visual endpoint as Max rather than becoming a sixth stop.
     private let orchestraExtension: CGFloat = 28
+    private let orchestraNubYield: CGFloat = 4
     /// Keeps the right-hand satellite inside the slider's footprint when the constellation
     /// blooms around the Orchestra endpoint.
     private let orchestraTrailingInset: CGFloat = 4
@@ -172,7 +174,6 @@ struct IntelligenceSlider: View {
             let width = geo.size.width
             let trackY = geo.size.height / 2
             let maxX = maxNodeX(width: width)
-            let orchestraX = orchestraNodeX(width: width)
             let railLeading = inset - trackHeight / 2
             let railWidth = maxX + trackHeight / 2 - railLeading
             let activeTier = displayedOrchestraTier
@@ -184,13 +185,11 @@ struct IntelligenceSlider: View {
                 : (activeTier == nil ? 0 : 1)
             let standardNubX = inset + (maxX - inset) * standardFraction
             let nubX = dragLane == .orchestra
-                ? maxX + (orchestraX - maxX) * overrunProgress
+                ? maxX + orchestraNubYield * overrunProgress
                 : standardNubX
             let fillWidth = standardNubX + trackHeight / 2 - railLeading
-            let extensionWidth = orchestraX - maxX + trackHeight / 2
-            let overrunWidth = (orchestraX - maxX) * overrunProgress + trackHeight / 2
             let animating = settled && animationsSettled && isInteractive && energyAnimating
-            let nubVisible = dragLane != nil || (orchestraTier == nil && hoveringTrack)
+            let nubVisible = activeTier == nil && (dragLane != nil || hoveringTrack)
             let hoveredTier = hoverLocation.flatMap {
                 constellationTier(near: $0, width: width, trackY: trackY)
             }
@@ -202,17 +201,6 @@ struct IntelligenceSlider: View {
                     .fill(Color.secondary.opacity(0.18))
                     .frame(width: railWidth, height: trackHeight)
                     .position(x: railLeading + railWidth / 2, y: trackY)
-
-                if orchestraAvailable {
-                    // Keep the multi-agent overrun visibly attached to Max. Matching the
-                    // ordinary rail makes this read as one bar continuing past a single
-                    // agent's ceiling, while the constellation marks its new endpoint.
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.18))
-                        .frame(width: extensionWidth, height: trackHeight)
-                        .position(x: maxX + extensionWidth / 2, y: trackY)
-                        .allowsHitTesting(false)
-                }
 
                 ForEach(IntelligenceLevel.allCases) { stop in
                     Circle()
@@ -237,24 +225,8 @@ struct IntelligenceSlider: View {
                         radius: 6 * standardFraction)
                     .shadow(
                         color: AppTheme.orchestra.opacity(
-                            max(0, standardFraction - 0.75) * 4 * 0.35),
+                            max(0, standardFraction - 0.5) * 2 * 0.35),
                         radius: 14 * standardFraction)
-                    .allowsHitTesting(false)
-
-                // Only the active fill stretches past Max. The eased progress makes the knob
-                // lag the pointer at first, giving the transition a small elastic resistance.
-                Capsule()
-                    .fill(AppTheme.orchestra.opacity(0.92))
-                    .frame(width: overrunWidth, height: trackHeight)
-                    .position(x: maxX + overrunWidth / 2, y: trackY)
-                    .shadow(
-                        color: AppTheme.orchestra.opacity(0.30 * overrunProgress),
-                        radius: 8 * overrunProgress)
-                    .opacity(overrunProgress > 0 ? 1 : 0)
-                    .animation(
-                        dragLane == nil && settled
-                            ? PanelMotion.indicator(reduceMotion) : nil,
-                        value: overrunWidth)
                     .allowsHitTesting(false)
 
                 Circle()
@@ -320,7 +292,7 @@ struct IntelligenceSlider: View {
                             }
                         }
                         .frame(width: 28, height: 28)
-                        .position(x: orchestraX, y: trackY)
+                        .position(x: maxX, y: trackY)
                         .shadow(
                             color: selected
                                 ? AppTheme.orchestra.opacity(0.34)
@@ -355,10 +327,10 @@ struct IntelligenceSlider: View {
 
     private func maxNodeX(width: CGFloat) -> CGFloat {
         width - inset
-            - (orchestraAvailable ? orchestraExtension + orchestraTrailingInset : 0)
+            - (orchestraAvailable ? orchestraTrailingInset : 0)
     }
 
-    private func orchestraNodeX(width: CGFloat) -> CGFloat {
+    private func orchestraDragLimitX(width: CGFloat) -> CGFloat {
         maxNodeX(width: width) + orchestraExtension
     }
 
@@ -368,9 +340,9 @@ struct IntelligenceSlider: View {
         trackY: CGFloat
     ) -> IntelligenceOrchestraTier? {
         guard orchestraAvailable else { return nil }
-        let orchestraX = orchestraNodeX(width: width)
+        let maxX = maxNodeX(width: width)
         guard abs(point.y - trackY) <= 14,
-              abs(point.x - orchestraX) <= 16
+              abs(point.x - maxX) <= 16
         else { return nil }
 
         return .orchestra
@@ -438,7 +410,7 @@ struct IntelligenceSlider: View {
         at point: CGPoint, width: CGFloat, height _: CGFloat
     ) -> (lane: IntelligenceSliderLane, fraction: Double) {
         let maxX = maxNodeX(width: width)
-        let orchestraX = orchestraNodeX(width: width)
+        let orchestraX = orchestraDragLimitX(width: width)
 
         if orchestraAvailable, point.x > maxX {
             let raw = min(max((point.x - maxX) / (orchestraX - maxX), 0), 1)
