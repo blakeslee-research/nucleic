@@ -26,15 +26,50 @@ public enum OrchestrationMode {
     /// name keeps resolving to the mode rather than being sent to a backend verbatim.
     public static let legacyEffortSentinel = "ultracode"
 
-    /// The real effort level orchestra runs at. The xhigh ceiling is the most thorough the
-    /// API documents; orchestra adds the fan-out consent on top, not a hidden higher level.
+    /// The effort orchestra runs at when the sentinel carries no qualifier — the level every
+    /// Orchestra session used before the supervisor's effort became selectable, so an unqualified
+    /// (or legacy) stored selection keeps behaving exactly as it did.
     public static let resolvedOrchestraEffort = "xhigh"
 
+    /// Separates the sentinel from the supervisor's chosen effort: `"orchestra:max"`. The mode is
+    /// still Orchestra — only the underlying API effort differs — so the qualifier rides on the
+    /// sentinel rather than becoming a second `Session` column: every existing reader keeps
+    /// working (`isOrchestra` is true, the UI still shows "Orchestra"), and the choice persists
+    /// and transfers with the session for free. `xhigh` is stored bare, so the common case
+    /// produces exactly the string it always did.
+    public static let effortQualifierSeparator: Character = ":"
+
+    /// The value to store in `Session.effort` for a supervisor running at `effort`. Falls back to
+    /// the bare sentinel for a nil/unknown effort or for `xhigh` (the unqualified default).
+    public static func qualifiedEffortSentinel(_ effort: String?) -> String {
+        guard let normalized = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            normalized != resolvedOrchestraEffort,
+            EffortLadder.efforts.contains(normalized) || normalized == EffortLadder.proEffort
+        else { return effortSentinel }
+        return "\(effortSentinel)\(effortQualifierSeparator)\(normalized)"
+    }
+
+    /// The sentinel and its optional effort qualifier, or nil when `effort` isn't an Orchestra
+    /// selection at all. Case-insensitive and whitespace-tolerant, like the raw comparison it
+    /// replaced.
+    private static func parse(_ effort: String?) -> (base: String, qualifier: String?)? {
+        guard let normalized = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !normalized.isEmpty
+        else { return nil }
+        let parts = normalized.split(
+            separator: effortQualifierSeparator, maxSplits: 1, omittingEmptySubsequences: false)
+        let base = String(parts[0])
+        guard base == effortSentinel || base == legacyEffortSentinel else { return nil }
+        let qualifier = parts.count > 1 ? String(parts[1]) : nil
+        return (base, (qualifier?.isEmpty ?? true) ? nil : qualifier)
+    }
+
     /// Whether `effort` selects orchestra (case-insensitive, whitespace-tolerant). Accepts the
-    /// legacy "ultracode" token too, so the rename can't strand an already-stored selection.
+    /// legacy "ultracode" token too, so the rename can't strand an already-stored selection, and
+    /// the qualified form (`"orchestra:max"`), so choosing a supervisor effort never reads as
+    /// "not Orchestra" — which would drop the mode's tools and prompt.
     public static func isOrchestra(_ effort: String?) -> Bool {
-        let normalized = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalized == effortSentinel || normalized == legacyEffortSentinel
+        parse(effort) != nil
     }
 
     /// Which side of an Orchestra session a run is: the user-started chat is the `supervisor` (it
@@ -47,11 +82,37 @@ public enum OrchestrationMode {
         case worker
     }
 
-    /// The effort actually handed to a backend: `orchestra` resolves to `xhigh`; everything
-    /// else passes through untouched. One-way — the resolved value never flows back into
-    /// `Session.effort`, so the UI keeps showing "Orchestra".
+    /// The effort actually handed to a backend: an Orchestra selection resolves to its qualifier
+    /// (`"orchestra:max"` → `max`) or to `xhigh` when unqualified; everything else passes through
+    /// untouched. One-way — the resolved value never flows back into `Session.effort`, so the UI
+    /// keeps showing "Orchestra". An unrecognized qualifier resolves to `xhigh` rather than being
+    /// forwarded, so a hand-edited or future-versioned store value can't reach a backend as a
+    /// bogus `--effort`.
     public static func resolvedEffort(_ effort: String?) -> String? {
-        isOrchestra(effort) ? resolvedOrchestraEffort : effort
+        guard let parsed = parse(effort) else { return effort }
+        guard let qualifier = parsed.qualifier,
+            EffortLadder.efforts.contains(qualifier) || qualifier == EffortLadder.proEffort
+        else { return resolvedOrchestraEffort }
+        return qualifier
+    }
+
+    // MARK: - Worker model selection
+
+    /// The sentinel stored in the worker-model setting for **Intelligent**: instead of pinning one
+    /// SKU for every worker, classify each worker's task and let `IntelligenceRouter` pick the model
+    /// (and effort) that suits it. Deliberately not a real SKU — `BackendID.forModel` doesn't know
+    /// it, so it must be resolved to a concrete model before any spawn (see
+    /// `AppStore.orchestraWorkerSelection`); it must never reach a backend as `--model`.
+    public static let intelligentWorkerModel = "nucleic-intelligent"
+
+    /// The model a routed worker falls back to when the router can't resolve one — no provider
+    /// probed yet at launch, or every candidate is quota-blocked. Matches the fixed worker default
+    /// Orchestra shipped with, so the fallback is the behavior users already knew.
+    public static let intelligentWorkerFallbackModel = "claude-sonnet-5"
+
+    /// Whether the worker-model setting selects Intelligent (classifier-chosen) rather than a SKU.
+    public static func isIntelligentWorkerModel(_ model: String?) -> Bool {
+        model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == intelligentWorkerModel
     }
 
     /// The standing prompt appended for the **supervisor** while Orchestra is on. It frames the

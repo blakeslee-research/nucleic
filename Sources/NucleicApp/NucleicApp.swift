@@ -179,9 +179,13 @@ struct NucleicApp: App {
             store.chatDockBounceHook = { DockBounce.shared.setPending($0) }
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
-            store.defaultSupervisorModel = ModelCatalog.storedDefaultSupervisorModel
+            // Normalized through `storedSupervisorChoice` so a supervisor stored before the list was
+            // shortened (or with an effort no longer offered) launches on a real entry.
+            store.defaultSupervisorModel = ModelCatalog.storedSupervisorChoice.model
+            store.defaultSupervisorEffort = ModelCatalog.storedSupervisorChoice.effort
             store.defaultOrchestraWorkerModel = ModelCatalog.storedDefaultOrchestraWorkerModel
             store.defaultOrchestraMaxConcurrentWorkers = ModelCatalog.storedDefaultOrchestraMaxWorkers
+            store.defaultIntelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls

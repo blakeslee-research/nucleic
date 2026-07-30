@@ -252,6 +252,81 @@ struct OrchestraWorkerSlotTests {
         #expect(store.orchestraWorkersRunning == 0)  // the slot came back
     }
 
+    // MARK: - Worker model selection (Intelligent)
+
+    /// With **Intelligent** selected, each worker is routed from its own task rather than pinned to
+    /// one SKU — and, load-bearing, the sentinel is resolved to a real model. Passing it through as
+    /// `--model` would hand the backend a SKU no provider knows.
+    @Test func intelligentWorkerModelRoutesPerTaskAndNeverLeaksTheSentinel() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
+        // Both lanes connected, so routing can pick either provider's candidate.
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        // A one-line typo fix and a substantial backend task must not resolve to the same thing on a
+        // per-task router — that difference IS the feature.
+        let quick = store.orchestraWorkerSelection(
+            task: "fix typo", prompt: "Fix the typo in the README heading.",
+            parent: parent, fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+        let heavy = store.orchestraWorkerSelection(
+            task: "build the API",
+            prompt: "Implement the server endpoint, its data model, and the algorithm behind it.",
+            parent: parent, fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+
+        for selection in [quick, heavy] {
+            let model = try #require(selection.model)
+            #expect(model != OrchestrationMode.intelligentWorkerModel)
+            #expect(BackendID.forModel(model) != nil)  // a real, runnable SKU
+            #expect(selection.routing != nil)  // provenance recorded for "why this model"
+        }
+        #expect(quick.routing?.purpose == .quickFix)
+        #expect(heavy.routing?.purpose == .backendImpl)
+
+        // A pinned SKU is passed straight through, with the caller's effort and no routing note.
+        store.defaultOrchestraWorkerModel = "claude-haiku-4-5"
+        let pinned = store.orchestraWorkerSelection(
+            task: "fix typo", prompt: "Fix the typo.", parent: parent, fallbackEffort: "xhigh")
+        #expect(pinned.model == "claude-haiku-4-5")
+        #expect(pinned.effort == "xhigh")
+        #expect(pinned.routing == nil)
+    }
+
+    /// A spawned worker actually runs the routed model — the selection reaches the created session,
+    /// not just the return value.
+    @Test func spawnedWorkerSessionUsesTheRoutedModel() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let result = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "fix typo", prompt: "Fix the typo in the heading."),
+            parent: parent, project: project)
+        guard case .spawned(let workerID, _, let model) = result else {
+            Issue.record("expected .spawned, got \(result)")
+            return
+        }
+        let reported = try #require(model)
+        #expect(reported != OrchestrationMode.intelligentWorkerModel)
+        let worker = try #require(await store.liveSnapshot(workerID)).session
+        #expect(worker.model == reported)
+        // Routing provenance rides onto the session, so its info panel can say why this model.
+        #expect(worker.routedPurpose == PromptPurpose.quickFix.rawValue)
+        #expect(worker.routedReason?.isEmpty == false)
+
+        await store.teardownOrchestra(supervisor: parentID)
+    }
+
     // MARK: - Plan delegation
 
     /// Submitting a plan spawns a real worker session for EVERY task in EVERY batch at once — batches

@@ -189,8 +189,70 @@ enum ModelCatalog {
 
     static let fallbackModel = "claude-opus-5"
     static let fallbackEffort = EffortLadder.fallbackEffort
-    static let fallbackSupervisorModel = "claude-fable-5"
-    static let fallbackOrchestraWorkerModel = "claude-sonnet-5"
+
+    // MARK: - Orchestra supervisor & worker selection
+
+    /// One "Supervisor model" choice: a model paired with the effort it conducts at. Orchestra used
+    /// to pin every supervisor to `xhigh`; the two levels make that selectable without adding a
+    /// second control, since the only supervisor efforts worth offering are the top two.
+    ///
+    /// The list is deliberately short. A supervisor plans, delegates, and synthesizes — long-horizon
+    /// reasoning work — so it is offered only the two models that lead that lane (Fable 5 on the
+    /// Claude side, GPT-5.6 Sol on the GPT side), one per provider, rather than the whole catalog.
+    struct SupervisorChoice: Hashable, Identifiable {
+        let model: String
+        /// The API effort this choice conducts at — `xhigh` for Deep, `max` for Max.
+        let effort: String
+        /// The level's product name, shown in parentheses after the model.
+        let levelName: String
+
+        var id: String { "\(model)|\(effort)" }
+        var displayName: String { "\(ModelCatalog.displayName(model)) (\(levelName))" }
+    }
+
+    /// The supervisor choices, Claude lane first (matching `models` order).
+    static let supervisorChoices: [SupervisorChoice] = [
+        SupervisorChoice(model: "claude-fable-5", effort: "xhigh", levelName: "Deep"),
+        SupervisorChoice(model: "claude-fable-5", effort: "max", levelName: "Max"),
+        SupervisorChoice(model: "gpt-5.6-sol", effort: "xhigh", levelName: "Deep"),
+        SupervisorChoice(model: "gpt-5.6-sol", effort: "max", levelName: "Max"),
+    ]
+
+    /// Fable 5 at `xhigh` — the model Orchestra already defaulted to, at the effort it already ran,
+    /// so an untouched install behaves exactly as before.
+    static let fallbackSupervisorChoice = supervisorChoices[0]
+    static let fallbackSupervisorModel = fallbackSupervisorChoice.model
+    static let fallbackSupervisorEffort = fallbackSupervisorChoice.effort
+
+    /// The choice matching a stored (model, effort) pair. Falls back to the default for anything
+    /// unrecognized — including a model stored before the list was shortened (an install that had
+    /// picked Opus 5 as its supervisor lands on Fable 5 (Deep) rather than on an empty picker).
+    static func supervisorChoice(model: String?, effort: String?) -> SupervisorChoice {
+        if let exact = supervisorChoices.first(where: { $0.model == model && $0.effort == effort }) {
+            return exact
+        }
+        // A known model whose stored effort is no longer offered keeps the model, at Deep.
+        if let sameModel = supervisorChoices.first(where: { $0.model == model }) { return sameModel }
+        return fallbackSupervisorChoice
+    }
+
+    /// The **Intelligent** worker option: classify each worker's task and let the Intelligence
+    /// router pick the model for it, rather than pinning one SKU for the whole fan-out. Stored as
+    /// `OrchestrationMode.intelligentWorkerModel`, which is not a real SKU and is resolved to a
+    /// concrete model at spawn (`AppStore.orchestraWorkerSelection`).
+    static let intelligentWorkerModel = OrchestrationMode.intelligentWorkerModel
+
+    /// Named for the routing it does, not for "the app picks" — "Auto" is already taken by the
+    /// single reasoning mode the ACP agents expose (see `effortDisplayName`) and by Auto-approve.
+    static let intelligentWorkerDisplayName = "Intelligent"
+
+    static let intelligentWorkerBlurb =
+        "Classifies each worker's task and routes it to the model that suits it, so a quick fix "
+        + "runs cheap and a hard subtask runs strong."
+
+    /// Workers default to Intelligent: a fan-out's subtasks vary far more in difficulty than one
+    /// chat's turns do, so per-task routing is a better default than any single pinned SKU.
+    static let fallbackOrchestraWorkerModel = intelligentWorkerModel
     /// How many Orchestra workers the supervisor may run at once by default. The fan-out
     /// multiplies token usage, so this bounds a single supervisor's concurrent workers rather
     /// than letting an over-eager fan-out spawn an unlimited wave. `0` means "unlimited".
@@ -268,6 +330,9 @@ enum ModelCatalog {
     static let defaultModelKey = "nucleic.defaultModel"
     static let defaultEffortKey = "nucleic.defaultEffort"
     static let defaultSupervisorModelKey = "nucleic.defaultSupervisorModel"
+    /// The supervisor's effort — the "(Deep)" / "(Max)" half of the supervisor choice. Kept as its
+    /// own key rather than folded into the model string so both halves stay independently readable.
+    static let defaultSupervisorEffortKey = "nucleic.defaultSupervisorEffort"
     static let defaultOrchestraWorkerModelKey = "nucleic.defaultOrchestraWorkerModel"
     static let defaultOrchestraMaxWorkersKey = "nucleic.defaultOrchestraMaxConcurrentWorkers"
     static let defaultAutoKey = "nucleic.defaultAuto"
@@ -290,6 +355,15 @@ enum ModelCatalog {
     }
     static var storedDefaultSupervisorModel: String {
         UserDefaults.standard.string(forKey: defaultSupervisorModelKey) ?? fallbackSupervisorModel
+    }
+    static var storedDefaultSupervisorEffort: String {
+        UserDefaults.standard.string(forKey: defaultSupervisorEffortKey) ?? fallbackSupervisorEffort
+    }
+    /// The stored supervisor choice, normalized through ``supervisorChoice(model:effort:)`` so a
+    /// value from before the list was shortened resolves to a real entry.
+    static var storedSupervisorChoice: SupervisorChoice {
+        supervisorChoice(
+            model: storedDefaultSupervisorModel, effort: storedDefaultSupervisorEffort)
     }
     static var storedDefaultOrchestraWorkerModel: String {
         UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel

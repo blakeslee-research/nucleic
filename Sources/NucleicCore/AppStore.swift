@@ -774,7 +774,20 @@ public final class AppStore: ConflictArbiter {
     public var defaultModel: String?
     public var defaultEffort: String?
     public var defaultSupervisorModel: String?
+    /// The effort an Orchestra supervisor runs at — the "(Deep)" / "(Max)" half of the supervisor
+    /// choice in Settings. Stored on the session as a qualified sentinel
+    /// (`OrchestrationMode.qualifiedEffortSentinel`) so the mode stays Orchestra while the
+    /// underlying API effort varies. `nil` keeps the historical fixed `xhigh`.
+    public var defaultSupervisorEffort: String?
+    /// The worker model for Orchestra fan-out — a SKU, or
+    /// `OrchestrationMode.intelligentWorkerModel` for **Intelligent**, which classifies each
+    /// worker's task and routes it (see `orchestraWorkerSelection`).
     public var defaultOrchestraWorkerModel: String?
+    /// The Intelligence level routed workers are resolved at (set by the app from Settings). Level
+    /// is the ambition/budget knob the classifier's purpose is combined with — Orchestra's own
+    /// thoroughness lives in the supervisor and the fan-out, so workers route at the user's
+    /// ordinary default rather than being forced to the top of the ladder.
+    public var defaultIntelligenceLevel: IntelligenceLevel = .fallback
     /// Cap on how many Orchestra workers one supervisor may run concurrently (set by the app from
     /// Settings). `<= 0` means unlimited. Enforced by `spawnOrchestraSubagent`, which parks a
     /// worker's `nucleic_subagent` call until a slot frees, so an over-eager fan-out queues rather
@@ -7010,8 +7023,13 @@ public final class AppStore: ConflictArbiter {
         // supervisor instead. Gated to Control projects, where Orchestra actually runs
         // (`orchestraActive`); the supervisor default falls back to the ordinary model if unset.
         let resolvedModel: String?
+        // The supervisor's *effort* is configurable alongside its model ("Fable 5 (Max)"), so an
+        // Orchestra chat is stored with the qualified sentinel rather than the bare one. `xhigh`
+        // still stores bare, so the default selection produces the same value it always did.
+        var resolvedEffort = effort
         if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {
             resolvedModel = defaultSupervisorModel ?? model ?? defaultModel
+            resolvedEffort = OrchestrationMode.qualifiedEffortSentinel(defaultSupervisorEffort)
         } else {
             resolvedModel = model ?? defaultModel
         }
@@ -7094,7 +7112,7 @@ public final class AppStore: ConflictArbiter {
             parentSessionID: nvrsionBranch != nil ? nil : parentSession?.id,
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
-            model: resolvedModel, effort: effort ?? defaultEffort,
+            model: resolvedModel, effort: resolvedEffort ?? defaultEffort,
             routedPurpose: routing?.purpose.rawValue,
             routedLevel: routing?.level.rawValue,
             routedReason: routing?.reason,
@@ -7290,6 +7308,42 @@ public final class AppStore: ConflictArbiter {
         return created
     }
 
+    /// The model + effort one worker should run at, and the routing provenance when the Intelligence
+    /// router chose them.
+    ///
+    /// With a SKU pinned in Settings, every worker runs it. With **Intelligent**, the worker's own
+    /// task is classified (`HeuristicPurposeClassifier` — deterministic and sub-millisecond, so it's
+    /// safe on this synchronous spawn path, unlike the model-backed layers a composer can await)
+    /// and `IntelligenceRouter` picks the model and effort that suit
+    /// *that* subtask: a typo fix lands on a cheap model, a backend feature on a strong one. That is
+    /// the whole point of the fan-out's cost story — the expensive model supervises, and each worker
+    /// costs what its own task deserves.
+    ///
+    /// `fallbackEffort` is what a pinned-SKU worker runs at (Orchestra's `xhigh` for a supervised
+    /// worker, the parent's effort for a blocking subagent); a routed worker uses the router's effort
+    /// instead. Always returns a concrete SKU — the Intelligent sentinel must never reach a backend.
+    func orchestraWorkerSelection(
+        task: String, prompt: String, parent: Session, fallbackEffort: String?
+    ) -> (model: String?, effort: String?, routing: RoutingNote?) {
+        guard OrchestrationMode.isIntelligentWorkerModel(defaultOrchestraWorkerModel) else {
+            return (defaultOrchestraWorkerModel ?? parent.model, fallbackEffort, nil)
+        }
+        // The short label plus the full instructions: the label carries the supervisor's own summary
+        // of the subtask, which is often the clearest statement of what the work *is*.
+        let verdict = HeuristicPurposeClassifier.classify([task, prompt].joined(separator: "\n"))
+        let resolution = IntelligenceRouter.route(
+            purpose: verdict.purpose,
+            level: defaultIntelligenceLevel,
+            connected: connectedProviders,
+            limits: intelligenceRoutingLimits,
+            codexPro: isCodexPro,
+            fallback: (
+                parent.model ?? defaultModel ?? OrchestrationMode.intelligentWorkerFallbackModel,
+                fallbackEffort ?? EffortLadder.fallbackEffort
+            ))
+        return (resolution.model, resolution.effort, RoutingNote(resolution))
+    }
+
     /// Spawn one Orchestra worker as a first-class Nucleic session — **non-blocking**. It creates the
     /// worker session (so the supervisor gets a `worker_id` to track immediately), registers it with
     /// the supervisor's coordinator, and hands the actual run to a detached task; it does NOT wait for
@@ -7308,7 +7362,10 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
         }
-        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        let selection = orchestraWorkerSelection(
+            task: request.task, prompt: prompt, parent: parent,
+            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+        let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let coordinator = orchestraCoordinator(for: parent.id)
         let workerID: SessionID
@@ -7318,7 +7375,9 @@ public final class AppStore: ConflictArbiter {
             // immediately with a real `worker_id`.
             workerID = try await createSession(
                 in: project, title: title, prompt: prompt,
-                model: workerModel, effort: OrchestrationMode.resolvedOrchestraEffort,
+                model: workerModel,
+                effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
+                routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
                 spawnedBy: parent.id, startRun: false)
         } catch {
@@ -7467,13 +7526,18 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Subagent prompt is required.")
         }
-        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        // Same worker-model resolution as the Orchestra spawn, so an Intelligent selection routes a
+        // blocking subagent too — and, critically, so the sentinel is never passed through as a SKU.
+        let selection = orchestraWorkerSelection(
+            task: request.task, prompt: prompt, parent: parent, fallbackEffort: parent.effort)
+        let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let workerID: SessionID
         do {
             workerID = try await createSession(
                 in: project, title: title, prompt: prompt,
-                model: workerModel, effort: parent.effort,
+                model: workerModel, effort: selection.effort ?? parent.effort,
+                routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
                 spawnedBy: parent.id, startRun: false)
         } catch {

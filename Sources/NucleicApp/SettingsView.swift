@@ -2392,6 +2392,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultModelKey) private var defaultModel = ModelCatalog.fallbackModel
     @AppStorage(ModelCatalog.defaultEffortKey) private var defaultEffort = ModelCatalog.fallbackEffort
     @AppStorage(ModelCatalog.defaultSupervisorModelKey) private var defaultSupervisorModel = ModelCatalog.fallbackSupervisorModel
+    @AppStorage(ModelCatalog.defaultSupervisorEffortKey) private var defaultSupervisorEffort = ModelCatalog.fallbackSupervisorEffort
     @AppStorage(ModelCatalog.defaultOrchestraWorkerModelKey) private var defaultOrchestraWorkerModel = ModelCatalog.fallbackOrchestraWorkerModel
     @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
@@ -2491,20 +2492,31 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Orchestra") {
-                Picker("Supervisor model", selection: $defaultSupervisorModel) {
-                    ForEach(ModelCatalog.models, id: \.self) { sku in
-                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
-                        Text("\(ModelCatalog.displayName(sku))\(badge)")
-                            .tag(sku)
+                // Model + effort in one control: the supervisor conducts (plan, delegate,
+                // synthesize), so only the two long-horizon leaders are offered, each at the top
+                // two efforts. The two halves persist to their own keys — see `supervisorBinding`.
+                Picker("Supervisor model", selection: supervisorBinding) {
+                    ForEach(ModelCatalog.supervisorChoices) { choice in
+                        Text(choice.displayName).tag(choice)
                     }
                 }
+                .help("The model that plans the work and drives the workers. Deep runs at xhigh effort; Max runs at max.")
                 Picker("Worker model", selection: $defaultOrchestraWorkerModel) {
-                    ForEach(ModelCatalog.models, id: \.self) { sku in
-                        let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
-                        Text("\(ModelCatalog.displayName(sku))\(badge)")
-                            .tag(sku)
+                    // Intelligent first, above the fixed SKUs it chooses among.
+                    Text(ModelCatalog.intelligentWorkerDisplayName)
+                        .tag(ModelCatalog.intelligentWorkerModel)
+                    Divider()
+                    // Providers set apart by a separator, as in the composer's model menu.
+                    ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
+                        if index > 0 { Divider() }
+                        ForEach(group, id: \.self) { sku in
+                            let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
+                            Text("\(ModelCatalog.displayName(sku))\(badge)")
+                                .tag(sku)
+                        }
                     }
                 }
+                .help(ModelCatalog.intelligentWorkerBlurb)
                 Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {
                     ForEach(ModelCatalog.orchestraMaxWorkerChoices, id: \.self) { count in
                         Text(count <= 0 ? "Unlimited" : "\(count)").tag(count)
@@ -2597,6 +2609,7 @@ private struct AgentsSettingsTab: View {
         }
         .onChange(of: defaultEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultSupervisorModel) { _, _ in pushDefaults() }
+        .onChange(of: defaultSupervisorEffort) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraMaxWorkers) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
@@ -2656,12 +2669,31 @@ private struct AgentsSettingsTab: View {
             ? "*" : ExternalAgentIntegrationSettings.encodedModels(models)
     }
 
+    /// The supervisor picker's selection, projected over the two stored halves (model + effort) so
+    /// the control is one row while each half keeps its own well-named key. Reads through
+    /// `supervisorChoice(model:effort:)`, so a value stored before the list was shortened resolves
+    /// to a real entry instead of leaving the picker blank.
+    private var supervisorBinding: Binding<ModelCatalog.SupervisorChoice> {
+        Binding(
+            get: {
+                ModelCatalog.supervisorChoice(
+                    model: defaultSupervisorModel, effort: defaultSupervisorEffort)
+            },
+            set: { choice in
+                defaultSupervisorModel = choice.model
+                defaultSupervisorEffort = choice.effort
+            })
+    }
+
     private func pushDefaults() {
         store.defaultModel = defaultModel
         store.defaultEffort = defaultEffort
         store.defaultSupervisorModel = defaultSupervisorModel
+        store.defaultSupervisorEffort = defaultSupervisorEffort
         store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
         store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
+        store.defaultIntelligenceLevel =
+            IntelligenceLevel(rawValue: defaultIntelligenceLevel) ?? .fallback
         store.defaultAuto = defaultAuto
     }
 

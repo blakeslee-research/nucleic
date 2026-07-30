@@ -27,6 +27,59 @@ struct OrchestrationModeTests {
         #expect(OrchestrationMode.resolvedEffort("Orchestra") == "xhigh")
     }
 
+    // MARK: - Supervisor effort qualifier
+
+    /// The supervisor's effort rides on the sentinel ("orchestra:max"). The load-bearing part is that
+    /// it still reads as Orchestra — a qualified value that failed `isOrchestra` would silently drop
+    /// the mode's tools and standing prompt.
+    @Test func qualifiedSentinelStaysOrchestraAndCarriesItsEffort() {
+        #expect(OrchestrationMode.isOrchestra("orchestra:max"))
+        #expect(OrchestrationMode.isOrchestra("  Orchestra:MAX  "))  // trimmed, case-insensitive
+        #expect(OrchestrationMode.resolvedEffort("orchestra:max") == "max")
+        #expect(OrchestrationMode.resolvedEffort("orchestra:xhigh") == "xhigh")
+        // The legacy sentinel takes a qualifier too, so an old session that gets re-saved is fine.
+        #expect(OrchestrationMode.isOrchestra("ultracode:max"))
+        #expect(OrchestrationMode.resolvedEffort("ultracode:max") == "max")
+    }
+
+    /// `xhigh` — what Orchestra always ran at — stores bare, so the default selection produces
+    /// exactly the value it always did and nothing downstream sees a new shape.
+    @Test func defaultSupervisorEffortStoresTheBareSentinel() {
+        #expect(OrchestrationMode.qualifiedEffortSentinel("xhigh") == "orchestra")
+        #expect(OrchestrationMode.qualifiedEffortSentinel(nil) == "orchestra")
+        #expect(OrchestrationMode.qualifiedEffortSentinel("max") == "orchestra:max")
+        // Round-trips: what we store resolves back to what was chosen.
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let stored = OrchestrationMode.qualifiedEffortSentinel(effort)
+            #expect(OrchestrationMode.isOrchestra(stored))
+            #expect(OrchestrationMode.resolvedEffort(stored) == effort)
+        }
+    }
+
+    /// A qualifier that isn't a real effort resolves to xhigh rather than being forwarded — a
+    /// hand-edited or future-versioned store value must never reach a backend as a bogus `--effort`.
+    @Test func unknownQualifierFallsBackToXhigh() {
+        #expect(OrchestrationMode.resolvedEffort("orchestra:bogus") == "xhigh")
+        #expect(OrchestrationMode.resolvedEffort("orchestra:") == "xhigh")
+        #expect(OrchestrationMode.qualifiedEffortSentinel("bogus") == "orchestra")
+        // And a non-Orchestra effort that merely contains a colon is left alone.
+        #expect(OrchestrationMode.isOrchestra("high:max") == false)
+        #expect(OrchestrationMode.resolvedEffort("high:max") == "high:max")
+    }
+
+    // MARK: - Intelligent worker sentinel
+
+    /// The Intelligent sentinel is not a SKU: it must be recognizable, and it must not be mistaken
+    /// for a model (it is resolved to a real one before any spawn).
+    @Test func intelligentWorkerSentinelIsRecognizedAndIsNotASKU() {
+        #expect(OrchestrationMode.isIntelligentWorkerModel(OrchestrationMode.intelligentWorkerModel))
+        #expect(OrchestrationMode.isIntelligentWorkerModel("  Nucleic-Intelligent  "))
+        #expect(OrchestrationMode.isIntelligentWorkerModel("claude-sonnet-5") == false)
+        #expect(OrchestrationMode.isIntelligentWorkerModel(nil) == false)
+        // No provider claims it — which is exactly why it must never be passed through as `--model`.
+        #expect(BackendID.forModel(OrchestrationMode.intelligentWorkerModel) == nil)
+    }
+
     @Test func passesThroughRealEffortLevels() {
         for level in ["low", "medium", "high", "xhigh", "max"] {
             #expect(OrchestrationMode.resolvedEffort(level) == level)
