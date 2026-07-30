@@ -347,11 +347,15 @@ struct NewChatComposer: View {
                 }
                 Spacer()
                 if intelligenceRoutingActive {
-                    IntelligenceSlider(
-                        level: $intelligenceLevel,
-                        enabled: !orchestraSelected && routedRouteAvailable,
-                        animationsSettled: layoutAnimationsEnabled)
-                    orchestraToggle
+                    // The track and Orchestra button read as one compound control.
+                    HStack(spacing: 0) {
+                        IntelligenceSlider(
+                            level: $intelligenceLevel,
+                            enabled: !orchestraSelected && routedRouteAvailable,
+                            orchestraActive: orchestraSelected,
+                            animationsSettled: layoutAnimationsEnabled)
+                        orchestraToggle
+                    }
                     resolvedChip
                 } else {
                     modelMenu

@@ -21,6 +21,8 @@ import SwiftUI
 struct IntelligenceSlider: View {
     @Binding var level: IntelligenceLevel
     var enabled: Bool = true
+    /// Orchestra owns routing while active; the slider becomes a bright, non-interactive meter.
+    var orchestraActive: Bool = false
     /// Off until the mounting composer has settled its first layout
     /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
     var animationsSettled: Bool = true
@@ -54,28 +56,33 @@ struct IntelligenceSlider: View {
     private var displayedLevel: IntelligenceLevel {
         dragFraction.map(IntelligenceSliderMath.nearestLevel(fraction:)) ?? level
     }
+    private var displayedName: String {
+        orchestraActive ? "Orchestra" : displayedLevel.displayName
+    }
+    private var isInteractive: Bool { enabled && !orchestraActive }
+    private var isBright: Bool { enabled || orchestraActive }
 
     var body: some View {
         HStack(spacing: 8) {
             // The level name carries the value for color-vision users and Reduce Motion —
             // fixed width so Quick → Balanced can't reflow the composer row (StreakBadge's
             // pinned-frame rule).
-            Text(displayedLevel.displayName)
+            Text(displayedName)
                 .font(.caption)
-                .foregroundStyle(enabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(isBright ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
                 .monospacedDigit()
                 .frame(width: Self.labelWidth, alignment: .leading)
             track
         }
         .frame(width: Self.preferredWidth, height: 28)
-        .opacity(enabled ? 1 : 0.5)
-        .focusable(enabled)
+        .opacity(isBright ? 1 : 0.5)
+        .focusable(isInteractive)
         // Keep arrow-key adjustment without macOS drawing its persistent blue focus
         // rectangle around this custom-shaped control after a pointer click.
         .focusEffectDisabled()
         .focused($focused)
         .onMoveCommand { direction in
-            guard enabled else { return }
+            guard isInteractive else { return }
             switch direction {
             case .left: step(-1)
             case .right: step(+1)
@@ -92,10 +99,11 @@ struct IntelligenceSlider: View {
             ) {
                 Text("Intelligence")
             }
+            .disabled(!isInteractive)
         }
-        .accessibilityValue(Text(level.displayName))
+        .accessibilityValue(Text(displayedName))
         .help(
-            "Intelligence: \(level.displayName) — picks the model and effort for each "
+            "Intelligence: \(displayedName) — picks the model and effort for each "
                 + "prompt from what it's for. Higher levels spend more capability (and cost).")
         .onAppear { DispatchQueue.main.async { settled = true } }
     }
@@ -103,11 +111,10 @@ struct IntelligenceSlider: View {
     private var track: some View {
         GeometryReader { geo in
             let width = geo.size.width
-            let fraction = dragFraction ?? level.fraction
+            let fraction = orchestraActive ? 1 : (dragFraction ?? level.fraction)
             let nubX = inset + (width - inset * 2) * fraction
-            let fillStart = min(width, inset + trackHeight / 2)
-            let fillWidth = fillStart + (width - fillStart) * fraction
-            let animating = settled && animationsSettled && enabled && energyAnimating
+            let fillWidth = orchestraActive ? width : nubX + trackHeight / 2
+            let animating = settled && animationsSettled && isInteractive && energyAnimating
 
             ZStack(alignment: .leading) {
                 // Rail + detent dots (the dots ahead of the nub stay visible so the number
@@ -148,8 +155,9 @@ struct IntelligenceSlider: View {
                     .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
                     .frame(width: nubSize, height: nubSize)
                     .position(x: nubX, y: geo.size.height / 2)
-                    .opacity(hoveringTrack || dragFraction != nil ? 1 : 0)
+                    .opacity(!orchestraActive && (hoveringTrack || dragFraction != nil) ? 1 : 0)
                     .animation(PanelMotion.hover(reduceMotion), value: hoveringTrack)
+                    .animation(PanelMotion.hover(reduceMotion), value: orchestraActive)
                     // Snap animations run only for click/keyboard jumps — a drag positions
                     // the nub directly every event (ResizeHandle's rule), and `settled`
                     // keeps the restore-time first layout inert.
@@ -159,7 +167,7 @@ struct IntelligenceSlider: View {
                         value: level)
             }
             .contentShape(Rectangle())
-            .gesture(dragGesture(width: width), isEnabled: enabled)
+            .gesture(dragGesture(width: width), isEnabled: isInteractive)
             .onHover { hoveringTrack = $0 }
         }
     }
