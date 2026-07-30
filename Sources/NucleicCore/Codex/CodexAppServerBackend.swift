@@ -169,6 +169,28 @@ public actor CodexAppServerBackend: AgentBackend {
         "user"
     }
 
+    /// Configuration that must be applied identically when a thread is first opened and whenever
+    /// it is resumed in a fresh app-server process. In particular, a containerized resume must
+    /// override a legacy/persisted workspace sandbox or Codex will try to start bwrap inside the
+    /// already-sandboxed Control container before a command can run.
+    nonisolated static func threadRuntimeParams(
+        for run: RunSpec, isHostRun: Bool, approvalPolicy: String
+    ) -> [String: JSONValue] {
+        let containerized = !isHostRun
+        var params: [String: JSONValue] = [
+            "approvalPolicy": .string(approvalPolicy),
+            "approvalsReviewer": .string(Self.approvalsReviewer(autoApprove: run.autoApprove)),
+            "sandbox": .string(CodexRuntimeEnvironment.sandboxMode(
+                containerized: containerized, requested: run.sandbox).rawValue),
+        ]
+        if let instructions = CodexRuntimeEnvironment.developerInstructions(
+            for: run, containerized: containerized)
+        {
+            params["developerInstructions"] = .string(instructions)
+        }
+        return params
+    }
+
     public func send(_ input: AgentInput) async throws {
         // Conversational follow-ups arrive via resume() (single-shot turn model); there is
         // no mid-stream send in v0. Non-conversational streaming would use turn/steer.
@@ -372,35 +394,20 @@ public actor CodexAppServerBackend: AgentBackend {
             //    the preferred resume path; codex loads the thread from its on-disk rollout).
             let threadResult: JSONValue
             if let resumeThreadID {
-                var resumeParams: [String: JSONValue] = [
-                    "threadId": .string(resumeThreadID),
-                    // Override on every resume so changing Auto in the chat header takes effect
-                    // on the very next turn (the app-server persists this for subsequent turns).
-                    "approvalsReviewer": .string(Self.approvalsReviewer(
-                        autoApprove: run.autoApprove)),
-                ]
-                if let prompt = run.appendSystemPrompt {
-                    resumeParams["developerInstructions"] = .string(prompt)
-                }
+                // All environment settings are overrides accepted by thread/resume. Reapply them
+                // every turn: besides honoring current settings, this repairs older threads whose
+                // persisted workspace-write policy would otherwise attempt nested bwrap here.
+                var resumeParams = Self.threadRuntimeParams(
+                    for: run, isHostRun: isHostRun,
+                    approvalPolicy: configuration.approvalPolicy)
+                resumeParams["threadId"] = .string(resumeThreadID)
                 threadResult = try await rpc.request("thread/resume", params: .object(resumeParams))
             } else {
-                var startParams: [String: JSONValue] = [
-                    "cwd": .string(run.worktree),
-                    "approvalPolicy": .string(configuration.approvalPolicy),
-                    "approvalsReviewer": .string(Self.approvalsReviewer(
-                        autoApprove: run.autoApprove)),
-                    // Inside a Nucleic Control container the box itself is the isolation boundary, and
-                    // Codex's own OS sandbox (bwrap/landlock) can't nest in the container's capability
-                    // set — it fails before the command runs ("bwrap: Unexpected capabilities…"). So a
-                    // containerized run disables the inner sandbox (danger-full-access); a run that
-                    // wants a fresh box uses the `linux_container` MCP tool. Host runs keep the default.
-                    "sandbox": .string((isHostRun ? (run.sandbox ?? .workspaceWrite) : .fullAccess).rawValue),
-                ]
+                var startParams = Self.threadRuntimeParams(
+                    for: run, isHostRun: isHostRun,
+                    approvalPolicy: configuration.approvalPolicy)
+                startParams["cwd"] = .string(run.worktree)
                 if let model = run.model { startParams["model"] = .string(model) }
-                // Nucleic's environment guidance is additional, not a base-prompt override.
-                if let prompt = run.appendSystemPrompt {
-                    startParams["developerInstructions"] = .string(prompt)
-                }
                 threadResult = try await rpc.request("thread/start", params: .object(startParams))
             }
             let thread = threadResult["thread"] ?? threadResult

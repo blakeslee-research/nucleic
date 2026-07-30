@@ -352,6 +352,11 @@ Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle
 - **resume:** `thread/resume { threadId, path?, excludeTurns? }` → same shape as `thread/start`,
   returns the thread with `turns` populated. (`thread/fork` branches a new id; `thread/read`
   reads without resuming.)
+- **Nucleic Control override:** every containerized `thread/resume` re-sends
+  `sandbox:"danger-full-access"`, the current approval/reviewer settings, and Nucleic's developer
+  instructions. This is not a reduction in isolation: the outer Control container is the sandbox,
+  while Codex's inner bwrap/landlock sandbox cannot nest there. Reasserting it also repairs older
+  rollouts that persisted `workspace-write` and would otherwise fail before running a command.
 - **interrupt:** `turn/interrupt { threadId, turnId }` → empty `{}` result; server then emits
   `turn/completed` with `status:"interrupted"`. Cleaner than a signal.
 - **shutdown:** `SIGTERM` the process after closing the connection.
@@ -440,6 +445,12 @@ codex exec --json [-o last.txt] [--output-schema schema.json] --sandbox <mode> \
   --ask-for-approval <never|untrusted|on-request> [-m <model>] [-C <worktree>]
 # resume:  codex exec resume <SESSION_ID> | codex exec resume --last [--all]
 ```
+
+For a Nucleic Control container the real launch uses Codex's
+`--dangerously-bypass-approvals-and-sandbox` global flag instead of `--sandbox`: this is precisely
+Codex's externally-sandboxed mode, and prevents a fresh or resumed exec from trying to create a
+nested bwrap sandbox. `-C` is also passed as a global option so the same argv is valid for both
+`exec` and `exec resume`. Nucleic's own MCP tools remain independently approval-gated by Nucleic.
 
 > ✅ **Critical correction (CONFIRMED from `codex-rs/exec/src/exec_events.rs`, rust-v0.139.0):**
 > the `codex exec` JSONL surface is **its own schema — snake_case — and is NOT the app-server
