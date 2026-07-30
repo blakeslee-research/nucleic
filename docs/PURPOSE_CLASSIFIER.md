@@ -163,10 +163,28 @@ A ~22M-parameter encoder saturates quickly on easy prompts but plateaus on the g
 hard ones: mixed intents ("plan and implement…", "update the API docs for the new rate
 limits"), vague drafts, long pasted context where the ask is buried. A second, heavier
 model targets exactly that residual — and is sized so that running it on CPU would be an
-obvious waste, while on ANE/NPU it is still a single-digit-millijoule, sub-60 ms call.
+obvious waste, while on ANE/NPU it is still a millijoule-class, sub-100 ms call.
 
-- **Architecture:** ModernBERT-class encoder, **base size (~150M params)**, multi-task
-  heads trained jointly on the same dataset (plus the hard-case slices §4.1 generates):
+**Sizing (2026 hardware reality).** The accelerators this model gates on have enormous
+headroom relative to any encoder: the Copilot+ floor is 40 TOPS, Intel Panther Lake ~50,
+AMD XDNA2 ~60, and Snapdragon X2 Elite's Hexagon 80–85 TOPS — the class of hardware that
+runs quantized **7B** LLMs at usable rates ([NPU comparison](https://localaimaster.com/blog/npu-comparison-2026),
+[X2 Elite coverage](https://markets.financialcontent.com/stocks/article/tokenring-2026-2-5-the-85-tops-revolution-qualcomms-snapdragon-x2-elite-redefines-the-ai-pc-era-at-ces-2026),
+[NPU guide](https://www.solidaitech.com/2026/05/npu-neural-processing-unit-complete-guide.html));
+the ANE side routinely serves Apple's ~3B foundation model. So the deep model is sized by
+*task saturation*, not by hardware: past roughly half a billion parameters, **encoder**
+accuracy on a fixed 8-way task flattens, and the next meaningful step up is a 1–3B
+generative decoder — rejected, because it reintroduces exactly what this plan removes
+(uncalibrated generation, hundreds of ms, GB-scale memory residency) for negligible
+classification gain. Target ship size: **large-class encoder, ~400M params**, decided by
+ablation (below), with the older base size kept as a pipeline ablation rung rather than a
+shipping artifact.
+
+- **Architecture:** ModernBERT-class encoder, **large size (~400M params; ~150M base
+  variant trained as an ablation rung)**, **512-token window** (the hard cases are long —
+  pasted stack traces and context-buried asks are where the extra capacity pays),
+  multi-task heads trained jointly on the same dataset (plus the hard-case slices §4.1
+  generates):
   1. **purpose** — the same 8-way softmax (same calibration contract as `purpose-lite`);
   2. **secondary purpose / mixed-intent** — a second softmax + "is mixed" flag, so a
      genuinely two-purpose prompt is *known* to be mixed instead of low-confidence; the
@@ -176,14 +194,19 @@ obvious waste, while on ANE/NPU it is still a single-digit-millijoule, sub-60 ms
      labels in the synthesis pass). *Advisory only* in v1: surfaced in the chip tooltip
      ("reads like a Deep-level task") and recorded in the routing note. The slider remains
      the user's budget dial; auto-level is a separate future decision, not smuggled in.
-- **Artifact budget:** ≤ 160 MB (fp16). Too big to bundle: shipped as an on-demand
+- **Artifact budget:** ≤ 850 MB fp16 / ≤ 450 MB int8 (the QNN/NPU builds take the int8-QDQ
+  variant; Core ML takes fp16 for the ANE). Far too big to bundle: shipped as an on-demand
   downloadable asset (Settings › Intelligence "Download the deep classifier", plus a
   first-run offer on eligible hardware), version-pinned alongside the app like the
   macOS-VM base images are. `purpose-lite` stays bundled so classification never depends
   on a download.
-- **Same export discipline as 4.2:** fixed 1×256-token shape (longer window than lite —
-  the hard cases are long), fp16, both ONNX and Core ML variants, same tokenizer spec,
-  same threshold JSON schema.
+- **Ablation ladder, decided by gates not vibes:** the pipeline trains lite (22M),
+  deep-base (~150M), and deep-large (~400M) from the same dataset; §8's gates pick what
+  ships. Deep-large must beat deep-base by ≥ 2 points on the hard slice to justify its
+  size — if it doesn't, the dataset (not the parameter count) is the bottleneck, base
+  ships, and the next investment goes into data.
+- **Same export discipline as 4.2:** fixed 1×512-token shape, fp16 (+ int8-QDQ variant),
+  both ONNX and Core ML artifacts, same tokenizer spec, same threshold JSON schema.
 - **Model selection at runtime** (per machine, decided once per launch and re-checked on
   asset/hardware change):
   - deep model present **and** verified accelerator-resident (§5/§6 checks) → **deep is
@@ -348,13 +371,16 @@ path to the slider later, for free.
    ≥ 95%; per-purpose recall ≥ 85% (no label allowed to rot silently while the average
    looks fine). **`purpose-deep`: ≥ 97% overall, and ≥ +5 points over lite on the frozen
    *hard slice*** (the mixed-intent/ambiguous split §4.1 curates) — if deep can't beat
-   lite where it matters, it doesn't ship, however good its average.
+   lite where it matters, it doesn't ship, however good its average. Within the deep
+   ladder, large ships over base only on a ≥ 2-point hard-slice win (§4.3's ablation
+   rule); otherwise base ships and the delta funds dataset work instead.
 2. **Tier-drift invariant** re-run over *model* predictions (not just heuristics), for
    both models: every test-set misroute within one cost tier at all levels/lanes — and for
    deep's mixed-intent path, the primary+secondary blend rule proven to stay in-bound.
 3. **Parity gates:** Core ML↔ONNX label agreement ≥ 99.5% per model (§4.4); C#↔Swift
    threshold config is one shared JSON so acceptance semantics can't fork.
-4. **Latency:** lite p95 ≤ 20 ms; deep p95 ≤ 60 ms on the accelerator it's gated to.
+4. **Latency:** lite p95 ≤ 20 ms; deep p95 ≤ 100 ms *on the accelerator it's gated to*
+   (still several debounce ticks under the 700 ms window, and never on the send path).
    Measured in eval.py and asserted loosely in a perf smoke test.
 5. **Accelerator-residency gates** (goal #5 made falsifiable):
    - macOS: `MLComputePlan` ANE-op share ≥ the per-artifact floor emitted at conversion,
@@ -391,12 +417,16 @@ path to the slider later, for free.
   precisely because "it runs" and "it runs on the ANE" are different facts. Biggest
   practical trigger: an op or shape introduced by a future retrain; the per-artifact
   residency floor makes that regress loudly at conversion time.
-- **Deep-model distribution:** ~160 MB is an on-demand asset, not app payload — needs the
-  download/verify/pin plumbing (reuse the macOS-VM base-image asset pattern) and an
-  offline story (lite covers it).
-- **ANE generation spread:** M1-era ANEs are markedly slower than M3/M4-era ones; the
-  deep model's 60 ms budget is set against the oldest supported silicon, and the §4.3
-  cascade posture is the pre-planned retreat if that budget fails there.
+- **Deep-model distribution:** up to ~850 MB fp16 is decisively an on-demand asset, not
+  app payload — needs the download/verify/pin plumbing (reuse the macOS-VM base-image
+  asset pattern), a metered-connection-aware download UI, and an offline story (lite
+  covers it). Memory residency (~1 GB warm for deep-large fp16) also argues for unloading
+  the deep model after composer idle — add an idle-unload timer to `PurposeMLClassifier`.
+- **ANE/NPU generation spread:** M1-era ANEs and 40-TOPS-floor NPUs are far slower than
+  the 2026 flagships the sizing research describes; the deep model's 100 ms budget is set
+  against the *oldest supported* silicon, not the Snapdragon X2 class, and the §4.3
+  cascade posture (plus shipping deep-base instead of deep-large per the ablation rule) is
+  the pre-planned retreat if that budget fails there.
 - **Open:** should the in-session per-turn re-route also use the model on Windows
   renderers, or only at chat start? (Proposed: same as macOS — every turn; the wire
   request is cheap.)
@@ -417,7 +447,7 @@ path to the slider later, for free.
 | 5 | Eval hardening | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
 | 6 | Wire routing verbs | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
 | 7 | Windows ML runtime (with the port's §7 renderer) | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, `SetEpSelectionPolicy(MAX_EFFICIENCY)`, explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
-| 8 | `purpose-deep` training + heads | ModernBERT-class multi-task checkpoint (purpose / secondary+mixed / difficulty), ≤ 160 MB fp16 artifacts, hard-slice +5pt gate, mixed-intent blend rule in router + tests |
+| 8 | `purpose-deep` training + heads | ModernBERT-class multi-task checkpoints at base (~150M) *and* large (~400M), 512-token window, ≤ 850 MB fp16 / ≤ 450 MB int8 artifacts, hard-slice +5pt-over-lite and large-vs-base ablation gates, mixed-intent blend rule in router + tests |
 | 9 | Deep-model distribution + selection | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
 | 10 | Rollout | dark-ship + local A/B logging, lite default flip, deep one cycle later, AFM layer retirement |
 
