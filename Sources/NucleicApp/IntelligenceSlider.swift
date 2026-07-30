@@ -1,0 +1,243 @@
+import NucleicCore
+import SwiftUI
+
+/// The composer's Intelligence control: a five-stop slider whose fill "energizes" as the
+/// level rises — the fill behind the nub carries a traveling shimmer that speeds up, and a
+/// glow that brightens, with each stop, cresting into the signature orchestra gold at Max.
+/// Replaces the Model + Effort menus when Intelligence routing is on.
+///
+/// Design lineage (deliberate, so it feels native to the app):
+/// - drag mechanics from `ResizeHandle` — the nub is positioned directly from the gesture
+///   and never animated while dragging, so it can't lag the cursor;
+/// - the intensity ramp from `StreakBadge` — the animation accelerates and brightens with
+///   the level and "only ever adds light";
+/// - the glow layering from `OrchestraGlow` — a color crest plus two stacked shadows, with
+///   the same deferred-`settled` guard so restore-time layout can't sweep the effect into
+///   place; Reduce Motion holds the shimmer steady at a mid phase instead of removing it.
+///
+/// The level is never conveyed by hue alone (`ColorVisionMode` palettes vary): fill length,
+/// detent dots, and the fixed-width level name all carry it too.
+struct IntelligenceSlider: View {
+    @Binding var level: IntelligenceLevel
+    var enabled: Bool = true
+    /// Off until the mounting composer has settled its first layout
+    /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer holds still before that.
+    var animationsSettled: Bool = true
+
+    @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Non-nil while the nub is being dragged — the displayed position, magnetized toward
+    /// detents. The binding only commits on release.
+    @State private var dragFraction: Double?
+    /// One-runloop-deferred animation gate (the `OrchestraGlow` idiom): without it, the
+    /// shimmer's first phase and any level animation can sweep up the control's initial
+    /// layout and visibly slide it into place on window restore.
+    @State private var settled = false
+    @FocusState private var focused: Bool
+
+    private let trackHeight: CGFloat = 6
+    private let nubSize: CGFloat = 16
+    /// The nub center's travel inset from the track ends (half the nub, so it never
+    /// overhangs the capsule).
+    private var inset: CGFloat { nubSize / 2 }
+    /// Fixed footprint in the composer row (label + track); geometry inside adapts.
+    static let preferredWidth: CGFloat = 190
+    private static let labelWidth: CGFloat = 60
+
+    var body: some View {
+        HStack(spacing: 6) {
+            // The level name carries the value for color-vision users and Reduce Motion —
+            // fixed width so Quick → Balanced can't reflow the composer row (StreakBadge's
+            // pinned-frame rule).
+            Text(level.displayName)
+                .font(.caption)
+                .foregroundStyle(enabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+                .monospacedDigit()
+                .frame(width: Self.labelWidth, alignment: .leading)
+            track
+        }
+        .frame(width: Self.preferredWidth, height: 20)
+        .opacity(enabled ? 1 : 0.5)
+        .focusable(enabled)
+        .focused($focused)
+        .onMoveCommand { direction in
+            guard enabled else { return }
+            switch direction {
+            case .left: step(-1)
+            case .right: step(+1)
+            default: break
+            }
+        }
+        .accessibilityRepresentation {
+            Slider(
+                value: Binding(
+                    get: { Double(level.rawValue) },
+                    set: { level = IntelligenceLevel(rawValue: Int($0.rounded())) ?? level }
+                ),
+                in: 1...Double(IntelligenceLevel.allCases.count), step: 1
+            ) {
+                Text("Intelligence")
+            }
+        }
+        .accessibilityValue(Text(level.displayName))
+        .help(
+            "Intelligence: \(level.displayName) — picks the model and effort for each "
+                + "prompt from what it's for. Higher levels spend more capability (and cost).")
+        .onAppear { DispatchQueue.main.async { settled = true } }
+    }
+
+    private var track: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let fraction = dragFraction ?? level.fraction
+            let nubX = inset + (width - inset * 2) * fraction
+            let animating = settled && animationsSettled && enabled
+
+            ZStack(alignment: .leading) {
+                // Rail + detent dots (the dots ahead of the nub stay visible so the number
+                // of stops — and how many remain — reads without color).
+                Capsule()
+                    .fill(Color.secondary.opacity(0.18))
+                    .frame(height: trackHeight)
+                ForEach(IntelligenceLevel.allCases) { stop in
+                    Circle()
+                        .fill(Color.secondary.opacity(stop.fraction <= fraction ? 0 : 0.4))
+                        .frame(width: 2, height: 2)
+                        .position(
+                            x: inset + (width - inset * 2) * stop.fraction,
+                            y: geo.size.height / 2)
+                }
+
+                // The energy fill behind the nub: gradient crest + traveling shimmer +
+                // level-scaled glow. Purely decorative — never eats the drag.
+                IntelligenceEnergyFill(
+                    fraction: fraction, accent: palette.accent,
+                    animating: animating && !reduceMotion)
+                    .frame(width: max(trackHeight, nubX + trackHeight / 2), height: trackHeight)
+                    .clipShape(Capsule())
+                    .shadow(
+                        color: AppTheme.orchestra.opacity(0.10 + 0.35 * fraction * fraction),
+                        radius: 6 * fraction)
+                    // The outer bloom only wakes near the top of the range (OrchestraGlow's
+                    // second shadow) — Max visibly radiates, Balanced just glows.
+                    .shadow(
+                        color: AppTheme.orchestra.opacity(max(0, fraction - 0.75) * 4 * 0.35),
+                        radius: 14 * fraction)
+                    .allowsHitTesting(false)
+
+                // The nub: brightens toward gold with the level, never animated mid-drag.
+                Circle()
+                    .fill(nubColor(fraction: fraction))
+                    .overlay(Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
+                    .frame(width: nubSize, height: nubSize)
+                    .position(x: nubX, y: geo.size.height / 2)
+                    // Snap animations run only for click/keyboard jumps — a drag positions
+                    // the nub directly every event (ResizeHandle's rule), and `settled`
+                    // keeps the restore-time first layout inert.
+                    .animation(
+                        dragFraction == nil && settled
+                            ? PanelMotion.indicator(reduceMotion) : nil,
+                        value: level)
+            }
+            .contentShape(Rectangle())
+            .gesture(dragGesture(width: width), isEnabled: enabled)
+        }
+    }
+
+    /// Click-to-jump and drag in one gesture: minimumDistance 0 means a plain click lands
+    /// on `onChanged` once and snaps on release. Local coordinates are safe here (unlike
+    /// `ResizeHandle`) because the control itself never moves while dragging.
+    private func dragGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                let raw = IntelligenceSliderMath.fraction(
+                    atX: value.location.x, trackWidth: width, inset: inset)
+                dragFraction = IntelligenceSliderMath.magnetized(fraction: raw)
+            }
+            .onEnded { value in
+                let landed = IntelligenceSliderMath.level(
+                    atX: value.location.x, trackWidth: width, inset: inset)
+                dragFraction = nil
+                if landed != level { level = landed }
+            }
+    }
+
+    private func step(_ delta: Int) {
+        if let next = IntelligenceLevel(rawValue: level.rawValue + delta) { level = next }
+    }
+
+    /// Accent → orchestra gold crest for the nub (a stacked-opacity blend, so it holds up
+    /// across the dynamic light/dark palette colors without color-space math).
+    private func nubColor(fraction: Double) -> AnyShapeStyle {
+        AnyShapeStyle(
+            palette.accent.blendedTowardOrchestra(fraction * fraction))
+    }
+}
+
+/// The animated fill: a base accent→gold gradient whose gold share grows with the level,
+/// plus a traveling specular band whose period shortens from a lazy 3 s at Quick to a brisk
+/// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp, softened for a persistent
+/// control). `animating == false` (Reduce Motion, unsettled first layout, disabled) holds
+/// the band at a fixed mid phase — the intensity still reads, nothing moves.
+private struct IntelligenceEnergyFill: View {
+    var fraction: Double
+    var accent: Color
+    var animating: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !animating)) { context in
+            Canvas { graphics, size in
+                let gold = AppTheme.orchestra
+                // Base fill: accent shading into gold; the gold share scales with level so
+                // Quick reads as the project accent and Max unmistakably as orchestra gold.
+                let base = Gradient(stops: [
+                    .init(color: accent.opacity(0.55 + 0.25 * fraction), location: 0),
+                    .init(color: gold.opacity(0.25 + 0.75 * fraction), location: 1),
+                ])
+                let rect = CGRect(origin: .zero, size: size)
+                graphics.fill(
+                    Path(rect),
+                    with: .linearGradient(
+                        base, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)))
+
+                // Traveling shimmer band. Phase from wall clock; frozen mid-track when not
+                // animating (hold, don't remove — the repo's Reduce Motion convention).
+                let period = 3.0 - 2.1 * fraction
+                let time = context.date.timeIntervalSinceReferenceDate
+                let phase = animating
+                    ? (time.truncatingRemainder(dividingBy: period)) / period : 0.5
+                let bandWidth = max(14, size.width * 0.25)
+                // Sweep from fully off the left edge to fully off the right, so the band
+                // enters and exits cleanly instead of popping.
+                let bandCenter = (size.width + bandWidth * 2) * phase - bandWidth
+                let band = Gradient(stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .white.opacity(0.18 + 0.30 * fraction), location: 0.5),
+                    .init(color: .clear, location: 1),
+                ])
+                graphics.fill(
+                    Path(rect),
+                    with: .linearGradient(
+                        band,
+                        startPoint: CGPoint(x: bandCenter - bandWidth, y: 0),
+                        endPoint: CGPoint(x: bandCenter + bandWidth, y: 0)))
+            }
+        }
+    }
+}
+
+extension Color {
+    /// Blend this color toward the orchestra gold by `amount` (0…1) — done with an overlay
+    /// blend rather than component math so the dynamic (appearance-resolving) colors keep
+    /// resolving per appearance.
+    fileprivate func blendedTowardOrchestra(_ amount: Double) -> some ShapeStyle {
+        let clamped = min(max(amount, 0), 1)
+        return LinearGradient(
+            colors: [
+                self.opacity(1 - clamped * 0.85),
+                AppTheme.orchestra.opacity(0.15 + clamped * 0.85),
+            ],
+            startPoint: .top, endPoint: .bottom)
+    }
+}

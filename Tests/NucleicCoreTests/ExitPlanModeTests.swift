@@ -38,4 +38,23 @@ import Testing
     @Test func toolNameMatchesClaudeWire() {
         #expect(ExitPlanMode.toolName == "ExitPlanMode")
     }
+
+    @Test func explicitDecisionToolsBypassAutoApproval() {
+        #expect(NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: ExitPlanMode.toolName))
+        #expect(NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: AskUserQuestion.toolName))
+        #expect(!NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: "Read"))
+        #expect(!NucleicApprovalPolicy.shouldAutoApprove(
+            autoApprove: true, risk: .readOnly, requiresExplicitUserDecision: true))
+    }
+
+    @Test func rejectionKeepsClaudeInPlanMode() {
+        #expect(ExitPlanMode.rejectionReason.contains("Stay in plan mode"))
+    }
+
+    @Test func revisionCarriesTrimmedFeedbackAndKeepsPlanning() {
+        let reason = ExitPlanMode.revisionReason(feedback: "  Add rollback steps. \n")
+        #expect(reason?.contains("Add rollback steps.") == true)
+        #expect(reason?.contains("Stay in plan mode") == true)
+        #expect(ExitPlanMode.revisionReason(feedback: "  \n ") == nil)
+    }
 }

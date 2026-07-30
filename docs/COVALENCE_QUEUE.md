@@ -118,3 +118,65 @@ compact.
 - The queued (parked) dispatch is durable on Macs only; a phone with zero reachable hosts
   reports "No Covalence host can take this chat" rather than parking (its host connections are
   the queue's substrate — a follow-up could park in `CastCache`-style local storage).
+
+## 7. Remote environments (planned — added 2026-07-29)
+
+The queue above moves whole *sessions*; Covalence's planned second service moves
+*environments*. An agent keeps running exactly where it is, but the containers/VMs its tools
+ask for may be served by **another mesh member** as remote environments: a Windows host's
+agent leases a real macOS VM from a Mac in the mesh (the one subsystem WINDOWS_PORT can never
+have locally); an Apple-silicon host leases a *native* x86_64 Linux VM/container from an amd64
+member instead of emulating under qemu (and an amd64 member borrows native arm64 the other
+way); any member leases a **Windows VM** from a Windows member — Hyper-V on Windows metal,
+the same each-OS-served-natively-by-its-own-platform rule as macOS on Apple silicon — whose
+WSL engine also serves the Linux classes cheaply, and an `android` class (WSA where present,
+the Android Emulator durably) covers mobile-app work; a cloud runner leases tier-2 desktops
+and macOS VMs from the user's own Macs.
+
+How it relates to the queue's rules — deliberately different on each point:
+
+- **The issuing device IS a legitimate target.** Invariant §1.1 ("Covalence never selects the
+  issuing device") is about *where work runs*; here the session stays put, and the Mac in
+  front of you serving a VM to a cloud session is precisely the feature.
+- **Leasing itself changes no ownership.** The unit is a fenced, idle-reaped **lease** on the
+  serving member, not a session transfer — a dead borrower can never pin a VM slot, and the
+  serving member's own caps (`nucleic.macvm.maxConcurrent`, container caps) plus a per-class
+  Settings opt-in govern what it will serve. (When co-location *does* move a leased session —
+  last bullet below — that is the queue's ordinary rebalance acting on its ordinary rules,
+  not the lease.)
+- **Placement reuses the scorer, plus two preferences.** Candidates come from an additive
+  `environmentProfile` on the `RunnerPresence` card (the presence-field extension §6
+  anticipated: classes served, native/emulated arches, per-class capacity); the broker
+  prefers native arch over emulation and LAN/tailnet paths over the relay (computer-use
+  frames are heavy, and the live workspace mount pays a round trip per cold read), then
+  falls back to the same least-loaded discipline as dispatch.
+- **Wire and approvals follow the house recipe.** Capability-gated additive `env*` verbs
+  (`WireCapabilities.canServeEnvironments`), E2EE end to end, and every environment tool call
+  still surfaces on the *owning* session's approval pipeline before touching the serving
+  member.
+
+- **The workspace rides the lease as a live mount.** The environment sees the session's real
+  worktree with local-virtiofs semantics — an owner-answered mesh file service the serving
+  member bridges into the guest (FUSE → virtiofs / bind mount) — not a snapshot copied in and
+  synced back.
+- **Bad paths move the agent, not the bytes — and that IS this queue's job.** A lease's
+  agent↔environment leg is thick (file service, exec streams, frames); the user's steering
+  leg is thin (the same event stream a phone follows on cellular). When the owner's path to
+  the serving member is poor — the hotspot-tethered laptop borrowing the desk Mac's VM — the
+  §3 sweep gains a **co-location term** (fed by a measured peer-RTT path signal on the
+  presence card, another of the additive fields §6 anticipated): a Covalence-managed session
+  with an active or pending lease rebalances toward the member with the best path to the
+  server, ideally the serving member itself, where the environment becomes local and the
+  mesh-environment machinery drops out entirely — sessions and transcripts already replicate
+  across the mesh, so the move is the ordinary between-turn 2PC transfer picking the session
+  up where it left off. Every §3 gate applies (never mid-turn, typing veto, cooldown). A
+  **Here** session is not auto-moved by default — "Here" is an explicit run-target choice —
+  the UI offers the move instead, via the existing Move-to-Mac flow. An opt-in toggle
+  (Settings ▸ Covalence ▸ "Move 'Here' sessions for a clear win",
+  `nucleic.covalence.hereAutoMove`, default off) extends the sweep to Here sessions on a
+  *clear purpose only* — an active or pending lease whose co-location gain crosses the
+  path-quality threshold (reducing virtualization/container latency), never the ordinary
+  load margin — under every §3 gate, with the move surfaced in the transcript.
+
+Full design — broker seam, lease shape, the mesh file service, computer-use in v1, honesty
+notes — lives in [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §4.1 (work-queue item §0.2/9).

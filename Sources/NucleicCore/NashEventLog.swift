@@ -480,38 +480,76 @@ public final class NashEventLog {
     /// The one emission that does not simply append is a command's completion: when nash already
     /// announced that command as running (docs/NASH.md §5.1), the finished row **replaces** the
     /// in-flight one where it sits rather than landing as a second row for the same command — see
-    /// ``retireRunningRow(sessionID:call:event:)``.
+    /// ``append(_:sessionID:call:to:)``.
     @discardableResult
     public func record(
         sessionID: SessionID, call: MCPApprovalServer.ShellReportCall,
         environment: NashEnvironment? = nil, at: Date = Date()
     ) -> NashEvent {
-        // A running row is stamped with when its command *started*, not when we heard about it:
-        // nash waits out its announce threshold and then the batch waits out a flush, so a row
-        // clocked from arrival would show a build as a second younger than it is — and would keep
-        // that error for as long as the row counts up. The completion inherits this stamp, so the
-        // finished row also sits at the time the command began.
-        var at = at
-        if case .execStart(_, _, let elapsedMs, _) = call.kind {
-            at -= Double(elapsedMs) / 1000
+        record(sessionID: sessionID, calls: [call], environment: environment, at: at)[0]
+    }
+
+    /// Record one nash **batch** — every event of a `/shell-event` post, in the order nash emitted
+    /// them. Returns the rows as they landed, one per call.
+    ///
+    /// This is the shape the live route delivers (docs/NASH_STREAM_PERF_PLAN.md §P1): a batch of up
+    /// to 200 events costs *one* in-place mutation of the session's ring, one trim, and therefore
+    /// one `@Observable` invalidation, rather than paying all three per event. The ring is mutated
+    /// through ``withRing(_:_:)`` so appending never copies the 1000-row buffer.
+    @discardableResult
+    public func record(
+        sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall],
+        environment: NashEnvironment? = nil, at: Date = Date()
+    ) -> [NashEvent] {
+        guard !calls.isEmpty else { return [] }
+        var landed: [NashEvent] = []
+        landed.reserveCapacity(calls.count)
+        // Trimming is deferred to the end of the batch so the ring is walked once; the in-flight
+        // rows the trim invalidates are pruned after, outside the ring's exclusive access.
+        var trimmedFrom: UInt64?
+        withRing(sessionID) { bucket in
+            for call in calls {
+                // A running row is stamped with when its command *started*, not when we heard about
+                // it: nash waits out its announce threshold and then the batch waits out a flush, so
+                // a row clocked from arrival would show a build as a second younger than it is — and
+                // would keep that error for as long as the row counts up. The completion inherits
+                // this stamp, so the finished row also sits at the time the command began.
+                var at = at
+                if case .execStart(_, _, let elapsedMs, _) = call.kind {
+                    at -= Double(elapsedMs) / 1000
+                }
+                let event = Self.project(
+                    seq: nextSeq, at: at, sessionID: sessionID,
+                    environment: environment ?? call.environment ?? .agent,
+                    shellID: call.shellID ?? "", kind: call.kind)
+                landed.append(append(event, sessionID: sessionID, call: call, to: &bucket))
+            }
+            if bucket.count > capacity {
+                bucket.removeFirst(bucket.count - capacity)
+                trimmedFrom = bucket.first?.seq ?? 0
+            }
         }
-        let event = Self.project(
-            seq: nextSeq, at: at, sessionID: sessionID,
-            environment: environment ?? call.environment ?? .agent, shellID: call.shellID ?? "",
-            kind: call.kind)
+        if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
+        return landed
+    }
+
+    /// Land one projected row in `bucket` — appending it, or folding it into the in-flight row it
+    /// completes — and do the bookkeeping that follows. Returns the row as it landed.
+    ///
+    /// Takes the ring `inout` rather than reaching for `eventsBySession`, because its caller is
+    /// already holding that property under exclusive access (see ``withRing(_:_:)``); everything
+    /// else it touches is a different property.
+    private func append(
+        _ event: NashEvent, sessionID: SessionID, call: MCPApprovalServer.ShellReportCall,
+        to bucket: inout [NashEvent]
+    ) -> NashEvent {
         if case .exec = call.kind,
-            let landed = retireRunningRow(sessionID: sessionID, call: call, event: event)
+            let landed = retireRunningRow(sessionID: sessionID, call: call, event: event, in: &bucket)
         {
             return landed
         }
         nextSeq += 1
-        var bucket = eventsBySession[sessionID] ?? []
         bucket.append(event)
-        if bucket.count > capacity {
-            bucket.removeFirst(bucket.count - capacity)
-            pruneRunningRows(sessionID: sessionID, below: bucket.first?.seq ?? 0)
-        }
-        eventsBySession[sessionID] = bucket
         environmentsBySession[sessionID, default: []].insert(event.environment)
         // An in-flight row is a *promise* of a row, not one of its own: it is not counted (its
         // completion is the emission nash made), not written to the durable feed (a running row
@@ -528,6 +566,18 @@ public final class NashEventLog {
         totalsBySession[sessionID, default: [:]][event.kind, default: 0] += 1
         enqueue(event)
         return event
+    }
+
+    /// Mutate one session's ring **in place**.
+    ///
+    /// `&eventsBySession[sessionID, default: []]` threads `_modify` accessors all the way down — the
+    /// `@Observable` property's and the dictionary subscript's — so the body writes straight into
+    /// the stored buffer: no copy-on-write of the 1000-row array, and exactly one
+    /// willSet/didSet pair for the whole body however many rows it appends. Reading or writing
+    /// `eventsBySession` from inside `body` would overlap that exclusive access, so the body is
+    /// handed the ring and must use it.
+    private func withRing<R>(_ sessionID: SessionID, _ body: (inout [NashEvent]) -> R) -> R {
+        body(&eventsBySession[sessionID, default: []])
     }
 
     /// Identity of one command run in flight: nash's per-shell gate token, scoped by the shell that
@@ -559,20 +609,22 @@ public final class NashEventLog {
     ///
     /// A row the ring has already trimmed away is *not* resurrected: the key is dropped and the
     /// completion appends like any other, because a row nobody can see is not one to update.
+    ///
+    /// `bucket` is the session's ring, held `inout` by the batch that is recording into it — the
+    /// row this folds into may well have been appended by an earlier call of the same batch.
     private func retireRunningRow(
-        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall, event: NashEvent
+        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall, event: NashEvent,
+        in bucket: inout [NashEvent]
     ) -> NashEvent? {
         guard let key = runningKey(sessionID: sessionID, call: call),
             let seq = runningRows.removeValue(forKey: key),
-            var bucket = eventsBySession[key.sessionID],
             // Newest-last, and a running row is by definition recent, so this finds it immediately.
             let index = bucket.lastIndex(where: { $0.seq == seq })
         else { return nil }
         let landed = bucket[index].completed(by: event)
         bucket[index] = landed
-        eventsBySession[key.sessionID] = bucket
-        indexPipelineStage(landed, sessionID: key.sessionID)
-        totalsBySession[key.sessionID, default: [:]][landed.kind, default: 0] += 1
+        indexPipelineStage(landed, sessionID: sessionID)
+        totalsBySession[sessionID, default: [:]][landed.kind, default: 0] += 1
         enqueue(landed)
         return landed
     }

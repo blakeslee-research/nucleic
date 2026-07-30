@@ -87,6 +87,16 @@ struct SessionDetailView: View {
     /// Override: under "Only on home view", still surface the pill here when this chat's model's
     /// provider has an active incident (see `showsStatusIndicator`).
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
+    /// Intelligence routing (the slider): on by default; the Settings toggle restores the
+    /// manual Model + Effort menus. A chat only routes if it *started* routed
+    /// (`session.routedPurpose != nil`) — see `intelligenceRoutingActive`.
+    @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
+    /// The slider's level for the next turn. Seeded from the session's recorded routed
+    /// level when the chat opens; changing it re-routes the next turn immediately.
+    @State private var intelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
+    /// Classifies the in-flight draft's purpose (debounced) so the next turn's routing is
+    /// resolved by send time. Created on appear.
+    @State private var purposeService: PromptPurposeService?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -160,7 +170,8 @@ struct SessionDetailView: View {
     private var effectiveModel: String { session?.model ?? store.defaultModel ?? ModelCatalog.fallbackModel }
     private var effectiveEffort: String {
         let raw = ModelCatalog.clampedEffort(
-            session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+            session?.effort ?? store.defaultEffort ?? ModelCatalog.fallbackEffort,
+            for: effectiveModel, codexPro: store.isCodexPro)
         // Orchestra requires Nucleic Control; if the session's project isn't under control, fall
         // back to its underlying level so the menu never shows it active where it can't run.
         if ModelCatalog.isOrchestra(raw), !isControlProject {
@@ -185,6 +196,12 @@ struct SessionDetailView: View {
         return ContextWindowUsage(
             usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
     }
+
+    /// Whose subscription quota the composer pill reports. Inferred from the effective model —
+    /// the model picker doubles as the backend selector, so switching a chat to a GPT SKU should
+    /// switch the pill to Codex usage even before the session's recorded backend catches up —
+    /// falling back to that recorded backend for SKUs the catalog doesn't map.
+    private var quotaBackend: BackendID? { BackendID.forModel(effectiveModel) ?? session?.backend }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -382,6 +399,15 @@ struct SessionDetailView: View {
 
     private var modelMenu: some View {
         Menu {
+            // The way back to routed mode for a chat that left it (or never started in it) —
+            // restores by routing the next turn now, which re-records the provenance flag.
+            if intelligenceSliderEnabled, backendSupportsRouting, !isOrchestra,
+                store.openHostID == nil, session?.routedPurpose == nil {
+                Button("Use Intelligence Slider", systemImage: OrchestraStyle.symbol) {
+                    Task { await applyRoutedSelection(purposeService?.verdict) }
+                }
+                Divider()
+            }
             // A session's backend is fixed at creation, so only offer same-backend models.
             ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button { Task { await store.setOpenSessionModel(sku) } } label: {
@@ -433,7 +459,10 @@ struct SessionDetailView: View {
 
     private var effortMenu: some View {
         Menu {
-            ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
+            ForEach(
+                ModelCatalog.efforts(for: effectiveModel, codexPro: store.isCodexPro),
+                id: \.self
+            ) { level in
                 Button { Task { await store.setOpenSessionEffort(level) } } label: {
                     choiceLabel(ModelCatalog.effortDisplayName(level),
                                 isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
@@ -492,6 +521,93 @@ struct SessionDetailView: View {
         } icon: {
             Image(systemName: isOrchestra ? "checkmark" : OrchestraStyle.symbol)
         }
+    }
+
+    // MARK: - Intelligence routing (in-session)
+
+    /// Whether this chat's backend can be routed at all: the matrix only covers the Claude
+    /// and Codex lanes — the ACP wrappers' "reasoning" is cosmetic, so they keep menus.
+    private var backendSupportsRouting: Bool {
+        guard let backend = session?.backend else { return false }
+        return !ModelCatalog.autoReasoningBackends.contains(backend)
+    }
+
+    /// Whether the next turn's model/effort route through the Intelligence slider: the
+    /// feature is on, this chat *started* routed (or was restored to routing — the recorded
+    /// provenance doubles as the per-chat flag), the backend is routable, the chat is local
+    /// (the note doesn't ride the wire), and the Orchestra latch isn't on (its effort is
+    /// fixed; the model menu is the only sensible control there).
+    private var intelligenceRoutingActive: Bool {
+        intelligenceSliderEnabled && backendSupportsRouting && !isOrchestra
+            && store.openHostID == nil && session?.routedPurpose != nil
+    }
+
+    /// Backends whose provider currently reports an unresolved incident (demoted, never
+    /// dropped, by the router).
+    private var degradedProviders: Set<BackendID> {
+        var degraded = Set<BackendID>()
+        for feed in store.statusFeeds where feed.hasActiveIncident {
+            switch feed.provider {
+            case .claude: degraded.insert(.claudeCode)
+            case .openai: degraded.insert(.codex)
+            case .xai: degraded.insert(.grok)
+            }
+        }
+        return degraded
+    }
+
+    /// Route the next turn at the current level from `verdict` (or the conservative general
+    /// row), *within this chat's fixed backend*, and apply it through the same setters the
+    /// manual menus use — so downstream (controller latch rules included) is identical.
+    private func applyRoutedSelection(_ verdict: PurposeVerdict?) async {
+        guard let session, backendSupportsRouting else { return }
+        let resolution = IntelligenceRouter.route(
+            purpose: verdict?.purpose ?? .general,
+            level: intelligenceLevel,
+            connected: store.connectedProviders,
+            backendLock: session.backend,
+            degraded: degradedProviders,
+            codexPro: store.isCodexPro,
+            fallback: (effectiveModel, effectiveEffort))
+        if resolution.model != session.model { await store.setOpenSessionModel(resolution.model) }
+        if resolution.effort != session.effort { await store.setOpenSessionEffort(resolution.effort) }
+        await store.setOpenSessionRoutingNote(RoutingNote(resolution))
+    }
+
+    /// The chip beside the in-session slider: what the next turn runs ("→ Opus 5 · medium"),
+    /// why in the tooltip, and — via its menu — the manual escape hatch (same-backend models
+    /// only; the backend is fixed at creation). A manual pick clears the routing note, which
+    /// swaps this row back to the classic menus.
+    private var routedChip: some View {
+        Menu {
+            ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
+                Button {
+                    Task {
+                        await store.setOpenSessionRoutingNote(nil)
+                        await store.setOpenSessionModel(sku)
+                    }
+                } label: {
+                    choiceLabel(ModelCatalog.displayName(sku),
+                                badge: ModelCatalog.contextBadge(for: sku),
+                                isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "sparkle").font(.caption2).foregroundStyle(.secondary)
+                Text("\(ModelCatalog.displayName(effectiveModel)) · \(ModelCatalog.effortDisplayName(effectiveEffort))")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .fixedSize()
+        .help((session?.routedReason.map { "\($0). " } ?? "")
+            + "Routed for the next turn — pick a model here to choose manually for this chat.")
     }
 
     private var autoToggle: some View {
@@ -1221,11 +1337,13 @@ struct SessionDetailView: View {
     /// most recent transcript event.
     private var progressText: String {
         // Blocked on a human, not the agent: the spinner is a "waiting on you" cue.
-        // AskUserQuestion collects answers; every other gate is an approval decision.
+        // AskUserQuestion collects answers; ExitPlanMode is a three-way plan review.
         if let approval = store.openApprovals.first {
-            return approval.toolName == AskUserQuestion.toolName
-                ? "Waiting for answers…"
-                : "Waiting for approval…"
+            switch approval.toolName {
+            case AskUserQuestion.toolName: return "Waiting for answers…"
+            case ExitPlanMode.toolName: return "Waiting for plan review…"
+            default: return "Waiting for approval…"
+            }
         }
         for event in store.openTranscript.reversed() {
             // Extended-thinking progress pings (`system/thinking_tokens`) arrive as raw events
@@ -1364,7 +1482,9 @@ struct SessionDetailView: View {
                 if showsStatusIndicator {
                     StatusFeedIndicator(palette: palette, monochrome: true)
                 }
-                QuotaIndicator(palette: palette, contextUsage: contextUsage, monochrome: true)
+                QuotaIndicator(
+                    palette: palette, contextUsage: contextUsage, backend: quotaBackend,
+                    monochrome: true)
             }
             .padding(.trailing, sendButtonWidth + 8)
             // Follow-ups the user submitted while the agent is still working, held to send the
@@ -1423,7 +1543,8 @@ struct SessionDetailView: View {
                     .orchestraGlow(active: showsOrchestraGlow, peakBrightness: 0.6)
                 if isArchived {
                     // Read-only chat: the send/cmd-return control is replaced by Unarchive,
-                    // the only way to make the composer and messages interactive again.
+                    // the only way to make the composer and messages interactive again. No
+                    // stash button either — there's nothing to type, so nothing to set aside.
                     Button(action: unarchive) {
                         Text("Unarchive")
                             .font(.callout.weight(.medium))
@@ -1431,25 +1552,32 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .help("Unarchive this chat to send messages and interact with it")
-                } else if isBusy && !canSend {
-                    Button { Task { await store.interruptOpenSession() } } label: {
-                        Image(systemName: "stop.circle.fill").font(.title2)
-                    }
-                    .buttonStyle(.plain)
-                    .frame(width: sendButtonWidth)
-                    .help("Interrupt the running turn")
                 } else {
-                    Button(action: send) {
-                        SubmitKeyIcon(mode: submitMode)
+                    // Whichever trailing control is showing (send, or Stop while a turn runs
+                    // with an empty box), then the ⬇︎ that drops the prompt into the stash box
+                    // a row below (on the model/effort line, same column).
+                    VStack(spacing: 6) {
+                        if isBusy && !canSend {
+                            Button { Task { await store.interruptOpenSession() } } label: {
+                                Image(systemName: "stop.circle.fill").font(.title2)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Interrupt the running turn")
+                        } else {
+                            Button(action: send) {
+                                SubmitKeyIcon(mode: submitMode)
+                            }
+                            .buttonStyle(.plain)
+                            .help(isBusy
+                                ? "Queue this message — it sends when the agent finishes its turn"
+                                : submitMode.detail)
+                            // Locked while another device is typing here — the mesh-wide "one typer
+                            // per session" contract, matching the disabled field beside it.
+                            .disabled(!canSend || remoteTyping != nil)
+                        }
+                        PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                     }
-                    .buttonStyle(.plain)
                     .frame(width: sendButtonWidth)
-                    .help(isBusy
-                        ? "Queue this message — it sends when the agent finishes its turn"
-                        : submitMode.detail)
-                    // Locked while another device is typing here — the mesh-wide "one typer
-                    // per session" contract, matching the disabled field beside it.
-                    .disabled(!canSend || remoteTyping != nil)
                 }
             }
             HStack(spacing: 8) {
@@ -1470,8 +1598,24 @@ struct SessionDetailView: View {
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
-                modelMenu
-                effortMenu
+                if intelligenceRoutingActive {
+                    IntelligenceSlider(level: $intelligenceLevel, enabled: !isArchived)
+                        .onChange(of: intelligenceLevel) { _, _ in
+                            // A level change re-routes the next turn right away, so the chip
+                            // (and the session's recorded model/effort) never lie.
+                            Task { await applyRoutedSelection(purposeService?.verdict) }
+                        }
+                    routedChip
+                } else {
+                    modelMenu
+                    effortMenu
+                }
+                // The stash box, in the send button's column so the ⬇︎ above drops straight
+                // into it. It takes the place of this row's trailing inset rather than adding
+                // height beside the text field. Archived chats disable the whole row, the box
+                // with it — there's no live composer to pull a prompt into.
+                PromptStashBox(accent: composerAccent, onPull: pull)
+                    .frame(width: sendButtonWidth)
             }
             .animation(.easeInOut(duration: 0.25), value: autoOn)
             .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
@@ -1485,9 +1629,23 @@ struct SessionDetailView: View {
                 if store.openHostID == nil, isControlProject, session?.auto == false {
                     await store.setOpenSessionAuto(true)
                 }
+                // Seed the slider from the chat's recorded routed level (falling back to the
+                // app default), and stand up the purpose classifier for per-turn re-routes.
+                intelligenceLevel = session?.routedLevel.flatMap(IntelligenceLevel.init(rawValue:))
+                    ?? ModelCatalog.storedDefaultIntelligenceLevel
+                if purposeService == nil {
+                    purposeService = PromptPurposeService(intelligence: store.intelligence)
+                }
+            }
+            // Classify-as-you-type for the next turn (debounced via the id-keyed task —
+            // see NewChatComposer's twin).
+            .task(id: PromptPurposeService.normalizedHash(draft)) {
+                guard intelligenceRoutingActive else { return }
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !Task.isCancelled else { return }
+                await purposeService?.draftChanged(draft)
             }
             .font(.callout)
-            .padding(.trailing, sendButtonWidth + 8)
             // The mode/model controls go inert (and dim) alongside the field in an
             // archived chat — only Unarchive stays live.
             .disabled(isArchived)
@@ -1608,6 +1766,29 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
+    /// attachments on their own (which the stash carries along with the prompt).
+    private var hasStashableDraft: Bool {
+        !isArchived && canSend
+    }
+
+    /// Set the typed prompt (and anything staged with it) aside and clear the composer, tagged
+    /// with this chat's name so the stash still reads sensibly once it holds prompts from
+    /// several chats. Clearing the draft also ends the mesh typing indicator, exactly as
+    /// sending does.
+    private func stashDraft() {
+        guard PromptStash.shared.stash(draft, attachments: attachments, origin: session?.title)
+        else { return }
+        draft = ""
+        attachments = []
+    }
+
+    /// Load a prompt pulled out of the stash back into this composer, media and all.
+    private func pull(_ prompt: StashedPrompt) {
+        appendPulledPrompt(prompt.text, to: &draft)
+        attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
+    }
+
     private func send() {
         // Locked while another device is typing here (mirrors the disabled field/button —
         // this guards the keyboard path against a lock landing mid-keystroke).
@@ -1628,6 +1809,13 @@ struct SessionDetailView: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+            // Routed chats re-pick model/effort for this turn from the message's purpose —
+            // resolved from the classify-as-you-type cache (a short grace wait at most),
+            // applied through the same setters the menus use, then the send proceeds.
+            if intelligenceRoutingActive, let service = purposeService {
+                let verdict = await service.resolveForSend(trimmed)
+                await applyRoutedSelection(verdict)
+            }
             await store.sendToOpenSession(text, attachments: pending)
         }
     }
@@ -1889,6 +2077,12 @@ struct ApprovalBar: View {
     /// "Checking…") and for any non-host-exec request.
     @State private var reasonAudit: HostExecReasonAudit?
 
+    /// `ExitPlanMode` is a three-way review rather than a generic permission prompt. Choosing
+    /// Revise reveals this feedback field; submitting it denies the transition while returning
+    /// the requested changes to Claude so it stays in plan mode.
+    @State private var revisingPlan = false
+    @State private var planRevision = ""
+
     /// The full, untruncated content being granted (full command / path / URL / input).
     /// `request.title` is only a one-line summary capped at 80 chars; the user must be
     /// able to read everything before allowing, so the detail body is shown verbatim.
@@ -2013,6 +2207,11 @@ struct ApprovalBar: View {
             || isOperatorAssist || planToApprove != nil
     }
 
+    /// Kept separate from `planToApprove`: newer Claude builds may omit the Markdown from the
+    /// permission payload. The review must still expose only Accept / Deny / Revise and must never
+    /// fall back to generic Allow Always behavior just because there is no renderable plan body.
+    private var isExitPlanMode: Bool { request.toolName == ExitPlanMode.toolName }
+
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
         // path) can wrap to as many lines as it needs instead of being truncated to
@@ -2096,9 +2295,40 @@ struct ApprovalBar: View {
                 // title (a short command the title already shows in full needs no echo).
                 ApprovalDetailBox(text: detail)
             }
+            if isExitPlanMode, revisingPlan {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("What should Claude change?")
+                        .font(.subheadline.weight(.semibold))
+                    TextField(
+                        "Describe the changes you want in the plan…",
+                        text: $planRevision,
+                        axis: .vertical)
+                        .lineLimit(2...6)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
             HStack(spacing: 8) {
                 Spacer()
-                if hostCommandConflict != nil {
+                if isExitPlanMode {
+                    if revisingPlan {
+                        Button("Cancel") {
+                            planRevision = ""
+                            revisingPlan = false
+                        }
+                        Button("Send Revision") { submitPlanRevision() }
+                            .keyboardShortcut(.defaultAction)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(ExitPlanMode.revisionReason(feedback: planRevision) == nil)
+                    } else {
+                        Button("Deny") {
+                            respond(.deny(reason: ExitPlanMode.rejectionReason))
+                        }
+                        Button("Revise") { revisingPlan = true }
+                        Button("Accept") { respond(.allow()) }
+                            .keyboardShortcut(.defaultAction)
+                            .buttonStyle(.borderedProminent)
+                    }
+                } else if hostCommandConflict != nil {
                     // A conflict override is a one-off judgement call, not a trust grant: "Cancel"
                     // (skip this command, tell the agent to retry), "Wait" (queue behind the running
                     // twin and auto-run once it's clear), or "Run anyway" (it's a false positive).
@@ -2147,6 +2377,10 @@ struct ApprovalBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        .onChange(of: request.id) { _, _ in
+            revisingPlan = false
+            planRevision = ""
+        }
     }
 
     private func respond(_ decision: Decision) {
@@ -2156,6 +2390,11 @@ struct ApprovalBar: View {
         } else {
             Task { await store.respondToOpenApproval(id, decision) }
         }
+    }
+
+    private func submitPlanRevision() {
+        guard let reason = ExitPlanMode.revisionReason(feedback: planRevision) else { return }
+        respond(.deny(reason: reason))
     }
 }
 

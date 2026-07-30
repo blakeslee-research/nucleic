@@ -16,6 +16,13 @@ import Foundation
 public enum ExitPlanMode {
     public static let toolName = "ExitPlanMode"
 
+    /// A plain rejection keeps Claude in plan mode instead of authorizing the transition to
+    /// implementation. This is intentionally more specific than the generic permission denial:
+    /// the tool result is Claude's signal to continue planning, not to treat the whole run as
+    /// cancelled.
+    public static let rejectionReason =
+        "The user rejected this plan. Stay in plan mode and ask what they would like changed."
+
     public struct Plan: Sendable, Equatable {
         /// The plan body, Markdown.
         public let markdown: String
@@ -37,5 +44,21 @@ public enum ExitPlanMode {
         else { return nil }
         let path = input["planFilePath"]?.stringValue
         return Plan(markdown: markdown, filePath: path.flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    /// Turn free-form plan feedback into the denial message returned to Claude's permission hook.
+    /// Denying `ExitPlanMode` is how a first-party-style revision keeps the agent in plan mode;
+    /// carrying the feedback in the denial gives Claude the changes it should make before asking
+    /// for approval again. Blank feedback cannot be submitted as a revision.
+    public static func revisionReason(feedback: String) -> String? {
+        let feedback = feedback.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !feedback.isEmpty else { return nil }
+        return """
+            The user requested changes before approving the plan:
+
+            \(feedback)
+
+            Stay in plan mode, revise the plan to address this feedback, and present it for approval again.
+            """
     }
 }

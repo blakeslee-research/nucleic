@@ -262,6 +262,78 @@ struct CarbonShardStoreTests {
         #expect(report.shardsRemoved == 1)
     }
 
+    // MARK: - Usage (§12 — what the Carbon Viewer reports)
+
+    @Test func usageCountsHeldBlobsAndBytes() async throws {
+        let store = makeStore(root: try tempRoot())
+        let a = try await putShard(store, payload: "shard one")
+        let b = try await putShard(store, payload: "shard two")
+        try await putManifest(
+            store, stream: .history, sessionID: "s1", gen: 1, seq: 1, shards: [a, b])
+
+        let usage = await store.usage(project: projectUUID)
+        #expect(usage.shardCount == 2)
+        #expect(usage.manifestCount == 1)
+        #expect(usage.quarantinedCount == 0)
+        #expect(!usage.isEmpty)
+        // Bytes cover shards + manifest, and exclude `heads.json` (bookkeeping, not content).
+        #expect(usage.bytes >= a.byteCount + b.byteCount)
+    }
+
+    /// The tally is rate-limited so a polling viewer can't rewalk tens of thousands of blobs
+    /// every tick — but each refresh is a fresh walk, so the numbers can't drift from disk.
+    @Test func usageIsRateLimitedButNeverDrifts() async throws {
+        let store = makeStore(root: try tempRoot())
+        let t0 = Date()
+        _ = try await putShard(store, payload: "first")
+        #expect(await store.usage(project: projectUUID, now: t0).shardCount == 1)
+
+        _ = try await putShard(store, payload: "second")
+        // Inside the TTL: the cached tally is served, so the new shard isn't visible yet.
+        #expect(await store.usage(project: projectUUID, now: t0).shardCount == 1)
+        // Past it: rewalked from the filesystem, which is the only source of truth.
+        let later = t0.addingTimeInterval(CarbonShardStore.usageCacheTTL + 1)
+        #expect(await store.usage(project: projectUUID, now: later).shardCount == 2)
+    }
+
+    @Test func evictClearsTheUsageTally() async throws {
+        let store = makeStore(root: try tempRoot())
+        let t0 = Date()
+        _ = try await putShard(store, payload: "evict me")
+        #expect(await store.usage(project: projectUUID, now: t0).shardCount == 1)
+        try await store.evict(project: projectUUID)
+        // Same instant, so only invalidation (not the TTL) can make this honest.
+        #expect(await store.usage(project: projectUUID, now: t0).isEmpty)
+    }
+
+    @Test func usageOfUnknownProjectIsEmpty() async throws {
+        let store = makeStore(root: try tempRoot())
+        let usage = await store.usage(project: UUID())
+        #expect(usage.isEmpty)
+        #expect(usage.bytes == 0)
+    }
+
+    /// A quarantined blob is still bytes on disk, but this holder has stopped claiming it —
+    /// it must not inflate `shardCount` (§7.2), or the viewer would report copies that the
+    /// store will honestly answer `notHeld` for.
+    @Test func usageSplitsQuarantinedFromHeld() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let ref = try await putShard(store, payload: "rots on disk")
+        let file = root
+            .appendingPathComponent(projectUUID.uuidString, isDirectory: true)
+            .appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(String(ref.id.prefix(2)), isDirectory: true)
+            .appendingPathComponent(ref.id)
+        try Data("corrupted".utf8).write(to: file)
+        _ = await store.shard(id: ref.id, projectUUID: projectUUID)  // verify-on-read quarantines
+
+        let usage = await store.usage(project: projectUUID)
+        #expect(usage.shardCount == 0)
+        #expect(usage.quarantinedCount == 1)
+        #expect(usage.bytes > 0)
+    }
+
     @Test func evictIsADirectoryDrop() async throws {
         let root = try tempRoot()
         let store = makeStore(root: root)

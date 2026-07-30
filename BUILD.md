@@ -98,7 +98,9 @@ scripts/build-tailscalekit.sh   # needs Xcode + a Go toolchain (brew install go)
 Output: `third_party/TailscaleKit/TailscaleKit.xcframework` (macOS + iOS + simulator
 slices, ~100 MB, gitignored). Package.swift links it only when it exists; without it
 everything still builds and the transport picker reports Tailscale support as not built
-in. The macOS packaging step embeds the framework in the `.app` automatically; the iOS
+in. `make dev` / `make run` therefore do not generate this large optional artifact on a
+fresh checkout; run `make tailscalekit` once when developing the Tailnet transport.
+Shipped/package targets require it and embed the framework in the `.app`; the iOS
 app links it through the `NucleicTailnet` package product.
 
 One sharp edge: SwiftPM caches the *evaluated* manifest by content, so Package.swift's

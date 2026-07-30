@@ -302,6 +302,32 @@ struct SessionControllerTests {
         #expect(await offCtl.snapshot.session.effort == "high")
     }
 
+    @Test func routingNoteRecordsAndClears() async throws {
+        // The Intelligence router's provenance rides three optional session fields, set and
+        // cleared through the one controller chokepoint. Pure transparency — it must never
+        // touch the run's model/effort.
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, project: uncontrolledProject(), effort: "high")
+        defer { cleanup() }
+
+        let note = RoutingNote(
+            purpose: .backendImpl, level: .deep, reason: "Backend implementation · Deep")
+        await controller.setRoutingNote(note)
+        var session = await controller.snapshot.session
+        #expect(session.routedPurpose == PromptPurpose.backendImpl.rawValue)
+        #expect(session.routedLevel == IntelligenceLevel.deep.rawValue)
+        #expect(session.routedReason == "Backend implementation · Deep")
+        #expect(session.effort == "high")  // untouched — the note is metadata only
+
+        // A manual pick clears it (the UI's "suspend routing for this chat" path).
+        await controller.setRoutingNote(nil)
+        session = await controller.snapshot.session
+        #expect(session.routedPurpose == nil)
+        #expect(session.routedLevel == nil)
+        #expect(session.routedReason == nil)
+    }
+
     @Test func persistsCanonicalTranscriptJSONL() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
         let (controller, url, cleanup) = try makeController(backend: backend)

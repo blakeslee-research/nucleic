@@ -17,6 +17,12 @@ struct NewChatComposer: View {
     /// Drives the composer's accent: lavender for a Nucleic Control project, matching how
     /// that project's own session is themed (read straight from the same setting `RootView` uses).
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
+    /// Intelligence routing (the slider): on by default; the Settings toggle restores the
+    /// manual Model + Effort menus. A manual pick from the resolved chip also suspends
+    /// routing for this one chat (see `manualOverrideActive`).
+    @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
+    /// Provider pin for the router ("" = any connected provider).
+    @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var pinnedProviderRaw = ""
 
     /// The first-message draft. The home bar binds this to `store.homeDraft` (persists across
     /// navigation); the floating panel binds a transient local draft that clears on dismiss.
@@ -30,6 +36,11 @@ struct NewChatComposer: View {
     /// Seed the composer straight into ephemeral (Scratch) chat mode — set by the "New Scratch
     /// Chat" command. Applied once on appear so the user can still toggle it off.
     var initialEphemeral = false
+    /// Floor under the text entry's height. The home dashboard opens its composer several lines
+    /// tall so the page reads as "start a chat here" rather than as a dashboard that happens to
+    /// carry an input bar; everywhere else leaves it at `ChatInputField.restingHeight`. The field
+    /// still grows past this with the text.
+    var minEntryHeight: CGFloat = 0
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
@@ -59,6 +70,12 @@ struct NewChatComposer: View {
     /// from a looser spacing and snapping into place. Flipped true after the first load so
     /// genuine interactions afterward (e.g. the Ship toggle) still animate.
     @State private var layoutAnimationsEnabled = false
+    /// The Intelligence slider's level for the chat about to start (seeded from the Settings
+    /// default; per-composer state like `modelOverride`).
+    @State private var intelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
+    /// Classifies the draft's purpose as the user types (debounced), so routing is already
+    /// resolved by send time. Created on appear — it captures the store's provider.
+    @State private var purposeService: PromptPurposeService?
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -76,7 +93,24 @@ struct NewChatComposer: View {
                 await loadBranches()
                 layoutAnimationsEnabled = true
             }
-            .onAppear { if initialEphemeral { ephemeralMode = true } }
+            // Classify-as-you-type: the id-keyed task auto-cancels on every material draft
+            // change, so the sleep is the debounce; only the draft the user pauses on is
+            // classified. Keyed on a whitespace-normalized hash so rewraps don't retrigger.
+            .task(id: PromptPurposeService.normalizedHash(draft)) {
+                guard intelligenceRoutingActive else { return }
+                try? await Task.sleep(for: .milliseconds(700))
+                guard !Task.isCancelled else { return }
+                await purposeService?.draftChanged(draft)
+            }
+            .onAppear {
+                if initialEphemeral { ephemeralMode = true }
+                if purposeService == nil {
+                    purposeService = PromptPurposeService(intelligence: store.intelligence)
+                }
+                // Keep the router's connected-provider view fresh (a login since launch
+                // should widen routing without a relaunch).
+                Task { await store.refreshConnectedProviders() }
+            }
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
     }
 
@@ -256,7 +290,7 @@ struct NewChatComposer: View {
                     // the mesh start verb / have no worktree (the attach button is already disabled).
                     onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
-                    .frame(height: composerHeight)
+                    .frame(height: max(composerHeight, minEntryHeight))
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     // A persistent lavender ring cues a Nucleic Control project. When Orchestra
@@ -277,13 +311,18 @@ struct NewChatComposer: View {
                         }
                     }
                     .orchestraGlow(active: isOrchestra)
-                Button { start(background: background) } label: {
-                    SubmitKeyIcon(mode: submitMode)
+                // Send, then the ⬇︎ that drops the prompt into the stash box a row below (on
+                // the model/effort line, same column) — so it reads as falling into the box.
+                VStack(spacing: 6) {
+                    Button { start(background: background) } label: {
+                        SubmitKeyIcon(mode: submitMode)
+                    }
+                    .buttonStyle(.plain)
+                    .help(submitMode.detail)
+                    .disabled(!canStart)
+                    PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                 }
-                .buttonStyle(.plain)
                 .frame(width: sendButtonWidth)
-                .help(submitMode.detail)
-                .disabled(!canStart)
             }
             HStack(spacing: 8) {
                 autoToggle
@@ -307,12 +346,25 @@ struct NewChatComposer: View {
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
-                modelMenu
-                effortMenu
+                if intelligenceRoutingActive {
+                    IntelligenceSlider(
+                        level: $intelligenceLevel,
+                        enabled: !orchestraSelected,
+                        animationsSettled: layoutAnimationsEnabled)
+                    orchestraToggle
+                    resolvedChip
+                } else {
+                    modelMenu
+                    effortMenu
+                }
+                // The stash box, in the send button's column so the ⬇︎ above drops straight
+                // into it. It takes the place of this row's trailing inset rather than adding
+                // height beside the text field.
+                PromptStashBox(accent: composerPalette.accent, onPull: pull)
+                    .frame(width: sendButtonWidth)
             }
             .animation(layoutAnimationsEnabled ? .easeInOut(duration: 0.25) : nil, value: effectiveAuto)
             .font(.callout)
-            .padding(.trailing, sendButtonWidth + 8)
         }
     }
 
@@ -375,7 +427,8 @@ struct NewChatComposer: View {
     // Clamp to what the chosen model supports, so a stored "max" can't survive onto a Codex model.
     private var effectiveEffort: String {
         let raw = ModelCatalog.clampedEffort(
-            effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort, for: effectiveModel)
+            effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort,
+            for: effectiveModel, codexPro: store.isCodexPro)
         // Orchestra requires Nucleic Control; off-control (e.g. an override carried over when the
         // project picker changes) it falls back to its underlying level, so the menu never shows
         // it active — and a started chat never carries it — where it can't run.
@@ -404,6 +457,15 @@ struct NewChatComposer: View {
 
     private var modelMenu: some View {
         Menu {
+            // The way back to routed mode after a manual pick suspended it for this chat
+            // (shown only then — in plain manual mode Settings owns the switch).
+            if intelligenceSliderEnabled && manualOverrideActive {
+                Button("Use Intelligence Slider", systemImage: OrchestraStyle.symbol) {
+                    modelOverride = nil
+                    effortOverride = nil
+                }
+                Divider()
+            }
             // Group the SKUs by provider (Claude, GPT, Grok), set apart with a divider.
             ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
                 if index > 0 { Divider() }
@@ -460,7 +522,10 @@ struct NewChatComposer: View {
 
     private var effortMenu: some View {
         Menu {
-            ForEach(ModelCatalog.efforts(for: effectiveModel), id: \.self) { level in
+            ForEach(
+                ModelCatalog.efforts(for: effectiveModel, codexPro: store.isCodexPro),
+                id: \.self
+            ) { level in
                 Button { effortOverride = level } label: {
                     choiceLabel(ModelCatalog.effortDisplayName(level),
                                 isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
@@ -503,6 +568,142 @@ struct NewChatComposer: View {
         } icon: {
             Image(systemName: selected ? "checkmark" : OrchestraStyle.symbol)
         }
+    }
+
+    // MARK: - Intelligence routing
+
+    /// Whether the user has manually pinned a model/effort for this chat (via the resolved
+    /// chip's menu, or a leftover override from manual mode) — which suspends routing for
+    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Orchestra is
+    /// its own affordance beside the slider, and the slider merely disables under it.
+    private var manualOverrideActive: Bool {
+        modelOverride != nil
+            || (effortOverride != nil && !ModelCatalog.isOrchestra(effortOverride))
+    }
+
+    /// Whether this composer routes model/effort through the Intelligence slider.
+    private var intelligenceRoutingActive: Bool {
+        intelligenceSliderEnabled && !manualOverrideActive
+    }
+
+    /// The Settings provider pin, resolved ("" = any connected).
+    private var pinnedProvider: BackendID? {
+        pinnedProviderRaw.isEmpty ? nil : BackendID(rawValue: pinnedProviderRaw)
+    }
+
+    /// Backends whose provider currently reports an unresolved status incident — the router
+    /// demotes (never drops) their candidates.
+    private var degradedProviders: Set<BackendID> {
+        var degraded = Set<BackendID>()
+        for feed in store.statusFeeds where feed.hasActiveIncident {
+            switch feed.provider {
+            case .claude: degraded.insert(.claudeCode)
+            case .openai: degraded.insert(.codex)
+            case .xai: degraded.insert(.grok)
+            }
+        }
+        return degraded
+    }
+
+    /// What the router would run right now — drives the resolved chip. Before the first
+    /// classification lands this shows the `general` row's pick for the current level, so
+    /// the chip is always a truthful "this is what send would do".
+    private var routedResolution: IntelligenceRouter.Resolution {
+        IntelligenceRouter.route(
+            purpose: purposeService?.verdict?.purpose ?? .general,
+            level: intelligenceLevel,
+            connected: store.connectedProviders,
+            pinned: pinnedProvider,
+            degraded: degradedProviders,
+            codexPro: store.isCodexPro,
+            fallback: (defaultModel, defaultEffort))
+    }
+
+    /// The chip right of the slider showing where routing currently lands ("→ Opus 5 ·
+    /// medium"), with the why in its tooltip. Its menu is the manual escape hatch: picking a
+    /// model pins it (suspending routing for this chat); the menus' own "Use Intelligence
+    /// slider" item is the way back.
+    private var resolvedChip: some View {
+        let resolution = routedResolution
+        let verdict = purposeService?.verdict
+        return Menu {
+            ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
+                if index > 0 { Divider() }
+                ForEach(group, id: \.self) { sku in
+                    Button { modelOverride = sku } label: {
+                        choiceLabel(ModelCatalog.displayName(sku),
+                                    badge: ModelCatalog.contextBadge(for: sku),
+                                    isSelected: false, isDefault: sku == defaultModel)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: verdict == nil ? "arrow.right" : "sparkle")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("\(ModelCatalog.displayName(resolution.model)) · \(ModelCatalog.effortDisplayName(resolution.effort))")
+            }
+        }
+        .menuStyle(.button)
+        .fixedSize()
+        .disabled(orchestraSelected)
+        .help(orchestraSelected
+            ? "Orchestra runs the supervisor model set in Settings › Agents."
+            : "\(resolution.reason). "
+                + (verdict.map { "Classified: \($0.purpose.displayName.lowercased()) (\($0.reason))." }
+                    ?? "Type a prompt and it re-routes to match. ")
+                + " Pick a model here to choose manually for this chat.")
+    }
+
+    /// Orchestra's own affordance beside the slider (it is not a slider stop): Control-gated,
+    /// glows gold while armed, and sets the same `effortOverride` sentinel the effort menu
+    /// used to — so `createSession`'s supervisor-model resolution is untouched.
+    private var orchestraToggle: some View {
+        let available = isControlProject
+        return Button {
+            effortOverride = orchestraSelected ? nil : ModelCatalog.orchestraEffort
+        } label: {
+            Image(systemName: OrchestraStyle.symbol)
+                .frame(width: 16, height: 16)
+                .foregroundStyle(orchestraSelected ? AppTheme.orchestra : Color.secondary)
+        }
+        .buttonStyle(.bordered)
+        .fixedSize()
+        .disabled(!available)
+        .help(available
+            ? (orchestraSelected
+                ? "Orchestra is on for this chat — click to turn it off and let the Intelligence slider route the model."
+                : ModelCatalog.orchestraBlurb)
+            : ModelCatalog.orchestraRequiresControlHelp)
+        // macOS suppresses .help on disabled controls; carry the requirement note anyway.
+        .overlay {
+            if !available {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .help(ModelCatalog.orchestraRequiresControlHelp)
+            }
+        }
+    }
+
+    /// The concrete (model, effort) the chat starts with, plus the routing note when the
+    /// Intelligence router made the pick. Routed sends resolve against the *final* draft —
+    /// a cached verdict answers instantly; an in-flight classification gets a short grace
+    /// wait; otherwise the deterministic heuristic answers (never a visible stall).
+    private func resolveStartSelection(for text: String) async -> (model: String, effort: String, routing: RoutingNote?) {
+        guard intelligenceRoutingActive, !orchestraSelected, let service = purposeService else {
+            return (effectiveModel, effectiveEffort, nil)
+        }
+        let verdict = await service.resolveForSend(text)
+        let resolution = IntelligenceRouter.route(
+            purpose: verdict.purpose,
+            level: intelligenceLevel,
+            connected: store.connectedProviders,
+            pinned: pinnedProvider,
+            degraded: degradedProviders,
+            codexPro: store.isCodexPro,
+            fallback: (defaultModel, defaultEffort))
+        return (resolution.model, resolution.effort, RoutingNote(resolution))
     }
 
     /// Auto-approve mode for the chat about to be started; defaults to the app-wide setting
@@ -630,6 +831,31 @@ struct NewChatComposer: View {
         return isRemoteProject ? hasText : hasText || !attachments.isEmpty
     }
 
+    /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
+    /// attachments on their own (which the stash carries along with the prompt).
+    private var hasStashableDraft: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
+    /// Set the typed prompt (and anything staged with it) aside and clear the composer, tagged
+    /// with the project it was written for so the stash still reads sensibly days later.
+    private func stashDraft() {
+        let origin = ephemeralMode ? "Scratch" : (selectedSummary?.name ?? "New chat")
+        guard PromptStash.shared.stash(draft, attachments: attachments, origin: origin) else { return }
+        draft = ""
+        attachments = []
+    }
+
+    /// Load a prompt pulled out of the stash back into this composer. Its media comes back as
+    /// staged chips — except where this composer can't stage any (a remote project has no local
+    /// worktree to materialize them into, an ephemeral chat no project at all), where the text
+    /// still lands and the files are left out.
+    private func pull(_ prompt: StashedPrompt) {
+        appendPulledPrompt(prompt.text, to: &draft)
+        guard !isRemoteProject && !ephemeralMode else { return }
+        attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
+    }
+
     /// Start the chat. `background` (⌘⇧Return, or the ⌘N button default) fires it off without
     /// navigating; the default (⌘Return) follows into the new session.
     private func start(background: Bool) {
@@ -642,12 +868,12 @@ struct NewChatComposer: View {
             guard !trimmed.isEmpty else { return }
             draft = ""
             let text = SingularityPreparation.prepare(trimmed)
-            let model = effectiveModel
-            let effort = effectiveEffort
             let auto = effectiveAuto
             Task {
+                let picked = await resolveStartSelection(for: trimmed)
                 if let id = await store.startEphemeralChat(
-                    message: text, model: model, effort: effort, auto: auto) {
+                    message: text, model: picked.model, effort: picked.effort,
+                    routing: picked.routing, auto: auto) {
                     EphemeralChatWindowController.shared.open(sessionID: id, store: store)
                 }
             }
@@ -669,12 +895,14 @@ struct NewChatComposer: View {
                     + "the chat started without them."
             }
             let text = SingularityPreparation.prepare(trimmed)
-            let model = effectiveModel
-            let effort = effectiveEffort
             let auto = effectiveAuto
             Task {
+                // The wire start carries only the concrete strings; the routing note stays
+                // local (the owner records its own if it routes).
+                let picked = await resolveStartSelection(for: trimmed)
                 await store.startRemoteChat(
-                    in: summary, message: text, model: model, effort: effort, auto: auto)
+                    in: summary, message: text, model: picked.model, effort: picked.effort,
+                    auto: auto)
             }
             if floating { dismiss() }
             return
@@ -691,12 +919,12 @@ struct NewChatComposer: View {
                 store.lastError = "Attachments can't ride a mesh dispatch yet — the chat started without them."
             }
             let text = SingularityPreparation.prepare(trimmed)
-            let model = effectiveModel
-            let effort = effectiveEffort
             let auto = effectiveAuto
             Task {
+                let picked = await resolveStartSelection(for: trimmed)
                 await store.dispatchChatToMesh(
-                    project: project, message: text, model: model, effort: effort, auto: auto)
+                    project: project, message: text, model: picked.model,
+                    effort: picked.effort, auto: auto)
             }
             if floating { dismiss() }
             return
@@ -717,8 +945,10 @@ struct NewChatComposer: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+            let picked = await resolveStartSelection(for: trimmed)
             await store.startChat(
-                in: project, message: text, model: effectiveModel, effort: effectiveEffort,
+                in: project, message: text, model: picked.model, effort: picked.effort,
+                routing: picked.routing,
                 base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending,
                 reveal: reveal)
         }

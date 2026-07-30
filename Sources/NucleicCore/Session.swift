@@ -86,6 +86,15 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var model: String?
     /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
     public var effort: String?
+    /// Intelligence-routing provenance: the classified purpose (`PromptPurpose` raw value)
+    /// the router picked `model`/`effort` from. `nil` when the user chose manually — the
+    /// three `routed*` fields travel together and exist purely for transparency (session
+    /// info's "why this model" note); they never influence a run.
+    public var routedPurpose: String?
+    /// The Intelligence slider level (`IntelligenceLevel` raw value) behind the routed pick.
+    public var routedLevel: Int?
+    /// The router's human-readable one-liner ("Backend implementation · Deep — …").
+    public var routedReason: String?
     public var lastSeq: UInt64
     /// Monotonic count of transcript reverts (undo) this session has performed. Bumped by
     /// `SessionController.revert` alongside the seq-counter reset and stamped into the
@@ -217,6 +226,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         rootSpawnedBySessionID: SessionID? = nil,
         model: String? = nil,
         effort: String? = nil,
+        routedPurpose: String? = nil,
+        routedLevel: Int? = nil,
+        routedReason: String? = nil,
         lastSeq: UInt64 = 0,
         revertEpoch: UInt64 = 0,
         transcriptPath: String,
@@ -264,6 +276,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.rootSpawnedBySessionID = rootSpawnedBySessionID
         self.model = model
         self.effort = effort
+        self.routedPurpose = routedPurpose
+        self.routedLevel = routedLevel
+        self.routedReason = routedReason
         self.lastSeq = lastSeq
         self.revertEpoch = revertEpoch
         self.transcriptPath = transcriptPath

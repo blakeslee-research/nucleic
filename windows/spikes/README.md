@@ -36,6 +36,8 @@ dotnet run -- --probe           # + GetMissingComponents / GetVersion
 dotnet run -- --session         # + create a session, a SECOND with the same name, identity-test, tear down
 dotnet run -- --session --keep  # …and leave the sessions running afterwards
 dotnet run -- --all-types       # include the ABI/marshalling plumbing in the dump
+dotnet run -- --internal        # can the SERVICE-INTERNAL COM interface be reached? (QI only)
+dotnet run -- --internal-call   # …and call through it (can crash — that is the finding)
 ```
 
 **If it reports missing components**, the machine cannot run wslc yet, and the two components are
@@ -109,34 +111,140 @@ told you to clean it up with a command that doesn't exist. Pass `--keep` to leav
 how you check the other half of the §2.3 question: whether session state outlives the process that
 created it. With `--keep`, `wsl --shutdown` clears everything.
 
-The gateway address is *not* what this probe is for any more — §13.1 established that no API
-surfaces one, and D13 moves the control plane to hvsocket via `IWSLCVirtualMachine::GetId`.
+The gateway address is *not* what this probe is for — §13.1 established that no API surfaces one,
+so it comes from `GetAdaptersAddresses` over `vEthernet (WSL)` instead, which `WslcFacade` now does.
 
-### The three answers that change the design
+### `--internal` — is D13's internal arm even reachable?
+
+The newest open question, and the one item 5 stopped at (docs/WINDOWS_PORT.md §13.2). D13 routes
+enumeration, reattach and the Terminal panel's pty to the service-internal `IWSLCSessionManager`
+(IID `82A7ABC8-…`). But **`wslc.idl` declares interfaces and no activatable class** — there is no
+CLSID in it, so `CoCreateInstance` has nothing to name. The only registered coclasses in WSL's
+IDLs belong to the compat surface (`WSLCCompatSessionManager` and its factory) and to the WSL
+service proper (`LxssUserSession`, `LxssUserSessionInBox`).
+
+**Answered on hardware (WSL 2.9.4): yes.** `WSLCCompatSessionManager`
+(`a9b7a1b9-0671-405c-95f1-e0612cb4ce8f`) — the same class the SDK itself activates — answers a QI
+for `IWSLCSessionManager`. One object, two faces. `IWSLCVirtualMachine` was refused by every
+class, confirming §13.1's retraction against the machine rather than against an IDL.
+
+`--internal-call` then confirmed the **vtable** matches the IDL: `GetVersion()` (slot 3) returned
+2.9.4, agreeing with the compat `WslcService.GetVersion()` in the same run — the same service
+answering through both faces — and `ListSessions()` (slot 6) returned S_OK. So hand-written
+`ComImport` is sufficient and the C++/WinRT shim §13.1 mused about is not needed.
+
+Re-run as `--session --keep --internal-call`, `ListSessions` returned the live session by name
+(`#6 "nucleic-spike"`), so the entry-struct layout — inline `wchar_t` buffers, the same shape
+`ListContainers` uses — marshals as declared. **Enumeration is proven.**
+
+That run also turned up a trap worth knowing before writing any of this into brokerd:
+`OpenSessionByName` failed **`0x80070542`** on the session `ListSessions` had just listed.
+That is `ERROR_BAD_IMPERSONATION_LEVEL` — the service impersonates the caller to resolve a
+*per-user* session, and .NET hands COM proxies `RPC_C_IMP_LEVEL_IDENTIFY` by default. A security
+error that reads exactly like "not found", and only on the methods reattach needs. The probe now
+raises the proxy blanket to `RPC_C_IMP_LEVEL_IMPERSONATE`; brokerd should call
+`CoInitializeSecurity` at startup instead, **before** its first COM call — including the compat
+SDK's, or it fails `RPC_E_TOO_LATE`. `wsl --shutdown` to clean up after `--keep`.
+
+The hypothesis was that one of those objects also implements the internal interface — COM
+objects routinely expose several — so `--internal` activates each and QIs for the internal IIDs.
+It **never calls a method**, so a vtable mismatch cannot crash it, and QI alone answers the
+question. `--internal-call` then calls `GetVersion` (slot 3) and `ListSessions` to confirm the
+vtable really matches the IDL; *that* can take the process down, which is why it is opt-in.
+
+It also QIs `IWSLCVirtualMachine`, which is **expected to fail**: per the IDL only
+`IWSLCVirtualMachineFactory::CreateVirtualMachine` produces one, and the SYSTEM service owns the
+factory. §13.1's hvsocket-primary decision was retracted on that reading, and a decision reversed
+by reading deserves confirming against the machine.
+
+### The answers that change the design
 
 Most mismatches are a one-line edit in `WslcFacade.cs` — that is exactly what the `IWslc` seam is
 for, and nothing above it should move. These three are different:
 
 | Finding | Consequence |
 | --- | --- |
-| No container enumeration, stats, pty or attach in the SDK | **Settled by D13.** `wslcsdk.dll` wraps `WSLCCompat.idl` (the stable SDK surface), which genuinely lacks them; they all exist on `wslc.idl`, the service-internal COM interface `wslc.exe` calls — `ListContainers`, `Stats`, `ResizeTty`, `OpenContainer`/`Attach`, `OpenSessionByName`, and `IWSLCVirtualMachine::GetId`. The broker binds both surfaces; no CLI. |
-| No create-or-attach on `Session` | **Answered:** `IWSLCSessionManager::OpenSessionByName` / `EnterSession` / `ListSessions` on the internal interface. §2.3 reattach has its mechanism. |
-| No gateway address anywhere on the API | **Skip TCP:** `IWSLCVirtualMachine::GetId` returns the VM GUID, so §5's AF_HYPERV/AF_VSOCK path (true vsock parity with macOS) should become primary at M1 (b). Gateway TCP stays as fallback, its address from `GetAdaptersAddresses` over `vEthernet (WSL)`. |
+| No container enumeration, stats, pty or attach in the SDK | **D13's answer, now gated.** They exist on `wslc.idl`, the service-internal interface `wslc.exe` calls — but that IDL declares no coclass, so reaching it at all is what `--internal` tests. Stats no longer wait on it: `WslcFacade` reads cgroup v2 in the guest instead. |
+| `Container` has no `Name`, `Session` has no `GetContainers()` | Sharper than "no enumeration": a container is reachable ONLY through the handle `CreateContainer` returned, so the broker keeps its own name→handle roster — which dies with the process. A restarted broker sees an empty sandbox (§13.2). |
+| No create-or-attach on `Session` | `IWSLCSessionManager::OpenSessionByName` / `EnterSession` — same gate as above. Until then `session.ensure` fails `session_exists` and names `wsl --shutdown` as the remedy. |
+| No gateway address anywhere on the API | **Gateway TCP stays primary.** The hvsocket alternative needed a VMID from `IWSLCVirtualMachine::GetId`, and that interface is unreachable from a client — retracted in §13.1. The address comes from `GetAdaptersAddresses` over `vEthernet (WSL)`. |
 | No uid on `ProcessSettings` | Recoverable, and already planned for: exec wraps argv in `setpriv`/`su agent -c`. Interceptors and nash don't care about the numeric uid (§3.2). |
 
 ---
 
-## Not yet written
+---
 
-- **`WslcSpike`** — the typed happy path: session → GHCR pull of `naros-agent` → container with an
-  NTFS `ContainerVolume` → `exec git status` in the bind-mounted worktree → stdio round-trip →
-  SIGTERM, plus the 9P latency numbers §15 wants (`git status` and `npm install` on a real repo,
-  mounted vs. in-VM). Deliberately held back until `WslcApiDump` has run: written now, against
-  guessed names, it would not compile, and fixing it blind is the mistake this whole approach
-  exists to avoid.
-- **`HvSocketSpike`** — M1 (b), and now the *primary* control-plane spike rather than the
-  fallback one (D13): bind an AF_HYPERV listener on the VM GUID from
-  `IWSLCVirtualMachine::GetId` and dial AF_VSOCK from inside a wslc container. If vsock
-  traverses the container's namespaces, the Windows control plane gets true parity with macOS
-  and §5's firewall/NAT variance stops mattering. Measure gateway-TCP reachability in the same
-  run so the fallback stays evidenced.
+## `WslcSpike` — does any of it actually work?
+
+M1 spike (a2). The whole Windows container subsystem now compiles and **none of it has ever
+run**: `WslcFacade` (compat SDK), `WslcInternal` (D13 Tier 1 recovery), the §3.3 RPC surface.
+This drives all of it the way hostd does — spawn `nucleic-brokerd.exe`, speak NDJSON JSON-RPC
+over its stdio — so what passes here is the shipping code and not a rehearsal of it.
+
+That is why it is a **client** of the broker rather than a second program calling wslc. Its
+csproj is plain `net9.0` with no wslc reference at all, so it *cannot* drift into a parallel
+implementation, and it builds on any machine even though it only runs on Windows.
+
+```powershell
+dotnet build windows\NucleicBroker\NucleicBroker.csproj -p:UseWslc=true   # the broker it drives
+dotnet run --project windows\spikes\WslcSpike -- --repo C:\src\nucleic
+```
+
+Options: `--image` (default `ghcr.io/abkslm/naros-agent:26.07`), `--container`, `--session-name`,
+`--iterations` (timing runs, default 5), `--broker <path>` if autodiscovery fails,
+`--no-recovery` to skip the crash test.
+
+It answers four open questions:
+
+1. **Does the happy path work?** session → GHCR pull → container with an NTFS `ContainerVolume` →
+   exec → stdio round-trip → signal → teardown. Also prints the §5 host gateway, which no wslc
+   API surfaces and the control plane depends on entirely — an empty or loopback value there is
+   M1 (b)'s answer arriving early.
+2. **Is 9P fast enough for D8?** §15 lists NTFS bind-mount performance as a top risk with no
+   numbers behind it. The spike times `git status` in the mounted worktree *and* in a copy on the
+   container's own ext4 — same container, same repo, so the mount is the only variable — then
+   reports the ratio and what it implies. It deliberately does not "fix" a bad result by moving
+   repos; §15 says surface that to the user, and a spike that silently relocated things would
+   hide the very finding it exists to produce.
+3. **Does D13 Tier 1 recovery work?** It kills a broker with the session up — the exact §2.3
+   crash — starts a fresh one, and reports whether the orphan was cleared or whether it still
+   fails `session_exists`. It distinguishes "Tier 1 never bound" from "Tier 1 bound and did not
+   work", because those are different bugs.
+4. **Can the guest reach the host at the gateway? (M1 b)** The last thing M2 waits on. It binds a
+   listener on the WSL-facing address only — never `0.0.0.0`, which is the posture §5 requires —
+   and has the container open a TCP round trip to it. Every agent session rides this: approvals,
+   the git/gh interceptors, nash's shell reports. On failure it prints the `New-NetFirewallRule`
+   remediation §5 step 5 calls for, and notes that the AF_HYPERV fallback needs a VM GUID that
+   §13.2 found no client route to — so gateway TCP is not merely preferred, it is the only path
+   currently available.
+
+Every step prints what happened rather than asserting: a spike's product is evidence. It exits
+non-zero only when a step that should have worked threw. The `[brokerd]` lines interleaved in the
+output are the facade's own stderr diagnostics — where `WslcFacade`/`WslcInternal` report what
+bound and what degraded — and are usually the fastest route to a cause.
+
+`--iterations` on a large repo is the number that matters for D8; the default 5 on a small one is
+a smoke test, not a measurement.
+
+---
+
+## Not yet written
+- ~~**The internal arm, Tier 1 — "recover"**~~ **written**: `windows/NucleicBroker/Wslc/WslcInternal.cs`.
+  On broker restart it opens the orphaned session, lists its containers for the log, terminates
+  it, and lets the facade start fresh — automatic clean recovery instead of a manual
+  `wsl --shutdown`. Still needs one live test: kill a broker mid-session and confirm the next one
+  recovers (see below).
+- **Tier 2 — "adopt"** (keep containers running across a broker restart) is **blocked**. The
+  `Session.FromAbi()` handoff throws `InvalidCastException` even though the QI to
+  `IWSLCCompatSession` succeeds: the WinRT layer appears to be a client-side wrapper in
+  `wslcsdk.dll`, not the service object. `--internal-call` now compares COM identity to confirm.
+  If confirmed, Tier 2 means driving exec/stdio through internal COM directly
+  (`IWSLCContainer::Exec`, `IWSLCProcess::GetStdHandle` — handle-based, not event-based).
+- **`GatewaySpike`** — M1 (b), and the control-plane spike that actually matters now: can a
+  `Bridged` wslc container reach the host at the `vEthernet (WSL)` address `WslcFacade` returns,
+  under the **default** Windows firewall, and does `control-bridge.js` complete an MCP round trip
+  over it? This is the committed path, not a fallback.
+- **`HvSocketSpike`** — downgraded back to upside (§13.2). It needs a VM GUID to bind `AF_HYPERV`
+  to, and `IWSLCVirtualMachine::GetId` turned out to be unreachable from a client, so the VMID
+  would have to come from outside wslc entirely — HCS enumeration, or the WSL VM's registry
+  identity. Worth doing only if the gateway path shows friction in the wild; not on the M2 path.

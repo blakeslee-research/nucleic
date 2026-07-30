@@ -1,0 +1,539 @@
+# PURPOSE_CLASSIFIER — a purpose-built prompt classifier for Intelligence routing
+
+> **Status:** plan, 2026-07-30. Follow-on to the Intelligence slider (the purpose-routed
+> model/effort feature in `Sources/NucleicCore/IntelligenceRouting.swift` +
+> `PromptPurpose.swift`). This document specifies replacing the *generic* on-device LLM
+> layer of the purpose classifier with a **purpose-built classifier** — smaller, faster,
+> deterministic, and more accurate — and doing it **cross-platform**, with first-class
+> Windows parity via Windows ML. Written to be self-contained: an agent picking up any work
+> item in §10 should be able to execute it from this document plus the referenced files.
+
+---
+
+## 0. Summary and goals
+
+The Intelligence slider routes each prompt by (purpose × level) → (model, effort). Purpose
+comes from a layered classifier; today the model layer is Apple Foundation Models (AFM)
+guided generation — a ~3B *generalist* chat model pressed into an 8-way labeling job. That
+is simultaneously overkill (hundreds of ms, a whole LLM) and underfit (no task-specific
+training; prompt-engineering ceiling). An 8-way intent classifier over short coding prompts
+is a classic small-model problem.
+
+**Goals**
+
+1. **Accuracy:** ≥ 95% on the held-out eval set (vs. the ~90% acceptance gate the layered
+   AFM path was specced to). Misroutes must still never cross more than one cost tier —
+   the routing matrix's tier-smoothness invariant (`IntelligenceRoutingTests`) stays the
+   damage bound *independent of any classifier*.
+2. **Latency:** p95 ≤ 20 ms per classification (vs. seconds for AFM) — cheap enough to run
+   on every debounce tick, not just the settled draft.
+3. **Determinism & auditability:** same input → same verdict; a misclassification is
+   traceable to exemplars/training data, not to a generation's mood.
+4. **Cross-platform:** one canonical model artifact that serves macOS *and* the Windows
+   port (WINDOWS_PORT.md), where AFM does not exist. Today Windows parity for
+   classification is heuristics + optional agent-CLI escalation only.
+5. **Energy efficiency first, speed second:** classification runs on every debounce tick,
+   so per-inference *energy* matters more than shaving milliseconds. The accelerator
+   ladder, in order: **ANE/NPU whenever present** (at least as power-efficient as CPU for
+   fixed-shape fp16/int8 encoders — that is what those blocks exist for); **discrete/
+   integrated GPU (NVIDIA, AMD, Intel) where there is no NPU** — the classic-desktop
+   case, where an RTX/Radeon delivers far more TOPS than the CPU and wall power blunts
+   the energy argument; **CPU as the compatibility floor, never the preference**. On
+   battery the GPU rung is skipped (NPU-or-CPU only) — a dGPU wake for a background
+   classifier is exactly the energy bill this policy exists to avoid. Both shipped models
+   are *designed for accelerator eligibility from day one* (fixed shapes, fp16-friendly
+   ops — §4.2), and scheduling is verified, not assumed (§8).
+6. **A model ladder, one contract:** a **light** classifier every machine can run, a
+   **deep** classifier (§4.3) that exploits ANE/NPU headroom for higher accuracy on the
+   ambiguous prompts the light model gets wrong, and a **max** classifier (§4.4) that
+   spends big-GPU headroom (RTX/Radeon-class, AC power only) on the best result the
+   hardware can deliver. Same labels, same calibration semantics, same wire — machines
+   differ only in which artifact answers.
+7. **No architectural churn:** the classifier slots into the existing layer stack behind
+   `PurposeVerdict.Source`; routing, session plumbing, UI, and wire stay as shipped.
+
+**Non-goals:** classifying anything beyond `PromptPurpose.classifiable` (8 labels);
+server-side classification (privacy posture stays local-only); replacing the deterministic
+heuristics (they remain the fast path and the last-resort fallback everywhere).
+
+---
+
+## 1. Current state (as shipped)
+
+Layering (see `Sources/NucleicApp/PromptPurposeService.swift`, mirrored in
+`DelegatedIntelligenceProvider.classifyPromptPurpose`):
+
+| Layer | What | Where it runs today |
+|---|---|---|
+| L0 | `HeuristicPurposeClassifier` (keyword buckets + structure) — HIGH-confidence verdicts are final | Everywhere (pure Swift, NucleicCore — compiles on macOS/Linux/Windows) |
+| L1 | AFM guided generation (`PurposeVerdictGen`, fixed label set) | macOS only (`AppleIntelligence.swift`) |
+| L2 | One-shot `claude -p --model haiku` escalation (`AgentCLIIntelligenceBackend`) | Anywhere with a logged-in agent CLI |
+| L3 | `PurposeVerdict.general` → the deliberately mid-tier routing row | Everywhere |
+
+Shared assets already in place that this plan builds on: the 82-prompt labeled fixture set
+(`Tests/NucleicCoreTests/Fixtures/purpose-prompts.json`), the eval harness
+(`PromptPurposeClassifierTests`, incl. the `NUCLEIC_PURPOSE_EVAL=1` end-to-end gate), the
+tier-drift invariant, the additive wire kind `classifyPromptPurpose`, and the
+`PurposeVerdict.Source` provenance enum.
+
+---
+
+## 2. Why purpose-built beats generic AFM here
+
+- A fine-tuned/trained small encoder sees *thousands* of in-domain examples; AFM sees an
+  instruction and 8 label definitions. On short, jargon-heavy coding prompts that gap is
+  typically 5–15 accuracy points.
+- Guided generation guarantees an on-menu label but not a *calibrated* one; a trained
+  classifier gives usable softmax margins, which the layering contract (accept / corroborate
+  / escalate) is built around.
+- AFM availability is environmental (model downloaded? Intelligence setting on? macOS
+  only). A shipped classifier is always there — including on Windows.
+- LoRA-adapting AFM itself was considered and **rejected**: Apple's adapter toolkit pins
+  adapters to the base-model version, and Apple retrains the base across OS updates — a
+  perpetual retrain-and-reship treadmill that buys nothing over a task-owned model for a
+  fixed 8-label task.
+
+---
+
+## 3. Phase 1 — embedding + centroid classifier (Apple platforms, days of work)
+
+A stopgap that likely already beats generic AFM, and produces the confidence machinery
+Phase 2 reuses.
+
+- **Mechanism:** embed the normalized prompt head (≤ 600 chars) with Apple's
+  `NLContextualEmbedding` (on-device, macOS 14+; asset download via `requestAssets` with a
+  graceful "not ready → skip layer" path). Classify by cosine similarity against
+  per-purpose **centroids** computed from a curated exemplar set; confidence = top-two
+  margin mapped onto `PurposeVerdict.Confidence` (thresholds picked on the fixture set).
+- **Exemplars:** `Sources/NucleicApp/Resources/purpose-exemplars.json` (~30–60 per
+  purpose), seeded from the fixture set plus hand-written variants. Reviewable in PR like
+  any code; a misclassification is fixed by editing exemplars and re-running the eval.
+- **Placement:** new L1 ahead of AFM. `PurposeVerdict.Source` gains `.custom`. AFM demotes
+  to "only when the centroid margin is low"; everything else in the stack is untouched.
+- **Not portable:** `NLContextualEmbedding` is Apple-only. Windows keeps its current
+  ladder until Phase 2 — this phase must not be the parity story, only the quick win.
+
+Deliverables: `PurposeCentroidClassifier` (NucleicApp), exemplar resource (first
+`resources:` block for the NucleicApp target in Package.swift), thresholds derived from and
+locked by `PromptPurposeClassifierTests` extensions.
+
+---
+
+## 4. Phase 2 — trained cross-platform classifier (the real thing)
+
+### 4.1 Dataset
+
+- **Synthesis:** generate ~5,000–8,000 labeled prompts with a frontier model — per purpose,
+  varied register (terse/verbose), length (2 words → pasted stack traces), domain (web,
+  systems, mobile, data), language quirks, and deliberate near-boundary cases
+  (backend-vs-writing "update the API docs…", refactor-vs-quickFix "rename X everywhere").
+  Store under `ml/purpose-classifier/data/` with a generation manifest (prompts used,
+  model, date) so the set is reproducible and auditable.
+- **Curation:** dedupe (near-duplicate embedding filter), spot-check ~10% by hand, keep the
+  82 shipped fixtures **out of training** — they join the held-out eval set.
+- **Splits:** ~80/10/10 train/val/test, stratified per purpose; test set frozen at ~500+
+  prompts and versioned. The CI accuracy gate runs against the frozen test set.
+- **Local feedback corpus (opt-in, local-only):** when a user overrides the resolved chip's
+  routed pick, append (normalized-prompt-hash, predicted purpose, chosen model) to a local
+  JSONL under Application Support. Never leaves the machine; harvested manually during
+  development as hard-case candidates for the next training round.
+
+### 4.2 The light classifier (`purpose-lite`)
+
+- **Architecture:** MiniLM-class sentence encoder (6-layer, 384-dim) + linear
+  classification head, fine-tuned end-to-end on the 8 labels. Artifact budget: **≤ 25 MB**
+  on disk, inference ≤ 10 ms for a 128-token input on any backend. Runs *everywhere* — it
+  is the parity floor and the fallback when the deep model isn't present.
+- **Accelerator-eligible by construction** (this is what makes the ANE/NPU-first energy
+  policy real rather than aspirational):
+  - **fixed input shape** (batch 1 × 128 tokens, padded/truncated) — dynamic shapes are
+    the #1 cause of silent ANE/NPU fallback to CPU;
+  - **fp16 weights + activations** for the Apple/Core ML artifact (the ANE is an fp16
+    machine; int8 is used where the target EP prefers it — QNN builds take the int8 QDQ
+    variant); export.py emits both quantization variants from one checkpoint;
+  - op set restricted to accelerator-friendly kernels (standard attention/GELU/LayerNorm —
+    no custom ops, no control flow in the graph).
+- **Pipeline:** Python under `ml/purpose-classifier/` (train.py, export.py, eval.py),
+  pinned requirements, one-command retrain. Outputs the canonical artifacts + a metrics
+  report the PR must include.
+- **Calibration:** temperature-scale on the validation split; map calibrated top-1
+  probability and top-2 margin onto HIGH/MEDIUM/LOW using the same acceptance semantics the
+  layers already implement (HIGH/MEDIUM accepted; LOW must agree with L0 to win).
+- **Fallback option (if the ONNX toolchain fights us on macOS):** Create ML
+  `MLTextClassifier` on the same dataset for the Apple side only, keeping ONNX for Windows.
+  Two artifacts from one dataset — acceptable but second-choice; see parity gate below.
+
+### 4.3 The deep classifier (`purpose-deep`) — the model the ANE/NPU is *for*
+
+A ~22M-parameter encoder saturates quickly on easy prompts but plateaus on the genuinely
+hard ones: mixed intents ("plan and implement…", "update the API docs for the new rate
+limits"), vague drafts, long pasted context where the ask is buried. A second, heavier
+model targets exactly that residual — and is sized so that running it on CPU would be an
+obvious waste, while on ANE/NPU it is still a millijoule-class, sub-100 ms call.
+
+**Sizing (2026 hardware reality).** The accelerators this model gates on have enormous
+headroom relative to any encoder: the Copilot+ floor is 40 TOPS, Intel Panther Lake ~50,
+AMD XDNA2 ~60, and Snapdragon X2 Elite's Hexagon 80–85 TOPS — the class of hardware that
+runs quantized **7B** LLMs at usable rates ([NPU comparison](https://localaimaster.com/blog/npu-comparison-2026),
+[X2 Elite coverage](https://markets.financialcontent.com/stocks/article/tokenring-2026-2-5-the-85-tops-revolution-qualcomms-snapdragon-x2-elite-redefines-the-ai-pc-era-at-ces-2026),
+[NPU guide](https://www.solidaitech.com/2026/05/npu-neural-processing-unit-complete-guide.html));
+the ANE side routinely serves Apple's ~3B foundation model. So the deep model is sized by
+*task saturation*, not by hardware: past roughly half a billion parameters, **encoder**
+accuracy on a fixed 8-way task flattens, and the next meaningful step up is a 1–3B
+generative decoder — rejected *as the default path*, because it reintroduces exactly what
+this plan removes (uncalibrated generation, hundreds of ms, GB-scale memory residency)
+for negligible classification gain on ordinary machines. (§4.4 revisits the decoder under
+strict constraints as the optional GPU-max tier.) Target ship size for deep: **large-class
+encoder, ~400M params**, decided by ablation (below), with the older base size kept as a
+pipeline ablation rung rather than a shipping artifact.
+
+- **Architecture:** ModernBERT-class encoder, **large size (~400M params; ~150M base
+  variant trained as an ablation rung)**, **512-token window** (the hard cases are long —
+  pasted stack traces and context-buried asks are where the extra capacity pays),
+  multi-task heads trained jointly on the same dataset (plus the hard-case slices §4.1
+  generates):
+  1. **purpose** — the same 8-way softmax (same calibration contract as `purpose-lite`);
+  2. **secondary purpose / mixed-intent** — a second softmax + "is mixed" flag, so a
+     genuinely two-purpose prompt is *known* to be mixed instead of low-confidence; the
+     router's response is defined and conservative: route the primary, but never below the
+     secondary's cost tier at the same level (stays inside the tier-drift bound);
+  3. **difficulty** — a calibrated 0–1 regression head (trained from frontier-model-graded
+     labels in the synthesis pass). *Advisory only* in v1: surfaced in the chip tooltip
+     ("reads like a Deep-level task") and recorded in the routing note. The slider remains
+     the user's budget dial; auto-level is a separate future decision, not smuggled in.
+- **Artifact budget:** ≤ 850 MB fp16 / ≤ 450 MB int8 (the QNN/NPU builds take the int8-QDQ
+  variant; Core ML takes fp16 for the ANE). Far too big to bundle: shipped as an on-demand
+  downloadable asset (Settings › Intelligence "Download the deep classifier", plus a
+  first-run offer on eligible hardware), version-pinned alongside the app like the
+  macOS-VM base images are. `purpose-lite` stays bundled so classification never depends
+  on a download.
+- **Ablation ladder, decided by gates not vibes:** the pipeline trains lite (22M),
+  deep-base (~150M), and deep-large (~400M) from the same dataset; §8's gates pick what
+  ships. Deep-large must beat deep-base by ≥ 2 points on the hard slice to justify its
+  size — if it doesn't, the dataset (not the parameter count) is the bottleneck, base
+  ships, and the next investment goes into data.
+- **Same export discipline as 4.2:** fixed 1×512-token shape, fp16 (+ int8-QDQ variant),
+  both ONNX and Core ML artifacts, same tokenizer spec, same threshold JSON schema.
+- **Model selection at runtime** (per machine, decided once per launch and re-checked on
+  asset/hardware/power change):
+  - max model present **and** its §4.4 eligibility holds (verified GPU rung + memory
+    floor + AC power) → **max is the L1 classifier**;
+  - else deep model present **and** verified accelerator-resident (§5/§6 checks) →
+    **deep is L1**; lite stays loaded as the instant-answer for the first keystrokes
+    if the bigger asset is still warming;
+  - otherwise → lite is L1 (which is already ≥ the current AFM path).
+  Power transitions re-run this ladder live: unplugging mid-session steps max → deep
+  seamlessly (next debounce tick answers on the smaller model).
+  A cascade variant (lite always answers; deep re-scores only low-margin drafts) is the
+  fallback posture if deep-everywhere measures worse on energy than expected — the
+  layering makes either wiring a one-line change in `PromptPurposeService`.
+
+### 4.4 The GPU-max classifier (`purpose-max`) — spending real GPU headroom
+
+§4.3's sizing argument stands: past ~0.5B parameters, a *bigger encoder* buys latency,
+not accuracy. So the tier above deep-large is not a larger encoder — it is a **different
+kind of model** that only RTX/Radeon-class (or big-unified-memory Apple GPU) headroom
+makes viable: a small **instruction-tuned decoder used as a constrained classifier**.
+This deliberately *revisits* §2's decoder rejection, which was a rejection for the
+*default* path (uncalibrated free generation, hundreds of ms, GB-scale residency on
+every machine). Under the max tier's constraints, each objection is answered rather than
+waved off:
+
+- **Architecture:** a 1.5–4B instruction-tuned decoder (Qwen/Phi-class), LoRA-fine-tuned
+  on the same dataset and merged. Classification is **not free generation**: one prefill
+  over the 512-token head + a single constrained step with the logits masked to the 8
+  label tokens — the masked-label distribution is the output, temperature-scaled on the
+  validation split exactly like the encoders (this restores the calibration story the §2
+  rejection was about). Secondary-purpose and difficulty ride the same masked readout.
+- **What it buys beyond accuracy:** a short *generated* rationale (one clause, capped
+  tokens) for the chip tooltip — a per-prompt "why", where the encoders can only attach
+  canned per-cell copy. Generation of the rationale is optional, async after the label,
+  and never on any routing path.
+- **Eligibility (all required):** a verified GPU rung per §5/§6 (NvTensorRT-RTX /
+  MIGraphX / OpenVINO-GPU on Windows, Apple GPU on macOS) **and** a memory floor
+  (≥ 6 GB dedicated VRAM, or ≥ 24 GB unified memory on Apple silicon) **and AC power**.
+  On battery the ladder drops to deep on the ANE/NPU automatically — max is a
+  wall-power luxury by definition, and the power-transition listener swaps tiers live
+  (mid-draft transitions just change which model answers the next debounce tick).
+- **Artifacts:** int4/int8 quantized, ~1–2.5 GB — a separately downloaded optional asset
+  ("best on this machine" offer in Settings › Intelligence, never auto-downloaded).
+  Export uses the generative stacks (ONNX Runtime GenAI format for Windows ML's runtime;
+  a stateful Core ML model on macOS) — meaningfully more export complexity than the
+  encoders, which is why max is its own late work item and not on deep's critical path.
+- **Budgets & gates:** label p95 ≤ 250 ms on the eligibility-floor GPU (still well inside
+  the debounce window; rationale generation excluded from the budget); ships only on a
+  **≥ +2-point hard-slice win over deep-large** — if constrained decoding can't beat the
+  large encoder where it matters, max doesn't exist and the doc's saturation argument was
+  simply right; idle-unload is mandatory (a multi-GB resident model must never outlive
+  composer attention, and must never keep a dGPU awake).
+
+### 4.5 Artifacts, conversion, versioning
+
+- **Canonical artifact: ONNX** (opset ≥ 17), one file, one tokenizer spec (exported
+  vocab + normalization rules — no runtime HuggingFace dependency).
+- **macOS runtime:** convert ONNX → Core ML (`coremltools`) at build time in the pipeline;
+  ship the `.mlmodelc` as a NucleicApp resource; run via Core ML on CPU/ANE.
+  **Numeric-parity gate:** eval.py must score the Core ML artifact and the ONNX artifact on
+  the frozen test set; label agreement ≥ 99.5% and identical accuracy-to-the-gate, or the
+  conversion is rejected (this is what makes "one model, two runtimes" honest).
+- **Windows runtime:** the ONNX artifact as-is, via Windows ML (§6).
+- **Naming:** `purpose-lite-v<N>` / `purpose-deep-v<N>` / `purpose-max-v<N>` with `.onnx`
+  (canonical, per-EP quantization variants; GenAI-format for max) and `.mlmodelc`
+  (converted) suffixes.
+- **Versioning:** artifacts named `purpose-<lite|deep|max>-v<N>.<…>`; the version
+  string rides `PurposeVerdict.reason` provenance and the session routing note, so field
+  behavior is attributable to a model version. Old artifact kept for one release for a fast
+  revert (`nucleic.purposeClassifierVersion` defaults key as the pin/kill switch).
+
+---
+
+## 5. macOS runtime integration
+
+- New `PurposeMLClassifier` (NucleicApp) conforming to a small
+  `PurposeModelClassifying` seam: `classify(head: String) async -> PurposeVerdict?`
+  (nil = model unavailable/not loaded — layering skips it, exactly like AFM's nil).
+- `PromptPurposeService` layer order becomes: L0 heuristics → **L1 PurposeMLClassifier**
+  (Phase 1: centroid; Phase 2: Core ML) → L2 AFM (only while it still beats or backstops
+  L1 — removed once §8's gates pass two releases in a row) → L3 agent CLI → L4 general.
+- Loading: lazily on first classification, off the main thread, kept warm per app run.
+  Classification stays purely a debounce-time affair; the send path's 400 ms grace and
+  synchronous-heuristic fallback are unchanged.
+- **ANE-first compute policy** (goal #5): sessions are created with
+  `MLModelConfiguration.computeUnits = .cpuAndNeuralEngine` — deliberately *not* `.all`
+  as the first choice, which would invite GPU scheduling where the ANE is both present
+  and more efficient. At load, verify placement with `MLComputePlan` (macOS 14+): count
+  ops scheduled on the ANE and record the ratio against the artifact's expected floor (a
+  per-version constant emitted by the conversion step).
+- **GPU rung (Apple):** if the ANE floor is unmet (older ANEs vs. deep-large, or a future
+  op regression) **and** the Mac is on AC power (`PowerSource.onACPower` — the same
+  power-source seam `IntelligenceChoice.energyAware` uses), retry with
+  `computeUnits = .all` and re-verify via `MLComputePlan` that the GPU actually took the
+  graph; Apple-silicon GPUs (and the M5-generation GPU neural accelerators) run these
+  encoders easily. On battery, or if the GPU pass also falls to CPU, the deep model
+  yields to `purpose-lite` rather than burn CPU on a 400M encoder. Scheduling is
+  *verified per machine at every rung*, never assumed (Core ML silently re-schedules
+  ineligible ops; that silence is the risk the checks close).
+- The lite model stays loaded even when deep is active (a few MB) so the first
+  keystrokes of a session and any deep-model hiccup degrade to lite, not to nothing.
+- Kill switch: `nucleic.purposeClassifierEnabled` (default true once shipped) — distinct
+  from the slider toggle, so support can disable the model layer without losing routing.
+  `nucleic.purposeClassifierModel` (`auto` | `lite` | `deep` | `off`) for support/debug
+  pinning; `auto` is the §4.3 selection ladder.
+
+---
+
+## 6. Windows parity
+
+### 6.1 Research findings (July 2026) — what "the right way" currently is
+
+The suggested "Windows ML powered by the ONNX Runtime with DirectML" is *half* right, and
+the half that changed matters:
+
+- **Windows ML (the new one) is the correct runtime.** It reached **GA** and ships in the
+  **Windows App SDK (1.8.1+)**, targeting Windows 11 **24H2 (build 26100) or later**. It
+  embeds a shared, OS-managed **ONNX Runtime** — apps stop bundling their own ORT — with
+  APIs in `Microsoft.Windows.AI.MachineLearning` (and the `Microsoft.ML.OnnxRuntime`
+  surface on .NET 8+ / C++20). ([Get started](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/get-started),
+  [overview](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/overview),
+  [GA report](https://windowsforum.com/threads/windows-ml-ga-production-ready-on-device-ai-runtime-for-windows-11.381965/))
+- **DirectML is legacy.** Microsoft lists DirectML as a *legacy* execution provider in
+  sustained engineering; new development moved to Windows ML's **execution-provider
+  catalog**, which downloads and manages vendor EPs dynamically (QNN for Qualcomm NPUs,
+  OpenVINO for Intel, NvTensorRT-RTX for NVIDIA, VitisAI, MIGraphX) per device.
+  ([Supported execution providers](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/supported-execution-providers),
+  [EP install/initialize](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/initialize-execution-providers),
+  [DirectML status issue](https://github.com/microsoft/onnxruntime/issues/23783))
+- **Device policies are the energy knob.** The Windows ML-shipped ONNX Runtime exposes
+  outcome-oriented EP selection via `SessionOptions.SetEpSelectionPolicy` with
+  `OrtExecutionProviderDevicePolicy` values — `MAX_EFFICIENCY`, `PREFER_NPU`,
+  `MAX_PERFORMANCE`, and friends; `MAX_EFFICIENCY`/`PREFER_NPU` pick an NPU when present
+  and fall back to CPU cleanly. ([EP selection](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/select-execution-providers))
+- **GPUs are first-class in the same catalog.** The EP catalog is not NPU-only: it carries
+  **NvTensorRT-RTX** (NVIDIA RTX discrete GPUs), **MIGraphX** (AMD Radeon), and
+  **OpenVINO** (Intel iGPU/dGPU alongside its NPU leg). On the enormous installed base of
+  desktops with a powerful GPU and *no* NPU — most non-Copilot+ gaming/workstation
+  hardware — the GPU **is** the accelerator, at hundreds-to-thousands of effective TOPS.
+  ([Supported execution providers](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/supported-execution-providers))
+- **Plan accordingly:** the CPU EP remains the required *compatibility floor* (a ≤ 25 MB
+  classifier needs single-digit milliseconds there), and the configured posture follows
+  goal #5's ladder, power-source-aware:
+  - **on battery:** `MAX_EFFICIENCY` (NPU when present, else CPU) — never wake a dGPU
+    from a background classifier;
+  - **on AC:** NPU when present (`PREFER_NPU`), else the validated GPU EP for the device
+    (NvTensorRT-RTX / MIGraphX / OpenVINO-GPU, chosen explicitly per Microsoft's
+    "explicit first, policies once working" guidance), else CPU.
+  The **deep model (§4.3) activates when an NPU *or verified GPU* EP took the graph** —
+  the mirror of the macOS residency check, read from the session's assigned EP/device
+  after compile. Windows ML's AOT **model compilation** step runs at first use per EP so
+  steady-state launches don't repay graph/engine compilation (TensorRT-RTX engine builds
+  are exactly the case this exists for). Do not take a DirectML dependency; do not bundle
+  a private ONNX Runtime (the App SDK's shared runtime is the point). Phi Silica /
+  Foundry Local (Windows' local LLMs) were considered and rejected for this task for the
+  same reason AFM is being demoted: generalist LLMs are the wrong tool for a fixed
+  8-label classifier (Phi Silica remains the planned Windows analogue for the
+  *generative* soft-AI surfaces per WINDOWS_PORT.md §UI table).
+
+### 6.2 Where it runs in the Windows architecture
+
+WINDOWS_PORT.md D1 splits the product into `nucleic-hostd.exe` (Swift, authority) and
+`Nucleic.exe` (WinUI 3 C#, a *renderer* over the sync protocol, like the iPhone). That
+split decides everything:
+
+- **Classification runs in the C# renderer** (`Nucleic.exe`), where the composer and the
+  keystrokes live — same reasoning that put Phi Silica calls on the C# side of the port's
+  responsibility table. Implementation: `PurposeClassifier.cs` over Windows ML, loading the
+  same canonical `purpose-classifier-v<N>.onnx` + tokenizer spec, applying the same
+  calibrated thresholds (shipped alongside the artifact as JSON so C# and Swift can't
+  drift on acceptance rules).
+- **L0 heuristics on Windows:** `HeuristicPurposeClassifier` is pure NucleicCore Swift and
+  already compiles for Windows — but hostd, not the renderer, runs Swift. Rather than
+  reimplement keyword buckets in C#, the renderer treats the model as its only local
+  layer and defers L0 to the routing request (below). The HIGH-fast-path saving matters
+  on macOS (skip an LLM); on Windows the model itself is ~10 ms, so a fast path buys
+  nothing.
+- **Routing stays in hostd (single source of truth).** Add an additive request/response
+  pair to the sync protocol: the renderer sends draft-purpose + level
+  (`WireRouteIntelligence { purposeRaw, level, backendLockRaw? }`), hostd answers with the
+  `IntelligenceRouter` resolution (model, effort, reason) — hostd applies connected
+  providers, the pin, degradation, codexPro, and clamps, exactly as the macOS composers do
+  in-process. The chip renders the answer; send passes the resolved strings through the
+  existing `startChat` verb unchanged. (Alternative considered: project the whole matrix
+  wire-side like `WireModelCatalog` and route in the renderer — rejected for now; the
+  matrix changes more often than the wire should, and hostd knows liveness/pins locally.)
+- **Escalation on Windows:** hostd can already run L2 (`AgentCLIIntelligenceBackend`,
+  `claude -p` works on Windows once the CLI is present) — the routing request's answer may
+  carry hostd's own verdict when the renderer sends "purpose unknown/low", preserving the
+  full ladder without the renderer knowing about CLIs.
+- **Degradation ladder on Windows** (each step is a strict subset, never a failure):
+  Windows ML unavailable (App SDK < 1.8.1, OS < 24H2, artifact missing) → renderer sends
+  "purpose unknown" → hostd answers with L0 heuristics (+L2 if available) → worst case the
+  `general` row. Windows never blocks a send on classification, same contract as macOS.
+
+### 6.3 Windows work items land with, not after, the port
+
+The Windows composer (WinUI) does not exist yet (WINDOWS_PORT §7 is in execution). The
+parity requirement on this plan is that the **artifacts and wire verbs be
+renderer-agnostic** from day one — the same routing request also gives the iOS composer a
+path to the slider later, for free.
+
+---
+
+## 7. Wire & delegation changes (all additive)
+
+- `WireRouteIntelligence` request/response on the renderer sync protocol (§6.2) —
+  additive message kinds, tolerated-by-ignoring on old peers per SYNC's forward-compat
+  rules; `WireMessageTests` round-trip coverage.
+- No change to `IntelligenceRequestKind.classifyPromptPurpose` (the host→device delegation
+  path); the prompt-twin rule in `IntelligenceDelegation.swift` continues to apply to the
+  L2/L3 templates only.
+- `PurposeVerdict.Source` += `.custom`; session routing note gains the classifier version
+  string (§4.3). Both are additive Codable.
+
+---
+
+## 8. Evaluation and rollout gates
+
+1. **Frozen test set** (~500+, incl. the 82 shipped fixtures): `purpose-lite` accuracy
+   ≥ 95%; per-purpose recall ≥ 85% (no label allowed to rot silently while the average
+   looks fine). **`purpose-deep`: ≥ 97% overall, and ≥ +5 points over lite on the frozen
+   *hard slice*** (the mixed-intent/ambiguous split §4.1 curates) — if deep can't beat
+   lite where it matters, it doesn't ship, however good its average. Within the deep
+   ladder, large ships over base only on a ≥ 2-point hard-slice win (§4.3's ablation
+   rule); otherwise base ships and the delta funds dataset work instead.
+2. **Tier-drift invariant** re-run over *model* predictions (not just heuristics), for
+   both models: every test-set misroute within one cost tier at all levels/lanes — and for
+   deep's mixed-intent path, the primary+secondary blend rule proven to stay in-bound.
+3. **Parity gates:** Core ML↔ONNX label agreement ≥ 99.5% per model (§4.5); C#↔Swift
+   threshold config is one shared JSON so acceptance semantics can't fork. For max, the
+   masked-label readout must additionally pass a calibration bound (ECE ≤ lite's on the
+   validation split) — a decoder that classifies better but *confides* worse would poison
+   the accept/corroborate/escalate contract.
+4. **Latency:** lite p95 ≤ 20 ms; deep p95 ≤ 100 ms *on the accelerator it's gated to*;
+   max label-readout p95 ≤ 250 ms on the eligibility-floor GPU (rationale generation
+   excluded — async, off every routing path). All still several debounce ticks under the
+   700 ms window, and never on the send path. Measured in eval.py and asserted loosely in
+   a perf smoke test.
+5. **Accelerator-residency gates** (goal #5 made falsifiable):
+   - macOS: `MLComputePlan` ANE-op share ≥ the per-artifact floor emitted at conversion,
+     checked at load on-device (rung fallbacks per §5 — the GPU retry must itself pass a
+     GPU-share check before deep stays active);
+   - Windows: session EP/device recorded after compile; deep requires an NPU **or
+     validated GPU** EP (NvTensorRT-RTX / MIGraphX / OpenVINO-GPU), never bare CPU;
+   - the battery/AC policy split verified by a unit test over the policy-selection
+     function on both platforms (pure logic; the power-source seam is injectable);
+   - **energy spot-measurement** (one-time per model version, documented in the metrics
+     report): `powermetrics` sampling of a 1,000-classification loop, ANE vs. CPU-pinned
+     on the same Mac — the ANE run must draw less average power *and* less energy per
+     inference, or the compute-unit policy for that artifact is reconsidered. Equivalent
+     spot-check on one NPU-equipped Windows box (HWiNFO/vendor tooling) when §6's item
+     lands. Not a CI gate (hardware-bound), but a required PR artifact.
+6. **Rollout:** ship dark behind `nucleic.purposeClassifierEnabled=false` for one canary
+   cycle with A/B logging *locally* (both verdicts recorded in the routing note's reason);
+   flip default on when disagreement analysis shows the model ≥ AFM on real drafts; remove
+   the AFM layer (L2 demotion, §5) after two clean releases. Deep rolls out behind the
+   same telemetry one cycle after lite; max one cycle after deep, and only if its §4.4
+   hard-slice-over-deep-large gate held on the frozen set (a tier that can't beat the one
+   below it is deleted, not shipped).
+
+---
+
+## 9. Risks / open questions
+
+- **Windows ML floor:** 24H2+ and App SDK 1.8.1+ — older Windows 11 installs silently get
+  the hostd-side ladder only. Acceptable (parity of *behavior contract*, not of layer
+  count); revisit if the port's minimum OS lands lower than 24H2.
+- **Tokenizer drift:** shipping our own exported tokenizer spec avoids runtime deps but
+  means the exporter must be tested against golden tokenizations (add to eval.py).
+- **Dataset bias:** synthetic prompts skew toward the generator's phrasing. Mitigations:
+  multiple generator models, the local override corpus (§4.1), per-purpose recall gates.
+- **NucleicApp resources:** first `resources:` block for the app target (Phase 1) — verify
+  `scripts/package-app.sh` carries bundle resources into the packaged .app.
+- **Silent accelerator fallback:** Core ML and Windows ML both reserve the right to
+  re-schedule ineligible ops to CPU without erroring — the residency gates (§8.5) exist
+  precisely because "it runs" and "it runs on the ANE" are different facts. Biggest
+  practical trigger: an op or shape introduced by a future retrain; the per-artifact
+  residency floor makes that regress loudly at conversion time.
+- **Deep-model distribution:** up to ~850 MB fp16 is decisively an on-demand asset, not
+  app payload — needs the download/verify/pin plumbing (reuse the macOS-VM base-image
+  asset pattern), a metered-connection-aware download UI, and an offline story (lite
+  covers it). Memory residency (~1 GB warm for deep-large fp16) also argues for unloading
+  the deep model after composer idle — add an idle-unload timer to `PurposeMLClassifier`.
+- **ANE/NPU generation spread:** M1-era ANEs and 40-TOPS-floor NPUs are far slower than
+  the 2026 flagships the sizing research describes; the deep model's 100 ms budget is set
+  against the *oldest supported* silicon, not the Snapdragon X2 class, and the §4.3
+  cascade posture (plus shipping deep-base instead of deep-large per the ablation rule) is
+  the pre-planned retreat if that budget fails there.
+- **dGPU sharing:** on gaming/workstation desktops the GPU rung shares VRAM and schedulers
+  with whatever else is running; a ~400M encoder is a rounding error, but the classifier
+  must never *keep* a dGPU awake — sessions on the GPU rung get the same idle-unload
+  timer as deep's memory residency, and first-use TensorRT engine compilation happens off
+  any user-visible path.
+- **Open:** should the in-session per-turn re-route also use the model on Windows
+  renderers, or only at chat start? (Proposed: same as macOS — every turn; the wire
+  request is cheap.)
+- **Open:** does the difficulty head (§4.3) ever graduate from advisory tooltip to an
+  auto-level suggestion? Deliberately out of scope here — it changes what the slider
+  *means* and deserves its own decision.
+
+---
+
+## 10. Work items
+
+| # | Item | Deliverables |
+|---|---|---|
+| 1 | Phase-1 centroid classifier (Apple) | `PurposeCentroidClassifier`, exemplar JSON resource, `.custom` source case, thresholds locked in tests |
+| 2 | Dataset pipeline | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
+| 3 | `purpose-lite` training + export | train/export/eval scripts, canonical ONNX ≤ 25 MB (fp16 + int8-QDQ variants), fixed-shape/fp16 accelerator-eligible graph, tokenizer spec, calibration JSON, metrics report |
+| 4 | macOS Core ML runtime | ONNX→Core ML conversion in pipeline, parity gate, `PurposeMLClassifier` with `.cpuAndNeuralEngine` + `MLComputePlan` residency check, lazy warm loading, kill-switch + model-pin keys |
+| 5 | Eval hardening | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
+| 6 | Wire routing verbs | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
+| 7 | Windows ML runtime (with the port's §7 renderer) | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
+| 8 | `purpose-deep` training + heads | ModernBERT-class multi-task checkpoints at base (~150M) *and* large (~400M), 512-token window, ≤ 850 MB fp16 / ≤ 450 MB int8 artifacts, hard-slice +5pt-over-lite and large-vs-base ablation gates, mixed-intent blend rule in router + tests |
+| 9 | Deep-model distribution + selection | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
+| 10 | Rollout | dark-ship + local A/B logging, lite default flip, deep one cycle later, max one after that, AFM layer retirement |
+| 11 | `purpose-max` (optional tier, after 8–9 prove out) | 1.5–4B LoRA-fine-tuned decoder, masked-label constrained readout + calibration, GenAI-format ONNX + stateful Core ML exports, GPU+memory+AC eligibility gating with live power-transition stepping, async rationale generation, idle-unload |
+
+Items 1–5 are independent of the Windows port's schedule; 6 can land any time (additive);
+7 rides the port's renderer milestone; 8–9 start once item 5's hard slice exists (deep's
+gate is defined against it); 11 starts only after deep ships and holds its gates — max is
+an *optional* crown, not a dependency of anything.

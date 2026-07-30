@@ -8,7 +8,7 @@ import NucleicProtocol
 /// `mcp__nucleic__mac_vm_exec` wire name followed by a JSON gist.
 ///
 /// The mobile echo of `NucleicCore/SandboxToolDisplay.swift`, trimmed to what this app shows (a
-/// label, a glyph, a one-line body — iOS has no per-tool working row or tool-block verb). It
+/// label, a glyph, a one-line body, the composer's working line — iOS has no tool-block verb). It
 /// carries the tool names as literals because the remote links only `NucleicProtocol`, not
 /// `NucleicCore` where they're declared; keep the two in step when a tool is added.
 ///
@@ -48,6 +48,25 @@ enum SandboxToolDisplay {
     /// still reads as its own identifier rather than as something friendlier than it is.
     static func gateLabel(for toolName: String) -> String {
         label(for: toolName) ?? bareName(toolName)
+    }
+
+    /// The present-progressive working-row line — "Running on a macOS VM…". Nil for tools this
+    /// file doesn't speak for, so the caller keeps its own "Running <name>…" fallback. Mirrors
+    /// `NucleicCore/SandboxToolDisplay.gerund(for:)` so the phone's composer names a call exactly
+    /// the way the Mac's status line does.
+    static func gerund(for toolName: String) -> String? {
+        switch bareName(toolName) {
+        case "mac_vm_exec":                    "Running on a macOS VM…"
+        case "linux_vm_exec":                  "Running on a Linux VM…"
+        case "linux_container":                "Running in a Linux container…"
+        case "mac_vm_computer", "mac_vm_computer_batch":     "Operating a macOS VM…"
+        case "linux_vm_computer", "linux_vm_computer_batch": "Operating a Linux VM…"
+        case "mac_vm_clear_notifications":     "Clearing VM notifications…"
+        case "mac_vm_request_operator":        "Waiting for you to drive the VM…"
+        case "mac_vm_control":                 "Managing the macOS VM…"
+        case "linux_vm_control":               "Managing the Linux VM…"
+        default:                                nil
+        }
     }
 
     /// SF Symbol for the tool — a screen for computer-use, a box for a container, a power switch

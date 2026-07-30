@@ -387,13 +387,34 @@ public actor WslcContainerEngine: SandboxEngine {
             return try await client.call(method, params)
         } catch let error as WslcBrokerClient.BrokerLost {
             throw ContainerError.unavailable(error.description)
-        } catch let JSONRPCConnection.RPCError.server(_, message) {
-            switch method {
-            case "image.pull": throw ContainerError.imagePullFailed(message)
-            case "container.create", "container.start":
-                throw ContainerError.startFailed(message)
-            case "proc.exec": throw ContainerError.notRunning(message)
-            default: throw ContainerError.startFailed(message)
+        } catch let JSONRPCConnection.RPCError.server(_, message, kind) {
+            // Prefer the broker's own `data.kind` — it knows why it failed, whereas inferring from
+            // the method name is a guess that was sometimes wrong (a `proc.exec` refused because
+            // the image cannot drop privileges is not `notRunning`).
+            switch kind {
+            case "not_found", "not_running": throw ContainerError.notRunning(message)
+            case "image_pull_failed": throw ContainerError.imagePullFailed(message)
+            // Both mean the sandbox as a whole is not usable right now, which is what
+            // `.unavailable` says. `session_exists` additionally implies a manual
+            // `wsl --shutdown` when D13 Tier 1 could not clear it — the message carries that.
+            case "wslc_unavailable", "session_exists": throw ContainerError.unavailable(message)
+            // `unsupported` means this broker build cannot serve the call as asked — no pty, a
+            // signal outside wslc's six, an image whose setpriv cannot drop uid. Not "impossible":
+            // each has a route that is deprioritized until unavoidable. What matters here is only
+            // that RETRYING will not help, so the caller should surface it instead of backing off.
+            // `ContainerError` has no case carrying that distinction and `.startFailed` reads as
+            // transient; mapped here with the reason preserved in the message. A dedicated
+            // `.unsupported` case is the right fix and needs the Darwin definition plus its
+            // LinuxSupport mirror to move together, so it is not slipped in from the Windows side.
+            case "unsupported": throw ContainerError.startFailed(message)
+            case "already_exists", "start_failed": throw ContainerError.startFailed(message)
+            default:
+                // Older broker, or a failure it did not classify: fall back to the method.
+                switch method {
+                case "image.pull": throw ContainerError.imagePullFailed(message)
+                case "proc.exec": throw ContainerError.notRunning(message)
+                default: throw ContainerError.startFailed(message)
+                }
             }
         }
     }

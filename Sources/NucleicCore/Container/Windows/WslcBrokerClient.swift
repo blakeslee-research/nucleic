@@ -25,6 +25,42 @@ public actor WslcBrokerClient {
         let exit: @Sendable (Int32) -> Void
     }
 
+    /// A process event that arrived before its ``WslcProcessHandle`` existed.
+    ///
+    /// This is not a theoretical window. The broker enqueues the `proc.exec` response *before*
+    /// starting the process precisely so the response cannot be overtaken — but a client still
+    /// cannot register on time, because resolving the request's continuation only SCHEDULES it,
+    /// while the notification drain is a separate task already reading the next line. A command
+    /// that finishes immediately therefore lands `proc.stdout` and `proc.exit` before
+    /// ``register(procId:sinks:)`` runs, and the old code silently dropped both — so `wait()`
+    /// never returned and the caller hung forever.
+    ///
+    /// `runCapturing` is the most exposed path, since every short probe it runs (cgroup reads,
+    /// shim re-seeding) is exactly the fast case. Observed on hardware through the C# spike, which
+    /// hung twice on it (docs/WINDOWS_PORT.md §13.3).
+    private enum PendingProcEvent {
+        case stdout(Data)
+        case stderr(Data)
+        case exit(Int32)
+    }
+
+    /// Buffered events per not-yet-registered procId, drained by ``register(procId:sinks:)``.
+    private var pendingProcEvents: [Int64: [PendingProcEvent]] = [:]
+
+    /// The window is a continuation hop, so a handful of events is the realistic maximum; the cap
+    /// only exists so a procId that never registers (a broker bug) cannot grow without bound.
+    private static let maxPendingEventsPerProc = 512
+
+    private func buffer(_ event: PendingProcEvent, for procId: Int64) {
+        var events = pendingProcEvents[procId] ?? []
+        let isExit: Bool = if case .exit = event { true } else { false }
+        // Always keep the exit — losing it is the hang this mechanism exists to prevent, whereas
+        // dropping overflow output only truncates a transcript.
+        guard isExit || events.count < Self.maxPendingEventsPerProc else { return }
+        events.append(event)
+        pendingProcEvents[procId] = events
+    }
+
     private let brokerdPath: String
     private var child: ChildProcess?
     private var connection: JSONRPCConnection?
@@ -114,6 +150,9 @@ public actor WslcBrokerClient {
         // hit the same recovery path a forced stream close serves (docs/WINDOWS_PORT.md §2.3).
         for (_, sinks) in procSinks { sinks.exit(-1) }
         procSinks.removeAll()
+        // Events buffered for handles that never registered belong to the dead broker's procId
+        // space, which the next broker reuses from 1 — keeping them would misdeliver.
+        pendingProcEvents.removeAll()
         // Exponential-backoff restart loop (§2.3); a successful start() resets the ladder.
         while !shutdownRequested {
             let backoff = restartBackoffNanos
@@ -147,26 +186,49 @@ public actor WslcBrokerClient {
 
     func register(procId: Int64, sinks: ProcSinks) {
         procSinks[procId] = sinks
+        // Deliver anything that arrived before this handle existed — see `pendingProcEvents`.
+        guard let buffered = pendingProcEvents.removeValue(forKey: procId) else { return }
+        for event in buffered {
+            switch event {
+            case .stdout(let data): sinks.stdout(data)
+            case .stderr(let data): sinks.stderr(data)
+            case .exit(let code):
+                // The process is already over. Drop the sink as `route` would have.
+                procSinks[procId] = nil
+                sinks.exit(code)
+                return
+            }
+        }
     }
 
     func unregister(procId: Int64) {
         procSinks[procId] = nil
+        pendingProcEvents[procId] = nil
     }
 
     private func route(_ note: JSONRPCConnection.Notification) async {
         let params = note.params
         switch note.method {
         case "proc.stdout", "proc.stderr":
-            guard let procId = params["procId"]?.intValue,
+            guard let rawId = params["procId"]?.intValue,
                   let b64 = params["b64"]?.stringValue,
-                  let bytes = Data(base64Encoded: b64),
-                  let sinks = procSinks[Int64(procId)]
+                  let bytes = Data(base64Encoded: b64)
             else { return }
+            let procId = Int64(rawId)
+            guard let sinks = procSinks[procId] else {
+                buffer(note.method == "proc.stderr" ? .stderr(bytes) : .stdout(bytes), for: procId)
+                return
+            }
             (note.method == "proc.stderr" ? sinks.stderr : sinks.stdout)(bytes)
         case "proc.exit":
-            guard let procId = params["procId"]?.intValue else { return }
+            guard let rawId = params["procId"]?.intValue else { return }
+            let procId = Int64(rawId)
             let code = Int32(params["code"]?.intValue ?? -1)
-            procSinks.removeValue(forKey: Int64(procId))?.exit(code)
+            guard let sinks = procSinks.removeValue(forKey: procId) else {
+                buffer(.exit(code), for: procId)
+                return
+            }
+            sinks.exit(code)
         case "session.down":
             await onSessionDown(params["reason"]?.stringValue ?? "unknown")
         case "image.pullProgress":

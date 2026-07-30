@@ -189,9 +189,9 @@ struct NucleicApp: App {
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
-            // Hand the sync host the model/effort catalog so paired phones render the same
-            // pickers (SYNC §5.2). Static data, injected once since ModelCatalog lives here.
-            store.setSyncModelCatalog(ModelCatalog.wireCatalog)
+            // Hand the sync host the account-aware model/effort catalog so paired phones render
+            // the same picker (including Sol's Pro-only level) as this Mac.
+            store.setSyncModelCatalog(ModelCatalog.wireCatalog(codexPro: store.isCodexPro))
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")
@@ -205,11 +205,11 @@ struct NucleicApp: App {
     /// it so Settings and new chats stay in step. (Status-driven failover still layers on top later.)
     @MainActor
     private func reconcileDefaultModel() async {
-        let connected = Set(
-            await ProviderAvailability.probeAll()
-                .filter(\.isConnected)
-                .map(\.backend))
-        let resolved = ModelCatalog.resolvedDefault(connected: connected)
+        // Probe through the store so the composer's Intelligence router shares the result.
+        await store.refreshConnectedProviders()
+        let connected = store.connectedProviders
+        let resolved = ModelCatalog.resolvedDefault(
+            connected: connected, codexPro: store.isCodexPro)
         guard resolved.model != store.defaultModel || resolved.effort != store.defaultEffort
         else { return }
         store.defaultModel = resolved.model
@@ -223,6 +223,12 @@ struct NucleicApp: App {
             RootView()
                 .environment(store)
                 .environmentObject(updater)
+                .onChange(of: store.codexSubscriptionPlan) { _, _ in
+                    // Login or a Codex token rotation can change the plan while the app is open.
+                    // Keep the catalog served to newly connecting phones in lockstep.
+                    store.setSyncModelCatalog(
+                        ModelCatalog.wireCatalog(codexPro: store.isCodexPro))
+                }
                 // Keep this floor low enough that the window can always satisfy its layout on a
                 // narrow or transiently low-res display (e.g. a macOS VM that presents a ~1024×768
                 // fallback framebuffer before negotiating its full mode). Above ~900 the split

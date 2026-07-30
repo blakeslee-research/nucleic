@@ -304,6 +304,66 @@ import Testing
         #expect(log.stages(for: session, pipeline: .init(shellID: "sh-1", pipelineID: 1)).isEmpty)
         #expect(log.stages(for: session, pipeline: .init(shellID: "sh-1", pipelineID: 3))[0] != nil)
     }
+
+    /// A whole nash batch lands in one pass (docs/NASH_STREAM_PERF_PLAN.md §P1) and has to be
+    /// indistinguishable from the same events recorded one at a time: order preserved, the trim
+    /// applied once at the end, and a completion still folding into the announcement it retires —
+    /// including when both arrive in the *same* batch, which is what a 500 ms flush makes common.
+    @MainActor
+    @Test func recordsAWholeBatchInOnePass() {
+        let log = NashEventLog(capacity: 3)
+        func call(_ kind: MCPApprovalServer.ShellReportCall.Kind, token: Int? = nil)
+            -> MCPApprovalServer.ShellReportCall
+        {
+            .init(kind: kind, sessionID: session.rawValue, shellID: "sh-1", execToken: token)
+        }
+        let landed = log.record(
+            sessionID: session,
+            calls: [
+                call(.cd(from: "/", to: "/a")),
+                call(.execStart(argv: ["make"], cwd: "/a", elapsedMs: 450, pipeline: nil), token: 7),
+                call(.cd(from: "/a", to: "/b")),
+                call(
+                    .exec(argv: ["make"], cwd: "/a", exitCode: 0, durationMs: 900, pipeline: nil),
+                    token: 7),
+                call(.dropped(count: 2)),
+            ], at: at)
+
+        // Five calls in, five rows back — but the completion folded into the announcement, so the
+        // ring holds four, and the trim to `capacity` ran once over the finished batch.
+        #expect(landed.count == 5)
+        #expect(landed[1].id == landed[3].id)
+        #expect(log.events(for: session).map(\.summary) == ["make", "cd /b", "dropped 2 events under back-pressure"])
+        #expect(log.events(for: session).map(\.isRunning) == [false, false, false])
+        #expect(log.events(for: session)[0].detail == "in /a · 900ms")
+        // The trimmed `cd /a` still counts, and the announcement still counts only once.
+        #expect(log.total(for: session, kind: .cd) == 2)
+        #expect(log.total(for: session, kind: .exec) == 1)
+        #expect(log.total(for: session, kind: .dropped) == 1)
+    }
+
+    /// An announcement whose completion arrives in a *later* batch still finds its row — the ring
+    /// the batch mutates is the same one the previous batch appended to.
+    @MainActor
+    @Test func batchesJoinAcrossDeliveries() {
+        let log = NashEventLog()
+        log.record(
+            sessionID: session,
+            calls: [
+                .init(
+                    kind: .execStart(argv: ["make"], cwd: "/w", elapsedMs: 450, pipeline: nil),
+                    sessionID: session.rawValue, shellID: "sh-1", execToken: 7)
+            ], at: at)
+        log.record(
+            sessionID: session,
+            calls: [
+                .init(
+                    kind: .exec(argv: ["make"], cwd: "/w", exitCode: 2, durationMs: 9000, pipeline: nil),
+                    sessionID: session.rawValue, shellID: "sh-1", execToken: 7)
+            ], at: at + 9)
+        #expect(log.events(for: session).count == 1)
+        #expect(log.events(for: session)[0].detail == "in /w · exit 2 · 9.0s")
+    }
 }
 
 /// The durable half of the feed (docs/NASH.md §9.4): rows written through `NashEventPersisting`

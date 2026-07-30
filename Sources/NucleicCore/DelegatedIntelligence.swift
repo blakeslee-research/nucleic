@@ -342,6 +342,26 @@ public struct DelegatedIntelligenceProvider: IntelligenceProviding {
         return HeuristicSummary.foldTrunkSummary(previous: previous, digest: digest)
     }
 
+    public func classifyPromptPurpose(prompt: String) async -> PurposeVerdict {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .general }
+        let heuristic = HeuristicPurposeClassifier.classify(trimmed)
+        // An unambiguous keyword verdict skips the model entirely (the fast path the AFM
+        // provider takes too — the layering must not differ between providers).
+        if heuristic.confidence == .high { return heuristic }
+        let head = String(trimmed.prefix(600))
+        if let raw = await generate(
+            .classifyPromptPurpose, inputs: [head], priority: .interactive),
+            let verdict = PurposeVerdict.fromModelLine(raw, source: .agent) {
+            // Accept a confident model answer outright; a LOW answer only corroborates —
+            // it must agree with the heuristic to beat it.
+            if verdict.confidence > .low || verdict.purpose == heuristic.purpose {
+                return verdict
+            }
+        }
+        return heuristic
+    }
+
     public func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit {
         let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
         let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)

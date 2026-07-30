@@ -291,6 +291,36 @@ The server *calls us*; we reply with the same JSON-RPC `id`. v2 methods (CONFIRM
 - The handler suspends on `ApprovalCoordinator.await` exactly like Claude's — the two backends
   are identical above the adapter.
 
+#### 2.4.1 Codex's own review layer is torn down for containerized runs ✅
+
+Codex ships a **guardian** review layer (`features.guardian_approval` — *stable and ON by default*,
+validated against codex-cli 0.146.0) that assesses actions including `mcp_tool_call` and can deny one
+or demand a grant. Nucleic already gates every tool it exposes (`ApprovalCoordinator` + its own UI),
+so for Nucleic's MCP tools that layer is pure interference — and it was **silently eating the platform
+tools**: under `codex exec --ask-for-approval never` nothing can answer it, so `host_exec` / the VM
+tools / `linux_container` came back as a bare `mcp_tool_call` with `status:"failed"` and no `result`
+— a hazard badge and nothing else in the transcript, which the model reported to the user as the tool
+not being "authorized".
+
+`CodexGateOwnership` supplies the launch overrides, added in the **containerized** branch of both
+Codex backends:
+
+| Override | Why |
+| --- | --- |
+| `-c features.guardian_approval=false` | Nucleic is the only gate; matches the `approvalsReviewer:"user"` we already send per thread. |
+| `-c mcp_servers.nucleic.default_tools_approval_mode="approve"` | Defaults to `auto`, which re-routes every call on our server through the approval layer *even with the guardian off*. Enum: `auto\|prompt\|writes\|approve`. |
+
+Deliberately **not** applied to host runs: there Codex's native command/file approvals are not
+interference, they *are* the seam Nucleic gates commands through, and the container is what makes
+trusting our own gate reasonable in the first place.
+
+`concernsNucleicMCP` is the belt-and-suspenders half — it auto-allows an approval concerning our
+`nucleic` server. It matches nested payloads too, because a guardian permission request identifies
+the call under `permissions[].mcpToolCall.{toolName,connectorName}` (snake_case in the core payloads)
+rather than at the top level. A *bare* `nucleic` is accepted only under a server/connector key: this
+project is itself named "nucleic", so matching a bare `name` could auto-allow an unrelated command
+approval.
+
 ### 2.5 Item/event mapping ✅
 
 Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle is
@@ -326,7 +356,38 @@ Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle
   `turn/completed` with `status:"interrupted"`. Cleaner than a signal.
 - **shutdown:** `SIGTERM` the process after closing the connection.
 
-### 2.7 Codex app-server validation backlog
+### 2.7 Edit gate — the `PreToolUse` hook ✅ (live-validated, codex-cli 0.146.0)
+
+Codex's approval channel (§2.4) is **not** an edit gate, and treating it as one left every Codex edit
+unlocked. Codex sends `item/fileChange/requestApproval` only when its approval policy doesn't already
+allow the write; Nucleic runs it `on-request` with `sandbox: danger-full-access` inside a control
+container (its bwrap sandbox can't nest there), so a patch in the writable roots was auto-applied
+with no approval on the wire at all — and `codex exec` runs `--ask-for-approval never`, so it has no
+approval channel to begin with. Meanwhile the *edit itself* is internal: `apply_patch` (the
+`*** Update File:` envelope), which newer models invoke as `tools.apply_patch(…)` from inside a
+code-mode `exec` isolate.
+
+The gate is codex's Claude-Code-compatible **`PreToolUse` hook** — the analogue of Claude's
+`canUseTool` (§1.2), and the one place where Codex can be told "not yet":
+
+| Property | Behavior (verified against a live 0.146.0 turn) |
+| --- | --- |
+| When | **Synchronously before the tool runs**; codex waits for the hook, so a lock wait parks the tool call |
+| Coverage | Top-level *and* nested code-mode tools — `tools.apply_patch(…)` fires it |
+| Decisions honored | `permissionDecision: "deny"` (+ a non-empty reason) only; `allow`/`ask` are warned and ignored — deny-or-nothing, which is all a lock gate needs |
+| Denial the model sees | `Script error: Command blocked by PreToolUse hook: <our reason>` — and the file is not written |
+| Timeout | **Fails OPEN** (codex runs the tool), so the hook must answer inside its own shorter deadline |
+| Payload | `{session_id, turn_id, cwd, hook_event_name, model, permission_mode, tool_name, tool_input, tool_use_id}` — golden capture at `fixtures/codex-appserver/0.146.0/02-pre-tool-use-hook.jsonl` |
+
+`tool_name` normalizes onto Claude's vocabulary, which is what lets the lock logic be shared rather
+than re-implemented: a patch arrives as `apply_patch` with the envelope in `tool_input.command`, and a
+shell call arrives as **`Bash`** with the command line. Nucleic maps the first onto `arbitrate` (the
+`Edit` path) and the second onto `arbitrateShellWrites` (NASH §5.6) — see `CodexToolGate` and
+LOCKING §4.6 for the semantics, trust model (a **root-owned** `/etc/codex/managed_config.toml`, so the
+hook is `managed`/auto-trusted and the agent can't delete it), and failure posture (unwired → allow;
+wired-but-unanswerable → deny).
+
+### 2.8 Codex app-server validation backlog
 - ✅ **Resolved:** all method names, params, approval decision enums, event taxonomy, token
   usage, interrupt, resume — confirmed from source at commit `7a19b14`.
 - 🟡 **Pin per version:** the schema is versioned and some methods are gated behind
@@ -356,12 +417,17 @@ Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle
 > end-to-end (agentMessage, `agentMessage/delta`, `tokenUsage`, `turn/completed`), and golden
 > captures are committed at `fixtures/codex-appserver/0.141.0/` and `fixtures/codex-exec/0.141.0/`.
 >
+> **Nucleic Control parity** landed since: containers, the git/gh/command interceptor, `host_exec`
+> and the Nucleic-owned MCP tools all run for Codex, and **conflict locks acquire** through the
+> `PreToolUse` hook (§2.7) rather than the approval channel — which is what closed the gap this note
+> used to describe (`item/fileChange/requestApproval` carries no path, only an `itemId`; that
+> correlation exists and still runs, but as a second gate, because the approval itself almost never
+> fires).
+>
 > **Not yet built (follow-ups):** persistent-connection `turn/steer`; auto-approve wiring for
-> Codex (the app-server backend currently always runs `approvalPolicy:on-request`); and Codex
-> parity for Nucleic Control features (containers, conflict locks, git interceptor, `host_exec`),
-> which are tied to Claude's in-process MCP server and need a separate design for Codex's JSON-RPC
-> model — notably, `item/fileChange/requestApproval` params carry no path (only `itemId`), so
-> edit-conflict pre-checking needs item-id correlation.
+> Codex (the app-server backend currently always runs `approvalPolicy:on-request`); and the edit gate
+> for **host** (unsandboxed) Codex runs, which start no control server at all — the same boundary the
+> `git`/`gh` interceptors have (NASH §1).
 
 ---
 
@@ -445,6 +511,7 @@ Despite wildly different wire formats, everything converges by design:
 | --- | --- | --- | --- | --- |
 | Transport | NDJSON stdout + HTTP-MCP callback | JSON-RPC stdio (duplex) | JSON-RPC stdio (duplex) | — |
 | Approval trigger | MCP `tools/call(approve)` | `…/requestApproval` request | `session/request_permission` request | `ApprovalCoordinator.await` |
+| Edit gate (lock acquire) | `canUseTool` on every `Edit`/`Write`/`Bash` | `PreToolUse` hook on every `apply_patch`/`Bash` (§2.7) | `session/request_permission` on edit-class calls | `ConflictCoordinator.arbitrate` |
 | Approval reply | `{behavior,…}` text | `{decision}` result | `{outcome:{selected,optionId}}` result | one `Decision` |
 | Events | message/stream_event | thread/turn/item | `session/update` notifications | one `AgentEvent` stream |
 | Interrupt | SIGINT | `turn/interrupt {threadId,turnId}` | `session/cancel {sessionId}` | `interrupt()` |

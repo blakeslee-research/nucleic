@@ -20,6 +20,10 @@ namespace WslcApiDump;
 /// constructor is lazy and always succeeds; `Start()` is where the service is consulted, and it
 /// refuses with `ERROR_ALREADY_EXISTS`. So reattach needs the internal COM interface, which is
 /// what D13 assumes (docs/WINDOWS_PORT.md §13.1).
+///
+/// `--internal` then asks the question D13 itself rests on and nobody has answered: is that
+/// internal interface reachable? `wslc.idl` declares no activatable class, so there is no CLSID
+/// to name — see <see cref="InternalComProbe"/>. `--internal-call` also calls through it.
 /// </summary>
 internal static class Program
 {
@@ -95,6 +99,19 @@ internal static class Program
                     keep: args.Contains("--keep"));
             }
         }
+
+        // Independent of the compat-surface checks above: this asks whether the SERVICE-INTERNAL
+        // interface can be reached at all, which is what D13's enumeration/reattach/pty arm
+        // hangs on (docs/WINDOWS_PORT.md §13.2).
+        if (args.Contains("--internal") || args.Contains("--internal-call"))
+            InternalComProbe.Run(
+                callThrough: args.Contains("--internal-call"),
+                // Shares --session's name so `--session --keep --internal-call` creates a session
+                // and then re-adopts it through the internal interface in one run — which is the
+                // only way to test the handoff, and the whole §2.3 reattach story in miniature.
+                sessionName: args.Contains("--session") || args.Contains("--session-name")
+                    ? ArgValue(args, "--session-name") ?? "nucleic-spike"
+                    : null);
 
         Console.WriteLine();
         if (componentsMissing is { Count: > 0 })
@@ -378,6 +395,10 @@ internal static class Program
 
         var first = CreateSession(settingsType, sessionType, name, dataDir, "first");
         if (first is null) return;
+        // Hand the live SDK-created session to the internal probe: comparing ITS underlying COM
+        // identity against the one OpenSessionByName returns is what settles whether the WinRT
+        // projection is the same object or a client-side wrapper (InternalComProbe).
+        InternalComProbe.sdkSession = first;
 
         // Start it — construction alone may not boot the VM (`Session.Start()` is separate).
         var start = sessionType.GetMethods(Public)

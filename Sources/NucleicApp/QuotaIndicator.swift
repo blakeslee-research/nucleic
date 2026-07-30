@@ -151,12 +151,15 @@ private struct UsageWindowRow: View {
 
 /// A compact, account-wide subscription-quota pill (used above the chat composer).
 ///
-/// Shows, left to right: the session **context-window** usage (document icon), the
-/// **5-hour** window (clock icon), and the **weekly** window (calendar icon) — each as a
-/// `%` colored calm → amber → red. The account windows come from
-/// `AppStore.subscriptionUsage` (real Pro/Max plan utilization via the OAuth usage
-/// endpoint); when unavailable it falls back to the coarse `rate_limit_event` status,
-/// and before any data arrives it shows a muted "Usage" placeholder so it's never blank.
+/// Shows, left to right: the session **context-window** usage (document icon) and then the
+/// account windows of **the provider this chat actually runs on** — each as a `%` colored
+/// calm → amber → red. A Claude chat shows the 5-hour (clock) and weekly (calendar) windows
+/// from `AppStore.subscriptionUsage` (real Pro/Max utilization via the OAuth usage endpoint),
+/// falling back to the coarse `rate_limit_event` status; a Codex chat shows the ChatGPT weekly
+/// window from `AppStore.codexUsage` instead, so the pill never reports Claude's quota next to
+/// a GPT model. Providers that report no quota at all (Grok, the ACP wrappers) show only the
+/// context window. Before a provider's data arrives it shows a muted "Usage" placeholder so
+/// it's never blank.
 struct QuotaIndicator: View {
     @Environment(AppStore.self) private var store
     /// Passed in rather than read from `\.appPalette`: the palette environment is
@@ -164,6 +167,9 @@ struct QuotaIndicator: View {
     let palette: AppPalette
     /// Session context-window usage, when shown in a chat (nil elsewhere).
     var contextUsage: ContextWindowUsage? = nil
+    /// The backend this chat runs on, which selects whose subscription quota is reported.
+    /// `nil` (no chat in context) reads as Claude, the app's default provider.
+    var backend: BackendID? = nil
     /// When true, render every metric in `.secondary` (to sit quietly beside the chat
     /// composer's branch label) instead of the per-utilization calm/amber/red colors.
     var monochrome: Bool = false
@@ -173,6 +179,17 @@ struct QuotaIndicator: View {
         let icon: String
         let text: String
         let color: Color
+    }
+
+    /// Which subscription the account windows come from, resolved from `backend`: Claude's
+    /// polled OAuth windows, Codex's pushed weekly window, or none for the providers that
+    /// report no quota (Grok, the ACP wrapper agents) — there only the context window shows.
+    private enum QuotaSource { case claude, codex, none }
+
+    private var source: QuotaSource {
+        guard let backend else { return .claude }
+        if backend.isCodexFamily { return .codex }
+        return backend == .claudeCode ? .claude : .none
     }
 
     var body: some View {
@@ -195,10 +212,21 @@ struct QuotaIndicator: View {
                 }
             }
             .help(helpText(now: now))
-        } else {
+        } else if let placeholderHelp {
             Label("Usage", systemImage: "gauge.with.dots.needle.33percent")
                 .foregroundStyle(.secondary)
-                .help("Checking Claude subscription usage…")
+                .help(placeholderHelp)
+        }
+    }
+
+    /// The tooltip for the dataless "Usage" placeholder, phrased for the provider in play.
+    /// `nil` for providers that publish no quota at all — there the pill hides rather than
+    /// promising a number that will never arrive.
+    private var placeholderHelp: String? {
+        switch source {
+        case .claude: return "Checking Claude subscription usage…"
+        case .codex: return "Codex usage appears once a Codex chat reports it."
+        case .none: return nil
         }
     }
 
@@ -210,26 +238,35 @@ struct QuotaIndicator: View {
                 text: QuotaFormat.percent(ctx.utilization),
                 color: QuotaFormat.color(forPercent: ctx.utilization, palette: palette)))
         }
-        if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
-            if let f = usage.fiveHour {
-                let util = f.utilization(at: now)
-                result.append(Metric(
-                    id: "fiveHour", icon: QuotaFormat.fiveHourIcon,
-                    text: QuotaFormat.percent(util),
-                    color: QuotaFormat.color(forPercent: util, palette: palette)))
-            }
-            if let w = usage.sevenDay {
-                let util = w.utilization(at: now)
-                result.append(Metric(
-                    id: "weekly", icon: QuotaFormat.weeklyIcon,
-                    text: QuotaFormat.percent(util),
-                    color: QuotaFormat.color(forPercent: util, palette: palette)))
-            }
-        } else if let rl = store.latestRateLimit {
+        func append(_ id: String, _ icon: String, _ utilization: Double) {
             result.append(Metric(
-                id: "status", icon: QuotaFormat.gauge(forStatus: rl.status),
-                text: QuotaFormat.statusLabel(rl.status),
-                color: QuotaFormat.color(forStatus: rl.status, palette: palette)))
+                id: id, icon: icon, text: QuotaFormat.percent(utilization),
+                color: QuotaFormat.color(forPercent: utilization, palette: palette)))
+        }
+        switch source {
+        case .claude:
+            if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
+                if let f = usage.fiveHour {
+                    append("fiveHour", QuotaFormat.fiveHourIcon, f.utilization(at: now))
+                }
+                if let w = usage.sevenDay {
+                    append("weekly", QuotaFormat.weeklyIcon, w.utilization(at: now))
+                }
+            } else if let rl = store.latestRateLimit {
+                // The coarse `rate_limit_event` fallback is Claude stream telemetry, so it only
+                // stands in for Claude's windows.
+                result.append(Metric(
+                    id: "status", icon: QuotaFormat.gauge(forStatus: rl.status),
+                    text: QuotaFormat.statusLabel(rl.status),
+                    color: QuotaFormat.color(forStatus: rl.status, palette: palette)))
+            }
+        case .codex:
+            // Codex enforces only the weekly window, and pushes it during a turn.
+            if let weekly = store.codexUsage?.weekly {
+                append("codexWeekly", QuotaFormat.weeklyIcon, weekly.utilization(at: now))
+            }
+        case .none:
+            break
         }
         return result
     }
@@ -240,25 +277,39 @@ struct QuotaIndicator: View {
             lines.append("Context window: \(QuotaFormat.percent(ctx.utilization)) "
                 + "(\(ctx.usedTokens.formatted()) / \(ctx.windowTokens.formatted()) tokens)")
         }
-        if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
-            lines.append("Claude subscription usage")
-            func line(_ name: String, _ w: UsageWindow?) {
-                guard let w else { return }
-                var s = "  \(name): \(QuotaFormat.percent(w.utilization(at: now))) used"
-                if let caption = QuotaFormat.resetCaption(w, now: now) { s += " · \(caption)" }
+        /// One "  Name: 42% used · resets in 2h" line, shared by both providers' windows.
+        func line(_ name: String, _ utilization: Double, _ resetsAt: Date?) {
+            var s = "  \(name): \(QuotaFormat.percent(utilization)) used"
+            if let caption = QuotaFormat.resetCaption(resetsAt, now: now) { s += " · \(caption)" }
+            lines.append(s)
+        }
+        switch source {
+        case .claude:
+            if let usage = store.subscriptionUsage, usage.peakUtilization != nil {
+                lines.append("Claude subscription usage")
+                func claudeLine(_ name: String, _ w: UsageWindow?) {
+                    guard let w else { return }
+                    line(name, w.utilization(at: now), w.resetsAt)
+                }
+                claudeLine("5-hour", usage.fiveHour)
+                claudeLine("Weekly", usage.sevenDay)
+                claudeLine("Weekly · Opus", usage.sevenDayOpus)
+                claudeLine("Weekly · Sonnet", usage.sevenDaySonnet)
+            } else if let rl = store.latestRateLimit {
+                var s = "Usage quota: \(QuotaFormat.statusLabel(rl.status))"
+                if let resetsAt = rl.resetsAt {
+                    let remaining = resetsAt.timeIntervalSince(now)
+                    if remaining > 0 { s += " · resets in \(QuotaFormat.duration(remaining))" }
+                }
                 lines.append(s)
             }
-            line("5-hour", usage.fiveHour)
-            line("Weekly", usage.sevenDay)
-            line("Weekly · Opus", usage.sevenDayOpus)
-            line("Weekly · Sonnet", usage.sevenDaySonnet)
-        } else if let rl = store.latestRateLimit {
-            var s = "Usage quota: \(QuotaFormat.statusLabel(rl.status))"
-            if let resetsAt = rl.resetsAt {
-                let remaining = resetsAt.timeIntervalSince(now)
-                if remaining > 0 { s += " · resets in \(QuotaFormat.duration(remaining))" }
+        case .codex:
+            if let weekly = store.codexUsage?.weekly {
+                lines.append("Codex subscription usage")
+                line(weekly.label ?? "Weekly", weekly.utilization(at: now), weekly.resetsAt)
             }
-            lines.append(s)
+        case .none:
+            break
         }
         return lines.joined(separator: "\n")
     }

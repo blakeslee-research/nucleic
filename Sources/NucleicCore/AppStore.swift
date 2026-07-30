@@ -774,6 +774,20 @@ public final class AppStore: ConflictArbiter {
     public var defaultAuto: Bool = false
     public var defaultAutoShip: Bool = false
 
+    /// Backends the user can actually run right now (installed + authenticated — see
+    /// `ProviderAvailability.isConnected`). Refreshed by `refreshConnectedProviders()` at
+    /// launch and when a composer appears; consumed by the Intelligence router so it never
+    /// offers a model on a provider the user lacks. Empty until the first probe completes —
+    /// the router treats that as "route to the stored default", which self-corrects within
+    /// seconds of launch.
+    public private(set) var connectedProviders: Set<BackendID> = []
+
+    /// Re-probe provider availability into `connectedProviders` (see above).
+    public func refreshConnectedProviders() async {
+        connectedProviders = Set(
+            await ProviderAvailability.probeAll().filter(\.isConnected).map(\.backend))
+    }
+
     /// Idle window after which a *completed* chat is auto-archived, in seconds (set by
     /// the app from Settings). `nil` — the "Never" choice — disables the sweep. Left
     /// `nil` by default so a store that's never configured (tests, headless) doesn't
@@ -1543,6 +1557,15 @@ public final class AppStore: ConflictArbiter {
     public private(set) var claudeLoginInProgress = false
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
     public private(set) var codexLoginInProgress = false
+    /// The ChatGPT plan advertised by the current Codex OAuth login (`plus`, `pro`, …). This is
+    /// account metadata decoded from `~/.codex/auth.json`, never inferred from quota size. Unknown
+    /// and API-key auth stay nil so plan-gated UI is fail-closed.
+    public private(set) var codexSubscriptionPlan: String?
+    /// Re-reads the current plan after login and after Codex turns (which may rotate auth.json).
+    private let codexSubscriptionPlanProvider: @Sendable () -> String?
+
+    /// Whether the current Codex ChatGPT login is explicitly a Pro subscription.
+    public var isCodexPro: Bool { codexSubscriptionPlan == "pro" }
 
     /// Sessions whose current landed work has already been recorded as an agent-performed ship
     /// (`markShippedIfLanded`), so a follow-up merge in the same idle window — e.g. the agent
@@ -1569,6 +1592,9 @@ public final class AppStore: ConflictArbiter {
         codexCredentialBroker: CodexCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
+        codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
+            CodexAuthFile.currentSubscriptionPlanType()
+        },
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
@@ -1583,6 +1609,8 @@ public final class AppStore: ConflictArbiter {
         self.codexCredentialBroker = codexCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
+        self.codexSubscriptionPlanProvider = codexSubscriptionPlanProvider
+        self.codexSubscriptionPlan = codexSubscriptionPlanProvider()
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
@@ -1590,8 +1618,8 @@ public final class AppStore: ConflictArbiter {
         // shared listener so Build/Run spawns under nash can report. Everything stays lazy — the
         // listener binds no port until a spawn actually registers.
         Task {
-            await HostShellEventListener.shared.install { [weak self] origin, call in
-                await self?.observeAppScopedShellEvent(origin: origin, call: call)
+            await HostShellEventListener.shared.install { [weak self] origin, calls in
+                await self?.observeAppScopedShellEvents(origin: origin, calls: calls)
             }
         }
         defaultsChangeObserver = NotificationObserverToken(NotificationCenter.default.addObserver(
@@ -1642,6 +1670,7 @@ public final class AppStore: ConflictArbiter {
         await noteToOpenSession("Opening Codex sign-in in your browser\u{2026}", icon: "key.fill")
         switch await codexCredentialBroker.loginInteractively() {
         case .connected:
+            refreshCodexSubscriptionPlan()
             await noteToOpenSession(
                 "Codex sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
@@ -1649,6 +1678,12 @@ public final class AppStore: ConflictArbiter {
             lastError = message
             await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
         }
+    }
+
+    /// Refresh account metadata from the same Codex credential every session uses. Public so the
+    /// app can refresh after an externally-driven `codex login` without exposing credential data.
+    public func refreshCodexSubscriptionPlan() {
+        codexSubscriptionPlan = codexSubscriptionPlanProvider()
     }
 
     /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude and
@@ -3450,6 +3485,7 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
+        routing: RoutingNote? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
         attachments: [PendingAttachment] = [], reveal: Bool = true,
         covalenceOriginDeviceID: String? = nil
@@ -3458,7 +3494,8 @@ public final class AppStore: ConflictArbiter {
         do {
             let id = try await createSession(
                 in: project, title: RandomName.generate(), prompt: text, base: base,
-                model: model, effort: effort, useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                model: model, effort: effort, routing: routing,
+                useWorktree: useWorktree, auto: auto, autoShip: autoShip,
                 attachments: attachments, covalenceOriginDeviceID: covalenceOriginDeviceID)
             if reveal { openSessionID = id }
             return id
@@ -3477,13 +3514,15 @@ public final class AppStore: ConflictArbiter {
     /// in the sidebar and the main window can't render it.
     @discardableResult
     public func startEphemeralChat(
-        message: String, model: String? = nil, effort: String? = nil, auto: Bool? = nil
+        message: String, model: String? = nil, effort: String? = nil,
+        routing: RoutingNote? = nil, auto: Bool? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             return try await createSession(
                 in: ephemeralProject, title: RandomName.generate(), prompt: text,
-                model: model, effort: effort, useWorktree: false, auto: auto, autoShip: false,
+                model: model, effort: effort, routing: routing,
+                useWorktree: false, auto: auto, autoShip: false,
                 ephemeral: true)
         } catch {
             lastError = "New scratch chat failed: \(error)"
@@ -5793,19 +5832,43 @@ public final class AppStore: ConflictArbiter {
     ///
     /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
     /// for the non-git kinds.
-    public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
+    ///
+    /// Delivered one nash batch at a time (docs/NASH_STREAM_PERF_PLAN.md §P1): the viewer's feed
+    /// takes the whole batch in a single append, and only then is each event routed onward. Order
+    /// within the batch is nash's own, which is what keeps an `exec-start` ahead of the `exec` that
+    /// retires it.
+    public func observeShellEvents(
+        sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall]
+    ) async {
         // The Nash Viewer's feed, recorded first and for *every* kind — the routing below is lossy
         // by design (it forwards exec onto the git/command feeds and reduces the rest to a log
         // line), whereas the viewer's promise is the complete emission stream for this session.
-        nashEvents.record(sessionID: sessionID, call: call, at: now())
+        nashEvents.record(sessionID: sessionID, calls: calls, at: now())
+        for call in calls {
+            await routeShellEvent(sessionID: sessionID, call: call)
+        }
+    }
 
+    /// The per-event half of ``observeShellEvents(sessionID:calls:)``: everything downstream of the
+    /// viewer's feed, for one event. Split out so the feed can take the batch whole.
+    ///
+    /// The `CMDTRACE` lines here are at `.debug` rather than `.notice`
+    /// (docs/NASH_STREAM_PERF_PLAN.md §P1.3): nash emits one per pipe link, per redirect and per
+    /// `cd`, so a build storm writes thousands of them a minute per agent — a volume at which
+    /// os_log's public-interpolation formatting is itself measurable, and at which the trail is
+    /// unreadable anyway. The durable feed (`nash_event`) is the record that survives; these are the
+    /// live tail, and `log stream --level debug` still shows them. `.policy` keeps `.error`: it is
+    /// rare and never routine.
+    private func routeShellEvent(
+        sessionID: SessionID, call: MCPApprovalServer.ShellReportCall
+    ) async {
         switch call.kind {
         case .execStart(let argv, let cwd, _, _):
             // Announcement only (docs/NASH.md §5.1) — the command hasn't returned, so there is no
             // outcome to route: no git/gh op to record, nothing to classify for the command feed,
             // no residue to capture. The Nash Viewer's in-flight row above is the whole point of
             // it; here it is a trace line, and the `exec` that follows does the real work.
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
         case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
@@ -5824,16 +5887,16 @@ public final class AppStore: ConflictArbiter {
                     durationMs: durationMs, stdout: "", stderr: "", truncated: false,
                     source: .nash, sessionID: sessionID.rawValue))
         case .cd(let from, let to):
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
         case .export(let op, let names):
             // Names only — values are never reported by nash (docs/NASH.md §5.4).
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
         case .redirect(let op, _, let target, let bytes, _, _, _):
             // Data-flow observation (docs/NASH.md §5.2). Feed rows that render the preview are a
             // follow-up (§9.5); for now the operator/target/size is logged.
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
             // A write redirection is a file edit the agent made with raw shell. The approval gate
             // already locked the targets it could name statically; this is the ground-truth half —
@@ -5843,15 +5906,19 @@ public final class AppStore: ConflictArbiter {
                 await claimShellWrite(sessionID: sessionID, path: target)
             }
         case .cmdsub(let bytes, _, _, _):
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
         case .pipe(_, let fromIndex, let toIndex, _, _, let bytes, _, _, _):
-            commandLog.notice(
+            commandLog.debug(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
         case .fallback(let reason, _):
+            // Rare and structural — nash gave up on an input and re-execed bash. Stays at `.notice`
+            // for the same reason `.policy` stays at `.error`: it is never part of the flood.
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=fallback reason=\(reason, privacy: .public)")
         case .dropped(let count):
+            // Back-pressure: the stream lost events. Also rare, and worth seeing without a debug
+            // filter, since it bounds how much the rest of this trail can be trusted.
             commandLog.notice(
                 "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
         case .policy(let lever, let value, let action, _):
@@ -5862,25 +5929,30 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The app-scoped twin of ``observeShellEvent(sessionID:call:)`` (docs/NASH.md §7.7.3): shell
+    /// The app-scoped twin of ``observeShellEvents(sessionID:calls:)`` (docs/NASH.md §7.7.3): shell
     /// events from host spawns with no session — Build/Run today — delivered through
     /// ``HostShellEventListener`` and attributed by a **synthetic origin id**
     /// (`buildrun:<projectID>`) rather than a fake session. They join the Nash Viewer's feed under
     /// that id; none of the session-only semantics apply (git/gh convergence feeds a session's
     /// locks/autoship, residue capture targets a session's worktree — neither exists here), so the
     /// rest is the CMDTRACE log, same as the session path's non-exec kinds.
-    public func observeAppScopedShellEvent(
-        origin: String, call: MCPApprovalServer.ShellReportCall
+    ///
+    /// Batch-shaped for the same reason as the session path (docs/NASH_STREAM_PERF_PLAN.md §P1): a
+    /// Build & Run posts one body per 200 events, and the feed takes it in one append.
+    public func observeAppScopedShellEvents(
+        origin: String, calls: [MCPApprovalServer.ShellReportCall]
     ) async {
         nashEvents.record(
-            sessionID: SessionID(rawValue: origin), call: call,
+            sessionID: SessionID(rawValue: origin), calls: calls,
             environment: .app(
                 origin: origin, label: origin.hasPrefix("buildrun:") ? "Build & Run" : "App"),
             at: now())
-        if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
-            commandLog.notice(
-                "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
-            )
+        for call in calls {
+            if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
+                commandLog.debug(
+                    "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
+                )
+            }
         }
     }
 
@@ -6904,7 +6976,8 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
-        model: String? = nil, effort: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
+        model: String? = nil, effort: String? = nil, routing: RoutingNote? = nil,
+        useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil
     ) async throws -> SessionID {
@@ -7004,6 +7077,9 @@ public final class AppStore: ConflictArbiter {
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
             model: resolvedModel, effort: effort ?? defaultEffort,
+            routedPurpose: routing?.purpose.rawValue,
+            routedLevel: routing?.level.rawValue,
+            routedReason: routing?.reason,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
             covalenceOriginDeviceID: covalenceOriginDeviceID,
@@ -7662,6 +7738,13 @@ public final class AppStore: ConflictArbiter {
         if await sendToOpenSessionOwner({ .setSessionEffort($0, effort) },
             onSent: { if var s = openSession { s.effort = effort; openSession = s } }) { return }
         await mutateOpenSession { await $0.setEffort(effort) }
+    }
+
+    /// Record (or clear) the Intelligence router's provenance for the open session's next
+    /// turn. Local-only by design: the note is transparency metadata that doesn't ride the
+    /// wire (additive constraint), so a peer Mac's mirrored chat keeps manual pickers.
+    public func setOpenSessionRoutingNote(_ note: RoutingNote?) async {
+        await mutateOpenSession { await $0.setRoutingNote(note) }
     }
 
     /// Toggle the selected backend's auto-approval mode for the open session's next turn.
@@ -8369,6 +8452,12 @@ public final class AppStore: ConflictArbiter {
             if case .codexUsage(let usage) = event.kind, usage != codexUsage {
                 codexUsage = usage
                 broadcast(.dashboard(await dashboardSnapshot()))
+            }
+            // A Codex turn can refresh/rotate auth.json. Re-read its account claim at the terminal
+            // boundary so a plan change made outside Nucleic is reflected without relaunching.
+            if case .runFinished = event.kind,
+               (event.backend == .codex || event.backend == .codexExec) {
+                refreshCodexSubscriptionPlan()
             }
             // A finished turn just consumed quota; refresh the precise subscription usage
             // so the indicator reflects it promptly rather than waiting for the next poll.
@@ -11081,6 +11170,20 @@ public final class AppStore: ConflictArbiter {
             uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
     }
 
+    /// The Carbon Viewer's data source (spec §12): what this Mac holds plus what gossip says the
+    /// mesh holds, scoped to the members that can actually mirror (Macs + runners, never phones).
+    /// Read-only and on demand — the viewer polls it, it never drives production.
+    public func carbonStoreSnapshot() async -> CarbonStoreSnapshot {
+        await carbonService.storeSnapshot(
+            peers: meshPeers.filter { $0.kind.canOwnSessions }.map(\.deviceID))
+    }
+
+    /// The display name for a Carbon project UUID — the store keys by UUID, the viewer shows
+    /// names. nil for a project this Mac no longer has (evicted, or held purely as a mirror).
+    public func carbonProjectName(for uuid: UUID) -> String? {
+        projects.first { carbonProjectInput(for: $0)?.uuid == uuid }?.name
+    }
+
     /// Reconcile Carbon chains against reachable peers (heads are state — §8.2 step 4). Bulk
     /// backfill stays off the metered relay, exactly like transcript sync.
     private func reconcileCarbonSync() async {
@@ -11649,6 +11752,7 @@ extension AppStore: SyncHostBridge {
     /// A remote device completed a provider sign-in on this host: leave a visible audit line
     /// and push the refreshed auth state so every connected device converges.
     private func remoteAgentLoginSucceeded(_ provider: AgentLoginProvider, from deviceID: String) async {
+        if provider == .codex { refreshCodexSubscriptionPlan() }
         let deviceLabel = pairedDevices.first { $0.deviceID == deviceID }?.label
             ?? "A paired device"
         let providerLabel = provider == .claude ? "Claude"

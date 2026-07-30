@@ -183,12 +183,17 @@ public final class CodexExecDecoder {
         }
         guard phase == .completed else { return out }
         out.append(Decoded(nativeType: "item/mcp_tool_call", kind: .toolCallCompleted(call)))
+        // A call Codex rejects on its own (its review layer, a disabled tool) reports `failed` with
+        // no `result` — which rendered as a bare hazard badge and nothing else, giving the user no
+        // reason and the model nothing better to say than that it wasn't "authorized". Fall back to
+        // whatever Codex did say so a failure stays legible.
         out.append(
             Decoded(
                 nativeType: "item/mcp_tool_call",
                 kind: .toolResult(
                     ToolResult(
-                        toolCallID: id, content: item["result"] ?? .null,
+                        toolCallID: id,
+                        content: item["result"] ?? item["error"] ?? .null,
                         isError: item["status"]?.stringValue == "failed"))))
         return out
     }

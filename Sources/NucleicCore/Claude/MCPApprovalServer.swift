@@ -547,6 +547,49 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// One codex `PreToolUse` hook call — the Codex edit gate (docs/LOCKING.md §4.6,
+    /// ``CodexToolGate``). Codex runs the hook **synchronously before the tool executes**, so unlike
+    /// the report routes below this one is a *gate*: the handler suspends for as long as the
+    /// arbitration takes (a contended file parks it in the lock queue) and its verdict decides
+    /// whether the tool runs at all.
+    public struct PreToolUseCall: Sendable {
+        /// codex's normalized tool name — `apply_patch` for a patch, `Bash` for a shell command.
+        public let toolName: String
+        /// The tool's arguments as codex passes them to the hook (`tool_input`).
+        public let input: JSONValue
+        /// The tool call's id (`tool_use_id`) — the same attribution key an `Edit` carries into
+        /// `arbitrate`, so lock notes nest under the right transcript row.
+        public let toolUseID: String?
+        /// The turn's working directory, used to resolve a patch's relative paths.
+        public let cwd: String?
+        public init(toolName: String, input: JSONValue, toolUseID: String?, cwd: String?) {
+            self.toolName = toolName
+            self.input = input
+            self.toolUseID = toolUseID
+            self.cwd = cwd
+        }
+    }
+
+    /// The gate's verdict for a ``PreToolUseCall``. `deny` carries the message the model sees
+    /// ("Command blocked by PreToolUse hook: …"); codex honors no other decision, which is why
+    /// there is no `ask` case.
+    public enum PreToolUseDecision: Sendable, Equatable {
+        case allow
+        case deny(reason: String)
+
+        /// The JSON body the hook program reads (``CodexToolGate/hookScriptSource``).
+        public func wireJSON() -> String {
+            switch self {
+            case .allow:
+                return JSONValue.object(["decision": .string("allow")]).canonicalString()
+            case .deny(let reason):
+                return JSONValue.object([
+                    "decision": .string("deny"), "reason": .string(reason),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `git` interceptor shim: the real git the
     /// agent ran (argv + cwd + exit code) in a Nucleic Control container. Delivered over a
     /// dedicated `POST /git-event` route (not an MCP tool), so the shim needs no MCP handshake.
@@ -787,8 +830,18 @@ public actor MCPApprovalServer {
     public typealias GhReportHandler = @Sendable (GhReportCall) -> Void
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
+    /// The Codex edit gate (`POST /pre-tool-use`). **Blocking, unlike the report handlers**: it
+    /// arbitrates the call's file locks and the reply decides whether codex runs the tool, so it
+    /// suspends exactly as long as an `Edit`'s `arbitrate` would.
+    public typealias PreToolUseHandler = @Sendable (PreToolUseCall) async -> PreToolUseDecision
     /// As ``GitReportHandler``, for the nash agent shell's exec gate (`POST /shell-event`).
-    public typealias ShellReportHandler = @Sendable (ShellReportCall) -> Void
+    ///
+    /// Takes the **whole batch** rather than one call at a time (docs/NASH_STREAM_PERF_PLAN.md §P1):
+    /// nash posts up to 200 events per body, and a build storm posts thousands per minute across
+    /// every concurrent agent. Delivering per event made each one its own hop to the main actor —
+    /// and, because those hops were unstructured `Task`s, let a batch's rows land out of the order
+    /// nash emitted them (an `exec` overtaking its own `exec-start`). One call per batch fixes both.
+    public typealias ShellReportHandler = @Sendable ([ShellReportCall]) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
@@ -799,6 +852,9 @@ public actor MCPApprovalServer {
     public static let commandEventPath = CommandInterceptor.eventPath
     /// The dedicated POST path the nash agent shell reports its exec gate to (docs/NASH.md §6.1).
     public static let shellEventPath = "/shell-event"
+    /// The dedicated POST path codex's `PreToolUse` hook consults before each tool call
+    /// (docs/LOCKING.md §4.6). A *gate*, not a report: the response decides whether the tool runs.
+    public static let preToolUsePath = CodexToolGate.eventPath
 
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
@@ -943,6 +999,7 @@ public actor MCPApprovalServer {
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var shellReportHandlers: [String: ShellReportHandler] = [:]
+    private var preToolUseHandlers: [String: PreToolUseHandler] = [:]
     /// Per-tool-call "Skip" waiters: when the user taps **Skip** on a still-running host/VM exec card
     /// in the transcript, its in-flight handler must return *early* with a synthetic "skipped" reply so
     /// the agent gives up on the (apparently stuck) call and moves on — without killing the whole turn.
@@ -1460,6 +1517,7 @@ public actor MCPApprovalServer {
         handlerTaskIDsByToken.removeAll()
         handlers.removeAll()
         conflictHandlers.removeAll()
+        preToolUseHandlers.removeAll()
         hostExecHandlers.removeAll()
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
@@ -1695,6 +1753,15 @@ public actor MCPApprovalServer {
         shellReportHandlers[token] = handler
     }
 
+    /// Register the per-session Codex edit gate (`POST /pre-tool-use`, docs/LOCKING.md §4.6).
+    /// MUST be registered for every codex run in a Nucleic Control container: the container's
+    /// managed config points every codex at this route, and the hook fails **closed** on a token it
+    /// can't authenticate — an unregistered token would deny the run's tool calls rather than let
+    /// them through unlocked.
+    public func registerPreToolUse(token: String, handler: @escaping PreToolUseHandler) {
+        preToolUseHandlers[token] = handler
+    }
+
     public func unregister(token: String) {
         // The token's run is over: unwind its suspended calls first (a parked `nucleic_subagent`
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
@@ -1703,6 +1770,7 @@ public actor MCPApprovalServer {
         cancelHandlerTasks(token: token)
         handlers.removeValue(forKey: token)
         conflictHandlers.removeValue(forKey: token)
+        preToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
         macVMComputerHandlers.removeValue(forKey: token)
@@ -2035,6 +2103,11 @@ public actor MCPApprovalServer {
         // The nash agent shell posts its exec gate here (not JSON-RPC).
         if request.path == Self.shellEventPath {
             return handleShellEvent(request)
+        }
+        // Codex's PreToolUse hook consults the edit gate here (not JSON-RPC). Awaited, not
+        // fire-and-forget: its reply is what allows or blocks the agent's edit.
+        if request.path == Self.preToolUsePath {
+            return await handlePreToolUse(request)
         }
 
         let authorization = request.headers["authorization"] ?? ""
@@ -2436,7 +2509,7 @@ public actor MCPApprovalServer {
                                 + "create. Use it ONLY for Linux dev work a container CANNOT do: things that "
                                 + "need a real kernel (custom kernel modules, systemd, nested "
                                 + "virtualization, low-level networking) or a full desktop/GUI. For ordinary "
-                                + "build/test/scripting, stay in this container or a `linux_container` — the "
+                                + "build/test/scripting, a `linux_container` covers it — the "
                                 + "VM is heavier. Prefer this over a macOS VM whenever the choice is open "
                                 + "(it is lighter and boots faster). The command runs over the VM's vsock "
                                 + "agent; the session's repo is shared into the VM (the tool mounts it and "
@@ -2566,8 +2639,16 @@ public actor MCPApprovalServer {
                         "name": .string(Self.linuxContainerToolName),
                         "description": .string(
                             "Spin up and manage your OWN throwaway Linux containers — the LIGHTEST "
-                                + "isolation available, far cheaper than any VM. Reach for it for "
-                                + "lightweight work you want kept separate from your main sandbox: trying a "
+                                + "isolation available, far cheaper than any VM. This is where HEAVY "
+                                + "processes belong: run a build, a full test suite, a long compile, a "
+                                + "big install or a long-running server HERE, not in your session "
+                                + "container — your own agent process runs in that one and shares its "
+                                + "CPU and memory, so heavy work there can crash the session mid-task. "
+                                + "A container you create mounts your worktree at the SAME absolute "
+                                + "path and starts in it, so the build sees the files you just edited "
+                                + "and its artifacts land in the same tree — nothing to copy in or out, "
+                                + "and one container serves every build in the task. Also reach for it "
+                                + "for work you want kept separate from your main sandbox: trying a "
                                 + "risky install, testing a build in a fresh checkout, or running something "
                                 + "you don't want touching your working tree. PREFER a container over a "
                                 + "Linux VM for anything that doesn't need a real kernel, systemd, or a GUI "
@@ -3386,9 +3467,11 @@ public actor MCPApprovalServer {
 
     /// Handle a `POST /shell-event` from the nash agent shell (docs/NASH.md §6.1): bearer-token
     /// gated like `/git-event`. Body is a `shell-batch` (`{type, source:"nash", sessionId, shellId,
-    /// events:[…]}`), fanned out to one ``ShellReportCall`` per event. Fire-and-forget: the handler
-    /// returns immediately. Always 202s a known token (even on a malformed body) so nash never
-    /// retries or stalls; 401s an unknown one (which nash treats as "spool instead").
+    /// events:[…]}`), decoded to one ``ShellReportCall`` per event and delivered to the handler as
+    /// **one batch** — the ingest cost is per delivery, not per event, so a 200-event body must not
+    /// become 200 hops (docs/NASH_STREAM_PERF_PLAN.md §P1). Fire-and-forget: the handler returns
+    /// immediately. Always 202s a known token (even on a malformed body) so nash never retries or
+    /// stalls; 401s an unknown one (which nash treats as "spool instead").
     private func handleShellEvent(_ request: HTTPRequest) -> HTTPResponse {
         let authorization = request.headers["authorization"] ?? ""
         let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
@@ -3398,9 +3481,46 @@ public actor MCPApprovalServer {
                 body: Data(#"{"error":"invalid bearer token"}"#.utf8))
         }
         if let message = try? JSONValue(parsing: request.body) {
-            for call in Self.parseShellBatch(message) { handler(call) }
+            let calls = Self.parseShellBatch(message)
+            if !calls.isEmpty { handler(calls) }
         }
         return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Handle a `POST /pre-tool-use` from codex's `PreToolUse` hook (docs/LOCKING.md §4.6): the
+    /// Codex edit gate. Bearer-token gated like `/git-event`, but **awaited** — codex is blocked on
+    /// this response, and the registered handler acquires the call's file locks before replying, so
+    /// a contended file legitimately parks the request for as long as the holder needs.
+    ///
+    /// A body that doesn't parse is *allowed* (`decision: allow`): there is no path to lock, so the
+    /// only alternative would be blocking a tool call over our own parse failure. An unknown token
+    /// still 401s, which the hook treats as fail-closed — the run is either over or was never wired,
+    /// and letting an unauthenticated codex edit unlocked is the outcome this whole route exists to
+    /// prevent.
+    private func handlePreToolUse(_ request: HTTPRequest) async -> HTTPResponse {
+        let token = Self.bearerToken(of: request)
+        guard let handler = preToolUseHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        func reply(_ decision: PreToolUseDecision) -> HTTPResponse {
+            HTTPResponse(
+                status: 200, statusText: "OK", contentType: "application/json",
+                body: Data(decision.wireJSON().utf8))
+        }
+        guard let message = try? JSONValue(parsing: request.body),
+            let toolName = message["tool_name"]?.stringValue
+        else {
+            return reply(.allow)
+        }
+        let decision = await handler(
+            PreToolUseCall(
+                toolName: toolName,
+                input: message["tool_input"] ?? .object([:]),
+                toolUseID: message["tool_use_id"]?.stringValue,
+                cwd: message["cwd"]?.stringValue))
+        return reply(decision)
     }
 
     /// Most stages any one pipeline is credited with. Real pipelines are a handful of stages; this

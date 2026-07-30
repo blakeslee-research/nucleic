@@ -456,10 +456,16 @@ public enum ApprovalPolicy: Sendable {
 
 /// One provider-neutral decision policy applied after a backend routes a native approval to Nucleic.
 enum NucleicApprovalPolicy {
+    /// Tools whose purpose is to collect a deliberate user decision rather than merely request
+    /// permission for an action. They must bypass both remembered allow rules and Auto mode.
+    static func requiresExplicitUserDecision(toolName: String) -> Bool {
+        toolName == AskUserQuestion.toolName || toolName == ExitPlanMode.toolName
+    }
+
     static func shouldAutoApprove(
-        autoApprove: Bool, risk: Risk, requiresUserInput: Bool = false
+        autoApprove: Bool, risk: Risk, requiresExplicitUserDecision: Bool = false
     ) -> Bool {
-        autoApprove && !requiresUserInput && risk != .destructive && risk != .unknown
+        autoApprove && !requiresExplicitUserDecision && risk != .destructive && risk != .unknown
     }
 }
 

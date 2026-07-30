@@ -230,12 +230,16 @@ public final class CodexAppServerDecoder {
         }
         guard phase == .completed else { return out }
         out.append(Decoded(nativeType: "item/mcpToolCall", kind: .toolCallCompleted(call)))
+        // A call Codex rejects on its own (its review layer, a disabled tool) reports `failed` with
+        // no `result` — which rendered as a bare hazard badge and nothing else. Fall back to whatever
+        // Codex did say so a failure stays legible instead of silent.
         out.append(
             Decoded(
                 nativeType: "item/mcpToolCall",
                 kind: .toolResult(
                     ToolResult(
-                        toolCallID: id, content: item["result"] ?? .null,
+                        toolCallID: id,
+                        content: item["result"] ?? item["error"] ?? .null,
                         isError: item["status"]?.stringValue == "failed"))))
         return out
     }

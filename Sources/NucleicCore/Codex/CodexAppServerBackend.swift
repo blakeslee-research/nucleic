@@ -67,9 +67,12 @@ public actor CodexAppServerBackend: AgentBackend {
     private let platformToolRuntime: ClaudeCodeBackend
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
-    /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: a
-    /// file-change approval acquires locks on the edited paths before the patch applies, and the
-    /// interceptor reports merges/commands for release + the activity feed. `nil` → not joined.
+    /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: the
+    /// container's `PreToolUse` hook (``CodexToolGate``, docs/LOCKING.md §4.6) acquires locks on the
+    /// paths each `apply_patch`/`Bash` call writes *before* it runs — the gate that actually fires,
+    /// since codex auto-approves patches inside its writable roots — with the file-change approval
+    /// below as a second gate for runs whose policy does ask. The interceptor reports merges/commands
+    /// for release + the activity feed. `nil` → not joined.
     private let conflictCoordinator: ConflictCoordinator?
     /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native
     /// command/file approvals still arrive over app-server JSON-RPC; Nucleic-owned tools use MCP.
@@ -280,8 +283,23 @@ public actor CodexAppServerBackend: AgentBackend {
                     await server.registerCommandReport(token: token) { [weak self] call in
                         Task { await self?.handleCommandReport(call) }
                     }
-                    await server.registerShellReport(token: token) { [weak self] call in
-                        Task { await self?.handleShellReport(call) }
+                    await server.registerShellReport(token: token) { [weak self] calls in
+                        Task { await self?.handleShellReport(calls) }
+                    }
+                    // The edit gate (docs/LOCKING.md §4.6). Codex has no client-side choke point
+                    // for its internal `apply_patch` — it applies a patch without asking whenever
+                    // the write stays in its writable roots, which under Nucleic is always — so the
+                    // `item/fileChange/requestApproval` arbitration below never fired and Codex
+                    // edits landed unlocked. The container's root-owned managed config points every
+                    // codex here instead, and this handler is where the edit acquires its locks.
+                    // Registered whenever there's a control server (not only when a coordinator is
+                    // attached): the hook fails closed on a token it can't authenticate, so an
+                    // unregistered token would deny the run's tool calls.
+                    await server.registerPreToolUse(token: token) { [weak self] call in
+                        guard let self else {
+                            return .deny(reason: "This Nucleic session has ended; stop editing.")
+                        }
+                        return await self.gatePreToolUse(call)
                     }
                     await platformToolRuntime.configurePlatformToolRuntime(for: run) {
                         [weak self] kind, nativeType in
@@ -295,15 +313,14 @@ public actor CodexAppServerBackend: AgentBackend {
                             token: token, sessionID: run.sessionID,
                             commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
-                    // Point Codex at our MCP server: streamable HTTP over the in-guest control bridge
-                    // (same endpoint Claude uses), authenticated by the per-session bearer token read
-                    // from the env var — so the token stays out of any config file on disk.
-                    env["NUCLEIC_MCP_TOKEN"] = token
-                    mcpArgs = [
-                        "-c",
-                        "mcp_servers.nucleic.url=\"http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp\"",
-                        "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
-                    ]
+                    // Point Codex at our MCP server (streamable HTTP over the in-guest control
+                    // bridge — the same endpoint Claude uses — bearer token via env var so it stays
+                    // off disk) with the server's tools pre-approved, and strip Codex's own review
+                    // layer: Nucleic already gates every one of these tools. See CodexGateOwnership.
+                    env[CodexGateOwnership.tokenEnvVar] = token
+                    mcpArgs =
+                        CodexGateOwnership.launchArgs
+                        + CodexGateOwnership.nucleicMCPArgs(port: ContainerSpec.controlBridgePort)
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
@@ -419,11 +436,11 @@ public actor CodexAppServerBackend: AgentBackend {
                 "input": Self.userInput(for: run.prompt),
             ]
             // `effort` is a per-turn override; only forward a value codex accepts as a
-            // `ReasoningEffort` so an unrecognized string (e.g. Nucleic's "max") can't fail the
-            // turn. codex gpt-5.x models support low/medium/high/xhigh.
-            if let effort = run.effort?.lowercased(),
-                ["minimal", "low", "medium", "high", "xhigh"].contains(effort)
-            {
+            // `ReasoningEffort` so an unrecognized string can't fail the turn. `ultra` is the
+            // wire value for the GPT-5.6 Sol option Nucleic labels “Pro”.
+            if let effort = Self.acceptedReasoningEffort(
+                run.effort, model: run.model,
+                codexPro: CodexAuthFile.currentSubscriptionPlanType() == "pro") {
                 turnParams["effort"] = .string(effort)
             }
             let turnResult = try await rpc.request("turn/start", params: .object(turnParams))
@@ -499,6 +516,18 @@ public actor CodexAppServerBackend: AgentBackend {
         }
     }
 
+    /// Normalize a UI effort to a Codex-supported wire value. Kept pure for contract tests.
+    nonisolated static func acceptedReasoningEffort(
+        _ effort: String?, model: String?, codexPro: Bool
+    ) -> String? {
+        guard let effort = effort?.lowercased() else { return nil }
+        if effort == "ultra" {
+            return model == "gpt-5.6-sol" && codexPro ? effort : nil
+        }
+        guard ["minimal", "low", "medium", "high", "xhigh"].contains(effort) else { return nil }
+        return effort
+    }
+
     private func finishRun(outcome: RunFinished.Outcome) {
         guard !sawRunFinished else { return }
         sawRunFinished = true
@@ -547,6 +576,20 @@ public actor CodexAppServerBackend: AgentBackend {
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
     }
 
+    // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
+
+    /// Arbitrate one codex tool call before it runs — reached from the container's `PreToolUse` hook
+    /// rather than an approval request, because codex only *asks* about a patch its approval policy
+    /// doesn't already allow. The contract lives in ``CodexToolGate/arbitrate(_:sessionID:worktreeRoot:coordinator:)``,
+    /// shared with `codex exec`.
+    func gatePreToolUse(_ call: MCPApprovalServer.PreToolUseCall) async
+        -> MCPApprovalServer.PreToolUseDecision
+    {
+        await CodexToolGate.arbitrate(
+            call, sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            worktreeRoot: agentShellWorkdir, coordinator: conflictCoordinator)
+    }
+
     /// Forward a non-git command the interceptor reported (shim or bash tracer) for the command feed.
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
@@ -554,9 +597,9 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     /// Forward a nash agent-shell event (`/shell-event`) for the feeds (docs/NASH.md §9).
-    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+    private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
+        await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
     }
 
     private func interruptCurrentTurn() async {
@@ -637,8 +680,12 @@ public actor CodexAppServerBackend: AgentBackend {
         }
 
         // Conflict pre-check (Nucleic Control): a file-change edit acquires locks on its paths before
-        // the patch applies — joining Codex to the lock/arbitration system. Runs ahead of the
-        // always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
+        // the patch applies. **Secondary gate.** Codex sends this approval only when its policy
+        // doesn't already allow the write, which under Nucleic's config (on-request + a container's
+        // danger-full-access) is never — the `PreToolUse` hook (``CodexToolGate``) is the gate that
+        // actually fires. This path still matters for a run whose policy does ask, and double
+        // arbitration is free (a path this session already holds re-grants instantly). Runs ahead of
+        // the always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
         // carries no paths, so use the ones captured from its fileChange item. On deferred/cancelled
         // (or an update-on-grant re-ground) deny, so Codex doesn't apply; its natural retry re-grants.
         if let conflictCoordinator,
@@ -748,7 +795,48 @@ public actor CodexAppServerBackend: AgentBackend {
                 return true
             }
         }
-        return false
+        // Nested shapes: a guardian permission request identifies the call under
+        // `permissions[].mcpToolCall.{toolName,connectorName}` (and snake_case in the core payloads)
+        // rather than at the top level, so the checks above missed it entirely and Nucleic's own
+        // tools fell through to a generic "Grant permissions" prompt — or, with no channel able to
+        // answer, to a denial. See CodexGateOwnership for the launch-side half of this.
+        return containsNucleicMCPIdentity(p, depth: 0)
+    }
+
+    /// Keys Codex may carry the *server*/connector identity under, across its camelCase app-server
+    /// protocol and the snake_case guardian payloads. Matched only against an exact `nucleic`.
+    private static let nucleicServerKeys: Set<String> = [
+        "server", "serverName", "server_name", "mcpServer", "mcp_server",
+        "connector", "connectorName", "connector_name", "connectorId", "connector_id",
+    ]
+
+    /// Keys carrying the tool's own name. Matched only against the `mcp__nucleic__` prefix — a bare
+    /// `nucleic` is deliberately NOT accepted here, because keys this generic (`name`) collide with
+    /// unrelated payload fields, and this project is itself named "nucleic"; a bare match could
+    /// auto-allow an unrelated command approval.
+    private static let nucleicToolKeys: Set<String> = [
+        "tool", "toolName", "tool_name", "name", "toolTitle", "tool_title",
+    ]
+
+    /// Recursively look for the `nucleic` MCP server's identity anywhere in an approval payload.
+    /// Depth-bounded so a pathological payload can't spin.
+    private static func containsNucleicMCPIdentity(_ value: JSONValue, depth: Int) -> Bool {
+        guard depth <= 6 else { return false }
+        switch value {
+        case .object(let fields):
+            for (key, field) in fields {
+                if let name = field.stringValue {
+                    if nucleicServerKeys.contains(key), name == "nucleic" { return true }
+                    if nucleicToolKeys.contains(key), name.hasPrefix("mcp__nucleic__") { return true }
+                }
+                if containsNucleicMCPIdentity(field, depth: depth + 1) { return true }
+            }
+            return false
+        case .array(let items):
+            return items.contains { containsNucleicMCPIdentity($0, depth: depth + 1) }
+        default:
+            return false
+        }
     }
 
     /// Map an approval request's params onto a normalized `ApprovalRequest`. A command

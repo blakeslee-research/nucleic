@@ -11,10 +11,9 @@ agent an isolated Linux userland (see [RUNTIME_ARCHITECTURE](RUNTIME_ARCHITECTUR
 gives it an isolated **Mac**: a real, disposable macOS instance where `xcodebuild`, `xcrun simctl`
 simulator runs, and `codesign` can execute end-to-end without touching the one shared host.
 
-**Status:** implemented; recipe-v8 unattended base provisioning is complete in code and awaiting
-live macOS 27 validation. The engine, manager, spec, settings, `mac_vm_exec`, lightweight MDM, and
-spike tooling are wired end to end. Engine-built bases fail closed until account, agent, policy,
-toolchain, and production-shaped readiness invariants pass. Apple-silicon only.
+**Status:** implemented; recipe-v13 unattended base provisioning is wired end to end. Engine-built
+bases fail closed until account, agent, policy, the required Xcode/SwiftUI/Metal toolchain, and
+production-shaped readiness invariants pass. Apple-silicon only.
 
 ---
 
@@ -284,10 +283,11 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 > been removed from production. Guest downloads still use NAT during the full toolchain phase, and
 > MDM itself uses guest-to-host HTTPS; “network-free” now applies only to the irreducible first boot.
 >
-> Every phase is fail-closed. Recipe v8 is stamped only when the account, complete toolchain, native
-> agent, User-Approved MDM state, exact profiles, persisted host MDM identity, and production-shaped
-> agent/mount probe all succeed. Engine-built bases missing any invariant are re-provisioned and are
-> refused at clone admission in the meantime. `bundle.json` carries `MacVMBaseStatus`
+> Every phase is fail-closed. Recipe v13 is stamped only when the account, complete CLI toolchain,
+> native agent, policy lane, Xcode license/first-launch setup, Metal compile, SwiftUI typecheck, and
+> production-shaped agent/mount probe all succeed. Engine-built bases missing any invariant—or
+> carrying an older recipe—are re-provisioned and refused at clone admission in the meantime.
+> `bundle.json` carries `MacVMBaseStatus`
 > (`accountProvisioned`, `provisioned`, `agentInstalled`, `sipDisabled`, `axAgentReady`,
 > `mdmEnrolled`, `profilesInstalled`); `mdm-state.json` stays beside it and is never copied to clones.
 
@@ -474,9 +474,9 @@ Linux tools deliberately carry the *opposite* wording, since Linux guests are un
 
 ### 9.1 Baking in apps & common packages
 
-Every base unconditionally gets the Homebrew dev toolchain (`provision-macos-guest.sh` §4), the host's
-**full Xcode**, and **Chrome
-for Testing** (§7⅝) — the latter is what the `chrome` browser target resolves to for computer-use
+Every base unconditionally gets the verified Homebrew dev toolchain (`provision-macos-guest.sh` §4),
+the host's **full Xcode**, and **Chrome for Testing** (§7⅝) — the latter is what the `chrome`
+browser target resolves to for computer-use
 (`knownBrowsers`, §12). Chrome for Testing rather than stock Chrome because it is a *pinned* build with
 auto-update stripped out, so a disposable clone can't have Chrome updating (or nagging) under an agent
 mid-session, and a run is reproducible against a known version. Neither is an operator choice, so
@@ -544,7 +544,12 @@ confirmations pre-fed on stdin (`q`, `agree`), bounded by `run_timeout`. Accepta
 hits), because `-license accept` can exit 0 having recorded nothing. It also runs
 `DevToolsSecurity -enable` and adds the agent to the `_developer` group, so the first debug/test run in
 a clone doesn't pop the "Developer Tools Access needs to take control" authentication panel.
-A host with no Xcode in `/Applications` still yields a working base; §7⅞ warns that it has no `metal`.
+Xcode is a base-publication invariant, not a best-effort extra. Host-side staging errors propagate;
+the guest copies the bundle with `ditto` (preserving symlinks, modes, and signatures), and §7⅞ aborts
+the build if Xcode is missing/incomplete, license or first-launch setup fails, Metal cannot compile a
+probe, or the selected macOS SDK cannot typecheck a minimal `import SwiftUI` view. The same pass
+resolves the core Homebrew tools promised by the base. This keeps failures in the one-time base build
+instead of cloning them into every agent session.
 Budget roughly **6 GB** of base disk for this (Xcode ≈ 3.6 GB, the Metal toolchain asset ≈ 2.5 GB).
 
 ---

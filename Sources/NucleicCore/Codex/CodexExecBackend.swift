@@ -55,14 +55,18 @@ public actor CodexExecBackend: AgentBackend {
     /// so `linux_container` is how a run gets a *fresh* sandbox.
     private let platformToolRuntime: ClaudeCodeBackend
     private var activeContainerName: String?
-    /// Conflict coordinator + approval-server registry — for the git/gh/command interceptor only.
-    /// `codex exec` runs `--ask-for-approval never`, so there is no interactive seam to *acquire*
-    /// locks on edits; it joins the lock system on the **observe/release** side (merges → release +
-    /// autoship + the activity feed), not the acquire side.
+    /// Conflict coordinator + approval-server registry. `codex exec` runs
+    /// `--ask-for-approval never`, so no approval ever reaches Nucleic — its **acquire** seam is the
+    /// container's `PreToolUse` hook instead (``CodexToolGate``, docs/LOCKING.md §4.6), which gates
+    /// every `apply_patch`/`Bash` call before it runs. The interceptor shims cover the
+    /// **observe/release** side (merges → release + autoship + the activity feed).
     private let conflictCoordinator: ConflictCoordinator?
     private let approvalServerRegistry: ApprovalServerRegistry?
     private var interceptorServer: MCPApprovalServer?
     private var interceptorToken: String?
+    /// The directory the agent's shell + patches run in (the container workdir when sandboxed, else
+    /// the host worktree) — the root the edit gate resolves a patch's relative paths against.
+    private var agentShellWorkdir: String?
 
     private var handle: (any ProcessHandle)?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
@@ -191,6 +195,7 @@ public actor CodexExecBackend: AgentBackend {
     ) async {
         self.continuation = continuation
         self.sessionID = run.sessionID
+        self.agentShellWorkdir = run.container?.workdir ?? run.worktree
         self.sawRunFinished = false
         self.interruptRequested = false
 
@@ -279,8 +284,8 @@ public actor CodexExecBackend: AgentBackend {
                         await server.registerCommandReport(token: token) { [weak self] call in
                             Task { await self?.handleCommandReport(call) }
                         }
-                        await server.registerShellReport(token: token) { [weak self] call in
-                            Task { await self?.handleShellReport(call) }
+                        await server.registerShellReport(token: token) { [weak self] calls in
+                            Task { await self?.handleShellReport(calls) }
                         }
                         env.merge(
                             CommandInterceptor.hookEnv(
@@ -288,6 +293,19 @@ public actor CodexExecBackend: AgentBackend {
                                 token: token, sessionID: run.sessionID,
                                 commandTracing: ContainerServiceSettings.commandTracingEnabled)
                         ) { _, new in new }
+                    }
+                    // The edit gate (docs/LOCKING.md §4.6). This is what gives `codex exec` an
+                    // *acquire* seam at all: it runs `--ask-for-approval never`, so no approval ever
+                    // reaches Nucleic, and its internal `apply_patch` used to land edits with no lock
+                    // held. The container's root-owned managed config points every codex in the box
+                    // at this route. Registered whenever there's a control server (not only when a
+                    // coordinator is attached): the hook fails closed on a token it can't
+                    // authenticate, so an unregistered token would deny the run's tool calls.
+                    await server.registerPreToolUse(token: token) { [weak self] call in
+                        guard let self else {
+                            return .deny(reason: "This Nucleic session has ended; stop editing.")
+                        }
+                        return await self.gatePreToolUse(call)
                     }
                     // Nucleic platform + owned MCP tools (`host_exec`, the VM tools, `linux_container`,
                     // `check_conflict`, …) at full parity with the app-server backend. Nested containers
@@ -299,15 +317,14 @@ public actor CodexExecBackend: AgentBackend {
                         Task { await self?.emit(kind, nativeType: nativeType) }
                     }
                     await platformToolRuntime.registerNucleicTools(on: server, token: token, run: run)
-                    // Point Codex at our MCP server: streamable HTTP over the in-guest control bridge,
-                    // authenticated by the per-session bearer token read from the env var — so the token
-                    // stays out of any config file on disk.
-                    env["NUCLEIC_MCP_TOKEN"] = token
-                    mcpArgs = [
-                        "-c",
-                        "mcp_servers.nucleic.url=\"http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp\"",
-                        "-c", "mcp_servers.nucleic.bearer_token_env_var=\"NUCLEIC_MCP_TOKEN\"",
-                    ]
+                    // Point Codex at our MCP server (streamable HTTP over the in-guest control
+                    // bridge, bearer token via env var so it stays off disk) with the server's tools
+                    // pre-approved, and strip Codex's own review layer: Nucleic owns these gates, and
+                    // `codex exec` has no channel that could answer Codex's — see CodexGateOwnership.
+                    env[CodexGateOwnership.tokenEnvVar] = token
+                    mcpArgs =
+                        CodexGateOwnership.launchArgs
+                        + CodexGateOwnership.nucleicMCPArgs(port: ContainerSpec.controlBridgePort)
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
@@ -414,6 +431,18 @@ public actor CodexExecBackend: AgentBackend {
         }
     }
 
+    // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
+
+    /// Arbitrate one codex tool call before it runs — the same contract the app-server backend
+    /// enforces, so an autoship `codex exec` turn takes the same file locks an interactive one does.
+    func gatePreToolUse(_ call: MCPApprovalServer.PreToolUseCall) async
+        -> MCPApprovalServer.PreToolUseDecision
+    {
+        await CodexToolGate.arbitrate(
+            call, sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            worktreeRoot: agentShellWorkdir, coordinator: conflictCoordinator)
+    }
+
     // MARK: - Interceptor reporting (Nucleic Control containers; observe/release)
 
     private func handleGitReport(_ call: MCPApprovalServer.GitReportCall) async {
@@ -433,9 +462,9 @@ public actor CodexExecBackend: AgentBackend {
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
-    private func handleShellReport(_ call: MCPApprovalServer.ShellReportCall) async {
+    private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let sessionID, let conflictCoordinator else { return }
-        await conflictCoordinator.observeShellEvent(sessionID: sessionID, call: call)
+        await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
     }
 }
 

@@ -84,4 +84,63 @@ public enum CodexAuthFile {
     public static func isValidLogin(_ json: String) -> Bool {
         CodexCredentialFormat.isValidLogin(json)
     }
+
+    // MARK: - ChatGPT subscription plan
+
+    /// The ChatGPT subscription plan carried by a Codex `auth.json`, normalized to lowercase
+    /// (`"plus"`, `"pro"`, …), or `nil` when the login does not advertise one.
+    ///
+    /// Codex obtains this from the JWT's `chatgpt_plan_type` claim. Depending on the auth-server
+    /// generation, that claim has appeared either at the payload root or inside OpenAI's
+    /// `https://api.openai.com/auth` namespace, and in either the access or ID token. Check all
+    /// supported shapes so a harmless token-layout change does not hide an entitled feature.
+    ///
+    /// The JWT is deliberately decoded without signature verification, just as Codex does when
+    /// deriving local account metadata. This value controls presentation only; the Codex service
+    /// remains authoritative when a turn is submitted.
+    public static func subscriptionPlanType(_ json: String) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: Data(json.utf8))
+                as? [String: Any],
+              let tokens = root["tokens"] as? [String: Any]
+        else { return nil }
+
+        // Codex's current login flow reads the plan from access-token claims. Keep the ID token as
+        // a compatibility fallback because older ChatGPT logins placed the same claim there.
+        for key in ["access_token", "id_token"] {
+            guard let token = tokens[key] as? String,
+                  let claims = jwtClaims(token)
+            else { continue }
+            if let plan = normalizedPlan(claims["chatgpt_plan_type"]) { return plan }
+            if let auth = claims["https://api.openai.com/auth"] as? [String: Any],
+               let plan = normalizedPlan(auth["chatgpt_plan_type"]) {
+                return plan
+            }
+        }
+        return nil
+    }
+
+    /// Read the current host Codex login's ChatGPT plan. A missing, API-key-only, or malformed
+    /// credential returns `nil` rather than guessing an entitlement.
+    public static func currentSubscriptionPlanType(
+        authFileURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/auth.json")
+    ) -> String? {
+        guard !disabled else { return nil }
+        guard let json = try? String(contentsOf: authFileURL, encoding: .utf8) else { return nil }
+        return subscriptionPlanType(json)
+    }
+
+    private static func jwtClaims(_ token: String) -> [String: Any]? {
+        let segments = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 2,
+              let payload = CodexOAuth.base64URLDecode(String(segments[1]))
+        else { return nil }
+        return try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+    }
+
+    private static func normalizedPlan(_ value: Any?) -> String? {
+        guard let raw = value as? String else { return nil }
+        let plan = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return plan.isEmpty ? nil : plan
+    }
 }

@@ -51,6 +51,31 @@ public sealed class BrokerServiceTests
         var caps = result.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToList();
         Assert.Contains("proc", caps);
         Assert.DoesNotContain("ai", caps);  // UnavailableAiProvider
+        // The facade's own capabilities ride the same list as the RPC families, because hostd
+        // needs both to decide what to attempt (docs/WINDOWS_PORT.md D13).
+        Assert.Contains("tty", caps);
+        Assert.Contains("reattach", caps);
+    }
+
+    /// <summary>
+    /// A compat-SDK-only facade reports no `tty`/`reattach`/`enumerate`, and that MUST reach
+    /// hostd through `hello` — it is the whole degradation mechanism D13 relies on, and the
+    /// difference between the Terminal panel being disabled and it failing in the user's face.
+    /// </summary>
+    [Fact]
+    public async Task Hello_OmitsCapabilitiesTheFacadeCannotServe()
+    {
+        wslc.CapabilityList = ["stats"];   // what WslcFacade reports with only the compat SDK
+        var result = Result(Assert.Single(await RoundTrip("""{"jsonrpc":"2.0","id":1,"method":"hello"}""")));
+        var caps = result.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToList();
+        Assert.Contains("stats", caps);
+        Assert.DoesNotContain("tty", caps);
+        Assert.DoesNotContain("reattach", caps);
+        Assert.DoesNotContain("enumerate", caps);
+        // The RPC families are still advertised: the methods exist and answer, they just answer
+        // `unsupported` for the parts the surface cannot do.
+        Assert.Contains("container", caps);
+        Assert.Contains("proc", caps);
     }
 
     [Fact]
@@ -85,6 +110,84 @@ public sealed class BrokerServiceTests
             """{"jsonrpc":"2.0","id":2,"method":"session.ensure","params":{"name":"nucleic-dev","dataDir":"C:\\data","cpu":4,"memoryMB":8192}}""");
         Assert.Equal("172.28.0.1", Result(Assert.Single(lines)).GetProperty("gateway").GetString());
         Assert.Equal(new SessionSpec("nucleic-dev", @"C:\data", 4, 8192), wslc.LastSession);
+    }
+
+    /// <summary>
+    /// D13 Tier 1 (docs/WINDOWS_PORT.md §13.2): the facade auto-recovers a session orphaned by a
+    /// dead broker, but when the internal COM arm did not bind there is nothing it can do — and
+    /// hostd must be able to tell *that* apart from an ordinary start failure, because the remedy
+    /// is `wsl --shutdown` rather than a retry. This pins the kind the Swift side branches on.
+    /// </summary>
+    [Fact]
+    public async Task SessionEnsure_UnrecoverableConflict_SurfacesSessionExists()
+    {
+        wslc.NextError = new WslcError(WslcError.SessionExists, "already running, cannot re-adopt");
+        var lines = await RoundTrip(
+            """{"jsonrpc":"2.0","id":9,"method":"session.ensure","params":{"name":"nucleic-dev","dataDir":"C:\\data"}}""");
+        var error = Assert.Single(lines).GetProperty("error");
+        Assert.Equal(Rpc.FacadeError, error.GetProperty("code").GetInt32());
+        Assert.Equal("session_exists", error.GetProperty("data").GetProperty("kind").GetString());
+    }
+
+    /// <summary>
+    /// Regression for the bug the first live run hit (docs/WINDOWS_PORT.md §13.3): a command that
+    /// finishes during start — `echo` — used to put `proc.stdout`/`proc.exit` on the wire BEFORE
+    /// the response carrying the `procId` that names them. A client that registers interest when
+    /// it learns the procId then never sees the exit and waits forever, which is exactly how the
+    /// spike hung.
+    ///
+    /// The fix is that BrokerService responds before calling StartAsync, so this asserts the
+    /// ORDER and not merely that the messages all arrived.
+    /// </summary>
+    [Fact]
+    public async Task ProcExec_RespondsBeforeAnyOutputFromAnInstantProcess()
+    {
+        wslc.ContainerStates["box"] = "running";
+        // The fake emits during StartAsync, standing in for a process that has already exited by
+        // the time Start() returns.
+        wslc.NextProcessOnStart = () =>
+        {
+            wslc.Events!.ProcOutput(wslc.LastProcId, stderr: false, "done\n"u8);
+            wslc.Events!.ProcExited(wslc.LastProcId, 0);
+        };
+
+        var lines = await RoundTrip(
+            """{"jsonrpc":"2.0","id":1,"method":"proc.exec","params":{"container":"box","argv":["echo","done"],"tty":false}}""");
+
+        Assert.True(wslc.LastProcess!.Started, "BrokerService must start the process");
+        // Line 0 must be the response: everything else is meaningless to a client that cannot yet
+        // attribute the notifications.
+        var procId = Result(lines[0]).GetProperty("procId").GetInt64();
+        Assert.Equal(wslc.LastProcId, procId);
+        var methods = lines.Skip(1)
+            .Select(l => l.TryGetProperty("method", out var m) ? m.GetString() : null).ToList();
+        Assert.Equal(["proc.stdout", "proc.exit"], methods);
+    }
+
+    /// <summary>
+    /// The response is enqueued before the process is started, so a start failure can no longer be
+    /// a JSON-RPC error — that would put TWO responses under one id. Observed on hardware
+    /// (docs/WINDOWS_PORT.md §13.3), where the client then waited for an exit that never came.
+    /// It must arrive as the process's own stderr plus an exit instead.
+    /// </summary>
+    [Fact]
+    public async Task ProcExec_StartFailure_ReportsAsExitNotSecondResponse()
+    {
+        wslc.ContainerStates["box"] = "running";
+        wslc.NextProcessOnStart = () => throw new WslcError(WslcError.StartFailed, "container is not running");
+
+        var lines = await RoundTrip(
+            """{"jsonrpc":"2.0","id":1,"method":"proc.exec","params":{"container":"box","argv":["sh"],"tty":false}}""");
+
+        // Exactly one message carries id 1 — anything else is a protocol violation.
+        var responses = lines.Where(l => l.TryGetProperty("id", out var i) && i.GetInt32() == 1).ToList();
+        Assert.Single(responses);
+        Assert.False(responses[0].TryGetProperty("error", out _), "must be the success response");
+
+        var methods = lines.Skip(1)
+            .Select(l => l.TryGetProperty("method", out var m) ? m.GetString() : null).ToList();
+        Assert.Equal(["proc.stderr", "proc.exit"], methods);
+        Assert.Equal(126, lines.Last().GetProperty("params").GetProperty("code").GetInt32());
     }
 
     [Fact]

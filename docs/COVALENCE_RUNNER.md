@@ -256,6 +256,24 @@
 8. **Hardening tail:** NucleicCoreTests on Linux (only the protocol suite runs there today —
    the fakes need `FileHandle.bytes` alternatives); checkpoint/restore to R2 (CLOUD_RUNTIME
    §3.5); golden-transcript conformance; weekly image-rebuild CI.
+9. **Mesh remote environments (§4.1).** The environment-provider seam grows a *mesh leg*: an
+   agent leases containers/VMs on other mesh members when its own host can't serve the class
+   or arch — a Windows host's agent gets a macOS VM from a Mac; an Apple-silicon host gets a
+   native x86_64 machine from an amd64 member (and vice versa); any member gets a Windows VM
+   from a Windows member (Hyper-V — each OS served natively by its own platform), whose WSL
+   engine also serves the Linux classes and whose WSA/Android-Emulator serves an `android`
+   class; a Cloudflare runner borrows
+   tier-2 desktops and macOS VMs from the user's own Macs. Pieces: the additive
+   `environmentProfile` on the `RunnerPresence` cast (native + emulated arches, native
+   preferred) plus a measured peer-RTT path signal; `env*` wire verbs behind
+   `WireCapabilities.canServeEnvironments` (the §11.4 recipe), computer-use included in v1;
+   fenced, idle-reaped `EnvironmentLease`s; per-class serving opt-in with local caps enforced
+   by the serving member; the **live mesh-mounted workspace** (owner-answered file service
+   bridged into the guest via FUSE→virtiofs — the long pole; build it first); and the
+   **co-location rebalance** (a scorer term pulling a leased Covalence session toward its
+   serving member between turns, so a high-latency owner streams only the thin steering leg —
+   Here sessions get an offered move by default, auto-moved only on clear purpose behind the
+   `nucleic.covalence.hereAutoMove` opt-in). Full design in §4.1.
 
 ## 1. Thesis
 
@@ -349,6 +367,7 @@ The runner mirrors the concept on Linux infrastructure:
 |---|---|---|---|
 | 0 — in-place | shared `nucleic-control` container | agent runs in the runner's own container (`RunSpec.container = nil`) | now |
 | 2 — Linux desktop VMs (GUI orchestration) | `linux_vm_exec` / `linux_vm_computer` | **future** — Cloudflare Containers cannot nest KVM, so tier 2 lands with self-host (QEMU/KVM on the operator's box) or an alternate provider slotted behind the same `RunnerSandboxProvider` seam | future, planned-for |
+| R — remote (any tier, another mesh member) | the same agent tools, served by a different member | `MeshEnvironmentBroker` leases the environment on a peer advertising the class/arch (§4.1) | planned (§0.2 item 9) |
 
 Scaling on the runner is by **number of runner peers**, not by fanning sessions across sandbox
 containers inside one peer: each runner runs its chats in-place (tier 0) in its own container, and
@@ -360,6 +379,133 @@ T"; the Cloudflare provider serves T0 today and rejects T2 with a typed "unsuppo
 provider" the UI can explain; a self-host provider maps T2 to a desktop VM. Agent-facing tools
 stay identical (`linux_container` now; `linux_vm_*` when tier 2 exists), so sessions are portable
 between a Mac host and a runner.
+
+### 4.1 Mesh remote environments — planned (added 2026-07-29)
+
+The tiering above is *local*: what one host can virtualize on its own silicon. The mesh adds
+the missing axis — **an agent on any mesh member can lease an environment on any other member**,
+run as a remote container/VM, whenever its own host cannot provide the class or architecture
+asked for:
+
+- a **Windows or Linux host's** agent gets a real **macOS VM** from a Mac in the mesh — macOS
+  guests exist only on Apple-silicon Virtualization.framework, so the subsystem WINDOWS_PORT
+  excludes as "cannot exist on Windows" becomes *reachable* instead of impossible;
+- an **Apple-silicon** host's agent gets a **native x86_64** Linux VM/container from an amd64
+  member (a naros box, a Windows machine, a self-host runner) instead of qemu emulation — and
+  an amd64 member borrows native arm64 the other way;
+- **any member's** agent gets a **Windows VM** from a Windows member — Hyper-V on Windows
+  metal is the native, efficient home for a Windows guest (anywhere else it is emulated,
+  arch-constrained, or licensing-awkward). This generalizes the macOS rule into the design's
+  placement principle: **each OS is served natively by its own platform**, and the presence
+  profile encodes who that is;
+- a **Cloudflare runner** (which cannot nest KVM — tier 2 above is "future" there) borrows
+  tier-2 Linux desktops and macOS VMs from the user's own Macs: the cloud borrowing from home,
+  the inverse of every other Covalence flow.
+
+Design — every piece reuses an existing discipline; nothing here is a new protocol:
+
+- **The seam is the same sandbox provider.** A tool call the local provider answers with the
+  typed "unsupported on this provider" (wrong class, wrong arch, caps exhausted) falls through
+  to a `MeshEnvironmentBroker`, which consults presence and leases the environment remotely.
+  Agent-facing tools are unchanged (`mac_vm_exec`/`mac_vm_computer`, `linux_vm_*`,
+  `linux_container` — they may simply be served by a different member), so sessions stay
+  portable between hosts with different local abilities.
+- **Presence carries an environment profile** — an additive field on the `RunnerPresence` cast
+  (the presence-card extension COVALENCE_QUEUE §6 anticipated): classes served
+  (`linuxContainer`, `linuxVM`, `macVM`, `windowsVM`, `android`), native + emulated arches,
+  per-class capacity and in-use counts. A class names what the guest *is*; the engine that
+  serves it is the member's own business (Apple containerization / Virtualization.framework
+  on a Mac, KVM/QEMU on a naros box, Hyper-V and WSL on Windows) — the borrower never sees
+  the engine, only the class. Placement prefers the native platform and native arch over
+  emulation, and a LAN/tailnet path over the relay (computer-use frames are heavy), then
+  least-loaded — the same `MeshDispatchScorer` discipline that places sessions.
+- **Windows members are servers, not just borrowers.** `windowsVM` maps to Hyper-V; the Linux
+  classes map to **WSL** — the same wslc engine the Windows port already drives for local
+  containers (WINDOWS_PORT §13.1), so serving them to the mesh reuses that engine rather than
+  adding one. WSL2's utility VM gives near-native amd64 Linux far cheaper than a full
+  Hyper-V guest, and WSLg covers GUI Linux apps without a desktop-VM tier. The `android`
+  class (mobile-app build/test driven over computer-use) can map to Windows Subsystem for
+  Android where it is installed — but see the honesty note below before leaning on it.
+- **Wire: the §11.4 additive recipe.** `ClientMsg.envOpen`/`envExec`/`envAction`/`envRelease`
+  gated on a new `WireCapabilities.canServeEnvironments` (client→host tags must be
+  capability-gated — `ClientMsg` decode throws on unknowns); `HostMsg.envOpened`/`envOutput`/
+  `envFrame`/`envClosed` stream results back (exec chunks, screenshots) over the same E2EE
+  Noise channel. The relay carries ciphertext only, as everywhere else. **Computer-use ships
+  in v1, not as a follow-up**: the macOS-VM case — the headline (a Windows host driving
+  Xcode, simulators, visual debugging) — is mostly *about* the GUI surface, so exec-only
+  would defer exactly the flows the feature exists for.
+- **When the path is bad, move the agent — not the bytes.** A lease has two very different
+  legs. The agent↔environment leg is *thick*: file-service round trips, exec streams,
+  computer-use frames. The user's steering leg is *thin*: transcript events and approvals —
+  the same stream a phone already follows tolerably over cellular. A session on a
+  hotspot-tethered laptop borrowing the desk Mac's VM must not stream the thick leg across
+  the hotspot; and because sessions and transcripts already replicate across the mesh
+  (transcript mirrors, the transfer engine), the *session* can move instead — to the member
+  with the best path to the serving member, ideally the serving member itself, where the
+  whole apparatus of this section degenerates to the local tiers (the mount is plain
+  virtiofs, no mesh file service, no frames on the wire) and the user keeps steering over
+  the thin link. Mechanics: peers gossip a measured **peer-RTT path signal** on the presence
+  card (additive, beside the environment profile), which gives `MeshDispatchScorer` a
+  **co-location term**; a Covalence-managed session with an active or pending lease is pulled
+  toward the serving member by the ordinary between-turn sweep — every COVALENCE_QUEUE §3
+  gate applies, so never mid-turn: a mid-turn `envOpen` takes the best path available and the
+  next turn boundary fixes placement. A **Here** session is not auto-moved by default ("Here"
+  is an explicit run-target choice); the UI offers the move — "this environment lives on Desk
+  Mac; run the session there?" — which is just the existing Move-to-Mac flow. A Settings
+  toggle (Settings ▸ Covalence ▸ "Move 'Here' sessions for a clear win",
+  `nucleic.covalence.hereAutoMove`, default off) lets the sweep move Here sessions too — but
+  only on a *clear purpose*, not the ordinary load margin: an active or pending lease whose
+  co-location gain crosses the path-quality threshold (e.g. cutting virtualization/container
+  latency by landing beside the serving member), under every §3 gate, with the move surfaced
+  in the transcript so the user always knows where the session went. Projects that
+  always need a class can carry an environment-class hint (additive) so dispatch places on
+  or near a serving member from turn one instead of learning it at the first lease.
+- **Leases, not sessions.** Leasing itself transfers nothing — opening an environment never
+  changes who owns the session (if co-location moves it, that is the queue's between-turn
+  transfer doing its ordinary job, not the lease) — no Covalence-queue invariant applies,
+  and the *issuing* device is a legitimate serving target (your desk Mac serving a macOS VM to
+  a cloud runner's session is the point). The borrowing host holds an `EnvironmentLease
+  {leaseID, class, arch, epoch, idleTimeout}`, renewed by use; the serving member reaps stale
+  leases exactly the way the pool reaps runners (fencing epoch, idle timeout, never evicting
+  live work), so a dead borrower can never pin a VM slot.
+- **Caps and consent stay with the owner of the metal.** Remote leases count against the same
+  local caps as local work (`nucleic.macvm.maxConcurrent`, container caps); serving is opt-in
+  per member and per class (Settings ▸ Covalence ▸ "Serve environments to the mesh").
+  Approval semantics are unchanged: an environment tool call surfaces on the *owning*
+  session's approval pipeline (first-responder-wins) before anything reaches the serving
+  member.
+- **The workspace is a live mount over the mesh, not a copy.** A local VM sees the worktree
+  over virtiofs; a remote environment gets the same semantics, so host-side edits are visible
+  in the guest mid-lease and guest writes land in the real worktree as they happen — no
+  seed/sync-back divergence, no stale snapshot. The lease carries a **mesh file service** in
+  the intelligence-delegation direction (the serving member asks, the owner answers):
+  `HostMsg.envFsRequest` from the serving member, answered by `ClientMsg.envFsReply`, gated on
+  a `WireClientCapabilities.canServeWorkspace` the borrowing host advertised at hello —
+  streamed over the same E2EE channel as everything else. The serving member bridges it into
+  the guest as an ordinary filesystem: FUSE on the member → the existing virtiofs share into a
+  VM, a bind mount for a container — the guest never knows the files live elsewhere.
+  Consistency is close-to-open (NFS-style): read caching keyed on the owner's change signal,
+  write-through on close, with the practical single-writer discipline the session already has
+  (one agent turn drives the guest; the owner's host is read-mostly during a lease).
+
+Honesty notes: a macOS guest can only ever be served by Apple silicon (Virtualization.framework
+plus Apple's license terms) — the mesh routes around that constraint, it does not dissolve it.
+Windows guests are licensing-bound too (activation is tied to the serving machine; the member's
+own license covers its own guests, not a floating pool). On the `android` class: Microsoft
+**ended WSA support in March 2025**, so the class must not be *designed around* WSA — treat it
+as one engine on members where it survives; the durable mapping is the standard Android
+Emulator (WHPX-, Hypervisor.framework-, or KVM-accelerated), which any desktop-class member
+can advertise.
+A leased environment runs on someone's real machine: the trust tier is the same as dispatching
+a session to that member (§10 — a trusted endpoint, never "E2EE execution"). Interactive
+computer-use over the relay will be latency-bound, and the live mount doubles the stakes —
+every cold read is a mesh round trip, so a build that stats thousands of files feels the path
+it runs over. The first-line mitigation is **co-location** (move the agent to the environment
+and stream only the thin steering leg — the bullet above); the profile's LAN/tailnet
+preference is second, and the FUSE bridge's cache is the knob that makes the residual remote
+reads tolerable. The mount is also the one piece
+here that is genuinely *new* machinery (a mesh file protocol + a FUSE bridge), not a reuse —
+it is the long pole of item 9 and should be built and load-tested first.
 
 ## 5. Intelligence: replacing Apple Foundation Models in the cloud — **implemented (item 6)**
 

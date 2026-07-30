@@ -608,6 +608,59 @@ the worktree isn't a worktree mutation, so no lock is taken — the approval pro
 has already happened, so there is nothing left to gate, and a path another session holds is left
 alone rather than queued behind.
 
+**Codex acquires through a `PreToolUse` hook, not an approval (2026-07-30).** The seam above is
+reached differently per provider, and Codex had **no** working path to it. Claude routes every tool
+call through `canUseTool`, so each `Edit`/`Write`/`MultiEdit` and each raw-shell write arbitrates.
+Codex has no client-side choke point: it edits with its internal `apply_patch` tool (the
+`*** Update File:` envelope — invoked directly, or as `tools.apply_patch(…)` from inside a code-mode
+`exec` isolate, which is what the newer models do), and Nucleic only ever saw that as an
+`item/fileChange/requestApproval`. Codex sends that approval **only when its policy doesn't already
+allow the write**, and Nucleic runs it `approvalPolicy = on-request` with (inside a control
+container, where its own bwrap sandbox can't nest) `sandbox = danger-full-access` — so a patch inside
+the writable roots was auto-approved, the arbitration in `CodexAppServerBackend` never ran, and
+**every Codex edit landed unlocked**. `codex exec` was worse: `--ask-for-approval never` means no
+approval exists at all. The damage surfaced later as autoship merge conflicts and clobbered sibling
+work, exactly as §0.1's leak did.
+
+The fix (`CodexToolGate`, `Sources/NucleicCore/Codex/`) uses codex's Claude-Code-compatible
+**`PreToolUse` hook**, which *is* the analogue of `canUseTool`: codex runs it **synchronously before
+the tool executes**, it fires for the nested code-mode tools as well as top-level ones, and
+`permissionDecision: "deny"` blocks the call and hands the model the reason ("Command blocked by
+PreToolUse hook: …"). `allow`/`ask` are not honored — deny-or-nothing, which is all a lock gate
+needs. Two shapes arrive and both map onto paths this doc already specifies:
+
+| `tool_name` | `tool_input` | arbitrated as |
+| --- | --- | --- |
+| `apply_patch` | `{command: "*** Begin Patch…"}` | the envelope's `Add`/`Delete`/`Update File` + `Move to:` paths → `arbitrate` (§4.2), i.e. an `Edit` |
+| `Bash` | `{command: "echo … > f"}` | `arbitrateShellWrites` (above) — codex normalizes its shell tool to `Bash`, so the Claude/Grok logic applies verbatim |
+
+Everything else (`view_image`, `update_plan`, `web_search`, Nucleic's own MCP tools) is allowed
+without touching the lock system. Mechanics that matter:
+
+- **Where the hook lives.** Declared in the container's **root-owned** managed config
+  (`/etc/codex/managed_config.toml`, written by the container seed beside nash's operator policy —
+  NASH §4.3), not in the agent-writable `$HOME/.codex`. Codex reports a managed hook as
+  `trustStatus: "managed"`, so it runs with no trust prompt and no `hooks.state` hash bookkeeping, and
+  it covers **every** codex in the box — app-server, `codex exec`, a nested `codex` the agent runs
+  itself. A gate the gated party can delete is not a gate.
+- **Blocking is the point.** The hook POSTs to `/pre-tool-use` on the per-container control server and
+  the request stays open while the session sits in the waiter queue (§4.3) — the tool call parks
+  instead of racing, exactly as an `Edit` does.
+- **A timed-out hook fails OPEN** (codex runs the tool anyway), so the hook answers on its own
+  deadline (840 s) *inside* codex's (900 s), returning a retryable "still queued" denial rather than
+  letting the timeout elapse into an unlocked edit.
+- **Failure posture, deliberately asymmetric.** Not wired (no gate URL/token — a codex outside a
+  Nucleic Control run) → **allow**: there is no lock domain, and a coordination gap must never block
+  an agent (`ConflictCoordinator` is fail-open by contract). Wired but unanswerable (unreachable, 401
+  from a retired token, unreadable reply) → **deny**: we know a lock should be taken and can't be, and
+  an unlocked edit is the one outcome that silently corrupts a sibling's work.
+- **Scope** is locking's own (§4.4): Nucleic Control containers. A host (unsandboxed) codex run starts
+  no control server, so there is no gate endpoint to consult — the same boundary the `git`/`gh`
+  interceptors have.
+
+The `requestApproval` arbitration stays as a second gate for a run whose policy *does* ask; double
+arbitration is free, since a path this session already holds re-grants instantly (§4.2).
+
 ---
 
 ## 5. Nested worktrees (end-to-end)
@@ -843,6 +896,8 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 15 | Persistence/reconcile | Locks + queue survive restart; landed-during-downtime locks reaped; order preserved |
 | 16 | Orphan | Parent vanished → child re-targeted to nearest ancestor / default, flagged |
 | 17 | Mesh release fence (2026-07-21) | A remote member without `requiredHeads` still sees the lock held (`releasing — syncing files`); it observes release — and can be granted — only after manifests + shards are held and packs applied (CARBON_SHARDING §17.9) |
+| 18 | **Codex edit acquires** (2026-07-30) | A `PreToolUse` `apply_patch` call locks the envelope's paths before the patch applies; a contended path parks the tool call and it proceeds once the holder's work lands |
+| 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |
 
 ---
 

@@ -18,6 +18,15 @@ struct HomeView: View {
     /// Below this content width the usage card drops beneath the activity card instead
     /// of being squeezed up over it.
     private let dashboardStackThreshold: CGFloat = 600
+    /// Widest the dashboard column gets before it stops growing and centers instead. Sized so
+    /// the composer — which spans the full column, like everything else — lands near the width
+    /// of the ⌘⇧N floating panel (720) instead of stretching across the window. One measure for
+    /// the whole page: capping the composer alone left it inset from its neighbours, so the page
+    /// read as three different widths stacked up.
+    private let contentWidth: CGFloat = 860
+    /// How tall the composer's text entry opens on the home page — several lines rather than
+    /// one, so it's the largest thing on the page and unmistakably its subject.
+    private let heroEntryHeight: CGFloat = 72
 
     /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
     /// consecutive days with at least one message, where a banked freeze (one earned per five
@@ -40,9 +49,12 @@ struct HomeView: View {
         // Computed once per render and threaded down, so the badge and the grid agree on the
         // streak and which days a freeze bridged without recomputing it several times.
         let streak = streakState
-        return VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 32) {
+                // The hero: greeting and composer as one block, so the page opens on its
+                // primary action instead of on a wall of statistics. The dashboard's panels
+                // follow underneath, at the same measure.
+                VStack(alignment: .leading, spacing: 18) {
                     HStack(alignment: .center, spacing: 16) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Hi, \(firstName)")
@@ -60,35 +72,54 @@ struct HomeView: View {
                     // model's provider is reporting an incident or a failover is in effect.
                     ModelFailoverBanner()
 
-                    dashboardRow(frozenDays: streak.frozenDays)
-
-                    // Mesh session sync: fold connected peer Macs' counts into the union, so every
-                    // Mac in the mesh shows the same totals (`meshDashboard` == local when solo).
-                    let stats = store.meshDashboard
-                    HStack(spacing: 16) {
-                        StatCard(value: stats.projects, label: "Projects", icon: "folder")
-                        StatCard(value: stats.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
-                        StatCard(value: stats.activeChats, label: "Active", icon: "bolt")
-                        StatCard(value: stats.messages, label: "Messages", icon: "paperplane")
-                        StatCard(
-                            values: TokenCount.adaptiveCandidates(stats.tokens),
-                            label: "Tokens", icon: "text.word.spacing",
-                            help: "\(stats.tokens.formatted()) tokens used across all chats")
-                    }
-
-                    TodoSection()
+                    // The "start a new chat" composer — the same one the ⌘⇧N floating panel
+                    // presents, bound here to the persisted home draft. It used to be pinned to
+                    // the window's bottom edge, where it read as an afterthought. Given the
+                    // page's full measure, several lines of height, and a lifting shadow, it's
+                    // the largest and nearest element on the page rather than one more card.
+                    composer(draft: $store.homeDraft)
                 }
-                .padding(32)
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                dashboardRow(frozenDays: streak.frozenDays)
+
+                // Mesh session sync: fold connected peer Macs' counts into the union, so every
+                // Mac in the mesh shows the same totals (`meshDashboard` == local when solo).
+                let stats = store.meshDashboard
+                HStack(spacing: 16) {
+                    StatCard(value: stats.projects, label: "Projects", icon: "folder")
+                    StatCard(value: stats.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
+                    StatCard(value: stats.activeChats, label: "Active", icon: "bolt")
+                    StatCard(value: stats.messages, label: "Messages", icon: "paperplane")
+                    StatCard(
+                        values: TokenCount.adaptiveCandidates(stats.tokens),
+                        label: "Tokens", icon: "text.word.spacing",
+                        help: "\(stats.tokens.formatted()) tokens used across all chats")
+                }
+
+                TodoSection()
             }
-            .scrollContentBackground(.hidden)
-            Divider()
-            // The dashboard's pinned "start a new chat" bar — the same composer the ⌘⇧N
-            // floating panel presents, bound here to the persisted home draft.
-            NewChatComposer(draft: $store.homeDraft)
+            .padding(.horizontal, 32)
+            .padding(.top, 40)
+            .padding(.bottom, 32)
+            // Cap the dashboard's measure and center it: at full window width the activity
+            // grid, stat cards and to-do rows all sprawled, which is what made the page read
+            // as busy. A no-op on a narrow window.
+            .frame(maxWidth: contentWidth)
+            .frame(maxWidth: .infinity)
         }
+        .scrollContentBackground(.hidden)
         .task { await store.loadDashboard() }
         .task { await store.loadTodos() }
+    }
+
+    /// The hero composer. Same chrome family as the dashboard's cards — surface, hairline,
+    /// rounded — but lifted off the page with a shadow and opened several lines tall, so it
+    /// reads as the thing you came here to use rather than as another panel of information.
+    private func composer(draft: Binding<String>) -> some View {
+        NewChatComposer(draft: draft, minEntryHeight: heroEntryHeight)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(AppTheme.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.22), radius: 16, y: 5)
     }
 
     /// Activity and usage cards: side by side when there's room, but once the row

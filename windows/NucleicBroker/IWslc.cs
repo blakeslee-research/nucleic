@@ -15,6 +15,24 @@ public interface IWslc
     /// <summary>Reported in the `hello` capabilities exchange; null when wslc is absent.</summary>
     string? WslcVersion { get; }
 
+    /// <summary>
+    /// What this facade can actually do, merged into the `hello` capabilities so hostd degrades
+    /// instead of discovering the gap at the call site (docs/WINDOWS_PORT.md §2.3, D13). The
+    /// compat SDK alone cannot serve four of them, so a compat-only broker reports none of:
+    /// <list type="bullet">
+    /// <item><c>enumerate</c> — service-backed container enumeration. Without it
+    ///   <c>container.list</c> answers from the broker's OWN roster, so it goes empty across a
+    ///   broker restart and <c>ContainerManager.reconcile</c> sees an empty sandbox.</item>
+    /// <item><c>reattach</c> — re-adopting a running session or container. Without it a broker
+    ///   restart cannot recover the session and <c>session.ensure</c> fails
+    ///   <see cref="WslcError.SessionExists"/>.</item>
+    /// <item><c>tty</c> — pty allocation and resize, i.e. §7's Terminal panel.</item>
+    /// <item><c>stats</c> — per-container resource sampling. Reported when stats are available
+    ///   by ANY means, including the in-guest cgroup read the compat facade falls back to.</item>
+    /// </list>
+    /// </summary>
+    IReadOnlyList<string> Capabilities { get; }
+
     /// <summary>Install the sink BEFORE any operation that can emit events.</summary>
     void SetEvents(IBrokerEvents events);
 
@@ -46,14 +64,32 @@ public interface IWslc
     /// <summary>cgroup counters for the resource monitor; null when not running.</summary>
     Task<ContainerStatsInfo?> ContainerStatsAsync(string name, CancellationToken ct);
 
-    /// <summary>Start a process in a running container. `procId` is minted by the broker and
-    /// keys every event this process emits through <see cref="IBrokerEvents"/>.</summary>
+    /// <summary>
+    /// Create a process in a running container and attach its event handlers, but **do not run
+    /// it** — the caller runs it with <see cref="IWslcProcess.StartAsync"/> once it has sent the
+    /// `procId` downstream. `procId` is minted by the broker and keys every event this process
+    /// emits through <see cref="IBrokerEvents"/>.
+    ///
+    /// The two-step split is not ceremony. See <see cref="IWslcProcess.StartAsync"/>.
+    /// </summary>
     Task<IWslcProcess> ExecAsync(long procId, ProcSpec spec, CancellationToken ct);
 }
 
 /// <summary>Control half of a running in-container process (output arrives via events).</summary>
 public interface IWslcProcess
 {
+    /// <summary>
+    /// Actually run the process. Separate from <see cref="IWslc.ExecAsync"/> because a short
+    /// command can finish before the `proc.exec` RESPONSE has been written: output and exit ride
+    /// the same ordered outbound queue, so starting first puts `proc.exit` on the wire ahead of
+    /// the `procId` that identifies it, and a client that registers interest on receiving that
+    /// procId waits forever. Observed on hardware with `echo` (docs/WINDOWS_PORT.md §13.3).
+    ///
+    /// This is the same reasoning that makes wslc itself split `CreateProcess` from `Start` — so
+    /// handlers can attach before output flows — applied one level up, to the RPC boundary.
+    /// </summary>
+    Task StartAsync(CancellationToken ct);
+
     Task WriteStdinAsync(ReadOnlyMemory<byte> data, CancellationToken ct);
     Task CloseStdinAsync(CancellationToken ct);
     Task SignalAsync(int signal, CancellationToken ct);
@@ -84,6 +120,35 @@ public sealed class WslcError(string kind, string message) : Exception(message)
     public const string PullFailed = "image_pull_failed";
     public const string StartFailed = "start_failed";
     public const string AiUnavailable = "ai_unavailable";
+
+    /// <summary>
+    /// This broker build cannot serve the call as asked — no pty on the compat surface, a signal
+    /// outside wslc's six, an image whose `setpriv` cannot drop uid.
+    ///
+    /// "Not implemented yet", NOT "will never work": each of these has a route (the internal COM
+    /// pty, a wider signal map, a different image) that is simply **deprioritized until it can no
+    /// longer be avoided**. What the kind tells hostd is only that *retrying the same call against
+    /// the same broker will not help* — so surface it and move on rather than backing off and
+    /// trying again. Closing any of them is a change here, not a change in what wslc can do.
+    /// </summary>
+    public const string Unsupported = "unsupported";
+
+    /// <summary>
+    /// A CONTAINER of that name already exists in the session. Distinct from
+    /// <see cref="SessionExists"/> because wslc answers `ERROR_ALREADY_EXISTS` for both and the
+    /// remedies differ completely — remove one container, versus restart the whole WSL stack.
+    ///
+    /// Reachable today because this broker's container roster is process-local (there is no
+    /// enumeration on the compat surface), so a container left behind by a crashed broker holds
+    /// its name against every later one. See docs/WINDOWS_PORT.md §13.3.
+    /// </summary>
+    public const string AlreadyExists = "already_exists";
+
+    /// <summary>A session of that name is already running and this facade cannot re-adopt it
+    /// (the compat SDK's `Start()` answers ERROR_ALREADY_EXISTS, and its constructor is lazy, so
+    /// a second handle is not a second session). Distinct from <see cref="StartFailed"/> because
+    /// the remedy differs: the sandbox is UP, this broker just cannot reach it.</summary>
+    public const string SessionExists = "session_exists";
 }
 
 // DTOs — property names (after camel-casing) match the §3.3 wire keys exactly.

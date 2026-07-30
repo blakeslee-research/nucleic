@@ -67,10 +67,10 @@ enum CarbonSettings {
 /// your other mesh devices, with each project's durability at a glance (spec §12's "read-only:
 /// per-project replica set + per-member sync lag; per-session durability chip").
 ///
-/// The Carbon data layer itself ships in a later update (`docs/CARBON_SHARDING.md` is an
-/// implementation-grade spec, not yet built), so today the viewer grounds itself in the *real* mesh
-/// roster — the devices that will hold Copies — and is honest that no Copies are being maintained
-/// yet. It gains live per-project/per-shard detail the moment `CarbonShardStore` lands.
+/// Everything here is read from the live store (`AppStore.carbonStoreSnapshot`): per-project blob
+/// counts and bytes from `CarbonShardStore`, this member's head per stream, and — for the mesh rows
+/// — the peer heads gossip has reported (§8.2). The viewer polls on a cadence rather than observing,
+/// because the store is an actor; it never produces a snapshot or touches the wire itself.
 @MainActor
 final class CarbonViewerWindowController: NSObject, NSWindowDelegate {
     static let shared = CarbonViewerWindowController()
@@ -114,12 +114,19 @@ struct CarbonViewerView: View {
     @AppStorage(CarbonSettings.storageModeKey) private var storageModeRaw = CarbonStorageMode.optimize.rawValue
     @AppStorage(CarbonSettings.diskCapGiBKey) private var diskCapGiB = CarbonSettings.diskCapGiBDefault
 
+    /// The live store snapshot, polled rather than observed: it comes from an actor
+    /// (`CarbonShardStore`) plus the sync coordinator's gossip, neither of which is observable
+    /// state — the `CovalenceMeshViewerView` pattern. nil until the first load completes, which
+    /// is distinct from "loaded and empty" and rendered differently.
+    @State private var snapshot: CarbonStoreSnapshot?
+
     private var storageMode: CarbonStorageMode {
         CarbonStorageMode(rawValue: storageModeRaw) ?? .optimize
     }
 
     /// Other mesh members that can hold Carbon Copies — Macs and runners only, never phones
-    /// (spec §2: phones are never Carbon members). This is where "stored elsewhere" will populate.
+    /// (spec §2: phones are never Carbon members). Same filter `carbonStoreSnapshot` uses, so
+    /// presence rows and gossip rows join cleanly on `deviceID`.
     private var copyHolders: [PeerClient.PeerPresence] {
         store.meshPeers
             .filter { $0.kind.canOwnSessions }
@@ -130,19 +137,31 @@ struct CarbonViewerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 summaryRow
-                activeBanner
+                statusBanner
+                if let blocked = snapshot?.blocked, !blocked.isEmpty {
+                    blockedSection(blocked)
+                }
                 thisDeviceSection
                 elsewhereSection
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task {
+            while !Task.isCancelled {
+                snapshot = await store.carbonStoreSnapshot()
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
     }
 
     // MARK: Summary
 
+    /// Flowed, not an `HStack`: six chips don't fit the window's natural width, and an HStack
+    /// answers that by compressing them until their labels hyphenate mid-word ("Car-bon on").
+    /// `FlowLayout` gives each chip its intrinsic width and wraps the overflow to the next line.
     private var summaryRow: some View {
-        HStack(spacing: 10) {
+        FlowLayout(spacing: 8) {
             chip("Carbon on", systemImage: "atom", tint: .green)
             chip(
                 "This Mac: \(storageMode.label)",
@@ -151,33 +170,66 @@ struct CarbonViewerView: View {
             if storageMode == .optimize {
                 chip("Budget \(diskCapGiB) GB", systemImage: "gauge.with.dots.needle.33percent", tint: .secondary)
             }
+            if let snapshot, !snapshot.projects.isEmpty {
+                chip(
+                    "\(snapshot.totalShards) shard(s)", systemImage: "square.stack.3d.up",
+                    tint: .green)
+                chip(
+                    Self.byteLabel(snapshot.totalBytes), systemImage: "internaldrive",
+                    tint: .secondary)
+            }
             chip(
                 "\(copyHolders.count) other holder(s)",
                 systemImage: "externaldrive.connected.to.line.below",
                 tint: copyHolders.isEmpty ? .orange : .green)
-            Spacer()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// One capsule. `lineLimit(1)` + `fixedSize` keep the label on a single line at its natural
+    /// width — a chip that has to wrap or truncate to fit belongs on the next row instead.
     private func chip(_ text: String, systemImage: String, tint: Color) -> some View {
         Label(text, systemImage: systemImage)
             .font(.caption)
+            .lineLimit(1)
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(tint.opacity(0.12), in: Capsule())
+            .fixedSize()
     }
 
     // MARK: Banners
 
-    private var activeBanner: some View {
-        banner(
-            symbol: "atom",
-            tint: .green,
-            title: "Carbon is active",
-            message: "Every enrolled project's uncommitted work is captured continuously and "
-                + "replicated to the mesh members below. Per-project protection status and the "
-                + "snapshot restore browser land in a later update.")
+    /// Three honest states: still reading the store, reading it and finding nothing, or an
+    /// active producer with a shard count to show for itself.
+    @ViewBuilder
+    private var statusBanner: some View {
+        if let snapshot {
+            if snapshot.projects.isEmpty {
+                banner(
+                    symbol: "exclamationmark.triangle",
+                    tint: .orange,
+                    title: "No Carbon Copies yet",
+                    message: "Carbon is running, but nothing has been sharded on this Mac yet. "
+                        + "Copies appear once a session in an enrolled project does work worth "
+                        + "capturing.")
+            } else {
+                banner(
+                    symbol: "atom",
+                    tint: .green,
+                    title: "Carbon is active",
+                    message: "\(snapshot.totalShards) shard(s) across "
+                        + "\(snapshot.projects.count) project(s), "
+                        + "\(Self.byteLabel(snapshot.totalBytes)) on disk. Uncommitted work in "
+                        + "every enrolled project is captured continuously and replicated to the "
+                        + "mesh members below.")
+            }
+        } else {
+            banner(
+                symbol: "clock", tint: .secondary, title: "Reading the Carbon store…",
+                message: "Counting the shards and manifests held on this Mac.")
+        }
     }
 
     private func banner(symbol: String, tint: Color, title: String, message: String) -> some View {
@@ -195,6 +247,33 @@ struct CarbonViewerView: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: Blocked projects (§17.6 — an inability, surfaced, never silent)
+
+    private func blockedSection(
+        _ blocked: [CarbonStoreSnapshot.BlockedProject]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Not protected").font(.headline)
+            ForEach(blocked) { project in
+                HStack(spacing: 8) {
+                    Circle().fill(Color.orange).frame(width: 7, height: 7)
+                    Label {
+                        Text(projectLabel(project.uuid))
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle")
+                    }
+                    Spacer()
+                    Text(project.reason)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                Divider()
+            }
+            Text("Carbon can't shard these repos' shape — it isn't a setting you can turn on.")
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
     }
 
     // MARK: This device
@@ -216,12 +295,65 @@ struct CarbonViewerView: View {
                     .background(Color.blue.opacity(0.12), in: Capsule())
             }
             .font(.callout)
-            emptyStateRow(
-                "No Carbon Copies stored on this Mac yet.",
-                detail: storageMode == .all
-                    ? "In All Copies mode this Mac will hold a full set for the mesh."
-                    : "In Optimized mode this Mac will hold its assigned share, up to \(diskCapGiB) GB.")
+            if let snapshot {
+                if snapshot.projects.isEmpty {
+                    emptyStateRow(
+                        "No Carbon Copies stored on this Mac yet.",
+                        detail: storageMode == .all
+                            ? "In All Copies mode this Mac will hold a full set for the mesh."
+                            : "In Optimized mode this Mac will hold its assigned share, up to "
+                                + "\(diskCapGiB) GB.")
+                } else {
+                    ForEach(snapshot.projects) { project in
+                        projectRow(project)
+                        Divider()
+                    }
+                }
+            } else {
+                emptyStateRow("Reading…", detail: "Counting blobs in the local Carbon store.")
+            }
         }
+    }
+
+    private func projectRow(
+        _ project: CarbonStoreSnapshot.ProjectHoldings
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(systemName: "folder")
+                Text(projectLabel(project.uuid)).fontWeight(.semibold)
+                if project.keyMissing {
+                    Text("key missing")
+                        .font(.caption2)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+                Text(Self.byteLabel(project.usage.bytes))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            Text(usageLine(project.usage))
+                .font(.caption2).foregroundStyle(.secondary)
+                .padding(.leading, 22)
+            ForEach(Self.streamSummaries(project.heads)) { stream in
+                Text(
+                    "\(stream.label) — \(stream.chains) chain(s), newest snapshot "
+                        + "#\(stream.newestSeq)")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .padding(.leading, 22)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func usageLine(_ usage: CarbonStoreUsage) -> String {
+        var parts = ["\(usage.shardCount) shard(s)", "\(usage.manifestCount) manifest(s)"]
+        if usage.quarantinedCount > 0 {
+            parts.append("\(usage.quarantinedCount) quarantined")
+        }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: Elsewhere
@@ -244,7 +376,8 @@ struct CarbonViewerView: View {
     }
 
     private func holderRow(_ peer: PeerClient.PeerPresence) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let holdings = snapshot?.peers.first { $0.deviceID == peer.deviceID }
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(peer.connected ? Color.green : Color.secondary.opacity(0.4))
@@ -259,13 +392,71 @@ struct CarbonViewerView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             .font(.callout)
-            Text("No Copies reported yet.")
-                .font(.caption2).foregroundStyle(.secondary)
+            Text(holderDetail(holdings))
+                .font(.caption2)
+                // Orange only for a lag we can actually attest to; an unheard-from peer stays
+                // neutral, matching the "no Copies reported yet" wording.
+                .foregroundStyle(
+                    (holdings?.reported == true && (holdings?.behind ?? 0) > 0)
+                        ? .orange : .secondary)
                 .padding(.leading, 15)
         }
     }
 
+    /// Gossip is *state*, so a peer we've heard nothing from is an honest unknown, not a claim
+    /// that it holds zero — say which one it is rather than collapsing both to "no Copies".
+    private func holderDetail(
+        _ holdings: CarbonStoreSnapshot.PeerHoldings?
+    ) -> String {
+        guard let holdings, holdings.reported else { return "No Copies reported yet." }
+        if holdings.behind == 0 {
+            return "Holds all \(holdings.caughtUp) of this Mac's chain(s)."
+        }
+        return "Caught up on \(holdings.caughtUp) of "
+            + "\(holdings.caughtUp + holdings.behind) chain(s) — \(holdings.behind) behind."
+    }
+
     // MARK: Helpers
+
+    /// A project's display name, falling back to a short UUID for one this Mac only mirrors
+    /// (held for the mesh, not open here) or has since removed.
+    private func projectLabel(_ uuid: UUID) -> String {
+        store.carbonProjectName(for: uuid) ?? "Project \(uuid.uuidString.prefix(8))"
+    }
+
+    private static func byteLabel(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
+    /// Heads collapsed to one row per stream kind: a busy project has a head per session per
+    /// stream, which is a wall of rows at the wrong altitude for a "what am I protecting?" view.
+    private static func streamSummaries(_ heads: [CarbonHead]) -> [StreamSummary] {
+        Dictionary(grouping: heads, by: \.key.stream)
+            .map { kind, group in
+                StreamSummary(
+                    kind: kind, chains: group.count,
+                    newestSeq: group.map(\.snapshotSeq).max() ?? 0)
+            }
+            .sorted { $0.kind.rawValue < $1.kind.rawValue }
+    }
+
+    private struct StreamSummary: Identifiable {
+        let kind: CarbonStreamKind
+        let chains: Int
+        let newestSeq: UInt64
+
+        var id: String { kind.rawValue }
+
+        /// The user-facing name for a stream kind (spec §3), not the frozen wire string.
+        var label: String {
+            switch kind {
+            case .worktreeSnapshot: "Uncommitted work"
+            case .history: "Git history"
+            case .nativeTranscript: "Agent transcripts"
+            case .lock: "Lock ledger"
+            }
+        }
+    }
 
     private func emptyStateRow(_ title: String, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {

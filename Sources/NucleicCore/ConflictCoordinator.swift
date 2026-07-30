@@ -91,9 +91,18 @@ public actor ConflictCoordinator {
         await arbiter?.observeCommand(sessionID: sessionID, call: call)
     }
 
-    /// Forward a nash agent-shell event to the arbiter. Best-effort, as above.
+    /// Forward one nash batch — every event of a `/shell-event` post, in order — to the arbiter.
+    /// Best-effort, as above.
+    public func observeShellEvents(
+        sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall]
+    ) async {
+        guard !calls.isEmpty else { return }
+        await arbiter?.observeShellEvents(sessionID: sessionID, calls: calls)
+    }
+
+    /// Forward a single nash agent-shell event to the arbiter. Best-effort, as above.
     public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
-        await arbiter?.observeShellEvent(sessionID: sessionID, call: call)
+        await arbiter?.observeShellEvents(sessionID: sessionID, calls: [call])
     }
 
     /// Try to claim a host-run slot before a `host_exec` command runs (HOST_EXEC §concurrency).
