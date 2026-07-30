@@ -102,8 +102,12 @@ struct NewChatComposer: View {
                 guard !Task.isCancelled else { return }
                 await purposeService?.draftChanged(draft)
             }
+            .onChange(of: orchestraSelected) { _, selected in
+                if selected { intelligenceLevel = .max }
+            }
             .onAppear {
                 if initialEphemeral { ephemeralMode = true }
+                if orchestraSelected { intelligenceLevel = .max }
                 if purposeService == nil {
                     purposeService = PromptPurposeService(intelligence: store.intelligence)
                 }
@@ -503,13 +507,13 @@ struct NewChatComposer: View {
             && ModelCatalog.isOrchestra(effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort)
     }
 
-    /// Bridge the slider constellations to the existing Orchestra effort sentinel. The constellation tier
-    /// carries its relative Intelligence budget; the persisted effort remains backward-compatible.
+    /// Bridge the Max constellation to the existing Orchestra effort sentinel. Orchestra always
+    /// carries Max Intelligence; the persisted effort remains backward-compatible.
     private var orchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
         Binding(
             get: {
                 guard orchestraSelected else { return nil }
-                return intelligenceLevel == .max ? .ultra : .orchestra
+                return .orchestra
             },
             set: { tier in
                 if let tier {
@@ -593,8 +597,8 @@ struct NewChatComposer: View {
 
     /// Whether the user has manually pinned a model/effort for this chat (via the resolved
     /// chip's menu, or a leftover override from manual mode) — which suspends routing for
-    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Band and
-    /// Orchestra live on the slider constellations and keep routed mode active.
+    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Orchestra
+    /// lives on the slider's Max constellation and keeps routed mode active.
     private var manualOverrideActive: Bool {
         modelOverride != nil
             || (effortOverride != nil && !ModelCatalog.isOrchestra(effortOverride))

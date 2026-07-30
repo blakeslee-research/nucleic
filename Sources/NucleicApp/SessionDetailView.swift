@@ -88,13 +88,11 @@ struct SessionDetailView: View {
     /// provider has an active incident (see `showsStatusIndicator`).
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
     /// Intelligence routing: on by default; the Settings toggle restores the manual
-    /// Model + Effort menus. Routing is a CHAT-CREATION decision only — a chat that
-    /// *started* routed (`session.routedPurpose != nil`) shows the routed chip, but its
-    /// model/effort never change mid-chat: switching models or efforts on a running chat
-    /// invalidates the provider's prompt cache, so every subsequent turn re-pays the full
-    /// context at uncached rates — the opposite of what routing exists to do. Only a
-    /// deliberate manual pick from the chip's menu changes a running chat.
+    /// Model + Effort menus. A routed chat keeps its recorded purpose, while this local
+    /// level mirrors the in-session slider and re-resolves the next turn on release.
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
+    @State private var sliderIntelligenceLevel = IntelligenceLevel.fallback
+    @State private var sliderOrchestraSelected = false
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -253,6 +251,12 @@ struct SessionDetailView: View {
             orchestraGlowSession = id
             orchestraTurnStarted = false
             orchestraTurnElapsed = false
+            sliderIntelligenceLevel = recordedIntelligenceLevel
+            sliderOrchestraSelected = isOrchestra
+        }
+        .onChange(of: isOrchestra) { _, selected in
+            sliderOrchestraSelected = selected
+            if selected { sliderIntelligenceLevel = .max }
         }
         // Retire that glow once a turn has run start-to-finish under orchestra: arm on an orchestra
         // turn beginning, extinguish when it ends. Guarded to the open chat so a trailing status
@@ -397,10 +401,8 @@ struct SessionDetailView: View {
 
     private var modelMenu: some View {
         Menu {
-            // Deliberately NO "route this chat now" item: routing decisions are made once,
-            // at creation — re-routing a running chat would switch its model and invalidate
-            // the provider's prompt cache (see `intelligenceSliderEnabled`). A chat that
-            // left routed mode (or never started in it) stays manual for its lifetime.
+            // A chat that leaves routed mode uses this same-backend picker. The Intelligence
+            // slider remains available only while routing provenance is present.
             // A session's backend is fixed at creation, so only offer same-backend models.
             ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button { Task { await store.setOpenSessionModel(sku) } } label: {
@@ -460,24 +462,18 @@ struct SessionDetailView: View {
                     choiceLabel(ModelCatalog.effortDisplayName(level),
                                 isSelected: level == effectiveEffort, isDefault: level == defaultEffort)
                 }
-                // Orchestra is a one-way latch: once it's on for a chat it can't be turned off, so
-                // the ordinary levels are disabled (the host ignores the switch anyway — see
-                // `SessionController.setEffort`). Keeps the menu honest rather than a silent no-op.
-                .disabled(isOrchestra)
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
-            // canonical efforts (xhigh + standing consent to fan out to parallel subagents). It's
-            // fixed at creation (its supervisor model is chosen when the chat is born), so it can't
-            // be switched on mid-chat: the row is disabled unless the chat is already in Orchestra,
-            // where it shows the locked-on state. Also gated to Control projects (with the reason).
+            // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
+            // Switching it affects the next turn and remains gated to Control projects.
             Divider()
             Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
                 orchestraMenuItem(available: isControlProject)
             }
-            .disabled(!isControlProject || !isOrchestra)
+            .disabled(!isControlProject)
             .help(!isControlProject
                 ? ModelCatalog.orchestraRequiresControlHelp
-                : (isOrchestra ? ModelCatalog.orchestraLockedHelp : ModelCatalog.orchestraStartOnlyHelp))
+                : ModelCatalog.orchestraBlurb)
         } label: {
             Group {
                 if isOrchestra {
@@ -525,22 +521,105 @@ struct SessionDetailView: View {
         return !ModelCatalog.autoReasoningBackends.contains(backend)
     }
 
-    /// Whether this chat shows the routed chip: the feature is on, the chat *started*
-    /// routed (the recorded provenance doubles as the per-chat flag), the backend is
-    /// routable, the chat is local (the note doesn't ride the wire), and the Orchestra
-    /// latch isn't on. Display + manual-escape only — the routed pick itself is fixed at
-    /// creation and is never recomputed mid-chat (prompt-cache invalidation; see
-    /// `intelligenceSliderEnabled`).
+    /// The Intelligence slider replaces the classic model/reasoning pair in every in-session
+    /// composer whose backend has a real routing matrix. Existing pre-routing chats begin at
+    /// the user's default level and acquire provenance on their first adjustment.
     private var intelligenceRoutingActive: Bool {
-        intelligenceSliderEnabled && backendSupportsRouting && !isOrchestra
-            && store.openHostID == nil && session?.routedPurpose != nil
+        intelligenceSliderEnabled && backendSupportsRouting
+    }
+
+    private var recordedIntelligenceLevel: IntelligenceLevel {
+        if isOrchestra { return .max }
+        guard let raw = session?.routedLevel,
+              let level = IntelligenceLevel(rawValue: raw)
+        else { return ModelCatalog.storedDefaultIntelligenceLevel }
+        return level
+    }
+
+    private var routedPurpose: PromptPurpose {
+        session?.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+    }
+
+    private var degradedRoutingProviders: Set<BackendID> {
+        var degraded = Set<BackendID>()
+        for feed in store.statusFeeds where feed.hasActiveIncident {
+            switch feed.provider {
+            case .claude: degraded.insert(.claudeCode)
+            case .openai: degraded.insert(.codex)
+            case .xai: degraded.insert(.grok)
+            }
+        }
+        return degraded
+    }
+
+    private func routedResolution(
+        for level: IntelligenceLevel
+    ) -> IntelligenceRouter.Resolution? {
+        guard let backend = session?.backend else { return nil }
+        return IntelligenceRouter.route(
+            purpose: routedPurpose,
+            level: level,
+            connected: store.connectedProviders,
+            backendLock: backend,
+            degraded: degradedRoutingProviders,
+            limits: store.intelligenceRoutingLimits,
+            codexPro: store.isCodexPro,
+            fallback: (
+                effectiveModel,
+                OrchestrationMode.resolvedEffort(effectiveEffort)
+                    ?? ModelCatalog.fallbackEffort))
+    }
+
+    private var sessionIntelligenceLevelBinding: Binding<IntelligenceLevel> {
+        Binding(
+            get: { sliderIntelligenceLevel },
+            set: { next in
+                sliderIntelligenceLevel = next
+                Task { await applySessionIntelligenceLevel(next) }
+            })
+    }
+
+    private var sessionOrchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
+        Binding(
+            get: { sliderOrchestraSelected ? .orchestra : nil },
+            set: { tier in
+                sliderOrchestraSelected = tier != nil
+                guard tier != nil else { return }
+                sliderIntelligenceLevel = .max
+                Task { await activateSessionOrchestra() }
+            })
+    }
+
+    private func applySessionIntelligenceLevel(_ level: IntelligenceLevel) async {
+        guard let resolution = routedResolution(for: level) else { return }
+        guard resolution.isAvailable else {
+            store.lastError = resolution.reason
+            sliderIntelligenceLevel = recordedIntelligenceLevel
+            sliderOrchestraSelected = isOrchestra
+            return
+        }
+        await store.setOpenSessionModel(resolution.model)
+        await store.setOpenSessionEffort(resolution.effort)
+        await store.setOpenSessionRoutingNote(RoutingNote(resolution))
+    }
+
+    private func activateSessionOrchestra() async {
+        guard isControlProject,
+              let resolution = routedResolution(for: .max)
+        else { return }
+        // Max supplies the supervisor; the resisted overrun adds managed subagents to it.
+        // Keep the session's backend lane fixed, just as every other in-session level does.
+        await store.setOpenSessionModel(resolution.model)
+        await store.setOpenSessionEffort(ModelCatalog.orchestraEffort)
+        await store.setOpenSessionRoutingNote(RoutingNote(
+            purpose: routedPurpose,
+            level: .max,
+            reason: "\(routedPurpose.displayName) · Orchestra — Max with managed subagents"))
     }
 
     /// Whether the chat's own lane is inside a reached quota window right now — the
-    /// provider as a whole, or this model's family. Used only to HOLD a send (with the
-    /// draft restored) until the window resets or the user deliberately overrides; it
-    /// never re-routes: the chat's model/effort are fixed at creation (prompt-cache
-    /// invalidation — see `intelligenceSliderEnabled`).
+    /// provider as a whole, or this model's family. Used to hold a send until the user
+    /// changes the Intelligence level or the window resets.
     private var sessionQuotaBlocked: Bool {
         let limits = store.intelligenceRoutingLimits
         let lane = session?.backend == .codexExec ? BackendID.codex : session?.backend
@@ -548,20 +627,16 @@ struct SessionDetailView: View {
         return limits.contains(model: effectiveModel)
     }
 
-    /// Compact manual escape hatch shown for a routed chat (stable icon footprint — a
-    /// changing model label used to resize this menu and shove its row around). What this
-    /// chat runs, and why, live in the tooltip. A manual pick clears the routing note,
-    /// which swaps this row back to the classic menus for the rest of the chat's life —
-    /// routing decisions themselves are made only at creation.
+    /// Compact manual escape hatch beside the in-session slider. A manual pick clears the
+    /// routing note and pins that model; moving the bar later resumes level routing.
     private var routedChip: some View {
         // Precomputed: composing these inline in `.help` blows the type-checker budget.
-        let routed = "Routed to \(ModelCatalog.displayName(effectiveModel)) · "
-            + "\(ModelCatalog.effortDisplayName(effectiveEffort)) when this chat started. "
+        let routed = "Next turn: \(ModelCatalog.displayName(effectiveModel)) · "
+            + "\(ModelCatalog.effortDisplayName(effectiveEffort)). "
         let reason = session?.routedReason.map { "\($0). " } ?? ""
         let helpText = routed + reason
-            + "The model and effort stay fixed for the whole chat (switching mid-chat would "
-            + "invalidate the provider's prompt cache) — pick a model here only if you "
-            + "deliberately want to change that."
+            + "Moving the Intelligence bar re-resolves the next turn. Pick a model here "
+            + "to pin it manually; moving the bar later resumes routing."
         return Menu {
             ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button {
@@ -583,6 +658,7 @@ struct SessionDetailView: View {
         .menuIndicator(.hidden)
         .controlSize(.small)
         .fixedSize()
+        .disabled(sliderOrchestraSelected)
         .accessibilityLabel("Override routed model")
         .help(helpText)
     }
@@ -1439,19 +1515,17 @@ struct SessionDetailView: View {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
-    /// An existing routed chat never changes model or backend (creation-time routing —
-    /// see `intelligenceSliderEnabled`), so when its lane sits inside a reached quota
-    /// window the only honest option is to disable send until the window resets (or the
-    /// user deliberately overrides via the routing menu).
+    /// Hold a routed send when its current lane is quota-blocked. Orchestra owns its model
+    /// choice and remains sendable, matching the new-chat composer.
     private var routedRouteAvailable: Bool {
-        !intelligenceRoutingActive || !sessionQuotaBlocked
+        !intelligenceRoutingActive || isOrchestra || !sessionQuotaBlocked
     }
 
     /// The send button's tooltip while quota-held (mirrors the send guard's message).
     private var quotaHoldNote: String {
         "\(ModelCatalog.displayName(effectiveModel))'s provider has reached its usage "
-            + "limit — send again after the window resets, or pick another model from "
-            + "this chat's routing menu."
+            + "limit — send again after the window resets, or move the Intelligence bar "
+            + "to another level."
     }
 
     /// Whether there is content and a usable routed destination.
@@ -1594,10 +1668,12 @@ struct SessionDetailView: View {
                 }
                 Spacer()
                 if intelligenceRoutingActive {
-                    // No slider in-session: the level (and the routed pick) are fixed at
-                    // creation — see the cache-invalidation note on
-                    // `intelligenceSliderEnabled`. The chip shows what this chat runs and
-                    // why; its menu is the deliberate manual escape hatch.
+                    IntelligenceSlider(
+                        level: sessionIntelligenceLevelBinding,
+                        orchestraTier: sessionOrchestraTierBinding,
+                        enabled: !isArchived,
+                        orchestraAvailable: isControlProject,
+                        animationsSettled: !transcriptSettling)
                     routedChip
                 } else {
                     modelMenu
@@ -1768,9 +1844,8 @@ struct SessionDetailView: View {
     }
 
     private func send() {
-        // Quota hold: a routed chat never changes model mid-chat (prompt-cache — see
-        // `intelligenceSliderEnabled`), so a reached window on its lane refuses the send
-        // outright, draft untouched, instead of launching a turn the backend will reject.
+        // Quota hold: refuse the send with its draft untouched until the user moves the
+        // Intelligence bar to an available lane or the current window resets.
         guard routedRouteAvailable else {
             store.lastError = quotaHoldNote
             return
@@ -1794,10 +1869,8 @@ struct SessionDetailView: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
-            // Deliberately NO re-routing here: a routed chat keeps its creation-time
-            // model/effort for every turn (mid-chat switches invalidate the provider's
-            // prompt cache — see `intelligenceSliderEnabled`). The quota hold at the top
-            // of `send()` already refused a limited lane before the draft was cleared.
+            // The slider resolves on release, not on send. The quota hold at the top of
+            // `send()` already refused a limited lane before the draft was cleared.
             await store.sendToOpenSession(text, attachments: pending)
         }
     }

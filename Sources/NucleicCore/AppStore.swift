@@ -7005,9 +7005,9 @@ public final class AppStore: ConflictArbiter {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
         // model rather than the composer's pick (its workers run the worker model — see
-        // `spawnOrchestraSubagent`). Both are fixed here, at creation, which is why Orchestra is a
-        // start-of-chat-only mode: the supervisor model can't be applied to a chat already under
-        // way on a different model. Gated to Control projects, where Orchestra actually runs
+        // `spawnOrchestraSubagent`). This is the creation-time default; when Orchestra is enabled
+        // later from the in-session slider, that chat's current Max-routed model becomes the
+        // supervisor instead. Gated to Control projects, where Orchestra actually runs
         // (`orchestraActive`); the supervisor default falls back to the ordinary model if unset.
         let resolvedModel: String?
         if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {

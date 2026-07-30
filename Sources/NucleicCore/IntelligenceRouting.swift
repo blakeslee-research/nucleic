@@ -57,12 +57,9 @@ public enum EffortLadder {
     }
 }
 
-/// Intelligence-routing provenance carried onto a `Session` at creation — pure
-/// transparency for the "why this model" UI. Routing is a creation-time decision: the
-/// routed model/effort never change mid-chat (a mid-chat switch invalidates the
-/// provider's prompt cache and re-pays the whole context at uncached rates), so this
-/// note is only ever *cleared* afterwards (`SessionController.setRoutingNote(nil)`,
-/// when the user deliberately overrides), never rewritten.
+/// Intelligence-routing provenance carried on a `Session` — pure transparency for the
+/// "why this model" UI. It is created with a routed chat and rewritten when the in-session
+/// Intelligence slider changes level; a deliberate manual model pick clears it.
 public struct RoutingNote: Sendable, Equatable {
     public var purpose: PromptPurpose
     public var level: IntelligenceLevel

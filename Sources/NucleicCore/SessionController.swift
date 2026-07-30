@@ -1577,20 +1577,14 @@ public actor SessionController {
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     ///
-    /// Orchestra is fixed at creation: it can't be flipped on *or* off mid-chat. Its supervisor
-    /// model is chosen when the chat is born (see `AppStore.createSession`), so a running chat can
-    /// neither adopt Orchestra late (the supervisor model can't be applied retroactively) nor drop
-    /// it (the standing fan-out consent can't be silently dropped). So a request that would change
-    /// the session's orchestra-ness is ignored; switching between ordinary levels is unaffected:
-    ///   • turning *off* — blocked only when Orchestra is actually active (an orchestra effort on a
-    ///     Control project, `orchestraActive`); a demoted off-control session can still leave it.
-    ///   • turning *on* — always blocked once the chat exists (only the composer selects Orchestra).
-    /// Enforced here — the one chokepoint both the local UI and the remote funnel through — so
-    /// neither surface can bypass it.
+    /// Orchestra can be switched for the next turn, but only on a Nucleic Control project.
+    /// The current model becomes its supervisor, which is what makes the slider's resisted
+    /// overrun read as "this Max agent, plus managed subagents." Leaving Orchestra simply
+    /// restores an ordinary effort. Enforced here so local and remote surfaces share the gate.
     public func setEffort(_ effort: String?) async {
-        let turningOff = orchestraActive && !OrchestrationMode.isOrchestra(effort)
-        let turningOn = OrchestrationMode.isOrchestra(effort) && !OrchestrationMode.isOrchestra(session.effort)
-        guard !turningOff, !turningOn else { return }
+        if OrchestrationMode.isOrchestra(effort), project?.isNucleicControlled != true {
+            return
+        }
         session.effort = effort
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
