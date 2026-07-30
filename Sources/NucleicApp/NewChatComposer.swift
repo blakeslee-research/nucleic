@@ -347,15 +347,12 @@ struct NewChatComposer: View {
                 }
                 Spacer()
                 if intelligenceRoutingActive {
-                    // The track and Orchestra button read as one compound control.
-                    HStack(spacing: 0) {
-                        IntelligenceSlider(
-                            level: $intelligenceLevel,
-                            enabled: !orchestraSelected && routedRouteAvailable,
-                            orchestraActive: orchestraSelected,
-                            animationsSettled: layoutAnimationsEnabled)
-                        orchestraToggle
-                    }
+                    IntelligenceSlider(
+                        level: $intelligenceLevel,
+                        orchestraTier: orchestraTierBinding,
+                        enabled: routedRouteAvailable,
+                        orchestraAvailable: isControlProject,
+                        animationsSettled: layoutAnimationsEnabled)
                     resolvedChip
                 } else {
                     modelMenu
@@ -506,6 +503,24 @@ struct NewChatComposer: View {
             && ModelCatalog.isOrchestra(effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort)
     }
 
+    /// Bridge the slider branch to the existing Orchestra effort sentinel. The branch tier
+    /// carries its relative Intelligence budget; the persisted effort remains backward-compatible.
+    private var orchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
+        Binding(
+            get: {
+                guard orchestraSelected else { return nil }
+                return intelligenceLevel == .max ? .ultra : .orchestra
+            },
+            set: { tier in
+                if let tier {
+                    intelligenceLevel = tier.level
+                    effortOverride = ModelCatalog.orchestraEffort
+                } else if orchestraSelected {
+                    effortOverride = nil
+                }
+            })
+    }
+
     /// Whether the selected project is under Nucleic Control — the gate for Orchestra and the
     /// cue for the composer's lavender accent. Resolved from the summary so a Control project
     /// on a peer Mac themes and gates identically to a local one (its owner applies the same
@@ -578,8 +593,8 @@ struct NewChatComposer: View {
 
     /// Whether the user has manually pinned a model/effort for this chat (via the resolved
     /// chip's menu, or a leftover override from manual mode) — which suspends routing for
-    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Orchestra is
-    /// its own affordance beside the slider, and the slider merely disables under it.
+    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Band and
+    /// Orchestra live on the slider branch and keep routed mode active.
     private var manualOverrideActive: Bool {
         modelOverride != nil
             || (effortOverride != nil && !ModelCatalog.isOrchestra(effortOverride))
@@ -659,36 +674,6 @@ struct NewChatComposer: View {
                 + (verdict.map { "Classified: \($0.purpose.displayName.lowercased()) (\($0.reason))." }
                     ?? "Type a prompt and it re-routes to match. ")
                 + "Click to override the model for this chat.")
-    }
-
-    /// Orchestra's own affordance beside the slider (it is not a slider stop): Control-gated,
-    /// glows gold while armed, and sets the same `effortOverride` sentinel the effort menu
-    /// used to — so `createSession`'s supervisor-model resolution is untouched.
-    private var orchestraToggle: some View {
-        let available = isControlProject
-        return Button {
-            effortOverride = orchestraSelected ? nil : ModelCatalog.orchestraEffort
-        } label: {
-            Image(systemName: OrchestraStyle.symbol)
-                .frame(width: 16, height: 16)
-                .foregroundStyle(orchestraSelected ? AppTheme.orchestra : Color.secondary)
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .disabled(!available)
-        .help(available
-            ? (orchestraSelected
-                ? "Orchestra is on for this chat — click to turn it off and let the Intelligence slider route the model."
-                : ModelCatalog.orchestraBlurb)
-            : ModelCatalog.orchestraRequiresControlHelp)
-        // macOS suppresses .help on disabled controls; carry the requirement note anyway.
-        .overlay {
-            if !available {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .help(ModelCatalog.orchestraRequiresControlHelp)
-            }
-        }
     }
 
     /// The concrete (model, effort) the chat starts with, plus the routing note when the
