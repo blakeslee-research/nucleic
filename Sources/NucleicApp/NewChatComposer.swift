@@ -503,7 +503,7 @@ struct NewChatComposer: View {
             && ModelCatalog.isOrchestra(effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort)
     }
 
-    /// Bridge the slider branch to the existing Orchestra effort sentinel. The branch tier
+    /// Bridge the slider constellations to the existing Orchestra effort sentinel. The constellation tier
     /// carries its relative Intelligence budget; the persisted effort remains backward-compatible.
     private var orchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
         Binding(
@@ -594,7 +594,7 @@ struct NewChatComposer: View {
     /// Whether the user has manually pinned a model/effort for this chat (via the resolved
     /// chip's menu, or a leftover override from manual mode) — which suspends routing for
     /// this chat only. An orchestra `effortOverride` is NOT a manual override: Band and
-    /// Orchestra live on the slider branch and keep routed mode active.
+    /// Orchestra live on the slider constellations and keep routed mode active.
     private var manualOverrideActive: Bool {
         modelOverride != nil
             || (effortOverride != nil && !ModelCatalog.isOrchestra(effortOverride))
