@@ -70,11 +70,196 @@ struct OrchestrationModeTests {
         #expect(consent.contains("nucleic_subagent"))
         #expect(consent.contains("nucleic_supervise"))
         #expect(consent.contains("nucleic_reply_to_worker"))
-        // The supervisor escalates genuinely user-facing decisions to the human directly.
-        #expect(consent.contains("askuserquestion"))
+        // The supervisor escalates genuinely user-facing decisions to the human directly — through
+        // Nucleic's own question tool, which exists on every provider (Claude's built-in
+        // AskUserQuestion does not, so naming that one would strand a Codex/Grok supervisor).
+        #expect(consent.contains("nucleic_ask_user"))
         // Orchestra routes fan-out through Nucleic's managed workers, not the provider's native
         // Task/Agent spawn — the consent must steer the model off those blocked tools.
         #expect(consent.contains("do not use native task/agent"))
+    }
+
+    /// The upgraded loop: take the user's request, clarify intent before committing, submit a batched
+    /// delegation plan as a structured tool call, then act on batches as they land and re-plan.
+    @Test func consentDirectsPlanFirstDelegationLoop() {
+        let consent = OrchestrationMode.consentPrompt.lowercased()
+        // Plan submission is the primary dispatch path, and it is a real tool call, not prose.
+        #expect(consent.contains("nucleic_delegate_plan"))
+        #expect(consent.contains("plan"))
+        // Clarify *before* planning — the ordering is the point, not merely that asking is allowed.
+        #expect(consent.contains("before you commit to a plan"))
+        // Batches: groups whose results are consumed early, so the supervisor keeps working while the
+        // rest of the fan-out runs.
+        #expect(consent.contains("batch"))
+        #expect(consent.contains("keep running"))
+        // And the loop closes: supervise → act → plan → delegate, until nothing remains.
+        #expect(consent.contains("re-plan"))
+        #expect(consent.contains("no workers remain running"))
+    }
+
+    // MARK: - Plan parsing (the orchestrator's structured output)
+
+    /// The plan tool's input schema is the structured-output contract, so parsing must be forgiving
+    /// about presentation and strict only about what a worker actually needs: an unnamed batch is
+    /// numbered rather than dropped, a task with no label gets a generic one, and a task with no
+    /// prompt is dropped (a worker can't be given nothing to do).
+    @Test func planParsingIsTolerantButDropsPromptlessTasks() {
+        let call = MCPApprovalServer.parsePlanCall(
+            .object([
+                "plan": .string("first look, then build"),
+                "batches": .array([
+                    .object([
+                        "purpose": .string("research"),
+                        "tasks": .array([
+                            .object(["task": .string("read A"), "prompt": .string("read file A")]),
+                            .object(["prompt": .string("read file B")]),  // no label
+                            .object(["task": .string("ghost")]),  // no prompt — dropped
+                        ]),
+                    ]),
+                    .object([  // no tasks at all — dropped entirely
+                        "name": .string("empty"), "tasks": .array([]),
+                    ]),
+                    .object([
+                        "name": .string("  implement  "),
+                        "tasks": .array([
+                            .object(["task": .string("build"), "prompt": .string("write the code")])
+                        ]),
+                    ]),
+                ]),
+            ]))
+
+        #expect(call.plan == "first look, then build")
+        #expect(call.batches.count == 2)
+        // Unnamed batch is numbered by its position in the submitted plan.
+        #expect(call.batches[0].name == "batch-1")
+        #expect(call.batches[0].purpose == "research")
+        #expect(call.batches[0].tasks.count == 2)
+        #expect(call.batches[0].tasks[1].task == "Delegated task")
+        // Names are trimmed, so the supervisor's later `nucleic_supervise {batch:"implement"}` matches.
+        #expect(call.batches[1].name == "implement")
+        #expect(call.batches[1].tasks.first?.prompt == "write the code")
+    }
+
+    /// A plan with nothing delegable yields no batches, which the app reports as a denial rather than
+    /// letting the supervisor wait on workers that were never created.
+    @Test func planParsingYieldsNoBatchesForAnEmptyPlan() {
+        #expect(MCPApprovalServer.parsePlanCall(.object([:])).batches.isEmpty)
+        #expect(
+            MCPApprovalServer.parsePlanCall(
+                .object(["plan": .string("hmm"), "batches": .array([])])
+            ).batches.isEmpty)
+        // Whitespace-only prompts are not work.
+        #expect(
+            MCPApprovalServer.parsePlanCall(
+                .object([
+                    "batches": .array([
+                        .object([
+                            "name": .string("b"),
+                            "tasks": .array([.object(["prompt": .string("   ")])]),
+                        ])
+                    ])
+                ])
+            ).batches.isEmpty)
+    }
+
+    /// The dispatch ack tells the supervisor exactly what exists per batch — worker ids to track, and
+    /// which tasks were rejected, so a partially-dispatched plan isn't silently short.
+    @Test func planResultWireJSONReportsWorkersAndRejections() {
+        let result = OrchestraPlanResult.dispatched(batches: [
+            OrchestraDispatchedBatch(
+                name: "explore",
+                workers: [OrchestraDispatchedWorker(workerID: SessionID(rawValue: "w1"), task: "read")],
+                rejected: [OrchestraRejectedTask(task: "bad", message: "prompt required")])
+        ])
+        let json = result.wireJSON()
+        #expect(json.contains(#""total_spawned":1"#))
+        #expect(json.contains(#""batch":"explore""#))
+        #expect(json.contains(#""worker_id":"w1""#))
+        #expect(json.contains(#""message":"prompt required""#))
+
+        #expect(
+            OrchestraPlanResult.denied(message: "nope").wireJSON()
+                == #"{"denied":true,"message":"nope"}"#)
+    }
+
+    // MARK: - Cross-provider ask-user answers
+
+    /// The user's picks come back inside the approval decision's `updatedInput` (the same channel the
+    /// Claude CLI expects), keyed by exact question text: a string for single-select, an array for
+    /// multi-select. Unanswered questions are omitted rather than reported as empty picks.
+    @Test func askUserAnswersReadsSingleAndMultiSelectPicks() {
+        let questions = AskUserQuestion.questions(
+            from: .object([
+                "questions": .array([
+                    .object([
+                        "question": .string("Which backend?"),
+                        "options": .array([
+                            .object(["label": .string("Claude")]),
+                            .object(["label": .string("Codex")]),
+                        ]),
+                    ]),
+                    .object([
+                        "question": .string("Which features?"),
+                        "multiSelect": .bool(true),
+                        "options": .array([
+                            .object(["label": .string("Batches")]),
+                            .object(["label": .string("Plans")]),
+                        ]),
+                    ]),
+                    .object([
+                        "question": .string("Skipped?"),
+                        "options": .array([.object(["label": .string("A")])]),
+                    ]),
+                ])
+            ]))!
+
+        let answers = ClaudeCodeBackend.askUserAnswers(
+            from: .object([
+                "answers": .object([
+                    "Which backend?": .string("Codex"),
+                    "Which features?": .array([.string("Batches"), .string("Plans")]),
+                    "Skipped?": .string(""),
+                ])
+            ]),
+            questions: questions)
+
+        // Order follows the questions as asked, not the dictionary's.
+        #expect(answers.count == 2)
+        #expect(answers[0].question == "Which backend?")
+        #expect(answers[0].labels == ["Codex"])
+        #expect(answers[1].labels == ["Batches", "Plans"])
+    }
+
+    /// No `answers` object at all (the user allowed the card without choosing) reads as no answers, so
+    /// the caller reports `declined` and the agent proceeds instead of acting on a phantom choice.
+    @Test func askUserAnswersIsEmptyWithoutRecordedSelections() {
+        let questions = AskUserQuestion.questions(
+            from: .object([
+                "questions": .array([
+                    .object([
+                        "question": .string("Go?"),
+                        "options": .array([.object(["label": .string("Yes")])]),
+                    ])
+                ])
+            ]))!
+        #expect(ClaudeCodeBackend.askUserAnswers(from: .object([:]), questions: questions).isEmpty)
+        #expect(
+            ClaudeCodeBackend.askUserAnswers(
+                from: .object(["answers": .object([:])]), questions: questions
+            ).isEmpty)
+    }
+
+    /// The result the model reads: answered carries both keyed and positional forms; a declined card
+    /// says so explicitly so the agent knows to fall back to its own judgment.
+    @Test func askUserResultWireJSONShape() {
+        #expect(
+            AskUserResult.answered(answers: [(question: "Go?", labels: ["Yes"])]).wireJSON()
+                == #"{"answered":[{"labels":["Yes"],"question":"Go?"}],"answers":{"Go?":"Yes"},"ok":true}"#)
+        let declined = AskUserResult.declined(message: "dismissed").wireJSON()
+        #expect(declined.contains(#""declined":true"#))
+        #expect(declined.contains(#""ok":false"#))
+        let unavailable = AskUserResult.unavailable(message: "no user").wireJSON()
+        #expect(unavailable.contains(#""user_unavailable":true"#))
     }
 
     @Test func workerBriefingFramesWorkerRoleAndUpwardChannel() {

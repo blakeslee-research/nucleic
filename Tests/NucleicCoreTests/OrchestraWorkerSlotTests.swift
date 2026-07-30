@@ -252,6 +252,105 @@ struct OrchestraWorkerSlotTests {
         #expect(store.orchestraWorkersRunning == 0)  // the slot came back
     }
 
+    // MARK: - Plan delegation
+
+    /// Submitting a plan spawns a real worker session for EVERY task in EVERY batch at once — batches
+    /// stagger when the supervisor *consumes* results, not when work is dispatched — and each worker is
+    /// tagged with its batch so the supervisor can wait on one group. Workers beyond the cap queue
+    /// rather than being dropped, so a plan wider than the cap still runs in full.
+    @Test func delegatePlanSpawnsEveryTaskTaggedWithItsBatch() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraMaxConcurrentWorkers = 1  // narrower than the plan: nothing may be lost
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let result = await store.delegateOrchestraPlan(
+            OrchestraPlanRequest(
+                plan: "explore, then build",
+                batches: [
+                    OrchestraPlanBatch(
+                        name: "explore", purpose: "research",
+                        tasks: [
+                            OrchestraPlanTask(task: "read A", prompt: "read file A"),
+                            OrchestraPlanTask(task: "read B", prompt: "read file B"),
+                        ]),
+                    OrchestraPlanBatch(
+                        name: "implement",
+                        tasks: [OrchestraPlanTask(task: "build", prompt: "write the code")]),
+                ]),
+            parent: parent, project: project)
+
+        guard case .dispatched(let batches) = result else {
+            Issue.record("expected .dispatched, got \(result)")
+            return
+        }
+        #expect(batches.map(\.name) == ["explore", "implement"])
+        #expect(batches[0].workers.count == 2)
+        #expect(batches[1].workers.count == 1)
+        #expect(batches.allSatisfy { $0.rejected.isEmpty })
+
+        // Every task became a real worker session, cap notwithstanding (3 workers + the supervisor).
+        let workerIDs = batches.flatMap(\.workers).map(\.workerID)
+        #expect(Set(workerIDs).count == 3)
+        for workerID in workerIDs {
+            #expect(store.summaries.contains { $0.id == workerID })
+        }
+        #expect(store.subagentSummaries(for: parentID).count == 3)
+
+        // The batch tags reached the coordinator, so a supervise call can wait on one group. Draining
+        // reports both batches with the right worker counts.
+        let drained = await store.superviseOrchestra(supervisor: parentID)
+        let explore = drained.batches.first { $0.name == "explore" }
+        let implement = drained.batches.first { $0.name == "implement" }
+        #expect(explore != nil)
+        #expect(implement != nil)
+        #expect((explore?.running ?? 0) + (explore?.completed ?? 0) + (explore?.failed ?? 0) == 2)
+        #expect((implement?.running ?? 0) + (implement?.completed ?? 0) + (implement?.failed ?? 0) == 1)
+
+        await store.teardownOrchestra(supervisor: parentID)
+    }
+
+    /// A plan with no delegable task is refused outright rather than acknowledged, so the supervisor
+    /// can't settle into a supervise loop waiting on workers that were never created.
+    @Test func delegatePlanDeniesAPlanWithNoTasks() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let empty = await store.delegateOrchestraPlan(
+            OrchestraPlanRequest(plan: "do it", batches: []), parent: parent, project: project)
+        guard case .denied = empty else {
+            Issue.record("expected .denied for an empty plan, got \(empty)")
+            return
+        }
+
+        // A batch whose every task is unusable is likewise a denial, not a half-dispatch: the spawner
+        // refuses a blank prompt, so nothing was created and the supervisor is told so.
+        let blank = await store.delegateOrchestraPlan(
+            OrchestraPlanRequest(
+                plan: "do it",
+                batches: [
+                    OrchestraPlanBatch(
+                        name: "explore", tasks: [OrchestraPlanTask(task: "noop", prompt: "   ")])
+                ]),
+            parent: parent, project: project)
+        guard case .denied = blank else {
+            Issue.record("expected .denied when no worker could spawn, got \(blank)")
+            return
+        }
+        #expect(store.subagentSummaries(for: parentID).isEmpty)
+    }
+
     // MARK: - The blocking subagent path (non-Orchestra, Control projects)
 
     /// The non-Orchestra managed subagent is **blocking**: `runBlockingSubagent` runs the worker to

@@ -7121,9 +7121,17 @@ public final class AppStore: ConflictArbiter {
             }
             return await self.runBlockingSubagent(request, parent: session, project: project)
         }
-        let superviseHandler: OrchestraSuperviseHandler = { [weak self] in
+        // Plan delegation: the supervisor submits its whole batched task list in one call and Nucleic
+        // spawns a worker per task (`nucleic_delegate_plan`).
+        let planHandler: OrchestraPlanHandler = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available to dispatch a plan.")
+            }
+            return await self.delegateOrchestraPlan(request, parent: session, project: project)
+        }
+        let superviseHandler: OrchestraSuperviseHandler = { [weak self] batch in
             guard let self else { return OrchestraSuperviseResult(events: [], remainingRunning: 0) }
-            return await self.superviseOrchestra(supervisor: sessionID)
+            return await self.superviseOrchestra(supervisor: sessionID, batch: batch)
         }
         let replyToWorkerHandler: OrchestraReplyToWorkerHandler = { [weak self] request in
             guard let self else {
@@ -7152,6 +7160,7 @@ public final class AppStore: ConflictArbiter {
             metadataStore: database, conversational: true,
             orchestraSubagentSpawner: subagentSpawner,
             blockingSubagentSpawner: blockingSubagentSpawner,
+            orchestraPlanHandler: planHandler,
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
@@ -7318,7 +7327,8 @@ public final class AppStore: ConflictArbiter {
         guard let controller = controllers[workerID] else {
             return .denied(message: "Worker session was created but its controller is unavailable.")
         }
-        await coordinator.register(workerID: workerID, task: request.task)
+        await coordinator.register(
+            workerID: workerID, task: request.task, batch: request.batch)
         // Drive the worker on its own task so this spawn call returns now. Cancelling this task (at
         // supervisor teardown) unparks a still-queued slot acquire or interrupts a running worker.
         let runTask = Task { [weak self] in
@@ -7329,6 +7339,57 @@ public final class AppStore: ConflictArbiter {
         }
         orchestraWorkerRunTasks[workerID] = runTask
         return .spawned(workerID: workerID, title: title, model: workerModel)
+    }
+
+    /// Dispatch a whole Orchestra delegation plan (`nucleic_delegate_plan`): spawn one worker session per
+    /// task, tagged with its batch so the supervisor can wait on a group with `nucleic_supervise`.
+    ///
+    /// Every task in every batch is spawned **now**, not batch by batch. Batches exist so the supervisor
+    /// can *consume* results early, not to stagger dispatch — and the worker cap
+    /// (`defaultOrchestraMaxConcurrentWorkers`) already queues the excess inside each worker's run task,
+    /// so a plan wider than the cap runs at the cap rather than dropping work. A task that can't be
+    /// spawned is reported in its batch's `rejected` list instead of failing the whole plan, so the
+    /// supervisor learns exactly which pieces are missing.
+    func delegateOrchestraPlan(
+        _ request: OrchestraPlanRequest, parent: Session, project: Project
+    ) async -> OrchestraPlanResult {
+        guard !request.batches.isEmpty, !request.batches.allSatisfy({ $0.tasks.isEmpty }) else {
+            return .denied(
+                message: "The plan carried no delegable tasks. Pass `batches` as a non-empty list of "
+                    + "{name, tasks:[{task, prompt}]}.")
+        }
+        var dispatched: [OrchestraDispatchedBatch] = []
+        for batch in request.batches {
+            var workers: [OrchestraDispatchedWorker] = []
+            var rejected: [OrchestraRejectedTask] = []
+            for task in batch.tasks {
+                let result = await spawnOrchestraSubagent(
+                    OrchestraSubagentRequest(
+                        task: task.task, prompt: task.prompt, batch: batch.name),
+                    parent: parent, project: project)
+                switch result {
+                case .spawned(let workerID, _, _):
+                    workers.append(OrchestraDispatchedWorker(workerID: workerID, task: task.task))
+                case .completed(let workerID, _, _, _):
+                    // The Orchestra spawner never returns `.completed` (that's the blocking shape), but
+                    // record it as dispatched rather than losing the worker if it ever does.
+                    workers.append(OrchestraDispatchedWorker(workerID: workerID, task: task.task))
+                case .denied(let message):
+                    rejected.append(OrchestraRejectedTask(task: task.task, message: message))
+                }
+            }
+            dispatched.append(
+                OrchestraDispatchedBatch(name: batch.name, workers: workers, rejected: rejected))
+        }
+        // Nothing at all could be spawned — report it as a denial so the supervisor doesn't sit in a
+        // supervise loop waiting for workers that don't exist.
+        guard dispatched.contains(where: { !$0.workers.isEmpty }) else {
+            let firstReason = dispatched.flatMap(\.rejected).first?.message
+            return .denied(
+                message: "No worker could be spawned for this plan."
+                    + (firstReason.map { " First error: \($0)" } ?? ""))
+        }
+        return .dispatched(batches: dispatched)
     }
 
     /// Run a spawned Orchestra worker to completion and report its outcome to `coordinator`. Owns the
@@ -7451,13 +7512,16 @@ public final class AppStore: ConflictArbiter {
             output: output?.isEmpty == false ? output! : "Subagent completed without a final reply.")
     }
 
-    /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events,
-    /// then drain them. No coordinator (no worker spawned yet) → nothing to wait on.
-    func superviseOrchestra(supervisor: SessionID) async -> OrchestraSuperviseResult {
+    /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events — or,
+    /// when `batch` is given, until that whole batch has reported — then drain them. No coordinator (no
+    /// worker spawned yet) → nothing to wait on.
+    func superviseOrchestra(
+        supervisor: SessionID, batch: String? = nil
+    ) async -> OrchestraSuperviseResult {
         guard let coordinator = orchestraCoordinators[supervisor] else {
             return OrchestraSuperviseResult(events: [], remainingRunning: 0)
         }
-        return await coordinator.supervise()
+        return await coordinator.supervise(batch: batch)
     }
 
     /// Supervisor side (`nucleic_reply_to_worker`): deliver an answer to a worker waiting in
@@ -8541,9 +8605,12 @@ public final class AppStore: ConflictArbiter {
                let coordinator = orchestraCoordinators[sessionID] {
                 if finished.outcome == .completed, await coordinator.needsSupervision() {
                     let prompt = "[Nucleic automatic continuation] Worker activity is still pending. "
-                        + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
-                        + "and do not finish until it reports that no workers remain running and you have "
-                        + "incorporated their results."
+                        + "Continue the loop now: call `nucleic_supervise` (pass `batch` to wait for a "
+                        + "specific group), handle every event, and act on what returns — answer "
+                        + "questions with `nucleic_reply_to_worker`, and delegate any follow-on work "
+                        + "the results imply with `nucleic_delegate_plan`. Do not finish until it "
+                        + "reports that no workers remain running and you have incorporated every "
+                        + "result."
                     try? await controller.sendInput(AgentInput(text: prompt), echoToTranscript: false)
                 } else {
                     await teardownOrchestra(supervisor: sessionID)

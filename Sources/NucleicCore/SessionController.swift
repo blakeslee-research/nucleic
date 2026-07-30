@@ -34,6 +34,10 @@ public actor SessionController {
     /// project and is NOT an active Orchestra supervisor — see `activeBlockingSubagentSpawner`. Lets
     /// ordinary (non-Orchestra) sessions route their subagents through observed Nucleic sessions too.
     private let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// Supervisor-side Orchestra plan handler — exposed as `nucleic_delegate_plan` while this session
+    /// is an active supervisor. Takes the orchestrator's whole batched task list and spawns a worker
+    /// per task. Supplied for every session; gated by `orchestraActive` like the spawner.
+    private let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side Orchestra drive/reply handlers — exposed as `nucleic_supervise` /
     /// `nucleic_reply_to_worker` while this session is an active supervisor. Supplied for every
     /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
@@ -84,6 +88,7 @@ public actor SessionController {
         conversational: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
         blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
@@ -103,6 +108,7 @@ public actor SessionController {
         self.conversational = conversational
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
         self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
@@ -296,6 +302,9 @@ public actor SessionController {
 
     /// The supervisor-side drive/reply handlers to hand the backend this turn — exposed only while
     /// Orchestra is active, alongside the subagent spawner.
+    private var activeOrchestraPlanHandler: OrchestraPlanHandler? {
+        orchestraActive ? orchestraPlanHandler : nil
+    }
     private var activeOrchestraSuperviseHandler: OrchestraSuperviseHandler? {
         orchestraActive ? orchestraSuperviseHandler : nil
     }
@@ -1125,6 +1134,7 @@ public actor SessionController {
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
             blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
@@ -1159,6 +1169,7 @@ public actor SessionController {
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
             blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
@@ -1325,6 +1336,7 @@ public actor SessionController {
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
                 blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
@@ -1347,6 +1359,7 @@ public actor SessionController {
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
                 blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,

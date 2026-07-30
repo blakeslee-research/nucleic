@@ -233,13 +233,155 @@ public struct ContainerSpec: Sendable, Equatable {
 
 /// A single Orchestra worker spawn, as requested by the agent's `nucleic_subagent` tool call.
 /// `task` is the short label shown in the UI; `prompt` is the full instruction for the worker.
+/// `batch` names the group this worker belongs to, so the supervisor can wait on — and act on — one
+/// group's results while the rest keep running (`nucleic_supervise`'s `batch` argument). `nil` for a
+/// worker dispatched outside any batch.
 public struct OrchestraSubagentRequest: Sendable, Equatable {
+    public let task: String
+    public let prompt: String
+    public let batch: String?
+
+    public init(task: String, prompt: String, batch: String? = nil) {
+        self.task = task
+        self.prompt = prompt
+        self.batch = batch
+    }
+}
+
+// MARK: - Orchestra delegation plans
+
+/// One delegated task in an Orchestra plan: the same (label, instructions) pair a single
+/// `nucleic_subagent` call carries, submitted as part of a batch rather than one call at a time.
+public struct OrchestraPlanTask: Sendable, Equatable {
     public let task: String
     public let prompt: String
 
     public init(task: String, prompt: String) {
         self.task = task
         self.prompt = prompt
+    }
+}
+
+/// A group of delegated tasks the supervisor can act on as a unit. The point of a batch is *early
+/// consumption*: the supervisor waits for this group with `nucleic_supervise(batch:)` and can plan
+/// its next move from these results alone, while tasks in other batches are still running. Typically
+/// an explore/research batch whose findings shape the implementation batch that follows.
+public struct OrchestraPlanBatch: Sendable, Equatable {
+    public let name: String
+    /// Free-form note on what this batch is for ("explore", "implement", "verify") — carried into the
+    /// plan's transcript note for the user, never interpreted.
+    public let purpose: String?
+    public let tasks: [OrchestraPlanTask]
+
+    public init(name: String, purpose: String? = nil, tasks: [OrchestraPlanTask]) {
+        self.name = name
+        self.purpose = purpose
+        self.tasks = tasks
+    }
+}
+
+/// The supervisor's delegation plan, submitted in one `nucleic_delegate_plan` call: the prose plan
+/// plus every task it decomposes into, grouped into batches. This tool call *is* the structured
+/// output the orchestrator produces — the MCP input schema is the contract, so it works the same on
+/// every provider without depending on provider-specific structured-output support.
+public struct OrchestraPlanRequest: Sendable, Equatable {
+    /// The plan itself, in the orchestrator's words — surfaced to the user as a transcript note.
+    public let plan: String
+    public let batches: [OrchestraPlanBatch]
+
+    public init(plan: String, batches: [OrchestraPlanBatch]) {
+        self.plan = plan
+        self.batches = batches
+    }
+
+    /// Every task across every batch, paired with its batch name — the spawn list.
+    public var allTasks: [(batch: String, task: OrchestraPlanTask)] {
+        batches.flatMap { batch in batch.tasks.map { (batch: batch.name, task: $0) } }
+    }
+}
+
+/// One worker Nucleic actually spawned for a plan.
+public struct OrchestraDispatchedWorker: Sendable, Equatable {
+    public let workerID: SessionID
+    public let task: String
+
+    public init(workerID: SessionID, task: String) {
+        self.workerID = workerID
+        self.task = task
+    }
+}
+
+/// A task in the plan that could not be spawned (empty prompt, session creation failed, …). Reported
+/// per batch so the supervisor learns which pieces of its plan are missing rather than silently
+/// waiting for workers that never existed.
+public struct OrchestraRejectedTask: Sendable, Equatable {
+    public let task: String
+    public let message: String
+
+    public init(task: String, message: String) {
+        self.task = task
+        self.message = message
+    }
+}
+
+/// What Nucleic did with one batch of a submitted plan.
+public struct OrchestraDispatchedBatch: Sendable, Equatable {
+    public let name: String
+    public let workers: [OrchestraDispatchedWorker]
+    public let rejected: [OrchestraRejectedTask]
+
+    public init(
+        name: String, workers: [OrchestraDispatchedWorker], rejected: [OrchestraRejectedTask] = []
+    ) {
+        self.name = name
+        self.workers = workers
+        self.rejected = rejected
+    }
+
+    public func jsonValue() -> JSONValue {
+        var object: [String: JSONValue] = [
+            "batch": .string(name),
+            "spawned": .number(Double(workers.count)),
+            "workers": .array(
+                workers.map {
+                    .object([
+                        "worker_id": .string($0.workerID.rawValue),
+                        "task": .string($0.task),
+                    ])
+                }),
+        ]
+        if !rejected.isEmpty {
+            object["rejected"] = .array(
+                rejected.map {
+                    .object(["task": .string($0.task), "message": .string($0.message)])
+                })
+        }
+        return .object(object)
+    }
+}
+
+/// The result of submitting a delegation plan. `dispatched` reports what was spawned per batch (all
+/// of it at once — the worker cap queues the excess rather than withholding a spawn), so the
+/// supervisor can immediately start waiting on its first batch.
+public enum OrchestraPlanResult: Sendable, Equatable {
+    case denied(message: String)
+    case dispatched(batches: [OrchestraDispatchedBatch])
+
+    public func wireJSON() -> String {
+        switch self {
+        case .denied(let message):
+            return JSONValue.object([
+                "denied": .bool(true),
+                "message": .string(message),
+            ]).canonicalString()
+        case .dispatched(let batches):
+            let spawned = batches.reduce(0) { $0 + $1.workers.count }
+            return JSONValue.object([
+                "ok": .bool(true),
+                "total_spawned": .number(Double(spawned)),
+                "batches": .array(batches.map { $0.jsonValue() }),
+            ]).canonicalString()
+        }
     }
 }
 
@@ -296,55 +438,136 @@ public enum OrchestraSubagentResult: Sendable, Equatable {
 /// `completed`/`failed` are terminal (the worker's turn ended). `workerID` is the worker session id
 /// the supervisor received from the spawn ack, so it can match events to dispatched work.
 public enum OrchestraWorkerEvent: Sendable, Equatable {
-    case question(workerID: SessionID, task: String, question: String)
-    case completed(workerID: SessionID, task: String, model: String?, output: String)
-    case failed(workerID: SessionID, task: String, message: String)
+    case question(workerID: SessionID, task: String, batch: String?, question: String)
+    case completed(workerID: SessionID, task: String, batch: String?, model: String?, output: String)
+    case failed(workerID: SessionID, task: String, batch: String?, message: String)
+
+    /// The batch the reporting worker was dispatched in, or `nil` for an unbatched worker.
+    public var batch: String? {
+        switch self {
+        case .question(_, _, let batch, _), .completed(_, _, let batch, _, _),
+            .failed(_, _, let batch, _):
+            return batch
+        }
+    }
+
+    /// Whether this event ends the worker's run (as opposed to a question, which pauses it).
+    public var isTerminal: Bool {
+        switch self {
+        case .question: return false
+        case .completed, .failed: return true
+        }
+    }
 
     public func jsonValue() -> JSONValue {
+        // `batch` is emitted only when the worker was dispatched in one, so an unbatched fan-out's
+        // events keep exactly the shape they had before batches existed.
+        func base(_ workerID: SessionID, _ task: String, _ batch: String?, _ kind: String)
+            -> [String: JSONValue]
+        {
+            var object: [String: JSONValue] = [
+                "worker_id": .string(workerID.rawValue),
+                "task": .string(task),
+                "kind": .string(kind),
+            ]
+            if let batch { object["batch"] = .string(batch) }
+            return object
+        }
         switch self {
-        case .question(let workerID, let task, let question):
-            return .object([
-                "worker_id": .string(workerID.rawValue),
-                "task": .string(task),
-                "kind": .string("question"),
-                "question": .string(question),
-            ])
-        case .completed(let workerID, let task, let model, let output):
-            return .object([
-                "worker_id": .string(workerID.rawValue),
-                "task": .string(task),
-                "kind": .string("completed"),
-                "model": model.map(JSONValue.string) ?? .null,
-                "output": .string(output),
-            ])
-        case .failed(let workerID, let task, let message):
-            return .object([
-                "worker_id": .string(workerID.rawValue),
-                "task": .string(task),
-                "kind": .string("failed"),
-                "message": .string(message),
-            ])
+        case .question(let workerID, let task, let batch, let question):
+            var object = base(workerID, task, batch, "question")
+            object["question"] = .string(question)
+            return .object(object)
+        case .completed(let workerID, let task, let batch, let model, let output):
+            var object = base(workerID, task, batch, "completed")
+            object["model"] = model.map(JSONValue.string) ?? .null
+            object["output"] = .string(output)
+            return .object(object)
+        case .failed(let workerID, let task, let batch, let message):
+            var object = base(workerID, task, batch, "failed")
+            object["message"] = .string(message)
+            return .object(object)
         }
     }
 }
 
-/// The result of a `nucleic_supervise` drain: the batch of worker events since the last call plus
-/// how many workers are still running. The supervisor loops `nucleic_supervise` until
+/// How one batch of dispatched workers is doing, reported on every `nucleic_supervise` drain so the
+/// supervisor can see which groups are finished, which are still working, and therefore what it can
+/// act on now. Counts are cumulative for the batch's whole life (they survive the drain that prunes
+/// terminal workers), so `completed + failed` is every worker of the batch that has reported.
+public struct OrchestraBatchProgress: Sendable, Equatable {
+    public let name: String
+    public let running: Int
+    public let completed: Int
+    public let failed: Int
+
+    public init(name: String, running: Int, completed: Int, failed: Int) {
+        self.name = name
+        self.running = running
+        self.completed = completed
+        self.failed = failed
+    }
+
+    /// No workers of this batch are still running — every one has reported completed or failed.
+    public var isComplete: Bool { running == 0 }
+
+    public func jsonValue() -> JSONValue {
+        .object([
+            "batch": .string(name),
+            "running": .number(Double(running)),
+            "completed": .number(Double(completed)),
+            "failed": .number(Double(failed)),
+            "complete": .bool(isComplete),
+        ])
+    }
+}
+
+/// The result of a `nucleic_supervise` drain: the worker events since the last call, how many workers
+/// are still running, and per-batch progress. The supervisor loops `nucleic_supervise` until
 /// `remainingRunning == 0` and it has collected every worker's terminal event.
+///
+/// When the call named a batch (`awaitedBatch`), the wait ends as soon as that batch is complete — or
+/// sooner, if a worker asks a question that must be answered for anything to progress. Either way the
+/// drain returns *every* pending event, not just the awaited batch's: withholding a sibling batch's
+/// result would strand it (events are delivered exactly once), and the supervisor is never worse off
+/// for learning something early. `awaitedBatchComplete` is what it should branch on.
 public struct OrchestraSuperviseResult: Sendable, Equatable {
     public let events: [OrchestraWorkerEvent]
     public let remainingRunning: Int
+    public let batches: [OrchestraBatchProgress]
+    /// The batch this call waited on, echoed back; `nil` when the call waited on any event at all.
+    public let awaitedBatch: String?
+    /// Whether that batch has fully reported. `nil` when no batch was awaited.
+    public let awaitedBatchComplete: Bool?
 
-    public init(events: [OrchestraWorkerEvent], remainingRunning: Int) {
+    public init(
+        events: [OrchestraWorkerEvent],
+        remainingRunning: Int,
+        batches: [OrchestraBatchProgress] = [],
+        awaitedBatch: String? = nil,
+        awaitedBatchComplete: Bool? = nil
+    ) {
         self.events = events
         self.remainingRunning = remainingRunning
+        self.batches = batches
+        self.awaitedBatch = awaitedBatch
+        self.awaitedBatchComplete = awaitedBatchComplete
     }
 
     public func wireJSON() -> String {
-        JSONValue.object([
+        var object: [String: JSONValue] = [
             "events": .array(events.map { $0.jsonValue() }),
             "remaining_running": .number(Double(remainingRunning)),
-        ]).canonicalString()
+        ]
+        // Omitted entirely for an unbatched fan-out, so its result shape is unchanged.
+        if !batches.isEmpty {
+            object["batches"] = .array(batches.map { $0.jsonValue() })
+        }
+        if let awaitedBatch {
+            object["awaited_batch"] = .string(awaitedBatch)
+            object["awaited_batch_complete"] = .bool(awaitedBatchComplete ?? false)
+        }
+        return JSONValue.object(object).canonicalString()
     }
 }
 
@@ -403,13 +626,79 @@ public enum OrchestraAskSupervisorResult: Sendable, Equatable {
     }
 }
 
+/// The outcome of a `nucleic_ask_user` call — Nucleic's provider-neutral counterpart to Claude Code's
+/// built-in `AskUserQuestion`. `answered` maps each question's exact text to the label(s) the user
+/// picked (one for a single-select, several for a `multiSelect`, or their free-text "Other" answer).
+/// `declined` means the user dismissed the card without choosing; `unavailable` means no interactive
+/// surface could carry the question (a malformed payload, or a run with no user attached).
+public enum AskUserResult: Sendable, Equatable {
+    case answered(answers: [(question: String, labels: [String])])
+    case declined(message: String)
+    case unavailable(message: String)
+
+    public static func == (lhs: AskUserResult, rhs: AskUserResult) -> Bool {
+        switch (lhs, rhs) {
+        case (.answered(let l), .answered(let r)):
+            return l.count == r.count
+                && zip(l, r).allSatisfy { $0.question == $1.question && $0.labels == $1.labels }
+        case (.declined(let l), .declined(let r)): return l == r
+        case (.unavailable(let l), .unavailable(let r)): return l == r
+        default: return false
+        }
+    }
+
+    public func wireJSON() -> String {
+        switch self {
+        case .answered(let answers):
+            // Answers are echoed keyed by question text — the same shape `AskUserQuestion` folds into
+            // `updatedInput` — plus a flat `answered` list so a model that struggles with dynamic keys
+            // can read them positionally.
+            var byQuestion: [String: JSONValue] = [:]
+            for answer in answers {
+                byQuestion[answer.question] = answer.labels.count == 1
+                    ? .string(answer.labels[0])
+                    : .array(answer.labels.map(JSONValue.string))
+            }
+            return JSONValue.object([
+                "ok": .bool(true),
+                "answers": .object(byQuestion),
+                "answered": .array(
+                    answers.map {
+                        .object([
+                            "question": .string($0.question),
+                            "labels": .array($0.labels.map(JSONValue.string)),
+                        ])
+                    }),
+            ]).canonicalString()
+        case .declined(let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "declined": .bool(true),
+                "message": .string(message),
+            ]).canonicalString()
+        case .unavailable(let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "user_unavailable": .bool(true),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
 /// Spawns a worker for the supervisor and returns immediately with a tracking id (non-blocking).
 public typealias OrchestraSubagentSpawner =
     @MainActor @Sendable (OrchestraSubagentRequest) async -> OrchestraSubagentResult
 
-/// Supervisor side: blocks until the supervisor's workers report ≥1 event, then drains them.
+/// Submits a whole delegation plan: Nucleic spawns every task in every batch and reports the
+/// worker ids per batch. Non-blocking, like the single spawner.
+public typealias OrchestraPlanHandler =
+    @MainActor @Sendable (OrchestraPlanRequest) async -> OrchestraPlanResult
+
+/// Supervisor side: blocks until the supervisor's workers report ≥1 event — or, when a batch name is
+/// passed, until that batch has fully reported — then drains every pending event.
 public typealias OrchestraSuperviseHandler =
-    @MainActor @Sendable () async -> OrchestraSuperviseResult
+    @MainActor @Sendable (String?) async -> OrchestraSuperviseResult
 
 /// Supervisor side: delivers a reply to a worker waiting in `nucleic_ask_supervisor`.
 public typealias OrchestraReplyToWorkerHandler =
@@ -521,6 +810,10 @@ public struct RunSpec: Sendable {
     /// Nucleic session that shows in the Subagents panel. Mutually exclusive with
     /// `orchestraSubagentSpawner` (a run is either an Orchestra supervisor or a blocking-subagent run).
     public let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// Supervisor-side Orchestra plan handler: exposes `nucleic_delegate_plan`, which takes the
+    /// orchestrator's whole batched task list in one call and spawns a worker per task. Present
+    /// alongside `orchestraSubagentSpawner` for a supervisor run.
+    public let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side Orchestra drive handler: exposes `nucleic_supervise` (drain worker events).
     /// Present alongside `orchestraSubagentSpawner` for a supervisor run.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
@@ -562,6 +855,7 @@ public struct RunSpec: Sendable {
         orchestraActive: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
         blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
@@ -590,6 +884,7 @@ public struct RunSpec: Sendable {
         self.orchestraActive = orchestraActive
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
         self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
@@ -637,6 +932,8 @@ public struct ResumeSpec: Sendable {
     /// Nucleic-managed **blocking** subagent spawner for this resumed turn, re-applied each turn (the
     /// CLI doesn't persist `--allowedTools` across `--resume`). See `RunSpec.blockingSubagentSpawner`.
     public let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// Supervisor-side plan handler for this resumed turn, re-applied each turn. See `RunSpec`.
+    public let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side drive/reply handlers for this resumed turn, re-applied each turn. See `RunSpec`.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
@@ -662,6 +959,7 @@ public struct ResumeSpec: Sendable {
         orchestraActive: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
         blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
@@ -687,6 +985,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraActive = orchestraActive
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
         self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler

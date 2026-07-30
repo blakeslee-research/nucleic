@@ -355,6 +355,307 @@ import Testing
             == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
     }
 
+    /// The plan tool is the supervisor's primary dispatch path: advertised only for a supervisor run,
+    /// parsed into batches from its input schema (the structured output), and refused with a readable
+    /// denial when the session isn't a supervisor.
+    @Test func advertisesAndServesOrchestraPlanOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainNames = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("nucleic_delegate_plan"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_delegate_plan",
+                    "arguments": ["plan": "do it", "batches": []],
+                ],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue?
+            .contains("not enabled") == true)
+
+        await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraPlan(token: "orchestra") { call in
+            #expect(call.plan == "explore then build")
+            #expect(call.batches.count == 2)
+            #expect(call.batches[0].name == "explore")
+            #expect(call.batches[0].purpose == "research")
+            #expect(call.batches[0].tasks.count == 2)
+            #expect(call.batches[1].tasks.first?.prompt == "write the code")
+            return .dispatched(batches: [
+                OrchestraDispatchedBatch(
+                    name: "explore",
+                    workers: [
+                        OrchestraDispatchedWorker(workerID: SessionID(rawValue: "w1"), task: "read A"),
+                        OrchestraDispatchedWorker(workerID: SessionID(rawValue: "w2"), task: "read B"),
+                    ]),
+                OrchestraDispatchedBatch(
+                    name: "implement",
+                    workers: [
+                        OrchestraDispatchedWorker(workerID: SessionID(rawValue: "w3"), task: "build")
+                    ]),
+            ])
+        }
+
+        let tools = (try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
+            .body?["result"]?["tools"]?.arrayValue ?? [])
+        let planTool = tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }
+        #expect(planTool != nil)
+        // Same concurrency contract as the single-spawn tool: it may ride beside other calls.
+        #expect(planTool?["annotations"]?["readOnlyHint"] == .bool(true))
+        // The schema IS the structured-output contract, so the nested task shape must be declared.
+        let batchItems = planTool?["inputSchema"]?["properties"]?["batches"]?["items"]
+        #expect(batchItems?["properties"]?["name"] != nil)
+        #expect(batchItems?["properties"]?["tasks"]?["items"]?["properties"]?["prompt"] != nil)
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_delegate_plan",
+                    "arguments": [
+                        "plan": "explore then build",
+                        "batches": [
+                            [
+                                "name": "explore", "purpose": "research",
+                                "tasks": [
+                                    ["task": "read A", "prompt": "read file A"],
+                                    ["task": "read B", "prompt": "read file B"],
+                                ],
+                            ],
+                            [
+                                "name": "implement",
+                                "tasks": [["task": "build", "prompt": "write the code"]],
+                            ],
+                        ],
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(call.status == 200)
+        let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text?.contains(#""total_spawned":3"#) == true)
+        #expect(text?.contains(#""worker_id":"w3""#) == true)
+    }
+
+    /// `nucleic_ask_user` is Nucleic's cross-provider `AskUserQuestion`. It must be advertised whenever
+    /// a run can reach the user, and — the load-bearing part — a payload with no usable questions must
+    /// come back as a readable "unavailable" rather than parking the agent on a card nobody can answer.
+    @Test func advertisesAndServesAskUserOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainNames = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("nucleic_ask_user"))
+
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_ask_user",
+                    "arguments": ["questions": [["question": "A or B?", "options": [["label": "A"]]]]],
+                ],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue?
+            .contains("user_unavailable") == true)
+
+        await server.register(token: "asker") { _ in .deny(message: "n/a") }
+        await server.registerAskUser(token: "asker") { call in
+            #expect(call.questions.count == 1)
+            #expect(call.questions[0].question == "Ship it?")
+            #expect(call.questions[0].options.map(\.label) == ["Yes", "No"])
+            return .answered(answers: [(question: "Ship it?", labels: ["Yes"])])
+        }
+
+        let names = (try await post(
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "asker")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(names.contains("nucleic_ask_user"))
+
+        let answered = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_ask_user",
+                    "arguments": [
+                        "questions": [
+                            [
+                                "question": "Ship it?", "header": "Ship",
+                                "options": [["label": "Yes"], ["label": "No"]],
+                            ]
+                        ]
+                    ],
+                ],
+            ], port: port, token: "asker")
+        #expect(answered.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"answered":[{"labels":["Yes"],"question":"Ship it?"}],"answers":{"Ship it?":"Yes"},"ok":true}"#)
+
+        // A malformed payload never reaches the human: it short-circuits with guidance instead.
+        let empty = try await post(
+            [
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": ["name": "nucleic_ask_user", "arguments": ["questions": []]],
+            ], port: port, token: "asker")
+        #expect(empty.body?["result"]?["content"]?[0]?["text"]?.stringValue?
+            .contains("user_unavailable") == true)
+    }
+
+    /// A supervise call can name a batch to wait for; the name reaches the handler, and a blank one
+    /// reads as "no batch" rather than a batch literally named "".
+    @Test func supervisePassesTheAwaitedBatchThrough() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let seen = AwaitedBatchLog()
+        await server.register(token: "sup") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSupervise(token: "sup") { batch in
+            await seen.record(batch)
+            return OrchestraSuperviseResult(
+                events: [], remainingRunning: 1,
+                batches: [
+                    OrchestraBatchProgress(name: "explore", running: 0, completed: 2, failed: 0)
+                ],
+                awaitedBatch: batch, awaitedBatchComplete: true)
+        }
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "nucleic_supervise", "arguments": ["batch": "explore"]],
+            ], port: port, token: "sup")
+        let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text?.contains(#""awaited_batch":"explore""#) == true)
+        #expect(text?.contains(#""awaited_batch_complete":true"#) == true)
+        #expect(text?.contains(#""complete":true"#) == true)
+
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "nucleic_supervise", "arguments": ["batch": "   "]],
+            ], port: port, token: "sup")
+        #expect(await seen.recorded == ["explore", nil])
+    }
+
+    /// The whole point of `nucleic_ask_user`: a NON-Claude provider gets a real question round-trip.
+    /// Driven exactly as Codex/Grok drive it — through the shared platform-tool runtime, with the
+    /// backend's own `ApprovalCoordinator` — this pins the mechanism end to end: the tool call raises an
+    /// approval whose `toolName` is `AskUserQuestion` (so every existing question surface renders it),
+    /// resolving that approval with the user's picks in `updatedInput` unblocks the call, and the
+    /// answers come back to the model. It also pins that the question is NOT auto-approvable.
+    @Test func askUserRoundTripsThroughApprovalsForANonClaudeProvider() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // One coordinator shared by the provider backend and the nested runtime — the seam that makes
+        // this work on Codex/Grok, where `respond(to:)` resolves against exactly this instance.
+        let approvals = ApprovalCoordinator()
+        let runtime = ClaudeCodeBackend(approvals: approvals)
+        let requests = AskUserRequestLog()
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "codex-asks"), worktree: "/repo",
+            prompt: AgentInput(parts: []),
+            // Auto-approve ON: a question must still reach the human, never be auto-answered.
+            autoApprove: true)
+        await runtime.configurePlatformToolRuntime(for: run) { kind, _ in
+            if case .approvalRequested(let request) = kind {
+                Task { await requests.record(request) }
+            }
+        }
+        await runtime.registerNucleicTools(on: server, token: "codex-token", run: run)
+
+        // The agent asks. This call blocks until the user answers, so drive it from its own task.
+        let call = Task {
+            try await self.post(
+                [
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": [
+                        "name": "nucleic_ask_user",
+                        "arguments": [
+                            "questions": [
+                                [
+                                    "question": "Which transport?", "header": "Transport",
+                                    "options": [["label": "Tailnet"], ["label": "Loopback"]],
+                                ]
+                            ]
+                        ],
+                    ],
+                ], port: port, token: "codex-token")
+        }
+
+        // The question surfaced as an approval the existing UI knows how to render.
+        let request = try #require(await requests.firstRequest(withinMs: 5000))
+        #expect(request.toolName == AskUserQuestion.toolName)
+        let parsed = try #require(AskUserQuestion.questions(from: request.input))
+        #expect(parsed.first?.question == "Which transport?")
+        #expect(parsed.first?.options.map(\.label) == ["Tailnet", "Loopback"])
+
+        // The user picks an option; the answer rides back in `updatedInput`, as the Claude CLI expects.
+        let outcome = await approvals.resolve(
+            request.id,
+            .allow(
+                updatedInput: AskUserQuestion.updatedInput(
+                    original: request.input, selections: ["Which transport?": ["Tailnet"]])),
+            by: "test-device")
+        #expect(outcome != .unknownID)
+
+        let text = try await call.value.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text == #"{"answered":[{"labels":["Tailnet"],"question":"Which transport?"}],"answers":{"Which transport?":"Tailnet"},"ok":true}"#)
+    }
+
+    /// Dismissing the card tells the agent to proceed on its own judgment rather than leaving it stuck.
+    @Test func askUserReportsDeclinedWhenTheUserDenies() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let approvals = ApprovalCoordinator()
+        let runtime = ClaudeCodeBackend(approvals: approvals)
+        let requests = AskUserRequestLog()
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "codex-denies"), worktree: "/repo",
+            prompt: AgentInput(parts: []))
+        await runtime.configurePlatformToolRuntime(for: run) { kind, _ in
+            if case .approvalRequested(let request) = kind {
+                Task { await requests.record(request) }
+            }
+        }
+        await runtime.registerNucleicTools(on: server, token: "deny-token", run: run)
+
+        let call = Task {
+            try await self.post(
+                [
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": [
+                        "name": "nucleic_ask_user",
+                        "arguments": [
+                            "questions": [
+                                ["question": "Go?", "options": [["label": "Yes"], ["label": "No"]]]
+                            ]
+                        ],
+                    ],
+                ], port: port, token: "deny-token")
+        }
+
+        let request = try #require(await requests.firstRequest(withinMs: 5000))
+        _ = await approvals.resolve(request.id, .deny(reason: nil), by: "test-device")
+
+        let text = try await call.value.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text?.contains(#""declined":true"#) == true)
+        #expect(text?.contains("best judgment") == true)
+    }
+
     @Test func providerNeutralRuntimeAdvertisesCompletePlatformToolSurface() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
@@ -1151,6 +1452,28 @@ import Testing
         _ = try await server.start()
         defer { Task { await server.stop() } }
         await server.skipToolCall(name: "mcp__nucleic__mac_vm_exec", command: "nothing is running")
+    }
+
+    /// Records the `batch` argument each `nucleic_supervise` call arrived with, so a test can assert
+    /// what the server parsed out of the tool arguments (including a blank one normalizing to nil).
+    private actor AwaitedBatchLog {
+        private(set) var recorded: [String?] = []
+        func record(_ batch: String?) { recorded.append(batch) }
+    }
+
+    /// Collects the `approvalRequested` events a run emits, so a test can grab the question card the
+    /// `nucleic_ask_user` handler raised and resolve it the way a user's answer would.
+    private actor AskUserRequestLog {
+        private var requests: [ApprovalRequest] = []
+        func record(_ request: ApprovalRequest) { requests.append(request) }
+        func firstRequest(withinMs timeout: Int) async -> ApprovalRequest? {
+            var elapsed = 0
+            while requests.isEmpty && elapsed < timeout {
+                try? await Task.sleep(for: .milliseconds(10))
+                elapsed += 10
+            }
+            return requests.first
+        }
     }
 
     private actor HandlerProbe {
