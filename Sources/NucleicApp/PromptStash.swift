@@ -263,6 +263,7 @@ struct PromptStashDropButton: View {
         Button(action: drop) {
             Image(systemName: "arrow.down")
                 .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
                 // Bounces downward as the prompt drops into the box below.
                 .symbolEffect(.bounce.down, value: stash.count)
                 .frame(height: 14)

@@ -32,13 +32,19 @@ public enum IntelligenceSliderMath {
         inset + (trackWidth - inset * 2) * level.fraction
     }
 
-    /// Soft detent magnetism while dragging: eases the raw fraction toward its nearest stop
-    /// so the nub "wants" to sit on detents without ever fighting the cursor (`strength` 0 =
-    /// free, 1 = hard snap; the release always hard-snaps via `nearestLevel`).
+    /// Soft detent magnetism while dragging. Attraction is strongest near a stop and
+    /// smoothly fades to zero halfway between stops, avoiding a discontinuity when the
+    /// nearest detent changes. `strength` 0 is free and 1 is a hard snap.
     public static func magnetized(fraction: Double, strength: Double = 0.35) -> Double {
         let steps = Double(IntelligenceLevel.allCases.count - 1)
         let clamped = min(max(fraction, 0), 1)
-        let nearest = (clamped * steps).rounded() / steps
-        return clamped + (nearest - clamped) * min(max(strength, 0), 1)
+        let scaled = clamped * steps
+        let nearest = scaled.rounded() / steps
+        let clampedStrength = min(max(strength, 0), 1)
+        guard clampedStrength < 1 else { return nearest }
+
+        let proximity = 1 - abs(scaled - scaled.rounded()) * 2
+        let easedProximity = proximity * proximity * (3 - 2 * proximity)
+        return clamped + (nearest - clamped) * clampedStrength * easedProximity
     }
 }

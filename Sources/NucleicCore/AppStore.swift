@@ -28,6 +28,22 @@ public struct DashboardStats: Sendable, Equatable {
     public static let empty = DashboardStats()
 }
 
+/// One request to present the global new-chat composer. A request is deliberately identifiable
+/// rather than a plain `Bool`: if SwiftUI ever tears down or rejects a sheet presentation while
+/// leaving its binding set, the next keyboard shortcut still installs a new identity and therefore
+/// produces an observable presentation event instead of silently assigning `true` to `true`.
+public struct NewChatComposerRequest: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let background: Bool
+    public let ephemeral: Bool
+
+    public init(id: UUID = UUID(), background: Bool, ephemeral: Bool) {
+        self.id = id
+        self.background = background
+        self.ephemeral = ephemeral
+    }
+}
+
 /// The live state of a project's in-flight safe-move: a 0...1 completion `fraction`, a short
 /// human `phase` label ("Copying files…"), and `updatedAt` — the timestamp of the last *real*
 /// progress event (a phase change, a download-backlog shrink, or the copy destination growing).
@@ -402,15 +418,9 @@ public final class AppStore: ConflictArbiter {
     public private(set) var todos: [Todo] = []
     /// Drives the global quick-add to-do sheet (toggled by the Cmd-T command).
     public var quickTodoPresented: Bool = false
-    /// Drives the global floating new-chat composer (toggled by the ⌘N / ⌘⇧N commands) — a
-    /// quick-launch version of the home chat bar, presented over the window from anywhere.
-    public var newChatComposerPresented: Bool = false
-    /// Whether the floating composer, when its chat starts, should leave the user on their
-    /// current view (⌘N, background) rather than jumping to the new session (⌘⇧N, reveal).
-    public var newChatComposerStartsInBackground: Bool = false
-    /// Whether the floating composer should open straight into ephemeral (Scratch) chat mode,
-    /// set by the "New Scratch Chat" command. Reset each time the composer is presented.
-    public var newChatComposerStartsEphemeral: Bool = false
+    /// Drives the global floating new-chat composer (⌘N / ⌘⇧N). Each invocation gets a fresh
+    /// identity so a stale, non-presented request can never make a later shortcut a no-op.
+    public var newChatComposerRequest: NewChatComposerRequest?
     /// Project to pre-select in the quick-add sheet (set when capturing from a
     /// project page; nil for a global Cmd-T capture).
     public var quickTodoProjectID: ProjectID?
@@ -1058,6 +1068,15 @@ public final class AppStore: ConflictArbiter {
     /// the newest snapshot any running Codex agent has reported (nil until the first one lands,
     /// then held at the last good value). Drives the Codex quota card on the dashboard/settings.
     public private(set) var codexUsage: CodexUsage?
+
+    /// Quota exclusions for Intelligence routing, derived from the same live snapshots the
+    /// dashboard gauges display. Reset-aware window access makes every exclusion temporary.
+    public var intelligenceRoutingLimits: IntelligenceRouter.Limits {
+        IntelligenceRouter.Limits(
+            claudeUsage: subscriptionUsage, codexUsage: codexUsage,
+            claudeRateLimit: latestRateLimit, now: now())
+    }
+
     private var quotaPollTask: Task<Void, Never>?
     /// When the last usage fetch was attempted, to coalesce bursts (every session's
     /// turn end triggers a refresh — without this, parallel sessions stampede the
@@ -3711,9 +3730,8 @@ public final class AppStore: ConflictArbiter {
     /// panel, reachable from anywhere (a session, a project page, or home). `background` (⌘N)
     /// starts the chat without navigating to it; the default (⌘⇧N) jumps to the new session.
     public func presentNewChatComposer(background: Bool = false, ephemeral: Bool = false) {
-        newChatComposerStartsInBackground = background
-        newChatComposerStartsEphemeral = ephemeral
-        newChatComposerPresented = true
+        newChatComposerRequest = NewChatComposerRequest(
+            background: background, ephemeral: ephemeral)
     }
 
     public func todo(_ id: TodoID) -> Todo? { todos.first { $0.id == id } }

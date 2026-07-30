@@ -2,9 +2,10 @@ import Foundation
 
 /// `AgentBackend` over `codex exec --json` — the **unattended** Codex path (ADAPTERS §3), for
 /// `ApprovalPolicy.fixed` runs. `codex` has no *native* approval channel here, so its own
-/// command/file execution is fail-closed: `interactiveApprovals = false`, run with
-/// `--ask-for-approval never` inside a sandbox. Its JSONL surface is a distinct snake_case schema
-/// decoded by `CodexExecDecoder`.
+/// command/file execution is fail-closed: `interactiveApprovals = false`. Host runs use
+/// `--ask-for-approval never` inside the requested sandbox; Control-container runs use Codex's
+/// explicit externally-sandboxed mode because Nucleic's container is already the isolation boundary.
+/// Its JSONL surface is a distinct snake_case schema decoded by `CodexExecDecoder`.
 ///
 /// A containerized run still exposes Nucleic's own MCP platform tools (`host_exec`, the VM tools,
 /// `linux_container`, `check_conflict`, …) at parity with the app-server backend — those are gated
@@ -201,19 +202,20 @@ public actor CodexExecBackend: AgentBackend {
 
         let stderrTail = CodexExecStderrTail()
         do {
-            // Nucleic's environment guidance (build tooling, the `linux_container`/VM tool ladder,
-            // nvrsion) rides in as a leading section of the prompt: `codex exec` has no
-            // developer-instructions channel like the app-server's `thread/start`, and it is single-shot
-            // per turn, so prepending each turn matches how the app-server re-sends it every turn.
-            let prompt = Self.execPrompt(run.prompt.plainText ?? "", guidance: run.appendSystemPrompt)
             // A Nucleic Control container already *is* the isolation boundary, and Codex's own
             // OS-level sandbox (bwrap/landlock) can't nest inside the container's capability set —
-            // it fails before the command runs ("bwrap: Unexpected capabilities…"). So when we exec
-            // Codex inside a control container, disable its inner sandbox (danger-full-access); the
-            // container is the sandbox, and a run that wants a *fresh* box uses the `linux_container`
-            // MCP tool. Host runs keep the requested/default sandbox.
+            // it fails before the command runs ("bwrap: Unexpected capabilities…"). Use Codex's
+            // dedicated externally-sandboxed launch mode, rather than merely selecting
+            // danger-full-access, so a resume cannot resurrect an inner sandbox from saved state.
             let runsInControlContainer = containerManager != nil && run.container?.controlSocketHostPath != nil
-            let sandboxMode: SandboxMode = runsInControlContainer ? .fullAccess : (run.sandbox ?? .workspaceWrite)
+            let isolationArgs = CodexRuntimeEnvironment.execIsolationArgs(
+                containerized: runsInControlContainer, requested: run.sandbox)
+            // Nucleic's environment guidance (build tooling, the `linux_container`/VM tool ladder,
+            // nvrsion) plus the Codex-specific outer-sandbox contract rides in as a leading section
+            // of the prompt: `codex exec` has no developer-instructions channel.
+            let guidance = CodexRuntimeEnvironment.developerInstructions(
+                for: run, containerized: runsInControlContainer)
+            let prompt = Self.execPrompt(run.prompt.plainText ?? "", guidance: guidance)
             // Global `codex` args (before the `exec` subcommand): disable external MCP servers unless
             // this model may use them. The per-container Nucleic MCP wiring (`mcpArgs`) is added in the
             // container branch below so `codex exec` reaches Nucleic's platform tools.
@@ -224,10 +226,7 @@ public actor CodexExecBackend: AgentBackend {
             if let resumeSessionID { execArgs += ["resume", resumeSessionID] }
             execArgs += [
                 "--json",
-                "--sandbox", sandboxMode.rawValue,
-                "--ask-for-approval", "never",
                 "--skip-git-repo-check",
-                "-C", run.worktree,
             ]
             if let model = run.model { execArgs += ["-m", model] }
             if !prompt.isEmpty { execArgs.append(prompt) }
@@ -328,12 +327,16 @@ public actor CodexExecBackend: AgentBackend {
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable] + externalMCPArgs + mcpArgs + execArgs,
+                    // Isolation and cwd are global options so this shape is valid for both
+                    // `codex exec` and `codex exec resume` (resume does not accept --sandbox/-C).
+                    argv: [configuration.executable] + externalMCPArgs + mcpArgs + isolationArgs
+                        + ["-C", run.worktree] + execArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
                 handle.closeStdin()  // single-shot; no stdin (matches the host .closed mode)
             } else {
                 let spec = ProcessSpec(
-                    executable: configuration.executable, args: externalMCPArgs + execArgs,
+                    executable: configuration.executable,
+                    args: externalMCPArgs + isolationArgs + ["-C", run.worktree] + execArgs,
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new }, stdinMode: .closed)
                 handle = try await processHost.launch(spec)

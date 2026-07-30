@@ -261,7 +261,9 @@ struct RootView: View {
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
-            .sheet(isPresented: $store.newChatComposerPresented) { NewChatComposerSheet() }
+            .sheet(item: $store.newChatComposerRequest) { request in
+                NewChatComposerSheet(request: request)
+            }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
         }

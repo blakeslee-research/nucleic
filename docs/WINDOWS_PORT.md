@@ -168,9 +168,23 @@ root, brokerd spawn + wslc session/gateway warm-up (best-effort — a missing WS
 onboarding condition, not a dead host), engine wiring (pull progress → download-progress
 surface; reattach → gateway invalidation), `lan,relay` transport default,
 `SetConsoleCtrlHandler` → `stopSyncServer` + broker shutdown. Still open in hostd: the
-rendezvous file + local renderer loopback listener (blocked on items 10–11), DNS-SD
-advertise (item 13), PowerBlocker (item 9), and the post-reattach
-`ContainerManager.reconcile` sweep.
+rendezvous file + local renderer loopback listener (blocked on items 10–11 — and there is no
+exposed sync port to write into the file until the local listener exists) and DNS-SD advertise
+(item 13).
+
+**The post-reattach `ContainerManager.reconcile` sweep is NOT needed, and was removed from this
+list after being investigated (2026-07-30).** It was specified for a world where containers
+survive a broker restart — D13 Tier 2. Under Tier 1, which is what ships:
+- Tier 1 *terminates* the orphaned session, so no container survives for a sweep to find
+  (confirmed on hardware: the recovery run enumerated 5 containers and terminated them, §13.3).
+- `WslcContainerEngine.ensureRunning` reads `containerState` first and only creates when the
+  container is `absent`, so a vanished container is recreated on next use — it self-heals without
+  a sweep.
+- `ContainerManager.reconcile(activeSessions:)` only forwards to `engine.reconcileDisk(keepNames:)`
+  anyway. It would not clear the manager's own stale bookkeeping (`physicalNames`, the `active`
+  refcounts), so it was never the right tool for "the mechanism restarted underneath us" even in
+  principle.
+Revisit with Tier 2, where surviving containers make the reconcile meaningful again.
 
 **Item 14 (partial) — CI. WITHDRAWN, 2026-07-29 — see §14.0.** The authored
 `.github/workflows/windows.yml` was deleted rather than enabled; `windows/build.ps1` on the
@@ -358,6 +372,15 @@ dotnet test  windows/Nucleic.sln                                              # 
 dotnet build windows/NucleicBroker/NucleicBroker.csproj \
              -p:UseWslc=true -p:EnableWindowsTargeting=true                   # the REAL facade
 ```
+
+**Limit of ssh-staging for SWIFT changes.** Copying individual files onto the Windows box works
+for self-contained ones (anything under `Sources/NucleicCore/Container/Windows/`,
+`JSONRPCConnection.swift`, `Hostd.swift`) and **fails for files coupled to the rest of the tree**.
+Patching a newer `AppStore.swift` onto a checkout at an older `origin/dev` produced errors naming
+*other* files' members (`SessionController.setRoutingNote`, `StartChatRequest`) — version skew, not
+a defect in the change. So a cross-cutting Swift change cannot be verified by staging: it needs the
+branch on `origin/dev` so the box can pull a coherent tree. Plan Swift work accordingly, or keep it
+inside the Windows-only files.
 
 `EnableWindowsTargeting=true` is what lets a non-Windows SDK restore the Windows targeting packs;
 the preview NuGet itself is public, so it restores anywhere. The same trick reads the API surface

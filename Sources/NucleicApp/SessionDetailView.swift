@@ -87,16 +87,14 @@ struct SessionDetailView: View {
     /// Override: under "Only on home view", still surface the pill here when this chat's model's
     /// provider has an active incident (see `showsStatusIndicator`).
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
-    /// Intelligence routing (the slider): on by default; the Settings toggle restores the
-    /// manual Model + Effort menus. A chat only routes if it *started* routed
-    /// (`session.routedPurpose != nil`) — see `intelligenceRoutingActive`.
+    /// Intelligence routing: on by default; the Settings toggle restores the manual
+    /// Model + Effort menus. Routing is a CHAT-CREATION decision only — a chat that
+    /// *started* routed (`session.routedPurpose != nil`) shows the routed chip, but its
+    /// model/effort never change mid-chat: switching models or efforts on a running chat
+    /// invalidates the provider's prompt cache, so every subsequent turn re-pays the full
+    /// context at uncached rates — the opposite of what routing exists to do. Only a
+    /// deliberate manual pick from the chip's menu changes a running chat.
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
-    /// The slider's level for the next turn. Seeded from the session's recorded routed
-    /// level when the chat opens; changing it re-routes the next turn immediately.
-    @State private var intelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
-    /// Classifies the in-flight draft's purpose (debounced) so the next turn's routing is
-    /// resolved by send time. Created on appear.
-    @State private var purposeService: PromptPurposeService?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -399,15 +397,10 @@ struct SessionDetailView: View {
 
     private var modelMenu: some View {
         Menu {
-            // The way back to routed mode for a chat that left it (or never started in it) —
-            // restores by routing the next turn now, which re-records the provenance flag.
-            if intelligenceSliderEnabled, backendSupportsRouting, !isOrchestra,
-                store.openHostID == nil, session?.routedPurpose == nil {
-                Button("Use Intelligence Slider", systemImage: OrchestraStyle.symbol) {
-                    Task { await applyRoutedSelection(purposeService?.verdict) }
-                }
-                Divider()
-            }
+            // Deliberately NO "route this chat now" item: routing decisions are made once,
+            // at creation — re-routing a running chat would switch its model and invalidate
+            // the provider's prompt cache (see `intelligenceSliderEnabled`). A chat that
+            // left routed mode (or never started in it) stays manual for its lifetime.
             // A session's backend is fixed at creation, so only offer same-backend models.
             ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button { Task { await store.setOpenSessionModel(sku) } } label: {
@@ -532,54 +525,44 @@ struct SessionDetailView: View {
         return !ModelCatalog.autoReasoningBackends.contains(backend)
     }
 
-    /// Whether the next turn's model/effort route through the Intelligence slider: the
-    /// feature is on, this chat *started* routed (or was restored to routing — the recorded
-    /// provenance doubles as the per-chat flag), the backend is routable, the chat is local
-    /// (the note doesn't ride the wire), and the Orchestra latch isn't on (its effort is
-    /// fixed; the model menu is the only sensible control there).
+    /// Whether this chat shows the routed chip: the feature is on, the chat *started*
+    /// routed (the recorded provenance doubles as the per-chat flag), the backend is
+    /// routable, the chat is local (the note doesn't ride the wire), and the Orchestra
+    /// latch isn't on. Display + manual-escape only — the routed pick itself is fixed at
+    /// creation and is never recomputed mid-chat (prompt-cache invalidation; see
+    /// `intelligenceSliderEnabled`).
     private var intelligenceRoutingActive: Bool {
         intelligenceSliderEnabled && backendSupportsRouting && !isOrchestra
             && store.openHostID == nil && session?.routedPurpose != nil
     }
 
-    /// Backends whose provider currently reports an unresolved incident (demoted, never
-    /// dropped, by the router).
-    private var degradedProviders: Set<BackendID> {
-        var degraded = Set<BackendID>()
-        for feed in store.statusFeeds where feed.hasActiveIncident {
-            switch feed.provider {
-            case .claude: degraded.insert(.claudeCode)
-            case .openai: degraded.insert(.codex)
-            case .xai: degraded.insert(.grok)
-            }
-        }
-        return degraded
+    /// Whether the chat's own lane is inside a reached quota window right now — the
+    /// provider as a whole, or this model's family. Used only to HOLD a send (with the
+    /// draft restored) until the window resets or the user deliberately overrides; it
+    /// never re-routes: the chat's model/effort are fixed at creation (prompt-cache
+    /// invalidation — see `intelligenceSliderEnabled`).
+    private var sessionQuotaBlocked: Bool {
+        let limits = store.intelligenceRoutingLimits
+        let lane = session?.backend == .codexExec ? BackendID.codex : session?.backend
+        if let lane, limits.providers.contains(lane) { return true }
+        return limits.contains(model: effectiveModel)
     }
 
-    /// Route the next turn at the current level from `verdict` (or the conservative general
-    /// row), *within this chat's fixed backend*, and apply it through the same setters the
-    /// manual menus use — so downstream (controller latch rules included) is identical.
-    private func applyRoutedSelection(_ verdict: PurposeVerdict?) async {
-        guard let session, backendSupportsRouting else { return }
-        let resolution = IntelligenceRouter.route(
-            purpose: verdict?.purpose ?? .general,
-            level: intelligenceLevel,
-            connected: store.connectedProviders,
-            backendLock: session.backend,
-            degraded: degradedProviders,
-            codexPro: store.isCodexPro,
-            fallback: (effectiveModel, effectiveEffort))
-        if resolution.model != session.model { await store.setOpenSessionModel(resolution.model) }
-        if resolution.effort != session.effort { await store.setOpenSessionEffort(resolution.effort) }
-        await store.setOpenSessionRoutingNote(RoutingNote(resolution))
-    }
-
-    /// The chip beside the in-session slider: what the next turn runs ("→ Opus 5 · medium"),
-    /// why in the tooltip, and — via its menu — the manual escape hatch (same-backend models
-    /// only; the backend is fixed at creation). A manual pick clears the routing note, which
-    /// swaps this row back to the classic menus.
+    /// Compact manual escape hatch shown for a routed chat (stable icon footprint — a
+    /// changing model label used to resize this menu and shove its row around). What this
+    /// chat runs, and why, live in the tooltip. A manual pick clears the routing note,
+    /// which swaps this row back to the classic menus for the rest of the chat's life —
+    /// routing decisions themselves are made only at creation.
     private var routedChip: some View {
-        Menu {
+        // Precomputed: composing these inline in `.help` blows the type-checker budget.
+        let routed = "Routed to \(ModelCatalog.displayName(effectiveModel)) · "
+            + "\(ModelCatalog.effortDisplayName(effectiveEffort)) when this chat started. "
+        let reason = session?.routedReason.map { "\($0). " } ?? ""
+        let helpText = routed + reason
+            + "The model and effort stay fixed for the whole chat (switching mid-chat would "
+            + "invalidate the provider's prompt cache) — pick a model here only if you "
+            + "deliberately want to change that."
+        return Menu {
             ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
                 Button {
                     Task {
@@ -593,21 +576,15 @@ struct SessionDetailView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "sparkle").font(.caption2).foregroundStyle(.secondary)
-                Text("\(ModelCatalog.displayName(effectiveModel)) · \(ModelCatalog.effortDisplayName(effectiveEffort))")
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
+            Image(systemName: "slider.horizontal.3")
+                .frame(width: 16, height: 16)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .controlSize(.small)
         .fixedSize()
-        .help((session?.routedReason.map { "\($0). " } ?? "")
-            + "Routed for the next turn — pick a model here to choose manually for this chat.")
+        .accessibilityLabel("Override routed model")
+        .help(helpText)
     }
 
     private var autoToggle: some View {
@@ -1458,11 +1435,27 @@ struct SessionDetailView: View {
         return store.statusFeed(for: provider)?.hasActiveIncident == true
     }
 
-    /// Whether there's something to send: typed text, or staged attachments on their own (an
-    /// attachment-only message is allowed — the references become the message body).
-    private var canSend: Bool {
+    private var hasSendableContent: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
+
+    /// An existing routed chat never changes model or backend (creation-time routing —
+    /// see `intelligenceSliderEnabled`), so when its lane sits inside a reached quota
+    /// window the only honest option is to disable send until the window resets (or the
+    /// user deliberately overrides via the routing menu).
+    private var routedRouteAvailable: Bool {
+        !intelligenceRoutingActive || !sessionQuotaBlocked
+    }
+
+    /// The send button's tooltip while quota-held (mirrors the send guard's message).
+    private var quotaHoldNote: String {
+        "\(ModelCatalog.displayName(effectiveModel))'s provider has reached its usage "
+            + "limit — send again after the window resets, or pick another model from "
+            + "this chat's routing menu."
+    }
+
+    /// Whether there is content and a usable routed destination.
+    private var canSend: Bool { hasSendableContent && routedRouteAvailable }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1568,9 +1561,11 @@ struct SessionDetailView: View {
                                 SubmitKeyIcon(mode: submitMode)
                             }
                             .buttonStyle(.plain)
-                            .help(isBusy
-                                ? "Queue this message — it sends when the agent finishes its turn"
-                                : submitMode.detail)
+                            .help(routedRouteAvailable
+                                ? (isBusy
+                                    ? "Queue this message — it sends when the agent finishes its turn"
+                                    : submitMode.detail)
+                                : quotaHoldNote)
                             // Locked while another device is typing here — the mesh-wide "one typer
                             // per session" contract, matching the disabled field beside it.
                             .disabled(!canSend || remoteTyping != nil)
@@ -1599,12 +1594,10 @@ struct SessionDetailView: View {
                 }
                 Spacer()
                 if intelligenceRoutingActive {
-                    IntelligenceSlider(level: $intelligenceLevel, enabled: !isArchived)
-                        .onChange(of: intelligenceLevel) { _, _ in
-                            // A level change re-routes the next turn right away, so the chip
-                            // (and the session's recorded model/effort) never lie.
-                            Task { await applyRoutedSelection(purposeService?.verdict) }
-                        }
+                    // No slider in-session: the level (and the routed pick) are fixed at
+                    // creation — see the cache-invalidation note on
+                    // `intelligenceSliderEnabled`. The chip shows what this chat runs and
+                    // why; its menu is the deliberate manual escape hatch.
                     routedChip
                 } else {
                     modelMenu
@@ -1629,21 +1622,6 @@ struct SessionDetailView: View {
                 if store.openHostID == nil, isControlProject, session?.auto == false {
                     await store.setOpenSessionAuto(true)
                 }
-                // Seed the slider from the chat's recorded routed level (falling back to the
-                // app default), and stand up the purpose classifier for per-turn re-routes.
-                intelligenceLevel = session?.routedLevel.flatMap(IntelligenceLevel.init(rawValue:))
-                    ?? ModelCatalog.storedDefaultIntelligenceLevel
-                if purposeService == nil {
-                    purposeService = PromptPurposeService(intelligence: store.intelligence)
-                }
-            }
-            // Classify-as-you-type for the next turn (debounced via the id-keyed task —
-            // see NewChatComposer's twin).
-            .task(id: PromptPurposeService.normalizedHash(draft)) {
-                guard intelligenceRoutingActive else { return }
-                try? await Task.sleep(for: .milliseconds(700))
-                guard !Task.isCancelled else { return }
-                await purposeService?.draftChanged(draft)
             }
             .font(.callout)
             // The mode/model controls go inert (and dim) alongside the field in an
@@ -1769,7 +1747,7 @@ struct SessionDetailView: View {
     /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
     /// attachments on their own (which the stash carries along with the prompt).
     private var hasStashableDraft: Bool {
-        !isArchived && canSend
+        !isArchived && hasSendableContent
     }
 
     /// Set the typed prompt (and anything staged with it) aside and clear the composer, tagged
@@ -1790,6 +1768,13 @@ struct SessionDetailView: View {
     }
 
     private func send() {
+        // Quota hold: a routed chat never changes model mid-chat (prompt-cache — see
+        // `intelligenceSliderEnabled`), so a reached window on its lane refuses the send
+        // outright, draft untouched, instead of launching a turn the backend will reject.
+        guard routedRouteAvailable else {
+            store.lastError = quotaHoldNote
+            return
+        }
         // Locked while another device is typing here (mirrors the disabled field/button —
         // this guards the keyboard path against a lock landing mid-keystroke).
         guard remoteTyping == nil else { return }
@@ -1809,13 +1794,10 @@ struct SessionDetailView: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
-            // Routed chats re-pick model/effort for this turn from the message's purpose —
-            // resolved from the classify-as-you-type cache (a short grace wait at most),
-            // applied through the same setters the menus use, then the send proceeds.
-            if intelligenceRoutingActive, let service = purposeService {
-                let verdict = await service.resolveForSend(trimmed)
-                await applyRoutedSelection(verdict)
-            }
+            // Deliberately NO re-routing here: a routed chat keeps its creation-time
+            // model/effort for every turn (mid-chat switches invalidate the provider's
+            // prompt cache — see `intelligenceSliderEnabled`). The quota hold at the top
+            // of `send()` already refused a limited lane before the draft was cleared.
             await store.sendToOpenSession(text, attachments: pending)
         }
     }

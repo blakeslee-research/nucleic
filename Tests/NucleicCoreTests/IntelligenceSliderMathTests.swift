@@ -60,6 +60,13 @@ import Testing
                 IntelligenceSliderMath.nearestLevel(fraction: pulled)
                     == IntelligenceSliderMath.nearestLevel(fraction: raw))
         }
+        // Crossing a midpoint is continuous: attraction fades out before nearest flips.
+        let midpoint = 0.125
+        #expect(IntelligenceSliderMath.magnetized(fraction: midpoint) == midpoint)
+        let justBelow = IntelligenceSliderMath.magnetized(fraction: midpoint - 0.000_001)
+        let justAbove = IntelligenceSliderMath.magnetized(fraction: midpoint + 0.000_001)
+        #expect(abs(justAbove - justBelow) < 0.000_01)
+
         // Full strength is a hard snap; zero strength is identity.
         #expect(IntelligenceSliderMath.magnetized(fraction: 0.6, strength: 1) == 0.5)
         #expect(IntelligenceSliderMath.magnetized(fraction: 0.6, strength: 0) == 0.6)

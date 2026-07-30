@@ -36,7 +36,13 @@ import Testing
         #expect(CodexAppServerBackend.approvalsReviewer(autoApprove: false) == "user")
     }
 
-    @Test func acceptsSolProWireEffortAndRejectsUnknownValues() {
+    @Test func acceptsSupportedMaxAndSolProWireEfforts() {
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "max", model: "gpt-5.6-sol", codexPro: false) == "max")
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "max", model: "gpt-5.6-terra", codexPro: false) == "max")
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "max", model: "gpt-5.5", codexPro: true) == nil)
         #expect(CodexAppServerBackend.acceptedReasoningEffort(
             "ultra", model: "gpt-5.6-sol", codexPro: true) == "ultra")
         #expect(CodexAppServerBackend.acceptedReasoningEffort(

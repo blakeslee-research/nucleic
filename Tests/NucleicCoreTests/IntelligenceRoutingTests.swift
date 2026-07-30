@@ -168,6 +168,16 @@ import Testing
 
     // MARK: Constraints
 
+    @Test func gpt56ExposesMaxIndependentOfProPlan() {
+        for sku in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+            #expect(EffortLadder.efforts(for: sku, codexPro: false).last == "max")
+        }
+        #expect(!EffortLadder.efforts(for: "gpt-5.5", codexPro: true).contains("max"))
+        #expect(
+            EffortLadder.efforts(for: "gpt-5.6-sol", codexPro: true)
+                == ["low", "medium", "high", "xhigh", "max", "ultra"])
+    }
+
     @Test func pinRestrictsToThePinnedProvider() {
         for purpose in allPurposes {
             for level in allLevels {
@@ -212,6 +222,78 @@ import Testing
             purpose: .backendImpl, level: .balanced, connected: [.claudeCode, .codex],
             degraded: [.claudeCode, .codex], fallback: fallback)
         #expect(allDown.model == healthy.model)
+    }
+
+    @Test func reachedQuotaWindowsBecomeTemporaryRoutingLimits() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let future = now.addingTimeInterval(600)
+        let claude = SubscriptionUsage(
+            fiveHour: UsageWindow(utilization: 100, resetsAt: future),
+            sevenDay: nil,
+            sevenDayOpus: UsageWindow(utilization: 100, resetsAt: future),
+            sevenDaySonnet: nil)
+        let codex = CodexUsage(weekly: CodexUsageWindow(
+            utilization: 100, windowMinutes: 10_080, resetsAt: future))
+        let limits = IntelligenceRouter.Limits(
+            claudeUsage: claude, codexUsage: codex,
+            claudeRateLimit: nil, now: now)
+
+        #expect(limits.providers == [.claudeCode, .codex])
+        #expect(limits.models.contains("claude-opus-5"))
+        // The same stale snapshots stop excluding routes as soon as their reset passes.
+        let reset = IntelligenceRouter.Limits(
+            claudeUsage: claude, codexUsage: codex,
+            claudeRateLimit: nil, now: future)
+        #expect(reset.providers.isEmpty)
+        #expect(reset.models.isEmpty)
+
+        // With no OAuth snapshot, the Claude stream rejection is the coarse fallback.
+        let coarse = IntelligenceRouter.Limits(
+            claudeUsage: nil, codexUsage: nil,
+            claudeRateLimit: RateLimit(status: "rejected", resetsAt: future), now: now)
+        #expect(coarse.providers == [.claudeCode])
+        let coarseReset = IntelligenceRouter.Limits(
+            claudeUsage: nil, codexUsage: nil,
+            claudeRateLimit: RateLimit(status: "rejected", resetsAt: future), now: future)
+        #expect(coarseReset.providers.isEmpty)
+    }
+
+    @Test func limitedPreferredProviderFallsThroughToOtherRankedLane() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .backendImpl, level: .balanced,
+            connected: [.claudeCode, .codex], limits: .init(providers: [.codex]),
+            fallback: fallback)
+        #expect(BackendID.forModel(resolution.model) == .claudeCode)
+        #expect(resolution.isAvailable)
+        #expect(resolution.reason.contains("usage limit"))
+    }
+
+    @Test func quotaTemporarilyOverridesProviderPin() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .balanced,
+            connected: [.claudeCode, .codex], pinned: .claudeCode,
+            limits: .init(providers: [.claudeCode]), fallback: fallback)
+        #expect(BackendID.forModel(resolution.model) == .codex)
+        #expect(resolution.reason.contains("pinned provider"))
+    }
+
+    @Test func modelFamilyLimitUsesNearestSamePurposeMatch() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .balanced,
+            connected: [.claudeCode], pinned: .claudeCode,
+            limits: .init(models: ["claude-opus-5"]), fallback: fallback)
+        #expect(resolution.model == "claude-sonnet-5")
+        #expect(resolution.isAvailable)
+        #expect(resolution.reason.contains("nearest available match"))
+    }
+
+    @Test func fullyLimitedLockedBackendIsUnavailable() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .debugging, level: .deep,
+            connected: [.claudeCode, .codex], backendLock: .claudeCode,
+            limits: .init(providers: [.claudeCode]), fallback: fallback)
+        #expect(!resolution.isAvailable)
+        #expect(resolution.reason.contains("every compatible model"))
     }
 
     // MARK: Misroute damage bound

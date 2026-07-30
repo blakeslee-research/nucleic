@@ -26,14 +26,14 @@ public enum EffortLadder {
     ]
 
     /// The effort levels `sku` actually supports for this account. ACP wrappers expose only
-    /// "Auto"; ordinary Codex models top out at "xhigh"; a ChatGPT Pro account additionally
-    /// gets Sol's `ultra` wire mode; Claude models support the full range including "max".
+    /// "Auto"; GPT-5.6 models support "max"; a ChatGPT Pro account additionally gets Sol's
+    /// `ultra` wire mode; older Codex models top out at "xhigh".
     public static func efforts(for sku: String, codexPro: Bool = false) -> [String] {
         if let backend = BackendID.forModel(sku), autoReasoningBackends.contains(backend) {
             return autoEfforts
         }
         if sku == "gpt-5.6-sol", codexPro {
-            return Array(efforts.prefix(4)) + [proEffort]
+            return efforts + [proEffort]
         }
         guard let cap = effortCap(for: sku), let idx = efforts.firstIndex(of: cap) else {
             return efforts
@@ -43,7 +43,8 @@ public enum EffortLadder {
 
     /// Highest effort `sku` supports, or `nil` for the full range.
     private static func effortCap(for sku: String) -> String? {
-        BackendID.forModel(sku) == .codex ? "xhigh" : nil
+        if sku.hasPrefix("gpt-5.6-") { return "max" }
+        return BackendID.forModel(sku) == .codex ? "xhigh" : nil
     }
 
     /// Clamp `effort` to what `sku` supports, so switching to a model with a lower cap can't
@@ -56,8 +57,12 @@ public enum EffortLadder {
     }
 }
 
-/// Intelligence-routing provenance carried onto a `Session` at creation (and per-turn via
-/// `SessionController.setRoutingNote`) — pure transparency for the "why this model" UI.
+/// Intelligence-routing provenance carried onto a `Session` at creation — pure
+/// transparency for the "why this model" UI. Routing is a creation-time decision: the
+/// routed model/effort never change mid-chat (a mid-chat switch invalidates the
+/// provider's prompt cache and re-pays the whole context at uncached rates), so this
+/// note is only ever *cleared* afterwards (`SessionController.setRoutingNote(nil)`,
+/// when the user deliberately overrides), never rewritten.
 public struct RoutingNote: Sendable, Equatable {
     public var purpose: PromptPurpose
     public var level: IntelligenceLevel
@@ -98,6 +103,62 @@ public enum IntelligenceRouter {
         }
     }
 
+    /// Temporary quota exclusions applied on top of the purpose ranking. Provider-wide
+    /// windows remove a whole lane; Claude model-family windows remove only that family so
+    /// another Claude model can still be the nearest usable match.
+    public struct Limits: Sendable, Equatable {
+        public var providers: Set<BackendID>
+        public var models: Set<String>
+
+        public init(providers: Set<BackendID> = [], models: Set<String> = []) {
+            self.providers = providers
+            self.models = models
+        }
+
+        public init(
+            claudeUsage: SubscriptionUsage?, codexUsage: CodexUsage?,
+            claudeRateLimit: RateLimit?, now: Date
+        ) {
+            var providers = Set<BackendID>()
+            var models = Set<String>()
+            let claudeWindows = [
+                claudeUsage?.fiveHour, claudeUsage?.sevenDay,
+                claudeUsage?.sevenDayOpus, claudeUsage?.sevenDaySonnet,
+            ]
+            let hasPreciseClaudeUsage = claudeWindows.contains { $0 != nil }
+            func reached(_ window: UsageWindow?) -> Bool {
+                window.map { $0.utilization(at: now) >= 100 } ?? false
+            }
+
+            if reached(claudeUsage?.fiveHour) || reached(claudeUsage?.sevenDay) {
+                providers.insert(.claudeCode)
+            } else if !hasPreciseClaudeUsage,
+                      claudeRateLimit?.status == "rejected",
+                      claudeRateLimit?.resetsAt.map({ now < $0 }) ?? true {
+                // The stream event is a coarse Claude-only fallback when the richer OAuth
+                // snapshot is unavailable.
+                providers.insert(.claudeCode)
+            }
+            if reached(claudeUsage?.sevenDayOpus) {
+                models.formUnion(IntelligenceRouter.routedModels.filter { $0.hasPrefix("claude-opus") })
+            }
+            if reached(claudeUsage?.sevenDaySonnet) {
+                models.formUnion(IntelligenceRouter.routedModels.filter { $0.hasPrefix("claude-sonnet") })
+            }
+            if codexUsage?.weekly?.utilization(at: now) ?? 0 >= 100 {
+                providers.insert(.codex)
+            }
+            self.init(providers: providers, models: models)
+        }
+
+        public func contains(model sku: String) -> Bool {
+            if models.contains(sku) { return true }
+            guard let backend = BackendID.forModel(sku) else { return false }
+            let normalized = backend == .codexExec ? BackendID.codex : backend
+            return providers.contains(normalized)
+        }
+    }
+
     /// What the router decided and why — the composer passes `model`/`effort` straight into
     /// the existing start path (concrete strings; downstream plumbing unchanged), and the
     /// resolved chip + session routing note surface `reason`.
@@ -107,16 +168,18 @@ public enum IntelligenceRouter {
         public var purpose: PromptPurpose
         public var level: IntelligenceLevel
         public var reason: String
+        public var isAvailable: Bool
 
         public init(
             model: String, effort: String, purpose: PromptPurpose,
-            level: IntelligenceLevel, reason: String
+            level: IntelligenceLevel, reason: String, isAvailable: Bool = true
         ) {
             self.model = model
             self.effort = effort
             self.purpose = purpose
             self.level = level
             self.reason = reason
+            self.isAvailable = isAvailable
         }
     }
 
@@ -215,6 +278,30 @@ public enum IntelligenceRouter {
         ],
     ]
 
+    /// Every SKU the matrix can produce. Kept derived from the matrix so quota-family
+    /// exclusions automatically cover new cells without a second catalog to maintain.
+    static var routedModels: Set<String> {
+        Set(matrix.values.flatMap { $0.values }.flatMap { $0 }.map(\.sku))
+    }
+
+    /// The requested cell is the primary ranking. If quota removes all of its usable
+    /// candidates, walk lower levels of the same purpose from nearest to cheapest before
+    /// considering higher levels. This preserves the user budget whenever possible while
+    /// still providing a same-purpose match for a single-provider account.
+    private static func rankedCandidates(
+        purpose: PromptPurpose, level: IntelligenceLevel
+    ) -> [Candidate] {
+        let row = matrix[purpose] ?? matrix[.general] ?? [:]
+        let lower = IntelligenceLevel.allCases
+            .filter { $0 <= level }
+            .sorted { $0.rawValue > $1.rawValue }
+        let higher = IntelligenceLevel.allCases
+            .filter { $0 > level }
+            .sorted { $0.rawValue < $1.rawValue }
+        var seen = Set<String>()
+        return (lower + higher).flatMap { row[$0] ?? [] }.filter { seen.insert($0.sku).inserted }
+    }
+
     /// One-line research rationale per model family, composed into `Resolution.reason` so
     /// the chip tooltip explains *why* this model, not just which.
     static func rationale(for sku: String, effort: String) -> String {
@@ -236,17 +323,14 @@ public enum IntelligenceRouter {
 
     /// Pick the (model, effort) for `purpose` at `level`.
     ///
-    /// - `connected`: backends the user can actually run (`ProviderAvailability`) — a
-    ///   candidate on an unconnected provider is never offered.
-    /// - `pinned`: the Settings provider pin; restricts candidates to that backend.
-    /// - `backendLock`: in-session routing — the chat's backend is fixed at creation, so
-    ///   only same-backend candidates apply (`.codexExec` counts as the Codex lane). A
-    ///   locked backend is by definition reachable, so it's treated as connected.
-    /// - `degraded`: backends with an active status incident — demoted behind healthy
-    ///   lanes, never eliminated (if every lane is degraded, degradation is ignored).
-    /// - `fallback`: what to run when no candidate survives (the caller passes its
-    ///   resolved default, e.g. `ModelCatalog.resolvedDefault`), so the router never
-    ///   invents a SKU outside the catalog's own default logic.
+    /// - `connected`: backends the user can actually run (`ProviderAvailability`).
+    /// - `pinned`: the preferred Settings provider. It remains strict while usable, but
+    ///   is temporarily bypassed when quota blocks every candidate on that provider.
+    /// - `backendLock`: in-session routing. The fixed backend cannot be bypassed, but a
+    ///   model-family limit may choose the nearest model on that same backend.
+    /// - `degraded`: active provider incidents are demoted, never eliminated.
+    /// - `limits`: reached provider or model-family quota windows are hard exclusions.
+    /// - `fallback`: the resolved app default used when routing has no catalog candidate.
     public static func route(
         purpose: PromptPurpose,
         level: IntelligenceLevel,
@@ -254,29 +338,56 @@ public enum IntelligenceRouter {
         pinned: BackendID? = nil,
         backendLock: BackendID? = nil,
         degraded: Set<BackendID> = [],
+        limits: Limits = Limits(),
         codexPro: Bool = false,
         fallback: (model: String, effort: String)
     ) -> Resolution {
-        let cell = matrix[purpose]?[level] ?? matrix[.general]?[level] ?? []
-        // `.codexExec` runs the same models as `.codex`; normalize the lane comparisons.
-        func lane(_ backend: BackendID) -> BackendID { backend == .codexExec ? .codex : backend }
-
-        var reachable = connected
-        if let lock = backendLock { reachable.insert(lane(lock)) }
-
-        var eligible = cell.filter { candidate in
-            guard let backend = BackendID.forModel(candidate.sku) else { return false }
-            if !reachable.contains(lane(backend)) { return false }
-            if let pin = pinned, lane(backend) != lane(pin) { return false }
-            if let lock = backendLock, lane(backend) != lane(lock) { return false }
-            return true
+        let ranked = rankedCandidates(purpose: purpose, level: level)
+        func lane(_ backend: BackendID) -> BackendID {
+            backend == .codexExec ? .codex : backend
         }
-        // Demote (never drop) degraded lanes: a healthy second lane beats a degraded first,
-        // but with every lane degraded the original ranking stands.
+        func candidateLane(_ candidate: Candidate) -> BackendID? {
+            BackendID.forModel(candidate.sku).map(lane)
+        }
+
+        var reachable = Set(connected.map(lane))
+        if let lock = backendLock { reachable.insert(lane(lock)) }
+        let lockedLane = backendLock.map(lane)
+        func structurallyEligible(_ candidate: Candidate) -> Bool {
+            guard let backend = candidateLane(candidate), reachable.contains(backend) else { return false }
+            return lockedLane == nil || backend == lockedLane
+        }
+
+        let quotaEligible = ranked.filter {
+            structurallyEligible($0) && !limits.contains(model: $0.sku)
+        }
+        var pinBypassedForLimit = false
+        var eligible: [Candidate]
+        if let pinnedLane = pinned.map(lane) {
+            let onPin = quotaEligible.filter { candidateLane($0) == pinnedLane }
+            let limitedOnPin = ranked.contains {
+                structurallyEligible($0) && candidateLane($0) == pinnedLane
+                    && limits.contains(model: $0.sku)
+            }
+            if !onPin.isEmpty {
+                eligible = onPin
+            } else if limitedOnPin, lockedLane == nil {
+                // A pin expresses preference, not a request to launch against a provider
+                // known to be rejecting work. Restore it automatically after the reset.
+                eligible = quotaEligible
+                pinBypassedForLimit = true
+            } else {
+                eligible = []
+            }
+        } else {
+            eligible = quotaEligible
+        }
+
+        // Demote (never drop) degraded lanes after quota filtering. A healthy alternative
+        // wins, but if all remaining lanes have incidents the purpose ranking stands.
         var demoted = false
         let healthy = eligible.filter { candidate in
-            guard let backend = BackendID.forModel(candidate.sku) else { return false }
-            return !degraded.contains(lane(backend))
+            candidateLane(candidate).map { !degraded.map(lane).contains($0) } ?? false
         }
         if !healthy.isEmpty, healthy.count < eligible.count {
             demoted = true
@@ -284,21 +395,37 @@ public enum IntelligenceRouter {
         }
 
         guard let pick = eligible.first else {
-            let clamped = EffortLadder.clampedEffort(fallback.effort, for: fallback.model, codexPro: codexPro)
+            let clamped = EffortLadder.clampedEffort(
+                fallback.effort, for: fallback.model, codexPro: codexPro)
+            let quotaBlockedRoute = limits.contains(model: fallback.model) || ranked.contains {
+                structurallyEligible($0) && limits.contains(model: $0.sku)
+            }
+            let reason = quotaBlockedRoute
+                ? "\(purpose.displayName) · \(level.displayName) — every compatible model is at its usage limit"
+                : "\(purpose.displayName) · \(level.displayName) — no routed candidate on a connected provider, using your default"
             return Resolution(
                 model: fallback.model, effort: clamped, purpose: purpose, level: level,
-                reason: "\(purpose.displayName) · \(level.displayName) — no routed candidate "
-                    + "on a connected provider, using your default")
+                reason: reason, isAvailable: !quotaBlockedRoute)
         }
 
         var effort = pick.effort
         if pick.ultraEligible, codexPro, level == .max {
-            effort = EffortLadder.proEffort  // Sol's Pro-only deep mode, worth it only at Max
+            effort = EffortLadder.proEffort
         }
         effort = EffortLadder.clampedEffort(effort, for: pick.sku, codexPro: codexPro)
 
+        let selectedIndex = ranked.firstIndex(of: pick) ?? 0
+        let preferredWasLimited = ranked[..<selectedIndex].contains {
+            structurallyEligible($0) && limits.contains(model: $0.sku)
+        }
         var reason = "\(purpose.displayName) · \(level.displayName) — \(rationale(for: pick.sku, effort: effort))"
+        if pinBypassedForLimit {
+            reason += " (pinned provider is at its usage limit; using the nearest available provider)"
+        } else if preferredWasLimited {
+            reason += " (preferred route is at its usage limit; using the nearest available match)"
+        }
         if demoted { reason += " (preferred lane has a provider incident)" }
-        return Resolution(model: pick.sku, effort: effort, purpose: purpose, level: level, reason: reason)
+        return Resolution(
+            model: pick.sku, effort: effort, purpose: purpose, level: level, reason: reason)
     }
 }

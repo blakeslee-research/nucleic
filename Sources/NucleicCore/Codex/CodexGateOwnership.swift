@@ -20,6 +20,13 @@ public enum CodexGateOwnership {
     /// The env var carrying the per-session MCP bearer token, so it stays out of any config file.
     public static let tokenEnvVar = "NUCLEIC_MCP_TOKEN"
 
+    /// Codex has no literal "disabled" value for an MCP server's per-call timeout. Pin it to the
+    /// signed 32-bit maximum (about 68 years), the same effectively-unbounded value Nucleic uses
+    /// for Claude's `MCP_TOOL_TIMEOUT`. Nucleic-owned tools include human approvals and long-running
+    /// host/VM/container commands; their lifetime is controlled by Nucleic and the user, not by the
+    /// agent client's default timeout.
+    public static let toolTimeoutSeconds = 2_147_483_647
+
     /// Global `codex` args (before the `exec`/`app-server` subcommand) that strip Codex's review
     /// layer for a containerized run. `-c features.<name>=<bool>` is Codex's documented feature
     /// override (the same thing `--disable <FEATURE>` writes).
@@ -32,12 +39,15 @@ public enum CodexGateOwnership {
     /// `default_tools_approval_mode` (`auto | prompt | writes | approve`) defaults to `auto`, which
     /// routes every call on this server back through the approval layer above — the second half of
     /// the same interference, and the half that survives even when the guardian is off. `approve`
-    /// pre-approves the `nucleic` server specifically; nothing else is affected.
+    /// pre-approves the `nucleic` server specifically; nothing else is affected. `tool_timeout_sec`
+    /// is effectively unbounded because these calls may legitimately wait on a person or a lengthy
+    /// build; the tool implementations retain their own operation-specific bounds where needed.
     public static func nucleicMCPArgs(port: UInt16) -> [String] {
         [
             "-c", "mcp_servers.nucleic.url=\"http://127.0.0.1:\(port)/mcp\"",
             "-c", "mcp_servers.nucleic.bearer_token_env_var=\"\(tokenEnvVar)\"",
             "-c", "mcp_servers.nucleic.default_tools_approval_mode=\"approve\"",
+            "-c", "mcp_servers.nucleic.tool_timeout_sec=\(toolTimeoutSeconds)",
         ]
     }
 }

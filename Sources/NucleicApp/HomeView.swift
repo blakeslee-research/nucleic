@@ -54,7 +54,7 @@ struct HomeView: View {
                 // The hero: greeting and composer as one block, so the page opens on its
                 // primary action instead of on a wall of statistics. The dashboard's panels
                 // follow underneath, at the same measure.
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 28) {
                     HStack(alignment: .center, spacing: 16) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Hi, \(firstName)")

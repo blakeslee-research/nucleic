@@ -19,6 +19,15 @@ is simultaneously overkill (hundreds of ms, a whole LLM) and underfit (no task-s
 training; prompt-engineering ceiling). An 8-way intent classifier over short coding prompts
 is a classic small-model problem.
 
+The existing `IntelligenceRouter.matrix` is also the model ranking: each purpose × level
+cell orders its preferred provider lanes. Runtime quota is a hard availability constraint,
+not another classification signal. A reached Claude/Codex provider window removes that lane;
+a reached Claude model-family window removes that family only. The router then keeps the
+current cell ranking, walks lower same-purpose levels before higher ones for the nearest
+budget-safe match, and temporarily bypasses a provider pin only when that pin is quota-blocked.
+An existing chat keeps its fixed backend, so it may substitute a same-backend model but blocks
+send when the entire backend is limited. All exclusions disappear automatically at reset.
+
 **Goals**
 
 1. **Accuracy:** ≥ 95% on the held-out eval set (vs. the ~90% acceptance gate the layered
@@ -393,9 +402,10 @@ split decides everything:
   nothing.
 - **Routing stays in hostd (single source of truth).** Add an additive request/response
   pair to the sync protocol: the renderer sends draft-purpose + level
-  (`WireRouteIntelligence { purposeRaw, level, backendLockRaw? }`), hostd answers with the
+  (`WireRouteIntelligence { purposeRaw, level }` — a **new-chat-composer verb**: routing
+  is a creation-time decision, see the resolved note in §9), hostd answers with the
   `IntelligenceRouter` resolution (model, effort, reason) — hostd applies connected
-  providers, the pin, degradation, codexPro, and clamps, exactly as the macOS composers do
+  providers, the pin, live quota exclusions, degradation, codexPro, and clamps, exactly as the macOS composers do
   in-process. The chip renders the answer; send passes the resolved strings through the
   existing `startChat` verb unchanged. (Alternative considered: project the whole matrix
   wire-side like `WireModelCatalog` and route in the renderer — rejected for now; the
@@ -508,9 +518,14 @@ path to the slider later, for free.
   must never *keep* a dGPU awake — sessions on the GPU rung get the same idle-unload
   timer as deep's memory residency, and first-use TensorRT engine compilation happens off
   any user-visible path.
-- **Open:** should the in-session per-turn re-route also use the model on Windows
-  renderers, or only at chat start? (Proposed: same as macOS — every turn; the wire
-  request is cheap.)
+- **Resolved (2026-07-30): routing is chat-creation-only, on every platform.** An
+  earlier draft floated per-turn re-routing in-session; it is ruled out. Switching a
+  running chat's model — or even just its reasoning effort, on providers whose cache
+  keys include it — invalidates the provider's prompt cache, so every later turn
+  re-pays the full accumulated context at uncached input rates. On a long agentic chat
+  that can *multiply* cost, dwarfing anything smart routing saves. The classifier
+  therefore runs for the new-chat composer only; a running chat's model/effort change
+  only by the user's deliberate manual pick (which also clears the routing note).
 - **Open:** does the difficulty head (§4.3) ever graduate from advisory tooltip to an
   auto-level suggestion? Deliberately out of scope here — it changes what the slider
   *means* and deserves its own decision.
