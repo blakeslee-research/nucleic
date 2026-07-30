@@ -1,2 +1,5 @@
 numpy==2.5.1
+onnx==1.22.0
+onnxconverter-common==1.16.0
+onnxruntime==1.28.0
 transformers==5.14.1

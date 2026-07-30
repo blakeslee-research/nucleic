@@ -445,11 +445,17 @@ path to the slider later, for free.
 
 ## 8. Evaluation and rollout gates
 
-1. **Frozen test set** (~500+, incl. the 92 shipped fixtures): `purpose-lite` accuracy
-   ≥ 95%; per-purpose recall ≥ 85% (no label allowed to rot silently while the average
-   looks fine). **`purpose-deep`: ≥ 97% overall, and ≥ +5 points over lite on the frozen
-   *hard slice*** (the mixed-intent/ambiguous split §4.1 curates) — if deep can't beat
-   lite where it matters, it doesn't ship, however good its average. Within the deep
+1. **Frozen test set** (~500+, incl. the 92 shipped fixtures): on prompts with a
+   content-recoverable label, `purpose-lite` accuracy ≥ 95%; per-purpose recall ≥ 85%
+   (no label allowed to rot silently while the average looks fine). `vague-eval` is an
+   OOD **abstention** slice, not label-scored: those prompts deliberately omit the context
+   that would determine an 8-way truth, never enter training, and must resolve LOW at least
+   90% of the time. Counting accidental agreement with their synthetic labels as accuracy
+   was removed after the first real baseline made the category error measurable (§11).
+   **`purpose-deep`: ≥ 97% overall, and ≥ +5 points over lite on the label-scored frozen
+   *hard slice*** (the mixed-intent/ambiguous split §4.1 curates; `vague-eval` keeps its
+   separate abstention gate) — if deep can't beat lite where it matters, it doesn't ship,
+   however good its average. Within the deep
    ladder, large ships over base only on a ≥ 2-point hard-slice win (§4.3's ablation
    rule); otherwise base ships and the delta funds dataset work instead.
 2. **Tier-drift invariant** re-run over *model* predictions (not just heuristics), for
@@ -580,32 +586,53 @@ in `ml/purpose-classifier/README.md`.
   word-trigram Jaccard near-deduplication behind SimHash LSH candidate search, deterministic
   stratification by purpose/slice/primary language, and a fail-closed frozen-test check.
   Conflicting labels on a detected near-duplicate stop the run for review.
-- **Frozen dataset v1:** 12,214 canonical source records become 12,196 after 18 detected
-  near-duplicate templates are excluded. The logical split is exactly 80/10/10: 9,826
-  train, 1,228 validation, and 1,229 test. The versioned test membership is 1,142 synthetic
+- **Frozen dataset v1:** 12,214 canonical source records become 12,193 after 18 lexical
+  near-duplicate templates and 3 human-reviewed semantic template copies are excluded.
+  The logical split remains 80/10/10 to rounding: 9,824 train, 1,228 validation, and
+  1,228 test. The versioned test membership is 1,141 synthetic
   records in `data/frozen-test-v1.jsonl` plus 87 classifiable records from the shipped
   fixture. Its five `general` fixtures are excluded because `general` is not a model label.
-  The test set contains 635 synthetic hard-slice records. Counts, distributions, input
+  The test set contains 634 synthetic hard-slice records. Counts, distributions, input
   hashes, output hashes, seed, and the hard-slice definition are locked in
   `data/dataset-v1-manifest.json`. All 605 `vague-eval` source records are validation/test
   only.
+- **Semantic audit and review:** `audit_data.py` embeds all curated prompts plus the 87
+  classifiable fixtures with the pinned MiniLM encoder, proposes high-cosine nearest
+  neighbors without auto-editing data, and emits a deterministic 10% human-review CSV.
+  The reviewed exclusions and the still-planned 1,219-record label/difficulty review are
+  locked in `data/curation-review-v1.json`. After applying the three reviewed exclusions,
+  the final audit contains one retained same-label validation-only wording variant and
+  zero candidates crossing a frozen boundary (`data/semantic-audit-v1.json`).
 - **Training:** `train.py` fine-tunes the commit-pinned
   `sentence-transformers/all-MiniLM-L6-v2` encoder with the fixed eight-label order and
-  fixed 128-token padding/truncation. It saves the best checkpoint, fits validation-only
-  temperature scaling, and derives nested HIGH/MEDIUM/LOW thresholds from calibrated
-  top-one probability plus top-two margin. Pinned Python dependencies are in
+  fixed 128-token padding/truncation. Long records use `[CLS]` + 63 head tokens + `[SEP]`
+  + 62 tail tokens + `[SEP]`; the semantic audit exposed that head-only truncation made
+  pasted contexts with different tail-buried asks identical inputs. It saves the best
+  checkpoint, fits temperature only on label-scorable validation records, and treats every
+  `vague-eval` record as incorrect when deriving abstention-aware HIGH/MEDIUM/LOW
+  thresholds. Pinned Python dependencies are in
   `requirements-base.txt` and `requirements.txt`; Linux defaults to the CPU-only PyTorch
   wheel so a development install does not silently download the CUDA stack.
+- **Export:** `export.py` emits fixed `1 x 128`, opset-17 fp16 and int8-QDQ graphs, a
+  runtime-independent tokenizer/normalization spec, four golden tokenizations, shared
+  calibration JSON, graph checks, hashes, and an export report. Quantizing `Gather` is
+  required because the WordPiece embedding table alone otherwise breaks the size budget.
+  The first real export is 45,546,039 bytes fp16 and 23,148,504 bytes int8-QDQ; the latter
+  passes the 25 MiB shipping budget.
 - **Evaluation:** `eval.py` combines the frozen synthetic set with the 87 classifiable
   shipped fixtures and reports overall accuracy, macro/per-purpose recall, confusion
-  matrix, hard-slice accuracy, fixture accuracy, ECE, accepted coverage/precision, and
-  batch-one latency including tokenization. It fails unless overall accuracy is at least
-  95%, every purpose recall is at least 85%, and p95 latency is at most 20 ms (unless
-  `--no-gate` is supplied for diagnostics).
-- **Tests:** the Python suite covers record validation, normalization, exact and near
+  matrix, per-slice and label-scored hard-slice accuracy, fixture accuracy, OOD abstention,
+  ECE, accepted coverage/precision, every misclassification, routing tier drift, and
+  batch-one latency including tokenization. It scores either the PyTorch checkpoint or the
+  actual ONNX artifact. It fails unless label-scored accuracy is at least 95%, every purpose
+  recall is at least 85%, `vague-eval` is LOW at least 90%, every misroute stays within one
+  cost tier, and p95 latency is at most 20 ms (unless `--no-gate` is supplied).
+- **Tests:** the Python suite covers record validation, normalization, exact, lexical, and
+  reviewed semantic
   duplicate handling, label-conflict failure, deterministic split membership, vague-eval
-  isolation, frozen-set refresh/verification, classification metrics, ECE, and confidence-
-  threshold nesting.
+  isolation, frozen-set refresh/verification, deterministic review sampling, embedding
+  candidate thresholds, fixed head-tail tokenization, classification metrics, ECE,
+  confidence-threshold nesting, and the all-label-pairs routing damage bound.
 
 ### 11.2 Verified commands and observed state
 
@@ -614,6 +641,7 @@ Run from the repository root:
 ```bash
 python3 ml/purpose-classifier/validate-data.py
 python3 ml/purpose-classifier/prepare_data.py
+ml/purpose-classifier/.venv/bin/python ml/purpose-classifier/audit_data.py
 python3 -m unittest discover -s ml/purpose-classifier/tests -p 'test_*.py' -v
 ```
 
@@ -621,16 +649,29 @@ At handoff these produce:
 
 - canonical validation: **12,214 records, 0 errors, 23 warnings**; the warnings are known
   round-one `pasted-context` rows estimated just below the requested 100-token floor;
-- preparation: **12,196 curated records; 9,826 train, 1,228 validation, 1,229 logical
+- preparation: **12,193 curated records; 9,824 train, 1,228 validation, 1,228 logical
   frozen test**; and
-- tests: **15 passed**.
+- semantic audit: **12,280 records audited; 1 retained same-label candidate, 0 crossing a
+  frozen boundary; 1,219 prompts sampled for planned human review**; and
+- tests: **23 passed**.
 
-The pinned dependency set was installed in a fresh Linux CPU container and the complete
-train→save→reload→calibrate→frozen-eval path was exercised with only 64 train and 64
-validation records. That intentionally tiny smoke checkpoint scored 6.25% validation and
-10.74% frozen accuracy, with a five-sample PyTorch CPU p95 of 27.75 ms. These numbers are
-**not a baseline or gate result**; they only prove the wiring, and the scratch checkpoint
-was discarded. No trained model artifact is committed.
+The first full three-epoch CPU experiment ran all 9,824 train and 1,228 validation records.
+Validation accuracy improved monotonically (74.67% → 76.95% → 77.52%) under the then-current
+all-record metric. Frozen analysis exposed why that aggregate is misleading:
+`vague-eval`, intentionally absent from training, scored 28.18%, while the content-
+recoverable slices scored **94.98%** together (core 96.25%, boundary 91.06%, mixed 97.50%,
+pasted context 98.81%, shipped fixtures 89.66%). Every per-purpose recall clears 85% on
+that scored population, but the accuracy gate misses by roughly two basis points and vague LOW
+coverage misses its new 90% abstention gate. PyTorch CPU batch-one p95 was 28.31 ms in the
+first measured pass and 32.80 ms in the final verification pass on the shared scratch
+ARM64 container.
+
+The real int8-QDQ ONNX export scored **94.02%** on the same label-scored population,
+93.59% on the scored hard slice, and 89.66% on shipped fixtures. It passed routing drift
+(maximum one tier, zero violations) and measured 25.75 ms p95 / 6.01 ms median in the
+container, but still misses accuracy, OOD abstention, and p95 gates. The fp16 and int8
+artifacts, checkpoint, and reports are intentionally gitignored; no model artifact is
+committed from an experiment that misses rollout gates.
 
 To reproduce the smoke path:
 
@@ -655,25 +696,24 @@ wheel.
 
 The next agent should continue work items 2, 3, and 5 in this order:
 
-1. **Finish dataset curation.** Run a semantic embedding duplicate audit (the current
-   dependency-free word-trigram pass is conservative), review the 18 excluded pairs, and
-   record the planned 10% human label/difficulty spot-check. Exact generator model IDs and
-   sampling parameters were not retained when the data was produced; this limitation is
-   recorded rather than guessed in `data/generation-manifest.json`. If reviewed curation
-   changes test membership, inspect the diff and intentionally run
-   `prepare_data.py --refresh-frozen-test`; otherwise the pipeline correctly fails closed.
-2. **Run the first real `purpose-lite` training experiment** on an accelerator with the
-   default full splits (`train.py` with no `--max-*-records` flags), then run `eval.py` and
-   check overall accuracy, every-label recall, the 635-record hard slice, calibration, and
-   fixture-only behavior. Tune data/hyperparameters from evidence; do not treat the smoke
-   numbers above as a starting score.
-3. **Add `export.py`.** Export fixed `1 x 128` ONNX at opset 17 or newer, emit fp16 and
-   int8-QDQ variants, export the tokenizer/normalization spec with golden tokenizations,
-   assert the ≤ 25 MB shipping budget for the chosen lite artifact, and score ONNX rather
-   than the PyTorch checkpoint in the rollout gates.
-4. **Finish eval hardening.** Add tier-drift checks over model predictions, representative
-   ONNX latency measurement, and the energy/residency procedure from §8. Only after those
-   gates pass should work item 4 begin Core ML conversion/runtime integration.
+1. **Complete the planned human review.** The deterministic 1,219-row CSV is at
+   `.artifacts/human-review-v1.csv`; review purpose, secondary purpose, and difficulty,
+   then apply relabel/reject decisions to canonical data. Exact generator model IDs and
+   sampling parameters were not retained; keep that limitation explicit rather than
+   guessing provenance.
+2. **Tune the lite baseline from the measured misses.** Re-run training under the new
+   label-scorable checkpoint/calibration semantics. The three-epoch curve was still
+   improving, so test a longer run/early stopping before changing architecture; focus
+   error review on boundary prompts and the shipped planning fixtures. The next candidate
+   must clear both 95% label accuracy and 90% vague abstention before being called v1.
+3. **Stabilize the shipping quantization.** The current int8-QDQ graph fits at 23.15 MB
+   but loses ~0.96 points from PyTorch. Tune calibration/QDQ policy or use QAT until the
+   ONNX artifact itself clears the gate; add an automated PyTorch↔ONNX label-agreement
+   report rather than accepting conversion loss implicitly.
+4. **Finish hardware-bound gates.** Run the checked-in
+   `ENERGY_AND_RESIDENCY.md` procedure on a physical Apple ANE and one Windows NPU, and
+   remeasure latency on target runtimes. Only after accuracy, abstention, ONNX latency,
+   and energy/residency gates pass should work item 4 begin Core ML runtime integration.
 
 Do not start deep/max work from this handoff: their comparison gates depend on a real lite
 baseline and completed hard-slice evaluation.

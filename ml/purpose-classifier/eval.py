@@ -19,13 +19,14 @@ from purpose_data import (
     DataError,
     load_classifiable_fixtures,
     load_jsonl,
-    normalize_prompt,
+    prompt_hash,
     write_json,
 )
 from train import (
     MAX_LENGTH,
     classification_metrics,
     confidence_score,
+    encode_fixed_shape,
     expected_calibration_error,
 )
 
@@ -43,6 +44,20 @@ DEFAULT_FIXTURES = (
     / "purpose-prompts.json"
 )
 DEFAULT_REPORT = SCRIPT_DIR / "outputs" / "purpose-lite-v1" / "frozen-eval.json"
+ROUTING_LEVELS = ("quick", "light", "balanced", "deep", "max")
+# Cost tiers mirrored from IntelligenceRouter.matrix for the two provider lanes. Keep this
+# table in sync with Sources/NucleicCore/IntelligenceRouting.swift; the eval report names
+# every violating prompt/level/lane so a matrix change cannot fail opaquely.
+ROUTING_COST_TIERS = {
+    "planning": {"claude": (1, 2, 2, 3, 3), "codex": (1, 1, 2, 2, 2)},
+    "backendImpl": {"claude": (1, 1, 2, 3, 3), "codex": (0, 1, 2, 2, 2)},
+    "frontendImpl": {"claude": (1, 1, 2, 2, 3), "codex": (0, 1, 1, 2, 2)},
+    "quickFix": {"claude": (1, 1, 1, 2, 2), "codex": (0, 0, 1, 1, 2)},
+    "refactor": {"claude": (1, 1, 1, 2, 3), "codex": (0, 1, 1, 2, 2)},
+    "debugging": {"claude": (1, 1, 2, 3, 3), "codex": (1, 1, 2, 2, 2)},
+    "review": {"claude": (0, 1, 1, 2, 2), "codex": (0, 1, 1, 2, 2)},
+    "writing": {"claude": (0, 1, 1, 2, 2), "codex": (0, 0, 1, 1, 1)},
+}
 
 
 def _device(torch: Any, requested: str) -> Any:
@@ -85,6 +100,46 @@ def _synchronize(torch: Any, device: Any) -> None:
         torch.mps.synchronize()
 
 
+def routing_tier_drift(
+    records: Sequence[dict[str, Any]],
+    actual: Sequence[int],
+    predicted: Sequence[int],
+) -> dict[str, Any]:
+    violations = []
+    maximum = 0
+    checked_misroutes = 0
+    for record, expected_index, predicted_index in zip(records, actual, predicted):
+        if expected_index == predicted_index:
+            continue
+        checked_misroutes += 1
+        expected = LABELS[expected_index]
+        got = LABELS[predicted_index]
+        for lane in ("claude", "codex"):
+            for level_index, level in enumerate(ROUTING_LEVELS):
+                drift = abs(
+                    ROUTING_COST_TIERS[expected][lane][level_index]
+                    - ROUTING_COST_TIERS[got][lane][level_index]
+                )
+                maximum = max(maximum, drift)
+                if drift > 1:
+                    violations.append(
+                        {
+                            "promptHash": prompt_hash(record["prompt"]),
+                            "expected": expected,
+                            "predicted": got,
+                            "lane": lane,
+                            "level": level,
+                            "tierDrift": drift,
+                        }
+                    )
+    return {
+        "checkedMisroutes": checked_misroutes,
+        "maximumTierDrift": maximum,
+        "violations": violations,
+        "passed": not violations,
+    }
+
+
 def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     try:
         import torch
@@ -114,29 +169,63 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     high_threshold = float(calibration["confidence"]["high"]["minimumScore"])
     medium_threshold = float(calibration["confidence"]["medium"]["minimumScore"])
     label_to_id = {label: index for index, label in enumerate(LABELS)}
-    device = _device(torch, args.device)
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        args.model_dir, local_files_only=True
-    ).to(device)
-    model.eval()
+    onnx_session = None
+    if args.onnx_model is not None:
+        try:
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise DataError(
+                "ONNX evaluation requires onnxruntime from requirements.txt"
+            ) from exc
+        if args.device not in ("auto", "cpu"):
+            raise DataError("ONNX evaluation currently measures the CPU provider")
+        session_options = ort.SessionOptions()
+        session_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        onnx_session = ort.InferenceSession(
+            str(args.onnx_model),
+            sess_options=session_options,
+            providers=["CPUExecutionProvider"],
+        )
+        onnx_input_names = {item.name for item in onnx_session.get_inputs()}
+        device = torch.device("cpu")
+        model = None
+        runtime_name = "onnxruntime-cpu"
+    else:
+        device = _device(torch, args.device)
+        model = AutoModelForSequenceClassification.from_pretrained(
+            args.model_dir, local_files_only=True
+        ).to(device)
+        model.eval()
+        onnx_input_names = set()
+        runtime_name = "pytorch"
+
+    def predict_logits(encoded: dict[str, Any]) -> Any:
+        if onnx_session is not None:
+            inputs = {
+                key: value.numpy()
+                for key, value in encoded.items()
+                if key in onnx_input_names
+            }
+            return torch.from_numpy(onnx_session.run(["logits"], inputs)[0])
+        moved = {key: value.to(device) for key, value in encoded.items()}
+        return model(**moved).logits.cpu()
 
     actual: list[int] = []
     predicted: list[int] = []
     probabilities: list[float] = []
     confidences: list[str] = []
+    margins: list[float] = []
+    inference_batch_size = 1 if onnx_session is not None else args.batch_size
     with torch.inference_mode():
-        for start in range(0, len(records), args.batch_size):
-            batch = records[start : start + args.batch_size]
-            encoded = tokenizer(
-                [normalize_prompt(record["prompt"]) for record in batch],
-                padding="max_length",
-                truncation=True,
-                max_length=MAX_LENGTH,
-                return_tensors="pt",
+        for start in range(0, len(records), inference_batch_size):
+            batch = records[start : start + inference_batch_size]
+            encoded = encode_fixed_shape(
+                tokenizer,
+                [record["prompt"] for record in batch],
+                torch,
             )
-            encoded = {key: value.to(device) for key, value in encoded.items()}
-            logits = model(**encoded).logits.cpu() / temperature
+            logits = predict_logits(encoded) / temperature
             distribution = torch.softmax(logits, dim=-1)
             top = torch.topk(distribution, k=2, dim=-1)
             batch_probabilities = top.values[:, 0].tolist()
@@ -156,6 +245,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
                 actual.append(label_to_id[record["purpose"]])
                 predicted.append(prediction)
                 probabilities.append(probability)
+                margins.append(margin)
                 confidences.append(confidence)
 
     metrics = classification_metrics(actual, predicted)
@@ -168,6 +258,24 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     hard_metrics = classification_metrics(
         [actual[index] for index in hard_indexes],
         [predicted[index] for index in hard_indexes],
+    )
+    scored_indexes = [
+        index
+        for index, record in enumerate(records)
+        if record.get("slice") != "vague-eval"
+    ]
+    scored_metrics = classification_metrics(
+        [actual[index] for index in scored_indexes],
+        [predicted[index] for index in scored_indexes],
+    )
+    scored_hard_indexes = [
+        index
+        for index in hard_indexes
+        if records[index].get("slice") != "vague-eval"
+    ]
+    scored_hard_metrics = classification_metrics(
+        [actual[index] for index in scored_hard_indexes],
+        [predicted[index] for index in scored_hard_indexes],
     )
     fixture_indexes = [
         index
@@ -187,40 +295,95 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
         if accepted_indexes
         else 1.0
     )
+
+    def subset_report(indexes: Sequence[int]) -> dict[str, Any]:
+        subset_correct = [correctness[index] for index in indexes]
+        subset_accepted = [
+            index for index in indexes if confidences[index] != "low"
+        ]
+        return {
+            **classification_metrics(
+                [actual[index] for index in indexes],
+                [predicted[index] for index in indexes],
+            ),
+            "confidenceCounts": dict(
+                sorted(Counter(confidences[index] for index in indexes).items())
+            ),
+            "acceptedPrecision": (
+                sum(correctness[index] for index in subset_accepted)
+                / len(subset_accepted)
+                if subset_accepted
+                else 1.0
+            ),
+            "acceptedCoverage": len(subset_accepted) / len(indexes),
+            "meanTopProbability": statistics.mean(
+                probabilities[index] for index in indexes
+            ),
+            "meanTopTwoMargin": statistics.mean(margins[index] for index in indexes),
+            "expectedCalibrationError": expected_calibration_error(
+                [probabilities[index] for index in indexes],
+                subset_correct,
+            ),
+        }
+
+    slice_reports = {}
+    for slice_name in sorted({record.get("slice", "unknown") for record in records}):
+        indexes = [
+            index
+            for index, record in enumerate(records)
+            if record.get("slice", "unknown") == slice_name
+        ]
+        slice_reports[slice_name] = subset_report(indexes)
+
+    misclassifications = [
+        {
+            "promptHash": prompt_hash(records[index]["prompt"]),
+            "slice": records[index].get("slice", "unknown"),
+            "expected": LABELS[actual[index]],
+            "predicted": LABELS[predicted[index]],
+            "confidence": confidences[index],
+            "topProbability": round(probabilities[index], 6),
+            "topTwoMargin": round(margins[index], 6),
+        }
+        for index in range(len(records))
+        if not correctness[index]
+    ]
     latency_samples: list[float] = []
     latency_records = records[: args.latency_samples]
     if latency_records:
         with torch.inference_mode():
             for record in latency_records[: min(5, len(latency_records))]:
-                encoded = tokenizer(
-                    normalize_prompt(record["prompt"]),
-                    padding="max_length",
-                    truncation=True,
-                    max_length=MAX_LENGTH,
-                    return_tensors="pt",
+                encoded = encode_fixed_shape(
+                    tokenizer,
+                    [record["prompt"]],
+                    torch,
                 )
-                model(**{key: value.to(device) for key, value in encoded.items()})
+                predict_logits(encoded)
             _synchronize(torch, device)
             for record in latency_records:
                 started = time.perf_counter()
-                encoded = tokenizer(
-                    normalize_prompt(record["prompt"]),
-                    padding="max_length",
-                    truncation=True,
-                    max_length=MAX_LENGTH,
-                    return_tensors="pt",
+                encoded = encode_fixed_shape(
+                    tokenizer,
+                    [record["prompt"]],
+                    torch,
                 )
-                model(**{key: value.to(device) for key, value in encoded.items()})
+                predict_logits(encoded)
                 _synchronize(torch, device)
                 latency_samples.append((time.perf_counter() - started) * 1000)
 
+    tier_drift = routing_tier_drift(records, actual, predicted)
     report = {
         "modelVersion": calibration.get("modelVersion", args.model_dir.name),
         "device": str(device),
+        "runtime": runtime_name,
+        "artifact": str(args.onnx_model or args.model_dir),
         "fixedInputShape": [1, MAX_LENGTH],
         "overall": metrics,
+        "scoredClassification": scored_metrics,
         "hardSlice": hard_metrics,
+        "scoredHardSlice": scored_hard_metrics,
         "shippedFixtures": fixture_metrics,
+        "bySlice": slice_reports,
         "calibration": {
             "temperature": temperature,
             "expectedCalibrationError": expected_calibration_error(
@@ -235,16 +398,26 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             "median": statistics.median(latency_samples) if latency_samples else 0.0,
             "p95": _percentile(latency_samples, 0.95),
         },
+        "routingTierDrift": tier_drift,
         "gates": {
-            "accuracyAtLeast95Percent": metrics["accuracy"] >= 0.95,
+            "scoredAccuracyAtLeast95Percent": scored_metrics["accuracy"] >= 0.95,
             "everyPurposeRecallAtLeast85Percent": min(
-                metrics["perPurposeRecall"].values()
+                scored_metrics["perPurposeRecall"].values()
             )
             >= 0.85,
+            "vagueEvalLowConfidenceAtLeast90Percent": (
+                slice_reports.get("vague-eval", {}).get("confidenceCounts", {}).get(
+                    "low", 0
+                )
+                / max(1, slice_reports.get("vague-eval", {}).get("records", 0))
+                >= 0.90
+            ),
             "latencyP95AtMost20Milliseconds": (
                 not latency_samples or _percentile(latency_samples, 0.95) <= 20.0
             ),
+            "misroutesStayWithinOneCostTier": tier_drift["passed"],
         },
+        "misclassifications": misclassifications,
     }
     write_json(args.report, report)
     return report
@@ -253,6 +426,11 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
+    parser.add_argument(
+        "--onnx-model",
+        type=Path,
+        help="score a fixed-shape ONNX artifact instead of the PyTorch checkpoint",
+    )
     parser.add_argument("--calibration", type=Path, default=DEFAULT_CALIBRATION)
     parser.add_argument("--test", type=Path, default=DEFAULT_TEST)
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES)
@@ -279,8 +457,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(
-        f"Frozen eval: accuracy={report['overall']['accuracy']:.4%}, "
-        f"hard={report['hardSlice']['accuracy']:.4%}, "
+        f"Frozen eval: scored={report['scoredClassification']['accuracy']:.4%}, "
+        f"scored-hard={report['scoredHardSlice']['accuracy']:.4%}, "
         f"p95={report['latencyMilliseconds']['p95']:.2f} ms."
     )
     if not args.no_gate and not all(report["gates"].values()):
