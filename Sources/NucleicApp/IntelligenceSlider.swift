@@ -2,6 +2,10 @@ import AppKit
 import NucleicCore
 import SwiftUI
 
+private func intelligenceShimmerPeriod(fraction: Double) -> Double {
+    3.0 - 2.1 * fraction
+}
+
 /// The composer's Intelligence control: a five-stop slider whose fill briefly "energizes"
 /// while its level changes — the fill behind the nub carries a traveling shimmer that speeds
 /// up, and a glow that brightens, with each stop, cresting into the signature orchestra gold
@@ -36,9 +40,11 @@ struct IntelligenceSlider: View {
     /// The nub is an interaction affordance rather than persistent decoration. The fill,
     /// detents, and label retain the level while it is hidden.
     @State private var hoveringTrack = false
-    /// The shimmer exists only during a pointer swipe. Ending that gesture freezes directly
-    /// onto the landed level’s base fill, so no delayed cutoff can jolt an idle control.
+    /// A swipe wakes the shimmer; after release it completes three clean sweeps before
+    /// freezing on the landed level’s base fill.
     @State private var energyAnimating = false
+    @State private var energyStopGeneration = 0
+    @State private var energyStopFraction = IntelligenceLevel.fallback.fraction
     /// One-runloop-deferred animation gate (the `OrchestraGlow` idiom): without it, the
     /// shimmer's first phase and any level animation can sweep up the control's initial
     /// layout and visibly slide it into place on window restore.
@@ -112,6 +118,13 @@ struct IntelligenceSlider: View {
             "Intelligence: \(displayedName) — picks the model and effort for each "
                 + "prompt from what it's for. Higher levels spend more capability (and cost).")
         .onAppear { DispatchQueue.main.async { settled = true } }
+        .task(id: energyStopGeneration) {
+            guard energyStopGeneration > 0, dragFraction == nil, energyAnimating else { return }
+            let duration = intelligenceShimmerPeriod(fraction: energyStopFraction) * 3
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled, dragFraction == nil else { return }
+            energyAnimating = false
+        }
     }
 
     private var track: some View {
@@ -141,7 +154,8 @@ struct IntelligenceSlider: View {
                 // level-scaled glow. Purely decorative — never eats the drag.
                 IntelligenceEnergyFill(
                     fraction: fraction, accent: palette.accent,
-                    animating: animating && !reduceMotion)
+                    animating: animating && !reduceMotion,
+                    restartToken: energyStopGeneration)
                     .frame(width: fillWidth, height: trackHeight)
                     .clipShape(Capsule())
                     .shadow(
@@ -184,7 +198,10 @@ struct IntelligenceSlider: View {
     private func dragGesture(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                if dragFraction == nil { energyAnimating = true }
+                if dragFraction == nil {
+                    energyStopGeneration += 1
+                    energyAnimating = true
+                }
                 let previousLevel = displayedLevel
                 let raw = IntelligenceSliderMath.fraction(
                     atX: value.location.x, trackWidth: width, inset: inset)
@@ -196,9 +213,10 @@ struct IntelligenceSlider: View {
             .onEnded { value in
                 let landed = IntelligenceSliderMath.level(
                     atX: value.location.x, trackWidth: width, inset: inset)
-                energyAnimating = false
+                energyStopFraction = landed.fraction
                 dragFraction = nil
                 if landed != level { level = landed }
+                energyStopGeneration += 1
             }
     }
 
@@ -232,15 +250,16 @@ struct IntelligenceSlider: View {
 /// plus a traveling specular band whose period shortens from a lazy 3 s at Quick to a brisk
 /// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). `animating == false`
 /// (settled, Reduce Motion, initial layout, or disabled) removes the band and leaves the
-/// level's base color undisturbed.
+/// level’s base color undisturbed.
 private struct IntelligenceEnergyFill: View {
     var fraction: Double
     var accent: Color
     var animating: Bool
+    var restartToken: Int
     /// A phase/date anchor lets the animation change speed without changing position.
     /// Computing `time % period` directly makes every level use a different clock; moving the
     /// slider then jumps to an unrelated point in the shimmer cycle.
-    @State private var phaseAnchor = 0.5
+    @State private var phaseAnchor = 0.0
     @State private var phaseAnchorDate = Date()
 
     var body: some View {
@@ -288,15 +307,19 @@ private struct IntelligenceEnergyFill: View {
             phaseAnchorDate = now
         }
         .onChange(of: animating) { _, _ in
-            // Every transient wake starts from the same point, while its resting state is
-            // the unadorned base fill.
-            phaseAnchor = 0.5
+            // Begin off the leading edge so a whole-number cycle count can stop invisibly.
+            phaseAnchor = 0
+            phaseAnchorDate = Date()
+        }
+        .onChange(of: restartToken) { _, _ in
+            // Release starts a fresh three-sweep run; a new drag also cancels and restarts it.
+            phaseAnchor = 0
             phaseAnchorDate = Date()
         }
     }
 
     private func phase(at date: Date, fraction: Double) -> Double {
-        let period = 3.0 - 2.1 * fraction
+        let period = intelligenceShimmerPeriod(fraction: fraction)
         let elapsed = max(0, date.timeIntervalSince(phaseAnchorDate))
         return (phaseAnchor + elapsed / period).truncatingRemainder(dividingBy: 1)
     }
