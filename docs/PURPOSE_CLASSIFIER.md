@@ -33,12 +33,16 @@ is a classic small-model problem.
    port (WINDOWS_PORT.md), where AFM does not exist. Today Windows parity for
    classification is heuristics + optional agent-CLI escalation only.
 5. **Energy efficiency first, speed second:** classification runs on every debounce tick,
-   so per-inference *energy* matters more than shaving milliseconds. Policy: run on the
-   **ANE (Apple) / NPU (Windows) whenever it is at least as power-efficient as CPU** —
-   which for fixed-shape fp16/int8 encoders it essentially always is; that is what those
-   blocks exist for. CPU is the compatibility floor, never the preference. Both shipped
-   models are therefore *designed for accelerator eligibility from day one* (fixed shapes,
-   fp16-friendly ops — §4.2), and scheduling is verified, not assumed (§8).
+   so per-inference *energy* matters more than shaving milliseconds. The accelerator
+   ladder, in order: **ANE/NPU whenever present** (at least as power-efficient as CPU for
+   fixed-shape fp16/int8 encoders — that is what those blocks exist for); **discrete/
+   integrated GPU (NVIDIA, AMD, Intel) where there is no NPU** — the classic-desktop
+   case, where an RTX/Radeon delivers far more TOPS than the CPU and wall power blunts
+   the energy argument; **CPU as the compatibility floor, never the preference**. On
+   battery the GPU rung is skipped (NPU-or-CPU only) — a dGPU wake for a background
+   classifier is exactly the energy bill this policy exists to avoid. Both shipped models
+   are *designed for accelerator eligibility from day one* (fixed shapes, fp16-friendly
+   ops — §4.2), and scheduling is verified, not assumed (§8).
 6. **Two model sizes, one contract:** a **light** classifier every machine can run, and a
    **deep** classifier (§4.3) that meaningfully exploits ANE/NPU headroom for higher
    accuracy on the ambiguous prompts the light model gets wrong. Same labels, same
@@ -248,15 +252,20 @@ shipping artifact.
   Classification stays purely a debounce-time affair; the send path's 400 ms grace and
   synchronous-heuristic fallback are unchanged.
 - **ANE-first compute policy** (goal #5): sessions are created with
-  `MLModelConfiguration.computeUnits = .cpuAndNeuralEngine` — deliberately *not* `.all`,
-  which invites GPU scheduling; for these models the GPU is the worst of both worlds
-  (ANE-level energy is the point, and the CPU floor is already fast). At load, verify
-  placement with `MLComputePlan` (macOS 14+): count ops scheduled on the ANE and record
-  the ratio. If the ANE share is below the artifact's expected floor (a per-version
-  constant emitted by the conversion step), log it to the AFM-queue inspector row and —
-  for the deep model only — fall back to `purpose-lite` rather than burn CPU on a 150M
-  encoder. Scheduling is *verified per machine*, never assumed (Core ML silently
-  re-schedules ineligible ops; that silence is the risk the check closes).
+  `MLModelConfiguration.computeUnits = .cpuAndNeuralEngine` — deliberately *not* `.all`
+  as the first choice, which would invite GPU scheduling where the ANE is both present
+  and more efficient. At load, verify placement with `MLComputePlan` (macOS 14+): count
+  ops scheduled on the ANE and record the ratio against the artifact's expected floor (a
+  per-version constant emitted by the conversion step).
+- **GPU rung (Apple):** if the ANE floor is unmet (older ANEs vs. deep-large, or a future
+  op regression) **and** the Mac is on AC power (`PowerSource.onACPower` — the same
+  power-source seam `IntelligenceChoice.energyAware` uses), retry with
+  `computeUnits = .all` and re-verify via `MLComputePlan` that the GPU actually took the
+  graph; Apple-silicon GPUs (and the M5-generation GPU neural accelerators) run these
+  encoders easily. On battery, or if the GPU pass also falls to CPU, the deep model
+  yields to `purpose-lite` rather than burn CPU on a 400M encoder. Scheduling is
+  *verified per machine at every rung*, never assumed (Core ML silently re-schedules
+  ineligible ops; that silence is the risk the checks close).
 - The lite model stays loaded even when deep is active (a few MB) so the first
   keystrokes of a session and any deep-model hiccup degrade to lite, not to nothing.
 - Kill switch: `nucleic.purposeClassifierEnabled` (default true once shipped) — distinct
@@ -292,20 +301,30 @@ the half that changed matters:
   `OrtExecutionProviderDevicePolicy` values — `MAX_EFFICIENCY`, `PREFER_NPU`,
   `MAX_PERFORMANCE`, and friends; `MAX_EFFICIENCY`/`PREFER_NPU` pick an NPU when present
   and fall back to CPU cleanly. ([EP selection](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/select-execution-providers))
+- **GPUs are first-class in the same catalog.** The EP catalog is not NPU-only: it carries
+  **NvTensorRT-RTX** (NVIDIA RTX discrete GPUs), **MIGraphX** (AMD Radeon), and
+  **OpenVINO** (Intel iGPU/dGPU alongside its NPU leg). On the enormous installed base of
+  desktops with a powerful GPU and *no* NPU — most non-Copilot+ gaming/workstation
+  hardware — the GPU **is** the accelerator, at hundreds-to-thousands of effective TOPS.
+  ([Supported execution providers](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/supported-execution-providers))
 - **Plan accordingly:** the CPU EP remains the required *compatibility floor* (a ≤ 25 MB
-  classifier needs single-digit milliseconds there), but per goal #5 the configured
-  posture is NPU-first: sessions request **`MAX_EFFICIENCY`** (falling back to explicit
-  QNN/OpenVINO/VitisAI EP selection on lines we've validated, per Microsoft's
-  "explicit first, policies once working" guidance), and the **deep model (§4.3) is only
-  activated when an NPU EP actually took the graph** — mirror of the macOS `MLComputePlan`
-  check, read from the session's assigned EP/device after compile. Windows ML's AOT
-  **model compilation** step runs at first use per EP so steady-state launches don't repay
-  graph compilation. Do not take a DirectML dependency; do not bundle a private ONNX
-  Runtime (the App SDK's shared runtime is the point). Phi Silica / Foundry Local
-  (Windows' local LLMs) were considered and rejected for this task for the same reason AFM
-  is being demoted: generalist LLMs are the wrong tool for a fixed 8-label classifier
-  (Phi Silica remains the planned Windows analogue for the *generative* soft-AI surfaces
-  per WINDOWS_PORT.md §UI table).
+  classifier needs single-digit milliseconds there), and the configured posture follows
+  goal #5's ladder, power-source-aware:
+  - **on battery:** `MAX_EFFICIENCY` (NPU when present, else CPU) — never wake a dGPU
+    from a background classifier;
+  - **on AC:** NPU when present (`PREFER_NPU`), else the validated GPU EP for the device
+    (NvTensorRT-RTX / MIGraphX / OpenVINO-GPU, chosen explicitly per Microsoft's
+    "explicit first, policies once working" guidance), else CPU.
+  The **deep model (§4.3) activates when an NPU *or verified GPU* EP took the graph** —
+  the mirror of the macOS residency check, read from the session's assigned EP/device
+  after compile. Windows ML's AOT **model compilation** step runs at first use per EP so
+  steady-state launches don't repay graph/engine compilation (TensorRT-RTX engine builds
+  are exactly the case this exists for). Do not take a DirectML dependency; do not bundle
+  a private ONNX Runtime (the App SDK's shared runtime is the point). Phi Silica /
+  Foundry Local (Windows' local LLMs) were considered and rejected for this task for the
+  same reason AFM is being demoted: generalist LLMs are the wrong tool for a fixed
+  8-label classifier (Phi Silica remains the planned Windows analogue for the
+  *generative* soft-AI surfaces per WINDOWS_PORT.md §UI table).
 
 ### 6.2 Where it runs in the Windows architecture
 
@@ -384,9 +403,12 @@ path to the slider later, for free.
    Measured in eval.py and asserted loosely in a perf smoke test.
 5. **Accelerator-residency gates** (goal #5 made falsifiable):
    - macOS: `MLComputePlan` ANE-op share ≥ the per-artifact floor emitted at conversion,
-     checked at load on-device (fallback behavior per §5) and once in CI-adjacent tooling
-     on an Apple-silicon host;
-   - Windows: session EP/device recorded after compile; deep requires an NPU EP;
+     checked at load on-device (rung fallbacks per §5 — the GPU retry must itself pass a
+     GPU-share check before deep stays active);
+   - Windows: session EP/device recorded after compile; deep requires an NPU **or
+     validated GPU** EP (NvTensorRT-RTX / MIGraphX / OpenVINO-GPU), never bare CPU;
+   - the battery/AC policy split verified by a unit test over the policy-selection
+     function on both platforms (pure logic; the power-source seam is injectable);
    - **energy spot-measurement** (one-time per model version, documented in the metrics
      report): `powermetrics` sampling of a 1,000-classification loop, ANE vs. CPU-pinned
      on the same Mac — the ANE run must draw less average power *and* less energy per
@@ -427,6 +449,11 @@ path to the slider later, for free.
   against the *oldest supported* silicon, not the Snapdragon X2 class, and the §4.3
   cascade posture (plus shipping deep-base instead of deep-large per the ablation rule) is
   the pre-planned retreat if that budget fails there.
+- **dGPU sharing:** on gaming/workstation desktops the GPU rung shares VRAM and schedulers
+  with whatever else is running; a ~400M encoder is a rounding error, but the classifier
+  must never *keep* a dGPU awake — sessions on the GPU rung get the same idle-unload
+  timer as deep's memory residency, and first-use TensorRT engine compilation happens off
+  any user-visible path.
 - **Open:** should the in-session per-turn re-route also use the model on Windows
   renderers, or only at chat start? (Proposed: same as macOS — every turn; the wire
   request is cheap.)
@@ -446,7 +473,7 @@ path to the slider later, for free.
 | 4 | macOS Core ML runtime | ONNX→Core ML conversion in pipeline, parity gate, `PurposeMLClassifier` with `.cpuAndNeuralEngine` + `MLComputePlan` residency check, lazy warm loading, kill-switch + model-pin keys |
 | 5 | Eval hardening | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
 | 6 | Wire routing verbs | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
-| 7 | Windows ML runtime (with the port's §7 renderer) | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, `SetEpSelectionPolicy(MAX_EFFICIENCY)`, explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
+| 7 | Windows ML runtime (with the port's §7 renderer) | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
 | 8 | `purpose-deep` training + heads | ModernBERT-class multi-task checkpoints at base (~150M) *and* large (~400M), 512-token window, ≤ 850 MB fp16 / ≤ 450 MB int8 artifacts, hard-slice +5pt-over-lite and large-vs-base ablation gates, mixed-intent blend rule in router + tests |
 | 9 | Deep-model distribution + selection | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
 | 10 | Rollout | dark-ship + local A/B logging, lite default flip, deep one cycle later, AFM layer retirement |
