@@ -74,6 +74,9 @@ struct IntelligenceSlider: View {
     /// Horizontal travel after Max. The resisted overrun makes Orchestra feel like pushing
     /// beyond one agent's ceiling rather than choosing a sixth ordinary level.
     private let orchestraExtension: CGFloat = 28
+    /// Keeps the right-hand satellite inside the slider's footprint when the constellation
+    /// blooms around the Orchestra endpoint.
+    private let orchestraTrailingInset: CGFloat = 4
     private let orchestraActivationProgress = 0.72
     /// The nub center's travel inset from the track ends (half the nub, so it never
     /// overhangs the capsule).
@@ -184,7 +187,8 @@ struct IntelligenceSlider: View {
                 ? maxX + (orchestraX - maxX) * overrunProgress
                 : standardNubX
             let fillWidth = standardNubX + trackHeight / 2 - railLeading
-            let overrunWidth = (orchestraX - maxX) * overrunProgress
+            let extensionWidth = orchestraX - maxX + trackHeight / 2
+            let overrunWidth = (orchestraX - maxX) * overrunProgress + trackHeight / 2
             let animating = settled && animationsSettled && isInteractive && energyAnimating
             let nubVisible = dragLane != nil || (orchestraTier == nil && hoveringTrack)
             let hoveredTier = hoverLocation.flatMap {
@@ -198,6 +202,17 @@ struct IntelligenceSlider: View {
                     .fill(Color.secondary.opacity(0.18))
                     .frame(width: railWidth, height: trackHeight)
                     .position(x: railLeading + railWidth / 2, y: trackY)
+
+                if orchestraAvailable {
+                    // Keep the multi-agent overrun visibly attached to Max. Matching the
+                    // ordinary rail makes this read as one bar continuing past a single
+                    // agent's ceiling, while the constellation marks its new endpoint.
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.18))
+                        .frame(width: extensionWidth, height: trackHeight)
+                        .position(x: maxX + extensionWidth / 2, y: trackY)
+                        .allowsHitTesting(false)
+                }
 
                 ForEach(IntelligenceLevel.allCases) { stop in
                     Circle()
@@ -226,8 +241,8 @@ struct IntelligenceSlider: View {
                         radius: 14 * standardFraction)
                     .allowsHitTesting(false)
 
-                // Only the overrun stretches past Max. The eased progress makes the knob lag
-                // the pointer at first, giving the transition a small elastic resistance.
+                // Only the active fill stretches past Max. The eased progress makes the knob
+                // lag the pointer at first, giving the transition a small elastic resistance.
                 Capsule()
                     .fill(AppTheme.orchestra.opacity(0.92))
                     .frame(width: overrunWidth, height: trackHeight)
@@ -339,7 +354,8 @@ struct IntelligenceSlider: View {
     }
 
     private func maxNodeX(width: CGFloat) -> CGFloat {
-        width - inset - (orchestraAvailable ? orchestraExtension : 0)
+        width - inset
+            - (orchestraAvailable ? orchestraExtension + orchestraTrailingInset : 0)
     }
 
     private func orchestraNodeX(width: CGFloat) -> CGFloat {
@@ -361,7 +377,7 @@ struct IntelligenceSlider: View {
     }
 
     private func satelliteOffset(index: Int, radius: CGFloat) -> CGSize {
-        let degrees = [-150.0, -90.0, -30.0][index]
+        let degrees = [-90.0, 0.0, 90.0][index]
         let radians = degrees * .pi / 180
         return CGSize(
             width: CGFloat(cos(radians)) * radius,
