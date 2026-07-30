@@ -673,7 +673,7 @@ struct NewChatComposer: View {
                 .frame(width: 16, height: 16)
                 .foregroundStyle(orchestraSelected ? AppTheme.orchestra : Color.secondary)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.plain)
         .fixedSize()
         .disabled(!available)
         .help(available

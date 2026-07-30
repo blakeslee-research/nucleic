@@ -150,6 +150,18 @@ struct IntelligenceSlider: View {
                             y: geo.size.height / 2)
                 }
 
+                // At Max the nub remains inset by its radius, so the animated fill's
+                // rounded cap can stay centered beneath it. Extend only the settled base
+                // color to the rail's physical edge; this removes the final gray sliver
+                // without moving the nub or stretching the animated cap past its center.
+                if fraction >= 1, !orchestraActive {
+                    Capsule()
+                        .fill(AppTheme.orchestra)
+                        .frame(width: inset + trackHeight / 2, height: trackHeight)
+                        .offset(x: nubX - trackHeight / 2)
+                        .allowsHitTesting(false)
+                }
+
                 // The energy fill behind the nub: gradient crest + traveling shimmer +
                 // level-scaled glow. Purely decorative — never eats the drag.
                 IntelligenceEnergyFill(
