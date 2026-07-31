@@ -6,7 +6,7 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/nucleic-cache-guard.XXXXXX")"
 trap 'rm -rf "$test_root"' EXIT
 
-mkdir -p "$test_root/bin" "$test_root/scratch/out"
+mkdir -p "$test_root/bin" "$test_root/project" "$test_root/scratch/out"
 cat > "$test_root/bin/swift" <<'SCRIPT'
 #!/usr/bin/env bash
 printf 'Swift version %s\n' "${FAKE_SWIFT_VERSION:?}"
@@ -35,6 +35,7 @@ export FAKE_SWIFT_VERSION=6.4-a
 export FAKE_XCODE_VERSION=27A
 export FAKE_SDK_VERSION=27.0
 
+printf '// package graph a\n' > "$test_root/project/Package.swift"
 touch "$test_root/scratch/out/preserved"
 bash "$repo_root/scripts/lib/guard-swift-cache.sh" "$test_root/project"
 test -f "$test_root/scratch/out/preserved" # first run adopts existing products
@@ -51,6 +52,17 @@ mkdir -p "$test_root/scratch/out"
 touch "$test_root/scratch/out/xcode-change"
 export FAKE_XCODE_VERSION=27B
 bash "$repo_root/scripts/lib/guard-swift-cache.sh" "$test_root/project"
+test ! -d "$test_root/scratch/out"
+
+mkdir -p "$test_root/scratch/out"
+touch "$test_root/scratch/out/package-change"
+printf '// package graph b\n' > "$test_root/project/Package.swift"
+bash "$repo_root/scripts/lib/guard-swift-cache.sh" "$test_root/project"
+test ! -d "$test_root/scratch/out"
+
+mkdir -p "$test_root/scratch/out"
+touch "$test_root/scratch/out/forced-reset"
+bash "$repo_root/scripts/lib/guard-swift-cache.sh" "$test_root/project" --reset-products
 test ! -d "$test_root/scratch/out"
 
 echo "swift cache guard tests passed"
