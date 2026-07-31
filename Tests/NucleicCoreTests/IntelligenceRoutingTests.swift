@@ -373,6 +373,59 @@ import Testing
         #expect(resolution.reason.contains("every compatible model"))
     }
 
+    // MARK: Mixed-intent blend
+
+    @Test func mixedIntentRaisesPrimaryToSecondaryCostFloor() {
+        let primary = IntelligenceRouter.route(
+            purpose: .writing, level: .balanced, connected: [.claudeCode],
+            fallback: fallback)
+        let secondary = IntelligenceRouter.route(
+            purpose: .debugging, level: .balanced, connected: [.claudeCode],
+            fallback: fallback)
+        let mixed = IntelligenceRouter.routeMixed(
+            primary: .writing, secondary: .debugging, level: .balanced,
+            connected: [.claudeCode], fallback: fallback)
+
+        #expect(IntelligenceRouter.costTier(of: primary.model) == 1)
+        #expect(IntelligenceRouter.costTier(of: secondary.model) == 2)
+        #expect(IntelligenceRouter.costTier(of: mixed.model) == 2)
+        #expect(mixed.purpose == .writing)
+        #expect(mixed.level == .balanced)
+        #expect(mixed.reason.contains("\(PromptPurpose.writing.displayName) + \(PromptPurpose.debugging.displayName)"))
+        #expect(mixed.reason.contains("secondary intent's cost tier"))
+    }
+
+    @Test func mixedIntentBlendStaysBoundedForEveryPair() {
+        for primaryPurpose in allPurposes {
+            for secondaryPurpose in allPurposes where secondaryPurpose != primaryPurpose {
+                for level in allLevels {
+                    for connected in connectedCombos.dropFirst() {
+                        let primary = IntelligenceRouter.route(
+                            purpose: primaryPurpose, level: level, connected: connected,
+                            fallback: fallback)
+                        let secondary = IntelligenceRouter.route(
+                            purpose: secondaryPurpose, level: level, connected: connected,
+                            fallback: fallback)
+                        let mixed = IntelligenceRouter.routeMixed(
+                            primary: primaryPurpose, secondary: secondaryPurpose,
+                            level: level, connected: connected, fallback: fallback)
+                        let primaryTier = IntelligenceRouter.costTier(of: primary.model)
+                        let secondaryTier = IntelligenceRouter.costTier(of: secondary.model)
+                        let mixedTier = IntelligenceRouter.costTier(of: mixed.model)
+                        #expect(
+                            mixedTier >= max(primaryTier, secondaryTier),
+                            "\(primaryPurpose)+\(secondaryPurpose) at \(level) under-routes")
+                        #expect(
+                            mixedTier <= max(primaryTier, secondaryTier) + 1,
+                            "\(primaryPurpose)+\(secondaryPurpose) at \(level) over-routes")
+                        #expect(mixed.purpose == primaryPurpose)
+                        #expect(mixed.level == level)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: Misroute damage bound
 
     /// The binding accuracy invariant: even when the heuristic classifier mislabels a

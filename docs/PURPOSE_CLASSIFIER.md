@@ -563,7 +563,7 @@ Status reflects this worktree as of 2026-07-31; details and continuation command
 | 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
 | 6 | Wire routing verbs | Not started | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
 | 7 | Windows ML runtime (with the port's §7 renderer) | Not started | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
-| 8 | `purpose-deep` training + heads | Not started | ModernBERT-class multi-task checkpoints at base (~150M) *and* large (~400M), 512-token window, ≤ 850 MB fp16 / ≤ 450 MB int8 artifacts, hard-slice +5pt-over-lite and large-vs-base ablation gates, mixed-intent blend rule in router + tests |
+| 8 | `purpose-deep` training + heads | **In progress** | MLX-native ModernBERT base/large graph, pinned upstream revisions, fixed 512-token head-tail contract, four joint heads, hard-aware selection, real-backbone parity verifier, and mixed-intent router blend are implemented; base Metal training/frozen evaluation remain |
 | 9 | Deep-model distribution + selection | Not started | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
 | 10 | Rollout | Not started | dark-ship + local A/B logging, lite default flip, deep one cycle later, max one after that, AFM layer retirement |
 | 11 | `purpose-max` (optional tier, after 8–9 prove out) | Not started | 1.5–4B LoRA-fine-tuned decoder, masked-label constrained readout + calibration, GenAI-format ONNX + stateful Core ML exports, GPU+memory+AC eligibility gating with live power-transition stepping, async rationale generation, idle-unload |
@@ -872,6 +872,26 @@ parity, a W8A8 compute-plan placement report, and the CPU-only energy comparison
 default-on integration remains fail-closed behind its independent kill switch while those
 rollout measurements are completed.
 
+Work item 8 has now begun with an MLX-native ModernBERT implementation rather than a
+PyTorch/MPS training path. `deep_contract.py` pins the 149M base and 395M large upstream
+revisions, owns the fixed `1×512` head-tail tokenizer and all four target/metric contracts,
+and selects checkpoints with equal weight on scored overall and scored hard-slice primary
+accuracy. `deep_model_mlx.py` implements ModernBERT's alternating full/local attention,
+RoPE, GeGLU blocks, pretrained prediction head, four task heads, and gradient
+checkpointing with Hugging Face-compatible parameter names. `train_deep_mlx.py` adds
+hard-slice weighting, imbalance-aware secondary/mixed losses, independent auxiliary-head
+reports, calibration, observable progress, and selected-checkpoint state.
+
+The real pinned ModernBERT-base checkpoint passed the cross-framework verifier on a
+96-token input that crosses its local-attention half-window: 136 tensors loaded, the MLM
+decoder alone was ignored, and Hugging Face↔MLX pooled maximum absolute error was
+`6.58e-5` against a `5e-4` failure bound. Tiny-model tests also pass gradient-checkpointed
+backpropagation and exact checkpoint round-tripping. A Linux CPU full-shape training
+canary was intentionally terminated after more than five minutes in its first two-step
+epoch; as with the lite MLX work, CPU is a diagnostic backend, not evidence about Metal
+throughput. The next result-bearing action is the documented base Metal run against the
+training-only first-prompt augmentation. Large remains gated on base's frozen result.
+
 To reproduce the smoke path:
 
 ```bash
@@ -922,5 +942,12 @@ evidence before changing the selected lite artifact:
    `nucleic.purposeClassifierEnabled` until those rollout artifacts are reviewed. Run the
    Windows half on one NPU when that renderer exists.
 
-Do not start deep/max work from this handoff: their comparison gates depend on a real lite
-baseline and completed hard-slice evaluation.
+4. **Run and evaluate purpose-deep base on Metal.** First run
+   `verify_deep_mlx.py --variant base`, then use `train_deep_mlx.py --variant base` with
+   `.artifacts/dataset-v1-history-first-prompts` as documented in the ML README. Evaluate
+   the selected checkpoint without tuning against frozen v1. Do not start large unless
+   base establishes useful hard-slice lift; large still needs a two-point hard-slice win
+   over base to justify its size.
+
+Do not start purpose-max from this handoff. It remains optional and depends on deep first
+clearing its own comparison gates.

@@ -518,4 +518,63 @@ public enum IntelligenceRouter {
         return Resolution(
             model: pick.sku, effort: effort, purpose: purpose, level: level, reason: reason)
     }
+
+    /// Route a prompt the deep classifier identifies as genuinely mixed-intent. The
+    /// primary purpose chooses the route, raised when necessary to the secondary's cost
+    /// tier at the same user-selected level.
+    public static func routeMixed(
+        primary: PromptPurpose,
+        secondary: PromptPurpose,
+        level: IntelligenceLevel,
+        connected: Set<BackendID>,
+        pinned: BackendID? = nil,
+        backendLock: BackendID? = nil,
+        degraded: Set<BackendID> = [],
+        limits: Limits = Limits(),
+        codexPro: Bool = false,
+        fallback: (model: String, effort: String)
+    ) -> Resolution {
+        let primaryRoute = route(
+            purpose: primary, level: level, connected: connected, pinned: pinned,
+            backendLock: backendLock, degraded: degraded, limits: limits,
+            codexPro: codexPro, fallback: fallback)
+        guard primary != secondary else { return primaryRoute }
+        let secondaryRoute = route(
+            purpose: secondary, level: level, connected: connected, pinned: pinned,
+            backendLock: backendLock, degraded: degraded, limits: limits,
+            codexPro: codexPro, fallback: fallback)
+        guard primaryRoute.isAvailable, secondaryRoute.isAvailable else { return primaryRoute }
+
+        let secondaryFloor = costTier(of: secondaryRoute.model)
+        guard costTier(of: primaryRoute.model) < secondaryFloor else {
+            var result = primaryRoute
+            result.reason += " (mixed with \(secondary.displayName); primary route already meets its tier)"
+            return result
+        }
+
+        for candidateLevel in IntelligenceLevel.allCases where candidateLevel >= level {
+            var candidate = route(
+                purpose: primary, level: candidateLevel, connected: connected, pinned: pinned,
+                backendLock: backendLock, degraded: degraded, limits: limits,
+                codexPro: codexPro, fallback: fallback)
+            guard candidate.isAvailable, costTier(of: candidate.model) >= secondaryFloor else {
+                continue
+            }
+            // The slider remains the user's budget dial. Difficulty never changes it.
+            candidate.level = level
+            candidate.reason =
+                "\(primary.displayName) + \(secondary.displayName) · \(level.displayName) — "
+                + "primary route raised to the secondary intent's cost tier; "
+                + rationale(for: candidate.model, effort: candidate.effort)
+            return candidate
+        }
+
+        // Fail safe if a future matrix leaves the primary row without the required tier.
+        var result = secondaryRoute
+        result.purpose = primary
+        result.reason =
+            "\(primary.displayName) + \(secondary.displayName) · \(level.displayName) — "
+            + "secondary route supplies the mixed-intent cost floor"
+        return result
+    }
 }
