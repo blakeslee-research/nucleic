@@ -1,6 +1,7 @@
 # WINDOWS_PORT — Nucleic for Windows, full implementation plan
 
-> **Status:** In execution, 2026-07-29 — **§12 work items 1–9 implemented**, item 10 half-landed,
+> **Status:** In execution, 2026-07-31 — **§12 work items 1–9 implemented**, item 10 has its
+> JSON bridge + complete ABI corpus landed (the DLL entry points remain),
 > and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
 > passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
 > status" below for per-item state, and §13.1 for the wslc findings. This
@@ -16,9 +17,10 @@
 
 ---
 
-## Execution status (updated 2026-07-28)
+## Execution status (updated 2026-07-31)
 
-Work executed in worktree `keen-river-gecko-yexx`. Verification tiers used below:
+Work began in worktree `keen-river-gecko-yexx` and has continued in normal dev worktrees.
+Verification tiers used below:
 **[macOS ✓]** full host build and/or named suites green on a real Mac; **[Linux ✓]**
 `nucleicd` build + `NucleicProtocolTests`/`NucleicCarbonTests` green under Swift 6.2.1
 Linux; **[Windows ✓]** built and/or tested on a real Windows 11 amd64 box via
@@ -274,9 +276,10 @@ core failure as an expected gap. `swift test --filter NucleicCarbonTests` stays 
 probe on both arches, because it builds EVERY declared target — `nucleic-hostd`,
 `NucleicProtocolC`, `nucleic-smoke` — which are items 10+ work, not NucleicCore.
 
-**Item 10 (in progress) — Protocol DLL.** The JSON bridge and its tag surface are done
-[macOS ✓, 77 tests across `ProtocolJSONTests` + the two wire suites]; the fixtures and the
-DLL entry points are not.
+**Item 10 (in progress) — Protocol DLL.** The JSON bridge, its tag surface, and the complete
+golden ABI corpus are done [existing bridge: macOS ✓; corpus: Linux ✓, 73 tests across
+`ProtocolABIFixtureTests`, `ProtocolJSONTests`, and `WireMessageTests` under Swift 6.3.3]; the DLL entry points
+remain.
 - `Sources/NucleicProtocol/Sync/ProtocolJSON.swift` — **divergence from §6, deliberate**: the
   bridge lives in `NucleicProtocol`, not "in the DLL layer only" as §6 sketched. §6 was written
   assuming a hand-written per-case JSON mapping; in fact `ClientMsg`/`HostMsg` are already
@@ -295,11 +298,20 @@ DLL entry points are not.
   (115 cases). Adding a message kind is now a compile error until it is named, and a test
   cross-checks every label against the `"t"` the encoder actually emits, so the switch cannot
   silently disagree with the wire. This is the surface a C# discriminator keys on.
-- **Still open in item 10:** the `fixtures/protocol-abi/` golden corpus (one paired CBOR↔JSON
-  vector per kind — ~68 of the 115 already have constructed values inside
-  `Tests/NucleicProtocolTests`' message arrays and should be lifted rather than rewritten), and
-  the `np_client_*` / `np_projection_*` entry points, which need a NIO TCP `FrameChannel` and a
-  `SyncClient.Event` → `HostMsg` mapping (the event enum is not quite 1:1 with the message enum
+- `fixtures/protocol-abi/v1/{client,host}/` now holds 115 paired vectors: the exact canonical
+  `.json` bytes the C ABI exposes and the exact wire CBOR as `.cbor.hex` (64 client kinds + 51
+  known host kinds; `HostMsg.unknown` is a forward-compat fallback, not a kind). The Swift test
+  catalog constructs one representative of every case, asserts unique/complete tags, verifies
+  both fixture bytes and both decode paths, rejects stale/extra files, and has an explicit
+  `NUCLEIC_UPDATE_PROTOCOL_ABI=1` regeneration mode documented in the fixture README. It lives
+  in `NucleicProtocolTests`, not a Windows-only `NucleicProtocolCTests` target, so the same gate
+  runs on every platform that builds the wire layer; the C# half joins in item 11 when that test
+  project exists. Building the full catalog exposed and fixed one real drift the old spot-check
+  missed: Swift's case is `.transcriptFetchComplete`, but its frozen wire tag is
+  `"transcriptComplete"`.
+- **Still open in item 10:** the `np_client_*` / `np_projection_*` entry points, which need a NIO
+  TCP `FrameChannel` and a `SyncClient.Event` → `HostMsg` mapping (the event enum is not quite
+  1:1 with the message enum
   — `.ready(Welcome)`, `.connecting` and `.closed` have no `HostMsg`, so they belong on the
   state callback). `np_free` + the header are unchanged.
 
@@ -1182,8 +1194,9 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 
 ## 12. Work breakdown
 
-> Progress: items **1–9 are implemented**, item **10 is half-landed** (JSON bridge + tag
-> surface done; fixtures + DLL entry points open), plus the item-14 CI workflow — see
+> Progress: items **1–9 are implemented**; item **10** has the JSON bridge, exhaustive tag
+> surface, and all 115 golden CBOR↔JSON vectors landed (DLL entry points open), plus the
+> item-14 CI workflow — see
 > "Execution status" at the top of this document for per-item verification state,
 > divergences, and known gaps. Items 11–13 and 15–16 remain.
 
