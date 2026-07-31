@@ -610,13 +610,17 @@ in `ml/purpose-classifier/README.md`.
   pasted contexts with different tail-buried asks identical inputs. It saves the best
   checkpoint, fits temperature only on label-scorable validation records, and treats every
   `vague-eval` record as incorrect when deriving abstention-aware HIGH/MEDIUM/LOW
-  thresholds. Pinned Python dependencies are in
+  thresholds. It can continue from a local checkpoint, evaluates and retains that
+  checkpoint as epoch zero, supports validation early stopping, and has an opt-in boundary
+  loss weight for validation-controlled hard-slice experiments. Pinned Python dependencies are in
   `requirements-base.txt` and `requirements.txt`; Linux defaults to the CPU-only PyTorch
   wheel so a development install does not silently download the CUDA stack.
 - **Export:** `export.py` emits fixed `1 x 128`, opset-17 fp16 and int8-QDQ graphs, a
   runtime-independent tokenizer/normalization spec, four golden tokenizations, shared
   calibration JSON, graph checks, hashes, and an export report. Quantizing `Gather` is
   required because the WordPiece embedding table alone otherwise breaks the size budget.
+  Int8 calibration now uses an exact deterministic sample stratified by purpose, slice,
+  and primary language; the report records the seed, distributions, and prompt hashes.
   The first real export is 45,546,039 bytes fp16 and 23,148,504 bytes int8-QDQ; the latter
   passes the 25 MiB shipping budget.
 - **Evaluation:** `eval.py` combines the frozen synthetic set with the 87 classifiable
@@ -626,7 +630,9 @@ in `ml/purpose-classifier/README.md`.
   batch-one latency including tokenization. It scores either the PyTorch checkpoint or the
   actual ONNX artifact. It fails unless label-scored accuracy is at least 95%, every purpose
   recall is at least 85%, `vague-eval` is LOW at least 90%, every misroute stays within one
-  cost tier, and p95 latency is at most 20 ms (unless `--no-gate` is supplied).
+  cost tier, and p95 latency is at most 20 ms (unless `--no-gate` is supplied). ONNX runs
+  can also compare the PyTorch checkpoint in-process and report overall, scorable, and
+  per-slice label agreement plus every correctness transition.
 - **Tests:** the Python suite covers record validation, normalization, exact, lexical, and
   reviewed semantic
   duplicate handling, label-conflict failure, deterministic split membership, vague-eval
@@ -653,7 +659,7 @@ At handoff these produce:
   frozen test**; and
 - semantic audit: **12,280 records audited; 1 retained same-label candidate, 0 crossing a
   frozen boundary; 1,219 prompts sampled for planned human review**; and
-- tests: **23 passed**.
+- tests: **27 passed**.
 
 The first full three-epoch CPU experiment ran all 9,824 train and 1,228 validation records.
 Validation accuracy improved monotonically (74.67% → 76.95% → 77.52%) under the then-current
@@ -672,6 +678,43 @@ The real int8-QDQ ONNX export scored **94.02%** on the same label-scored populat
 container, but still misses accuracy, OOD abstention, and p95 gates. The fp16 and int8
 artifacts, checkpoint, and reports are intentionally gitignored; no model artifact is
 committed from an experiment that misses rollout gates.
+
+A three-epoch continuation from that checkpoint at `5e-6` reached **95.19% validation**
+accuracy at epoch two, but the selected checkpoint scored only **94.88%** on the frozen
+label-scored population (one fewer correct than the incoming checkpoint). It did clear the
+vague abstention gate, but did not improve the shipped fixtures or the 94.17% scored hard
+slice, so it is retained only as a rejected experiment.
+
+Deterministic stratified int8 calibration recovered part of the conversion loss. The
+validation-selected 256-record sample scored **93.71%** on validation plus shipped
+fixtures and **94.24%** frozen, versus 93.01%/94.02% for 512 records and 92.91%/94.13%
+for all 1,228 validation records. The 256-record artifact is 23,148,500 bytes and remains
+the quantization candidate, but it still trails PyTorch by 0.75 points and does not clear
+the accuracy gate. This result makes QAT a live next step rather than assuming more PTQ
+calibration data will solve the gap.
+
+The baseline's residual errors are concentrated rather than random: 16 of the 47
+label-scored misses are in the boundary slice; the largest confusion pairs are quick-fix
+→ debugging (6), planning → writing (5), debugging → quick-fix (4), backend
+implementation → writing (3), and both directions of quick-fix ↔ refactor (3 each).
+Five of eleven shipped planning fixtures — prompts phrased as an RFC, design doc, or
+implementation plan — route to writing/review. A `2x` boundary-weighted continuation at
+`3e-6` selected epoch two at **94.97% validation** and then scored **95.09% frozen**
+(891/937), clearing the label-accuracy gate by one correct prediction. It fixed one core
+planning → review miss without introducing a new frozen error; boundary accuracy, hard-slice
+accuracy (94.46%), and shipped-fixture accuracy (89.66%) were unchanged. Its calibrated
+vague LOW rate improved to 274/291 (**94.16%**), so accuracy, recall, abstention, and
+tier-drift gates pass; shared-container CPU p95 remains over budget at 31.32 ms. Because
+the accuracy margin is a single record, this is a candidate checkpoint rather than a
+robustly finished v1.
+
+The candidate checkpoint's validation-selected 256-record MinMax int8 export scores
+**94.34% frozen**. Automated parity analysis reports 97.44% label agreement with PyTorch
+on the scorable population: quantization breaks 14 PyTorch-correct decisions, repairs 7,
+and changes 3 already-wrong labels. Agreement is weakest on boundary (95.53%) and shipped
+fixtures (94.25%). An exploratory ONNX Runtime entropy-calibration run was abandoned after
+stalling in transformer activation-histogram construction and produced no int8 artifact;
+that option is not exposed by the pipeline. QAT is the next quantization step.
 
 To reproduce the smoke path:
 
@@ -701,15 +744,17 @@ The next agent should continue work items 2, 3, and 5 in this order:
    then apply relabel/reject decisions to canonical data. Exact generator model IDs and
    sampling parameters were not retained; keep that limitation explicit rather than
    guessing provenance.
-2. **Tune the lite baseline from the measured misses.** Re-run training under the new
-   label-scorable checkpoint/calibration semantics. The three-epoch curve was still
-   improving, so test a longer run/early stopping before changing architecture; focus
-   error review on boundary prompts and the shipped planning fixtures. The next candidate
-   must clear both 95% label accuracy and 90% vague abstention before being called v1.
-3. **Stabilize the shipping quantization.** The current int8-QDQ graph fits at 23.15 MB
-   but loses ~0.96 points from PyTorch. Tune calibration/QDQ policy or use QAT until the
-   ONNX artifact itself clears the gate; add an automated PyTorch↔ONNX label-agreement
-   report rather than accepting conversion loss implicitly.
+2. **Strengthen the narrow PyTorch pass with reviewed data.** The validation-selected
+   boundary run clears frozen accuracy at 95.09%, but only by one record and without
+   improving the named boundary or shipped-planning slices. Stop spending frozen-set looks
+   on optimizer tweaks; add reviewed planning-vs-writing and
+   quick-fix-vs-debugging/refactor training cases, then evaluate against a newly frozen
+   version before calling the result robust.
+3. **Stabilize the shipping quantization.** Stratified 256-record PTQ is the
+   validation-selected calibration policy. On the candidate checkpoint it still loses
+   0.75 points from PyTorch. Use the automated PyTorch↔ONNX label-agreement report to
+   target QAT until the ONNX artifact itself clears the gate; do not retry entropy
+   calibration on this transformer graph.
 4. **Finish hardware-bound gates.** Run the checked-in
    `ENERGY_AND_RESIDENCY.md` procedure on a physical Apple ANE and one Windows NPU, and
    remeasure latency on target runtimes. Only after accuracy, abstention, ONNX latency,
