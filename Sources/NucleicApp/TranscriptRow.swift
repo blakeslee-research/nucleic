@@ -582,7 +582,18 @@ struct TranscriptRow: View, Equatable {
         case .toolResult(let result):
             toolResultRow(result)
         case .fileChange(let change):
-            label("doc.badge.gearshape", "\(change.kind.rawValue) \(change.path)", palette.paused)
+            // Codex reports its native writes as standalone `fileChange` events rather than
+            // Claude-style Edit/Write tool lifecycles. Present every such write (add, update,
+            // delete, or rename) through the same tool card as Claude and normalize its
+            // user-facing verb to "Edit"; the canonical event keeps the precise mutation kind.
+            ToolCallRow(
+                call: ToolCall(
+                    toolCallID: change.toolCallID ?? "file-change-\(event.seq)",
+                    name: "Edit",
+                    input: ["file_path": .string(change.path)]),
+                result: nil,
+                finished: true,
+                worktreeRoot: store.openSession?.worktreePath)
         case .approvalRequested(let request):
             label("pause.circle", "Approval requested: \(request.title)", palette.attention)
         case .approvalResolved(let resolved):
