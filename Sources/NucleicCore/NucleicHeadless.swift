@@ -127,5 +127,9 @@ public enum NucleicHeadless {
         store.sweepOrphanedScratchDirs()
         await store.recoverInterruptedTransfers()
         await store.loadTodos()
+        // Headless hosts have no NucleicApp launch task to start lifecycle maintenance.
+        // Keep the archived-worktree one-day grace period enforceable on runners and
+        // Windows hosts too (the call is idempotent if startup is retried).
+        store.startAutoArchivePolling()
     }
 }

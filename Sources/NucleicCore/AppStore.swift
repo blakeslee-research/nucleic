@@ -817,12 +817,17 @@ public final class AppStore: ConflictArbiter {
     /// archive anything on its own; the app sets the real threshold at launch.
     public var autoArchiveIdleInterval: TimeInterval?
 
+    /// Default grace period between archiving a chat and reclaiming its worktree checkout.
+    /// This lives in Core so headless hosts get the same cleanup behavior as the macOS app.
+    public static let defaultArchivedWorktreeCleanupInterval: TimeInterval = 24 * 60 * 60
+
     /// How long a chat may stay archived before its worktree checkout is reclaimed to free
-    /// disk (set by the app from Settings), in seconds. The branch is kept and any WIP is
-    /// committed first, so unarchiving the chat re-creates the worktree exactly. `nil` — the
-    /// "Never" choice — disables cleanup. Left `nil` by default so an unconfigured store
-    /// (tests, headless) never deletes anything; the app sets the real threshold at launch.
-    public var archivedWorktreeCleanupInterval: TimeInterval?
+    /// disk, in seconds. The branch is kept and any WIP is committed first, so unarchiving
+    /// the chat re-creates the worktree exactly. `nil` — the macOS Settings "Never" choice —
+    /// disables cleanup. Defaults to one day for every host; the app may override it from
+    /// Settings at launch.
+    public var archivedWorktreeCleanupInterval: TimeInterval? =
+        AppStore.defaultArchivedWorktreeCleanupInterval
 
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them

@@ -1036,15 +1036,17 @@ struct AppStoreTests {
         let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
         #expect(FileManager.default.fileExists(atPath: wtPath))
 
-        store.archivedWorktreeCleanupInterval = 86_400  // one day
+        #expect(store.archivedWorktreeCleanupInterval
+            == AppStore.defaultArchivedWorktreeCleanupInterval)
         await store.setSessionArchived(sessionID, true)
 
         // Just archived (archivedAt == now): under the threshold, so the worktree stays.
         await store.sweepArchivedWorktrees()
         #expect(FileManager.default.fileExists(atPath: wtPath))
 
-        // Two days later it's past the threshold — the checkout is reclaimed, the branch kept.
-        clock.set(t0.addingTimeInterval(2 * 86_400))
+        // Exactly one day later it has reached the threshold — the checkout is reclaimed,
+        // while the branch is kept.
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval))
         await store.sweepArchivedWorktrees()
         #expect(!FileManager.default.fileExists(atPath: wtPath))
         let branch = try await repo.run(["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"])
