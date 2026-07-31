@@ -268,6 +268,83 @@ import Testing
         #expect(resolution.reason.contains("usage limit"))
     }
 
+    @Test func availableCapacityBreaksClosePerformanceCall() {
+        // Sol and Opus are close choices for balanced backend work. With Codex's window
+        // nearly consumed and ample Claude quota, preserve the scarce Codex capacity.
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 10, .codex: 90])
+        let resolution = IntelligenceRouter.route(
+            purpose: .backendImpl, level: .balanced,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.reason.contains("more available quota"))
+    }
+
+    @Test func liveUsageSnapshotsFeedAvailableCapacityScore() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let future = now.addingTimeInterval(600)
+        let claude = SubscriptionUsage(
+            fiveHour: UsageWindow(utilization: 10, resetsAt: future),
+            sevenDay: UsageWindow(utilization: 5, resetsAt: future),
+            sevenDayOpus: UsageWindow(utilization: 15, resetsAt: future),
+            sevenDaySonnet: nil)
+        let codex = CodexUsage(weekly: CodexUsageWindow(
+            utilization: 90, windowMinutes: 10_080, resetsAt: future))
+        let limits = IntelligenceRouter.Limits(
+            claudeUsage: claude, codexUsage: codex,
+            claudeRateLimit: nil, now: now)
+
+        let resolution = IntelligenceRouter.route(
+            purpose: .backendImpl, level: .balanced,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+        #expect(resolution.model == "claude-opus-5")
+    }
+
+    @Test func performanceKeepsCloseCallUntilCapacityGapIsMaterial() {
+        // A modest quota difference should not overturn the task's preferred model.
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 40, .codex: 60])
+        let resolution = IntelligenceRouter.route(
+            purpose: .backendImpl, level: .balanced,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+
+        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(!resolution.reason.contains("more available quota"))
+    }
+
+    @Test func specialistPerformanceWinsDespiteLowProviderCapacity() {
+        // Deep planning is a deliberately decisive Fable cell. Even a large quota imbalance
+        // must not turn the capacity signal into a quality downgrade.
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 95, .codex: 0])
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .deep,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+
+        #expect(resolution.model == "claude-fable-5")
+        #expect(!resolution.reason.contains("more available quota"))
+    }
+
+    @Test func familyCapacityContributesToModelWorthwhileScore() {
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 10, .codex: 20],
+            modelUtilization: ["claude-opus-5": 95])
+        #expect(
+            abs((limits.availableCapacity(forModel: "claude-opus-5") ?? -1) - 0.05)
+                < 0.000_001)
+        #expect(
+            abs((limits.availableCapacity(forModel: "claude-sonnet-5") ?? -1) - 0.9)
+                < 0.000_001)
+        #expect(
+            abs((limits.availableCapacity(forModel: "gpt-5.6-sol") ?? -1) - 0.8)
+                < 0.000_001)
+    }
+
     @Test func quotaTemporarilyOverridesProviderPin() {
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .balanced,
