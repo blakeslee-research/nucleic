@@ -132,13 +132,13 @@ struct IntelligenceSlider: View {
     /// Pointer travel required away from Max toward a satellite. It is intentionally larger
     /// than the visible stretch: the user pulls through a little resistance, but Orchestra
     /// still occupies the same visual endpoint as Max rather than becoming a sixth stop.
-    private let orchestraExtension: CGFloat = 32
-    private let orchestraResistanceExponent = 1.8
+    private let orchestraExtension: CGFloat = 36
+    private let orchestraResistanceExponent = 2.05
     private let orchestraNubStretch: CGFloat = 0.38
     /// Keeps the right-hand satellite inside the slider's footprint when the constellation
     /// blooms around the Orchestra endpoint.
     private let orchestraTrailingInset: CGFloat = 4
-    private let orchestraActivationProgress = 0.72
+    private let orchestraActivationProgress = 0.76
     private let orchestraRumbleSpacing = 0.16
     private let clickSlop: CGFloat = 3
     /// The nub center's travel inset from the track ends (half the nub, so it never
