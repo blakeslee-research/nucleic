@@ -121,7 +121,8 @@ struct IntelligenceSlider: View {
     /// Pointer travel required away from Max toward a satellite. It is intentionally larger
     /// than the visible stretch: the user pulls through a little resistance, but Orchestra
     /// still occupies the same visual endpoint as Max rather than becoming a sixth stop.
-    private let orchestraExtension: CGFloat = 28
+    private let orchestraExtension: CGFloat = 32
+    private let orchestraResistanceExponent = 1.8
     private let orchestraNubStretch: CGFloat = 0.38
     /// Keeps the right-hand satellite inside the slider's footprint when the constellation
     /// blooms around the Orchestra endpoint.
@@ -497,7 +498,9 @@ struct IntelligenceSlider: View {
         let raw = min(max(candidate.along / orchestraExtension, 0), 1)
         // Ease-in deliberately: the visual stretch initially yields less than the pointer,
         // making the transition feel elastic rather than like another sharp detent.
-        return (candidate.direction, pow(Double(raw), 1.6))
+        return (
+            candidate.direction,
+            pow(Double(raw), orchestraResistanceExponent))
     }
 
     private func step(_ delta: Int) {
@@ -527,11 +530,10 @@ struct IntelligenceSlider: View {
         performLevelHaptic()
     }
 
-    /// A discrete level change is the native haptic vocabulary for a slider detent. AppKit
-    /// routes this through the system feedback performer, so unsupported hardware remains
-    /// silent and the user's system haptics preference is respected.
+    /// Use AppKit's firmer generic pulse so the compact control has a more legible detent.
+    /// Unsupported hardware remains silent and the user's system haptics preference is respected.
     private func performLevelHaptic() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     /// Accent → orchestra gold crest for the nub (a stacked-opacity blend, so it holds up
