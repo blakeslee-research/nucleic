@@ -240,19 +240,23 @@ struct IntelligenceSlider: View {
             let orchestraX = orchestraNodeX(width: width)
             let orchestraGap = orchestraAvailable ? max(orchestraX - maxX, 0) : 0
             let railLeading = inset - trackHeight / 2
-            let railWidth = maxX + trackHeight / 2 - railLeading
+            let railEndX = orchestraAvailable ? orchestraX : maxX
+            let railWidth = railEndX + trackHeight / 2 - railLeading
             let activeTier = displayedOrchestraTier
             let standardFraction = dragLane == .orchestra || activeTier != nil
                 ? IntelligenceLevel.max.fraction
                 : (dragFraction ?? level.fraction)
             let standardNubX = inset + (maxX - inset) * standardFraction
-            let fillWidth = standardNubX + trackHeight / 2 - railLeading
             let orchestraApproach: CGFloat = dragLane == .orchestra
                 ? CGFloat(min((dragFraction ?? 0) / orchestraActivationProgress, 1))
                 : 0
             let nubStretch = orchestraGap
                 * orchestraApproach * orchestraApproach
             let nubX = standardNubX + nubStretch / 2
+            let orchestraFillProgress: CGFloat = activeTier != nil
+                ? 1 : orchestraApproach * orchestraApproach
+            let fillEndX = standardNubX + orchestraGap * orchestraFillProgress
+            let fillWidth = fillEndX + trackHeight / 2 - railLeading
             let deepGlowProgress = max(0, (standardFraction - 0.5) * 2)
             // Lift Deep a little without increasing Max's peak: the small ease-out gives
             // the middle of this ramp more presence while still converging to 1 at Max.
@@ -261,8 +265,8 @@ struct IntelligenceSlider: View {
             let nubVisible = activeTier == nil && (dragLane != nil || hoveringTrack)
 
             ZStack(alignment: .topLeading) {
-                // The ordinary rail ends at Max. Its cap centers still coincide with the first
-                // and last single-agent nub centers, preserving full fill and endpoint alignment.
+                // The rail continues through the compact half-step to Orchestra. At Max the
+                // short unfilled tail invites another pull; selecting Orchestra fills it.
                 Capsule()
                     .fill(Color.secondary.opacity(0.18))
                     .frame(width: railWidth, height: trackHeight)
