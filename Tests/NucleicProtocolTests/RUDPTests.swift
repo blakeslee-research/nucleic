@@ -70,7 +70,10 @@ import Testing
         big[big.count - 1] = 0x5A
         a.send(big)
 
-        let bFrames = await bSink.wait(count: 21, timeout: .seconds(30))
+        // A full-size frame is ~15k datagrams. Windows loopback's go-back-N path needs more than
+        // 30 seconds under load (measured on Titan); this is a correctness gate, not a throughput
+        // benchmark, so leave enough time for its retransmit window to converge.
+        let bFrames = await bSink.wait(count: 21, timeout: .seconds(60))
         #expect(bFrames.count == 21)
         #expect(Array(bFrames.prefix(20)) == (0..<20).map { Data("a\($0)".utf8) })
         #expect(bFrames.last == big)

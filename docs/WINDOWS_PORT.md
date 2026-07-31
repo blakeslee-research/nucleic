@@ -1,7 +1,7 @@
 # WINDOWS_PORT — Nucleic for Windows, full implementation plan
 
 > **Status:** In execution, 2026-07-31 — **§12 work items 1–10 implemented** (item 10's
-> Protocol DLL is Linux-verified and awaits its Windows hardware rerun),
+> Protocol DLL is Linux-verified and Windows x64 build/export/P/Invoke-verified),
 > and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
 > passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
 > status" below for per-item state, and §13.1 for the wslc findings. This
@@ -28,8 +28,9 @@ Linux; **[Windows ✓]** built and/or tested on a real Windows 11 amd64 box via
 became available, 2026-07-29). The full macOS suite state:
 1448/1449 pass — the one failure (`MacVMTests/ensureBaseBundleRefusesAnIncompleteControlPlane`)
 requires a built macOS-VM base image the dev machine lacks; environmental, unrelated to the
-port. NucleicProtocolTests on Linux: green except `RUDPTests/liveLoopbackReliableInOrderDelivery`
-(a 16 MB UDP loopback frame times out in the sandbox — environment-limited).
+port. NucleicProtocolTests on Linux are green; the 16 MiB
+`RUDPTests/liveLoopbackReliableInOrderDelivery` case completes in ~33.7 seconds in the sandbox,
+so its correctness-test budget is 60 seconds rather than the former too-tight 30.
 
 **Item 1 — Manifest & gating. Done [macOS ✓][Linux ✓].** `Package.swift`: `onWindows` /
 `nonDarwin` / `windowsProtocolOnly` flags; NucleicProtocol's swift-crypto + NIO conditions
@@ -277,8 +278,8 @@ probe on both arches, because it builds EVERY declared target — `nucleic-hostd
 `NucleicProtocolC`, `nucleic-smoke` — which are items 10+ work, not NucleicCore.
 
 **Item 10 — Protocol DLL. Implemented [Linux ✓: 4/4 ABI/transport + 20/20 projection
-equivalence + 73/73 bridge/fixture/wire tests under Swift 6.3.3][Windows hardware rerun
-pending].** The JSON bridge,
+equivalence + 73/73 bridge/fixture/wire tests under Swift 6.3.3][Windows ✓: x64 DLL build,
+all 11 `np_*` PE exports, and a live C# P/Invoke smoke on Titan].** The JSON bridge,
 its tag surface, complete golden ABI corpus, client lifecycle, transports, callbacks, intent
 path, and transcript projection entry points are present.
 - `Sources/NucleicProtocol/Sync/ProtocolJSON.swift` — **divergence from §6, deliberate**: the
@@ -336,6 +337,16 @@ path, and transcript projection entry points are present.
   product remains Windows-only. The four tests cover identity/handle ownership, exact projection
   splices including revert, dedicated callback-thread delivery, and a real NIO TCP
   frame/deframe echo. The existing incremental-projection equivalence suite now runs on Linux too.
+- **Windows hardware rerun (Titan, Swift 6.3.3, x86_64):** the full manifest emitted a
+  69,157,888-byte `NucleicProtocolC.dll`; `llvm-readobj --coff-exports` found exactly the 11
+  header entry points. A live PowerShell-hosted C# P/Invoke smoke loaded that PE, created and
+  closed a client, persisted all three identity files, observed `NP_INVALID_STATE` (`-2`) for
+  an intent before connect, projected a canonical `pong` to `{"splices":[],"version":1}`, and
+  freed the returned string. `NucleicCarbonTests` passed 83/83. The protocol suite passed
+  302/303 on its first run; the only miss was the 16 MiB RUDP loopback reaching the old
+  30-second test deadline. It failed identically in isolation, then passed with a larger timing
+  probe; Linux measured completion at ~33.7 seconds, so the committed budget is 60 seconds.
+  This validates the DLL half of M1(c); its C# connect-pair-echo host round trip remains item 11.
 
 **M1 spike (a), phase 1 — DONE and CONFIRMED ON HARDWARE, 2026-07-29.**
 `windows/spikes/WslcApiDump --probe` runs clean on Windows 11 amd64 with WSL 2.9.3: all 54
@@ -2135,6 +2146,12 @@ It exits non-zero on any failing leg — nothing is excused. That matters more t
 the script used to report a failing `core -Test` as "FAIL (expected — items 10+ gap list)" and
 exit 0, and a real `git`-spawn regression read as a known gap for a day because of it.
 
+SwiftPM 6.3.3 has two clean-test index-store failures on Windows: disabling the store still
+schedules test-discovery units and later fails opening files it never emitted; enabling it with
+parallel frontend jobs races on shared SDK/module unit files and reports `permission denied`.
+`build.ps1 -Test` therefore keeps indexing enabled and uses `-j 1`; ordinary build legs remain
+parallel. This is slower on a cold checkout, but it makes the documented gate deterministic.
+
 The macOS suite, which *does* run unattended, remains the regression gate for everything
 cross-platform; the Darwin-first refactors (SecretStore, SandboxEngine, `SecretFile`,
 `NucleicPaths`, `resolvedSpawnTarget`) are deliberately shaped so most Windows work is verifiable
@@ -2279,7 +2296,7 @@ machine has none. Note that `%LOCALAPPDATA%\vcpkg` itself is vcpkg's per-user *d
 
 ```powershell
 ./windows/build.ps1 -Target protocol -Test    # the required leg
-./windows/build.ps1 -Target core              # the M0 gap probe (expected to fail)
+./windows/build.ps1 -Target core -Test         # full manifest + NucleicCarbonTests
 ./windows/build.ps1 -Target broker            # C# contract tests, no Swift
 ./windows/build.ps1 -Target core -Persist     # + make plain `swift build` work forever
 ```
