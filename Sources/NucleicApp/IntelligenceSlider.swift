@@ -110,6 +110,9 @@ struct IntelligenceSlider: View {
     @State private var dragFraction: Double?
     @State private var dragLane: IntelligenceSliderLane?
     @State private var dragHasMoved = false
+    /// A pull that begins on Orchestra mirrors the elastic curve so the stretched knob
+    /// contracts back toward Max instead of materializing there halfway through the gesture.
+    @State private var dragStartedFromOrchestra = false
     /// The nub is an interaction affordance rather than persistent decoration. The fill,
     /// detents, and label retain the level while it is hidden.
     @State private var hoveringTrack = false
@@ -131,7 +134,7 @@ struct IntelligenceSlider: View {
     private let nubSize: CGFloat = 20
     /// Elastic easing keeps the short Max → Orchestra half-step from feeling like an ordinary
     /// sixth intelligence detent.
-    private let orchestraResistanceExponent = 1.9
+    private let orchestraResistanceExponent = 2.0
     /// Keeps the right-hand satellite inside the slider's footprint when the constellation blooms.
     private let orchestraTrailingInset: CGFloat = 4
     /// Orchestra activates only near its dot, protecting Max despite the intentionally compact gap.
@@ -262,7 +265,9 @@ struct IntelligenceSlider: View {
             // the middle of this ramp more presence while still converging to 1 at Max.
             let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
             let animating = settled && animationsSettled && isInteractive && energyAnimating
-            let nubVisible = activeTier == nil && (dragLane != nil || hoveringTrack)
+            let reversingFromOrchestra = dragStartedFromOrchestra && dragLane == .orchestra
+            let nubVisible = (dragLane != nil || hoveringTrack)
+                && (activeTier == nil || reversingFromOrchestra)
 
             ZStack(alignment: .topLeading) {
                 // The rail continues through the compact half-step to Orchestra. At Max the
@@ -273,10 +278,11 @@ struct IntelligenceSlider: View {
                     .position(x: railLeading + railWidth / 2, y: trackY)
 
                 ForEach(IntelligenceLevel.allCases) { stop in
+                    let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
                     Circle()
                         .fill(Color.secondary.opacity(
                             stop.fraction <= standardFraction ? 0 : 0.4))
-                        .frame(width: 2, height: 2)
+                        .frame(width: dotSize, height: dotSize)
                         .position(
                             x: inset + (maxX - inset) * stop.fraction,
                             y: trackY)
@@ -438,13 +444,18 @@ struct IntelligenceSlider: View {
                 }
                 if !dragHasMoved {
                     dragHasMoved = true
+                    dragStartedFromOrchestra = orchestraTier != nil
                     energyStopGeneration += 1
                     energyAnimating = true
                 }
                 let previousName = displayedName
                 let previousOrchestra = displayedOrchestraTier != nil
                 let selection = dragSelection(
-                    at: value.location, width: width, height: height, isClick: false)
+                    at: value.location,
+                    width: width,
+                    height: height,
+                    isClick: false,
+                    reversesOrchestraStretch: dragStartedFromOrchestra)
                 dragLane = selection.lane
                 dragFraction = selection.fraction
                 updateOrchestraRumble(for: selection)
@@ -472,7 +483,11 @@ struct IntelligenceSlider: View {
                     energyAnimating = true
                 }
                 let selection = dragSelection(
-                    at: value.location, width: width, height: height, isClick: clicked)
+                    at: value.location,
+                    width: width,
+                    height: height,
+                    isClick: clicked,
+                    reversesOrchestraStretch: !clicked && dragStartedFromOrchestra)
                 if clicked {
                     let nextName = selection.lane == .orchestra
                         && selection.fraction >= orchestraActivationProgress
@@ -500,6 +515,7 @@ struct IntelligenceSlider: View {
                 dragFraction = nil
                 dragLane = nil
                 dragHasMoved = false
+                dragStartedFromOrchestra = false
                 orchestraRumbleAnchor = nil
                 onOrchestraPreviewChanged?(nil)
                 energyStopGeneration += 1
@@ -507,7 +523,11 @@ struct IntelligenceSlider: View {
     }
 
     private func dragSelection(
-        at point: CGPoint, width: CGFloat, height: CGFloat, isClick: Bool
+        at point: CGPoint,
+        width: CGFloat,
+        height: CGFloat,
+        isClick: Bool,
+        reversesOrchestraStretch: Bool
     ) -> (
         lane: IntelligenceSliderLane,
         fraction: Double
@@ -520,7 +540,8 @@ struct IntelligenceSlider: View {
                maxX: maxX,
                orchestraX: orchestraNodeX(width: width),
                trackY: height / 2,
-               isClick: isClick)
+               isClick: isClick,
+               reversesStretch: reversesOrchestraStretch)
         {
             return (.orchestra, orchestra)
         }
@@ -535,7 +556,8 @@ struct IntelligenceSlider: View {
         maxX: CGFloat,
         orchestraX: CGFloat,
         trackY: CGFloat,
-        isClick: Bool
+        isClick: Bool,
+        reversesStretch: Bool
     ) -> Double? {
         let dx = point.x - maxX
         let dy = point.y - trackY
@@ -550,8 +572,13 @@ struct IntelligenceSlider: View {
         else { return nil }
 
         let raw = min(max(dx / gap, 0), 1)
-        // Ease-in deliberately: the visual stretch initially yields less than the pointer,
-        // making the short half-step feel elastic rather than like an ordinary sixth detent.
+        if reversesStretch {
+            // Mirror the spring when leaving Orchestra: it starts fully extended at the dot
+            // and gives way toward Max, rather than reusing the forward lag in reverse.
+            return 1 - pow(1 - Double(raw), orchestraResistanceExponent)
+        }
+        // Forward ease-in deliberately yields less than the pointer, making the short
+        // half-step feel elastic rather than like an ordinary sixth detent.
         return pow(Double(raw), orchestraResistanceExponent)
     }
 
