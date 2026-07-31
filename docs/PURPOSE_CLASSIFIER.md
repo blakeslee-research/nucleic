@@ -736,7 +736,7 @@ scores **93.31% validation** and **94.88% frozen (889/937)**, with **94.46%** sc
 and **89.66%** shipped-fixture accuracy. It is two correct predictions short of the
 accuracy gate. Scorable PyTorch↔ONNX agreement improves to **98.19%**: quantization breaks
 9 correct decisions, repairs 7, and changes 1 already-wrong label. The 23,148,500-byte
-graph is the current shipping candidate.
+graph was the pre-distillation shipping candidate.
 
 A validation-selected follow-up deliberately removed the boundary upweighting and used
 one epoch at `5e-7`. It improved the exported int8 validation score to **93.71%** and
@@ -764,8 +764,21 @@ includes a fail-closed verifier for exact fake-quant primitives, float-logit par
 prediction parity with bounded backend drift, QAT gradient flow, and exact weight
 round-tripping. An executable MLX CPU-backend canary passed that verifier plus a complete
 two-step distilled-QAT training, checkpoint-selection, calibration, and artifact-writing
-cycle. The verifier must still pass directly on Metal before the first full MLX candidate
-is treated as an experiment result.
+cycle. At that point, the verifier still had to pass directly on Metal before a full MLX
+candidate could be treated as an experiment result.
+
+The Apple-Silicon verifier subsequently passed on Metal: fake-quant primitives and the
+checkpoint round trip were exact, float max absolute logit error was 8.58e-6, QAT
+predictions matched, and QAT gradients were finite and nonzero. A deterministic
+four-epoch-ceiling run stopped after epoch three and selected epoch two at **94.75%**
+fake-quant validation accuracy and a **95.77%** teacher-aware selection score. Its
+23,148,500-byte int8-QDQ export scores **95.20% frozen (892/937)** with **95.19%** macro
+recall, **94.17%** scored-hard accuracy, and **98.08%** scorable PyTorch↔ONNX agreement.
+Every purpose recall is above 91%; the vague-abstention and routing-tier-drift gates pass.
+The corresponding float checkpoint scores only 94.88% frozen, confirming that the gain is
+specific to quantization robustness and that the int8 artifact is the candidate of record.
+Container CPU latency is not an accelerator result; target-runtime latency and
+energy/residency remain open hardware gates.
 
 To reproduce the smoke path:
 
@@ -788,26 +801,23 @@ wheel.
 
 ### 11.3 What remains and where to resume
 
-The next agent should continue work items 2, 3, and 5 in this order:
+The next agent should continue work items 3, 2, and 5 in this order:
 
 1. **Strengthen the narrow PyTorch pass with targeted data.** The dataset owner accepted
    the existing generated labels/difficulty values as-is, so the optional 1,219-row audit
    is no longer a blocker. Exact generator model IDs and sampling parameters were not
    retained; keep that limitation explicit rather than guessing provenance. The
-   validation-selected boundary run clears frozen accuracy at 95.09%, but only by one
-   record and without
-   improving the named boundary or shipped-planning slices. Stop spending frozen-set looks
-   on optimizer tweaks; add planning-vs-writing and
+   validation-selected distilled-QAT MLX artifact clears frozen accuracy at 95.20%, but
+   only by three records and without making that margin robust. Stop spending frozen-set
+   looks on optimizer tweaks; add planning-vs-writing and
    quick-fix-vs-debugging/refactor training cases, then evaluate against a newly frozen
    version before calling the result robust.
-2. **Run the cached-teacher QAT experiment.** Stratified 256-record calibration remains the
-   export policy, and the first QAT pass reduces the frozen PyTorch→int8 loss from 0.75 to
-   0.21 points. It still leaves the artifact two correct predictions below 95%, while the
-   next validation-selected continuation regresses out of sample. The implemented
-   float-teacher cache targets this two-prediction conversion gap directly without keeping
-   two models resident. Run it only when the first few logged QAT batches show normal
-   throughput; select entirely on validation, export only an improving candidate, then
-   take one frozen look. Do not retry entropy calibration on this transformer graph.
+2. **Keep the cached-teacher QAT result as the candidate of record.** The experiment is
+   complete and clears the shipping-format accuracy gate. Do not select another optimizer
+   continuation against frozen v1. Preserve the selected model, calibration, export
+   metrics, tokenizer contract, and float/int8 frozen reports under
+   `outputs/purpose-lite-v1-distilled-qat-mlx-4e/`. Do not retry entropy calibration on
+   this transformer graph.
 3. **Finish hardware-bound gates.** Run the checked-in
    `ENERGY_AND_RESIDENCY.md` procedure on a physical Apple ANE and one Windows NPU, and
    remeasure latency on target runtimes. Only after accuracy, abstention, ONNX latency,
