@@ -93,6 +93,7 @@ struct SessionDetailView: View {
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
     @State private var sliderIntelligenceLevel = IntelligenceLevel.fallback
     @State private var sliderOrchestraSelected = false
+    @State private var sliderOrchestraPreview: Bool?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -253,6 +254,7 @@ struct SessionDetailView: View {
             orchestraTurnElapsed = false
             sliderIntelligenceLevel = recordedIntelligenceLevel
             sliderOrchestraSelected = isOrchestra
+            sliderOrchestraPreview = nil
         }
         .onChange(of: isOrchestra) { _, selected in
             sliderOrchestraSelected = selected
@@ -442,7 +444,8 @@ struct SessionDetailView: View {
     /// isn't archived (inert), and a full turn hasn't yet elapsed under orchestra — the glow is an
     /// announcement that fades once you've run a turn with it (see the glow state above).
     private var showsOrchestraGlow: Bool {
-        isOrchestra && !isArchived && !orchestraTurnElapsed
+        (sliderOrchestraPreview ?? sliderOrchestraSelected)
+            && !isArchived && !orchestraTurnElapsed
     }
 
     /// Whether the open session's project is under Nucleic Control — the gate for Orchestra.
@@ -1676,7 +1679,9 @@ struct SessionDetailView: View {
                         orchestraTier: sessionOrchestraTierBinding,
                         enabled: !isArchived,
                         orchestraAvailable: isControlProject,
-                        animationsSettled: !transcriptSettling)
+                        animationsSettled: !transcriptSettling,
+                        stopsShimmerAfterRelease: true,
+                        onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
                     routedChip
                 } else {
                     modelMenu

@@ -71,7 +71,8 @@ private struct IntelligenceOrchestraArc: Shape {
 /// The composer's Intelligence control: a five-stop slider whose fill briefly "energizes"
 /// while its level changes — the fill behind the nub carries a traveling shimmer that speeds
 /// up, and a glow that brightens, with each stop, cresting into the signature orchestra gold
-/// at Max. Once the control settles, only the level's base fill remains.
+/// at Max. New-chat composers keep that motion alive; the quieter in-session composer returns
+/// to the level's base fill after three complete sweeps.
 /// Replaces the Model + Effort menus when Intelligence routing is on.
 ///
 /// Design lineage (deliberate, so it feels native to the app):
@@ -94,6 +95,12 @@ struct IntelligenceSlider: View {
     /// Off until the mounting composer has settled its first layout
     /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
     var animationsSettled: Bool = true
+    /// The quieter in-session composer freezes the shimmer after three post-release sweeps.
+    /// New-chat composers leave this off so an awakened shimmer keeps traveling.
+    var stopsShimmerAfterRelease: Bool = false
+    /// During a gesture, reports the same provisional Orchestra state used by the label.
+    /// `nil` means the gesture ended and the committed binding is authoritative again.
+    var onOrchestraPreviewChanged: ((Bool?) -> Void)? = nil
 
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -102,14 +109,18 @@ struct IntelligenceSlider: View {
     @State private var dragFraction: Double?
     @State private var dragLane: IntelligenceSliderLane?
     @State private var dragOrchestraDirection: IntelligenceOrchestraDirection?
+    @State private var dragHasMoved = false
     /// The nub is an interaction affordance rather than persistent decoration. The fill,
     /// detents, and label retain the level while it is hidden.
     @State private var hoveringTrack = false
-    /// A swipe wakes the shimmer; after release it completes three clean sweeps before
-    /// freezing on the landed level’s base fill.
+    /// A swipe wakes the shimmer. The mounting composer decides whether it keeps traveling
+    /// or freezes after three clean post-release sweeps.
     @State private var energyAnimating = false
     @State private var energyStopGeneration = 0
     @State private var energyStopFraction = IntelligenceLevel.fallback.fraction
+    /// The stretch rumble is spaced by actual elastic progress, not pointer-update cadence,
+    /// so holding still is silent and fast hardware cannot turn it into a buzz.
+    @State private var orchestraRumbleAnchor: Double?
     /// One-runloop-deferred animation gate (the `OrchestraGlow` idiom): without it, the
     /// shimmer's first phase and any level animation can sweep up the control's initial
     /// layout and visibly slide it into place on window restore.
@@ -128,6 +139,8 @@ struct IntelligenceSlider: View {
     /// blooms around the Orchestra endpoint.
     private let orchestraTrailingInset: CGFloat = 4
     private let orchestraActivationProgress = 0.72
+    private let orchestraRumbleSpacing = 0.16
+    private let clickSlop: CGFloat = 3
     /// The nub center's travel inset from the track ends (half the nub, so it never
     /// overhangs the capsule).
     private var inset: CGFloat { nubSize / 2 }
@@ -208,8 +221,13 @@ struct IntelligenceSlider: View {
             "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
                 + "then pull toward any constellation point for Orchestra.")
         .onAppear { DispatchQueue.main.async { settled = true } }
+        .onDisappear { onOrchestraPreviewChanged?(nil) }
         .task(id: energyStopGeneration) {
-            guard energyStopGeneration > 0, dragLane == nil, energyAnimating else { return }
+            guard stopsShimmerAfterRelease,
+                  energyStopGeneration > 0,
+                  dragLane == nil,
+                  energyAnimating
+            else { return }
             let duration = intelligenceShimmerPeriod(fraction: energyStopFraction) * 3
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled, dragLane == nil else { return }
@@ -262,6 +280,10 @@ struct IntelligenceSlider: View {
                         .position(
                             x: inset + (maxX - inset) * stop.fraction,
                             y: trackY)
+                        .animation(
+                            dragLane == nil && settled
+                                ? PanelMotion.indicator(reduceMotion) : nil,
+                            value: standardFraction)
                 }
 
                 IntelligenceEnergyFill(
@@ -279,6 +301,10 @@ struct IntelligenceSlider: View {
                         color: AppTheme.orchestra.opacity(
                             deepGlowStrength * 0.35),
                         radius: 14 * standardFraction)
+                    .animation(
+                        dragLane == nil && settled
+                            ? PanelMotion.indicator(reduceMotion) : nil,
+                        value: fillWidth)
                     .allowsHitTesting(false)
 
                 Capsule()
@@ -399,31 +425,59 @@ struct IntelligenceSlider: View {
     private func dragGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                if dragLane == nil {
+                let distanceSquared = value.translation.width * value.translation.width
+                    + value.translation.height * value.translation.height
+                guard dragHasMoved || distanceSquared >= clickSlop * clickSlop else {
+                    return
+                }
+                if !dragHasMoved {
+                    dragHasMoved = true
                     energyStopGeneration += 1
                     energyAnimating = true
                 }
                 let previousName = displayedName
+                let previousOrchestra = displayedOrchestraTier != nil
                 let selection = dragSelection(
                     at: value.location, width: width, height: height)
                 dragLane = selection.lane
                 dragFraction = selection.fraction
                 dragOrchestraDirection = selection.orchestraDirection
+                updateOrchestraRumble(for: selection)
 
                 let nextName: String
+                let nextOrchestra: Bool
                 if selection.lane == .orchestra {
-                    nextName = selection.fraction >= orchestraActivationProgress
+                    nextOrchestra = selection.fraction >= orchestraActivationProgress
+                    nextName = nextOrchestra
                         ? IntelligenceOrchestraTier.orchestra.displayName
                         : IntelligenceLevel.max.displayName
                 } else {
+                    nextOrchestra = false
                     nextName = IntelligenceSliderMath.nearestLevel(
                         fraction: selection.fraction).displayName
+                }
+                if nextOrchestra != previousOrchestra {
+                    onOrchestraPreviewChanged?(nextOrchestra)
                 }
                 if nextName != previousName { performLevelHaptic() }
             }
             .onEnded { value in
+                let clicked = !dragHasMoved
+                if clicked {
+                    energyAnimating = true
+                }
                 let selection = dragSelection(
                     at: value.location, width: width, height: height)
+                if clicked {
+                    let nextName = selection.lane == .orchestra
+                        && selection.fraction >= orchestraActivationProgress
+                        ? IntelligenceOrchestraTier.orchestra.displayName
+                        : (selection.lane == .orchestra
+                            ? IntelligenceLevel.max.displayName
+                            : IntelligenceSliderMath.nearestLevel(
+                                fraction: selection.fraction).displayName)
+                    if nextName != displayedName { performLevelHaptic() }
+                }
                 if selection.lane == .orchestra,
                    selection.fraction >= orchestraActivationProgress
                 {
@@ -441,6 +495,9 @@ struct IntelligenceSlider: View {
                 dragFraction = nil
                 dragLane = nil
                 dragOrchestraDirection = nil
+                dragHasMoved = false
+                orchestraRumbleAnchor = nil
+                onOrchestraPreviewChanged?(nil)
                 energyStopGeneration += 1
             }
     }
@@ -530,10 +587,41 @@ struct IntelligenceSlider: View {
         performLevelHaptic()
     }
 
+    /// A light pulse at even intervals along the resisted Max → Orchestra stretch. The
+    /// stronger level haptic still owns the actual Orchestra detent at the end.
+    private func updateOrchestraRumble(
+        for selection: (
+            lane: IntelligenceSliderLane,
+            fraction: Double,
+            orchestraDirection: IntelligenceOrchestraDirection?
+        )
+    ) {
+        guard selection.lane == .orchestra,
+              selection.fraction > 0,
+              selection.fraction < orchestraActivationProgress
+        else {
+            orchestraRumbleAnchor = nil
+            return
+        }
+
+        let progress = selection.fraction / orchestraActivationProgress
+        if let anchor = orchestraRumbleAnchor,
+           abs(progress - anchor) < orchestraRumbleSpacing
+        {
+            return
+        }
+        orchestraRumbleAnchor = progress
+        performStretchHaptic()
+    }
+
     /// Use AppKit's firmer generic pulse so the compact control has a more legible detent.
     /// Unsupported hardware remains silent and the user's system haptics preference is respected.
     private func performLevelHaptic() {
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    private func performStretchHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
     /// Accent → orchestra gold crest for the nub (a stacked-opacity blend, so it holds up
@@ -627,7 +715,8 @@ private struct IntelligenceEnergyFill: View {
             phaseAnchorDate = Date()
         }
         .onChange(of: restartToken) { _, _ in
-            // Release starts a fresh three-sweep run; a new drag also cancels and restarts it.
+            // Release starts a clean sweep run; a new drag also cancels and restarts it.
+            // The mounting slider decides whether that run is finite or continuous.
             phaseAnchor = 0
             phaseAnchorDate = Date()
         }
