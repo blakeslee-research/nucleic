@@ -949,5 +949,15 @@ evidence before changing the selected lite artifact:
    base establishes useful hard-slice lift; large still needs a two-point hard-slice win
    over base to justify its size.
 
+   The first three-epoch Metal run completed in 4,892 seconds and selected epoch three at
+   **74.18%** scored primary validation accuracy and **69.97%** hard-slice accuracy. Its
+   calibrated mixed-intent F1 was **51.85%**, vague LOW rate **95.86%**, and difficulty
+   MAE **0.1334**. This is not a deep candidate and does not warrant a frozen-set look or
+   the large rung. Primary training loss and both selected accuracies improved every epoch,
+   however, so the base recipe ended underfit rather than plateaued. The trainer now has a
+   strict `--resume-from` continuation path that restores all 144 tensors—including all
+   four task heads—and starts a fresh optimizer; run the conservative continuation in the
+   ML README before changing the model or dataset.
+
 Do not start purpose-max from this handoff. It remains optional and depends on deep first
 clearing its own comparison gates.
