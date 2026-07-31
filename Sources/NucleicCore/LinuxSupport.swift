@@ -259,6 +259,7 @@ public actor ContainerManager {
         .probeFailed("the Apple-containerization sandbox service does not exist on Linux")
     }
     public func requestControlPlaneRecovery(name: String) async {}
+    public func requestNetworkRecovery(name: String, hostname: String) async {}
 }
 #endif
 

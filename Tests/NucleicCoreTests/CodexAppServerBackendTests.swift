@@ -55,6 +55,42 @@ import Testing
             "unknown", model: "gpt-5.6-sol", codexPro: true) == nil)
     }
 
+    @Test func classifiesConcreteSandboxDNSFailureForNetworkRecovery() {
+        let captured: JSONValue = [
+            "error": [
+                "message": "Reconnecting... 2/5",
+                "additionalDetails": .string(
+                    "stream disconnected before completion: "
+                    + "failed to lookup address information: Try again"),
+            ],
+            "willRetry": true,
+        ]
+        #expect(CodexAppServerBackend.reportsSandboxDNSFailure(
+            method: "error", params: captured))
+
+        // The same words in an unrelated notification are not a recovery signal.
+        #expect(!CodexAppServerBackend.reportsSandboxDNSFailure(
+            method: "item/completed", params: captured))
+    }
+
+    @Test func genericProviderDisconnectDoesNotCycleSandboxNetworking() {
+        let disconnected: JSONValue = [
+            "error": [
+                "message": "Reconnecting... 3/5",
+                "additionalDetails": .string(
+                    "stream disconnected before completion: error sending request for url "
+                    + "(https://chatgpt.com/backend-api/codex/responses)"),
+            ],
+            "willRetry": true,
+        ]
+        #expect(!CodexAppServerBackend.reportsSandboxDNSFailure(
+            method: "error", params: disconnected))
+        #expect(!CodexAppServerBackend.reportsSandboxDNSFailure(
+            method: "error", params: [
+                "error": ["additionalDetails": "upstream returned HTTP 503"],
+            ]))
+    }
+
     // MARK: - Nucleic-MCP auto-allow (CodexGateOwnership)
 
     private func request(_ method: String, _ params: [String: JSONValue])

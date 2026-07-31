@@ -826,6 +826,18 @@ public actor ContainerEngine {
         return (try? await ensureRunning(spec)) != nil
     }
 
+    /// Rebuild the one vmnet NAT shared by every container in this app process. A normal container
+    /// restart intentionally reuses `network`; that is why a wedged vmnet DNS proxy used to survive
+    /// every agent retry and only quitting Nucleic fixed it. `ContainerManager` invokes this behind
+    /// a global idle barrier, so stopping all live (but idle) VMs cannot interrupt a turn. Rootfs
+    /// clones and `lastSpec` remain, making the next start a fast recreate on a new vmnet reference.
+    public func resetNetwork() async {
+        for name in Array(live.keys) {
+            await stop(name: name)
+        }
+        network = nil
+    }
+
     /// Stop the container and delete its on-disk rootfs clone. Returns `true` once it's gone
     /// (including when it never existed). Best-effort.
     @discardableResult
