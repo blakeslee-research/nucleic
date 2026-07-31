@@ -542,7 +542,7 @@ path to the slider later, for free.
 
 ## 10. Work items
 
-Status reflects this worktree as of 2026-07-30; details and continuation commands are in
+Status reflects this worktree as of 2026-07-31; details and continuation commands are in
 §11.
 
 | # | Item | Status | Deliverables |
@@ -550,7 +550,7 @@ Status reflects this worktree as of 2026-07-30; details and continuation command
 | 1 | Phase-1 centroid classifier (Apple) | Not started | `PurposeCentroidClassifier`, exemplar JSON resource, `.custom` source case, thresholds locked in tests |
 | 2 | Dataset pipeline | **In progress** | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
 | 3 | `purpose-lite` training + export | **In progress** | train/export/eval scripts, canonical ONNX ≤ 25 MB (fp16 + int8-QDQ variants), fixed-shape/fp16 accelerator-eligible graph, tokenizer spec, calibration JSON, metrics report |
-| 4 | macOS Core ML runtime | Not started | ONNX→Core ML conversion in pipeline, parity gate, `PurposeMLClassifier` with `.cpuAndNeuralEngine` + `MLComputePlan` residency check, lazy warm loading, kill-switch + model-pin keys |
+| 4 | macOS Core ML runtime | **In progress** | direct PyTorch→Core ML conversion, ONNX parity + `MLComputePlan` tooling; then `PurposeMLClassifier` with `.cpuAndNeuralEngine`, lazy warm loading, kill-switch + model-pin keys after hardware gates |
 | 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
 | 6 | Wire routing verbs | Not started | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
 | 7 | Windows ML runtime (with the port's §7 renderer) | Not started | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
@@ -644,6 +644,16 @@ in `ml/purpose-classifier/README.md`.
   cost tier, and p95 latency is at most 20 ms (unless `--no-gate` is supplied). ONNX runs
   can also compare the PyTorch checkpoint in-process and report overall, scorable, and
   per-slice label agreement plus every correctness transition.
+- **Core ML pre-integration tooling:** `convert_coreml.py` converts the selected checkpoint
+  directly from PyTorch to a fixed `1 x 128` float16 ML Program, using an export-only BERT
+  forward that avoids dynamic Transformers masking helpers and is parity-checked before
+  conversion. It emits a per-file package hash manifest. `eval.py` can score Core ML with
+  explicit compute units and fails the gated path unless a supplied ONNX reference reaches
+  99.5% scorable label agreement. `inspect_coreml.py` records preferred/supported devices
+  and both operation-count and estimated-cost ANE shares from `MLComputePlan`. Conversion
+  traverses all 298 source operations and the complete MIL optimization pipelines on
+  Linux; the final package writer and runtime checks are macOS-only and remain to be run
+  on the physical Apple-Silicon gate machine.
 - **Tests:** the Python suite covers record validation, normalization, exact, lexical, and
   reviewed semantic duplicate handling, label-conflict failure, deterministic split
   membership, vague-eval isolation, frozen-set refresh/verification, deterministic review
@@ -819,9 +829,11 @@ The next agent should continue work items 3, 2, and 5 in this order:
    `outputs/purpose-lite-v1-distilled-qat-mlx-4e/`. Do not retry entropy calibration on
    this transformer graph.
 3. **Finish hardware-bound gates.** Run the checked-in
-   `ENERGY_AND_RESIDENCY.md` procedure on a physical Apple ANE and one Windows NPU, and
-   remeasure latency on target runtimes. Only after accuracy, abstention, ONNX latency,
-   and energy/residency gates pass should work item 4 begin Core ML runtime integration.
+   `convert_coreml.py`, gated Core ML evaluation, `inspect_coreml.py`, and
+   `ENERGY_AND_RESIDENCY.md` procedure on a physical Apple ANE; run the Windows half on one
+   NPU when that renderer exists. Remeasure latency on target runtimes. Only after
+   accuracy, abstention, Core ML↔ONNX parity, target latency, and energy/residency gates
+   pass should work item 4 proceed from tooling into app runtime integration.
 
 Do not start deep/max work from this handoff: their comparison gates depend on a real lite
 baseline and completed hard-slice evaluation.
