@@ -57,12 +57,9 @@ public enum EffortLadder {
     }
 }
 
-/// Intelligence-routing provenance carried onto a `Session` at creation — pure
-/// transparency for the "why this model" UI. Routing is a creation-time decision: the
-/// routed model/effort never change mid-chat (a mid-chat switch invalidates the
-/// provider's prompt cache and re-pays the whole context at uncached rates), so this
-/// note is only ever *cleared* afterwards (`SessionController.setRoutingNote(nil)`,
-/// when the user deliberately overrides), never rewritten.
+/// Intelligence-routing provenance carried on a `Session` — pure transparency for the
+/// "why this model" UI. It is created with a routed chat and rewritten when the in-session
+/// Intelligence slider changes level; a deliberate manual model pick clears it.
 public struct RoutingNote: Sendable, Equatable {
     public var purpose: PromptPurpose
     public var level: IntelligenceLevel
@@ -103,16 +100,29 @@ public enum IntelligenceRouter {
         }
     }
 
-    /// Temporary quota exclusions applied on top of the purpose ranking. Provider-wide
+    /// Live quota posture applied on top of the purpose ranking. Reached provider-wide
     /// windows remove a whole lane; Claude model-family windows remove only that family so
-    /// another Claude model can still be the nearest usable match.
+    /// another Claude model can still be the nearest usable match. Sub-limit utilization is
+    /// retained too: the router uses remaining capacity to break close performance calls
+    /// before a window is fully exhausted.
     public struct Limits: Sendable, Equatable {
         public var providers: Set<BackendID>
         public var models: Set<String>
+        /// Percent consumed in each provider-wide quota window, normalized to 0...100.
+        public var providerUtilization: [BackendID: Double]
+        /// Percent consumed in a model-family quota window, normalized to 0...100.
+        public var modelUtilization: [String: Double]
 
-        public init(providers: Set<BackendID> = [], models: Set<String> = []) {
+        public init(
+            providers: Set<BackendID> = [],
+            models: Set<String> = [],
+            providerUtilization: [BackendID: Double] = [:],
+            modelUtilization: [String: Double] = [:]
+        ) {
             self.providers = providers
             self.models = models
+            self.providerUtilization = providerUtilization.mapValues(Self.clampedUtilization)
+            self.modelUtilization = modelUtilization.mapValues(Self.clampedUtilization)
         }
 
         public init(
@@ -121,13 +131,31 @@ public enum IntelligenceRouter {
         ) {
             var providers = Set<BackendID>()
             var models = Set<String>()
+            var providerUtilization = [BackendID: Double]()
+            var modelUtilization = [String: Double]()
             let claudeWindows = [
                 claudeUsage?.fiveHour, claudeUsage?.sevenDay,
                 claudeUsage?.sevenDayOpus, claudeUsage?.sevenDaySonnet,
             ]
             let hasPreciseClaudeUsage = claudeWindows.contains { $0 != nil }
+            func utilization(_ window: UsageWindow?) -> Double? {
+                window.map { Self.clampedUtilization($0.utilization(at: now)) }
+            }
             func reached(_ window: UsageWindow?) -> Bool {
-                window.map { $0.utilization(at: now) >= 100 } ?? false
+                utilization(window).map { $0 >= 100 } ?? false
+            }
+
+            let claudeProviderUsage = [
+                utilization(claudeUsage?.fiveHour),
+                utilization(claudeUsage?.sevenDay),
+            ].compactMap { $0 }.max()
+            if let claudeProviderUsage {
+                providerUtilization[.claudeCode] = claudeProviderUsage
+            }
+            if let codexProviderUsage = codexUsage?.weekly.map({
+                Self.clampedUtilization($0.utilization(at: now))
+            }) {
+                providerUtilization[.codex] = codexProviderUsage
             }
 
             if reached(claudeUsage?.fiveHour) || reached(claudeUsage?.sevenDay) {
@@ -145,17 +173,49 @@ public enum IntelligenceRouter {
             if reached(claudeUsage?.sevenDaySonnet) {
                 models.formUnion(IntelligenceRouter.routedModels.filter { $0.hasPrefix("claude-sonnet") })
             }
-            if codexUsage?.weekly?.utilization(at: now) ?? 0 >= 100 {
+            if let opusUsage = utilization(claudeUsage?.sevenDayOpus) {
+                for sku in IntelligenceRouter.routedModels where sku.hasPrefix("claude-opus") {
+                    modelUtilization[sku] = opusUsage
+                }
+            }
+            if let sonnetUsage = utilization(claudeUsage?.sevenDaySonnet) {
+                for sku in IntelligenceRouter.routedModels where sku.hasPrefix("claude-sonnet") {
+                    modelUtilization[sku] = sonnetUsage
+                }
+            }
+            if providerUtilization[.codex] ?? 0 >= 100 {
                 providers.insert(.codex)
             }
-            self.init(providers: providers, models: models)
+            self.init(
+                providers: providers,
+                models: models,
+                providerUtilization: providerUtilization,
+                modelUtilization: modelUtilization)
         }
 
         public func contains(model sku: String) -> Bool {
-            if models.contains(sku) { return true }
+            if models.contains(sku) || modelUtilization[sku] ?? 0 >= 100 { return true }
             guard let backend = BackendID.forModel(sku) else { return false }
             let normalized = backend == .codexExec ? BackendID.codex : backend
             return providers.contains(normalized)
+                || providerUtilization[normalized] ?? 0 >= 100
+        }
+
+        /// Remaining quota capacity for a model, from 0 (exhausted) to 1 (unused). The most
+        /// constrained applicable window wins. Nil means that provider reports no quantitative
+        /// quota, which the score treats neutrally rather than guessing that it is full or empty.
+        public func availableCapacity(forModel sku: String) -> Double? {
+            guard let backend = BackendID.forModel(sku) else { return nil }
+            let normalized = backend == .codexExec ? BackendID.codex : backend
+            let utilization = [
+                providerUtilization[normalized],
+                modelUtilization[sku],
+            ].compactMap { $0 }.max()
+            return utilization.map { (100 - Self.clampedUtilization($0)) / 100 }
+        }
+
+        private static func clampedUtilization(_ utilization: Double) -> Double {
+            min(100, max(0, utilization))
         }
     }
 
@@ -321,6 +381,21 @@ public enum IntelligenceRouter {
         return "closest available match"
     }
 
+    /// Combined task-fit/capacity score. Matrix rank supplies the performance signal, and
+    /// remaining quota can overturn only a close call: performance owns 85% of the score,
+    /// capacity 15%, with each rank step costing 10% of task fit. A first-ranked Fable gets
+    /// a specialist premium large enough that even an empty competing provider cannot displace
+    /// it — those are the matrix cells where long-horizon quality is the point of the level.
+    private static func worthwhileScore(
+        for candidate: Candidate, rank: Int, limits: Limits
+    ) -> Double {
+        let specialistPremium =
+            rank == 0 && candidate.sku.hasPrefix("claude-fable") ? 0.10 : 0
+        let taskFit = max(0, 1 - (Double(rank) * 0.10)) + specialistPremium
+        let availableCapacity = limits.availableCapacity(forModel: candidate.sku) ?? 0.5
+        return (taskFit * 0.85) + (availableCapacity * 0.15)
+    }
+
     /// Pick the (model, effort) for `purpose` at `level`.
     ///
     /// - `connected`: backends the user can actually run (`ProviderAvailability`).
@@ -391,10 +466,10 @@ public enum IntelligenceRouter {
         }
         if !healthy.isEmpty, healthy.count < eligible.count {
             demoted = true
-            eligible = healthy + eligible.filter { !healthy.contains($0) }
+            eligible = healthy
         }
 
-        guard let pick = eligible.first else {
+        guard let unbalancedPick = eligible.first else {
             let clamped = EffortLadder.clampedEffort(
                 fallback.effort, for: fallback.model, codexPro: codexPro)
             let quotaBlockedRoute = limits.contains(model: fallback.model) || ranked.contains {
@@ -407,6 +482,18 @@ public enum IntelligenceRouter {
                 model: fallback.model, effort: clamped, purpose: purpose, level: level,
                 reason: reason, isAvailable: !quotaBlockedRoute)
         }
+
+        // Preserve matrix order on exact ties. Capacity is deliberately only a bounded
+        // adjustment to the research-derived performance ranking, not a replacement for it.
+        let pick = eligible.sorted { lhs, rhs in
+            let lhsRank = ranked.firstIndex(of: lhs) ?? ranked.count
+            let rhsRank = ranked.firstIndex(of: rhs) ?? ranked.count
+            let lhsScore = worthwhileScore(for: lhs, rank: lhsRank, limits: limits)
+            let rhsScore = worthwhileScore(for: rhs, rank: rhsRank, limits: limits)
+            if abs(lhsScore - rhsScore) > 0.000_001 { return lhsScore > rhsScore }
+            return lhsRank < rhsRank
+        }.first ?? unbalancedPick
+        let capacityRebalanced = pick != unbalancedPick
 
         var effort = pick.effort
         if pick.ultraEligible, codexPro, level == .max {
@@ -424,8 +511,70 @@ public enum IntelligenceRouter {
         } else if preferredWasLimited {
             reason += " (preferred route is at its usage limit; using the nearest available match)"
         }
+        if capacityRebalanced {
+            reason += " (close performance call favored the provider with more available quota)"
+        }
         if demoted { reason += " (preferred lane has a provider incident)" }
         return Resolution(
             model: pick.sku, effort: effort, purpose: purpose, level: level, reason: reason)
+    }
+
+    /// Route a prompt the deep classifier identifies as genuinely mixed-intent. The
+    /// primary purpose chooses the route, raised when necessary to the secondary's cost
+    /// tier at the same user-selected level.
+    public static func routeMixed(
+        primary: PromptPurpose,
+        secondary: PromptPurpose,
+        level: IntelligenceLevel,
+        connected: Set<BackendID>,
+        pinned: BackendID? = nil,
+        backendLock: BackendID? = nil,
+        degraded: Set<BackendID> = [],
+        limits: Limits = Limits(),
+        codexPro: Bool = false,
+        fallback: (model: String, effort: String)
+    ) -> Resolution {
+        let primaryRoute = route(
+            purpose: primary, level: level, connected: connected, pinned: pinned,
+            backendLock: backendLock, degraded: degraded, limits: limits,
+            codexPro: codexPro, fallback: fallback)
+        guard primary != secondary else { return primaryRoute }
+        let secondaryRoute = route(
+            purpose: secondary, level: level, connected: connected, pinned: pinned,
+            backendLock: backendLock, degraded: degraded, limits: limits,
+            codexPro: codexPro, fallback: fallback)
+        guard primaryRoute.isAvailable, secondaryRoute.isAvailable else { return primaryRoute }
+
+        let secondaryFloor = costTier(of: secondaryRoute.model)
+        guard costTier(of: primaryRoute.model) < secondaryFloor else {
+            var result = primaryRoute
+            result.reason += " (mixed with \(secondary.displayName); primary route already meets its tier)"
+            return result
+        }
+
+        for candidateLevel in IntelligenceLevel.allCases where candidateLevel >= level {
+            var candidate = route(
+                purpose: primary, level: candidateLevel, connected: connected, pinned: pinned,
+                backendLock: backendLock, degraded: degraded, limits: limits,
+                codexPro: codexPro, fallback: fallback)
+            guard candidate.isAvailable, costTier(of: candidate.model) >= secondaryFloor else {
+                continue
+            }
+            // The slider remains the user's budget dial. Difficulty never changes it.
+            candidate.level = level
+            candidate.reason =
+                "\(primary.displayName) + \(secondary.displayName) · \(level.displayName) — "
+                + "primary route raised to the secondary intent's cost tier; "
+                + rationale(for: candidate.model, effort: candidate.effort)
+            return candidate
+        }
+
+        // Fail safe if a future matrix leaves the primary row without the required tier.
+        var result = secondaryRoute
+        result.purpose = primary
+        result.reason =
+            "\(primary.displayName) + \(secondary.displayName) · \(level.displayName) — "
+            + "secondary route supplies the mixed-intent cost floor"
+        return result
     }
 }

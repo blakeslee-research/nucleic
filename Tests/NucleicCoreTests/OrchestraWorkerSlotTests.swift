@@ -252,6 +252,180 @@ struct OrchestraWorkerSlotTests {
         #expect(store.orchestraWorkersRunning == 0)  // the slot came back
     }
 
+    // MARK: - Worker model selection (Intelligent)
+
+    /// With **Intelligent** selected, each worker is routed from its own task rather than pinned to
+    /// one SKU — and, load-bearing, the sentinel is resolved to a real model. Passing it through as
+    /// `--model` would hand the backend a SKU no provider knows.
+    @Test func intelligentWorkerModelRoutesPerTaskAndNeverLeaksTheSentinel() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
+        // Both lanes connected, so routing can pick either provider's candidate.
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        // A one-line typo fix and a substantial backend task must not resolve to the same thing on a
+        // per-task router — that difference IS the feature.
+        let quick = store.orchestraWorkerSelection(
+            task: "fix typo", prompt: "Fix the typo in the README heading.",
+            parent: parent, fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+        let heavy = store.orchestraWorkerSelection(
+            task: "build the API",
+            prompt: "Implement the server endpoint, its data model, and the algorithm behind it.",
+            parent: parent, fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+
+        for selection in [quick, heavy] {
+            let model = try #require(selection.model)
+            #expect(model != OrchestrationMode.intelligentWorkerModel)
+            #expect(BackendID.forModel(model) != nil)  // a real, runnable SKU
+            #expect(selection.routing != nil)  // provenance recorded for "why this model"
+        }
+        #expect(quick.routing?.purpose == .quickFix)
+        #expect(heavy.routing?.purpose == .backendImpl)
+
+        // A pinned SKU is passed straight through, with the caller's effort and no routing note.
+        store.defaultOrchestraWorkerModel = "claude-haiku-4-5"
+        let pinned = store.orchestraWorkerSelection(
+            task: "fix typo", prompt: "Fix the typo.", parent: parent, fallbackEffort: "xhigh")
+        #expect(pinned.model == "claude-haiku-4-5")
+        #expect(pinned.effort == "xhigh")
+        #expect(pinned.routing == nil)
+    }
+
+    /// A spawned worker actually runs the routed model — the selection reaches the created session,
+    /// not just the return value.
+    @Test func spawnedWorkerSessionUsesTheRoutedModel() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let result = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "fix typo", prompt: "Fix the typo in the heading."),
+            parent: parent, project: project)
+        guard case .spawned(let workerID, _, let model) = result else {
+            Issue.record("expected .spawned, got \(result)")
+            return
+        }
+        let reported = try #require(model)
+        #expect(reported != OrchestrationMode.intelligentWorkerModel)
+        let worker = try #require(await store.liveSnapshot(workerID)).session
+        #expect(worker.model == reported)
+        // Routing provenance rides onto the session, so its info panel can say why this model.
+        #expect(worker.routedPurpose == PromptPurpose.quickFix.rawValue)
+        #expect(worker.routedReason?.isEmpty == false)
+
+        await store.teardownOrchestra(supervisor: parentID)
+    }
+
+    // MARK: - Plan delegation
+
+    /// Submitting a plan spawns a real worker session for EVERY task in EVERY batch at once — batches
+    /// stagger when the supervisor *consumes* results, not when work is dispatched — and each worker is
+    /// tagged with its batch so the supervisor can wait on one group. Workers beyond the cap queue
+    /// rather than being dropped, so a plan wider than the cap still runs in full.
+    @Test func delegatePlanSpawnsEveryTaskTaggedWithItsBatch() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraMaxConcurrentWorkers = 1  // narrower than the plan: nothing may be lost
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let result = await store.delegateOrchestraPlan(
+            OrchestraPlanRequest(
+                plan: "explore, then build",
+                batches: [
+                    OrchestraPlanBatch(
+                        name: "explore", purpose: "research",
+                        tasks: [
+                            OrchestraPlanTask(task: "read A", prompt: "read file A"),
+                            OrchestraPlanTask(task: "read B", prompt: "read file B"),
+                        ]),
+                    OrchestraPlanBatch(
+                        name: "implement",
+                        tasks: [OrchestraPlanTask(task: "build", prompt: "write the code")]),
+                ]),
+            parent: parent, project: project)
+
+        guard case .dispatched(let batches) = result else {
+            Issue.record("expected .dispatched, got \(result)")
+            return
+        }
+        #expect(batches.map(\.name) == ["explore", "implement"])
+        #expect(batches[0].workers.count == 2)
+        #expect(batches[1].workers.count == 1)
+        #expect(batches.allSatisfy { $0.rejected.isEmpty })
+
+        // Every task became a real worker session, cap notwithstanding (3 workers + the supervisor).
+        let workerIDs = batches.flatMap(\.workers).map(\.workerID)
+        #expect(Set(workerIDs).count == 3)
+        for workerID in workerIDs {
+            #expect(store.summaries.contains { $0.id == workerID })
+        }
+        #expect(store.subagentSummaries(for: parentID).count == 3)
+
+        // The batch tags reached the coordinator, so a supervise call can wait on one group. Draining
+        // reports both batches with the right worker counts.
+        let drained = await store.superviseOrchestra(supervisor: parentID)
+        let explore = drained.batches.first { $0.name == "explore" }
+        let implement = drained.batches.first { $0.name == "implement" }
+        #expect(explore != nil)
+        #expect(implement != nil)
+        #expect((explore?.running ?? 0) + (explore?.completed ?? 0) + (explore?.failed ?? 0) == 2)
+        #expect((implement?.running ?? 0) + (implement?.completed ?? 0) + (implement?.failed ?? 0) == 1)
+
+        await store.teardownOrchestra(supervisor: parentID)
+    }
+
+    /// A plan with no delegable task is refused outright rather than acknowledged, so the supervisor
+    /// can't settle into a supervise loop waiting on workers that were never created.
+    @Test func delegatePlanDeniesAPlanWithNoTasks() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        let empty = await store.delegateOrchestraPlan(
+            OrchestraPlanRequest(plan: "do it", batches: []), parent: parent, project: project)
+        guard case .denied = empty else {
+            Issue.record("expected .denied for an empty plan, got \(empty)")
+            return
+        }
+
+        // A batch whose every task is unusable is likewise a denial, not a half-dispatch: the spawner
+        // refuses a blank prompt, so nothing was created and the supervisor is told so.
+        let blank = await store.delegateOrchestraPlan(
+            OrchestraPlanRequest(
+                plan: "do it",
+                batches: [
+                    OrchestraPlanBatch(
+                        name: "explore", tasks: [OrchestraPlanTask(task: "noop", prompt: "   ")])
+                ]),
+            parent: parent, project: project)
+        guard case .denied = blank else {
+            Issue.record("expected .denied when no worker could spawn, got \(blank)")
+            return
+        }
+        #expect(store.subagentSummaries(for: parentID).isEmpty)
+    }
+
     // MARK: - The blocking subagent path (non-Orchestra, Control projects)
 
     /// The non-Orchestra managed subagent is **blocking**: `runBlockingSubagent` runs the worker to

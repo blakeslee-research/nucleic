@@ -143,9 +143,9 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
     /// Account-wide subscription usage for the phone's quota gauges (nil when the host
     /// can't fetch it — logged out, API-key auth, or a host that predates the field).
     public let usage: WireSubscriptionUsage?
-    /// Codex (ChatGPT-subscription) usage for the phone's Codex quota gauge — the two rolling
-    /// windows the host's `AppStore.codexUsage` holds. `CodexUsage` is already wire-safe, so it
-    /// rides directly (no separate projection). Nil until a Codex turn reports one, or from a
+    /// Codex (ChatGPT-subscription) usage for the phone's Codex quota gauge — the weekly window
+    /// the host's `AppStore.codexUsage` holds. `CodexUsage` is already wire-safe, so it rides
+    /// directly (no separate projection). Nil until a Codex backend reports one, or from a
     /// host that predates the field.
     public let codexUsage: CodexUsage?
     /// Provider status feeds for the phone's status pill (empty before the host's first

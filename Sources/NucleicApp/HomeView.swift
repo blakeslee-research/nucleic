@@ -3,19 +3,19 @@ import Foundation
 import NucleicCore
 import NucleicProtocol
 
-/// The home dashboard shown when no chat is selected: a greeting, rollup stats,
-/// and a GitHub-style activity grid of usage over the last several weeks.
+/// The home dashboard shown when no chat is selected: a greeting, activity and streak,
+/// a composer, and rollup stats alongside subscription usage.
 struct HomeView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     @AppStorage(StreakBadge.showKey) private var showStreak = true
-    /// Measured height of the activity column, mirrored onto the usage card so the two
+    /// Measured height of the stats grid, mirrored onto the usage card so the two
     /// sit at the same height (the card's content is shorter, so it stretches to match).
-    @State private var activityHeight: CGFloat = 0
-    /// Measured width of the activity/usage row, so it can reflow from side-by-side to
+    @State private var statsHeight: CGFloat = 0
+    /// Measured width of the stats/usage row, so it can reflow from side-by-side to
     /// a vertical stack once there isn't room to hold both columns.
     @State private var dashboardWidth: CGFloat = 0
-    /// Below this content width the usage card drops beneath the activity card instead
+    /// Below this content width the usage card drops beneath the stats grid instead
     /// of being squeezed up over it.
     private let dashboardStackThreshold: CGFloat = 600
     /// Widest the dashboard column gets before it stops growing and centers instead. Sized so
@@ -51,26 +51,24 @@ struct HomeView: View {
         let streak = streakState
         return ScrollView {
             VStack(alignment: .leading, spacing: 32) {
-                // The hero: greeting and composer as one block, so the page opens on its
-                // primary action instead of on a wall of statistics. The dashboard's panels
-                // follow underneath, at the same measure.
+                // The hero: greeting, activity, and composer as one block, so the page opens
+                // on its primary action instead of on a wall of statistics. The dashboard's
+                // panels follow underneath, at the same measure.
                 VStack(alignment: .leading, spacing: 28) {
-                    HStack(alignment: .center, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Hi, \(firstName)")
-                                .font(.system(size: 36, weight: .bold))
-                            Text(subtitle).foregroundStyle(.secondary)
-                        }
-                        if showStreak {
-                            Spacer(minLength: 16)
-                            StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
-                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Hi, \(firstName)")
+                            .font(.system(size: 36, weight: .bold))
+                        Text(subtitle).foregroundStyle(.secondary)
                     }
 
                     // Offers to ride out a provider outage on a comparable model from another
                     // provider (and to switch back on recovery). Hidden unless the default
                     // model's provider is reporting an incident or a failover is in effect.
                     ModelFailoverBanner()
+
+                    // Keep the activity story together: the chart leads directly into the
+                    // composer, while its streak summary sits at the chart's right edge.
+                    activityRow(streak: streak)
 
                     // The "start a new chat" composer — the same one the ⌘⇧N floating panel
                     // presents, bound here to the persisted home draft. It used to be pinned to
@@ -80,21 +78,7 @@ struct HomeView: View {
                     composer(draft: $store.homeDraft)
                 }
 
-                dashboardRow(frozenDays: streak.frozenDays)
-
-                // Mesh session sync: fold connected peer Macs' counts into the union, so every
-                // Mac in the mesh shows the same totals (`meshDashboard` == local when solo).
-                let stats = store.meshDashboard
-                HStack(spacing: 16) {
-                    StatCard(value: stats.projects, label: "Projects", icon: "folder")
-                    StatCard(value: stats.chats, label: "Chats", icon: "bubble.left.and.bubble.right")
-                    StatCard(value: stats.activeChats, label: "Active", icon: "bolt")
-                    StatCard(value: stats.messages, label: "Messages", icon: "paperplane")
-                    StatCard(
-                        values: TokenCount.adaptiveCandidates(stats.tokens),
-                        label: "Tokens", icon: "text.word.spacing",
-                        help: "\(stats.tokens.formatted()) tokens used across all chats")
-                }
+                dashboardRow
 
                 TodoSection()
             }
@@ -122,16 +106,30 @@ struct HomeView: View {
             .shadow(color: .black.opacity(0.22), radius: 16, y: 5)
     }
 
-    /// Activity and usage cards: side by side when there's room, but once the row
-    /// narrows past `dashboardStackThreshold` the usage card drops below the activity
-    /// card rather than being squeezed up over it.
-    private func dashboardRow(frozenDays: Set<Date>) -> some View {
+    /// The activity chart directly above the composer, with the streak displayed at its right
+    /// instead of in the greeting. The chart remains the flexible part of the row.
+    private func activityRow(streak: StreakState) -> some View {
+        HStack(alignment: .center, spacing: 28) {
+            activityColumn(frozenDays: streak.frozenDays)
+            if showStreak {
+                StreakBadge(days: streak.streak, freezes: streak.availableFreezes)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Four rollup stats and usage: side by side when there's room, but once the row
+    /// narrows past `dashboardStackThreshold` the usage card drops below the stats grid
+    /// rather than being squeezed up over it.
+    private var dashboardRow: some View {
         let stacked = dashboardWidth > 0 && dashboardWidth < dashboardStackThreshold
         let layout = stacked
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 28))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 28))
         return layout {
-            activityColumn(frozenDays: frozenDays)
+            statsGrid
+                .frame(maxWidth: .infinity, alignment: .top)
             usageColumn(stacked: stacked)
                 .frame(maxWidth: .infinity, alignment: .top)
         }
@@ -143,19 +141,42 @@ struct HomeView: View {
         })
     }
 
-    /// The usage column beside the activity chart: the Claude quota card, plus the Codex card
+    /// The usage column beside the stats grid: the Claude quota card, plus the Codex card
     /// stacked beneath once a Codex chat has reported usage (hidden for Claude-only users so the
-    /// dashboard stays uncluttered). The height-match to the activity chart applies only to a
+    /// dashboard stays uncluttered). The height-match to the stats grid applies only to a
     /// lone Claude card shown side-by-side; when the Codex card joins, both size to their content.
     @ViewBuilder
     private func usageColumn(stacked: Bool) -> some View {
         let hasCodex = store.codexUsage != nil
         VStack(spacing: 16) {
-            QuotaCard(matchHeight: (stacked || hasCodex) ? 0 : activityHeight)
+            QuotaCard(matchHeight: (stacked || hasCodex) ? 0 : statsHeight)
             if hasCodex {
                 CodexUsageCard()
             }
         }
+    }
+
+    /// Mesh session sync folds connected peer Macs' counts into the union, so every Mac in the
+    /// mesh shows the same totals (`meshDashboard` == local when solo). The local to-do inbox is
+    /// counted separately because to-dos are not part of `DashboardCounts` on the Mac.
+    private var statsGrid: some View {
+        let stats = store.meshDashboard
+        return LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: 2), spacing: 16
+        ) {
+            StatCard(value: stats.projects, label: "Projects", icon: "folder")
+            StatCard(value: store.openTodos.count, label: "To-Do", icon: "checklist")
+            StatCard(value: stats.messages, label: "Messages", icon: "paperplane")
+            StatCard(
+                values: TokenCount.adaptiveCandidates(stats.tokens),
+                label: "Tokens", icon: "text.word.spacing",
+                help: "\(stats.tokens.formatted()) tokens used across all chats")
+        }
+        .background(GeometryReader { proxy in
+            Color.clear
+                .onAppear { statsHeight = proxy.size.height }
+                .onChange(of: proxy.size.height) { _, height in statsHeight = height }
+        })
     }
 
     private func activityColumn(frozenDays: Set<Date>) -> some View {
@@ -182,11 +203,6 @@ struct HomeView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(GeometryReader { proxy in
-            Color.clear
-                .onAppear { activityHeight = proxy.size.height }
-                .onChange(of: proxy.size.height) { _, height in activityHeight = height }
-        })
     }
 
     private var subtitle: String {

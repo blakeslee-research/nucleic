@@ -1,6 +1,7 @@
 # WINDOWS_PORT — Nucleic for Windows, full implementation plan
 
-> **Status:** In execution, 2026-07-29 — **§12 work items 1–9 implemented**, item 10 half-landed,
+> **Status:** In execution, 2026-07-31 — **§12 work items 1–10 implemented** (item 10's
+> Protocol DLL is Linux-verified and Windows x64 build/export/P/Invoke-verified),
 > and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
 > passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
 > status" below for per-item state, and §13.1 for the wslc findings. This
@@ -16,9 +17,10 @@
 
 ---
 
-## Execution status (updated 2026-07-28)
+## Execution status (updated 2026-07-31)
 
-Work executed in worktree `keen-river-gecko-yexx`. Verification tiers used below:
+Work began in worktree `keen-river-gecko-yexx` and has continued in normal dev worktrees.
+Verification tiers used below:
 **[macOS ✓]** full host build and/or named suites green on a real Mac; **[Linux ✓]**
 `nucleicd` build + `NucleicProtocolTests`/`NucleicCarbonTests` green under Swift 6.2.1
 Linux; **[Windows ✓]** built and/or tested on a real Windows 11 amd64 box via
@@ -26,8 +28,9 @@ Linux; **[Windows ✓]** built and/or tested on a real Windows 11 amd64 box via
 became available, 2026-07-29). The full macOS suite state:
 1448/1449 pass — the one failure (`MacVMTests/ensureBaseBundleRefusesAnIncompleteControlPlane`)
 requires a built macOS-VM base image the dev machine lacks; environmental, unrelated to the
-port. NucleicProtocolTests on Linux: green except `RUDPTests/liveLoopbackReliableInOrderDelivery`
-(a 16 MB UDP loopback frame times out in the sandbox — environment-limited).
+port. NucleicProtocolTests on Linux are green; the 16 MiB
+`RUDPTests/liveLoopbackReliableInOrderDelivery` case completes in ~33.7 seconds in the sandbox,
+so its correctness-test budget is 60 seconds rather than the former too-tight 30.
 
 **Item 1 — Manifest & gating. Done [macOS ✓][Linux ✓].** `Package.swift`: `onWindows` /
 `nonDarwin` / `windowsProtocolOnly` flags; NucleicProtocol's swift-crypto + NIO conditions
@@ -168,8 +171,8 @@ root, brokerd spawn + wslc session/gateway warm-up (best-effort — a missing WS
 onboarding condition, not a dead host), engine wiring (pull progress → download-progress
 surface; reattach → gateway invalidation), `lan,relay` transport default,
 `SetConsoleCtrlHandler` → `stopSyncServer` + broker shutdown. Still open in hostd: the
-rendezvous file + local renderer loopback listener (blocked on items 10–11 — and there is no
-exposed sync port to write into the file until the local listener exists) and DNS-SD advertise
+rendezvous file + local renderer loopback listener (the DLL client half is now present; hostd
+still needs to expose the local sync port and item 11 needs to consume it) and DNS-SD advertise
 (item 13).
 
 **The post-reattach `ContainerManager.reconcile` sweep is NOT needed, and was removed from this
@@ -274,9 +277,11 @@ core failure as an expected gap. `swift test --filter NucleicCarbonTests` stays 
 probe on both arches, because it builds EVERY declared target — `nucleic-hostd`,
 `NucleicProtocolC`, `nucleic-smoke` — which are items 10+ work, not NucleicCore.
 
-**Item 10 (in progress) — Protocol DLL.** The JSON bridge and its tag surface are done
-[macOS ✓, 77 tests across `ProtocolJSONTests` + the two wire suites]; the fixtures and the
-DLL entry points are not.
+**Item 10 — Protocol DLL. Implemented [Linux ✓: 4/4 ABI/transport + 20/20 projection
+equivalence + 73/73 bridge/fixture/wire tests under Swift 6.3.3][Windows ✓: x64 DLL build,
+all 11 `np_*` PE exports, and a live C# P/Invoke smoke on Titan].** The JSON bridge,
+its tag surface, complete golden ABI corpus, client lifecycle, transports, callbacks, intent
+path, and transcript projection entry points are present.
 - `Sources/NucleicProtocol/Sync/ProtocolJSON.swift` — **divergence from §6, deliberate**: the
   bridge lives in `NucleicProtocol`, not "in the DLL layer only" as §6 sketched. §6 was written
   assuming a hand-written per-case JSON mapping; in fact `ClientMsg`/`HostMsg` are already
@@ -295,13 +300,53 @@ DLL entry points are not.
   (115 cases). Adding a message kind is now a compile error until it is named, and a test
   cross-checks every label against the `"t"` the encoder actually emits, so the switch cannot
   silently disagree with the wire. This is the surface a C# discriminator keys on.
-- **Still open in item 10:** the `fixtures/protocol-abi/` golden corpus (one paired CBOR↔JSON
-  vector per kind — ~68 of the 115 already have constructed values inside
-  `Tests/NucleicProtocolTests`' message arrays and should be lifted rather than rewritten), and
-  the `np_client_*` / `np_projection_*` entry points, which need a NIO TCP `FrameChannel` and a
-  `SyncClient.Event` → `HostMsg` mapping (the event enum is not quite 1:1 with the message enum
-  — `.ready(Welcome)`, `.connecting` and `.closed` have no `HostMsg`, so they belong on the
-  state callback). `np_free` + the header are unchanged.
+- `fixtures/protocol-abi/v1/{client,host}/` now holds 115 paired vectors: the exact canonical
+  `.json` bytes the C ABI exposes and the exact wire CBOR as `.cbor.hex` (64 client kinds + 51
+  known host kinds; `HostMsg.unknown` is a forward-compat fallback, not a kind). The Swift test
+  catalog constructs one representative of every case, asserts unique/complete tags, verifies
+  both fixture bytes and both decode paths, rejects stale/extra files, and has an explicit
+  `NUCLEIC_UPDATE_PROTOCOL_ABI=1` regeneration mode documented in the fixture README. It lives
+  in `NucleicProtocolTests`, not a Windows-only `NucleicProtocolCTests` target, so the same gate
+  runs on every platform that builds the wire layer; the C# half joins in item 11 when that test
+  project exists. Building the full catalog exposed and fixed one real drift the old spot-check
+  missed: Swift's case is `.transcriptFetchComplete`, but its frozen wire tag is
+  `"transcriptComplete"`.
+- `NIOClientFrameChannel` is the Windows/Linux TCP leg: one shared NIO event-loop thread,
+  the existing four-byte `WireFraming`/`FrameAccumulator`, and no changes to `SyncClient` or
+  Noise. `np_client_connect_local` accepts hostd's `{pid,port,localPSK}` rendezvous (also `psk`
+  as an alias); remote connect accepts pinned LAN/tailnet TCP and relay descriptors; pairing
+  consumes the existing `nucleic://pair?d=…` payload. `direct` is correctly rejected as a dial
+  descriptor because it is a negotiated relay upgrade.
+- Client creation persists the 64-byte `DeviceIdentity`, stable device id, and a base64
+  host-id→static-key pin table under `identityDir`; the pin learned at XXpsk0 readiness is
+  committed before the `ready` state callback. Entry-point return values report synchronous
+  acceptance/validation (`0`, or stable `-1…-4` codes); TCP/Noise outcomes remain asynchronous.
+- The `SyncClient.Event` mapping is exhaustive at compile time. Every message-shaped event is
+  re-encoded with `ProtocolJSON` and delivered to `np_event_cb`; lifecycle events
+  (`connecting`, transport selection, `ready` with `Welcome` + learned host key, failure,
+  closed) go to `np_state_cb`. A real process-wide single-thread executor—not merely a serial
+  GCD queue—pins both callback types and every client handle to one dedicated DLL thread.
+  `np_client_close` cancels/drains that handle's pending work and is a callback barrier, so C#
+  may release its callback context as soon as close returns.
+- `TranscriptProjectionABI` wraps the unchanged shared incremental projector and maintains
+  events per session across `snapshot`, `events`, transcript backfill chunks, and reverts. Each
+  `np_projection_apply` returns a versioned minimal middle splice
+  `{start,deleteCount,items}`; irrelevant host messages and idempotent replays return no splices.
+  Render-item `seq` is a decimal string so the full `UInt64` survives JSON's 53-bit ecosystem.
+- `NucleicProtocolC` and its tests are declared on Linux as a compile contract while the dynamic
+  product remains Windows-only. The four tests cover identity/handle ownership, exact projection
+  splices including revert, dedicated callback-thread delivery, and a real NIO TCP
+  frame/deframe echo. The existing incremental-projection equivalence suite now runs on Linux too.
+- **Windows hardware rerun (Titan, Swift 6.3.3, x86_64):** the full manifest emitted a
+  69,157,888-byte `NucleicProtocolC.dll`; `llvm-readobj --coff-exports` found exactly the 11
+  header entry points. A live PowerShell-hosted C# P/Invoke smoke loaded that PE, created and
+  closed a client, persisted all three identity files, observed `NP_INVALID_STATE` (`-2`) for
+  an intent before connect, projected a canonical `pong` to `{"splices":[],"version":1}`, and
+  freed the returned string. `NucleicCarbonTests` passed 83/83. The protocol suite passed
+  302/303 on its first run; the only miss was the 16 MiB RUDP loopback reaching the old
+  30-second test deadline. It failed identically in isolation, then passed with a larger timing
+  probe; Linux measured completion at ~33.7 seconds, so the committed budget is 60 seconds.
+  This validates the DLL half of M1(c); its C# connect-pair-echo host round trip remains item 11.
 
 **M1 spike (a), phase 1 — DONE and CONFIRMED ON HARDWARE, 2026-07-29.**
 `windows/spikes/WslcApiDump --probe` runs clean on Windows 11 amd64 with WSL 2.9.3: all 54
@@ -991,13 +1036,33 @@ no changes). Noise runs even locally (one code path for local + remote peers; th
 rendezvous PSK auto-approves local pairing, §2.4). Callbacks fire from one dedicated DLL
 thread; C# marshals to its dispatcher.
 
+The integer return is synchronous admission, not connect success: `0` means the request was
+validated and queued; `-1` invalid argument, `-2` invalid handle state, `-3` malformed JSON,
+and `-4` unsupported transport. State JSON then reports `connecting`, `transport`, `ready`,
+`failed`, and `closed`. A `ready` document carries the decoded `Welcome`, learned host key, and
+canonical host id. Event JSON is always one canonical `HostMsg`.
+
+Projection output is a versioned splice contract:
+
+```json
+{"version":1,"sessionID":"…","splices":[
+  {"start":12,"deleteCount":2,"items":[{"id":"…","seq":"42","type":"message", "...":"…"}]}
+]}
+```
+
+The renderer applies splices in order to its `ItemsRepeater` source. Empty `splices` is an
+idempotent/no-projection-change result. `seq` is deliberately a decimal string: it is a wire
+`UInt64`, and routing it through a JSON floating-point representation would silently lose high
+bits.
+
 **The one real work item:** JSON encode/decode for `ClientMsg`/`HostMsg` at the ABI
 boundary (they are CBOR-coded on the wire). *Landed as `NucleicProtocol/Sync/ProtocolJSON.swift`
 rather than in the DLL — see the item-10 note in the execution status for why, and for the list
 of coder decisions it pins.* Lock it with **golden fixtures**: `fixtures/protocol-abi/` holds paired CBOR↔JSON vectors for every
-message kind, tested from Swift (`Tests/NucleicProtocolCTests`) and from C# (xUnit in
-`windows/NucleicApp.Tests`) on every CI run, so the two views cannot drift. The envelope
-already carries protocol versioning — bump fixtures with it.
+message kind. Swift's `ProtocolABIFixtureTests` validates them on every wire-layer platform;
+`NucleicProtocolCTests` validates the actual C veneer on Linux. The C# half (xUnit in
+`windows/NucleicApp.Tests`) joins in item 11, so both language views then gate every change.
+The envelope already carries protocol versioning — bump fixtures with it.
 
 ---
 
@@ -1182,10 +1247,12 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 
 ## 12. Work breakdown
 
-> Progress: items **1–9 are implemented**, item **10 is half-landed** (JSON bridge + tag
-> surface done; fixtures + DLL entry points open), plus the item-14 CI workflow — see
+> Progress: items **1–10 are implemented**; item **10** includes the JSON bridge, exhaustive tag
+> surface, all 115 golden CBOR↔JSON vectors, DLL entry points, NIO TCP channel, and shared
+> projection splice adapter. See
 > "Execution status" at the top of this document for per-item verification state,
-> divergences, and known gaps. Items 11–13 and 15–16 remain.
+> divergences, and known gaps. Items 11–16 remain (item 14 has build-script/CI design groundwork,
+> but the MSIX/release implementation is not done).
 
 Ordered; items 1–4 are **Darwin-first refactors** verifiable by the existing macOS suite
 and safe to start immediately on macOS hardware.
@@ -2079,6 +2146,12 @@ It exits non-zero on any failing leg — nothing is excused. That matters more t
 the script used to report a failing `core -Test` as "FAIL (expected — items 10+ gap list)" and
 exit 0, and a real `git`-spawn regression read as a known gap for a day because of it.
 
+SwiftPM 6.3.3 has two clean-test index-store failures on Windows: disabling the store still
+schedules test-discovery units and later fails opening files it never emitted; enabling it with
+parallel frontend jobs races on shared SDK/module unit files and reports `permission denied`.
+`build.ps1 -Test` therefore keeps indexing enabled and uses `-j 1`; ordinary build legs remain
+parallel. This is slower on a cold checkout, but it makes the documented gate deterministic.
+
 The macOS suite, which *does* run unattended, remains the regression gate for everything
 cross-platform; the Darwin-first refactors (SecretStore, SandboxEngine, `SecretFile`,
 `NucleicPaths`, `resolvedSpawnTarget`) are deliberately shaped so most Windows work is verifiable
@@ -2223,7 +2296,7 @@ machine has none. Note that `%LOCALAPPDATA%\vcpkg` itself is vcpkg's per-user *d
 
 ```powershell
 ./windows/build.ps1 -Target protocol -Test    # the required leg
-./windows/build.ps1 -Target core              # the M0 gap probe (expected to fail)
+./windows/build.ps1 -Target core -Test         # full manifest + NucleicCarbonTests
 ./windows/build.ps1 -Target broker            # C# contract tests, no Swift
 ./windows/build.ps1 -Target core -Persist     # + make plain `swift build` work forever
 ```

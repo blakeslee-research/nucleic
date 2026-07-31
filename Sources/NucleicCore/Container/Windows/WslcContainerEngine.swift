@@ -232,6 +232,14 @@ public actor WslcContainerEngine: SandboxEngine {
         return (try? await ensureRunning(spec)) != nil
     }
 
+    /// Networking is scoped to the wslc session on Windows, so the equivalent of replacing macOS's
+    /// shared vmnet reference is terminating that idle session. Its data directory persists; the
+    /// next `ensureRunning` creates a fresh session/network and reuses the stored container state.
+    public func resetNetwork() async {
+        _ = try? await client.call("session.terminate")
+        sessionGateway = nil
+    }
+
     @discardableResult
     public func remove(name: String) async -> Bool {
         await stop(name: name)

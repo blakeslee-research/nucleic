@@ -156,6 +156,7 @@ public actor CodexAppServerBackend: AgentBackend {
             orchestraActive: resume.orchestraActive,
             orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
             blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
@@ -428,6 +429,14 @@ public actor CodexAppServerBackend: AgentBackend {
                         nativeTranscriptPath: thread["path"]?.stringValue)),
                 nativeType: "thread/start")
 
+            // Populate account usage after the session's authoritative opening event.
+            // Notifications only describe changes, so a new app-server process may otherwise
+            // leave the quota card empty until Codex pushes an update.
+            if let snapshot = try? await rpc.request("account/rateLimits/read"),
+               let usage = CodexUsage.fromRateLimitsNotification(snapshot, now: configuration.now()) {
+                emit(.codexUsage(usage), nativeType: "account/rateLimits/read")
+            }
+
             let decoder = CodexAppServerDecoder()
 
             // 5. Start the turn (skip for a re-attach-only resume with no prompt).
@@ -457,6 +466,20 @@ public actor CodexAppServerBackend: AgentBackend {
             var sawTerminal = false
             var outcome: RunFinished.Outcome = .completed
             for await note in rpc.notifications {
+                // Codex's recoverable "Reconnecting…" row hides the decisive detail one level
+                // deeper: reqwest reports Linux getaddrinfo's "failed to lookup address
+                // information: Try again" when the sandbox gateway DNS proxy wedges. Queue a
+                // manager-wide network recovery now; it waits for every turn (including this one)
+                // to settle, re-probes DNS, and only then replaces shared vmnet. Generic provider
+                // disconnects deliberately do not trigger this path.
+                if Self.reportsSandboxDNSFailure(method: note.method, params: note.params),
+                   let containerManager, let name = activeContainerName
+                {
+                    Task.detached {
+                        await containerManager.requestNetworkRecovery(
+                            name: name, hostname: "chatgpt.com")
+                    }
+                }
                 // Capture each fileChange item's edited paths (id → paths) so the file-change
                 // approval — which references the item by id and carries no paths — can acquire locks.
                 if let (id, paths) = CodexAppServerDecoder.fileChangeItemPaths(
@@ -536,6 +559,20 @@ public actor CodexAppServerBackend: AgentBackend {
         }
         guard ["minimal", "low", "medium", "high", "xhigh"].contains(effort) else { return nil }
         return effort
+    }
+
+    /// True only for the resolver failures emitted by Codex's response-stream client inside the
+    /// Linux sandbox. Kept pure for regression tests: an ordinary 5xx, transport disconnect, or
+    /// "error sending request" must retain Codex's own retry behavior without cycling networking.
+    nonisolated static func reportsSandboxDNSFailure(method: String, params: JSONValue) -> Bool {
+        guard method == "error" else { return false }
+        let detail = params["error"]?["additionalDetails"]?.stringValue
+            ?? params["additionalDetails"]?.stringValue
+            ?? ""
+        let normalized = detail.lowercased()
+        return normalized.contains("failed to lookup address information")
+            || normalized.contains("temporary failure in name resolution")
+            || normalized.contains("eai_again")
     }
 
     private func finishRun(outcome: RunFinished.Outcome) {

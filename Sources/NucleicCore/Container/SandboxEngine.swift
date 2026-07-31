@@ -1,5 +1,15 @@
 import Foundation
 
+/// Result of resolving a public hostname from inside a sandbox. This deliberately separates a
+/// real lookup failure from a probe that could not run: both warrant rebuilding networking after
+/// Codex has already reported `getaddrinfo` failure, while `.responsive` cancels recovery when a
+/// transient host-network transition has healed on its own.
+public enum SandboxDNSProbe: Sendable, Equatable {
+    case responsive
+    case lookupFailed(String)
+    case probeFailed(String)
+}
+
 /// The platform-neutral sandbox **mechanism** surface `ContainerManager` (the policy layer)
 /// drives — exactly the slice of `ContainerEngine`'s API the manager and backends use, with
 /// signatures lifted verbatim from `Container/ContainerEngine.swift` (docs/WINDOWS_PORT.md
@@ -60,6 +70,16 @@ public protocol SandboxEngine: Sendable {
     /// End-to-end health of the container's control plane, probed from inside the guest.
     func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe
 
+    /// Resolve `hostname` from inside the guest. Used to distinguish a stale sandbox DNS/NAT
+    /// service from a provider stream that merely disconnected.
+    func probeDNS(name: String, hostname: String) async -> SandboxDNSProbe
+
+    /// Tear down the sandbox mechanism's shared network state. The policy layer calls this only
+    /// after every managed turn is idle and places a global lifecycle barrier in front of new
+    /// starts. Implementations must leave persisted container files intact so the next
+    /// `ensureRunning` recreates against a fresh network without reprovisioning.
+    func resetNetwork() async
+
     /// Post-mortem for an agent that exited 137/SIGKILL in the named container.
     func diagnoseKill(name: String) async -> ContainerKillDiagnosis
 
@@ -87,4 +107,35 @@ public protocol SandboxEngine: Sendable {
 extension SandboxEngine {
     /// Default: no pre-container gateway (the macOS engine allocates one per container).
     public func sessionHostGateway() async throws -> String? { nil }
+
+    /// All current sandbox images carry Node (the agent CLIs require it), so use libc's resolver
+    /// through `dns.lookup`: this exercises the same `/etc/resolv.conf` + `getaddrinfo` path whose
+    /// `EAI_AGAIN` Codex reports. A hard deadline keeps a dead DNS proxy from wedging recovery.
+    public func probeDNS(name: String, hostname: String) async -> SandboxDNSProbe {
+        let script = """
+            const dns = require('dns');
+            let done = false;
+            const finish = (code, msg) => {
+              if (done) return;
+              done = true;
+              console.log(msg);
+              process.exit(code);
+            };
+            dns.lookup(process.argv[1], (error, address) => {
+              if (error) finish(2, `${error.code || 'DNS'}:${error.message}`);
+              else finish(0, address || 'RESOLVED');
+            });
+            setTimeout(() => finish(3, 'DNS_TIMEOUT'), 4000);
+            """
+        guard let result = await runCapturing(
+            name: name, argv: ["node", "-e", script, hostname], env: [:], uid: 0, gid: 0)
+        else {
+            return .probeFailed("container isn't running")
+        }
+        switch result.exitCode {
+        case 0: return .responsive
+        case 2, 3: return .lookupFailed(result.output)
+        default: return .probeFailed("exit \(result.exitCode): \(result.output)")
+        }
+    }
 }

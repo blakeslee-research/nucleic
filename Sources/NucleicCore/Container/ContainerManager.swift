@@ -35,10 +35,20 @@ public actor ContainerManager {
     /// onto any predecessor so registration order is preserved.
     private var pendingLifecycle: [String: Task<Void, Never>] = [:]
 
+    /// A destructive operation on the networking shared by ALL containers. New turns bump their
+    /// activity count first, then join this barrier before touching the engine. Per-container
+    /// lifecycle operations chain behind it as well, so replacing vmnet can neither overlap a
+    /// start nor race an already-committed idle stop.
+    private var pendingGlobalLifecycle: Task<Void, Never>?
+
     /// Logical names with a control-plane recovery already queued, so concurrent stall reports from
     /// several starving sessions collapse into ONE recovery instead of restarting the container
     /// once per session.
     private var recoveryPending: Set<String> = []
+
+    /// DNS is supplied by one shared sandbox network, so failures reported by multiple agents are
+    /// one incident. Keep one drain/probe/reset task in flight for the whole manager.
+    private var networkRecoveryPending = false
 
     /// Register `operation` as `name`'s exclusive lifecycle op and wait for it. Chained behind any
     /// prior op for the name; `ensureRunning` awaits the registered task before it talks to the
@@ -48,8 +58,10 @@ public actor ContainerManager {
     private func runExclusiveLifecycle(
         _ name: String, _ operation: @escaping @Sendable () async -> Void
     ) async {
+        let global = pendingGlobalLifecycle
         let prior = pendingLifecycle[name]
         let task = Task {
+            await global?.value
             await prior?.value
             await operation()
         }
@@ -289,6 +301,9 @@ public actor ContainerManager {
         // `active == 0` with no suspension before registering); the join then guarantees the engine
         // sees our create strictly after the destructive op finished — never a stale live container
         // that's about to be stopped underneath the turn.
+        if let pending = pendingGlobalLifecycle {
+            await pending.value
+        }
         if let pending = pendingLifecycle[spec.name] {
             await pending.value
         }
@@ -542,6 +557,55 @@ public actor ContainerManager {
         }
     }
 
+    /// Recover the shared sandbox DNS/NAT service after a provider reports a concrete resolver
+    /// failure (`getaddrinfo` / `EAI_AGAIN`). Unlike control-plane recovery, restarting only the
+    /// affected container cannot help: every container points at the same vmnet gateway DNS proxy,
+    /// and `ContainerEngine.restart` intentionally reuses that network object.
+    ///
+    /// The recovery is deliberately conservative:
+    ///
+    ///   1. Deduplicate reports globally.
+    ///   2. Drain *all* managed turns, because rebuilding shared networking stops every attached VM.
+    ///   3. Re-resolve from the affected guest; a responsive lookup means the host path transition
+    ///      healed naturally and cancels the reset.
+    ///   4. Register one global lifecycle barrier, chained after already-committed per-container
+    ///      stops/restarts. A turn arriving after registration waits and starts on the fresh network.
+    ///
+    /// If any turn remains live for the safety window, do nothing rather than kill useful work.
+    public func requestNetworkRecovery(name: String, hostname: String) async {
+        guard !networkRecoveryPending else { return }
+        networkRecoveryPending = true
+        defer { networkRecoveryPending = false }
+
+        await waitUntilAllIdle()
+        guard allContainersIdle else { return }
+
+        let phys = physical(name)
+        if await engine.isRunning(phys) {
+            if case .responsive = await engine.probeDNS(name: phys, hostname: hostname) { return }
+            // The probe awaits outside this actor. A turn may have started in the meantime; never
+            // stop its VM. If it already finished, resetting now remains safe.
+            guard allContainersIdle else { return }
+        }
+
+        let engine = self.engine
+        // Snapshot lifecycle work registered before this global reset. No suspension occurs from
+        // the final idle check through publishing `pendingGlobalLifecycle`, so a later turn must see
+        // the barrier, while an earlier turn would already make the check fail.
+        guard allContainersIdle else { return }
+        let priorGlobal = pendingGlobalLifecycle
+        let priorPerContainer = Array(pendingLifecycle.values)
+        let task = Task {
+            await priorGlobal?.value
+            for prior in priorPerContainer { await prior.value }
+            await engine.resetNetwork()
+        }
+        pendingGlobalLifecycle = task
+        await task.value
+        // As with `pendingLifecycle`, retaining the completed task is intentional: later joins are
+        // immediate, and keeping it avoids an actor-reentrancy race while this method unwinds.
+    }
+
     /// Suspend until no turn is in flight in `name` (or a safety cap elapses, so a wedged
     /// turn can't block cleanup forever). Awaiting releases the actor, letting `finished`
     /// run and decrement the count.
@@ -550,6 +614,22 @@ public actor ContainerManager {
         let maxPolls = 3_000                  // ~10 min ceiling
         var polls = 0
         while (active[name] ?? 0) > 0 && polls < maxPolls {
+            try? await Task.sleep(nanoseconds: pollNanos)
+            polls += 1
+        }
+    }
+
+    private var allContainersIdle: Bool {
+        !active.values.contains(where: { $0 > 0 })
+    }
+
+    /// Shared networking cannot be replaced one container at a time, so wait for the manager-wide
+    /// active count to drain. Same 10-minute safety cap as per-container recovery.
+    private func waitUntilAllIdle() async {
+        let pollNanos: UInt64 = 200_000_000
+        let maxPolls = 3_000
+        var polls = 0
+        while !allContainersIdle && polls < maxPolls {
             try? await Task.sleep(nanoseconds: pollNanos)
             polls += 1
         }

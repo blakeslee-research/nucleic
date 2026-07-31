@@ -189,8 +189,6 @@ struct SessionControllerTests {
             -> (effort: String?, prompt: String?, orchestraActive: Bool)
         {
             let backend = ScriptedBackend { e, _ in simpleTurn(e) }
-            // Orchestra is a start-of-chat-only mode, so the session is born with the sentinel
-            // (as `AppStore.createSession` does) rather than switched into it via `setEffort`.
             let (controller, _, cleanup) = try makeController(
                 backend: backend, project: project, effort: OrchestrationMode.effortSentinel)
             defer { cleanup() }
@@ -249,43 +247,31 @@ struct SessionControllerTests {
         #expect(offTrunk?.contains("uses nvrsion") != true)
     }
 
-    @Test func orchestraIsFixedAtCreation() async throws {
-        // Orchestra is decided when the chat is born and can't be flipped in either direction
-        // mid-chat: the supervisor model is chosen at creation, so a running chat can neither
-        // adopt Orchestra late nor drop the standing fan-out consent.
+    @Test func orchestraCanToggleForNextTurnOnlyUnderControl() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
 
-        // Born with Orchestra on a Control project → every attempt to leave is ignored —
-        // a named level, and clearing to default.
+        // A Control session can leave and re-enter Orchestra between turns.
         let (controller, _, cleanup) = try makeController(
             backend: backend, project: controlledProject(),
             effort: OrchestrationMode.effortSentinel)
         defer { cleanup() }
         #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
-        for attempt in ["high", "max", "low"] {
-            await controller.setEffort(attempt)
-            #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
-        }
-        await controller.setEffort(nil)
-        #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
-
-        // Re-selecting Orchestra is fine (idempotent); the legacy token normalizes to the current one.
-        await controller.setEffort(OrchestrationMode.legacyEffortSentinel)
+        await controller.setEffort("high")
+        #expect(await controller.snapshot.session.effort == "high")
+        await controller.setEffort(OrchestrationMode.effortSentinel)
         #expect(OrchestrationMode.isOrchestra(await controller.snapshot.session.effort))
 
-        // Born without Orchestra → can't adopt it mid-chat, even on a Control project; the
-        // rejected request doesn't clobber the ordinary level either.
-        let (lateCtl, _, cleanLate) = try makeController(
-            backend: backend, project: controlledProject(), effort: "high")
-        defer { cleanLate() }
-        await lateCtl.setEffort(OrchestrationMode.effortSentinel)
-        #expect(await lateCtl.snapshot.session.effort == "high")
+        // Off-control, the fan-out sentinel is rejected and the existing level survives.
+        let (offCtl, _, cleanOff) = try makeController(
+            backend: backend, project: uncontrolledProject(), effort: "high")
+        defer { cleanOff() }
+        await offCtl.setEffort(OrchestrationMode.effortSentinel)
+        #expect(await offCtl.snapshot.session.effort == "high")
     }
 
     @Test func ordinaryEffortStaysFreelyChangeable() async throws {
-        // The creation-time freeze is Orchestra-only: ordinary levels switch in both directions
-        // as before, and a session born with a stray Orchestra effort on a non-Control project
-        // (where it never took effect — e.g. the project left control) isn't latched either.
+        // Ordinary levels switch in both directions, and a session born with a stray Orchestra
+        // effort on a non-Control project (where it never took effect) can still leave it.
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
 
         let (onCtl, _, cleanCtl) = try makeController(backend: backend, project: controlledProject())
@@ -326,6 +312,44 @@ struct SessionControllerTests {
         #expect(session.routedPurpose == nil)
         #expect(session.routedLevel == nil)
         #expect(session.routedReason == nil)
+    }
+
+    @Test func routedPromptCapturesImmutableDecisionInTranscript() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend, effort: "high")
+        defer { cleanup() }
+
+        await controller.setModel("gpt-5.6-sol")
+        await controller.setRoutingNote(RoutingNote(
+            purpose: .debugging, level: .deep,
+            reason: "Debugging · Deep — strongest diagnosis route. Classified by custom: stack trace"))
+        await controller.start(prompt: AgentInput(text: "Why does this crash?"))
+        await controller.join()
+
+        let events = await controller.transcriptSoFar()
+        guard let first = events.first, case .userText(let chunk) = first.kind else {
+            Issue.record("expected injected user transcript event")
+            return
+        }
+        #expect(chunk.routing == PromptRoutingDecision(
+            purpose: PromptPurpose.debugging.rawValue,
+            level: IntelligenceLevel.deep.rawValue,
+            model: "gpt-5.6-sol",
+            effort: "high",
+            reason: "Debugging · Deep — strongest diagnosis route. Classified by custom: stack trace"))
+
+        // Later session changes cannot alter the already-persisted event's explanation.
+        await controller.setModel("claude-haiku-4-5")
+        await controller.setRoutingNote(nil)
+        let persistedEvents = await controller.transcriptSoFar()
+        guard let firstPersisted = persistedEvents.first,
+              case .userText(let persisted) = firstPersisted.kind
+        else {
+            Issue.record("expected persisted user transcript event")
+            return
+        }
+        #expect(persisted.routing?.model == "gpt-5.6-sol")
+        #expect(persisted.routing?.purpose == PromptPurpose.debugging.rawValue)
     }
 
     @Test func persistsCanonicalTranscriptJSONL() async throws {

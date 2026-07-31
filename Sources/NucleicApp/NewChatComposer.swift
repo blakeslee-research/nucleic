@@ -73,6 +73,9 @@ struct NewChatComposer: View {
     /// The Intelligence slider's level for the chat about to start (seeded from the Settings
     /// default; per-composer state like `modelOverride`).
     @State private var intelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
+    /// Live Orchestra preview from the slider while its binding is intentionally uncommitted.
+    /// The composer glow follows this just like the slider label does.
+    @State private var orchestraPreviewActive: Bool?
     /// Classifies the draft's purpose as the user types (debounced), so routing is already
     /// resolved by send time. Created on appear — it captures the store's provider.
     @State private var purposeService: PromptPurposeService?
@@ -102,8 +105,13 @@ struct NewChatComposer: View {
                 guard !Task.isCancelled else { return }
                 await purposeService?.draftChanged(draft)
             }
+            .onChange(of: orchestraSelected) { _, selected in
+                orchestraPreviewActive = nil
+                if selected { intelligenceLevel = .max }
+            }
             .onAppear {
                 if initialEphemeral { ephemeralMode = true }
+                if orchestraSelected { intelligenceLevel = .max }
                 if purposeService == nil {
                     purposeService = PromptPurposeService(intelligence: store.intelligence)
                 }
@@ -296,7 +304,7 @@ struct NewChatComposer: View {
                     // A persistent lavender ring cues a Nucleic Control project. When Orchestra
                     // is on, its own purple glow owns the ring, so don't double it up.
                     .overlay {
-                        if isControlProject && !isOrchestra {
+                        if isControlProject && !composerOrchestraActive {
                             RoundedRectangle(cornerRadius: 8)
                                 .strokeBorder(composerPalette.accent.opacity(0.55), lineWidth: 1)
                                 .allowsHitTesting(false)
@@ -310,7 +318,7 @@ struct NewChatComposer: View {
                                 .allowsHitTesting(false)
                         }
                     }
-                    .orchestraGlow(active: isOrchestra)
+                    .orchestraGlow(active: composerOrchestraActive)
                 // Send, then the ⬇︎ that drops the prompt into the stash box a row below (on
                 // the model/effort line, same column) — so it reads as falling into the box.
                 VStack(spacing: 6) {
@@ -352,7 +360,8 @@ struct NewChatComposer: View {
                         orchestraTier: orchestraTierBinding,
                         enabled: routedRouteAvailable,
                         orchestraAvailable: isControlProject,
-                        animationsSettled: layoutAnimationsEnabled)
+                        animationsSettled: layoutAnimationsEnabled,
+                        onOrchestraPreviewChanged: { orchestraPreviewActive = $0 })
                     resolvedChip
                 } else {
                     modelMenu
@@ -495,6 +504,10 @@ struct NewChatComposer: View {
     /// Whether the chat about to start runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
+    private var composerOrchestraActive: Bool {
+        orchestraPreviewActive ?? orchestraSelected
+    }
+
     /// Whether Orchestra is the selected mode, computed *without* going through `effectiveModel`
     /// (which swaps in the supervisor model for Orchestra) so the two don't recurse. Orchestra is
     /// control-gated, so off-control it's never active — mirrors `effectiveEffort`'s demotion.
@@ -503,13 +516,13 @@ struct NewChatComposer: View {
             && ModelCatalog.isOrchestra(effortOverride ?? store.defaultEffort ?? ModelCatalog.fallbackEffort)
     }
 
-    /// Bridge the slider constellations to the existing Orchestra effort sentinel. The constellation tier
-    /// carries its relative Intelligence budget; the persisted effort remains backward-compatible.
+    /// Bridge the Max constellation to the existing Orchestra effort sentinel. Orchestra always
+    /// carries Max Intelligence; the persisted effort remains backward-compatible.
     private var orchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
         Binding(
             get: {
                 guard orchestraSelected else { return nil }
-                return intelligenceLevel == .max ? .ultra : .orchestra
+                return .orchestra
             },
             set: { tier in
                 if let tier {
@@ -593,8 +606,8 @@ struct NewChatComposer: View {
 
     /// Whether the user has manually pinned a model/effort for this chat (via the resolved
     /// chip's menu, or a leftover override from manual mode) — which suspends routing for
-    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Band and
-    /// Orchestra live on the slider constellations and keep routed mode active.
+    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Orchestra
+    /// lives on the slider's Max constellation and keeps routed mode active.
     private var manualOverrideActive: Bool {
         modelOverride != nil
             || (effortOverride != nil && !ModelCatalog.isOrchestra(effortOverride))
@@ -694,7 +707,12 @@ struct NewChatComposer: View {
             limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
             fallback: (defaultModel, defaultEffort))
-        return (resolution.model, resolution.effort, RoutingNote(resolution))
+        let classification = "Classified by \(verdict.source.rawValue): \(verdict.reason)"
+        let routing = RoutingNote(
+            purpose: resolution.purpose,
+            level: resolution.level,
+            reason: "\(resolution.reason). \(classification)")
+        return (resolution.model, resolution.effort, routing)
     }
 
     /// Auto-approve mode for the chat about to be started; defaults to the app-wide setting

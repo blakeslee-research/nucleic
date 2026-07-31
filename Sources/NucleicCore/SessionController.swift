@@ -34,6 +34,10 @@ public actor SessionController {
     /// project and is NOT an active Orchestra supervisor — see `activeBlockingSubagentSpawner`. Lets
     /// ordinary (non-Orchestra) sessions route their subagents through observed Nucleic sessions too.
     private let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// Supervisor-side Orchestra plan handler — exposed as `nucleic_delegate_plan` while this session
+    /// is an active supervisor. Takes the orchestrator's whole batched task list and spawns a worker
+    /// per task. Supplied for every session; gated by `orchestraActive` like the spawner.
+    private let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side Orchestra drive/reply handlers — exposed as `nucleic_supervise` /
     /// `nucleic_reply_to_worker` while this session is an active supervisor. Supplied for every
     /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
@@ -84,6 +88,7 @@ public actor SessionController {
         conversational: Bool = false,
         orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
         blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
@@ -103,6 +108,7 @@ public actor SessionController {
         self.conversational = conversational
         self.orchestraSubagentSpawner = orchestraSubagentSpawner
         self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
@@ -296,6 +302,9 @@ public actor SessionController {
 
     /// The supervisor-side drive/reply handlers to hand the backend this turn — exposed only while
     /// Orchestra is active, alongside the subagent spawner.
+    private var activeOrchestraPlanHandler: OrchestraPlanHandler? {
+        orchestraActive ? orchestraPlanHandler : nil
+    }
     private var activeOrchestraSuperviseHandler: OrchestraSuperviseHandler? {
         orchestraActive ? orchestraSuperviseHandler : nil
     }
@@ -1125,13 +1134,17 @@ public actor SessionController {
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
             blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
-        consume(backend.start(run), injectingUserText: prompt.plainText)
+        // Snapshot routing provenance before the asynchronous stream task begins. A slider/model
+        // change after launch must not rewrite what this prompt actually ran with.
+        let userChunk = prompt.plainText.flatMap { $0.isEmpty ? nil : makeUserChunk($0) }
+        consume(backend.start(run), injectingUserChunk: userChunk)
     }
 
     /// Reattach to the backend's native session and continue from `lastSeq + 1`.
@@ -1159,21 +1172,22 @@ public actor SessionController {
             orchestraActive: orchestraActive,
             orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
             blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
-        consume(backend.resume(spec), injectingUserText: nil)
+        consume(backend.resume(spec), injectingUserChunk: nil)
     }
 
     private func consume(
-        _ stream: AsyncThrowingStream<AgentEvent, Error>, injectingUserText userText: String?
+        _ stream: AsyncThrowingStream<AgentEvent, Error>, injectingUserChunk userChunk: TextChunk?
     ) {
         runTask = Task {
-            if let userText, !userText.isEmpty {
-                await ingest(synthetic(.userText(makeUserChunk(userText))))
+            if let userChunk {
+                await ingest(synthetic(.userText(userChunk)))
             }
             do {
                 for try await event in stream {
@@ -1325,13 +1339,14 @@ public actor SessionController {
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
                 blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
-            consume(backend.resume(spec), injectingUserText: nil)
+            consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
             // No turn has run yet → this message starts the session.
             let run = RunSpec(
@@ -1347,19 +1362,37 @@ public actor SessionController {
                 orchestraActive: orchestraActive,
                 orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
                 blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
-            consume(backend.start(run), injectingUserText: nil)
+            consume(backend.start(run), injectingUserChunk: nil)
         }
     }
 
     private func makeUserChunk(_ text: String) -> TextChunk {
         userTurnCount += 1
-        return TextChunk(messageID: "user-\(userTurnCount)", text: text, isPartial: false)
+        return TextChunk(
+            messageID: "user-\(userTurnCount)", text: text, isPartial: false,
+            routing: currentPromptRoutingDecision())
+    }
+
+    /// Build the immutable per-turn snapshot rendered under a user bubble. A manual model pick
+    /// clears the session's routing fields, which deliberately makes this nil: in that case no
+    /// classifier/router chose the model, so the transcript must not imply that one did.
+    private func currentPromptRoutingDecision() -> PromptRoutingDecision? {
+        guard let purpose = session.routedPurpose,
+              let level = session.routedLevel,
+              let model = session.model,
+              let effort = resolvedEffort,
+              let reason = session.routedReason
+        else { return nil }
+        return PromptRoutingDecision(
+            purpose: purpose, level: level, model: model,
+            effort: effort, reason: reason)
     }
 
     // MARK: - Revert (undo to a point)
@@ -1577,20 +1610,14 @@ public actor SessionController {
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     ///
-    /// Orchestra is fixed at creation: it can't be flipped on *or* off mid-chat. Its supervisor
-    /// model is chosen when the chat is born (see `AppStore.createSession`), so a running chat can
-    /// neither adopt Orchestra late (the supervisor model can't be applied retroactively) nor drop
-    /// it (the standing fan-out consent can't be silently dropped). So a request that would change
-    /// the session's orchestra-ness is ignored; switching between ordinary levels is unaffected:
-    ///   • turning *off* — blocked only when Orchestra is actually active (an orchestra effort on a
-    ///     Control project, `orchestraActive`); a demoted off-control session can still leave it.
-    ///   • turning *on* — always blocked once the chat exists (only the composer selects Orchestra).
-    /// Enforced here — the one chokepoint both the local UI and the remote funnel through — so
-    /// neither surface can bypass it.
+    /// Orchestra can be switched for the next turn, but only on a Nucleic Control project.
+    /// The current model becomes its supervisor, which is what makes the slider's resisted
+    /// overrun read as "this Max agent, plus managed subagents." Leaving Orchestra simply
+    /// restores an ordinary effort. Enforced here so local and remote surfaces share the gate.
     public func setEffort(_ effort: String?) async {
-        let turningOff = orchestraActive && !OrchestrationMode.isOrchestra(effort)
-        let turningOn = OrchestrationMode.isOrchestra(effort) && !OrchestrationMode.isOrchestra(session.effort)
-        guard !turningOff, !turningOn else { return }
+        if OrchestrationMode.isOrchestra(effort), project?.isNucleicControlled != true {
+            return
+        }
         session.effort = effort
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)

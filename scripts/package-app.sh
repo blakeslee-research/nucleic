@@ -113,6 +113,10 @@ clean_icloud_dupes
 # (and vice versa). Empty on the host; a --scratch-path redirect on the virtiofs share.
 # Must be passed to BOTH the build and the --show-bin-path query so they agree. See
 # scripts/lib/build-scratch.sh and BUILD.md "Cross-environment builds".
+# Before resolving the scratch arguments, invalidate generated SwiftBuild products if the active
+# Swift snapshot, Xcode, SDK, or package graph changed. This preserves dependency checkouts and
+# binary downloads.
+bash "$ROOT/scripts/lib/guard-swift-cache.sh" "$ROOT"
 SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
 
 # Debug info: SwiftBuild's release build generates a .dSYM via dsymutil, whose DWARF verifier
@@ -126,10 +130,38 @@ SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
 # query too so its build plan matches and it doesn't trigger a re-plan.
 DEBUG_INFO_ARGS="-debug-info-format ${NUCLEIC_DEBUG_INFO:-none}"
 
+swift_build_product() {
+  local product="$1" log status
+  log="$(mktemp "${TMPDIR:-/tmp}/nucleic-swift-build.XXXXXX")"
+
+  # SwiftBuild can occasionally retain a corrupt explicit-module dependency graph even
+  # when the fingerprint above is unchanged. Preserve the first failure in the console,
+  # then retry exactly once from clean generated products only for that known scanner
+  # signature. Other compiler failures return untouched.
+  set +e
+  NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS \
+    -c "$CONFIG" --product "$product" 2>&1 | tee "$log"
+  status="${PIPESTATUS[0]}"
+  set -e
+
+  if [[ "$status" -ne 0 ]] \
+    && grep -Eq "clang dependency scanning failure|unable to resolve module dependency: '(_AtomicsShims|CNIO[^']*)'" "$log"
+  then
+    echo "▸ SwiftBuild dependency scan cache is invalid; cleaning generated products and retrying once" >&2
+    bash "$ROOT/scripts/lib/guard-swift-cache.sh" "$ROOT" --reset-products
+    rm -f "$log"
+    NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS \
+      -c "$CONFIG" --product "$product"
+    return
+  fi
+
+  rm -f "$log"
+  return "$status"
+}
+
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
-NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS -c "$CONFIG" --product "$PRODUCT"
-NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS -c "$CONFIG" \
-  --product nucleic-power-helper
+swift_build_product "$PRODUCT"
+swift_build_product nucleic-power-helper
 BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
 
 # Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.

@@ -454,9 +454,38 @@ public actor MCPApprovalServer {
     public struct OrchestraSubagentCall: Sendable {
         public let task: String
         public let prompt: String
-        public init(task: String, prompt: String) {
+        /// Optional batch this worker joins, so the supervisor can wait on the group with
+        /// `nucleic_supervise`'s `batch` argument.
+        public let batch: String?
+        public init(task: String, prompt: String, batch: String? = nil) {
             self.task = task
             self.prompt = prompt
+            self.batch = batch
+        }
+    }
+
+    /// A supervisor's `nucleic_delegate_plan` call: the plan prose plus every delegated task, grouped
+    /// into batches. Parsed from the tool's input schema, which is what makes the orchestrator's plan a
+    /// *structured* output on every provider (no provider-specific JSON-schema support needed).
+    public struct OrchestraPlanCall: Sendable {
+        public let plan: String
+        public let batches: [OrchestraPlanBatch]
+        public init(plan: String, batches: [OrchestraPlanBatch]) {
+            self.plan = plan
+            self.batches = batches
+        }
+    }
+
+    /// A `nucleic_ask_user` call: one or more multiple-choice questions for the human. Mirrors Claude
+    /// Code's `AskUserQuestion` payload so the same UI renders it, and the raw `input` is carried
+    /// through verbatim for that UI (and for folding the answers back in).
+    public struct AskUserCall: Sendable {
+        public let questions: [AskUserQuestion.Question]
+        /// The original tool input, passed to the approval card unchanged.
+        public let input: JSONValue
+        public init(questions: [AskUserQuestion.Question], input: JSONValue) {
+            self.questions = questions
+            self.input = input
         }
     }
 
@@ -776,8 +805,13 @@ public actor MCPApprovalServer {
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
     public typealias OrchestraSubagentHandler = @Sendable (OrchestraSubagentCall) async -> OrchestraSubagentResult
-    /// Supervisor-side: `nucleic_supervise` — blocks until worker events arrive, then drains them.
-    public typealias OrchestraSuperviseServerHandler = @Sendable () async -> OrchestraSuperviseResult
+    /// Supervisor-side: `nucleic_delegate_plan` — spawns a worker for every task in the plan.
+    public typealias OrchestraPlanServerHandler = @Sendable (OrchestraPlanCall) async -> OrchestraPlanResult
+    /// `nucleic_ask_user` — surfaces the questions to the human and blocks for their answer.
+    public typealias AskUserServerHandler = @Sendable (AskUserCall) async -> AskUserResult
+    /// Supervisor-side: `nucleic_supervise` — blocks until worker events arrive (or the named batch
+    /// finishes), then drains them. The argument is the optional batch to wait on.
+    public typealias OrchestraSuperviseServerHandler = @Sendable (String?) async -> OrchestraSuperviseResult
     /// Supervisor-side: `nucleic_reply_to_worker` — answers a worker's pending question.
     public typealias OrchestraReplyToWorkerServerHandler = @Sendable (OrchestraReplyToWorkerCall) async -> OrchestraReplyResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
@@ -926,6 +960,14 @@ public actor MCPApprovalServer {
     public static let orchestraSubagentToolName = "nucleic_subagent"
     /// Fully-qualified name — pre-allowed in Orchestra so spawning goes through Nucleic's handler.
     public static let qualifiedOrchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
+    /// Submit a whole batched delegation plan in one call; Nucleic spawns a worker per task.
+    public static let orchestraPlanToolName = "nucleic_delegate_plan"
+    public static let qualifiedOrchestraPlanToolName = "mcp__nucleic__nucleic_delegate_plan"
+    /// Provider-neutral counterpart to Claude Code's built-in `AskUserQuestion`: ask the human a
+    /// multiple-choice question and block for their answer. Available on every provider, so an
+    /// orchestrator can clarify intent regardless of which model is driving.
+    public static let askUserToolName = "nucleic_ask_user"
+    public static let qualifiedAskUserToolName = "mcp__nucleic__nucleic_ask_user"
     /// Supervisor drive loop: block until worker events arrive, then drain them.
     public static let orchestraSuperviseToolName = "nucleic_supervise"
     public static let qualifiedOrchestraSuperviseToolName = "mcp__nucleic__nucleic_supervise"
@@ -986,6 +1028,8 @@ public actor MCPApprovalServer {
     private var linuxVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
     private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
+    private var orchestraPlanHandlers: [String: OrchestraPlanServerHandler] = [:]
+    private var askUserHandlers: [String: AskUserServerHandler] = [:]
     private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
@@ -1628,6 +1672,20 @@ public actor MCPApprovalServer {
         orchestraSubagentHandlers[token] = handler
     }
 
+    /// Register the supervisor-side `nucleic_delegate_plan` handler — advertises the tool and routes a
+    /// submitted plan (batched task list) into Nucleic, which spawns a worker per task.
+    public func registerOrchestraPlan(token: String, handler: @escaping OrchestraPlanServerHandler) {
+        orchestraPlanHandlers[token] = handler
+    }
+
+    /// Register the `nucleic_ask_user` handler — advertises the tool and, on call, surfaces the
+    /// questions to the human and blocks until they answer. Provider-neutral: registered for any run
+    /// that can reach the user, so a non-Claude orchestrator has the same clarify-before-you-plan
+    /// affordance as Claude's built-in `AskUserQuestion`.
+    public func registerAskUser(token: String, handler: @escaping AskUserServerHandler) {
+        askUserHandlers[token] = handler
+    }
+
     /// Register the supervisor-side `nucleic_supervise` handler — advertises the tool and, on call,
     /// blocks until the supervisor's workers report events, then returns the drained batch.
     public func registerOrchestraSupervise(
@@ -1780,6 +1838,8 @@ public actor MCPApprovalServer {
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
         orchestraSubagentHandlers.removeValue(forKey: token)
+        orchestraPlanHandlers.removeValue(forKey: token)
+        askUserHandlers.removeValue(forKey: token)
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
@@ -2074,6 +2134,8 @@ public actor MCPApprovalServer {
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
             || linuxVMComputerHandlers[token] != nil || linuxContainerHandlers[token] != nil
             || orchestraSubagentHandlers[token] != nil
+            || orchestraPlanHandlers[token] != nil
+            || askUserHandlers[token] != nil
             || orchestraSuperviseHandlers[token] != nil
             || orchestraReplyToWorkerHandlers[token] != nil
             || orchestraAskSupervisorHandlers[token] != nil
@@ -2711,16 +2773,19 @@ public actor MCPApprovalServer {
             if orchestraSubagentHandlers[token] != nil {
                 let isSupervisor = orchestraSuperviseHandlers[token] != nil
                 let description = isSupervisor
-                    ? ("Spawn a Nucleic-managed worker subagent for Orchestra. Use this instead "
-                        + "of native Task/Agent tools: Nucleic creates an ordinary observed "
-                        + "session for the worker, applies the user's configured worker model, "
-                        + "and routes it through Nucleic Control/sandboxing, tracking its "
-                        + "transcript and approvals. NON-BLOCKING: it returns as soon as the "
+                    ? ("Spawn ONE Nucleic-managed worker subagent for Orchestra — the single-task "
+                        + "sibling of `nucleic_delegate_plan` (prefer the plan tool to dispatch a "
+                        + "whole decomposition at once; use this for a one-off follow-up worker). "
+                        + "Use either instead of native Task/Agent tools: Nucleic creates an "
+                        + "ordinary observed session for the worker, applies the user's configured "
+                        + "worker model, and routes it through Nucleic Control/sandboxing, tracking "
+                        + "its transcript and approvals. NON-BLOCKING: it returns as soon as the "
                         + "worker starts, with a `worker_id` to track it — it does NOT wait "
                         + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
-                        + "the complete self-contained instructions the worker should execute. "
-                        + "For independent subtasks, issue multiple calls in one message to fan "
-                        + "out (bounded by the user's worker cap). After dispatching, call "
+                        + "the complete self-contained instructions the worker should execute; "
+                        + "optionally `batch` to group it with siblings you want to wait on "
+                        + "together. For independent subtasks, issue multiple calls in one message "
+                        + "to fan out (bounded by the user's worker cap). After dispatching, call "
                         + "`nucleic_supervise` to receive worker questions and results, and "
                         + "`nucleic_reply_to_worker` to answer questions. Returns "
                         + "{ok, worker_id, status:\"running\", title, model} or "
@@ -2763,8 +2828,180 @@ public actor MCPApprovalServer {
                                     "description": .string(
                                         "Complete, self-contained instructions for the worker."),
                                 ]),
+                                "batch": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Optional group name. Workers sharing a batch can be awaited "
+                                            + "together with `nucleic_supervise` {batch}, so you act "
+                                            + "on the group's results while other batches run."),
+                                ]),
                             ]),
                             "required": .array([.string("task"), .string("prompt")]),
+                        ]),
+                    ]))
+            }
+            // Plan submission — the supervisor's primary dispatch path. Advertised alongside
+            // nucleic_subagent for a supervisor run only (a blocking-subagent run has no plan handler).
+            // readOnlyHint for the same reason the spawn tool carries it: it is pre-allowed, and it may
+            // be issued beside other calls in one block.
+            if orchestraPlanHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraPlanToolName),
+                        "description": .string(
+                            "Submit your delegation plan and dispatch it in one call — the primary way "
+                                + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
+                                + "to the user) and `batches`: an ordered list of {name, purpose, "
+                                + "tasks:[{task, prompt}]}. Nucleic spawns a worker session for EVERY "
+                                + "task immediately (the user's worker cap queues the excess, so "
+                                + "nothing is dropped) and returns {ok, total_spawned, batches:[{batch, "
+                                + "spawned, workers:[{worker_id, task}], rejected}]}. NON-BLOCKING. "
+                                + "A batch is a group whose results you can act on WITHOUT the rest — "
+                                + "typically an explore/research batch that shapes the work you "
+                                + "dispatch next. Wait for one with `nucleic_supervise` {batch:\"name\"}: "
+                                + "you are woken when that whole group has reported, while the other "
+                                + "batches keep running, and you may then submit another plan (or call "
+                                + "`nucleic_subagent`) based on what it found. Each `prompt` must be "
+                                + "complete and self-contained — the worker sees only that text. "
+                                + "Returns {denied:true, message} if the plan carries no usable tasks."),
+                        "annotations": .object(["readOnlyHint": .bool(true)]),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "plan": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Your plan for accomplishing the user's goal, in prose: the "
+                                            + "approach, how it decomposes, and what each batch is for."),
+                                ]),
+                                "batches": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "Ordered batches of delegated tasks. Use one batch when every "
+                                            + "task is independent; use several when an earlier group's "
+                                            + "results should shape what you dispatch next."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Short batch name you'll pass to "
+                                                        + "`nucleic_supervise` (e.g. \"explore\")."),
+                                            ]),
+                                            "purpose": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "What this batch is for (explore, implement, "
+                                                        + "verify, …). Shown to the user."),
+                                            ]),
+                                            "tasks": .object([
+                                                "type": .string("array"),
+                                                "description": .string(
+                                                    "The delegated tasks in this batch."),
+                                                "items": .object([
+                                                    "type": .string("object"),
+                                                    "properties": .object([
+                                                        "task": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Short label for the worker session."),
+                                                        ]),
+                                                        "prompt": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Complete, self-contained instructions "
+                                                                    + "for this worker."),
+                                                        ]),
+                                                    ]),
+                                                    "required": .array([
+                                                        .string("task"), .string("prompt"),
+                                                    ]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        "required": .array([.string("name"), .string("tasks")]),
+                                    ]),
+                                ]),
+                            ]),
+                            "required": .array([.string("plan"), .string("batches")]),
+                        ]),
+                    ]))
+            }
+            // Ask the human — provider-neutral AskUserQuestion. Advertised whenever the run can reach a
+            // user (i.e. not a worker, which must route questions to its supervisor instead).
+            if askUserHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.askUserToolName),
+                        "description": .string(
+                            "Ask the USER a multiple-choice question and BLOCK until they answer. Use "
+                                + "it when a decision is genuinely theirs — an ambiguous requirement, a "
+                                + "product or scope choice, a tradeoff you shouldn't silently pick — "
+                                + "and especially to clarify intent BEFORE committing to a plan. Pass "
+                                + "`questions`: 1-4 items of {question, header (≤12 chars), multiSelect, "
+                                + "options:[{label, description}]} with 2-4 options each; the user can "
+                                + "always add their own answer, so don't include an \"Other\" option. "
+                                + "Put your recommended option first and mark it \"(Recommended)\". "
+                                + "Returns {ok:true, answers:{\"<question>\": \"<label>\" | [labels]}, "
+                                + "answered:[{question, labels}]}, or {ok:false, declined:true} if the "
+                                + "user dismissed it — then proceed on your best judgment. Reserve this "
+                                + "for choices you cannot settle from the request, the code, or a sane "
+                                + "default; don't ask what you can verify yourself."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "questions": .object([
+                                    "type": .string("array"),
+                                    "description": .string("The questions to ask (1-4)."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "question": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The complete question, ending in a question mark."),
+                                            ]),
+                                            "header": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Very short label shown as a chip (max 12 chars)."),
+                                            ]),
+                                            "multiSelect": .object([
+                                                "type": .string("boolean"),
+                                                "description": .string(
+                                                    "True to let the user pick several options."),
+                                            ]),
+                                            "options": .object([
+                                                "type": .string("array"),
+                                                "description": .string(
+                                                    "The choices (2-4). Each {label, description}."),
+                                                "items": .object([
+                                                    "type": .string("object"),
+                                                    "properties": .object([
+                                                        "label": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Concise choice text (1-5 words)."),
+                                                        ]),
+                                                        "description": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "What choosing this means / its "
+                                                                    + "tradeoffs."),
+                                                        ]),
+                                                    ]),
+                                                    "required": .array([.string("label")]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        "required": .array([
+                                            .string("question"), .string("options"),
+                                        ]),
+                                    ]),
+                                ]),
+                            ]),
+                            "required": .array([.string("questions")]),
                         ]),
                     ]))
             }
@@ -2775,18 +3012,31 @@ public actor MCPApprovalServer {
                     .object([
                         "name": .string(Self.orchestraSuperviseToolName),
                         "description": .string(
-                            "Drive your dispatched Orchestra workers. BLOCKS until at least one worker "
-                                + "reports an event, then returns the batch: {events:[…], "
-                                + "remaining_running}. Each event has a `kind`: \"question\" "
-                                + "({worker_id, task, question}) — a worker is paused awaiting your "
-                                + "answer, reply with `nucleic_reply_to_worker`; \"completed\" "
-                                + "({worker_id, task, model, output}) — the worker's final result; "
-                                + "\"failed\" ({worker_id, task, message}). Call this in a loop after "
-                                + "dispatching workers, handling events until `remaining_running` is 0 "
-                                + "and every worker has reported completed/failed. Takes no arguments."),
+                            "Drive your dispatched Orchestra workers. BLOCKS until there is something "
+                                + "to act on, then drains every pending event: {events:[…], "
+                                + "remaining_running, batches:[{batch, running, completed, failed, "
+                                + "complete}]}. Each event has a `kind`: \"question\" ({worker_id, "
+                                + "task, batch, question}) — a worker is paused awaiting your answer, "
+                                + "reply with `nucleic_reply_to_worker`; \"completed\" ({worker_id, "
+                                + "task, batch, model, output}) — the worker's final result; \"failed\" "
+                                + "({worker_id, task, batch, message}). Pass `batch` to wait for one "
+                                + "GROUP to finish instead of the next single event: you are woken once "
+                                + "that whole batch has reported (also returning "
+                                + "{awaited_batch, awaited_batch_complete}) while other batches keep "
+                                + "running — so you can act on it, dispatch follow-on work, and come "
+                                + "back. A worker question always cuts the wait short, since it blocks "
+                                + "that worker. With no argument, returns as soon as any event lands. "
+                                + "Loop until `remaining_running` is 0 and every worker has reported."),
                         "inputSchema": .object([
                             "type": .string("object"),
-                            "properties": .object([:]),
+                            "properties": .object([
+                                "batch": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Optional batch name to wait for (from your plan). Omit to "
+                                            + "return on the next event from any worker."),
+                                ])
+                            ]),
                         ]),
                     ]))
             }
@@ -3241,7 +3491,8 @@ public actor MCPApprovalServer {
             case Self.orchestraSubagentToolName:
                 let call = OrchestraSubagentCall(
                     task: arguments?["task"]?.stringValue ?? "",
-                    prompt: arguments?["prompt"]?.stringValue ?? "")
+                    prompt: arguments?["prompt"]?.stringValue ?? "",
+                    batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue))
                 guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
                     return toolResult(
                         id: id,
@@ -3252,15 +3503,51 @@ public actor MCPApprovalServer {
                 let reply = await orchestraSubagentHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
+            case Self.orchestraPlanToolName:
+                let call = Self.parsePlanCall(arguments)
+                guard let planHandler = orchestraPlanHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraPlanResult.denied(
+                            message: "Orchestra plan delegation is not enabled for this session.")
+                            .wireJSON())
+                }
+                let reply = await planHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.askUserToolName:
+                let input = arguments ?? .object([:])
+                guard let askUserHandler = askUserHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: AskUserResult.unavailable(
+                            message: "Asking the user isn't available in this session; proceed on your "
+                                + "best judgment.").wireJSON())
+                }
+                guard let questions = AskUserQuestion.questions(from: input),
+                    questions.contains(where: { !$0.question.isEmpty })
+                else {
+                    return toolResult(
+                        id: id,
+                        text: AskUserResult.unavailable(
+                            message: "No questions to ask: pass `questions` as a non-empty array of "
+                                + "{question, options:[{label}]}.").wireJSON())
+                }
+                // Suspends until the human answers; cancelled by `unregister` if the run ends first.
+                let reply = await askUserHandler(AskUserCall(questions: questions, input: input))
+                return toolResult(id: id, text: reply.wireJSON())
+
             case Self.orchestraSuperviseToolName:
+                let awaitedBatch = Self.trimmedNonEmpty(arguments?["batch"]?.stringValue)
                 guard let superviseHandler = orchestraSuperviseHandlers[token] else {
                     return toolResult(
                         id: id,
                         text: OrchestraSuperviseResult(events: [], remainingRunning: 0).wireJSON())
                 }
-                // Suspends (like `approve`) until the supervisor's workers report events; the
-                // handler task is cancelled by `unregister` if the supervisor's run ends first.
-                let reply = await superviseHandler()
+                // Suspends (like `approve`) until the supervisor's workers report events — or until the
+                // awaited batch finishes; the handler task is cancelled by `unregister` if the
+                // supervisor's run ends first.
+                let reply = await superviseHandler(awaitedBatch)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraReplyToWorkerToolName:
@@ -3839,6 +4126,39 @@ public actor MCPApprovalServer {
             stopOnError: arguments?["stop_on_error"]?.boolValue ?? true,
             screenshotEachStep: arguments?["screenshot_each_step"]?.boolValue ?? false,
             stepDelayMs: arguments?["step_delay_ms"]?.intValue)
+    }
+
+    /// A trimmed string argument, or nil when absent/blank — so `{"batch": ""}` (or a lone space) reads
+    /// as "no batch" rather than creating a batch literally named the empty string.
+    static func trimmedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty
+        else { return nil }
+        return trimmed
+    }
+
+    /// Parse a `nucleic_delegate_plan` call into an ``OrchestraPlanCall``. Tolerant by design — a model
+    /// that omits a batch `name` still gets its tasks dispatched (the batch is named positionally,
+    /// `batch-1`, `batch-2`, …) rather than having the plan rejected — while tasks with no usable
+    /// `prompt` are dropped here, since a worker cannot be given nothing to do. An empty `batches` list
+    /// yields no batches, which the handler reports as `denied`.
+    static func parsePlanCall(_ arguments: JSONValue?) -> OrchestraPlanCall {
+        let rawBatches = arguments?["batches"]?.arrayValue ?? []
+        var batches: [OrchestraPlanBatch] = []
+        for (index, raw) in rawBatches.enumerated() {
+            let tasks = (raw["tasks"]?.arrayValue ?? []).compactMap { element -> OrchestraPlanTask? in
+                guard let prompt = trimmedNonEmpty(element["prompt"]?.stringValue) else { return nil }
+                let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
+                return OrchestraPlanTask(task: label, prompt: prompt)
+            }
+            guard !tasks.isEmpty else { continue }
+            batches.append(
+                OrchestraPlanBatch(
+                    name: trimmedNonEmpty(raw["name"]?.stringValue) ?? "batch-\(index + 1)",
+                    purpose: trimmedNonEmpty(raw["purpose"]?.stringValue),
+                    tasks: tasks))
+        }
+        return OrchestraPlanCall(
+            plan: arguments?["plan"]?.stringValue ?? "", batches: batches)
     }
 
     private func toolResult(id: JSONValue, text: String) -> HTTPResponse {

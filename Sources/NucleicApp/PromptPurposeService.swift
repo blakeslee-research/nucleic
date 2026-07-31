@@ -7,11 +7,13 @@ import Observation
 ///
 /// Layering (the accuracy/cost contract):
 /// 1. `HeuristicPurposeClassifier` — a HIGH-confidence keyword verdict is final; no model.
-/// 2. `AppleIntelligenceProvider.classifyPromptPurpose` — AFM guided generation; accepted
+/// 2. `PurposeMLClassifier` — the bundled task-specific Core ML model; accepted when
+///    calibrated HIGH/MEDIUM, or LOW-but-agreeing with the heuristic guardrail.
+/// 3. `AppleIntelligenceProvider.classifyPromptPurpose` — AFM guided generation; accepted
 ///    when confident (or LOW-but-agreeing). Returns the heuristic verdict otherwise.
-/// 3. One-shot small-SKU escalation (`DelegatedIntelligenceProvider.agent()`, `claude -p`
+/// 4. One-shot small-SKU escalation (`DelegatedIntelligenceProvider.agent()`, `claude -p`
 ///    on haiku) — only when the AFM layer couldn't or wouldn't answer.
-/// 4. The heuristic's best guess (ultimately `PurposeVerdict.general`, whose routing row
+/// 5. The heuristic's best guess (ultimately `PurposeVerdict.general`, whose routing row
 ///    is deliberately mid-tier).
 ///
 /// Latency contract: classification is *debounced draft work* — the send path never blocks
@@ -28,7 +30,10 @@ final class PromptPurposeService {
     /// The primary (AFM-backed) provider. A value, not a factory: the provider itself reads
     /// `IntelligenceChoice.current` live, so a mid-session Settings change still applies.
     private let intelligence: any IntelligenceProviding
-    /// The escalation provider — nil disables Layer 3 (tests, or a Mac with no agent CLI;
+    /// The local task-specific Core ML layer. Nil disables it (primarily for tests); the
+    /// production actor also honors the defaults-backed kill switch and model pin.
+    private let modelClassifier: (any PurposeModelClassifying)?
+    /// The escalation provider — nil disables Layer 4 (tests, or a Mac with no agent CLI;
     /// the call itself also degrades to nil harmlessly if the CLI is missing).
     private let escalation: (any IntelligenceProviding)?
 
@@ -49,9 +54,11 @@ final class PromptPurposeService {
 
     init(
         intelligence: any IntelligenceProviding,
+        modelClassifier: (any PurposeModelClassifying)? = PurposeMLClassifier.shared,
         escalation: (any IntelligenceProviding)? = DelegatedIntelligenceProvider.agent()
     ) {
         self.intelligence = intelligence
+        self.modelClassifier = modelClassifier
         self.escalation = escalation
     }
 
@@ -71,9 +78,10 @@ final class PromptPurposeService {
         if inFlightHash == hash { return }  // already classifying this exact draft
         inFlight?.cancel()
         inFlightHash = hash
-        let task = Task { [intelligence, escalation] in
+        let task = Task { [intelligence, modelClassifier, escalation] in
             await Self.classifyLayered(
-                normalized, intelligence: intelligence, escalation: escalation)
+                normalized, modelClassifier: modelClassifier,
+                intelligence: intelligence, escalation: escalation)
         }
         inFlight = task
         let result = await task.value
@@ -102,15 +110,22 @@ final class PromptPurposeService {
 
     // MARK: - Internals
 
-    /// Layers 1–4 (Layer 0's HIGH fast path lives inside the providers so every provider
-    /// applies it identically).
-    private static func classifyLayered(
+    /// Layers 0–4. Kept internal so the app tests can pin the acceptance/fallback contract
+    /// without loading Core ML or waiting through the composer's debounce.
+    static func classifyLayered(
         _ text: String,
+        modelClassifier: (any PurposeModelClassifying)?,
         intelligence: any IntelligenceProviding,
         escalation: (any IntelligenceProviding)?
     ) async -> PurposeVerdict {
+        let heuristic = HeuristicPurposeClassifier.classify(text)
+        if heuristic.confidence == .high { return heuristic }
         guard text.count >= minModelLength else {
-            return HeuristicPurposeClassifier.classify(text)
+            return heuristic
+        }
+        if let local = await modelClassifier?.classify(prompt: text),
+           local.confidence >= .medium || local.purpose == heuristic.purpose {
+            return local
         }
         let primary = await intelligence.classifyPromptPurpose(prompt: text)
         // A model answer, or an unambiguous heuristic one, is final.

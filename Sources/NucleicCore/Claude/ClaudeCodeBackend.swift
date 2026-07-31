@@ -564,8 +564,18 @@ public actor ClaudeCodeBackend: AgentBackend {
         // observes the worker lifecycle/transcript like any other chat.
         if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
             await server.registerOrchestraSubagent(token: token) { call in
-                let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
+                let request = OrchestraSubagentRequest(
+                    task: call.task, prompt: call.prompt, batch: call.batch)
                 return await spawner(request)
+            }
+        }
+        // Plan delegation: `nucleic_delegate_plan` takes the supervisor's whole batched task list in one
+        // call and spawns a worker per task. The supervisor's primary dispatch path; the single-spawn
+        // tool above remains for one-off follow-up workers.
+        if run.orchestraActive, let planHandler = run.orchestraPlanHandler {
+            await server.registerOrchestraPlan(token: token) { call in
+                let request = OrchestraPlanRequest(plan: call.plan, batches: call.batches)
+                return await planHandler(request)
             }
         }
         // Managed-subagent bridge (non-Orchestra, Nucleic Control projects): the same
@@ -584,7 +594,21 @@ public actor ClaudeCodeBackend: AgentBackend {
         // `nucleic_reply_to_worker` (answer a worker's question). Present for an active supervisor
         // alongside the spawner.
         if run.orchestraActive, let supervise = run.orchestraSuperviseHandler {
-            await server.registerOrchestraSupervise(token: token) { await supervise() }
+            await server.registerOrchestraSupervise(token: token) { batch in await supervise(batch) }
+        }
+        // Ask-the-user bridge: `nucleic_ask_user`, the provider-neutral counterpart to Claude Code's
+        // built-in `AskUserQuestion`. Registered for every run EXCEPT a machine-spawned worker — a
+        // worker has no user to reach and must route questions to its supervisor
+        // (`nucleic_ask_supervisor`), whose handler's presence is this run's worker marker. Handled
+        // here rather than app-side because the whole exchange is an approval round-trip this actor
+        // already owns, which is what makes it work identically on Claude, Codex, and Grok.
+        if run.orchestraAskSupervisorHandler == nil {
+            await server.registerAskUser(token: token) { [weak self] call in
+                guard let self else {
+                    return .unavailable(message: "The session ended before the user could answer.")
+                }
+                return await self.handleAskUserCall(call)
+            }
         }
         if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
             await server.registerOrchestraReplyToWorker(token: token) { call in
@@ -1026,6 +1050,16 @@ public actor ClaudeCodeBackend: AgentBackend {
             // still routes through the permission path where we deny it toward `nucleic_subagent`.
             else if run.blockingSubagentSpawner != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
+            }
+            // Plan delegation — pre-allowed on the same terms as the spawner it dispatches through.
+            if run.orchestraActive, run.orchestraPlanHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraPlanToolName)
+            }
+            // `nucleic_ask_user` — pre-allowed so the call reaches our handler, which raises the
+            // question card itself. Gating it on the permission path would put an approval prompt in
+            // front of an approval prompt. Present for every non-worker run (see registerNucleicTools).
+            if run.orchestraAskSupervisorHandler == nil {
+                allowedTools.append(MCPApprovalServer.qualifiedAskUserToolName)
             }
             // Supervisor drive/reply tools — pre-allowed so they reach our handlers directly, like the
             // spawner (they suspend/mutate the worker channel, never the permission path).
@@ -1658,6 +1692,87 @@ public actor ClaudeCodeBackend: AgentBackend {
             + "session appear to restart itself. Keep the work in the foreground if this turn must "
             + "wait for it. If the work should outlive this turn, use `nucleic_monitor`; it is "
             + "Nucleic's lifecycle-aware cross-turn wake mechanism."
+    }
+
+    // MARK: - Ask-the-user bridge (nucleic_ask_user)
+
+    /// Put the agent's multiple-choice questions in front of the human and block until they answer —
+    /// Nucleic's provider-neutral `AskUserQuestion`.
+    ///
+    /// It deliberately raises an approval whose `toolName` is `AskUserQuestion`, because that is what
+    /// every one of Nucleic's question surfaces keys on: the Mac `AskUserQuestionBar` wizard, the iOS
+    /// card, the "Question(s) Asked" status, and the settled transcript card. So a Codex or Grok
+    /// orchestrator's question renders exactly like Claude's built-in one, with no new UI.
+    ///
+    /// Unlike a permission gate this can never be auto-answered: the handler goes straight to
+    /// `waitForDecision` without consulting the always-rule cache or auto-approve policy (which
+    /// `NucleicApprovalPolicy.requiresExplicitUserDecision` excludes `AskUserQuestion` from anyway), so
+    /// a question always reaches a person. The answers ride back in the decision's `updatedInput` — the
+    /// same channel the Claude CLI expects — and are read out of it here.
+    private func handleAskUserCall(_ call: MCPApprovalServer.AskUserCall) async -> AskUserResult {
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: nil,
+            toolName: AskUserQuestion.toolName,
+            input: call.input,
+            title: call.questions.first?.question ?? "The agent has a question",
+            // Answering a question changes nothing on its own; the risk of the *work* is gated where
+            // that work happens.
+            risk: .readOnly,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .deny(let reason):
+            return .declined(
+                message: reason ?? "The user dismissed the question; proceed on your best judgment.")
+        case .cancelRun:
+            interruptRequested = true
+            handle?.sendSignal(SIGINT)
+            return .declined(message: "The user cancelled the run.")
+        case .allow(let updatedInput):
+            guard let updatedInput else {
+                return .declined(
+                    message: "The user allowed the question without choosing an answer; proceed on "
+                        + "your best judgment.")
+            }
+            let answers = Self.askUserAnswers(from: updatedInput, questions: call.questions)
+            return answers.isEmpty
+                ? .declined(
+                    message: "The user answered without selecting an option; proceed on your best "
+                        + "judgment.")
+                : .answered(answers: answers)
+        case .allowAlways:
+            // No surface offers "always" for a question, but if one ever did there is nothing to read.
+            return .declined(
+                message: "No answer was recorded for the question; proceed on your best judgment.")
+        }
+    }
+
+    /// Read the user's picks out of an answered `AskUserQuestion` payload, in the order the questions
+    /// were asked. Mirrors `AskUserQuestion.updatedInput`: `answers` is keyed by the exact question
+    /// text, with a string for a single-select and an array for a `multiSelect`. Questions the user
+    /// left blank are omitted.
+    static func askUserAnswers(
+        from updatedInput: JSONValue, questions: [AskUserQuestion.Question]
+    ) -> [(question: String, labels: [String])] {
+        guard let answers = updatedInput["answers"] else { return [] }
+        return questions.compactMap { question in
+            guard let recorded = answers[question.question] else { return nil }
+            let labels: [String]
+            if let array = recorded.arrayValue {
+                labels = array.compactMap { $0.stringValue }.filter { !$0.isEmpty }
+            } else if let single = recorded.stringValue, !single.isEmpty {
+                labels = [single]
+            } else {
+                labels = []
+            }
+            return labels.isEmpty ? nil : (question: question.question, labels: labels)
+        }
     }
 
     // MARK: - Monitor bridge (nucleic_monitor)

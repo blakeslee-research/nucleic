@@ -319,14 +319,14 @@ struct QuotaIndicator: View {
 
 /// The home-dashboard form of the quota indicator: a card (matching the stat cards)
 /// with labeled progress bars for the 5-hour (clock) and weekly (calendar) windows and
-/// reset countdowns. `matchHeight` lets the home view size it to the activity chart so
+/// reset countdowns. `matchHeight` lets the home view size it to the neighboring stats grid so
 /// the two columns line up; it falls back to the `rate_limit_event` status, then a
-/// "checking…" placeholder, so it always shows something next to the chart.
+/// "checking…" placeholder, so it always shows something in the dashboard.
 struct QuotaCard: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
-    /// When > 0, the card stretches to at least this height (set to the activity
-    /// chart's measured height so the two columns are the same height).
+    /// When > 0, the card stretches to at least this height (set to the stats grid's
+    /// measured height so the two columns are the same height).
     var matchHeight: CGFloat = 0
     /// The card's heading. Defaults to "Usage" for the home dashboard; the Settings ▸ Usage
     /// pane passes the provider name ("Claude") so it reads alongside the Codex card.

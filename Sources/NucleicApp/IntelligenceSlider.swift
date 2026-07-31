@@ -6,16 +6,14 @@ private func intelligenceShimmerPeriod(fraction: Double) -> Double {
     3.0 - 2.1 * fraction
 }
 
-/// The two subagent constellations attached to the Deep and Max detents. Both select the
-/// existing Orchestra backend mode; the paired Intelligence level carries the relative budget.
+/// The subagent constellation just beyond Max. It selects the existing Orchestra backend mode
+/// while keeping the single-agent capability level at Max.
 enum IntelligenceOrchestraTier: Int, CaseIterable, Identifiable {
     case orchestra
-    case ultra
 
     var id: Int { rawValue }
-    var displayName: String { self == .orchestra ? "Band" : "Orchestra" }
-    var level: IntelligenceLevel { self == .orchestra ? .deep : .max }
-    var constellationFraction: Double { self == .orchestra ? 0 : 1 }
+    var displayName: String { "Orchestra" }
+    var level: IntelligenceLevel { .max }
 }
 
 private enum IntelligenceSliderLane {
@@ -23,10 +21,59 @@ private enum IntelligenceSliderLane {
     case orchestra
 }
 
-/// The composer's Intelligence control: a five-stop slider whose fill briefly "energizes"
+private enum IntelligenceOrchestraDirection: Int, CaseIterable, Identifiable {
+    case top
+    case upperOuter
+    case upperInner
+    case right
+    case lowerInner
+    case lowerOuter
+    case bottom
+
+    var id: Int { rawValue }
+
+    var degrees: Double {
+        [-90, -60, -30, 0, 30, 60, 90][rawValue]
+    }
+
+    var radians: Double { degrees * .pi / 180 }
+
+    var unitOffset: CGSize {
+        CGSize(
+            width: CGFloat(cos(radians)),
+            height: CGFloat(sin(radians)))
+    }
+}
+
+/// A right-facing half-orbit ties the satellites into one multi-agent system without turning
+/// the constellation into another button or stop on the rail.
+private struct IntelligenceOrchestraArc: Shape {
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) / 2
+        var path = Path()
+
+        for step in 0...24 {
+            let radians = -.pi / 2 + .pi * CGFloat(step) / 24
+            let point = CGPoint(
+                x: center.x + cos(radians) * radius,
+                y: center.y + sin(radians) * radius)
+            if step == 0 {
+                path.move(to: point)
+            } else {
+                path.addLine(to: point)
+            }
+        }
+        return path
+    }
+}
+
+/// The composer's Intelligence control: five single-agent stops plus a compact Orchestra node.
+/// Its fill briefly "energizes"
 /// while its level changes — the fill behind the nub carries a traveling shimmer that speeds
 /// up, and a glow that brightens, with each stop, cresting into the signature orchestra gold
-/// at Max. Once the control settles, only the level's base fill remains.
+/// at Max. New-chat composers keep that motion alive; the quieter in-session composer returns
+/// to the level's base fill after three complete sweeps.
 /// Replaces the Model + Effort menus when Intelligence routing is on.
 ///
 /// Design lineage (deliberate, so it feels native to the app):
@@ -44,11 +91,17 @@ struct IntelligenceSlider: View {
     @Binding var level: IntelligenceLevel
     @Binding var orchestraTier: IntelligenceOrchestraTier?
     var enabled: Bool = true
-    /// The constellations remain visible only where subagent routing can actually run.
+    /// The constellation remains visible only where subagent routing can actually run.
     var orchestraAvailable: Bool = false
     /// Off until the mounting composer has settled its first layout
     /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
     var animationsSettled: Bool = true
+    /// The quieter in-session composer freezes the shimmer after three post-release sweeps.
+    /// New-chat composers leave this off so an awakened shimmer keeps traveling.
+    var stopsShimmerAfterRelease: Bool = false
+    /// During a gesture, reports the same provisional Orchestra state used by the label.
+    /// `nil` means the gesture ended and the committed binding is authoritative again.
+    var onOrchestraPreviewChanged: ((Bool?) -> Void)? = nil
 
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -56,15 +109,21 @@ struct IntelligenceSlider: View {
     /// detents. The binding only commits on release.
     @State private var dragFraction: Double?
     @State private var dragLane: IntelligenceSliderLane?
+    @State private var dragHasMoved = false
+    /// A pull that begins on Orchestra mirrors the elastic curve so the stretched knob
+    /// contracts back toward Max instead of materializing there halfway through the gesture.
+    @State private var dragStartedFromOrchestra = false
     /// The nub is an interaction affordance rather than persistent decoration. The fill,
     /// detents, and label retain the level while it is hidden.
     @State private var hoveringTrack = false
-    @State private var hoverLocation: CGPoint?
-    /// A swipe wakes the shimmer; after release it completes three clean sweeps before
-    /// freezing on the landed level’s base fill.
+    /// A swipe wakes the shimmer. The mounting composer decides whether it keeps traveling
+    /// or freezes after three clean post-release sweeps.
     @State private var energyAnimating = false
     @State private var energyStopGeneration = 0
     @State private var energyStopFraction = IntelligenceLevel.fallback.fraction
+    /// The stretch rumble is spaced by actual elastic progress, not pointer-update cadence,
+    /// so holding still is silent and fast hardware cannot turn it into a buzz.
+    @State private var orchestraRumbleAnchor: Double?
     /// One-runloop-deferred animation gate (the `OrchestraGlow` idiom): without it, the
     /// shimmer's first phase and any level animation can sweep up the control's initial
     /// layout and visibly slide it into place on window restore.
@@ -73,26 +132,36 @@ struct IntelligenceSlider: View {
 
     private let trackHeight: CGFloat = 8
     private let nubSize: CGFloat = 20
+    /// Elastic easing keeps the short Max → Orchestra half-step from feeling like an ordinary
+    /// sixth intelligence detent.
+    private let orchestraResistanceExponent = 2.0
+    /// Keeps the right-hand satellite inside the slider's footprint when the constellation blooms.
+    private let orchestraTrailingInset: CGFloat = 4
+    /// Orchestra activates only near its dot, protecting Max despite the intentionally compact gap.
+    private let orchestraActivationProgress = 0.90
+    private let orchestraRumbleSpacing = 0.16
+    private let clickSlop: CGFloat = 3
     /// The nub center's travel inset from the track ends (half the nub, so it never
     /// overhangs the capsule).
     private var inset: CGFloat { nubSize / 2 }
     /// Fixed footprint in the composer row (label + track); geometry inside adapts.
     static let preferredWidth: CGFloat = 240
     private static let labelWidth: CGFloat = 64
-    private var controlHeight: CGFloat { orchestraAvailable ? 44 : 28 }
+    private let controlHeight: CGFloat = 28
 
     /// Preview the active lane immediately during a drag; bindings still commit on release.
     private var displayedOrchestraTier: IntelligenceOrchestraTier? {
         if dragLane == .standard { return nil }
-        if dragLane == .orchestra, let dragFraction {
-            return dragFraction < 0.5 ? .orchestra : .ultra
+        if dragLane == .orchestra {
+            return (dragFraction ?? 0) >= orchestraActivationProgress
+                ? .orchestra : nil
         }
         return orchestraTier
     }
 
     private var displayedLevel: IntelligenceLevel {
         guard dragLane != .orchestra else {
-            return displayedOrchestraTier?.level ?? .deep
+            return displayedOrchestraTier?.level ?? .max
         }
         return dragFraction.map(IntelligenceSliderMath.nearestLevel(fraction:)) ?? level
     }
@@ -113,7 +182,6 @@ struct IntelligenceSlider: View {
                 .foregroundStyle(isBright ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
                 .monospacedDigit()
                 .frame(width: Self.labelWidth, alignment: .leading)
-                .offset(y: orchestraAvailable ? 5 : 0)
             track
         }
         .frame(width: Self.preferredWidth, height: controlHeight)
@@ -128,8 +196,6 @@ struct IntelligenceSlider: View {
             switch direction {
             case .left: step(-1)
             case .right: step(+1)
-            case .up: moveToOrchestraLane()
-            case .down: moveToStandardLane()
             default: break
             }
         }
@@ -153,10 +219,15 @@ struct IntelligenceSlider: View {
         .accessibilityValue(Text(displayedName))
         .help(
             "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
-                + "or lift into the satellites above Deep or Max for Band and Orchestra.")
+                + "then pull across the short gap to the Orchestra constellation.")
         .onAppear { DispatchQueue.main.async { settled = true } }
+        .onDisappear { onOrchestraPreviewChanged?(nil) }
         .task(id: energyStopGeneration) {
-            guard energyStopGeneration > 0, dragLane == nil, energyAnimating else { return }
+            guard stopsShimmerAfterRelease,
+                  energyStopGeneration > 0,
+                  dragLane == nil,
+                  energyAnimating
+            else { return }
             let duration = intelligenceShimmerPeriod(fraction: energyStopFraction) * 3
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled, dragLane == nil else { return }
@@ -167,44 +238,68 @@ struct IntelligenceSlider: View {
     private var track: some View {
         GeometryReader { geo in
             let width = geo.size.width
-            let trackY = constellationTrackY(height: geo.size.height)
+            let trackY = geo.size.height / 2
+            let maxX = maxNodeX(width: width)
+            let orchestraX = orchestraNodeX(width: width)
+            let orchestraGap = orchestraAvailable ? max(orchestraX - maxX, 0) : 0
             let railLeading = inset - trackHeight / 2
-            let railWidth = width - inset * 2 + trackHeight
+            let mainRailWidth = maxX + trackHeight / 2 - railLeading
+            let orchestraGuideWidth = orchestraX + trackHeight / 2 - railLeading
             let activeTier = displayedOrchestraTier
-            let constellationFraction = dragLane == .orchestra
-                ? (dragFraction ?? activeTier?.constellationFraction ?? 0)
-                : (activeTier?.constellationFraction ?? 0)
-            let standardFraction = activeTier == nil
-                ? (dragFraction ?? level.fraction)
-                : IntelligenceLevel.deep.fraction
-                    + (IntelligenceLevel.max.fraction - IntelligenceLevel.deep.fraction)
-                        * constellationFraction
-            let nubX = inset + (width - inset * 2) * standardFraction
-            let fillWidth = nubX + trackHeight / 2 - railLeading
+            let standardFraction = dragLane == .orchestra || activeTier != nil
+                ? IntelligenceLevel.max.fraction
+                : (dragFraction ?? level.fraction)
+            let standardNubX = inset + (maxX - inset) * standardFraction
+            let orchestraApproach: CGFloat = dragLane == .orchestra
+                ? CGFloat(min((dragFraction ?? 0) / orchestraActivationProgress, 1))
+                : 0
+            let nubStretch = orchestraGap
+                * orchestraApproach * orchestraApproach
+            let nubX = standardNubX + nubStretch / 2
+            let orchestraFillProgress: CGFloat = activeTier != nil
+                ? 1 : orchestraApproach * orchestraApproach
+            let fillEndX = standardNubX + orchestraGap * orchestraFillProgress
+            let fillWidth = fillEndX + trackHeight / 2 - railLeading
+            let deepGlowProgress = max(0, (standardFraction - 0.5) * 2)
+            // Lift Deep a little without increasing Max's peak: the small ease-out gives
+            // the middle of this ramp more presence while still converging to 1 at Max.
+            let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
             let animating = settled && animationsSettled && isInteractive && energyAnimating
-            let nubVisible = dragLane != nil || (orchestraTier == nil && hoveringTrack)
-            let hoveredTier = hoverLocation.flatMap {
-                constellationTier(
-                    near: $0, width: width, trackY: trackY,
-                    requiresLift: false)
-            }
+            let reversingFromOrchestra = dragStartedFromOrchestra && dragLane == .orchestra
+            let nubVisible = (dragLane != nil || hoveringTrack)
+                && (activeTier == nil || reversingFromOrchestra)
 
             ZStack(alignment: .topLeading) {
-                // One uninterrupted capability rail. Its cap centers coincide with the first
-                // and last nub centers, so Max remains both fully filled and correctly centered.
+                // A faint capsule underneath hints that the control continues past Max.
+                // The ordinary rail is layered above it and keeps its own rounded Max cap,
+                // so Orchestra reads as an extension rather than a sixth point on the rail.
+                if orchestraAvailable {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.15))
+                        .frame(width: orchestraGuideWidth, height: trackHeight)
+                        .position(
+                            x: railLeading + orchestraGuideWidth / 2,
+                            y: trackY)
+                }
+
                 Capsule()
                     .fill(Color.secondary.opacity(0.18))
-                    .frame(width: railWidth, height: trackHeight)
-                    .position(x: railLeading + railWidth / 2, y: trackY)
+                    .frame(width: mainRailWidth, height: trackHeight)
+                    .position(x: railLeading + mainRailWidth / 2, y: trackY)
 
                 ForEach(IntelligenceLevel.allCases) { stop in
+                    let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
                     Circle()
                         .fill(Color.secondary.opacity(
                             stop.fraction <= standardFraction ? 0 : 0.4))
-                        .frame(width: 2, height: 2)
+                        .frame(width: dotSize, height: dotSize)
                         .position(
-                            x: inset + (width - inset * 2) * stop.fraction,
+                            x: inset + (maxX - inset) * stop.fraction,
                             y: trackY)
+                        .animation(
+                            dragLane == nil && settled
+                                ? PanelMotion.indicator(reduceMotion) : nil,
+                            value: standardFraction)
                 }
 
                 IntelligenceEnergyFill(
@@ -220,19 +315,32 @@ struct IntelligenceSlider: View {
                         radius: 6 * standardFraction)
                     .shadow(
                         color: AppTheme.orchestra.opacity(
-                            max(0, standardFraction - 0.75) * 4 * 0.35),
+                            deepGlowStrength * 0.35),
                         radius: 14 * standardFraction)
+                    .animation(
+                        dragLane == nil && settled
+                            ? PanelMotion.indicator(reduceMotion) : nil,
+                        value: fillWidth)
                     .allowsHitTesting(false)
 
-                // The transient nub stays on the capability rail even while the pointer lifts
-                // into subagent mode: Band is still Deep, and Orchestra is still Max.
-                Circle()
+                Capsule()
                     .fill(nubColor(fraction: standardFraction))
-                    .overlay(Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1))
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.85), lineWidth: 1))
                     .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
-                    .frame(width: nubSize, height: nubSize)
+                    .frame(width: nubSize + nubStretch, height: nubSize)
+                    // Between Max and Orchestra the left cap remains rooted at Max while the
+                    // right cap stretches toward the separate node across the empty half-step.
                     .position(x: nubX, y: trackY)
                     .opacity(nubVisible ? 1 : 0)
+                    .animation(
+                        dragLane == nil && settled
+                            ? PanelMotion.indicator(reduceMotion) : nil,
+                        value: nubX)
+                    .animation(
+                        dragLane == nil && settled
+                            ? PanelMotion.indicator(reduceMotion) : nil,
+                        value: nubStretch)
+                    .animation(PanelMotion.hover(reduceMotion), value: nubVisible)
                     .animation(PanelMotion.hover(reduceMotion), value: hoveringTrack)
                     .animation(PanelMotion.hover(reduceMotion), value: orchestraTier)
                     .animation(
@@ -245,57 +353,60 @@ struct IntelligenceSlider: View {
                         value: orchestraTier)
 
                 if orchestraAvailable {
-                    ForEach(IntelligenceOrchestraTier.allCases) { tier in
+                    ForEach(IntelligenceOrchestraTier.allCases, id: \.id) { tier in
                         let selected = activeTier == tier
-                        let hovered = hoveredTier == tier
-                        let expanded = selected || hovered
-                        let orbitRadius: CGFloat = expanded ? 11 : 7
-                        let satelliteSize: CGFloat = selected ? 4 : (hovered ? 3.5 : 2.5)
-                        let nodeX = inset
-                            + (width - inset * 2) * tier.level.fraction
+                        let orbitRadius: CGFloat = selected ? 11 : 7
+                        let satelliteSize: CGFloat = selected ? 3.5 : 2.25
 
                         ZStack {
-                            Circle()
+                            IntelligenceOrchestraArc()
                                 .stroke(
                                     selected
                                         ? AppTheme.orchestra.opacity(0.34)
-                                        : Color.secondary.opacity(hovered ? 0.20 : 0),
-                                    lineWidth: 1)
+                                        : Color.secondary.opacity(0.10),
+                                    style: StrokeStyle(
+                                        lineWidth: selected ? 1 : 0.75,
+                                        lineCap: .round))
                                 .frame(
                                     width: orbitRadius * 2,
                                     height: orbitRadius * 2)
 
-                            ForEach(0..<3, id: \.self) { index in
+                            ForEach(
+                                IntelligenceOrchestraDirection.allCases,
+                                id: \.rawValue
+                            ) { direction in
                                 Circle()
                                     .fill(selected
                                         ? AnyShapeStyle(AppTheme.orchestra)
-                                        : AnyShapeStyle(Color.secondary.opacity(
-                                            hovered ? 0.72 : 0.30)))
+                                        : AnyShapeStyle(Color.secondary.opacity(0.30)))
                                     .frame(
                                         width: satelliteSize,
                                         height: satelliteSize)
-                                    .offset(satelliteOffset(
-                                        index: index, radius: orbitRadius))
+                                    .offset(CGSize(
+                                        width: direction.unitOffset.width * orbitRadius,
+                                        height: direction.unitOffset.height * orbitRadius))
                             }
 
-                            if selected {
-                                Circle()
-                                    .fill(AppTheme.orchestra)
-                                    .overlay(Circle().strokeBorder(
-                                        .white.opacity(0.75), lineWidth: 0.5))
-                                    .frame(width: 5, height: 5)
-                            }
+                            // Unlike the satellites, this center dot is a persistent detent:
+                            // it makes Orchestra legible as a destination before selection.
+                            Circle()
+                                .fill(selected
+                                    ? AnyShapeStyle(AppTheme.orchestra)
+                                    : AnyShapeStyle(Color.secondary.opacity(0.52)))
+                                .overlay(Circle().strokeBorder(
+                                    .white.opacity(selected ? 0.75 : 0.18),
+                                    lineWidth: 0.5))
+                                .frame(
+                                    width: selected ? 5.5 : 2,
+                                    height: selected ? 5.5 : 2)
                         }
                         .frame(width: 28, height: 28)
-                        .position(x: nodeX, y: trackY)
+                        .position(x: orchestraX, y: trackY)
                         .shadow(
                             color: selected
                                 ? AppTheme.orchestra.opacity(0.34)
                                 : .clear,
                             radius: selected ? 7 : 0)
-                        .animation(
-                            PanelMotion.hover(reduceMotion),
-                            value: hovered)
                         .animation(
                             PanelMotion.indicator(reduceMotion),
                             value: selected)
@@ -309,52 +420,25 @@ struct IntelligenceSlider: View {
                 isEnabled: isInteractive)
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let location):
+                case .active:
                     hoveringTrack = true
-                    hoverLocation = location
                 case .ended:
                     hoveringTrack = false
-                    hoverLocation = nil
                 }
             }
         }
     }
 
-    private func constellationTrackY(height: CGFloat) -> CGFloat {
-        orchestraAvailable ? height / 2 + 5 : height / 2
+    private func maxNodeX(width: CGFloat) -> CGFloat {
+        guard orchestraAvailable else { return width - inset }
+        let orchestraX = orchestraNodeX(width: width)
+        // With four ordinary intervals, putting Orchestra half an interval beyond Max means
+        // Max occupies 8/9 of the usable Quick → Orchestra span.
+        return inset + (orchestraX - inset) * 8 / 9
     }
 
-    private func constellationTier(
-        near point: CGPoint,
-        width: CGFloat,
-        trackY: CGFloat,
-        requiresLift: Bool
-    ) -> IntelligenceOrchestraTier? {
-        guard orchestraAvailable else { return nil }
-        let deepX = inset + (width - inset * 2) * IntelligenceLevel.deep.fraction
-        let maxX = width - inset
-
-        if requiresLift {
-            guard point.y <= trackY - 5,
-                  point.x >= deepX - nubSize / 2
-            else { return nil }
-        } else {
-            guard point.y >= trackY - 22,
-                  point.y <= trackY + 12,
-                  point.x >= deepX - 18
-            else { return nil }
-        }
-
-        return abs(point.x - deepX) <= abs(point.x - maxX)
-            ? .orchestra : .ultra
-    }
-
-    private func satelliteOffset(index: Int, radius: CGFloat) -> CGSize {
-        let degrees = [-150.0, -90.0, -30.0][index]
-        let radians = degrees * .pi / 180
-        return CGSize(
-            width: CGFloat(cos(radians)) * radius,
-            height: CGFloat(sin(radians)) * radius)
+    private func orchestraNodeX(width: CGFloat) -> CGFloat {
+        width - inset - orchestraTrailingInset
     }
 
     /// Click-to-jump and drag in one gesture: minimumDistance 0 means a plain click lands
@@ -363,107 +447,163 @@ struct IntelligenceSlider: View {
     private func dragGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                if dragLane == nil {
+                let distanceSquared = value.translation.width * value.translation.width
+                    + value.translation.height * value.translation.height
+                guard dragHasMoved || distanceSquared >= clickSlop * clickSlop else {
+                    return
+                }
+                if !dragHasMoved {
+                    dragHasMoved = true
+                    dragStartedFromOrchestra = orchestraTier != nil
                     energyStopGeneration += 1
                     energyAnimating = true
                 }
                 let previousName = displayedName
+                let previousOrchestra = displayedOrchestraTier != nil
                 let selection = dragSelection(
-                    at: value.location, width: width, height: height)
+                    at: value.location,
+                    width: width,
+                    height: height,
+                    isClick: false,
+                    reversesOrchestraStretch: dragStartedFromOrchestra)
                 dragLane = selection.lane
                 dragFraction = selection.fraction
+                updateOrchestraRumble(for: selection)
 
                 let nextName: String
+                let nextOrchestra: Bool
                 if selection.lane == .orchestra {
-                    nextName = selection.fraction < 0.5
+                    nextOrchestra = selection.fraction >= orchestraActivationProgress
+                    nextName = nextOrchestra
                         ? IntelligenceOrchestraTier.orchestra.displayName
-                        : IntelligenceOrchestraTier.ultra.displayName
+                        : IntelligenceLevel.max.displayName
                 } else {
+                    nextOrchestra = false
                     nextName = IntelligenceSliderMath.nearestLevel(
                         fraction: selection.fraction).displayName
+                }
+                if nextOrchestra != previousOrchestra {
+                    onOrchestraPreviewChanged?(nextOrchestra)
                 }
                 if nextName != previousName { performLevelHaptic() }
             }
             .onEnded { value in
+                let clicked = !dragHasMoved
+                if clicked {
+                    energyAnimating = true
+                }
                 let selection = dragSelection(
-                    at: value.location, width: width, height: height)
-                if selection.lane == .orchestra {
-                    let tier: IntelligenceOrchestraTier = selection.fraction < 0.5
-                        ? .orchestra : .ultra
-                    level = tier.level
+                    at: value.location,
+                    width: width,
+                    height: height,
+                    isClick: clicked,
+                    reversesOrchestraStretch: !clicked && dragStartedFromOrchestra)
+                if clicked {
+                    let nextName = selection.lane == .orchestra
+                        && selection.fraction >= orchestraActivationProgress
+                        ? IntelligenceOrchestraTier.orchestra.displayName
+                        : (selection.lane == .orchestra
+                            ? IntelligenceLevel.max.displayName
+                            : IntelligenceSliderMath.nearestLevel(
+                                fraction: selection.fraction).displayName)
+                    if nextName != displayedName { performLevelHaptic() }
+                }
+                if selection.lane == .orchestra,
+                   selection.fraction >= orchestraActivationProgress
+                {
+                    let tier = IntelligenceOrchestraTier.orchestra
                     orchestraTier = tier
                     energyStopFraction = tier.level.fraction
                 } else {
-                    let landed = IntelligenceSliderMath.nearestLevel(
-                        fraction: selection.fraction)
+                    let landed = selection.lane == .orchestra
+                        ? IntelligenceLevel.max
+                        : IntelligenceSliderMath.nearestLevel(fraction: selection.fraction)
                     orchestraTier = nil
                     level = landed
                     energyStopFraction = landed.fraction
                 }
                 dragFraction = nil
                 dragLane = nil
+                dragHasMoved = false
+                dragStartedFromOrchestra = false
+                orchestraRumbleAnchor = nil
+                onOrchestraPreviewChanged?(nil)
                 energyStopGeneration += 1
             }
     }
 
     private func dragSelection(
-        at point: CGPoint, width: CGFloat, height: CGFloat
-    ) -> (lane: IntelligenceSliderLane, fraction: Double) {
-        let trackY = constellationTrackY(height: height)
-        let deepX = inset + (width - inset * 2) * IntelligenceLevel.deep.fraction
-        let maxX = width - inset
+        at point: CGPoint,
+        width: CGFloat,
+        height: CGFloat,
+        isClick: Bool,
+        reversesOrchestraStretch: Bool
+    ) -> (
+        lane: IntelligenceSliderLane,
+        fraction: Double
+    ) {
+        let maxX = maxNodeX(width: width)
 
-        if constellationTier(
-            near: point, width: width, trackY: trackY, requiresLift: true
-        ) != nil
+        if orchestraAvailable,
+           let orchestra = orchestraDragSelection(
+               at: point,
+               maxX: maxX,
+               orchestraX: orchestraNodeX(width: width),
+               trackY: height / 2,
+               isClick: isClick,
+               reversesStretch: reversesOrchestraStretch)
         {
-            let usable = max(maxX - deepX, 1)
-            let raw = min(max((point.x - deepX) / usable, 0), 1)
-            return (.orchestra, magnetizedConstellationFraction(Double(raw)))
+            return (.orchestra, orchestra)
         }
 
         let raw = IntelligenceSliderMath.fraction(
-            atX: point.x, trackWidth: width, inset: inset)
+            atX: point.x, trackWidth: maxX + inset, inset: inset)
         return (.standard, IntelligenceSliderMath.magnetized(fraction: raw))
     }
 
-    /// The two constellations use the same smooth attraction curve as the main rail, with a
-    /// slightly lighter pull so a short trackpad swipe does not feel grabbed by an endpoint.
-    private func magnetizedConstellationFraction(_ fraction: Double) -> Double {
-        let clamped = min(max(fraction, 0), 1)
-        let nearest = clamped.rounded()
-        let proximity = 1 - abs(clamped - nearest) * 2
-        let eased = proximity * proximity * (3 - 2 * proximity)
-        return clamped + (nearest - clamped) * 0.24 * eased
+    private func orchestraDragSelection(
+        at point: CGPoint,
+        maxX: CGFloat,
+        orchestraX: CGFloat,
+        trackY: CGFloat,
+        isClick: Bool,
+        reversesStretch: Bool
+    ) -> Double? {
+        let dx = point.x - maxX
+        let dy = point.y - trackY
+        let gap = orchestraX - maxX
+        let dotDX = point.x - orchestraX
+        if isClick, dotDX * dotDX + dy * dy <= 64 {
+            return 1
+        }
+        guard gap > 0,
+              dx > 0,
+              abs(dy) <= max(controlHeight / 2, gap)
+        else { return nil }
+
+        let raw = min(max(dx / gap, 0), 1)
+        if reversesStretch {
+            // Mirror the spring when leaving Orchestra: it starts fully extended at the dot
+            // and gives way toward Max, rather than reusing the forward lag in reverse.
+            return 1 - pow(1 - Double(raw), orchestraResistanceExponent)
+        }
+        // Forward ease-in deliberately yields less than the pointer, making the short
+        // half-step feel elastic rather than like an ordinary sixth detent.
+        return pow(Double(raw), orchestraResistanceExponent)
     }
 
     private func step(_ delta: Int) {
-        if let tier = orchestraTier {
-            if delta < 0 {
-                if tier == .ultra {
-                    setOrchestraTier(.orchestra)
-                } else {
-                    setLevel(.deep)
-                }
-            } else if tier == .orchestra {
-                setOrchestraTier(.ultra)
+        if orchestraTier != nil {
+            if delta < 0 { setLevel(.max) }
+            return
+        }
+        guard let next = IntelligenceLevel(rawValue: level.rawValue + delta) else {
+            if delta > 0, orchestraAvailable, level == .max {
+                setOrchestraTier(.orchestra)
             }
             return
         }
-        guard let next = IntelligenceLevel(rawValue: level.rawValue + delta) else { return }
         setLevel(next)
-    }
-
-    private func moveToStandardLane() {
-        guard let tier = orchestraTier else { return }
-        setLevel(tier.level)
-    }
-
-    private func moveToOrchestraLane() {
-        guard orchestraAvailable,
-              level.rawValue >= IntelligenceLevel.deep.rawValue
-        else { return }
-        setOrchestraTier(level == .max ? .ultra : .orchestra)
     }
 
     private func setLevel(_ next: IntelligenceLevel) {
@@ -475,16 +615,44 @@ struct IntelligenceSlider: View {
 
     private func setOrchestraTier(_ next: IntelligenceOrchestraTier) {
         guard orchestraTier != next else { return }
-        level = next.level
         orchestraTier = next
         performLevelHaptic()
     }
 
-    /// A discrete level change is the native haptic vocabulary for a slider detent. AppKit
-    /// routes this through the system feedback performer, so unsupported hardware remains
-    /// silent and the user's system haptics preference is respected.
+    /// A light pulse at even intervals along the resisted Max → Orchestra stretch. The
+    /// stronger level haptic still owns the actual Orchestra detent at the end.
+    private func updateOrchestraRumble(
+        for selection: (
+            lane: IntelligenceSliderLane,
+            fraction: Double
+        )
+    ) {
+        guard selection.lane == .orchestra,
+              selection.fraction > 0,
+              selection.fraction < orchestraActivationProgress
+        else {
+            orchestraRumbleAnchor = nil
+            return
+        }
+
+        let progress = selection.fraction / orchestraActivationProgress
+        if let anchor = orchestraRumbleAnchor,
+           abs(progress - anchor) < orchestraRumbleSpacing
+        {
+            return
+        }
+        orchestraRumbleAnchor = progress
+        performStretchHaptic()
+    }
+
+    /// Use AppKit's firmer generic pulse so the compact control has a more legible detent.
+    /// Unsupported hardware remains silent and the user's system haptics preference is respected.
     private func performLevelHaptic() {
-        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    private func performStretchHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
     /// Accent → orchestra gold crest for the nub (a stacked-opacity blend, so it holds up
@@ -527,6 +695,23 @@ private struct IntelligenceEnergyFill: View {
                     with: .linearGradient(
                         base, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)))
 
+                // Preserve the accent as the low-intelligence base, then gently borrow the
+                // destination gold as the level rises. Concentrating this wash at the leading
+                // edge removes the green-to-yellow clash at Max without flattening the gradient.
+                let leadingWarmth = 0.18 * pow(fraction, 2.2)
+                if leadingWarmth > 0 {
+                    let warmth = Gradient(stops: [
+                        .init(color: gold.opacity(leadingWarmth), location: 0),
+                        .init(color: gold.opacity(leadingWarmth * 0.45), location: 0.42),
+                        .init(color: gold.opacity(0), location: 0.78),
+                    ])
+                    graphics.fill(
+                        Path(rect),
+                        with: .linearGradient(
+                            warmth, startPoint: .zero,
+                            endPoint: CGPoint(x: size.width, y: 0)))
+                }
+
                 if animating {
                     // Sweep from fully off the left edge to fully off the right, so the band
                     // enters and exits cleanly instead of popping.
@@ -561,7 +746,8 @@ private struct IntelligenceEnergyFill: View {
             phaseAnchorDate = Date()
         }
         .onChange(of: restartToken) { _, _ in
-            // Release starts a fresh three-sweep run; a new drag also cancels and restarts it.
+            // Release starts a clean sweep run; a new drag also cancels and restarts it.
+            // The mounting slider decides whether that run is finite or continuous.
             phaseAnchor = 0
             phaseAnchorDate = Date()
         }

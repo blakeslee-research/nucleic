@@ -2,7 +2,7 @@
 
 The prompt below is fed verbatim to a frontier-model agent to produce training/eval data
 per docs/PURPOSE_CLASSIFIER.md §4.1. Record the generating model, date, and batch topics
-in the generation manifest alongside the output. The 82 shipped fixtures
+in the generation manifest alongside the output. The 92 shipped fixtures
 (Tests/NucleicCoreTests/Fixtures/purpose-prompts.json) are eval-only and must NOT be
 pasted into the generator's context (contamination).
 

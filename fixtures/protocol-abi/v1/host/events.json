@@ -1,0 +1,1 @@
+{"events":[{"at":1234.5,"backend":"claudeCode","kind":{"isPartial":false,"messageID":"message-1","text":"hello","type":"assistantText"},"nativeType":"assistant","seq":7,"sessionID":"session-1"}],"sessionID":"session-1","t":"events"}

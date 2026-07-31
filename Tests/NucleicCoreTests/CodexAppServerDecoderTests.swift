@@ -215,12 +215,15 @@ import Testing
         let out = decoder.decode(
             method: "account/rateLimits/updated",
             params: ["rateLimits": [
-                "secondary": ["usedPercent": 12, "windowMinutes": 10080, "resetsInSeconds": 3600]]])
+                "primary": [
+                    "usedPercent": 12, "windowDurationMins": 10080,
+                    "resetsAt": 1_900_000_000],
+                "secondary": nil]])
         #expect(tags(out) == ["codexUsage"])
         guard case .codexUsage(let usage) = out.first?.kind else { Issue.record("not codexUsage"); return }
         #expect(usage.weekly?.utilization == 12)
         #expect(usage.weekly?.windowMinutes == 10080)
-        #expect(usage.weekly?.resetsAt != nil)  // computed from resetsInSeconds
+        #expect(usage.weekly?.resetsAt == Date(timeIntervalSince1970: 1_900_000_000))
         #expect(usage.peakUtilization == 12)
     }
 

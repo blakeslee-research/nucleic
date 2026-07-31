@@ -1,0 +1,5 @@
+.artifacts/
+.venv/
+outputs/
+__pycache__/
+tests/__pycache__/

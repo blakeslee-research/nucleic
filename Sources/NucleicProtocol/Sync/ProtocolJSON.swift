@@ -175,7 +175,10 @@ extension ProtocolJSON {
         case .transferCommitted: "transferCommitted"
         case .transferChunkAck: "transferChunkAck"
         case .transcriptChunk: "transcriptChunk"
-        case .transcriptFetchComplete: "transcriptFetchComplete"
+        // The enum case has the longer Swift name, but the frozen wire discriminator is the
+        // original `transcriptComplete`. Keep this helper aligned with MessageEnvelope's codec:
+        // the protocol-ABI corpus keys fixtures by the actual discriminator C# receives.
+        case .transcriptFetchComplete: "transcriptComplete"
         case .transcriptUnavailable: "transcriptUnavailable"
         case .carbonHeads: "carbonHeads"
         case .carbonHeadAdvanced: "carbonHeadAdvanced"

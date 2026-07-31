@@ -774,7 +774,20 @@ public final class AppStore: ConflictArbiter {
     public var defaultModel: String?
     public var defaultEffort: String?
     public var defaultSupervisorModel: String?
+    /// The effort an Orchestra supervisor runs at — the "(Deep)" / "(Max)" half of the supervisor
+    /// choice in Settings. Stored on the session as a qualified sentinel
+    /// (`OrchestrationMode.qualifiedEffortSentinel`) so the mode stays Orchestra while the
+    /// underlying API effort varies. `nil` keeps the historical fixed `xhigh`.
+    public var defaultSupervisorEffort: String?
+    /// The worker model for Orchestra fan-out — a SKU, or
+    /// `OrchestrationMode.intelligentWorkerModel` for **Intelligent**, which classifies each
+    /// worker's task and routes it (see `orchestraWorkerSelection`).
     public var defaultOrchestraWorkerModel: String?
+    /// The Intelligence level routed workers are resolved at (set by the app from Settings). Level
+    /// is the ambition/budget knob the classifier's purpose is combined with — Orchestra's own
+    /// thoroughness lives in the supervisor and the fan-out, so workers route at the user's
+    /// ordinary default rather than being forced to the top of the ladder.
+    public var defaultIntelligenceLevel: IntelligenceLevel = .fallback
     /// Cap on how many Orchestra workers one supervisor may run concurrently (set by the app from
     /// Settings). `<= 0` means unlimited. Enforced by `spawnOrchestraSubagent`, which parks a
     /// worker's `nucleic_subagent` call until a slot frees, so an over-eager fan-out queues rather
@@ -804,12 +817,17 @@ public final class AppStore: ConflictArbiter {
     /// archive anything on its own; the app sets the real threshold at launch.
     public var autoArchiveIdleInterval: TimeInterval?
 
+    /// Default grace period between archiving a chat and reclaiming its worktree checkout.
+    /// This lives in Core so headless hosts get the same cleanup behavior as the macOS app.
+    public static let defaultArchivedWorktreeCleanupInterval: TimeInterval = 24 * 60 * 60
+
     /// How long a chat may stay archived before its worktree checkout is reclaimed to free
-    /// disk (set by the app from Settings), in seconds. The branch is kept and any WIP is
-    /// committed first, so unarchiving the chat re-creates the worktree exactly. `nil` — the
-    /// "Never" choice — disables cleanup. Left `nil` by default so an unconfigured store
-    /// (tests, headless) never deletes anything; the app sets the real threshold at launch.
-    public var archivedWorktreeCleanupInterval: TimeInterval?
+    /// disk, in seconds. The branch is kept and any WIP is committed first, so unarchiving
+    /// the chat re-creates the worktree exactly. `nil` — the macOS Settings "Never" choice —
+    /// disables cleanup. Defaults to one day for every host; the app may override it from
+    /// Settings at launch.
+    public var archivedWorktreeCleanupInterval: TimeInterval? =
+        AppStore.defaultArchivedWorktreeCleanupInterval
 
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
@@ -1062,11 +1080,11 @@ public final class AppStore: ConflictArbiter {
     /// later fetch fails, so a transient error doesn't blank the indicator).
     public private(set) var subscriptionUsage: SubscriptionUsage?
 
-    /// Codex (ChatGPT-subscription) usage — the two rolling rate-limit windows the `codex`
-    /// app-server pushes during a turn (`account/rateLimits/updated`). The Codex counterpart to
-    /// `subscriptionUsage`; unlike Claude's polled endpoint there's no fetch to poll, so this is
-    /// the newest snapshot any running Codex agent has reported (nil until the first one lands,
-    /// then held at the last good value). Drives the Codex quota card on the dashboard/settings.
+    /// Codex (ChatGPT-subscription) usage — the weekly limit the `codex` app-server reads when it
+    /// starts and pushes when it changes (`account/rateLimits/updated`). The Codex counterpart to
+    /// `subscriptionUsage`; this is the newest snapshot any running Codex agent has reported (nil
+    /// until the first one lands, then held at the last good value). Drives the Codex quota card on
+    /// the dashboard/settings.
     public private(set) var codexUsage: CodexUsage?
 
     /// Quota exclusions for Intelligence routing, derived from the same live snapshots the
@@ -7005,13 +7023,18 @@ public final class AppStore: ConflictArbiter {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
         // model rather than the composer's pick (its workers run the worker model — see
-        // `spawnOrchestraSubagent`). Both are fixed here, at creation, which is why Orchestra is a
-        // start-of-chat-only mode: the supervisor model can't be applied to a chat already under
-        // way on a different model. Gated to Control projects, where Orchestra actually runs
+        // `spawnOrchestraSubagent`). This is the creation-time default; when Orchestra is enabled
+        // later from the in-session slider, that chat's current Max-routed model becomes the
+        // supervisor instead. Gated to Control projects, where Orchestra actually runs
         // (`orchestraActive`); the supervisor default falls back to the ordinary model if unset.
         let resolvedModel: String?
+        // The supervisor's *effort* is configurable alongside its model ("Fable 5 (Max)"), so an
+        // Orchestra chat is stored with the qualified sentinel rather than the bare one. `xhigh`
+        // still stores bare, so the default selection produces the same value it always did.
+        var resolvedEffort = effort
         if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {
             resolvedModel = defaultSupervisorModel ?? model ?? defaultModel
+            resolvedEffort = OrchestrationMode.qualifiedEffortSentinel(defaultSupervisorEffort)
         } else {
             resolvedModel = model ?? defaultModel
         }
@@ -7094,7 +7117,7 @@ public final class AppStore: ConflictArbiter {
             parentSessionID: nvrsionBranch != nil ? nil : parentSession?.id,
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
-            model: resolvedModel, effort: effort ?? defaultEffort,
+            model: resolvedModel, effort: resolvedEffort ?? defaultEffort,
             routedPurpose: routing?.purpose.rawValue,
             routedLevel: routing?.level.rawValue,
             routedReason: routing?.reason,
@@ -7121,9 +7144,17 @@ public final class AppStore: ConflictArbiter {
             }
             return await self.runBlockingSubagent(request, parent: session, project: project)
         }
-        let superviseHandler: OrchestraSuperviseHandler = { [weak self] in
+        // Plan delegation: the supervisor submits its whole batched task list in one call and Nucleic
+        // spawns a worker per task (`nucleic_delegate_plan`).
+        let planHandler: OrchestraPlanHandler = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available to dispatch a plan.")
+            }
+            return await self.delegateOrchestraPlan(request, parent: session, project: project)
+        }
+        let superviseHandler: OrchestraSuperviseHandler = { [weak self] batch in
             guard let self else { return OrchestraSuperviseResult(events: [], remainingRunning: 0) }
-            return await self.superviseOrchestra(supervisor: sessionID)
+            return await self.superviseOrchestra(supervisor: sessionID, batch: batch)
         }
         let replyToWorkerHandler: OrchestraReplyToWorkerHandler = { [weak self] request in
             guard let self else {
@@ -7152,6 +7183,7 @@ public final class AppStore: ConflictArbiter {
             metadataStore: database, conversational: true,
             orchestraSubagentSpawner: subagentSpawner,
             blockingSubagentSpawner: blockingSubagentSpawner,
+            orchestraPlanHandler: planHandler,
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
@@ -7281,6 +7313,42 @@ public final class AppStore: ConflictArbiter {
         return created
     }
 
+    /// The model + effort one worker should run at, and the routing provenance when the Intelligence
+    /// router chose them.
+    ///
+    /// With a SKU pinned in Settings, every worker runs it. With **Intelligent**, the worker's own
+    /// task is classified (`HeuristicPurposeClassifier` — deterministic and sub-millisecond, so it's
+    /// safe on this synchronous spawn path, unlike the model-backed layers a composer can await)
+    /// and `IntelligenceRouter` picks the model and effort that suit
+    /// *that* subtask: a typo fix lands on a cheap model, a backend feature on a strong one. That is
+    /// the whole point of the fan-out's cost story — the expensive model supervises, and each worker
+    /// costs what its own task deserves.
+    ///
+    /// `fallbackEffort` is what a pinned-SKU worker runs at (Orchestra's `xhigh` for a supervised
+    /// worker, the parent's effort for a blocking subagent); a routed worker uses the router's effort
+    /// instead. Always returns a concrete SKU — the Intelligent sentinel must never reach a backend.
+    func orchestraWorkerSelection(
+        task: String, prompt: String, parent: Session, fallbackEffort: String?
+    ) -> (model: String?, effort: String?, routing: RoutingNote?) {
+        guard OrchestrationMode.isIntelligentWorkerModel(defaultOrchestraWorkerModel) else {
+            return (defaultOrchestraWorkerModel ?? parent.model, fallbackEffort, nil)
+        }
+        // The short label plus the full instructions: the label carries the supervisor's own summary
+        // of the subtask, which is often the clearest statement of what the work *is*.
+        let verdict = HeuristicPurposeClassifier.classify([task, prompt].joined(separator: "\n"))
+        let resolution = IntelligenceRouter.route(
+            purpose: verdict.purpose,
+            level: defaultIntelligenceLevel,
+            connected: connectedProviders,
+            limits: intelligenceRoutingLimits,
+            codexPro: isCodexPro,
+            fallback: (
+                parent.model ?? defaultModel ?? OrchestrationMode.intelligentWorkerFallbackModel,
+                fallbackEffort ?? EffortLadder.fallbackEffort
+            ))
+        return (resolution.model, resolution.effort, RoutingNote(resolution))
+    }
+
     /// Spawn one Orchestra worker as a first-class Nucleic session — **non-blocking**. It creates the
     /// worker session (so the supervisor gets a `worker_id` to track immediately), registers it with
     /// the supervisor's coordinator, and hands the actual run to a detached task; it does NOT wait for
@@ -7299,7 +7367,10 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
         }
-        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        let selection = orchestraWorkerSelection(
+            task: request.task, prompt: prompt, parent: parent,
+            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+        let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let coordinator = orchestraCoordinator(for: parent.id)
         let workerID: SessionID
@@ -7309,7 +7380,9 @@ public final class AppStore: ConflictArbiter {
             // immediately with a real `worker_id`.
             workerID = try await createSession(
                 in: project, title: title, prompt: prompt,
-                model: workerModel, effort: OrchestrationMode.resolvedOrchestraEffort,
+                model: workerModel,
+                effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
+                routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
                 spawnedBy: parent.id, startRun: false)
         } catch {
@@ -7318,7 +7391,8 @@ public final class AppStore: ConflictArbiter {
         guard let controller = controllers[workerID] else {
             return .denied(message: "Worker session was created but its controller is unavailable.")
         }
-        await coordinator.register(workerID: workerID, task: request.task)
+        await coordinator.register(
+            workerID: workerID, task: request.task, batch: request.batch)
         // Drive the worker on its own task so this spawn call returns now. Cancelling this task (at
         // supervisor teardown) unparks a still-queued slot acquire or interrupts a running worker.
         let runTask = Task { [weak self] in
@@ -7329,6 +7403,57 @@ public final class AppStore: ConflictArbiter {
         }
         orchestraWorkerRunTasks[workerID] = runTask
         return .spawned(workerID: workerID, title: title, model: workerModel)
+    }
+
+    /// Dispatch a whole Orchestra delegation plan (`nucleic_delegate_plan`): spawn one worker session per
+    /// task, tagged with its batch so the supervisor can wait on a group with `nucleic_supervise`.
+    ///
+    /// Every task in every batch is spawned **now**, not batch by batch. Batches exist so the supervisor
+    /// can *consume* results early, not to stagger dispatch — and the worker cap
+    /// (`defaultOrchestraMaxConcurrentWorkers`) already queues the excess inside each worker's run task,
+    /// so a plan wider than the cap runs at the cap rather than dropping work. A task that can't be
+    /// spawned is reported in its batch's `rejected` list instead of failing the whole plan, so the
+    /// supervisor learns exactly which pieces are missing.
+    func delegateOrchestraPlan(
+        _ request: OrchestraPlanRequest, parent: Session, project: Project
+    ) async -> OrchestraPlanResult {
+        guard !request.batches.isEmpty, !request.batches.allSatisfy({ $0.tasks.isEmpty }) else {
+            return .denied(
+                message: "The plan carried no delegable tasks. Pass `batches` as a non-empty list of "
+                    + "{name, tasks:[{task, prompt}]}.")
+        }
+        var dispatched: [OrchestraDispatchedBatch] = []
+        for batch in request.batches {
+            var workers: [OrchestraDispatchedWorker] = []
+            var rejected: [OrchestraRejectedTask] = []
+            for task in batch.tasks {
+                let result = await spawnOrchestraSubagent(
+                    OrchestraSubagentRequest(
+                        task: task.task, prompt: task.prompt, batch: batch.name),
+                    parent: parent, project: project)
+                switch result {
+                case .spawned(let workerID, _, _):
+                    workers.append(OrchestraDispatchedWorker(workerID: workerID, task: task.task))
+                case .completed(let workerID, _, _, _):
+                    // The Orchestra spawner never returns `.completed` (that's the blocking shape), but
+                    // record it as dispatched rather than losing the worker if it ever does.
+                    workers.append(OrchestraDispatchedWorker(workerID: workerID, task: task.task))
+                case .denied(let message):
+                    rejected.append(OrchestraRejectedTask(task: task.task, message: message))
+                }
+            }
+            dispatched.append(
+                OrchestraDispatchedBatch(name: batch.name, workers: workers, rejected: rejected))
+        }
+        // Nothing at all could be spawned — report it as a denial so the supervisor doesn't sit in a
+        // supervise loop waiting for workers that don't exist.
+        guard dispatched.contains(where: { !$0.workers.isEmpty }) else {
+            let firstReason = dispatched.flatMap(\.rejected).first?.message
+            return .denied(
+                message: "No worker could be spawned for this plan."
+                    + (firstReason.map { " First error: \($0)" } ?? ""))
+        }
+        return .dispatched(batches: dispatched)
     }
 
     /// Run a spawned Orchestra worker to completion and report its outcome to `coordinator`. Owns the
@@ -7406,13 +7531,18 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Subagent prompt is required.")
         }
-        let workerModel = defaultOrchestraWorkerModel ?? parent.model
+        // Same worker-model resolution as the Orchestra spawn, so an Intelligent selection routes a
+        // blocking subagent too — and, critically, so the sentinel is never passed through as a SKU.
+        let selection = orchestraWorkerSelection(
+            task: request.task, prompt: prompt, parent: parent, fallbackEffort: parent.effort)
+        let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let workerID: SessionID
         do {
             workerID = try await createSession(
                 in: project, title: title, prompt: prompt,
-                model: workerModel, effort: parent.effort,
+                model: workerModel, effort: selection.effort ?? parent.effort,
+                routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
                 spawnedBy: parent.id, startRun: false)
         } catch {
@@ -7451,13 +7581,16 @@ public final class AppStore: ConflictArbiter {
             output: output?.isEmpty == false ? output! : "Subagent completed without a final reply.")
     }
 
-    /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events,
-    /// then drain them. No coordinator (no worker spawned yet) → nothing to wait on.
-    func superviseOrchestra(supervisor: SessionID) async -> OrchestraSuperviseResult {
+    /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events — or,
+    /// when `batch` is given, until that whole batch has reported — then drain them. No coordinator (no
+    /// worker spawned yet) → nothing to wait on.
+    func superviseOrchestra(
+        supervisor: SessionID, batch: String? = nil
+    ) async -> OrchestraSuperviseResult {
         guard let coordinator = orchestraCoordinators[supervisor] else {
             return OrchestraSuperviseResult(events: [], remainingRunning: 0)
         }
-        return await coordinator.supervise()
+        return await coordinator.supervise(batch: batch)
     }
 
     /// Supervisor side (`nucleic_reply_to_worker`): deliver an answer to a worker waiting in
@@ -8464,8 +8597,8 @@ public final class AppStore: ConflictArbiter {
             // The account-wide rate-limit window the CLI reports out of band: mirror the
             // latest one as the coarse fallback for the global quota indicator.
             if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
-            // Codex pushes its subscription windows the same out-of-band way (there's no endpoint
-            // to poll): keep the freshest snapshot for the Codex quota card, and re-push the
+            // Codex reports its subscription window out of band: keep the freshest snapshot for
+            // the Codex quota card, and re-push the
             // dashboard to paired phones only when it actually changed.
             if case .codexUsage(let usage) = event.kind, usage != codexUsage {
                 codexUsage = usage
@@ -8541,9 +8674,12 @@ public final class AppStore: ConflictArbiter {
                let coordinator = orchestraCoordinators[sessionID] {
                 if finished.outcome == .completed, await coordinator.needsSupervision() {
                     let prompt = "[Nucleic automatic continuation] Worker activity is still pending. "
-                        + "Continue the supervise loop now: call `nucleic_supervise`, handle every event, "
-                        + "and do not finish until it reports that no workers remain running and you have "
-                        + "incorporated their results."
+                        + "Continue the loop now: call `nucleic_supervise` (pass `batch` to wait for a "
+                        + "specific group), handle every event, and act on what returns — answer "
+                        + "questions with `nucleic_reply_to_worker`, and delegate any follow-on work "
+                        + "the results imply with `nucleic_delegate_plan`. Do not finish until it "
+                        + "reports that no workers remain running and you have incorporated every "
+                        + "result."
                     try? await controller.sendInput(AgentInput(text: prompt), echoToTranscript: false)
                 } else {
                     await teardownOrchestra(supervisor: sessionID)
