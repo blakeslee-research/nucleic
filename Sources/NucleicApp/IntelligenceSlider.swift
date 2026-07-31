@@ -243,8 +243,8 @@ struct IntelligenceSlider: View {
             let orchestraX = orchestraNodeX(width: width)
             let orchestraGap = orchestraAvailable ? max(orchestraX - maxX, 0) : 0
             let railLeading = inset - trackHeight / 2
-            let railEndX = orchestraAvailable ? orchestraX : maxX
-            let railWidth = railEndX + trackHeight / 2 - railLeading
+            let mainRailWidth = maxX + trackHeight / 2 - railLeading
+            let orchestraGuideWidth = orchestraX + trackHeight / 2 - railLeading
             let activeTier = displayedOrchestraTier
             let standardFraction = dragLane == .orchestra || activeTier != nil
                 ? IntelligenceLevel.max.fraction
@@ -270,12 +270,22 @@ struct IntelligenceSlider: View {
                 && (activeTier == nil || reversingFromOrchestra)
 
             ZStack(alignment: .topLeading) {
-                // The rail continues through the compact half-step to Orchestra. At Max the
-                // short unfilled tail invites another pull; selecting Orchestra fills it.
+                // A faint capsule underneath hints that the control continues past Max.
+                // The ordinary rail is layered above it and keeps its own rounded Max cap,
+                // so Orchestra reads as an extension rather than a sixth point on the rail.
+                if orchestraAvailable {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.07))
+                        .frame(width: orchestraGuideWidth, height: trackHeight)
+                        .position(
+                            x: railLeading + orchestraGuideWidth / 2,
+                            y: trackY)
+                }
+
                 Capsule()
                     .fill(Color.secondary.opacity(0.18))
-                    .frame(width: railWidth, height: trackHeight)
-                    .position(x: railLeading + railWidth / 2, y: trackY)
+                    .frame(width: mainRailWidth, height: trackHeight)
+                    .position(x: railLeading + mainRailWidth / 2, y: trackY)
 
                 ForEach(IntelligenceLevel.allCases) { stop in
                     let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
