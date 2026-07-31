@@ -95,9 +95,8 @@ let windowsProtocolOnly =
 // docs/TRANSCRIPT_INCREMENTAL_PROJECTION.md) runs under plain `swift test`, where the
 // Xcode project has no test target. `sources` is an explicit allowlist: the folder's
 // other files are SwiftUI views this library must not build. Declared out-of-line because
-// TWO platform-gated lists include it: the Darwin targets (host testing) and the Windows
-// targets — `NucleicProtocolC` compiles the same projection into the renderer DLL
-// (docs/WINDOWS_PORT.md §6).
+// three platform-gated lists include it: Darwin host testing, the Windows renderer DLL, and
+// Linux's DLL/projection CI contract (docs/WINDOWS_PORT.md §6).
 let projectionTarget: Target = .target(
     name: "NucleicRemoteProjection",
     dependencies: ["NucleicProtocol"],
@@ -116,11 +115,15 @@ let projectionTarget: Target = .target(
         "SandboxToolDisplay.swift",
         "ToolGroupRow.swift",
     ],
-    sources: ["TranscriptProjection.swift", "IncrementalTranscriptProjection.swift"])
+    sources: [
+        "TranscriptProjection.swift",
+        "IncrementalTranscriptProjection.swift",
+        "TranscriptProjectionABI.swift",
+    ])
 
-// The macOS cockpit + its build plugin, the de-risking spikes, and the iOS projection library —
-// none of which compile (or make sense) on Linux. Declared out-of-line so the cross-platform
-// target list below stays readable.
+// The macOS cockpit + its build plugin and the de-risking spikes do not compile (or make sense)
+// on Linux. This list also owns the Darwin declaration of the iOS projection library; Linux
+// declares that pure target separately for the DLL contract tests below.
 let darwinOnlyTargets: [Target] = [
     .executableTarget(
         name: "NucleicApp",
@@ -209,22 +212,44 @@ let darwinOnlyTargets: [Target] = [
         dependencies: ["NucleicRemoteProjection", "NucleicProtocol"]),
 ]
 
-// The Windows-only build surface (docs/WINDOWS_PORT.md §10): the headless hostd host and the
-// renderer's C-ABI protocol DLL. Declared only when evaluating on Windows, mirroring how
-// `darwinOnlyTargets` works, so Darwin/Linux resolution and builds are untouched.
+// The Windows shipping surface (docs/WINDOWS_PORT.md §10): the headless hostd host and the
+// renderer's C-ABI protocol DLL. The DLL target is also declared on Linux below as a CI compile
+// contract, but its dynamic product and hostd remain Windows-only.
+let protocolCTarget: Target = .target(
+    name: "NucleicProtocolC",
+    dependencies: ["NucleicProtocol", "NucleicRemoteProjection"],
+    // The C header consumed by the C# P/Invoke layer, not compiled by SwiftPM.
+    exclude: ["include"],
+    swiftSettings: [.define(channelDefine)])
+
 let windowsOnlyTargets: [Target] = [
     .executableTarget(
         name: "nucleic-hostd",
         dependencies: ["NucleicCore"],
         swiftSettings: [.define(channelDefine)]),
-    .target(
-        name: "NucleicProtocolC",
-        dependencies: ["NucleicProtocol", "NucleicRemoteProjection"],
-        // The C header consumed by the C# P/Invoke layer, not compiled by SwiftPM.
-        exclude: ["include"],
-        swiftSettings: [.define(channelDefine)]),
+    protocolCTarget,
     projectionTarget,
 ]
+
+// Compile the renderer ABI on Linux as a CI contract even though the dynamic product ships only
+// on Windows. This catches Swift/C boundary and projection regressions on every ordinary Linux
+// test run instead of waiting for the scarcer Windows runner.
+let linuxProtocolCTargets: [Target] = onLinux ? [
+    projectionTarget,
+    protocolCTarget,
+    .testTarget(
+        name: "NucleicProtocolCTests",
+        dependencies: [
+            "NucleicProtocolC",
+            "NucleicProtocol",
+            "NucleicRemoteProjection",
+            .product(name: "NIOCore", package: "swift-nio"),
+            .product(name: "NIOPosix", package: "swift-nio"),
+        ]),
+    .testTarget(
+        name: "NucleicRemoteProjectionTests",
+        dependencies: ["NucleicRemoteProjection", "NucleicProtocol"]),
+] : []
 
 // The platform-gated list concatenations below are hoisted OUT of the `Package(...)` call:
 // inlined, they push the initializer expression past the manifest type-checker's budget
@@ -523,6 +548,7 @@ let package = Package(
         ? [protocolTarget, protocolTestsTarget]
         : crossPlatformTargets
             + (nonDarwin ? [] : darwinOnlyTargets)
+            + linuxProtocolCTargets
             + (onWindows ? windowsOnlyTargets : nonWindowsTargets)
             + (tailscaleKitAvailable
                 ? [.binaryTarget(
