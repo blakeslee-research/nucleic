@@ -47,6 +47,16 @@ struct SessionDetailView: View {
     /// following stops, and the jump-to-bottom chevron appears. Starts true — a freshly
     /// opened chat is anchored at the bottom.
     @State private var isScrolledToBottom = true
+    /// The live phase of the transcript scroll. Content growth and bottom-anchor re-pins also
+    /// change scroll geometry, so distance alone cannot tell a real user scroll from layout.
+    /// Only an interactive/decelerating phase is allowed to disengage following (see
+    /// `scrollableTranscript`), which prevents streaming text from flipping the gate itself.
+    @State private var transcriptScrollPhase: ScrollPhase = .idle
+    /// True from an explicit jump (chevron / send) until geometry confirms arrival at the
+    /// bottom. Scroll-phase and geometry callbacks are independently scheduled; without this
+    /// latch, a stale deceleration reading can land after the jump and immediately disengage
+    /// following again.
+    @State private var jumpingToTranscriptBottom = false
     /// Memoizes the last transcript projection across body re-evaluations (see
     /// `projectedTranscript`); a reference box so it survives the value-type view's re-inits.
     @State private var projectionCache = ProjectionCache()
@@ -1016,6 +1026,21 @@ struct SessionDetailView: View {
             showDebug: showDebugLines,
             showLock: showLockEvents)
         if projectionCache.token == token { return projectionCache.value }
+        // Give an active scroll gesture a stable document. Canonical events continue to drain
+        // and persist in AppStore, but changing the live tail here would rebuild Markdown and
+        // re-lay out the eager stack beneath the pointer on every display batch. Hold the last
+        // projection only while the difference is transcript *content* for this same session;
+        // a chat/root/filter change still applies immediately. `onScrollPhaseChange` mutates
+        // view state when momentum becomes idle, re-evaluating body and folding the entire
+        // accumulated tail once — no polling or delayed task, and no visible loss of output.
+        if isUserScrollingTranscript,
+           let cached = projectionCache.token,
+           cached.session == token.session,
+           cached.worktree == token.worktree,
+           cached.showDebug == token.showDebug,
+           cached.showLock == token.showLock {
+            return projectionCache.value
+        }
         // Incremental stable-prefix projection (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 4):
         // sealed turns fold once, only the live tail re-folds per delta, so a streaming
         // burst costs O(tail) instead of O(transcript). Prefix-equivalence to the full
@@ -1158,6 +1183,8 @@ struct SessionDetailView: View {
             transcriptRevealed = false
             transcriptContentHeight = 0
             isScrolledToBottom = true
+            transcriptScrollPhase = .idle
+            jumpingToTranscriptBottom = false
             try? await Task.sleep(for: .milliseconds(300))
             transcriptSettling = false
             // Fallback reveal: a chat whose height never comes to rest (it opened mid-stream)
@@ -1168,10 +1195,12 @@ struct SessionDetailView: View {
         }
     }
 
-    /// How close (pts) the bottom of the content must be to the viewport bottom to
-    /// still count as "scrolled to the bottom" — a little slack so sub-pixel rest
-    /// positions and the in-flight growth of a streaming line keep following live output.
-    private let bottomFollowThreshold: CGFloat = 24
+    /// A real scroll gesture or its momentum. `.tracking` deliberately does not count: merely
+    /// touching a trackpad/mouse can stop deceleration and emit one last stale geometry sample,
+    /// but every actual displacement passes through `.interacting`.
+    private var isUserScrollingTranscript: Bool {
+        transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating
+    }
 
     private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
         let projection = projectedTranscript()
@@ -1285,30 +1314,30 @@ struct SessionDetailView: View {
             // chat still lands on the true bottom in one pass.
             .defaultScrollAnchor(isScrolledToBottom ? .bottom : nil)
             .scrollContentBackground(.hidden)
+            .onScrollPhaseChange { _, newPhase in
+                transcriptScrollPhase = newPhase
+                // A genuine new drag takes control from an in-flight programmatic jump.
+                if newPhase == .interacting { jumpingToTranscriptBottom = false }
+            }
             // Track the live scroll position straight from the scroll view's geometry:
-            // how much content still sits below the viewport bottom. Within the slack
-            // threshold means the user is parked at the end, so live output keeps
-            // following; scrolling up flips this false, which drops the anchor (above)
-            // and reveals the jump-to-bottom chevron. (Replaces a coordinate-space /
-            // preference measurement that never updated mid-scroll, so `isScrolledToBottom`
-            // was stuck true — the chat always re-followed and the chevron never showed.)
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y
-                    <= bottomFollowThreshold
-            } action: { _, atBottom in
-                // While the chat is opening, the eager layout grows over a few passes and
-                // the scroll offset lags each growth by a frame — sampling that frame reads
-                // "not at bottom" even though `.defaultScrollAnchor(.bottom)` is about to
-                // re-pin. Honoring it drops the anchor to `nil` mid-re-pin and strands the
-                // chat slightly above its true bottom (recovering only if the gap happens to
-                // fall back under the slack threshold — the "appears higher, then scrolls
-                // down, sometimes sticks" open glitch). So during the open window accept only
-                // "at bottom" readings: stay pinned until the layout is stable. Once it
-                // clears, honor real scroll-ups so history reading and the chevron work.
-                if transcriptSettling {
-                    if atBottom { isScrolledToBottom = true }
-                } else {
-                    isScrolledToBottom = atBottom
+            // how much content still sits below the viewport bottom. Re-engagement uses the
+            // tight threshold; disengagement requires BOTH the wider hysteresis threshold and
+            // a user-driven phase. A programmatic change (streamed text growing the last row,
+            // anchor correction, approval-bar resize) may therefore re-engage following but can
+            // never disengage it, structurally breaking the geometry→state→layout cycle that
+            // caused scroll lag and jitter during rapid Codex deltas. Track the rounded distance
+            // rather than a Bool so every real scroll continues emitting fresh values.
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                (geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y).rounded()
+            } action: { _, distance in
+                isScrolledToBottom = TranscriptScrollFollowPolicy.following(
+                    current: isScrolledToBottom,
+                    distanceToBottom: distance,
+                    isSettling: transcriptSettling,
+                    isUserScrolling: isUserScrollingTranscript,
+                    isJumpingToBottom: jumpingToTranscriptBottom)
+                if distance <= TranscriptScrollFollowPolicy.followThreshold {
+                    jumpingToTranscriptBottom = false
                 }
             }
             // Reveal the freshly opened transcript only once its content height has come to
@@ -1337,21 +1366,38 @@ struct SessionDetailView: View {
             // the user is already parked there — scrolling up to read history is never
             // yanked back down. (Neither fires on open: this view is created with the
             // transcript already in place, so there's no 0→N change to animate.)
-            // During the open-settle window these land the bottom instantly (animated:
-            // false) so a chat that's still settling doesn't ease into place; once the
-            // window clears, live output follows the bottom with the usual animation.
-            .onChange(of: store.openTranscript.count) { _, _ in if isScrolledToBottom { scrollToEnd(proxy, animated: !transcriptSettling) } }
-            .onChange(of: isBusy) { _, busy in if busy && isScrolledToBottom { scrollToEnd(proxy, animated: !transcriptSettling) } }
+            // Passive follow is deliberately unanimated. The native bottom anchor supplies
+            // visual continuity as the last row grows; this call only closes any rounding gap.
+            // Animating every ~90 ms display batch started overlapping scroll animations faster
+            // than they could finish, competing with trackpad input and keeping text composited.
+            .onChange(of: store.openTranscript.count) { _, _ in
+                if isScrolledToBottom, !isUserScrollingTranscript {
+                    scrollToEnd(proxy, animated: false)
+                }
+            }
+            .onChange(of: isBusy) { _, busy in
+                if busy, isScrolledToBottom, !isUserScrollingTranscript {
+                    scrollToEnd(proxy, animated: false)
+                }
+            }
             // An approval / question pane appearing (or swapping) shrinks the transcript
             // viewport from the bottom; without this the last messages stay scrolled up
             // behind the pane. Re-follow the bottom so the content that prompted the gate
             // is visible above it — but only when the user is already parked there, so
             // scrolling up to read history isn't yanked back down.
             .onChange(of: store.openApprovals.first?.id) { _, id in
-                if id != nil && isScrolledToBottom { scrollToEnd(proxy, animated: !transcriptSettling) }
+                if id != nil, isScrolledToBottom, !isUserScrollingTranscript {
+                    scrollToEnd(proxy, animated: false)
+                }
             }
-            // An explicit jump — the down arrow or sending a message — always wins.
-            .onChange(of: scrollToBottomRequest) { _, _ in scrollToEnd(proxy) }
+            // An explicit jump — sending a message — always wins and immediately hands follow
+            // authority back to the bottom anchor. The latch prevents a stale deceleration
+            // callback from undoing that decision before the animated jump arrives.
+            .onChange(of: scrollToBottomRequest) { _, _ in
+                isScrolledToBottom = true
+                jumpingToTranscriptBottom = true
+                scrollToEnd(proxy)
+            }
             // Floating chevron above the chat bar, shown only while scrolled up; tap
             // to jump back to the latest output. The fade in/out is animated on
             // `isScrolledToBottom`, but the animation is scoped to *this overlay* only.
@@ -1367,7 +1413,11 @@ struct SessionDetailView: View {
             .overlay(alignment: .bottom) {
                 ZStack {
                     if !isScrolledToBottom {
-                        JumpToBottomButton { scrollToEnd(proxy) }
+                        JumpToBottomButton {
+                            isScrolledToBottom = true
+                            jumpingToTranscriptBottom = true
+                            scrollToEnd(proxy)
+                        }
                             .padding(.bottom, 12)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
