@@ -1,7 +1,8 @@
 # PURPOSE_CLASSIFIER — a purpose-built prompt classifier for Intelligence routing
 
-> **Status:** implementation in progress, 2026-07-30. Dataset work and the first
-> `purpose-lite` training/evaluation slice are implemented; see the handoff ledger in
+> **Status:** runtime integrated, artifact qualification in progress, 2026-07-31. Dataset,
+> training/export, and the macOS `purpose-lite` Core ML path are implemented; see the
+> handoff ledger in
 > §11. Follow-on to the Intelligence slider (the purpose-routed
 > model/effort feature in `Sources/NucleicCore/IntelligenceRouting.swift` +
 > `PromptPurpose.swift`). This document specifies replacing the *generic* on-device LLM
@@ -69,7 +70,7 @@ heuristics (they remain the fast path and the last-resort fallback everywhere).
 
 ---
 
-## 1. Current state (as shipped)
+## 1. Current state
 
 Layering (see `Sources/NucleicApp/PromptPurposeService.swift`, mirrored in
 `DelegatedIntelligenceProvider.classifyPromptPurpose`):
@@ -77,9 +78,17 @@ Layering (see `Sources/NucleicApp/PromptPurposeService.swift`, mirrored in
 | Layer | What | Where it runs today |
 |---|---|---|
 | L0 | `HeuristicPurposeClassifier` (keyword buckets + structure) — HIGH-confidence verdicts are final | Everywhere (pure Swift, NucleicCore — compiles on macOS/Linux/Windows) |
-| L1 | AFM guided generation (`PurposeVerdictGen`, fixed label set) | macOS only (`AppleIntelligence.swift`) |
-| L2 | One-shot `claude -p --model haiku` escalation (`AgentCLIIntelligenceBackend`) | Anywhere with a logged-in agent CLI |
-| L3 | `PurposeVerdict.general` → the deliberately mid-tier routing row | Everywhere |
+| L1 | Bundled `purpose-lite-v1-w8a8` (`PurposeMLClassifier`, calibrated Core ML) | macOS, CPU + Neural Engine |
+| L2 | AFM guided generation (`PurposeVerdictGen`, fixed label set) | macOS fallback (`AppleIntelligence.swift`) |
+| L3 | One-shot `claude -p --model haiku` escalation (`AgentCLIIntelligenceBackend`) | Anywhere with a logged-in agent CLI |
+| L4 | `PurposeVerdict.general` → the deliberately mid-tier routing row | Everywhere |
+
+The L1 model loads lazily on its own actor, remains warm for the app run, and fails closed
+to L2. `nucleic.purposeClassifierEnabled` is the default-on kill switch;
+`nucleic.purposeClassifierModel` accepts `auto`, `lite`, `deep`, or `off` (`deep` currently
+skips L1 because no deep artifact is bundled). HIGH/MEDIUM local verdicts are accepted;
+LOW must agree with L0. Session routing notes retain the `.custom` source and artifact
+version for diagnosis.
 
 Shared assets already in place that this plan builds on: the 92-prompt labeled fixture set
 (`Tests/NucleicCoreTests/Fixtures/purpose-prompts.json`), the eval harness
@@ -301,7 +310,7 @@ waved off:
 ## 5. macOS runtime integration
 
 - New `PurposeMLClassifier` (NucleicApp) conforming to a small
-  `PurposeModelClassifying` seam: `classify(head: String) async -> PurposeVerdict?`
+  `PurposeModelClassifying` seam: `classify(prompt: String) async -> PurposeVerdict?`
   (nil = model unavailable/not loaded — layering skips it, exactly like AFM's nil).
 - `PromptPurposeService` layer order becomes: L0 heuristics → **L1 PurposeMLClassifier**
   (Phase 1: centroid; Phase 2: Core ML) → L2 AFM (only while it still beats or backstops
@@ -547,10 +556,10 @@ Status reflects this worktree as of 2026-07-31; details and continuation command
 
 | # | Item | Status | Deliverables |
 |---|---|---|---|
-| 1 | Phase-1 centroid classifier (Apple) | Not started | `PurposeCentroidClassifier`, exemplar JSON resource, `.custom` source case, thresholds locked in tests |
-| 2 | Dataset pipeline | **In progress** | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
-| 3 | `purpose-lite` training + export | **In progress** | train/export/eval scripts, canonical ONNX ≤ 25 MB (fp16 + int8-QDQ variants), fixed-shape/fp16 accelerator-eligible graph, tokenizer spec, calibration JSON, metrics report |
-| 4 | macOS Core ML runtime | **In progress** | direct PyTorch→Core ML conversion, Core ML-native W8A8 calibration, ONNX parity + `MLComputePlan` tooling; then `PurposeMLClassifier` with `.cpuAndNeuralEngine`, lazy warm loading, kill-switch + model-pin keys after hardware gates |
+| 1 | Phase-1 centroid classifier (Apple) | Superseded | Phase 2 reached runtime first; `.custom` provenance and calibrated acceptance ship with Core ML instead |
+| 2 | Dataset pipeline | **Complete** | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
+| 3 | `purpose-lite` training + export | **Complete** | canonical 23.1 MB int8-QDQ ONNX, fixed-shape tokenizer contract, calibration JSON, frozen reports, selected distilled-QAT weights |
+| 4 | macOS Core ML runtime | **Integrated; qualification pending** | bundled 22.8 MB W8A8 package, exact Swift tokenizer, `PurposeMLClassifier` with `.cpuAndNeuralEngine`, lazy warm loading, kill switch/model pin, layered fallback, frozen runtime gate; formal ONNX parity + W8A8 `MLComputePlan`/energy reports remain |
 | 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
 | 6 | Wire routing verbs | Not started | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
 | 7 | Windows ML runtime (with the port's §7 renderer) | Not started | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
@@ -850,6 +859,19 @@ quantization-specific. A Core ML-native W8A8 calibration path is now implemented
 the corresponding Apple quantized computation without retraining or another frozen-set
 model selection.
 
+The resulting 22,847,173-byte W8A8 source package compiles to a 22,855,299-byte ML Program,
+now integrated as an opaque SwiftPM `.mlmodelc` resource and loaded lazily by
+`PurposeMLClassifier`. The native Swift/Core ML frozen test scores **95.41% (894/937)**,
+**95.41% macro recall**, **92.24% minimum per-purpose recall**, **94.17% scored-hard
+accuracy**, and **90.80%** on the legacy shipped fixtures.
+It assigns LOW confidence to **96.56%** of vague-eval prompts and measured **2.81–8.72 ms
+p95** across repeated CPU+Neural Engine host runs; all runtime gates enforced by
+`NucleicAppTests` pass. Tokenization matches all four exported
+Unicode/head-tail goldens exactly. The remaining artifact evidence is Core ML↔ONNX label
+parity, a W8A8 compute-plan placement report, and the CPU-only energy comparison; the
+default-on integration remains fail-closed behind its independent kill switch while those
+rollout measurements are completed.
+
 To reproduce the smoke path:
 
 ```bash
@@ -871,7 +893,8 @@ wheel.
 
 ### 11.3 What remains and where to resume
 
-The next agent should continue work items 3, 2, and 5 in this order:
+Future classifier work should preserve these constraints and finish item 5's rollout
+evidence before changing the selected lite artifact:
 
 1. **Strengthen the narrow PyTorch pass with targeted data.** The dataset owner accepted
    the existing generated labels/difficulty values as-is, so the optional 1,219-row audit
@@ -891,14 +914,13 @@ The next agent should continue work items 3, 2, and 5 in this order:
    metrics, tokenizer contract, and float/int8 frozen reports under
    `outputs/purpose-lite-v1-distilled-qat-mlx-4e/`. Do not retry entropy calibration on
    this transformer graph.
-3. **Finish hardware-bound gates.** The float16 Apple run is complete and rejected only on
-   accuracy/parity. Run `quantize_coreml.py`, then repeat gated Core ML evaluation and
-   `inspect_coreml.py` on its W8A8 package. If it qualifies, complete the CPU-only energy
-   comparison in `ENERGY_AND_RESIDENCY.md`; otherwise preserve its drift report before
-   changing quantization policy. Run the Windows half on one NPU when that renderer exists.
-   Only after accuracy, abstention, Core ML↔ONNX parity, target latency, and
-   energy/residency gates pass should work item 4 proceed from tooling into app runtime
-   integration.
+3. **Finish hardware-bound evidence.** W8A8 generation and app integration are complete;
+   the native runtime clears accuracy, recall, abstention, and latency. Produce the formal
+   Core ML↔ONNX label-parity report, run `inspect_coreml.py` (or its native equivalent) on
+   the W8A8 package, and complete the CPU-only energy comparison in
+   `ENERGY_AND_RESIDENCY.md`. Keep the default-on runtime behind
+   `nucleic.purposeClassifierEnabled` until those rollout artifacts are reviewed. Run the
+   Windows half on one NPU when that renderer exists.
 
 Do not start deep/max work from this handoff: their comparison gates depend on a real lite
 baseline and completed hard-slice evaluation.

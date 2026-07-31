@@ -707,7 +707,12 @@ struct NewChatComposer: View {
             limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
             fallback: (defaultModel, defaultEffort))
-        return (resolution.model, resolution.effort, RoutingNote(resolution))
+        let classification = "Classified by \(verdict.source.rawValue): \(verdict.reason)"
+        let routing = RoutingNote(
+            purpose: resolution.purpose,
+            level: resolution.level,
+            reason: "\(resolution.reason). \(classification)")
+        return (resolution.model, resolution.effort, routing)
     }
 
     /// Auto-approve mode for the chat about to be started; defaults to the app-wide setting

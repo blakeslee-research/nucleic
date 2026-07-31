@@ -126,6 +126,8 @@ public struct PurposeVerdict: Sendable, Equatable {
     public enum Source: String, Sendable {
         /// Deterministic keyword/shape analysis (`HeuristicPurposeClassifier`).
         case heuristic
+        /// The bundled, task-specific Core ML purpose classifier.
+        case custom
         /// Apple Foundation Models guided generation.
         case afm
         /// One-shot agent CLI escalation (`claude -p` on a small SKU).

@@ -1,0 +1,38 @@
+{
+  "confidence": {
+    "high": {
+      "minimumScore": 0.8350361767113146,
+      "targetPrecision": 0.98,
+      "validationCoverage": 0.06351791530944625,
+      "validationPrecision": 0.9871794871794872
+    },
+    "low": {
+      "minimumScore": 0.0
+    },
+    "medium": {
+      "minimumScore": 0.8228003647925988,
+      "targetAcceptedPrecision": 0.95,
+      "validationAcceptedCoverage": 0.15390879478827363,
+      "validationAcceptedPrecision": 0.9523809523809523
+    },
+    "score": {
+      "formula": "topProbability * (0.5 + 0.5 * topTwoMargin)",
+      "marginInteractionWeight": 0.5,
+      "probabilityWeight": 0.5
+    }
+  },
+  "labels": [
+    "planning",
+    "backendImpl",
+    "frontendImpl",
+    "quickFix",
+    "refactor",
+    "debugging",
+    "review",
+    "writing"
+  ],
+  "modelVersion": "purpose-lite-v1",
+  "schemaVersion": 1,
+  "temperature": 1.0719590187072754,
+  "validationECE": 0.12191780817964955
+}

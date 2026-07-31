@@ -134,6 +134,10 @@ let darwinOnlyTargets: [Target] = [
             // Auto-update for direct (non-App-Store) distribution. macOS-only.
             .product(name: "Sparkle", package: "Sparkle"),
         ],
+        // Keep the precompiled Core ML directory opaque. `.process` descends into Core ML
+        // artifacts and tries to synthesize model bindings; the runtime classifier deliberately
+        // loads the checked-in `.mlmodelc` lazily on its own actor instead.
+        resources: [.copy("Resources/PurposeClassifier")],
         swiftSettings: [.define(channelDefine)] + appDisableIsolationChecks,
         // FoundationModels ships in macOS 26, but its Swift ABI is still shifting between the
         // 26/27 beta seeds: a symbol present in the SDK we build against (e.g.
@@ -183,6 +187,13 @@ let darwinOnlyTargets: [Target] = [
         // three levels from Contents/MacOS/<binary> back up to the products dir.
         linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@loader_path/../../.."])]
     ),
+    .testTarget(
+        name: "NucleicAppTests",
+        dependencies: ["NucleicApp", "NucleicCore"],
+        resources: [.copy("Fixtures")],
+        // NucleicApp links Sparkle. Test bundles need to walk back from
+        // Contents/MacOS/<test> to SwiftPM's products directory to find the framework.
+        linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@loader_path/../../.."])]),
     .executableTarget(name: "nucleic-spike", dependencies: ["NucleicCore"]),
     // Standalone de-risking spike for the container rework: drives the real `ContainerEngine`
     // end-to-end — pulls an image from a registry, boots the VM, execs a process, and streams
