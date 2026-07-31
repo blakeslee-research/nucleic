@@ -755,6 +755,18 @@ including with a lower-memory optimizer canary), so the full run was intentional
 This is a runtime limitation, not a reported accuracy result; resume with the documented
 hard timeout and progress logging when normal QAT throughput is available.
 
+Because all intended training hosts are Apple Silicon and PyTorch's fused fake-quantization
+operator is unavailable on MPS, a native MLX backend now mirrors the BERT classifier,
+fixed-shape tokenizer, QAT numerics, distillation loss, selection policy, and Hugging Face
+checkpoint contract. Its fake quantization uses MLX `round`, `clip`, and `stop_gradient`,
+and selected weights round-trip to the existing PyTorch ONNX export path. The backend
+includes a fail-closed verifier for exact fake-quant primitives, float-logit parity, QAT
+prediction parity with bounded backend drift, QAT gradient flow, and exact weight
+round-tripping. An executable MLX CPU-backend canary passed that verifier plus a complete
+two-step distilled-QAT training, checkpoint-selection, calibration, and artifact-writing
+cycle. The verifier must still pass directly on Metal before the first full MLX candidate
+is treated as an experiment result.
+
 To reproduce the smoke path:
 
 ```bash
