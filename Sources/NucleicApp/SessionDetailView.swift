@@ -93,6 +93,10 @@ struct SessionDetailView: View {
     /// and async tool-summary lines grow it for a beat after open), so the chat is shown only
     /// once it has truly come to rest at the bottom — never mid-settle.
     @State private var transcriptContentHeight: CGFloat = 0
+    /// The session whose persisted Markdown IR has been loaded into `MarkdownText`'s in-memory
+    /// caches. First layout is gated on this edge as well as AppStore's history-ready edge, keeping
+    /// a cold transcript's Foundation Markdown parsing off the main actor.
+    @State private var markdownReadySessionID: SessionID?
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
@@ -252,6 +256,7 @@ struct SessionDetailView: View {
         // live transitions. `summaryStatusSession` records which chat the expand state belongs
         // to, making the live-vs-open decision independent of onChange firing order.
         .onChange(of: store.openSessionID) { _, id in
+            markdownReadySessionID = nil
             summaryStatusSession = id
             summaryExpanded = summaryShouldRestExpanded
         }
@@ -296,6 +301,24 @@ struct SessionDetailView: View {
                 try? await Task.sleep(for: .seconds(1))
                 await store.refreshContainerDownload()
             }
+        }
+        // Warm the exact assistant prose installed by the store before constructing the eager
+        // transcript stack. On a cold launch this is one per-session disk read; misses parse on a
+        // background executor and are persisted as renderer-neutral runs. A turn transition
+        // triggers the same pass so newly settled prose is durable before the next launch. Once a
+        // session has crossed the ready edge, later warm passes never hide its visible transcript.
+        .task(id: MarkdownPrewarmToken(
+            session: store.openSessionID,
+            historyReady: store.openTranscriptReadySessionID,
+            busy: isBusy))
+        {
+            guard let sessionID = store.openSessionID,
+                  store.openTranscriptReadySessionID == sessionID
+            else { return }
+            let bodies = assistantMarkdown(in: projectedTranscript().items)
+            _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
+            guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+            markdownReadySessionID = sessionID
         }
         .toolbar {
             ToolbarItemGroup {
@@ -1141,6 +1164,35 @@ struct SessionDetailView: View {
     private var transcriptLoaded: Bool {
         guard let sessionID = store.openSessionID else { return false }
         return store.openTranscriptReadySessionID == sessionID
+            && markdownReadySessionID == sessionID
+    }
+
+    private struct MarkdownPrewarmToken: Hashable {
+        let session: SessionID?
+        let historyReady: SessionID?
+        let busy: Bool
+    }
+
+    /// Assistant messages can live at the top level or inside nested subagent cards. Walk the
+    /// projected tree so expanding a settled subagent never discovers a cold Markdown body.
+    private func assistantMarkdown(in items: [TranscriptItem]) -> [String] {
+        var bodies: [String] = []
+        func append(from items: [TranscriptItem]) {
+            for item in items {
+                switch item {
+                case .assistant(_, let text, _):
+                    bodies.append(text)
+                case .tool(_, _, _, _, let children):
+                    append(from: children)
+                case .toolGroup(_, _, let calls):
+                    for call in calls { append(from: call.children) }
+                case .event, .thinking, .thinkingTokens:
+                    break
+                }
+            }
+        }
+        append(from: items)
+        return bodies
     }
 
     private var transcript: some View {

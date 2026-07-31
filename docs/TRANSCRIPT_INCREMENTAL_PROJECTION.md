@@ -142,8 +142,8 @@ wrong choice.
 
 ## Related follow-up
 
-- **Markdown pre-warm** (separate change, in progress): the *first* open of a long
-  transcript still folds history once and lays out every `MarkdownText` with cold parse
-  caches on the main thread during the push transition. Pre-warming the block/inline caches
-  off the main thread addresses that first-paint cost; this incremental projector addresses
-  the per-delta streaming cost. The two are complementary.
+- **Markdown pre-warm** (shipped): before first eager layout, the macOS transcript loads a
+  per-session, versioned disk snapshot of renderer-neutral inline runs and parses only misses
+  off-main. The in-memory `NSCache` remains the hot path; completed turns refresh the disk cache
+  for the next cold launch. This addresses first-paint parsing cost while the incremental
+  projector addresses per-delta streaming cost; the two are complementary.

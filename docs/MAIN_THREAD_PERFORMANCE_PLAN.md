@@ -37,6 +37,13 @@
   catch-up rather than the first nonempty message prefix. Continuous scroll geometry is quantized
   into three threshold regions before it reaches the main actor. Contracts:
   `TranscriptRenderSegmenterTests`, `TranscriptScrollFollowPolicyTests`.
+- **Transcript Markdown cold-open cache — done.** Assistant prose is prewarmed off-main before
+  the eager transcript stack's first layout. A per-session, schema-versioned binary sidecar under
+  Application Support stores renderer-neutral inline runs (text, presentation intent, link), keyed
+  by the message SHA-256; it never archives SwiftUI views, fonts, widths, or row geometry. Files are
+  atomic, owner-only, excluded from backup, and bounded by a 128 MiB/96 MiB high/low-water budget.
+  `MarkdownPrewarm` signposts plus structural hit/miss logs split memory hits, disk hits, and real
+  Foundation Markdown parses. Contracts: `MarkdownRenderDiskCacheTests`.
 - **Item 5 — done.** Literal `type` payloads over the host surface are bounded
   (`MacVMEngine.typeLongSurfaceText`): text ≤ 64 chars keeps the direct low-latency path;
   longer text routes through the in-guest agent's `type` op when available (typed in-guest,
