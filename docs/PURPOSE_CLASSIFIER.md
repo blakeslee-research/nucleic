@@ -599,10 +599,15 @@ in `ml/purpose-classifier/README.md`.
 - **Semantic audit and review:** `audit_data.py` embeds all curated prompts plus the 87
   classifiable fixtures with the pinned MiniLM encoder, proposes high-cosine nearest
   neighbors without auto-editing data, and emits a deterministic 10% human-review CSV.
-  The reviewed exclusions and the still-planned 1,219-record label/difficulty review are
-  locked in `data/curation-review-v1.json`. After applying the three reviewed exclusions,
-  the final audit contains one retained same-label validation-only wording variant and
-  zero candidates crossing a frozen boundary (`data/semantic-audit-v1.json`).
+  `review_data.py` reconstructs the exact sample, checks progress, validates immutable
+  generated columns and legal accept/relabel/reject decisions, and finalizes a versionable
+  ledger only after every row is complete. `prepare_data.py --human-review` applies a
+  completed ledger before splitting and records its hash and decision summary in the
+  dataset manifest. The reviewed duplicate exclusions and 1,219-record label/difficulty
+  review contract are locked in `data/curation-review-v1.json`. After applying the three
+  reviewed exclusions, the final semantic audit contains one retained same-label
+  validation-only wording variant and zero candidates crossing a frozen boundary
+  (`data/semantic-audit-v1.json`).
 - **Training:** `train.py` fine-tunes the commit-pinned
   `sentence-transformers/all-MiniLM-L6-v2` encoder with the fixed eight-label order and
   fixed 128-token padding/truncation. Long records use `[CLS]` + 63 head tokens + `[SEP]`
@@ -639,9 +644,10 @@ in `ml/purpose-classifier/README.md`.
 - **Tests:** the Python suite covers record validation, normalization, exact, lexical, and
   reviewed semantic duplicate handling, label-conflict failure, deterministic split
   membership, vague-eval isolation, frozen-set refresh/verification, deterministic review
-  sampling, embedding candidate thresholds, fixed head-tail tokenization, QAT checkpoint
-  compatibility and gradient flow, zero-inclusive affine ranges, classification metrics,
-  ECE, confidence-threshold nesting, and the all-label-pairs routing damage bound.
+  sampling, fail-closed review finalization/application and corpus-drift checks, embedding
+  candidate thresholds, fixed head-tail tokenization, QAT checkpoint compatibility and
+  gradient flow, zero-inclusive affine ranges, classification metrics, ECE,
+  confidence-threshold nesting, and the all-label-pairs routing damage bound.
 
 ### 11.2 Verified commands and observed state
 
@@ -651,6 +657,7 @@ Run from the repository root:
 python3 ml/purpose-classifier/validate-data.py
 python3 ml/purpose-classifier/prepare_data.py
 ml/purpose-classifier/.venv/bin/python ml/purpose-classifier/audit_data.py
+ml/purpose-classifier/.venv/bin/python ml/purpose-classifier/review_data.py
 python3 -m unittest discover -s ml/purpose-classifier/tests -p 'test_*.py' -v
 ```
 
@@ -662,7 +669,9 @@ At handoff these produce:
   frozen test**; and
 - semantic audit: **12,280 records audited; 1 retained same-label candidate, 0 crossing a
   frozen boundary; 1,219 prompts sampled for planned human review**; and
-- tests: **29 passed**.
+- review check: **0/1,219 human decisions complete; finalization correctly remains
+  unavailable**; and
+- tests: **34 passed**.
 
 The first full three-epoch CPU experiment ran all 9,824 train and 1,228 validation records.
 Validation accuracy improved monotonically (74.67% → 76.95% → 77.52%) under the then-current
@@ -757,9 +766,11 @@ The next agent should continue work items 2, 3, and 5 in this order:
 
 1. **Complete the planned human review.** The deterministic 1,219-row CSV is at
    `.artifacts/human-review-v1.csv`; review purpose, secondary purpose, and difficulty,
-   then apply relabel/reject decisions to canonical data. Exact generator model IDs and
-   sampling parameters were not retained; keep that limitation explicit rather than
-   guessing provenance.
+   then run `review_data.py --finalize`. The validator now fails closed on incomplete,
+   malformed, duplicated, or stale rows, and `prepare_data.py --human-review` applies the
+   resulting ledger reproducibly. Current checked progress is **0/1,219**. Exact generator
+   model IDs and sampling parameters were not retained; keep that limitation explicit
+   rather than guessing provenance.
 2. **Strengthen the narrow PyTorch pass with reviewed data.** The validation-selected
    boundary run clears frozen accuracy at 95.09%, but only by one record and without
    improving the named boundary or shipped-planning slices. Stop spending frozen-set looks

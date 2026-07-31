@@ -53,6 +53,7 @@
       "reviewedPurpose",
       "reviewedSecondary",
       "reviewedDifficulty",
+      "reviewedSlice",
       "reviewStatus"
     ],
     "samplePurposeCounts": {

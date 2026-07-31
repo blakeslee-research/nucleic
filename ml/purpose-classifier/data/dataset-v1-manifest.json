@@ -9,7 +9,7 @@
     "nearDuplicateThreshold": 0.92,
     "retainedRecords": 12193,
     "reviewPath": "ml/purpose-classifier/data/curation-review-v1.json",
-    "reviewSha256": "2db763df027b545b4fd654108dcadb0717f9c9c0a63555bf8cea26b791cda370",
+    "reviewSha256": "625251a98bcdcde0bee074e3bba3c564af4347eb7955497a9c3e018aae00b30f",
     "vagueEvalPolicy": "validation/test only"
   },
   "datasetVersion": "purpose-dataset-v1",

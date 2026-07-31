@@ -75,10 +75,11 @@
       "purpose",
       "secondary",
       "difficulty",
+      "slice",
       "review status",
       "notes"
     ],
     "generatedArtifact": "ml/purpose-classifier/.artifacts/human-review-v1.csv",
-    "completionRule": "Every sampled row must be marked accept, relabel, or reject by a human reviewer; relabel/reject decisions are applied to canonical source data before dataset-v1 can be called fully curated."
+    "completionRule": "Every sampled row must be marked accept, relabel, or reject by a human reviewer. review_data.py validates the exact sample and writes a versioned complete ledger; prepare_data.py applies relabel/reject decisions before splitting. The revised split and frozen evaluation must then be intentionally reviewed and versioned before the dataset can be called fully curated."
   }
 }
