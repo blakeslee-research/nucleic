@@ -651,11 +651,12 @@ in `ml/purpose-classifier/README.md`.
   W8A8 candidate with the exporter's same deterministic stratified validation sample and
   the closest Core ML-supported form of its quantization policy: asymmetric uint8
   activations and embedding weights plus symmetric per-channel int8 linear weights.
-  It preserves a second manifest and enforces the 25 MiB shipping budget. `eval.py` can
-  score Core ML with explicit compute units and fails the gated path unless a supplied
-  ONNX reference reaches 99.5% scorable label agreement. `inspect_coreml.py` records
-  preferred/supported devices and both operation-count and estimated-cost ANE shares from
-  `MLComputePlan`.
+  Its bounded temporary-package lifecycle works around Core ML Tools retaining a complete
+  weight copy per calibration prediction until process exit. It preserves a second manifest
+  and enforces the 25 MiB shipping budget. `eval.py` can score Core ML with explicit compute
+  units and fails the gated path unless a supplied ONNX reference reaches 99.5% scorable
+  label agreement. `inspect_coreml.py` records preferred/supported devices and both
+  operation-count and estimated-cost ANE shares from `MLComputePlan`.
 - **Tests:** the Python suite covers record validation, normalization, exact, lexical, and
   reviewed semantic duplicate handling, label-conflict failure, deterministic split
   membership, vague-eval isolation, frozen-set refresh/verification, deterministic review
