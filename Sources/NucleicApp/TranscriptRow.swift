@@ -544,10 +544,9 @@ struct TranscriptRow: View, Equatable {
     }
 
     /// The most characters of a tool result / subagent report a card lays out when revealed.
-    /// The transcript's VStack is deliberately eager (see SessionDetailView), so a revealed
-    /// `Text` of a multi-megabyte result is laid out synchronously on the main thread — at
-    /// that size, a freeze. 100k characters keeps every ordinary output intact (the full
-    /// text is still on the item; only the rendering is capped).
+    /// A revealed `Text` is laid out synchronously on the main thread even when its surrounding
+    /// history is virtualized; at multi-megabyte size that still freezes the visible segment.
+    /// 100k characters keeps ordinary output intact (the full text remains on the item).
     static let outputDisplayCap = 100_000
 
     /// `text` bounded to `outputDisplayCap` characters for rendering, plus how many were
@@ -802,7 +801,7 @@ private struct AuthErrorRow: View {
                     .tint(palette.accent)
                 }
                 Button {
-                    // Un-animated: a height-changing disclosure inside the eager transcript
+                    // Un-animated: a height-changing disclosure inside the transcript
                     // (see ToolCallRow's tap handler for the full rationale).
                     showingDetails.toggle()
                 } label: {
@@ -1002,7 +1001,7 @@ private struct UserMessageBubble: View {
             }
             if isTruncated {
                 Button {
-                    // Un-animated: a height-changing disclosure inside the eager transcript
+                    // Un-animated: a height-changing disclosure inside the transcript
                     // (see ToolCallRow's tap handler for the full rationale).
                     expanded.toggle()
                 } label: {
@@ -1376,13 +1375,12 @@ private struct ToolCallRow: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     guard expandable else { return }
-                    // Deliberately NOT animated (here and in every transcript disclosure):
-                    // the transcript's VStack lays out eagerly, so animating a row's height
-                    // re-lays the whole chat once per animation frame — a click on a card in
-                    // a long chat stalled the main thread for seconds (spin report, Jul 12),
-                    // and the per-frame layout/commit storm is implicated in a permanent
-                    // main-thread wedge on macOS 26 beta (Jul 14). One un-animated pass is
-                    // the cheap, safe shape for a disclosure inside this eager stack.
+                    // Deliberately NOT animated (here and in every transcript disclosure).
+                    // Long histories are now segmented, but a height animation still changes the
+                    // lazy document estimate once per frame and an expanded group can contain many
+                    // eager children. That layout/commit storm stalled for seconds in the Jul 12
+                    // spin report and was implicated in a permanent Jul 14 main-thread wedge.
+                    // One un-animated pass is the cheap, safe shape.
                     expanded.toggle()
                 }
             if !locks.isEmpty {
@@ -1494,9 +1492,9 @@ private struct ToolCallRow: View {
         // the error-red "user doesn't want to proceed" scolding (see `canceledResultNote`).
         let canceled = TranscriptRow.canceledResultNote(output)
         let isError = result?.isError == true && canceled == nil
-        // A huge output is laid out bounded (`outputDisplayCap`) — the eager transcript
-        // stack lays this Text out synchronously, so an uncapped multi-MB result freezes
-        // the app. The Markdown sniff also runs on the capped text, not the whole string.
+        // A huge output is laid out bounded (`outputDisplayCap`) — this visible segment lays the
+        // Text synchronously, so an uncapped multi-MB result still freezes the app. The Markdown
+        // sniff also runs on the capped text, not the whole string.
         let (shown, elided) = TranscriptRow.cappedOutput(canceled ?? output)
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: canceled != nil
@@ -1636,7 +1634,7 @@ private struct ToolGroupRow: View {
     @State private var blockExpanded = false
 
     /// Expanded per-call rows reveal in bounded batches, exactly like
-    /// `SubagentActivityStream.stepBatch`: the transcript lays out eagerly, and
+    /// `SubagentActivityStream.stepBatch`: this card's expanded children lay out eagerly, and
     /// `coalesceToolRuns` puts no upper bound on a run's length — a subagent's long tool
     /// loop arrives here as ONE group (bypassing the stream's per-child batching), and a
     /// single tap that laid out hundreds of rows at once stalled the main thread and froze
@@ -2365,11 +2363,10 @@ private struct SubagentActivityStream: View {
     /// that hasn't streamed anything yet) but the subagent returned a final report.
     var fallbackReport: String? = nil
 
-    /// Nested rows lay out eagerly (the transcript is deliberately non-lazy so its scroll
-    /// anchor lands at the true bottom), so revealing a subagent that produced hundreds of
-    /// steps all at once stalls the main thread and beachballs the app. Reveal them in bounded
-    /// batches instead: the first `stepBatch` when the card expands, then `stepBatch` more per
-    /// tap — so no single interaction ever lays out an unbounded tree.
+    /// Nested rows inside this one card lay out eagerly even though long top-level history is
+    /// virtualized, so revealing hundreds of steps at once stalls the main thread. Reveal them
+    /// in bounded batches instead: the first `stepBatch` when the card expands, then `stepBatch`
+    /// more per tap — so no single interaction ever lays out an unbounded tree.
     private static let stepBatch = 40
     @State private var shown = stepBatch
 
@@ -2389,7 +2386,7 @@ private struct SubagentActivityStream: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if let fallbackReport {
             // Bounded like a tool result body: a subagent can return a huge report, and an
-            // uncapped Text of it would stall the eager transcript layout on reveal.
+            // uncapped Text would stall its visible segment when revealed.
             let (shown, elided) = TranscriptRow.cappedOutput(fallbackReport)
             VStack(alignment: .leading, spacing: 6) {
                 Text(shown)
@@ -2553,9 +2550,9 @@ private struct OrchestrationPlanCard: View {
     var onOpenSubagents: (() -> Void)?
 
     /// How many worker rows the card lists before deferring to the panel. Sized to stay a transcript
-    /// card rather than a scrolling list of its own — the transcript lays out eagerly, so an
-    /// unbounded fan-out rendered inline would stall the main thread the way `SubagentActivityStream`
-    /// guards against.
+    /// card rather than a scrolling list of its own. Its rows are eager within the card, so an
+    /// unbounded fan-out would still stall the main thread the way `SubagentActivityStream` guards
+    /// against.
     private static let inlineLimit = 8
 
     private let accent = AppTheme.orchestra

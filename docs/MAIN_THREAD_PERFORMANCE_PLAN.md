@@ -1,6 +1,6 @@
 # Main-Thread Performance Plan
 
-## Status (2026-07-20)
+## Status (2026-07-31)
 
 - **Item 2 — done.** `SessionUIProjector` (one actor per live session) reduces each
   controller stream off-main and commits batched deltas (~11/s open, ~3/s background);
@@ -26,7 +26,12 @@
   result-fenced scopes), and a pinned watermark records *why* it can't advance
   (`WatermarkHint`) so quiet ticks validate only the new events instead of rescanning the
   unsealed region. Previously the open Task's whole scope refolded on every display tick —
-  O(scope²) across the run.
+  O(scope²) across the run. Extended 2026-07-31: settled long-history layout is now
+  virtualized in stable twelve-row segments above 96 projected rows; ordinary chats retain
+  exact eager sizing. Segment ranges append incrementally, the initial tail stays protected by
+  the loaded-content gate + hidden settle + explicit bottom pin, and scroll geometry mutates
+  view state only on actual follow-threshold transitions rather than once per pixel. Contracts:
+  `TranscriptRenderSegmenterTests`, `TranscriptScrollFollowPolicyTests`.
 - **Item 5 — done.** Literal `type` payloads over the host surface are bounded
   (`MacVMEngine.typeLongSurfaceText`): text ≤ 64 chars keeps the direct low-latency path;
   longer text routes through the in-guest agent's `type` op when available (typed in-guest,
