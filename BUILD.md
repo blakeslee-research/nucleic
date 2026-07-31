@@ -80,6 +80,12 @@ support every clonefile/framework-symlink operation used by SwiftPM binary-targe
   `$HOME/.nucleic-scratch/<hash>` on the guest-local disk.
 - `NUCLEIC_SCRATCH_PATH` remains the explicit override.
 
+Before Swift targets build, [`scripts/lib/guard-swift-cache.sh`](scripts/lib/guard-swift-cache.sh)
+fingerprints the active Swift executable/version, Xcode, and macOS SDK. If that identity changed,
+it removes only the scratch directory's generated `out` tree. This prevents stale explicit-module
+scan records (commonly surfaced as missing `_AtomicsShims` or `CNIO*` modules after changing Swift
+snapshots) while preserving repositories, dependency checkouts, and downloaded binary artifacts.
+
 The Makefile and macOS build/package scripts already consume this helper. Direct Swift invocations
 should pass `$(bash scripts/lib/build-scratch.sh)`.
 

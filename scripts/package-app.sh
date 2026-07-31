@@ -113,6 +113,9 @@ clean_icloud_dupes
 # (and vice versa). Empty on the host; a --scratch-path redirect on the virtiofs share.
 # Must be passed to BOTH the build and the --show-bin-path query so they agree. See
 # scripts/lib/build-scratch.sh and BUILD.md "Cross-environment builds".
+# Before resolving the scratch arguments, invalidate generated SwiftBuild products if the active
+# Swift snapshot, Xcode, or SDK changed. This preserves dependency checkouts and binary downloads.
+bash "$ROOT/scripts/lib/guard-swift-cache.sh" "$ROOT"
 SCRATCH_ARGS="$(bash "$ROOT/scripts/lib/build-scratch.sh" "$ROOT")"
 
 # Debug info: SwiftBuild's release build generates a .dSYM via dsymutil, whose DWARF verifier

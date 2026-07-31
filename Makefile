@@ -45,37 +45,43 @@ TAILSCALE_XCFRAMEWORK := third_party/TailscaleKit/TailscaleKit.xcframework
 $(TAILSCALE_XCFRAMEWORK): scripts/build-tailscalekit.sh
 	./scripts/build-tailscalekit.sh
 
-.PHONY: dev run canary beta rc stable test clean tailscalekit app-dev app-canary app-beta app-rc app-stable apps \
+.PHONY: swift-cache-guard dev run canary beta rc stable test clean tailscalekit app-dev app-canary app-beta app-rc app-stable apps \
         dmg-canary dmg-beta dmg-rc dmg-stable release-canary release-beta release-rc release-stable \
         ios-release ios-release-beta ios-release-canary \
         sync-versions edge-deps edge-build edge-test edge-deploy \
         runner-deps runner-build runner-test runner-deploy
 
+# SwiftBuild's explicit-module cache can survive a Swift snapshot/Xcode beta change and retain
+# dependency-scan records for generated C shims that no longer exist. Preserve fetched dependencies
+# but invalidate generated products whenever the active compiler/SDK identity changes.
+swift-cache-guard:
+	@bash ./scripts/lib/guard-swift-cache.sh "$(CURDIR)"
+
 ## tailscalekit: build the vendored TailscaleKit.xcframework (Tailnet sync transport)
 tailscalekit: $(TAILSCALE_XCFRAMEWORK)
 
 ## dev: build the dev channel (process: nucleic-local; Tailnet is optional — `make tailscalekit` to include it)
-dev:
+dev: swift-cache-guard
 	NUCLEIC_CHANNEL=dev swift build $(SCRATCH) $(BUILDSYS) --product nucleic-local
 
 ## run: build + launch the dev channel (Tailnet is optional — `make tailscalekit` to include it)
-run:
+run: swift-cache-guard
 	NUCLEIC_CHANNEL=dev swift run $(SCRATCH) $(BUILDSYS) nucleic-local
 
 ## canary: build the canary channel, release-optimized (process: nucleic-canary)
-canary: $(TAILSCALE_XCFRAMEWORK)
+canary: swift-cache-guard $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=canary swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-canary
 
 ## beta: build the beta channel, release-optimized (process: nucleic-beta)
-beta: $(TAILSCALE_XCFRAMEWORK)
+beta: swift-cache-guard $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=beta swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-beta
 
 ## rc: build the release-candidate channel, release-optimized (process: nucleic-rc)
-rc: $(TAILSCALE_XCFRAMEWORK)
+rc: swift-cache-guard $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=rc swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic-rc
 
 ## stable: build the stable/prod channel, release-optimized (process: nucleic)
-stable: $(TAILSCALE_XCFRAMEWORK)
+stable: swift-cache-guard $(TAILSCALE_XCFRAMEWORK)
 	NUCLEIC_CHANNEL=stable swift build -c release $(SCRATCH) $(BUILDSYS) --product nucleic
 
 ## app-dev: package the dev channel as dist/Nucleic Dev.app
@@ -159,7 +165,7 @@ ios-release-canary:
 ios-release: ios-release-beta
 
 ## test: run the test suite
-test:
+test: swift-cache-guard
 	swift test $(SCRATCH) $(BUILDSYS)
 
 ## clean: remove build products
