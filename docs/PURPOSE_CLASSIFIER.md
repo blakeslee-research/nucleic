@@ -655,11 +655,13 @@ in `ml/purpose-classifier/README.md`.
   operations because Core ML Tools' global pass also selects integer embedding-index
   additions and emits an invalid mixed-dtype quantize operation.
   Its bounded temporary-package lifecycle works around Core ML Tools retaining a complete
-  weight copy per calibration prediction until process exit. It preserves a second manifest
-  and enforces the 25 MiB shipping budget. `eval.py` can score Core ML with explicit compute
-  units and fails the gated path unless a supplied ONNX reference reaches 99.5% scorable
-  label agreement. `inspect_coreml.py` records preferred/supported devices and both
-  operation-count and estimated-cost ANE shares from `MLComputePlan`.
+  weight copy per calibration prediction until process exit. A source-, policy-, and
+  sample-bound A8 cache prevents weight-stage retries from repeating calibration. It
+  preserves a second manifest and enforces the 25 MiB shipping budget. `eval.py` can score
+  Core ML with explicit compute units and fails the gated path unless a supplied ONNX
+  reference reaches 99.5% scorable label agreement. `inspect_coreml.py` records
+  preferred/supported devices and both operation-count and estimated-cost ANE shares from
+  `MLComputePlan`.
 - **Tests:** the Python suite covers record validation, normalization, exact, lexical, and
   reviewed semantic duplicate handling, label-conflict failure, deterministic split
   membership, vague-eval isolation, frozen-set refresh/verification, deterministic review
