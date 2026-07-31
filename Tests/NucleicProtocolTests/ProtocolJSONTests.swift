@@ -28,6 +28,23 @@ import Testing
         #expect(try ProtocolJSON.decode(HostMsg.self, from: json) == msg)
     }
 
+    @Test func promptRoutingDecisionRoundTripsAndRemainsBackwardCompatible() throws {
+        let decision = PromptRoutingDecision(
+            purpose: "debugging", level: 2, model: "gpt-5.6-sol", effort: "high",
+            reason: "Debugging · Deep — selected for diagnosis")
+        let chunk = TextChunk(
+            messageID: "user-1", text: "Why does this crash?", isPartial: false,
+            routing: decision)
+        let encoded = try JSONEncoder().encode(chunk)
+        #expect(try JSONDecoder().decode(TextChunk.self, from: encoded) == chunk)
+
+        // Transcripts written before routing provenance existed have no `routing` key.
+        let legacy = Data(#"{"messageID":"user-1","text":"hello","isPartial":false}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(TextChunk.self, from: legacy)
+        #expect(decodedLegacy.routing == nil)
+        #expect(decodedLegacy.text == "hello")
+    }
+
     /// The C ABI hands C# a UTF-8 `String`, not `Data` — the string form must be the same bytes.
     @Test func stringAndDataFormsAgree() throws {
         let msg = ClientMsg.interrupt(sid)

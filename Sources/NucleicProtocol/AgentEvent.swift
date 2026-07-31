@@ -131,11 +131,44 @@ public struct TextChunk: Sendable, Codable, Equatable {
     /// the top-level conversation. Optional, so older transcripts (which lack it) decode as nil.
     public let parentToolCallID: String?
 
-    public init(messageID: String, text: String, isPartial: Bool, parentToolCallID: String? = nil) {
+    /// The Intelligence router decision that applied to this user turn. Present only on
+    /// Nucleic-injected `userText` events when automatic routing chose the model; assistant and
+    /// thinking chunks leave it nil. Captured on the event rather than read from mutable session
+    /// metadata so an old transcript row stays truthful after the slider or model changes.
+    public let routing: PromptRoutingDecision?
+
+    public init(
+        messageID: String, text: String, isPartial: Bool,
+        parentToolCallID: String? = nil, routing: PromptRoutingDecision? = nil
+    ) {
         self.messageID = messageID
         self.text = text
         self.isPartial = isPartial
         self.parentToolCallID = parentToolCallID
+        self.routing = routing
+    }
+}
+
+/// Immutable, display-ready provenance for one automatically routed prompt. Strings keep this
+/// wire/transcript type independent of NucleicCore's routing matrix while preserving enough
+/// information for every client to explain both the classification and the concrete choice.
+public struct PromptRoutingDecision: Sendable, Codable, Equatable {
+    /// `PromptPurpose.rawValue` at the time the prompt was sent.
+    public let purpose: String
+    /// `IntelligenceLevel.rawValue` selected by the user.
+    public let level: Int
+    /// Concrete model SKU and provider effort that actually drove the turn.
+    public let model: String
+    public let effort: String
+    /// Human-readable classifier provenance plus the router's model-choice rationale.
+    public let reason: String
+
+    public init(purpose: String, level: Int, model: String, effort: String, reason: String) {
+        self.purpose = purpose
+        self.level = level
+        self.model = model
+        self.effort = effort
+        self.reason = reason
     }
 }
 

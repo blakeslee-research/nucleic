@@ -314,6 +314,44 @@ struct SessionControllerTests {
         #expect(session.routedReason == nil)
     }
 
+    @Test func routedPromptCapturesImmutableDecisionInTranscript() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend, effort: "high")
+        defer { cleanup() }
+
+        await controller.setModel("gpt-5.6-sol")
+        await controller.setRoutingNote(RoutingNote(
+            purpose: .debugging, level: .deep,
+            reason: "Debugging · Deep — strongest diagnosis route. Classified by custom: stack trace"))
+        await controller.start(prompt: AgentInput(text: "Why does this crash?"))
+        await controller.join()
+
+        let events = await controller.transcriptSoFar()
+        guard let first = events.first, case .userText(let chunk) = first.kind else {
+            Issue.record("expected injected user transcript event")
+            return
+        }
+        #expect(chunk.routing == PromptRoutingDecision(
+            purpose: PromptPurpose.debugging.rawValue,
+            level: IntelligenceLevel.deep.rawValue,
+            model: "gpt-5.6-sol",
+            effort: "high",
+            reason: "Debugging · Deep — strongest diagnosis route. Classified by custom: stack trace"))
+
+        // Later session changes cannot alter the already-persisted event's explanation.
+        await controller.setModel("claude-haiku-4-5")
+        await controller.setRoutingNote(nil)
+        let persistedEvents = await controller.transcriptSoFar()
+        guard let firstPersisted = persistedEvents.first,
+              case .userText(let persisted) = firstPersisted.kind
+        else {
+            Issue.record("expected persisted user transcript event")
+            return
+        }
+        #expect(persisted.routing?.model == "gpt-5.6-sol")
+        #expect(persisted.routing?.purpose == PromptPurpose.debugging.rawValue)
+    }
+
     @Test func persistsCanonicalTranscriptJSONL() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
         let (controller, url, cleanup) = try makeController(backend: backend)

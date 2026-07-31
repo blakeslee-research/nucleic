@@ -1141,7 +1141,10 @@ public actor SessionController {
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
-        consume(backend.start(run), injectingUserText: prompt.plainText)
+        // Snapshot routing provenance before the asynchronous stream task begins. A slider/model
+        // change after launch must not rewrite what this prompt actually ran with.
+        let userChunk = prompt.plainText.flatMap { $0.isEmpty ? nil : makeUserChunk($0) }
+        consume(backend.start(run), injectingUserChunk: userChunk)
     }
 
     /// Reattach to the backend's native session and continue from `lastSeq + 1`.
@@ -1176,15 +1179,15 @@ public actor SessionController {
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
-        consume(backend.resume(spec), injectingUserText: nil)
+        consume(backend.resume(spec), injectingUserChunk: nil)
     }
 
     private func consume(
-        _ stream: AsyncThrowingStream<AgentEvent, Error>, injectingUserText userText: String?
+        _ stream: AsyncThrowingStream<AgentEvent, Error>, injectingUserChunk userChunk: TextChunk?
     ) {
         runTask = Task {
-            if let userText, !userText.isEmpty {
-                await ingest(synthetic(.userText(makeUserChunk(userText))))
+            if let userChunk {
+                await ingest(synthetic(.userText(userChunk)))
             }
             do {
                 for try await event in stream {
@@ -1343,7 +1346,7 @@ public actor SessionController {
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
-            consume(backend.resume(spec), injectingUserText: nil)
+            consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
             // No turn has run yet → this message starts the session.
             let run = RunSpec(
@@ -1366,13 +1369,30 @@ public actor SessionController {
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
-            consume(backend.start(run), injectingUserText: nil)
+            consume(backend.start(run), injectingUserChunk: nil)
         }
     }
 
     private func makeUserChunk(_ text: String) -> TextChunk {
         userTurnCount += 1
-        return TextChunk(messageID: "user-\(userTurnCount)", text: text, isPartial: false)
+        return TextChunk(
+            messageID: "user-\(userTurnCount)", text: text, isPartial: false,
+            routing: currentPromptRoutingDecision())
+    }
+
+    /// Build the immutable per-turn snapshot rendered under a user bubble. A manual model pick
+    /// clears the session's routing fields, which deliberately makes this nil: in that case no
+    /// classifier/router chose the model, so the transcript must not imply that one did.
+    private func currentPromptRoutingDecision() -> PromptRoutingDecision? {
+        guard let purpose = session.routedPurpose,
+              let level = session.routedLevel,
+              let model = session.model,
+              let effort = resolvedEffort,
+              let reason = session.routedReason
+        else { return nil }
+        return PromptRoutingDecision(
+            purpose: purpose, level: level, model: model,
+            effort: effort, reason: reason)
     }
 
     // MARK: - Revert (undo to a point)

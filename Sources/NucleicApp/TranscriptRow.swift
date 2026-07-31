@@ -571,6 +571,7 @@ struct TranscriptRow: View, Equatable {
             // the rest, since the user turn is also non-response text.)
             UserMessageBubble(
                 text: chunk.text,
+                routing: chunk.routing,
                 worktreeRoot: store.openSession?.worktreePath,
                 onRevert: onRevert.map { revert in { revert(event.seq) } })
                 .padding(.vertical, 4)
@@ -907,6 +908,9 @@ private struct UserMessageBubble: View {
     /// The user's own text, with any attachment reference block split back out (see
     /// `AttachmentMaterializer.split`) so it renders as previews rather than a raw path list.
     let text: String
+    /// Immutable purpose/model provenance captured when this turn was sent. Older and manually
+    /// routed messages have none and render exactly as they did before.
+    let routing: PromptRoutingDecision?
     /// Attachment paths (relative to `worktreeRoot`) pulled out of the raw message, rendered
     /// as inline image previews / file cards beneath the bubble. Empty for an ordinary message.
     let attachmentPaths: [String]
@@ -917,9 +921,13 @@ private struct UserMessageBubble: View {
     @State private var hovering = false
     @State private var expanded = false
 
-    init(text rawText: String, worktreeRoot: String?, onRevert: (() -> Void)?) {
+    init(
+        text rawText: String, routing: PromptRoutingDecision?,
+        worktreeRoot: String?, onRevert: (() -> Void)?
+    ) {
         let split = AttachmentMaterializer.split(augmentedMessage: rawText)
         self.text = split.text
+        self.routing = routing
         self.attachmentPaths = split.attachmentPaths
         self.worktreeRoot = worktreeRoot
         self.onRevert = onRevert
@@ -989,6 +997,9 @@ private struct UserMessageBubble: View {
                         .frame(alignment: .trailing)
                 }
             }
+            if let routing {
+                promptRoutingNote(routing)
+            }
             if isTruncated {
                 Button {
                     // Un-animated: a height-changing disclosure inside the eager transcript
@@ -1017,6 +1028,35 @@ private struct UserMessageBubble: View {
         }
         .onHover { hovering = $0 }
         .animation(.easeInOut(duration: 0.12), value: hovering)
+    }
+
+    /// A deliberately quiet audit line under the user's bubble. It stays expanded because the
+    /// point is transparency, not another inspector users must discover; ordinary/manual turns
+    /// omit the row entirely. The immutable decision came from the transcript event, so the model
+    /// and explanation remain those that applied to this turn even if routing changes later.
+    private func promptRoutingNote(_ decision: PromptRoutingDecision) -> some View {
+        let purpose = PromptPurpose(rawValue: decision.purpose)?.displayName ?? decision.purpose
+        let level = IntelligenceLevel(rawValue: decision.level)?.displayName
+            ?? String(decision.level)
+        let model = ModelCatalog.displayName(decision.model)
+        let effort = ModelCatalog.effortDisplayName(decision.effort)
+        return VStack(alignment: .trailing, spacing: 1) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.caption2)
+                Text("Purpose: \(purpose) · \(level) → \(model) · \(effort)")
+                    .font(.caption.weight(.medium))
+            }
+            Text("Why: \(decision.reason)")
+                .font(.caption2)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: 560, alignment: .trailing)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "Inferred purpose \(purpose). Chose \(model), \(effort), at \(level). \(decision.reason)")
     }
 
     /// Hidden copies of the message — one clipped to `collapsedLineLimit`, one unbounded —
