@@ -798,6 +798,28 @@ specific to quantization robustness and that the int8 artifact is the candidate 
 Container CPU latency is not an accelerator result; target-runtime latency and
 energy/residency remain open hardware gates.
 
+A real-traffic augmentation experiment is now staged from
+`.artifacts/nucleic-history-first-prompts.labeled.jsonl`. The source contains 1,069
+human-validated first prompts. The deterministic training-only builder excludes 13
+`vague-eval` rows to preserve the abstention contract and three 0.92-near-duplicate
+history rows; there is no exact overlap with the canonical train, validation, synthetic
+test, or 87 classifiable shipped fixtures. The resulting split contains **10,877 train,
+1,228 validation, and 1,141 synthetic test records**. Validation and test are byte-for-byte
+identical to dataset v1. The augmented train SHA-256 is
+`4e68c900a22a8e2ce93817eaec3d95e9bd7026ecd5adec946b10aae3aed04c25`.
+
+The teacher cache has been regenerated and record-key verified for all 10,877/1,228
+train/validation rows. A bounded PyTorch CPU canary passed cache binding, QAT
+backpropagation, validation selection, checkpoint save, and reload. MLX 0.32.0 CPU parity
+also passed (exact fake-quant primitives and checkpoint round trip, 4.77e-6 float-logit
+maximum error, exact QAT predictions, and healthy gradients), but its two-batch training
+canary produced no progress after more than four minutes and was terminated. Do not use
+that fallback for the full run. The full matched recipe remains pending on Metal because
+the managed macOS runner could not provision a valid base image and host policy did not
+permit a Python process. Resume with the `First-prompt history augmentation experiment`
+commands in `ml/purpose-classifier/README.md`; do not treat this staged experiment as an
+accuracy result, and do not promote it from frozen v1 alone even if it improves.
+
 Direct float16 Core ML conversion subsequently completed on physical Apple Silicon. The
 45,218,688-byte ML Program scored **94.98% frozen (890/937)**, **94.98%** macro recall,
 and **94.17%** scored-hard accuracy at **1.51 ms p95** with CPU+Neural Engine compute
