@@ -161,6 +161,9 @@ public actor CodexExecBackend: AgentBackend {
         // `codex exec` is single-shot; SIGINT ends it, escalating to a group SIGKILL if it ignores
         // the interrupt so Stop always takes effect.
         handle?.interruptThenKill()
+        // Platform tools are served by a provider-neutral helper. Reap any host command it launched
+        // too, so Stop has the same whole-turn semantics as it does for Claude.
+        await platformToolRuntime.interruptPlatformToolProcesses()
     }
 
     /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill) is

@@ -708,10 +708,21 @@ public actor ClaudeCodeBackend: AgentBackend {
         // SIGKILLs the process group if it ignores the interrupt, so Stop always takes effect even
         // on a wedged agent. The session stays resumable — a follow-up turn re-spawns the process.
         handle?.interruptThenKill()
-        // Also reap any in-flight host command (a running `host_exec` build/test) AND its process
-        // tree — Stop means stop everything, and a leftover `swift test` would otherwise keep holding
-        // the shared trunk's build lock. Detached so interrupt() stays non-blocking; each reap
-        // self-bounds. runOnHost's own waitForExit then observes the kill and returns a real result.
+        interruptPlatformToolProcesses()
+    }
+
+    /// Stop the processes owned by this instance's provider-neutral platform-tool runtime.
+    ///
+    /// Claude uses those handlers directly, while Codex and every ACP agent own a helper
+    /// `ClaudeCodeBackend` solely to serve the same Nucleic tools. Keeping this operation separate
+    /// from ``interrupt`` is important for those helpers: setting their agent-level
+    /// `interruptRequested` flag would poison the next tool call even though no Claude run exists.
+    /// The concrete provider backends call this method from their own `interrupt()` implementations,
+    /// making the UI's Stop action reap `host_exec` process trees consistently for every agent type.
+    func interruptPlatformToolProcesses() {
+        // A leftover `swift test`/build would otherwise outlive the stopped turn and keep holding the
+        // shared trunk's build lock. Detached so Stop stays non-blocking; each tree reap self-bounds.
+        // `runOnHost`'s own wait observes the kill and returns a real terminated result.
         let handles = Array(inFlightHostHandles.values)
         inFlightHostHandles.removeAll()
         for handle in handles { Task { await handle.terminateTree() } }
