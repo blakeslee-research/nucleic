@@ -1080,11 +1080,11 @@ public final class AppStore: ConflictArbiter {
     /// later fetch fails, so a transient error doesn't blank the indicator).
     public private(set) var subscriptionUsage: SubscriptionUsage?
 
-    /// Codex (ChatGPT-subscription) usage — the two rolling rate-limit windows the `codex`
-    /// app-server pushes during a turn (`account/rateLimits/updated`). The Codex counterpart to
-    /// `subscriptionUsage`; unlike Claude's polled endpoint there's no fetch to poll, so this is
-    /// the newest snapshot any running Codex agent has reported (nil until the first one lands,
-    /// then held at the last good value). Drives the Codex quota card on the dashboard/settings.
+    /// Codex (ChatGPT-subscription) usage — the weekly limit the `codex` app-server reads when it
+    /// starts and pushes when it changes (`account/rateLimits/updated`). The Codex counterpart to
+    /// `subscriptionUsage`; this is the newest snapshot any running Codex agent has reported (nil
+    /// until the first one lands, then held at the last good value). Drives the Codex quota card on
+    /// the dashboard/settings.
     public private(set) var codexUsage: CodexUsage?
 
     /// Quota exclusions for Intelligence routing, derived from the same live snapshots the
@@ -8597,8 +8597,8 @@ public final class AppStore: ConflictArbiter {
             // The account-wide rate-limit window the CLI reports out of band: mirror the
             // latest one as the coarse fallback for the global quota indicator.
             if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
-            // Codex pushes its subscription windows the same out-of-band way (there's no endpoint
-            // to poll): keep the freshest snapshot for the Codex quota card, and re-push the
+            // Codex reports its subscription window out of band: keep the freshest snapshot for
+            // the Codex quota card, and re-push the
             // dashboard to paired phones only when it actually changed.
             if case .codexUsage(let usage) = event.kind, usage != codexUsage {
                 codexUsage = usage

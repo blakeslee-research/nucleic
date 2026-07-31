@@ -76,13 +76,23 @@ extension CodexUsage {
     /// the exec/core wire) and missing fields, since the shape is codex-internal and unversioned:
     /// returns `nil` only when no window can be read at all, so a malformed or empty snapshot
     /// never displaces a good one already on screen. `now` anchors the window's relative
-    /// `resetsInSeconds` to an absolute `resetsAt` (injectable for tests).
+    /// reset metadata to an absolute `resetsAt` (injectable for tests).
     public static func fromRateLimitsNotification(_ params: JSONValue, now: Date) -> CodexUsage? {
-        // The weekly window sits under `rateLimits` (app-server) / `rate_limits` (core), or,
-        // tolerantly, at the params root. Still keyed `secondary` on the wire — codex dropped
-        // the `primary` (~5-hour) window but kept the `secondary` key for the weekly one.
-        let root = params["rateLimits"] ?? params["rate_limits"] ?? params
-        guard let weekly = window(root["secondary"], now: now) else { return nil }
+        // `primary` and `secondary` are positional slots, not durable window identities. When
+        // Codex retired the short window it moved the surviving weekly window into `primary`.
+        // Prefer a day-scale window from either slot, then retain the old `secondary` fallback
+        // for captures that omitted duration metadata.
+        let byLimitID = params["rateLimitsByLimitId"] ?? params["rate_limits_by_limit_id"]
+        let root = params["rateLimits"] ?? params["rate_limits"]
+            ?? byLimitID?["codex"] ?? params
+        let primary = window(root["primary"], now: now)
+        let secondary = window(root["secondary"], now: now)
+        let weekly = [primary, secondary]
+            .compactMap { $0 }
+            .filter { ($0.windowMinutes ?? 0) >= 24 * 60 }
+            .max { ($0.windowMinutes ?? 0) < ($1.windowMinutes ?? 0) }
+            ?? secondary
+        guard let weekly else { return nil }
         return CodexUsage(weekly: weekly)
     }
 
@@ -91,10 +101,16 @@ extension CodexUsage {
         guard let value, value.objectValue != nil,
               let used = (value["usedPercent"] ?? value["used_percent"])?.numberValue
         else { return nil }
-        let minutes = (value["windowMinutes"] ?? value["window_minutes"])?.intValue
-        let resetsAt = (value["resetsInSeconds"] ?? value["resets_in_seconds"])?.numberValue
+        let minutes = (
+            value["windowDurationMins"] ?? value["window_duration_mins"]
+                ?? value["windowMinutes"] ?? value["window_minutes"]
+        )?.intValue
+        let absoluteReset = (value["resetsAt"] ?? value["resets_at"])?.numberValue
+            .map { Date(timeIntervalSince1970: $0) }
+        let relativeReset = (value["resetsInSeconds"] ?? value["resets_in_seconds"])?.numberValue
             .map { now.addingTimeInterval($0) }
         return CodexUsageWindow(
-            utilization: min(100, max(0, used)), windowMinutes: minutes, resetsAt: resetsAt)
+            utilization: min(100, max(0, used)), windowMinutes: minutes,
+            resetsAt: absoluteReset ?? relativeReset)
     }
 }

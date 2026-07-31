@@ -11,11 +11,14 @@ import Testing
 
     @Test func parsesCamelCaseAppServerShape() throws {
         let params: JSONValue = ["rateLimits": [
-            "secondary": ["usedPercent": 12, "windowMinutes": 10080]]]
+            "primary": [
+                "usedPercent": 12, "windowDurationMins": 10080,
+                "resetsAt": 1_700_003_600],
+            "secondary": nil]]
         let usage = try #require(CodexUsage.fromRateLimitsNotification(params, now: now))
         #expect(usage.weekly?.utilization == 12)
         #expect(usage.weekly?.windowMinutes == 10080)
-        #expect(usage.weekly?.resetsAt == nil)
+        #expect(usage.weekly?.resetsAt == Date(timeIntervalSince1970: 1_700_003_600))
         #expect(usage.peakUtilization == 12)
         #expect(usage.hasData)
     }
@@ -29,11 +32,28 @@ import Testing
         #expect(usage.weekly?.resetsAt == now.addingTimeInterval(60))
     }
 
-    @Test func ignoresRetiredPrimaryWindow() {
-        // Codex retired the short (~5-hour) window; a stray `primary` key on the wire is
-        // ignored rather than surfaced, since only the weekly limit is real now.
-        let params: JSONValue = ["rateLimits": ["primary": ["usedPercent": 42.5, "windowMinutes": 300]]]
+    @Test func ignoresLegacyShortPrimaryWindow() {
+        // On the old two-window schema, `primary` alone is the retired short window.
+        let params: JSONValue = ["rateLimits": [
+            "primary": ["usedPercent": 42.5, "windowDurationMins": 300]]]
         #expect(CodexUsage.fromRateLimitsNotification(params, now: now) == nil)
+    }
+
+    @Test func choosesWeeklyWindowAcrossLegacyTwoWindowShape() throws {
+        let params: JSONValue = ["rateLimits": [
+            "primary": ["usedPercent": 80, "windowDurationMins": 300],
+            "secondary": ["usedPercent": 20, "windowDurationMins": 10080]]]
+        let usage = try #require(CodexUsage.fromRateLimitsNotification(params, now: now))
+        #expect(usage.weekly?.utilization == 20)
+        #expect(usage.weekly?.windowMinutes == 10080)
+    }
+
+    @Test func parsesMultiBucketResponseWhenCompatibilityViewIsAbsent() throws {
+        let params: JSONValue = ["rateLimitsByLimitId": ["codex": [
+            "primary": ["usedPercent": 8, "windowDurationMins": 10080],
+            "secondary": nil]]]
+        let usage = try #require(CodexUsage.fromRateLimitsNotification(params, now: now))
+        #expect(usage.weekly?.utilization == 8)
     }
 
     @Test func clampsUtilizationAndDropsEmptySnapshots() {

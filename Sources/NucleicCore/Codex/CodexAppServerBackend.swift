@@ -429,6 +429,14 @@ public actor CodexAppServerBackend: AgentBackend {
                         nativeTranscriptPath: thread["path"]?.stringValue)),
                 nativeType: "thread/start")
 
+            // Populate account usage after the session's authoritative opening event.
+            // Notifications only describe changes, so a new app-server process may otherwise
+            // leave the quota card empty until Codex pushes an update.
+            if let snapshot = try? await rpc.request("account/rateLimits/read"),
+               let usage = CodexUsage.fromRateLimitsNotification(snapshot, now: configuration.now()) {
+                emit(.codexUsage(usage), nativeType: "account/rateLimits/read")
+            }
+
             let decoder = CodexAppServerDecoder()
 
             // 5. Start the turn (skip for a re-attach-only resume with no prompt).
