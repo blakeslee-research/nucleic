@@ -26,11 +26,16 @@
   result-fenced scopes), and a pinned watermark records *why* it can't advance
   (`WatermarkHint`) so quiet ticks validate only the new events instead of rescanning the
   unsealed region. Previously the open Task's whole scope refolded on every display tick —
-  O(scope²) across the run. Extended 2026-07-31: settled long-history layout is now
-  virtualized in stable twelve-row segments above 96 projected rows; ordinary chats retain
-  exact eager sizing. Segment ranges append incrementally, the initial tail stays protected by
-  the loaded-content gate + hidden settle + explicit bottom pin, and scroll geometry mutates
-  view state only on actual follow-threshold transitions rather than once per pixel. Contracts:
+  O(scope²) across the run. Extended 2026-07-31: long-history layout now keeps exact eager
+  geometry in stable twelve-row render batches. Coarse lazy virtualization was rejected after
+  completed transcripts demonstrated estimate corrections while scrolling: mixed-height
+  Markdown/tool batches moved the document even with no live output. Segment ranges still append
+  incrementally, and Equatable segment boundaries let settled subtrees and sizes be reused while
+  only the live batch changes. Initial/passive following keys off the rendered tail revision (so
+  autoship notes and other log entries count as the end); the ScrollView's first appearance is
+  gated by `AppStore.openTranscriptReadySessionID`, raised only after a post-hydration history
+  catch-up rather than the first nonempty message prefix. Continuous scroll geometry is quantized
+  into three threshold regions before it reaches the main actor. Contracts:
   `TranscriptRenderSegmenterTests`, `TranscriptScrollFollowPolicyTests`.
 - **Item 5 — done.** Literal `type` payloads over the host surface are bounded
   (`MacVMEngine.typeLongSurfaceText`): text ≤ 64 chars keeps the direct low-latency path;
@@ -193,9 +198,9 @@ transcript version changes. Port the stable-prefix incremental projection alread
 - Add prefix-by-prefix equivalence tests against `TranscriptProjection.items` for representative
   Claude, Codex, ACP, subagent, approval, error, and lock streams.
 
-After projection is incremental, measure eager `VStack` layout separately. If settled rows still
-dominate frame time, introduce segmented virtualization or cached row heights without regressing
-initial bottom anchoring.
+After projection is incremental, measure eager `VStack` layout separately. Keep stable eager render
+batches unless a future virtualized implementation can provide exact cached row heights: estimated
+heights regress both inertial scrolling and initial bottom anchoring on mixed transcript content.
 
 ### 5. Bound main-actor VM text injection
 

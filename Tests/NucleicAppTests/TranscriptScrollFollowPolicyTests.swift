@@ -4,6 +4,15 @@ import Testing
 
 @Suite("Transcript scroll following")
 struct TranscriptScrollFollowPolicyTests {
+    @Test func continuousGeometryCollapsesIntoThreeThresholdRegions() {
+        #expect(TranscriptScrollFollowPolicy.region(distanceToBottom: -20) == .atBottom)
+        #expect(TranscriptScrollFollowPolicy.region(distanceToBottom: 24) == .atBottom)
+        #expect(TranscriptScrollFollowPolicy.region(distanceToBottom: 25) == .hysteresis)
+        #expect(TranscriptScrollFollowPolicy.region(distanceToBottom: 64) == .hysteresis)
+        #expect(TranscriptScrollFollowPolicy.region(distanceToBottom: 65) == .away)
+        #expect(TranscriptScrollFollowPolicy.region(distanceToBottom: 10_000) == .away)
+    }
+
     @Test func streamedContentGrowthCannotDisengageFollowing() {
         #expect(TranscriptScrollFollowPolicy.following(
             current: true,

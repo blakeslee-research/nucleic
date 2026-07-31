@@ -1,14 +1,50 @@
+import Foundation
+import NucleicCore
 import Testing
 
 @testable import NucleicApp
 
-@Suite("Transcript render segmentation")
+@Suite("Transcript render batching")
 struct TranscriptRenderSegmenterTests {
-    @Test func smallTranscriptsKeepTheExactEagerLayout() {
-        #expect(!TranscriptRenderSegmenter.shouldVirtualize(
-            rowCount: TranscriptRenderSegmenter.virtualizationThreshold))
-        #expect(TranscriptRenderSegmenter.shouldVirtualize(
-            rowCount: TranscriptRenderSegmenter.virtualizationThreshold + 1))
+    @Test func renderedTailIncludesAStandaloneLogNoteAfterTheLastMessage() {
+        let session = SessionID(rawValue: "tail-note")
+        let items: [TranscriptItem] = [
+            .assistant(id: "answer", text: "Done", partial: false),
+            .event(AgentEvent(
+                sessionID: session,
+                seq: 42,
+                at: Date(timeIntervalSince1970: 0),
+                backend: .codex,
+                nativeType: nil,
+                kind: .note(NoteEvent(
+                    text: NoteEvent.autoshipPrefix + " merged into main"))))
+        ]
+
+        let revision = TranscriptRenderRevision(
+            session: session, transcriptVersion: 7, renderedItems: items)
+
+        #expect(revision.tailItemID == "seq-42")
+    }
+
+    @Test func streamingTheSameTailStillAdvancesItsRenderRevision() {
+        let items: [TranscriptItem] = [
+            .assistant(id: "answer", text: "partial", partial: true)
+        ]
+
+        let first = TranscriptRenderRevision(
+            session: nil, transcriptVersion: 10, renderedItems: items)
+        let next = TranscriptRenderRevision(
+            session: nil, transcriptVersion: 11, renderedItems: items)
+
+        #expect(first.tailItemID == next.tailItemID)
+        #expect(first != next)
+    }
+
+    @Test func aSmallTranscriptIsOneExactBatch() {
+        var segmenter = TranscriptRenderSegmenter()
+        let segments = segmenter.update(rowCount: TranscriptRenderSegmenter.rowsPerSegment - 1)
+
+        #expect(segments.map(\.range) == [0..<(TranscriptRenderSegmenter.rowsPerSegment - 1)])
     }
 
     @Test func segmentsAreContiguousAndBounded() {

@@ -381,6 +381,35 @@ struct AppStoreTests {
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
     }
 
+    @Test func reopenedTranscriptBecomesReadyWithItsTrailingLogEntry() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let sessionID = try await store.createSession(
+            in: project, title: "ship me", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        await store.noteToOpenSession(
+            NoteEvent.autoshipPrefix + " merged into main", icon: "checkmark.circle")
+        store.openSessionID = nil
+        #expect(store.openTranscriptReadySessionID == nil)
+        store.openSessionID = sessionID
+        #expect(store.openTranscriptReadySessionID == nil)
+
+        await store.awaitOpenSessionSettled()
+
+        #expect(store.openTranscriptReadySessionID == sessionID)
+        let finalEvent = try #require(store.openTranscript.last)
+        guard case .note(let note) = finalEvent.kind else {
+            Issue.record("expected the trailing autoship note to be the final loaded event")
+            return
+        }
+        #expect(note.text.contains("merged into main"))
+    }
+
     // MARK: - Ephemeral (out-of-project / Scratch) chats
 
     @Test func ephemeralChatUsesReservedProjectAndScratchDir() async throws {

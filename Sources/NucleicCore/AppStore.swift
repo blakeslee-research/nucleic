@@ -497,6 +497,10 @@ public final class AppStore: ConflictArbiter {
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
+            // A reload can outlive a quick A → Home → A round-trip. Cancel it before resetting
+            // readiness so that stale work for the same raw SessionID cannot raise the new
+            // selection's gate early; `reloadOpen` checks cancellation again at its commit edge.
+            reloadTask?.cancel()
             // Opening a real session supersedes any pending-Covalence provisioning view (item 5).
             if openSessionID != nil { openPendingCovalence = nil }
             // Tear down any open *remote* session subscription (mesh session sync): stop consuming
@@ -525,6 +529,7 @@ public final class AppStore: ConflictArbiter {
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
             openTranscriptVersion &+= 1
+            openTranscriptReadySessionID = nil
             openApprovals = []
             openSession = nil
             openSummary = ""
@@ -555,6 +560,13 @@ public final class AppStore: ConflictArbiter {
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
     public private(set) var openTranscript: [AgentEvent] = []
+    /// The selected session whose authoritative initial history has been installed in
+    /// `openTranscript`. Reset synchronously on every real selection change, then set by the
+    /// local reload (or remote catch-up) only after it has pulled the transcript through the
+    /// session's known tail. The macOS view gates the ScrollView's *first appearance* on this,
+    /// rather than on `openTranscript.isEmpty == false`: an early message-only snapshot must not
+    /// establish the initial bottom before trailing autoship/system notes arrive.
+    public private(set) var openTranscriptReadySessionID: SessionID?
     /// Monotonic token bumped on every assignment to `openTranscript` (the three writers:
     /// the session-switch reset above, `revertOpenSession`, and `applyOpenTranscript`). The
     /// transcript view keys its projection cache on this, so the many body re-evaluations
@@ -8876,11 +8888,9 @@ public final class AppStore: ConflictArbiter {
         // Opening a chat means the user sees its autoship failure note (if any), so retire
         // the sidebar's sticky "autoship failed" icon before we snapshot for display.
         await clearAutoShipFailedSeen(sessionID)
-        let snapshot = await controller.snapshot
+        let openingSnapshot = await controller.snapshot
         // Opening a chat marks it seen: clear any "completed but unopened" unread dot.
-        await reconcileUnseenCompletion(sessionID, snapshot)
-        let events = await controller.transcriptSoFar()
-        applyOpenTranscript(events, for: sessionID)
+        await reconcileUnseenCompletion(sessionID, openingSnapshot)
         // Bring back the Bash headlines the model already wrote for this chat, before either
         // the heuristic seed or the summary pass runs — so a reopened chat renders its real
         // lines instead of re-summarizing (or degrading to the deterministic merge).
@@ -8890,7 +8900,14 @@ public final class AppStore: ConflictArbiter {
         // rather than at launch because it is per-session work — the panel only ever renders the
         // open chat's feed (docs/NASH.md §9.4).
         await nashEvents.hydrate(sessionID: sessionID)
-        if sessionID == openSessionID {
+        // The awaits above intentionally happen before the readiness edge: autoship and other
+        // system work can append notes while a chat is opening. Pull snapshot then transcript
+        // once more (that order guarantees the history reaches at least snapshot.lastSeq), so the
+        // view's first layout includes every entry known at the end of hydration.
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar()
+        applyOpenTranscript(events, for: sessionID)
+        if !Task.isCancelled, sessionID == openSessionID {
             // Baseline the tool groups present at open as "history" for a chat carried
             // over from a previous run, so opening it doesn't retroactively AI-summarize
             // its whole transcript. A chat created this run has no history — leave it empty
@@ -8900,6 +8917,7 @@ public final class AppStore: ConflictArbiter {
                 : Set(openSummarizableUnits(events).map(\.signature))
             openSession = snapshot.session
             openApprovals = visibleApprovals(snapshot.pendingApprovals)
+            openTranscriptReadySessionID = sessionID
             // History is never AFM-summarized, so give its eligible families their final
             // heuristic line up front — otherwise the view's loading placeholder would spin
             // forever waiting on an AI line that's never generated.
@@ -9006,16 +9024,26 @@ public final class AppStore: ConflictArbiter {
         if !mirrorDiverged,
            let url = await mirrorStore.url(sessionID),
            let mirrored = try? TranscriptReader(url: url).read().events, !mirrored.isEmpty {
+            guard !Task.isCancelled else { return }
             applyOpenTranscript(mirrored, for: sessionID)
             seededSeq = mirrored.last?.seq ?? 0
+            markOpenTranscriptReadyIfCaughtUp(sessionID)
         }
         // Seeding happens above this guard on purpose: with no sync server running (or none yet
         // at launch) the mirror is all we have, and returning before the seed left the pane blank
         // for a session whose full history is sitting on disk.
-        guard let pc = peerClient else { return }
+        guard let pc = peerClient else {
+            // Offline: the persisted mirror is the authoritative history available now. Reveal
+            // it (including an intentionally empty mirror) rather than leave the detail blank.
+            if !Task.isCancelled, openSessionID == sessionID {
+                openTranscriptReadySessionID = sessionID
+            }
+            return
+        }
         let stream = await pc.openRemoteSession(sessionID, on: deviceID, sinceSeq: seededSeq)
         for await update in stream {
-            guard openSessionID == sessionID, openHostID == deviceID else { break }
+            guard !Task.isCancelled,
+                  openSessionID == sessionID, openHostID == deviceID else { break }
             switch update {
             case .snapshot(let snap):
                 // Merge (not replace) so the mirror-seeded history survives — the host's replay
@@ -9031,10 +9059,12 @@ public final class AppStore: ConflictArbiter {
                     .sessions.first(where: { $0.sessionID == sessionID }) {
                     openSession = Self.remoteSession(from: s)
                 }
+                markOpenTranscriptReadyIfCaughtUp(sessionID)
             case .events(let batch):
                 let known = Set(openTranscript.map(\.seq))
                 let merged = openTranscript + batch.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
+                markOpenTranscriptReadyIfCaughtUp(sessionID)
             case .approvalRequested(let req):
                 if !answeredApprovalIDs.contains(req.id),
                    !openApprovals.contains(where: { $0.id == req.id }) {
@@ -9053,9 +9083,28 @@ public final class AppStore: ConflictArbiter {
                 openTranscript = openTranscript.filter { $0.seq <= throughSeq }
                 openTranscriptVersion &+= 1
             case .disconnected:
+                // If the owner vanished mid-catch-up, show the best complete prefix we received
+                // instead of keeping an otherwise usable mirrored transcript hidden forever.
+                if openTranscriptReadySessionID == nil {
+                    openTranscriptReadySessionID = sessionID
+                }
                 lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
                 return
             }
+        }
+    }
+
+    /// Mark a remote open ready once the transcript reaches the owner's advertised canonical
+    /// tail. A zero cursor means the cached row predates `lastSeq`; any fetched/mirrored state is
+    /// then the best known history and is safe to reveal. Readiness is one-way until selection
+    /// changes, so a live owner advancing `lastSeq` cannot tear an already-visible ScrollView down.
+    private func markOpenTranscriptReadyIfCaughtUp(_ sessionID: SessionID) {
+        guard sessionID == openSessionID,
+              openTranscriptReadySessionID != sessionID else { return }
+        let expectedSeq = openSession?.lastSeq ?? 0
+        let loadedSeq = openTranscript.last?.seq ?? 0
+        if expectedSeq == 0 || loadedSeq >= expectedSeq {
+            openTranscriptReadySessionID = sessionID
         }
     }
 

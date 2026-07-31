@@ -52,6 +52,11 @@ struct SessionDetailView: View {
     /// Only an interactive/decelerating phase is allowed to disengage following (see
     /// `scrollableTranscript`), which prevents streaming text from flipping the gate itself.
     @State private var transcriptScrollPhase: ScrollPhase = .idle
+    /// The scroll geometry reduced to the only thresholds that affect bottom following. Keeping
+    /// the region (instead of the continuously-changing point distance) makes a long swipe update
+    /// SwiftUI state only as it crosses a boundary, and lets a newly-started drag apply the latest
+    /// geometry even when content growth crossed that boundary before the gesture began.
+    @State private var transcriptBottomRegion: TranscriptScrollFollowPolicy.Region = .atBottom
     /// True from an explicit jump (chevron / send) until geometry confirms arrival at the
     /// bottom. Scroll-phase and geometry callbacks are independently scheduled; without this
     /// latch, a stale deceleration reading can land after the jump and immediately disengage
@@ -1051,14 +1056,18 @@ struct SessionDetailView: View {
             events: store.openTranscript, worktreeRoot: store.openSession?.worktreePath)
         if !showDebugLines { result.items = result.items.filter { !$0.isDebug } }
         if !showLockEvents { result.items = result.items.filter { !$0.isLockEvent } }
-        // Auth cleanup and render segmentation are part of the same versioned memo. Both are
+        // Auth cleanup and render batching are part of the same versioned memo. Both are
         // whole-row-list operations and must not re-run for unrelated body updates (scroll phase,
         // hover, selection). The segmenter itself is incremental when a new row is appended.
         result.items = TranscriptRow.hidingResolvedAuthArtifacts(result.items)
         let viewResult = TranscriptViewProjection(
             items: result.items,
             segments: projectionCache.segmenter.update(rowCount: result.items.count),
-            lockLines: result.lockLines)
+            lockLines: result.lockLines,
+            revision: TranscriptRenderRevision(
+                session: token.session,
+                transcriptVersion: token.version,
+                renderedItems: result.items))
         projectionCache.token = token
         projectionCache.value = viewResult
         return viewResult
@@ -1077,10 +1086,10 @@ struct SessionDetailView: View {
         var items: [TranscriptItem]
         var segments: [TranscriptRenderSegment]
         var lockLines: [String: [NoteLock]]
-
-        var usesVirtualizedLayout: Bool {
-            TranscriptRenderSegmenter.shouldVirtualize(rowCount: items.count)
-        }
+        /// Changes only when the projection actually rendered by this view changes. During a
+        /// gesture `projectedTranscript()` returns the frozen cached value, so tail-follow work is
+        /// deferred with the rows and catches up once momentum ends.
+        var revision: TranscriptRenderRevision
     }
 
     /// Reference box for the memoized projection. A plain (unobserved) class, so mutating it
@@ -1088,7 +1097,10 @@ struct SessionDetailView: View {
     /// `@State` just keeps the same instance alive across this view's body re-evaluations.
     private final class ProjectionCache {
         var token: ProjectionToken?
-        var value = TranscriptViewProjection(items: [], segments: [], lockLines: [:])
+        var value = TranscriptViewProjection(
+            items: [], segments: [], lockLines: [:],
+            revision: TranscriptRenderRevision(
+                session: nil, transcriptVersion: 0, renderedItems: []))
         var segmenter = TranscriptRenderSegmenter()
         /// The stateful incremental projector: seals completed turns across calls. Lives in
         /// this unobserved box so its internal state survives body re-evaluations without
@@ -1122,9 +1134,14 @@ struct SessionDetailView: View {
         return status == .awaitingInput || status == .running
     }
 
-    /// True once the open session's transcript has been loaded (it's cleared
-    /// synchronously on open, then filled asynchronously by `reloadOpen`).
-    private var transcriptLoaded: Bool { !store.openTranscript.isEmpty }
+    /// True once the selected session's authoritative initial history has been installed. The
+    /// store resets this edge synchronously with selection and raises it only after its final
+    /// catch-up pull, so the ScrollView cannot first appear on an early message-only prefix while
+    /// trailing autoship/system log entries are still joining the transcript.
+    private var transcriptLoaded: Bool {
+        guard let sessionID = store.openSessionID else { return false }
+        return store.openTranscriptReadySessionID == sessionID
+    }
 
     private var transcript: some View {
         // Gate the ScrollView's creation on loaded content, keyed by session id.
@@ -1135,9 +1152,10 @@ struct SessionDetailView: View {
         // to nothing, and then content arrives scrolled to the TOP (which the live-follow
         // handler then visibly scrolls down, landing partway as the layout settles).
         //
-        // Keying by `openSessionID` and only building the scroll view once content exists
-        // means it first appears with the full, eagerly-laid-out transcript present, so the
-        // bottom anchor initializes at the true end in one layout pass — no scrolling at all.
+        // Keying by `openSessionID` and only building the scroll view once the store marks its
+        // authoritative initial history ready means it first appears with the full,
+        // eagerly-laid-out transcript present, so the bottom anchor initializes at the true end
+        // in one layout pass — no scrolling at all.
         GeometryReader { geo in
             // On a wide window the card docks in the right margin, clear of the prose;
             // when the margin is too narrow it falls back to floating over the column.
@@ -1203,6 +1221,7 @@ struct SessionDetailView: View {
             transcriptContentHeight = 0
             isScrolledToBottom = true
             transcriptScrollPhase = .idle
+            transcriptBottomRegion = .atBottom
             jumpingToTranscriptBottom = false
             try? await Task.sleep(for: .milliseconds(300))
             transcriptSettling = false
@@ -1225,37 +1244,19 @@ struct SessionDetailView: View {
         let projection = projectedTranscript()
         return ScrollViewReader { proxy in
             ScrollView {
-                Group {
-                    if projection.usesVirtualizedLayout {
-                        // Long histories are lazy at a coarse granularity: SwiftUI realizes a
-                        // small eager group near the viewport instead of laying out every settled
-                        // Markdown/tool row on every scroll or disclosure. Direct row-level
-                        // LazyVStack previously produced poor mixed-height estimates and bottom
-                        // drift; twelve-row segments give it stable, representative units. The
-                        // fixed bottom anchor remains a direct lazy child, while the load gate,
-                        // hidden settle, and explicit pin below guarantee a correct initial tail.
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            transcriptPreamble(reserveCardSpace: reserveCardSpace)
-                            ForEach(projection.segments) { segment in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    transcriptRows(projection.items[segment.range])
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            transcriptTrailingRows
-                            transcriptBottomAnchor
-                        }
-                    } else {
-                        // Preserve exact eager sizing for normal-sized chats. It supplies the
-                        // true content height immediately and avoids paying lazy estimation where
-                        // there is no meaningful off-screen hierarchy to eliminate.
-                        VStack(alignment: .leading, spacing: 6) {
-                            transcriptPreamble(reserveCardSpace: reserveCardSpace)
-                            transcriptRows(projection.items[...])
-                            transcriptTrailingRows
-                            transcriptBottomAnchor
-                        }
+                // Exact height is the non-negotiable scrolling invariant. A LazyVStack cannot
+                // know the off-screen height of mixed Markdown, expanded tool cards, and notes;
+                // it revises those estimates as each region appears, shifting the scroll offset
+                // even for a completed session. This eager outer stack establishes the complete
+                // document once. Rows remain grouped into small Equatable segments, so ordinary
+                // state changes and a streaming live tail only re-evaluate the affected batch.
+                VStack(alignment: .leading, spacing: 6) {
+                    transcriptPreamble(reserveCardSpace: reserveCardSpace)
+                    ForEach(projection.segments) { segment in
+                        transcriptRows(projection.items[segment.range])
                     }
+                    transcriptTrailingRows
+                    transcriptBottomAnchor
                 }
                 .font(.system(size: transcriptFontSize))
                 // Hand each tool card the lock lines folded onto it (keyed by tool-call id), so the
@@ -1298,6 +1299,17 @@ struct SessionDetailView: View {
                 if newPhase == .interacting, jumpingToTranscriptBottom {
                     jumpingToTranscriptBottom = false
                 }
+                // Geometry can enter `.away` because content grew while no gesture was active;
+                // its Equatable region then stays unchanged as a later drag begins. Apply the
+                // held region on the phase edge too, so that drag can still disengage following.
+                let phaseIsUserScrolling = newPhase == .interacting || newPhase == .decelerating
+                let next = TranscriptScrollFollowPolicy.following(
+                    current: isScrolledToBottom,
+                    region: transcriptBottomRegion,
+                    isSettling: transcriptSettling,
+                    isUserScrolling: phaseIsUserScrolling,
+                    isJumpingToBottom: jumpingToTranscriptBottom)
+                if next != isScrolledToBottom { isScrolledToBottom = next }
             }
             // Track the live scroll position straight from the scroll view's geometry:
             // how much content still sits below the viewport bottom. Re-engagement uses the
@@ -1305,24 +1317,24 @@ struct SessionDetailView: View {
             // a user-driven phase. A programmatic change (streamed text growing the last row,
             // anchor correction, approval-bar resize) may therefore re-engage following but can
             // never disengage it, structurally breaking the geometry→state→layout cycle that
-            // caused scroll lag and jitter during rapid Codex deltas. Track the rounded distance
-            // rather than a Bool so every real scroll continues emitting fresh values.
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                (geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y).rounded()
-            } action: { _, distance in
+            // caused scroll lag and jitter during rapid Codex deltas. Reduce the continuously
+            // changing distance to the three policy regions in the transform: SwiftUI therefore
+            // invokes the main-actor action only at a threshold crossing, not once per pixel.
+            .onScrollGeometryChange(for: TranscriptScrollFollowPolicy.Region.self) { geo in
+                TranscriptScrollFollowPolicy.region(distanceToBottom:
+                    geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y)
+            } action: { _, region in
+                if transcriptBottomRegion != region { transcriptBottomRegion = region }
                 let next = TranscriptScrollFollowPolicy.following(
                     current: isScrolledToBottom,
-                    distanceToBottom: distance,
+                    region: region,
                     isSettling: transcriptSettling,
                     isUserScrolling: isUserScrollingTranscript,
                     isJumpingToBottom: jumpingToTranscriptBottom)
-                // This geometry callback fires for every rounded point. A same-value @State
-                // write still dirties the surrounding view graph on some SwiftUI releases; on
-                // an eager long transcript that turned a cheap scroll sample into a whole-stack
-                // diff. Only the two meaningful threshold crossings may invalidate the view.
+                // A same-value @State write still dirties the surrounding view graph on some
+                // SwiftUI releases. Only meaningful threshold crossings may invalidate it.
                 if next != isScrolledToBottom { isScrolledToBottom = next }
-                if jumpingToTranscriptBottom,
-                   distance <= TranscriptScrollFollowPolicy.followThreshold {
+                if jumpingToTranscriptBottom, region == .atBottom {
                     jumpingToTranscriptBottom = false
                 }
             }
@@ -1350,18 +1362,24 @@ struct SessionDetailView: View {
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                 transcriptRevealed = true
             }
-            // Live output appended during an active session follows the bottom only when
-            // the user is already parked there — scrolling up to read history is never
-            // yanked back down. (Neither fires on open: this view is created with the
-            // transcript already in place, so there's no 0→N change to animate.)
+            // Follow the revision of the *rendered tail*, after SwiftUI has installed that
+            // revision's rows. This is intentionally not keyed to a message count: autoship
+            // notes and every other standalone transcript/log entry advance `tailItemID` too.
+            // The fixed anchor sits after trailing status rows and padding, so "end" always
+            // means the bottom of the final entry of any kind. Scrolling up still freezes the
+            // projection and fails the gate, so history reading is never yanked downward.
             // Passive follow is deliberately unanimated. The native bottom anchor supplies
             // visual continuity as the last row grows; this call only closes any rounding gap.
             // Animating every ~90 ms display batch started overlapping scroll animations faster
             // than they could finish, competing with trackpad input and keeping text composited.
-            .onChange(of: store.openTranscript.count) { _, _ in
-                if isScrolledToBottom, !isUserScrollingTranscript {
-                    scrollToEnd(proxy, animated: false)
+            .task(id: projection.revision) {
+                // Yield once so the anchor has the exact position produced by this revision,
+                // rather than resolving against the previous layout in the update transaction.
+                await Task.yield()
+                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
+                    return
                 }
+                scrollToEnd(proxy, animated: false)
             }
             .onChange(of: isBusy) { _, busy in
                 if busy, isScrolledToBottom, !isUserScrollingTranscript {
@@ -1427,32 +1445,28 @@ struct SessionDetailView: View {
         }
     }
 
-    @ViewBuilder
     private func transcriptRows(_ items: ArraySlice<TranscriptItem>) -> some View {
-        ForEach(items) { item in
+        TranscriptRenderSegmentView(
+            items: items,
             // Revert is a transcript rewrite, so it's only offered while idle — never mid-turn
-            // (the controller also refuses then) and never in an archived chat. `.equatable()`
-            // diffs by content, so only rows whose item actually changed re-evaluate.
-            TranscriptRow(
-                item: item,
-                onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
-                onLogin: startClaudeLogin,
-                onOpenVMMonitor: { panels.revealVMMonitor() },
-                // Peer-owned execs run on the owner, where there is no remote Skip command yet.
-                onSkip: (isArchived || store.openHostID != nil)
-                    ? nil
-                    : { call in Task { await store.skipOpenSessionToolCall(call) } },
-                // Stall resolution likewise acts only on a local session's in-flight command.
-                onResolveStall: (isArchived || store.openHostID != nil)
-                    ? nil
-                    : { stallID, kill in
-                        Task { await store.resolveOpenSessionStall(stallID, kill: kill) }
-                    },
-                // A plan can dispatch more workers than its card lists inline.
-                onOpenSubagents: { panels.revealSubagents() })
-                .equatable()
-                .id(item.id)
-        }
+            // (the controller also refuses then) and never in an archived chat.
+            onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
+            onLogin: startClaudeLogin,
+            onOpenVMMonitor: { panels.revealVMMonitor() },
+            // Peer-owned execs run on the owner, where there is no remote Skip command yet.
+            onSkip: (isArchived || store.openHostID != nil)
+                ? nil
+                : { call in Task { await store.skipOpenSessionToolCall(call) } },
+            // Stall resolution likewise acts only on a local session's in-flight command.
+            onResolveStall: (isArchived || store.openHostID != nil)
+                ? nil
+                : { stallID, kill in
+                    Task { await store.resolveOpenSessionStall(stallID, kill: kill) }
+                },
+            // A plan can dispatch more workers than its card lists inline.
+            onOpenSubagents: { panels.revealSubagents() })
+            .equatable()
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -1472,8 +1486,8 @@ struct SessionDetailView: View {
         }
     }
 
-    /// A real trailing element and fixed scroll target. Kept as its own final LazyVStack child so
-    /// ScrollViewReader can realize the tail directly without searching inside a status group.
+    /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
+    /// target is unambiguously below messages, notes/log lines, status rows, and bottom padding.
     private var transcriptBottomAnchor: some View {
         Color.clear
             .frame(height: transcriptBottomPadding)
@@ -1485,7 +1499,7 @@ struct SessionDetailView: View {
 
     private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool = true) {
         // Always scroll to the trailing spacer, so the resting position shows the
-        // last message with the full bottom padding beneath it.
+        // final transcript entry of any kind with the full bottom padding beneath it.
         if animated {
             withAnimation {
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
@@ -2103,6 +2117,54 @@ struct SessionDetailView: View {
     }
 }
 
+/// One exact-height batch inside the transcript's eager stack.
+///
+/// Segmenting is for invalidation isolation, not virtualization: every segment participates in
+/// the initial layout, so its height can never be an estimate. SwiftUI compares at most twelve
+/// items here before deciding that a settled segment's entire row subtree and cached size can be
+/// reused. Closure identity is deliberately ignored; only whether each optional control exists
+/// affects rendering, matching `TranscriptRow`'s Equatable contract.
+private struct TranscriptRenderSegmentView: View, Equatable {
+    let items: ArraySlice<TranscriptItem>
+    var onRevert: ((UInt64) -> Void)?
+    var onLogin: (() -> Void)?
+    var onOpenVMMonitor: (() -> Void)?
+    var onSkip: ((ToolCall) -> Void)?
+    var onResolveStall: ((String, Bool) -> Void)?
+    var onOpenSubagents: (() -> Void)?
+
+    nonisolated static func == (
+        lhs: TranscriptRenderSegmentView, rhs: TranscriptRenderSegmentView
+    ) -> Bool {
+        MainActor.assumeIsolated {
+            lhs.items.elementsEqual(rhs.items)
+                && (lhs.onRevert == nil) == (rhs.onRevert == nil)
+                && (lhs.onLogin == nil) == (rhs.onLogin == nil)
+                && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
+                && (lhs.onSkip == nil) == (rhs.onSkip == nil)
+                && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
+                && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(items) { item in
+                TranscriptRow(
+                    item: item,
+                    onRevert: onRevert,
+                    onLogin: onLogin,
+                    onOpenVMMonitor: onOpenVMMonitor,
+                    onSkip: onSkip,
+                    onResolveStall: onResolveStall,
+                    onOpenSubagents: onOpenSubagents)
+                    .equatable()
+                    .id(item.id)
+            }
+        }
+    }
+}
+
 /// The floating "jump to the latest" chevron shown above the chat bar while the user
 /// has scrolled up away from the bottom of the transcript.
 private struct JumpToBottomButton: View {
@@ -2120,7 +2182,7 @@ private struct JumpToBottomButton: View {
                 .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
         }
         .buttonStyle(.plain)
-        .help("Jump to the latest message")
+        .help("Jump to the latest transcript entry")
     }
 }
 

@@ -1,9 +1,29 @@
-/// Coarse-grained virtualization for the macOS transcript.
+import NucleicCore
+
+/// Identity of the projection currently installed in the transcript view.
 ///
-/// A `LazyVStack` with one child per transcript row has poor height estimates for mixed Markdown,
-/// tool cards, and user bubbles. It was also the source of historical bottom-anchor drift. Keeping
-/// a small eager group as each lazy child gives SwiftUI a much more representative unit while
-/// bounding the number of rows that participate in a viewport layout.
+/// `renderedItems` is deliberately the post-filter/post-cleanup list. Its last id can belong to
+/// prose, a tool, an autoship note, or any other visible event; consumers must never substitute a
+/// "last message" cursor when deciding where the transcript ends.
+struct TranscriptRenderRevision: Equatable {
+    let session: SessionID?
+    let transcriptVersion: Int
+    let tailItemID: String?
+
+    init(session: SessionID?, transcriptVersion: Int, renderedItems: [TranscriptItem]) {
+        self.session = session
+        self.transcriptVersion = transcriptVersion
+        self.tailItemID = renderedItems.last?.id
+    }
+}
+
+/// Stable render batches for the macOS transcript.
+///
+/// The transcript itself uses an exact-height `VStack`: lazy containers estimate the heights of
+/// off-screen Markdown and tool cards, then correct those estimates while scrolling, which moves
+/// the document under the pointer even when a session is completely idle. Small eager batches
+/// keep that exact geometry while giving SwiftUI a bounded unit for diffing and cached layout — a
+/// live-tail change only rebuilds its batch, not every settled row in a long history.
 struct TranscriptRenderSegment: Identifiable, Equatable {
     let range: Range<Int>
 
@@ -15,19 +35,12 @@ struct TranscriptRenderSegment: Identifiable, Equatable {
 /// Incrementally maintains fixed row ranges. Appending a streaming row only extends the final
 /// segment or adds one segment; it never re-chunks settled history.
 struct TranscriptRenderSegmenter {
-    /// Small transcripts keep the proven eager layout. Virtualization begins only when the
-    /// off-screen hierarchy is large enough for its benefit to dominate lazy height estimation.
-    static let virtualizationThreshold = 96
-    /// Coarse enough for stable height estimates, small enough to cap eager work around the
-    /// viewport. A segment is the unit `LazyVStack` realizes.
+    /// Coarse enough to reduce the outer stack's child count, small enough that a changing live
+    /// tail or expanded tool card only invalidates a bounded group.
     static let rowsPerSegment = 12
 
     private(set) var rowCount = 0
     private(set) var segments: [TranscriptRenderSegment] = []
-
-    static func shouldVirtualize(rowCount: Int) -> Bool {
-        rowCount > virtualizationThreshold
-    }
 
     mutating func update(rowCount requestedCount: Int) -> [TranscriptRenderSegment] {
         let newCount = max(0, requestedCount)
