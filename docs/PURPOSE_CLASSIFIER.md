@@ -620,7 +620,10 @@ in `ml/purpose-classifier/README.md`.
   loss weight for validation-controlled hard-slice experiments. Its opt-in QAT mode
   mirrors the shipping graph with straight-through per-tensor uint8 embeddings and
   activations plus per-channel int8 linear weights, while preserving ordinary checkpoint
-  keys for the existing exporter. Pinned Python dependencies are in
+  keys for the existing exporter. `cache_teacher.py` writes prompt-and-label-bound float
+  logits in a separate process; QAT can use that small cache for KL distillation and
+  validation selection that combines accuracy with float-teacher agreement, without
+  holding two models resident. Pinned Python dependencies are in
   `requirements-base.txt` and `requirements.txt`; Linux defaults to the CPU-only PyTorch
   wheel so a development install does not silently download the CUDA stack.
 - **Export:** `export.py` emits fixed `1 x 128`, opset-17 fp16 and int8-QDQ graphs, a
@@ -646,7 +649,8 @@ in `ml/purpose-classifier/README.md`.
   membership, vague-eval isolation, frozen-set refresh/verification, deterministic review
   sampling, fail-closed review finalization/application and corpus-drift checks, embedding
   candidate thresholds, fixed head-tail tokenization, QAT checkpoint compatibility and
-  gradient flow, zero-inclusive affine ranges, classification metrics, ECE,
+  gradient flow, zero-inclusive affine ranges, distillation loss and gradient flow,
+  classification metrics, ECE,
   confidence-threshold nesting, and the all-label-pairs routing damage bound.
 
 ### 11.2 Verified commands and observed state
@@ -669,9 +673,9 @@ At handoff these produce:
   frozen test**; and
 - semantic audit: **12,280 records audited; 1 retained same-label candidate, 0 crossing a
   frozen boundary; 1,219 prompts sampled for planned human review**; and
-- review check: **0/1,219 human decisions complete; finalization correctly remains
-  unavailable**; and
-- tests: **34 passed**.
+- label/difficulty review: **generated values accepted as-is by explicit dataset-owner
+  direction; 0 row-level changes applied**; and
+- tests: **35 passed**.
 
 The first full three-epoch CPU experiment ran all 9,824 train and 1,228 validation records.
 Validation accuracy improved monotonically (74.67% → 76.95% → 77.52%) under the then-current
@@ -741,6 +745,16 @@ That checkpoint is rejected. The divergence is evidence that the present validat
 cannot safely select another optimizer-only QAT continuation this close to the gate; do
 not spend more frozen-set looks on learning-rate or weighting sweeps.
 
+The next conversion experiment is implemented but not promoted: float-teacher logit
+distillation directly trains the fake-quant student to preserve the 95.09% checkpoint's
+decisions. Full teacher logits for 9,824 train and 1,228 validation records were cached in
+155 seconds, and a 64-record run verified cache binding, shuffled alignment, loss,
+backpropagation, teacher-aware selection, and checkpoint reload. The shared CPU runtime
+then throttled after the first backward batch (subsequent batches took roughly 150 seconds,
+including with a lower-memory optimizer canary), so the full run was intentionally not started.
+This is a runtime limitation, not a reported accuracy result; resume with the documented
+hard timeout and progress logging when normal QAT throughput is available.
+
 To reproduce the smoke path:
 
 ```bash
@@ -764,27 +778,25 @@ wheel.
 
 The next agent should continue work items 2, 3, and 5 in this order:
 
-1. **Complete the planned human review.** The deterministic 1,219-row CSV is at
-   `.artifacts/human-review-v1.csv`; review purpose, secondary purpose, and difficulty,
-   then run `review_data.py --finalize`. The validator now fails closed on incomplete,
-   malformed, duplicated, or stale rows, and `prepare_data.py --human-review` applies the
-   resulting ledger reproducibly. Current checked progress is **0/1,219**. Exact generator
-   model IDs and sampling parameters were not retained; keep that limitation explicit
-   rather than guessing provenance.
-2. **Strengthen the narrow PyTorch pass with reviewed data.** The validation-selected
-   boundary run clears frozen accuracy at 95.09%, but only by one record and without
+1. **Strengthen the narrow PyTorch pass with targeted data.** The dataset owner accepted
+   the existing generated labels/difficulty values as-is, so the optional 1,219-row audit
+   is no longer a blocker. Exact generator model IDs and sampling parameters were not
+   retained; keep that limitation explicit rather than guessing provenance. The
+   validation-selected boundary run clears frozen accuracy at 95.09%, but only by one
+   record and without
    improving the named boundary or shipped-planning slices. Stop spending frozen-set looks
-   on optimizer tweaks; add reviewed planning-vs-writing and
+   on optimizer tweaks; add planning-vs-writing and
    quick-fix-vs-debugging/refactor training cases, then evaluate against a newly frozen
    version before calling the result robust.
-3. **Re-run QAT after the data revision.** Stratified 256-record calibration remains the
+2. **Run the cached-teacher QAT experiment.** Stratified 256-record calibration remains the
    export policy, and the first QAT pass reduces the frozen PyTorch→int8 loss from 0.75 to
    0.21 points. It still leaves the artifact two correct predictions below 95%, while the
-   next validation-selected continuation regresses out of sample. Retrain float and QAT
-   checkpoints on the reviewed data, select entirely on the revised validation set, then
-   take one look at a newly frozen version. Do not retry entropy calibration on this
-   transformer graph.
-4. **Finish hardware-bound gates.** Run the checked-in
+   next validation-selected continuation regresses out of sample. The implemented
+   float-teacher cache targets this two-prediction conversion gap directly without keeping
+   two models resident. Run it only when the first few logged QAT batches show normal
+   throughput; select entirely on validation, export only an improving candidate, then
+   take one frozen look. Do not retry entropy calibration on this transformer graph.
+3. **Finish hardware-bound gates.** Run the checked-in
    `ENERGY_AND_RESIDENCY.md` procedure on a physical Apple ANE and one Windows NPU, and
    remeasure latency on target runtimes. Only after accuracy, abstention, ONNX latency,
    and energy/residency gates pass should work item 4 begin Core ML runtime integration.
