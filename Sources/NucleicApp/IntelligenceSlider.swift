@@ -275,7 +275,7 @@ struct IntelligenceSlider: View {
                 // so Orchestra reads as an extension rather than a sixth point on the rail.
                 if orchestraAvailable {
                     Capsule()
-                        .fill(Color.secondary.opacity(0.11))
+                        .fill(Color.secondary.opacity(0.15))
                         .frame(width: orchestraGuideWidth, height: trackHeight)
                         .position(
                             x: railLeading + orchestraGuideWidth / 2,
