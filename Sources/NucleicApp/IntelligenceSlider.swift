@@ -288,10 +288,11 @@ struct IntelligenceSlider: View {
                     .position(x: railLeading + mainRailWidth / 2, y: trackY)
 
                 ForEach(IntelligenceLevel.allCases) { stop in
+                    let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
                     Circle()
                         .fill(Color.secondary.opacity(
                             stop.fraction <= standardFraction ? 0 : 0.4))
-                        .frame(width: 2, height: 2)
+                        .frame(width: dotSize, height: dotSize)
                         .position(
                             x: inset + (maxX - inset) * stop.fraction,
                             y: trackY)
