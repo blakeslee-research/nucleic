@@ -814,11 +814,27 @@ backpropagation, validation selection, checkpoint save, and reload. MLX 0.32.0 C
 also passed (exact fake-quant primitives and checkpoint round trip, 4.77e-6 float-logit
 maximum error, exact QAT predictions, and healthy gradients), but its two-batch training
 canary produced no progress after more than four minutes and was terminated. Do not use
-that fallback for the full run. The full matched recipe remains pending on Metal because
-the managed macOS runner could not provision a valid base image and host policy did not
-permit a Python process. Resume with the `First-prompt history augmentation experiment`
-commands in `ml/purpose-classifier/README.md`; do not treat this staged experiment as an
-accuracy result, and do not promote it from frozen v1 alone even if it improves.
+that fallback for a full run.
+
+The matched Metal experiment subsequently completed in 111 seconds. It stopped after
+epoch two and selected epoch one at **94.42% fake-quant validation accuracy**, 97.92%
+teacher agreement, and a 95.59% selection score. The selected float checkpoint scores
+**95.09% frozen (891/937)**, 95.09% macro recall, and 94.17% scored-hard accuracy. This is
+two correct decisions above the accepted baseline's float checkpoint, with the gains
+concentrated in writing and quick-fix recall while backend recall loses one decision.
+
+The matched 23,148,500-byte int8-QDQ export reverses that improvement: it scores
+**94.66% frozen (887/937)**, 94.66% macro recall, and 94.17% scored-hard accuracy. Relative
+to the accepted 95.20% int8 artifact, it loses five correct decisions and fails the
+shipping accuracy gate. Mixed accuracy improves from 96.25% to 98.75% and shipped
+fixtures improve from 89.66% to 90.80%, but boundary falls from 91.06% to 89.94% and core
+from 96.84% to 95.66%. Scored PyTorch↔ONNX disagreement actually narrows from 18 to 15
+records, but its direction becomes harmful: quantization breaks nine float-correct
+decisions and repairs five, versus six breaks and nine repairs for the accepted baseline.
+The real-history augmentation therefore helps the selected float model but does not
+improve the shipping graph. Preserve it under
+`outputs/purpose-lite-v1-distilled-qat-mlx-history-v1/` as a rejected experiment; keep
+`purpose-lite-v1-distilled-qat-mlx-4e` as the candidate of record.
 
 Direct float16 Core ML conversion subsequently completed on physical Apple Silicon. The
 45,218,688-byte ML Program scored **94.98% frozen (890/937)**, **94.98%** macro recall,
@@ -863,9 +879,12 @@ The next agent should continue work items 3, 2, and 5 in this order:
    retained; keep that limitation explicit rather than guessing provenance. The
    validation-selected distilled-QAT MLX artifact clears frozen accuracy at 95.20%, but
    only by three records and without making that margin robust. Stop spending frozen-set
-   looks on optimizer tweaks; add planning-vs-writing and
-   quick-fix-vs-debugging/refactor training cases, then evaluate against a newly frozen
-   version before calling the result robust.
+   looks on optimizer tweaks. The all-history augmentation improves its float checkpoint
+   but regresses the int8 shipping graph to 94.66%, so do not promote or tune against that
+   frozen result. Reserve a deterministic real-history holdout before the next data
+   experiment, add planning-vs-writing and quick-fix-vs-debugging/refactor coverage, and
+   select quantized candidates on validation before evaluating against a newly frozen
+   version.
 2. **Keep the cached-teacher QAT result as the candidate of record.** The experiment is
    complete and clears the shipping-format accuracy gate. Do not select another optimizer
    continuation against frozen v1. Preserve the selected model, calibration, export
