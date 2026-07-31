@@ -650,7 +650,10 @@ in `ml/purpose-classifier/README.md`.
   conversion. It emits a per-file package hash manifest. `quantize_coreml.py` calibrates a
   W8A8 candidate with the exporter's same deterministic stratified validation sample and
   the closest Core ML-supported form of its quantization policy: asymmetric uint8
-  activations and embedding weights plus symmetric per-channel int8 linear weights.
+  linear-operation activations and embedding weights plus symmetric per-channel int8
+  linear weights. The activation policy is deliberately scoped to floating-point linear
+  operations because Core ML Tools' global pass also selects integer embedding-index
+  additions and emits an invalid mixed-dtype quantize operation.
   Its bounded temporary-package lifecycle works around Core ML Tools retaining a complete
   weight copy per calibration prediction until process exit. It preserves a second manifest
   and enforces the 25 MiB shipping budget. `eval.py` can score Core ML with explicit compute
