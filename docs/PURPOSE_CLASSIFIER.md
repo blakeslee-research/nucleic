@@ -956,8 +956,19 @@ evidence before changing the selected lite artifact:
    the large rung. Primary training loss and both selected accuracies improved every epoch,
    however, so the base recipe ended underfit rather than plateaued. The trainer now has a
    strict `--resume-from` continuation path that restores all 144 tensors—including all
-   four task heads—and starts a fresh optimizer; run the conservative continuation in the
-   ML README before changing the model or dataset.
+   four task heads—and starts a fresh optimizer.
+
+   The conservative three-epoch continuation then selected its third epoch at **80.31%**
+   primary and **78.28%** hard-slice validation accuracy, with calibrated mixed-intent F1
+   at **67.12%** and difficulty MAE at **0.1317**. This is a useful six-point overall and
+   eight-point hard-slice gain, but it remains roughly fourteen points behind purpose-lite
+   and rejects the unchanged training recipe. Do not chain another plain continuation.
+   The bounded next experiment in the ML README adds prompt-bound purpose-lite teacher
+   distillation to the continued checkpoint for two epochs. Deep selection remains purely
+   label/hard-slice based, and epoch zero is preserved so distillation cannot replace the
+   80.31% checkpoint with a regression. If this does not close most of the primary gap,
+   stop optimizer experiments and revisit the representation/objective before any large
+   run or frozen evaluation.
 
 Do not start purpose-max from this handoff. It remains optional and depends on deep first
 clearing its own comparison gates.

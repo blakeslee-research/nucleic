@@ -121,6 +121,8 @@ class TargetAndMetricTests(unittest.TestCase):
         self.assertEqual(0, metrics["primaryHardSlice"]["accuracy"])
         self.assertAlmostEqual(1 / 6, metrics["selectionScore"])
         self.assertEqual(1, metrics["secondary"]["accuracy"])
+        self.assertEqual(["writing"], metrics["secondary"]["supportedLabels"])
+        self.assertEqual(1, metrics["secondary"]["supportedMacroRecall"])
         self.assertEqual(1, metrics["mixed"]["f1"])
 
     def test_mixed_threshold_prefers_higher_threshold_on_f1_tie(self):
