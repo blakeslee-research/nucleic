@@ -6,6 +6,13 @@ import Testing
 
 @Suite("Transcript render batching")
 struct TranscriptRenderSegmenterTests {
+    @Test func onlyLongHistoriesUseNativeVirtualization() {
+        #expect(!TranscriptRenderSegmenter.shouldVirtualize(
+            rowCount: TranscriptRenderSegmenter.virtualizationThreshold))
+        #expect(TranscriptRenderSegmenter.shouldVirtualize(
+            rowCount: TranscriptRenderSegmenter.virtualizationThreshold + 1))
+    }
+
     @Test func renderedTailIncludesAStandaloneLogNoteAfterTheLastMessage() {
         let session = SessionID(rawValue: "tail-note")
         let items: [TranscriptItem] = [

@@ -142,8 +142,10 @@ wrong choice.
 
 ## Related follow-up
 
-- **Markdown pre-warm** (shipped): before first eager layout, the macOS transcript loads a
-  per-session, versioned disk snapshot of renderer-neutral inline runs and parses only misses
-  off-main. The in-memory `NSCache` remains the hot path; completed turns refresh the disk cache
-  for the next cold launch. This addresses first-paint parsing cost while the incremental
-  projector addresses per-delta streaming cost; the two are complementary.
+- **Markdown pre-warm** (shipped): short macOS transcripts load the complete per-session, versioned
+  disk snapshot of renderer-neutral inline runs before eager layout. Long virtualized transcripts
+  instead parse only the visible tail before reveal (no whole-sidecar decode on the first-paint
+  path), then load and refresh the complete snapshot off-main from newest to oldest. The in-memory
+  `NSCache` remains the render hot path; completed turns refresh the disk cache for the next open.
+  This addresses first-paint parsing cost while the incremental projector addresses per-delta
+  streaming cost; the two are complementary.

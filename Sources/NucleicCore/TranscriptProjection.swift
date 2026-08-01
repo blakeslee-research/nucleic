@@ -8,7 +8,7 @@ import Foundation
 /// Pure data (no SwiftUI), so it lives in Core: the view renders it, and the store
 /// reuses the same coalescing to enumerate tool-call groups for AFM summarization —
 /// one source of truth, so the group boundaries and signatures always agree.
-public enum TranscriptItem: Identifiable {
+public enum TranscriptItem: Identifiable, Sendable {
     /// A pass-through event rendered as-is (everything that isn't streamed prose).
     case event(AgentEvent)
     case assistant(id: String, text: String, partial: Bool)

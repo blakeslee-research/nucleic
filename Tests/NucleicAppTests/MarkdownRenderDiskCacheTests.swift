@@ -49,6 +49,33 @@ struct MarkdownRenderDiskCacheTests {
         #expect(changed.parsed == 1)
     }
 
+    @Test func tailFirstMemoryWarmDoesNotReplaceTheSessionSnapshot() async {
+        let fixture = makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let older = "An **older** response."
+        let tail = "The `visible` tail."
+
+        MarkdownText.clearMemoryCachesForTesting()
+        _ = await MarkdownText.prewarm(
+            [older], sessionID: fixture.session, diskCache: fixture.cache)
+        MarkdownText.clearMemoryCachesForTesting()
+        let firstPaint = await MarkdownText.prewarm(
+            [tail], sessionID: fixture.session, diskCache: fixture.cache,
+            diskAccess: .memoryOnly)
+        #expect(firstPaint.diskHits == 0)
+        #expect(firstPaint.parsed == 1)
+
+        // Model a relaunch: the older snapshot remains, while the tail was intentionally not
+        // persisted by the first-paint pass and is a cold miss for the complete follow-up.
+        MarkdownText.clearMemoryCachesForTesting()
+        let reopenedCache = MarkdownRenderDiskCache(directory: fixture.root)
+        let complete = await MarkdownText.prewarm(
+            [older, tail], sessionID: fixture.session, diskCache: reopenedCache)
+
+        #expect(complete.parsed == 1)
+        #expect(complete.diskHits == 1)
+    }
+
     @Test func corruptCacheFallsBackToParsing() async throws {
         let fixture = makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }

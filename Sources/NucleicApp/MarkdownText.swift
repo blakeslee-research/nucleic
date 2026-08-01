@@ -11,6 +11,14 @@ struct MarkdownPrewarmStats: Equatable, Sendable {
     var elapsedMilliseconds: Double = 0
 }
 
+enum MarkdownPrewarmDiskAccess: Sendable, Equatable {
+    /// Read the session snapshot and replace it with the exact supplied document set.
+    case sessionSnapshot
+    /// Populate only the process cache. Used by long-history first paint so decoding or rewriting
+    /// a large session sidecar can never sit between selection and visible text.
+    case memoryOnly
+}
+
 /// A lightweight Markdown renderer for chat messages: fenced code blocks, headings,
 /// bullet/numbered lists, and inline emphasis/links/`code`. Not a full CommonMark
 /// implementation — just the constructs agents actually emit.
@@ -265,15 +273,18 @@ struct MarkdownText: View {
     // MARK: - Cold-open prewarming + durable parse cache
 
     /// Load a session's parsed inline Markdown from disk, parse only misses off-main, and populate
-    /// the same `NSCache` the SwiftUI body reads synchronously. The caller gates first layout on
-    /// this operation for a cold open, so eager row creation never inherits Markdown parsing work.
+    /// the same `NSCache` the SwiftUI body reads synchronously. A long transcript first calls this
+    /// for its visible tail in `.memoryOnly` mode, reveals the virtualized list, then loads/refreshes
+    /// the complete session snapshot in the background. Short eager transcripts still warm their
+    /// complete history before first layout.
     ///
     /// The disk representation is renderer-neutral: text runs + presentation intents + links.
     /// Width, fonts, colors, and SwiftUI layout remain live inputs and are never persisted.
     nonisolated static func prewarm(
         _ markdowns: [String],
         sessionID: SessionID,
-        diskCache: MarkdownRenderDiskCache = .shared
+        diskCache: MarkdownRenderDiskCache = .shared,
+        diskAccess: MarkdownPrewarmDiskAccess = .sessionSnapshot
     ) async -> MarkdownPrewarmStats {
         let started = Date()
         let signposter = OSSignposter(subsystem: "com.nucleic", category: "transcript-markdown")
@@ -282,7 +293,13 @@ struct MarkdownText: View {
         defer { signposter.endInterval("MarkdownPrewarm", interval) }
 
         var stats = MarkdownPrewarmStats()
-        let stored = await diskCache.load(sessionID: sessionID)
+        let stored: [String: MarkdownCachedDocument]
+        switch diskAccess {
+        case .sessionSnapshot:
+            stored = await diskCache.load(sessionID: sessionID)
+        case .memoryOnly:
+            stored = [:]
+        }
         var current: [String: MarkdownCachedDocument] = [:]
 
         // A repeated message body is one parse/cache entry. Preserve order so the tail (the rows
@@ -323,7 +340,7 @@ struct MarkdownText: View {
                 inlines: cachedInlines)
         }
 
-        if !Task.isCancelled, current != stored {
+        if !Task.isCancelled, diskAccess == .sessionSnapshot, current != stored {
             await diskCache.save(current, sessionID: sessionID)
         }
         stats.elapsedMilliseconds = Date().timeIntervalSince(started) * 1_000

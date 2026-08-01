@@ -19,11 +19,12 @@ struct TranscriptRenderRevision: Equatable {
 
 /// Stable render batches for the macOS transcript.
 ///
-/// The transcript itself uses an exact-height `VStack`: lazy containers estimate the heights of
-/// off-screen Markdown and tool cards, then correct those estimates while scrolling, which moves
-/// the document under the pointer even when a session is completely idle. Small eager batches
-/// keep that exact geometry while giving SwiftUI a bounded unit for diffing and cached layout — a
-/// live-tail change only rebuilds its batch, not every settled row in a long history.
+/// Short transcripts use one exact-height eager stack. Long transcripts hand these batches to a
+/// native macOS `List`, whose AppKit-backed row virtualization keeps only nearby batches mounted
+/// and caches their resolved heights. This is deliberately not a `LazyVStack`: that container's
+/// changing off-screen height estimates moved mixed Markdown/tool histories under the pointer.
+/// Small eager batches give the native list a useful reuse unit while a live-tail change only
+/// rebuilds the final batch.
 struct TranscriptRenderSegment: Identifiable, Equatable {
     let range: Range<Int>
 
@@ -35,12 +36,21 @@ struct TranscriptRenderSegment: Identifiable, Equatable {
 /// Incrementally maintains fixed row ranges. Appending a streaming row only extends the final
 /// segment or adds one segment; it never re-chunks settled history.
 struct TranscriptRenderSegmenter {
+    /// Below this size the eager hierarchy is cheap and retains perfectly exact initial geometry.
+    /// Beyond it, removing off-screen SwiftUI/TextKit trees dominates the small cost of native
+    /// list row virtualization.
+    static let virtualizationThreshold = 96
     /// Coarse enough to reduce the outer stack's child count, small enough that a changing live
-    /// tail or expanded tool card only invalidates a bounded group.
+    /// tail or expanded tool card only invalidates a bounded group. It is also the reuse unit for
+    /// the native list used by long histories.
     static let rowsPerSegment = 12
 
     private(set) var rowCount = 0
     private(set) var segments: [TranscriptRenderSegment] = []
+
+    static func shouldVirtualize(rowCount: Int) -> Bool {
+        rowCount > virtualizationThreshold
+    }
 
     mutating func update(rowCount requestedCount: Int) -> [TranscriptRenderSegment] {
         let newCount = max(0, requestedCount)

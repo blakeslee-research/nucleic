@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import NucleicCore
+import OSLog
 
 /// Transcript + approval bar + integrate/discard controls for the open session
 /// (UX_MACOS "Session detail").
@@ -83,19 +84,19 @@ struct SessionDetailView: View {
     /// `chatColumn` can key an identical animation off it.
     @State private var columnWidth: CGFloat = 0
     /// Gates the transcript's visibility on open: false from the moment a chat opens until its
-    /// transcript has loaded and its eager layout has pinned to the bottom, then flipped true to
+    /// transcript has loaded and its initial layout has pinned to the bottom, then flipped true to
     /// reveal it in one shot. The bottom anchor settles over a few layout passes; holding the
     /// view invisible across them means a freshly opened chat *appears* already at the tail with
     /// no on-screen scroll/jitter, instead of visibly snapping into place over those first frames.
     @State private var transcriptRevealed = false
     /// Total scroll-content height of the open transcript, tracked live from the scroll
-    /// view's geometry. The reveal above waits for this to stop changing (the eager layout
+    /// view's geometry. The reveal above waits for this to stop changing (the initial layout
     /// and async tool-summary lines grow it for a beat after open), so the chat is shown only
     /// once it has truly come to rest at the bottom — never mid-settle.
     @State private var transcriptContentHeight: CGFloat = 0
-    /// The session whose persisted Markdown IR has been loaded into `MarkdownText`'s in-memory
-    /// caches. First layout is gated on this edge as well as AppStore's history-ready edge, keeping
-    /// a cold transcript's Foundation Markdown parsing off the main actor.
+    /// The session whose first-paint Markdown has been loaded into `MarkdownText`'s in-memory
+    /// caches. First layout is gated on this edge as well as AppStore's history-ready edge. Long
+    /// histories need only their visible tail here; their full persisted snapshot follows off-main.
     @State private var markdownReadySessionID: SessionID?
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
@@ -302,11 +303,12 @@ struct SessionDetailView: View {
                 await store.refreshContainerDownload()
             }
         }
-        // Warm the exact assistant prose installed by the store before constructing the eager
-        // transcript stack. On a cold launch this is one per-session disk read; misses parse on a
-        // background executor and are persisted as renderer-neutral runs. A turn transition
-        // triggers the same pass so newly settled prose is durable before the next launch. Once a
-        // session has crossed the ready edge, later warm passes never hide its visible transcript.
+        // Warm the exact assistant prose installed by the store without making a long history's
+        // entire parse snapshot part of first paint. A virtualized transcript warms only its tail,
+        // reveals immediately, then continues backward through the rest off-main; the native list
+        // won't construct those older rows until they approach the viewport. Short transcripts
+        // retain the all-before-layout path because their eager stack needs every row. A turn
+        // transition refreshes the complete durable snapshot without hiding an already-open chat.
         .task(id: MarkdownPrewarmToken(
             session: store.openSessionID,
             historyReady: store.openTranscriptReadySessionID,
@@ -315,10 +317,65 @@ struct SessionDetailView: View {
             guard let sessionID = store.openSessionID,
                   store.openTranscriptReadySessionID == sessionID
             else { return }
-            let bodies = assistantMarkdown(in: projectedTranscript().items)
-            _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
+            let projection = projectedTranscript()
+            let usesVirtualizedLayout = TranscriptRenderSegmenter.shouldVirtualize(
+                rowCount: projection.items.count)
+
+            if markdownReadySessionID != sessionID {
+                if usesVirtualizedLayout {
+                    // Do not first materialize every assistant body just to take a suffix. Walking
+                    // the tree backward stops after a few screens, keeping this main-actor step
+                    // proportional to first paint rather than total history length.
+                    let tail = Self.assistantMarkdownTail(
+                        in: projection.items,
+                        limit: Self.initialMarkdownPrewarmDocumentLimit)
+                    _ = await MarkdownText.prewarm(
+                        tail, sessionID: sessionID, diskAccess: .memoryOnly)
+                    guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+                    markdownReadySessionID = sessionID
+                    // The complete snapshot is a separate, reveal-keyed task below. Returning is
+                    // important: even collecting all body strings is an O(history) main-actor walk
+                    // and must not sneak back into the first-paint critical path.
+                    return
+                } else {
+                    let bodies = Self.assistantMarkdown(in: projection.items)
+                    _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
+                    guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+                    markdownReadySessionID = sessionID
+                    return
+                }
+            }
+
+            // For an already-visible short/eager chat, refresh the durable snapshot at turn
+            // transitions. Long histories use the reveal-keyed task below for the same work.
+            guard !usesVirtualizedLayout else { return }
             guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-            markdownReadySessionID = sessionID
+            let bodies = Self.assistantMarkdown(in: projection.items)
+            _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
+        }
+        // Finish a long history's durable Markdown snapshot only after text is on screen. Keying
+        // on `busy` retains the previous turn-transition refresh behavior, while `revealed` starts
+        // the one cold-open follow-up that the tail-first task intentionally skipped.
+        .task(id: MarkdownSnapshotRefreshToken(
+            session: store.openSessionID,
+            historyReady: store.openTranscriptReadySessionID,
+            busy: isBusy,
+            revealed: transcriptRevealed))
+        {
+            guard transcriptRevealed,
+                  let sessionID = store.openSessionID,
+                  store.openTranscriptReadySessionID == sessionID,
+                  markdownReadySessionID == sessionID
+            else { return }
+            let projection = projectedTranscript()
+            guard TranscriptRenderSegmenter.shouldVirtualize(rowCount: projection.items.count)
+            else { return }
+            let items = projection.items
+            let bodies = await Task.detached(priority: .utility) {
+                Self.assistantMarkdown(in: items)
+            }.value
+            guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+            _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
         }
         .toolbar {
             ToolbarItemGroup {
@@ -1129,6 +1186,35 @@ struct SessionDetailView: View {
         /// this unobserved box so its internal state survives body re-evaluations without
         /// triggering them.
         let projector = IncrementalTranscriptProjection()
+
+        private let signposter = OSSignposter(
+            subsystem: "com.nucleic", category: "transcript-performance")
+        private let logger = Logger(
+            subsystem: "com.nucleic", category: "transcript-performance")
+        private var firstPaintSession: SessionID?
+        private var firstPaintInterval: OSSignpostIntervalState?
+
+        func beginFirstPaint(session: SessionID?) {
+            if let interval = firstPaintInterval {
+                signposter.endInterval("TranscriptFirstPaint", interval)
+            }
+            firstPaintSession = session
+            firstPaintInterval = session == nil
+                ? nil
+                : signposter.beginInterval("TranscriptFirstPaint")
+        }
+
+        func endFirstPaint(session: SessionID?) {
+            guard session == firstPaintSession,
+                  let interval = firstPaintInterval
+            else { return }
+            firstPaintInterval = nil
+            firstPaintSession = nil
+            signposter.endInterval("TranscriptFirstPaint", interval)
+            let rows = value.items.count
+            let virtualized = TranscriptRenderSegmenter.shouldVirtualize(rowCount: rows)
+            logger.info("first_paint rows=\(rows) virtualized=\(virtualized)")
+        }
     }
 
     /// True once the agent's first turn has completed. The summary card stays hidden
@@ -1173,9 +1259,27 @@ struct SessionDetailView: View {
         let busy: Bool
     }
 
+    private struct MarkdownSnapshotRefreshToken: Hashable {
+        let session: SessionID?
+        let historyReady: SessionID?
+        let busy: Bool
+        let revealed: Bool
+    }
+
+    private struct TranscriptFirstLayoutToken: Hashable {
+        let session: SessionID?
+        let loaded: Bool
+    }
+
+    /// Three typical render batches covers several screens of mixed prose and tool rows. Markdown
+    /// warming itself walks newest-to-oldest, so the complete follow-up stays ahead of a user who
+    /// immediately scrolls upward after first paint.
+    private static let initialMarkdownPrewarmDocumentLimit =
+        TranscriptRenderSegmenter.rowsPerSegment * 3
+
     /// Assistant messages can live at the top level or inside nested subagent cards. Walk the
     /// projected tree so expanding a settled subagent never discovers a cold Markdown body.
-    private func assistantMarkdown(in items: [TranscriptItem]) -> [String] {
+    nonisolated private static func assistantMarkdown(in items: [TranscriptItem]) -> [String] {
         var bodies: [String] = []
         func append(from items: [TranscriptItem]) {
             for item in items {
@@ -1195,6 +1299,37 @@ struct SessionDetailView: View {
         return bodies
     }
 
+    /// The newest assistant documents without an O(history) forward walk. Nested subagent output
+    /// preserves its display order: collect newest-to-oldest, stop at `limit`, then reverse once so
+    /// `MarkdownText.prewarm` receives the same chronological ordering as the full traversal.
+    nonisolated private static func assistantMarkdownTail(
+        in items: [TranscriptItem], limit: Int
+    ) -> [String] {
+        guard limit > 0 else { return [] }
+        var reversedBodies: [String] = []
+        reversedBodies.reserveCapacity(limit)
+
+        func appendNewest(from items: [TranscriptItem]) {
+            for item in items.reversed() where reversedBodies.count < limit {
+                switch item {
+                case .assistant(_, let text, _):
+                    reversedBodies.append(text)
+                case .tool(_, _, _, _, let children):
+                    appendNewest(from: children)
+                case .toolGroup(_, _, let calls):
+                    for call in calls.reversed() where reversedBodies.count < limit {
+                        appendNewest(from: call.children)
+                    }
+                case .event, .thinking, .thinkingTokens:
+                    break
+                }
+            }
+        }
+
+        appendNewest(from: items)
+        return Array(reversedBodies.reversed())
+    }
+
     private var transcript: some View {
         // Gate the ScrollView's creation on loaded content, keyed by session id.
         //
@@ -1205,9 +1340,8 @@ struct SessionDetailView: View {
         // handler then visibly scrolls down, landing partway as the layout settles).
         //
         // Keying by `openSessionID` and only building the scroll view once the store marks its
-        // authoritative initial history ready means it first appears with the full,
-        // eagerly-laid-out transcript present, so the bottom anchor initializes at the true end
-        // in one layout pass — no scrolling at all.
+        // authoritative initial history ready means it first appears with the initial transcript
+        // present, so the bottom anchor initializes at the true end rather than an empty canvas.
         GeometryReader { geo in
             // On a wide window the card docks in the right margin, clear of the prose;
             // when the margin is too narrow it falls back to floating over the column.
@@ -1246,7 +1380,7 @@ struct SessionDetailView: View {
                     }
                 }
             }
-            // Hold the whole transcript (prose + summary card) invisible until its eager layout
+            // Hold the whole transcript (prose + summary card) invisible until its initial layout
             // has pinned to the bottom, then reveal it in one shot. The settle happens off-screen,
             // so the chat appears already at the tail — no visible scroll, no prose composited
             // mid-move (the thin/fuzzy look). The flip is set outside any animation, so it snaps
@@ -1261,6 +1395,19 @@ struct SessionDetailView: View {
             .transaction { txn in
                 if !transcriptRevealed { txn.animation = nil }
             }
+            // End the first-paint interval only after both independent gates have crossed. This
+            // records through the first visible, bottom-pinned text rather than merely through the
+            // store's history load or the scroll surface's hidden settling passes.
+            .onChange(of: transcriptRevealed) { _, revealed in
+                if revealed, transcriptLoaded {
+                    projectionCache.endFirstPaint(session: store.openSessionID)
+                }
+            }
+            .onChange(of: transcriptLoaded) { _, loaded in
+                if loaded, transcriptRevealed {
+                    projectionCache.endFirstPaint(session: store.openSessionID)
+                }
+            }
         }
         // A freshly opened chat must land at the bottom against its OWN geometry, not
         // the previous chat's last-measured position. Reset to the at-bottom default,
@@ -1268,6 +1415,7 @@ struct SessionDetailView: View {
         // layout passes — long enough to cover the open, short enough that subsequent
         // live output animates normally.
         .task(id: store.openSessionID) {
+            projectionCache.beginFirstPaint(session: store.openSessionID)
             transcriptSettling = true
             transcriptRevealed = false
             transcriptContentHeight = 0
@@ -1275,12 +1423,22 @@ struct SessionDetailView: View {
             transcriptScrollPhase = .idle
             transcriptBottomRegion = .atBottom
             jumpingToTranscriptBottom = false
+        }
+        // Start the settle budget when this session's rows actually exist, not when selection
+        // begins. The old selection-keyed timer could expire during slow I/O and reveal the newly
+        // created scroll surface before it had performed even one layout pass.
+        .task(id: TranscriptFirstLayoutToken(
+            session: store.openSessionID, loaded: transcriptLoaded))
+        {
+            guard transcriptLoaded else { return }
             try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, transcriptLoaded else { return }
             transcriptSettling = false
             // Fallback reveal: a chat whose height never comes to rest (it opened mid-stream)
             // would otherwise stay hidden. The height-stable reveal in `scrollableTranscript`
             // wins first for any chat that settles; this just caps how long the wait can run.
             try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, transcriptLoaded else { return }
             transcriptRevealed = true
         }
     }
@@ -1295,40 +1453,22 @@ struct SessionDetailView: View {
     private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
         let projection = projectedTranscript()
         return ScrollViewReader { proxy in
-            ScrollView {
-                // Exact height is the non-negotiable scrolling invariant. A LazyVStack cannot
-                // know the off-screen height of mixed Markdown, expanded tool cards, and notes;
-                // it revises those estimates as each region appears, shifting the scroll offset
-                // even for a completed session. This eager outer stack establishes the complete
-                // document once. Rows remain grouped into small Equatable segments, so ordinary
-                // state changes and a streaming live tail only re-evaluate the affected batch.
-                VStack(alignment: .leading, spacing: 6) {
-                    transcriptPreamble(reserveCardSpace: reserveCardSpace)
-                    ForEach(projection.segments) { segment in
-                        transcriptRows(projection.items[segment.range])
+            Group {
+                if TranscriptRenderSegmenter.shouldVirtualize(rowCount: projection.items.count) {
+                    virtualizedTranscript(
+                        projection: projection,
+                        reserveCardSpace: reserveCardSpace,
+                        containerWidth: containerWidth)
+                } else {
+                    ScrollView {
+                        // The short-history path keeps exact eager geometry. Its hierarchy is
+                        // small enough that realizing every row is cheaper than native row reuse.
+                        eagerTranscriptContent(
+                            projection: projection,
+                            reserveCardSpace: reserveCardSpace,
+                            containerWidth: containerWidth)
                     }
-                    transcriptTrailingRows
-                    transcriptBottomAnchor
                 }
-                .font(.system(size: transcriptFontSize))
-                // Hand each tool card the lock lines folded onto it (keyed by tool-call id), so the
-                // lock renders as part of the edit rather than as a row that sorts after the call.
-                .environment(\.lockLinesByToolCall, projection.lockLines)
-                .frame(maxWidth: contentMaxWidth, alignment: .leading)
-                .padding(.horizontal, transcriptInset)
-                .padding(.top, 14)
-                .frame(maxWidth: .infinity)
-                // Smooth the prose reflow during a horizontal window resize. Keying the
-                // animation to the container width (rather than a blanket `.animation()`)
-                // makes SwiftUI re-lay the wrapping text at each *interpolated* width
-                // across the easing curve, so words glide across line breaks instead of
-                // snapping frame-by-frame on a fast drag. Scoping it to `containerWidth`
-                // leaves streaming text and newly appended messages instant — those don't
-                // change the width, so this modifier never touches them. Suppressed
-                // while the chat is opening: the first layout passes settle the width,
-                // and easing those into place is the open-time reflow jitter — let them
-                // snap, and animate only genuine resizes once the chat has landed.
-                .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
             }
             // The single-argument `defaultScrollAnchor(.bottom)` governs BOTH the initial
             // offset AND how the scroll view re-pins on content size changes — it sticks
@@ -1391,7 +1531,7 @@ struct SessionDetailView: View {
                 }
             }
             // Reveal the freshly opened transcript only once its content height has come to
-            // rest. On open the eager layout — and the async tool-group summary lines seeded
+            // rest. On open the initial layout — and the async tool-group summary lines seeded
             // for history — grow the content for a beat, and `.defaultScrollAnchor(.bottom)`
             // re-pins on each growth: that re-pin is the visible on-open scroll/jitter. Track
             // the height, and let `.task(id:)` debounce it — the task restarts on every change
@@ -1412,6 +1552,10 @@ struct SessionDetailView: View {
                 try? await Task.sleep(for: .milliseconds(80))
                 if Task.isCancelled { return }
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                // The user can take control as soon as the text becomes visible. Leaving the
+                // settling guard raised for the rest of its fallback timer made an immediate
+                // trackpad gesture look ignored even though the document had already landed.
+                transcriptSettling = false
                 transcriptRevealed = true
             }
             // Follow the revision of the *rendered tail*, after SwiftUI has installed that
@@ -1483,6 +1627,108 @@ struct SessionDetailView: View {
                 .animation(.easeInOut(duration: 0.15), value: isScrolledToBottom)
             }
         }
+    }
+
+    /// Exact eager content for ordinary-sized chats. Keeping this path preserves the zero-estimate
+    /// bottom anchor and the already-smooth scrolling behavior of short transcripts.
+    private func eagerTranscriptContent(
+        projection: TranscriptViewProjection,
+        reserveCardSpace: Bool,
+        containerWidth: CGFloat
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            transcriptPreamble(reserveCardSpace: reserveCardSpace)
+            ForEach(projection.segments) { segment in
+                transcriptRows(projection.items[segment.range])
+            }
+            transcriptTrailingRows
+            transcriptBottomAnchor
+        }
+        .font(.system(size: transcriptFontSize))
+        // Hand each tool card the lock lines folded onto it (keyed by tool-call id), so the lock
+        // renders as part of the edit rather than as a row that sorts after the call.
+        .environment(\.lockLinesByToolCall, projection.lockLines)
+        .frame(maxWidth: contentMaxWidth, alignment: .leading)
+        .padding(.horizontal, transcriptInset)
+        .padding(.top, 14)
+        .frame(maxWidth: .infinity)
+        // Width-only animation: live transcript growth remains immediate. Suppressed during the
+        // initial settle so opening a chat never eases through intermediate wrapping widths.
+        .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
+    }
+
+    /// AppKit-backed row virtualization for long histories. `List` recycles off-screen batches
+    /// through its native table implementation and retains resolved variable row heights; unlike
+    /// `LazyVStack`, it does not keep revising one coarse SwiftUI height estimate while momentum is
+    /// in flight. Each list row is an eager twelve-item segment, bounding mount/diff work without
+    /// turning every tiny note into a separate native row.
+    private func virtualizedTranscript(
+        projection: TranscriptViewProjection,
+        reserveCardSpace: Bool,
+        containerWidth: CGFloat
+    ) -> some View {
+        List {
+            if reserveCardSpace {
+                virtualizedTranscriptRow(top: 14) {
+                    transcriptPreamble(reserveCardSpace: true)
+                }
+            }
+
+            ForEach(projection.segments) { segment in
+                let isFirst = segment.id == projection.segments.first?.id
+                virtualizedTranscriptRow(
+                    top: isFirst && !reserveCardSpace ? 14 : 3
+                ) {
+                    transcriptRows(projection.items[segment.range])
+                }
+            }
+
+            if hasTranscriptTrailingRows {
+                virtualizedTranscriptRow(
+                    top: projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
+                ) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        transcriptTrailingRows
+                    }
+                }
+            }
+
+            let anchorNeedsTopInset = !reserveCardSpace
+                && projection.segments.isEmpty
+                && !hasTranscriptTrailingRows
+            virtualizedTranscriptRow(top: anchorNeedsTopInset ? 14 : 3, bottom: 0) {
+                Color.clear.frame(height: transcriptBottomPadding)
+            }
+            .id(Self.bottomAnchorID)
+        }
+        .listStyle(.plain)
+        .contentMargins(.all, 0, for: .scrollContent)
+        .font(.system(size: transcriptFontSize))
+        .environment(\.lockLinesByToolCall, projection.lockLines)
+        .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
+    }
+
+    /// Removes every default table inset/background so a virtualized row occupies the exact same
+    /// centered reading column as the eager stack. Half the 6pt transcript spacing lives on each
+    /// adjoining native row; internal rows retain their normal 6pt `VStack` spacing.
+    private func virtualizedTranscriptRow<Content: View>(
+        top: CGFloat = 3,
+        bottom: CGFloat = 3,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .frame(maxWidth: contentMaxWidth, alignment: .leading)
+            .padding(.horizontal, transcriptInset)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .listRowInsets(EdgeInsets(top: top, leading: 0, bottom: bottom, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+    }
+
+    private var hasTranscriptTrailingRows: Bool {
+        if isBusy { return true }
+        guard let id = session?.id, store.openHostID == nil else { return false }
+        return store.lockWaits[id] != nil
     }
 
     @ViewBuilder
@@ -2169,13 +2415,13 @@ struct SessionDetailView: View {
     }
 }
 
-/// One exact-height batch inside the transcript's eager stack.
+/// One bounded batch inside the transcript's render container.
 ///
-/// Segmenting is for invalidation isolation, not virtualization: every segment participates in
-/// the initial layout, so its height can never be an estimate. SwiftUI compares at most twelve
-/// items here before deciding that a settled segment's entire row subtree and cached size can be
-/// reused. Closure identity is deliberately ignored; only whether each optional control exists
-/// affects rendering, matching `TranscriptRow`'s Equatable contract.
+/// A short history lays every batch out eagerly; a long history uses each batch as one recyclable
+/// native list row. SwiftUI compares at most twelve items before deciding that a settled segment's
+/// row subtree and cached size can be reused. Closure identity is deliberately ignored; only
+/// whether each optional control exists affects rendering, matching `TranscriptRow`'s Equatable
+/// contract.
 private struct TranscriptRenderSegmentView: View, Equatable {
     let items: ArraySlice<TranscriptItem>
     var onRevert: ((UInt64) -> Void)?

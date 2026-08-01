@@ -1641,6 +1641,7 @@ public final class AppStore: ConflictArbiter {
         codexCredentialBroker: CodexCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
+        nashEventLog: NashEventLog? = nil,
         codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
             CodexAuthFile.currentSubscriptionPlanType()
         },
@@ -1649,8 +1650,9 @@ public final class AppStore: ConflictArbiter {
     ) {
         self.database = database
         // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
-        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4).
-        self.nashEvents = NashEventLog(store: database as? NashEventPersisting)
+        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4). The explicit
+        // injection keeps the transcript-readiness ordering deterministically testable.
+        self.nashEvents = nashEventLog ?? NashEventLog(store: database as? NashEventPersisting)
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
@@ -8885,52 +8887,53 @@ public final class AppStore: ConflictArbiter {
         // A remote (peer Mac) session streams via `streamRemoteSession`, not a local controller.
         guard openHostID == nil else { return }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        // Opening a chat means the user sees its autoship failure note (if any), so retire
-        // the sidebar's sticky "autoship failed" icon before we snapshot for display.
-        await clearAutoShipFailedSeen(sessionID)
-        let openingSnapshot = await controller.snapshot
-        // Opening a chat marks it seen: clear any "completed but unopened" unread dot.
-        await reconcileUnseenCompletion(sessionID, openingSnapshot)
-        // Bring back the Bash headlines the model already wrote for this chat, before either
-        // the heuristic seed or the summary pass runs — so a reopened chat renders its real
-        // lines instead of re-summarizing (or degrading to the deterministic merge).
-        await hydrateToolSummaries(sessionID)
-        // Same idea for the Nash Viewer: restore the shell emissions previous runs recorded for
-        // this chat, so opening it shows its history rather than starting from empty. Done on open
-        // rather than at launch because it is per-session work — the panel only ever renders the
-        // open chat's feed (docs/NASH.md §9.4).
-        await nashEvents.hydrate(sessionID: sessionID)
-        // The awaits above intentionally happen before the readiness edge: autoship and other
-        // system work can append notes while a chat is opening. Pull snapshot then transcript
-        // once more (that order guarantees the history reaches at least snapshot.lastSeq), so the
-        // view's first layout includes every entry known at the end of hydration.
+        // Start the indexed Bash-headline read while the controller serves its authoritative
+        // state. The derived lines must land before summary bookkeeping, but not before transcript
+        // readiness: a large cache may refine tool cards after first paint without withholding all
+        // prose. Snapshot-before-transcript guarantees history reaches `snapshot.lastSeq`.
+        async let toolSummaryHydration: Void = hydrateToolSummaries(sessionID)
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
         applyOpenTranscript(events, for: sessionID)
-        if !Task.isCancelled, sessionID == openSessionID {
-            // Baseline the tool groups present at open as "history" for a chat carried
-            // over from a previous run, so opening it doesn't retroactively AI-summarize
-            // its whole transcript. A chat created this run has no history — leave it empty
-            // so its (live) groups summarize normally.
-            historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
-                ? []
-                : Set(openSummarizableUnits(events).map(\.signature))
-            openSession = snapshot.session
-            openApprovals = visibleApprovals(snapshot.pendingApprovals)
-            openTranscriptReadySessionID = sessionID
-            // History is never AFM-summarized, so give its eligible families their final
-            // heuristic line up front — otherwise the view's loading placeholder would spin
-            // forever waiting on an AI line that's never generated.
-            seedHistoricalToolGroupLines(events, root: snapshot.session.worktreePath)
-            regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
-            // Show the cached summary immediately; only regenerate if we've never
-            // produced one for this chat (otherwise it refreshes on each turn end).
-            if let cached = snapshot.session.summary, !cached.isEmpty {
-                openSummary = cached
-            } else {
-                regenerateSummary()
-            }
-        }
+
+        openSession = snapshot.session
+        openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        // Show a cached summary at the readiness edge; generating a missing one belongs to the
+        // derived post-open work below and must not delay transcript creation.
+        let hasCachedSummary = snapshot.session.summary?.isEmpty == false
+        if let cached = snapshot.session.summary, !cached.isEmpty { openSummary = cached }
+        openTranscriptReadySessionID = sessionID
+
+        // Readiness is the critical edge: let SwiftUI project, warm the visible Markdown tail,
+        // and install the scroll surface before doing whole-history summary bookkeeping or
+        // unrelated sidebar/Nash restoration on the main actor.
+        await Task.yield()
+        await toolSummaryHydration
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+
+        // Baseline the tool groups present at open as "history" for a chat carried over from a
+        // previous run, so opening it doesn't retroactively AI-summarize its whole transcript. A
+        // chat created this run has no history — leave it empty so live groups summarize normally.
+        historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
+            ? []
+            : Set(openSummarizableUnits(events).map(\.signature))
+        // History is never AFM-summarized, so give its eligible families their final heuristic
+        // line up front; persisted AI lines loaded above always win over these fallbacks.
+        seedHistoricalToolGroupLines(events, root: snapshot.session.worktreePath)
+        regenerateToolGroupSummaries()
+        if !hasCachedSummary { regenerateSummary() }
+
+        // These restore auxiliary UI state but do not affect transcript completeness. Keeping
+        // them after readiness prevents an unread-marker write or a large Nash event-log read from
+        // leaving the transcript canvas blank. Each guard also makes a quick session switch cheap.
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+        await clearAutoShipFailedSeen(sessionID)
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+        let seenSnapshot = await controller.snapshot
+        await reconcileUnseenCompletion(sessionID, seenSnapshot)
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+        await nashEvents.hydrate(sessionID: sessionID)
     }
 
     // MARK: - Open a remote (peer Mac) session (mesh session sync)
