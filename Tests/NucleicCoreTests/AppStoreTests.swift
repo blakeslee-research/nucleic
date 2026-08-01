@@ -2995,6 +2995,88 @@ struct AppStoreTests {
         })
     }
 
+    /// Cold launch publishes rows before controllers exist. If all ordinary decode slots are busy,
+    /// clicking a queued prior chat must create a foreground lane rather than waiting for an
+    /// unrelated long transcript to release one of those slots.
+    @Test func selectedStartupTranscriptBypassesBusyBackgroundHydration() async throws {
+        let background = SessionID(rawValue: "background-long")
+        let selected = SessionID(rawValue: "selected-chat")
+        let releaseBackground = DispatchSemaphore(value: 0)
+        let starts = LockedBox([SessionID]())
+
+        let pool = AppStore.SessionPreparationPool(
+            items: [
+                .init(id: background, path: "/background"),
+                .init(id: selected, path: "/selected"),
+            ],
+            calendar: Calendar(identifier: .gregorian),
+            maxBackground: 1
+        ) { item, _ in
+            var seen = starts.get()
+            seen.append(item.id)
+            starts.set(seen)
+            if item.id == background { releaseBackground.wait() }
+            return AppStore.PreparedSession(
+                id: item.id, events: [], lastReply: nil, messageCount: 0,
+                activityByDay: [:], tokenCount: 0, tokensByDay: [:])
+        }
+
+        let results = await pool.start()
+        await waitFor { starts.get().contains(background) }
+        #expect(!starts.get().contains(selected))
+
+        let foreground = Task { await pool.value(for: selected, prioritizing: true) }
+        await waitFor { starts.get().contains(selected) }
+        let prepared = try #require(await foreground.value)
+        #expect(prepared.id == selected)
+
+        // The selected decode completed even though the sole ordinary slot is still blocked.
+        #expect(await pool.isRunningForTesting(background))
+        releaseBackground.signal()
+        var completed: Set<SessionID> = []
+        for await result in results { completed.insert(result.id) }
+        #expect(completed == Set([background, selected]))
+    }
+
+    /// Archived chats remain openable, but their transcripts must not consume startup decode
+    /// capacity while any non-archived chat is still hydrating.
+    @Test func archivedStartupTranscriptsRunAfterActiveTier() async throws {
+        let archived = SessionID(rawValue: "archived")
+        let active = SessionID(rawValue: "active")
+        let releaseActive = DispatchSemaphore(value: 0)
+        let starts = LockedBox([SessionID]())
+
+        let pool = AppStore.SessionPreparationPool(
+            items: [
+                .init(id: archived, path: "/archived", deferred: true),
+                .init(id: active, path: "/active"),
+            ],
+            calendar: Calendar(identifier: .gregorian),
+            maxBackground: 1
+        ) { item, _ in
+            var seen = starts.get()
+            seen.append(item.id)
+            starts.set(seen)
+            if item.id == active { releaseActive.wait() }
+            return AppStore.PreparedSession(
+                id: item.id, events: [], lastReply: nil, messageCount: 0,
+                activityByDay: [:], tokenCount: 0, tokensByDay: [:])
+        }
+
+        let results = await pool.start()
+        await waitFor { starts.get().contains(active) }
+        #expect(starts.get() == [active])
+        releaseActive.signal()
+
+        var completed: [SessionID] = []
+        for await result in results {
+            completed.append(result.id)
+            await pool.release(result.id)
+        }
+        #expect(completed == [active, archived])
+        #expect(starts.get() == [active, archived])
+    }
+
     /// A session moved to another Mac (mesh P5) never rebuilds a runnable controller on relaunch,
     /// but it still surfaces as a read-only "Moved to <Mac>" tombstone — under Archived on the Mac,
     /// and on the wire so a phone sees where it went instead of it silently vanishing.

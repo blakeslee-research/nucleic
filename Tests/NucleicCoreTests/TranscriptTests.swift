@@ -47,6 +47,32 @@ import Testing
         #expect(readEvents.map(\.kind) == events)
     }
 
+    @Test func streamedReaderHandlesEventAcrossSeveralFileChunks() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let header = SessionHeader(
+            sessionID: SessionID(rawValue: "t-session"), backend: .claudeCode,
+            worktree: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_750_000_000))
+        let writer = try TranscriptWriter(url: url, header: header)
+        let large = String(repeating: "abcdefghij", count: 90_000) // ~900 KB JSONL event
+        try await writer.append(makeEvent(
+            seq: 0,
+            kind: .assistantText(TextChunk(messageID: "large", text: large, isPartial: false))))
+        try await writer.append(makeEvent(
+            seq: 0,
+            kind: .assistantText(TextChunk(messageID: "tail", text: "done", isPartial: false))))
+        try await writer.close()
+
+        let reader = TranscriptReader(url: url)
+        #expect(try reader.readHeader() == header)
+        let replay = try reader.read()
+        #expect(replay.events.count == 2)
+        #expect(replay.events.compactMap {
+            if case .assistantText(let chunk) = $0.kind { return chunk.text }
+            return nil
+        } == [large, "done"])
+    }
+
     // MARK: revert epoch (truncate + header stamp)
 
     @Test func truncateWithReplacementHeaderStampsLine0() async throws {

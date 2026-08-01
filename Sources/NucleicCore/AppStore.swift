@@ -549,7 +549,22 @@ public final class AppStore: ConflictArbiter {
                     await self?.streamRemoteSession(id, on: remote.deviceID)
                 }
             }
-            reloadTask = Task { await reloadOpen() }
+            if let id = openSessionID, controllers[id] == nil,
+               let preparation = startupSessionPreparation
+            {
+                // The row can be clicked milliseconds after Phase 1 publishes the sidebar, before
+                // its controller exists. Promote that transcript out of the background queue,
+                // install it as soon as its own decode completes, then run the ordinary open path.
+                // This is also the missing wake-up: `reloadOpen` used to return on the absent
+                // controller and nothing retried it when the all-sessions barrier finally lifted.
+                reloadTask = Task { [weak self] in
+                    guard let prepared = await preparation.value(for: id, prioritizing: true),
+                          !Task.isCancelled else { return }
+                    await self?.installStartupPreparedSession(prepared, from: preparation)
+                }
+            } else {
+                reloadTask = Task { await reloadOpen() }
+            }
         }
     }
     /// When the open session lives on a *peer* Mac (mesh session sync), its `HostID`; `nil` for a
@@ -754,6 +769,16 @@ public final class AppStore: ConflictArbiter {
     /// (see `awaitOpenSessionSettled`) instead of sleeping. These chain: reopening a
     /// session can spawn a summary, and a turn's classification spawns a summary too.
     private var reloadTask: Task<Void, Never>?
+    /// Cold-launch transcript hydration. Sidebar rows are published before their controllers are
+    /// rebuilt, so a user can select a chat while its JSONL is still queued. The pool keeps the
+    /// ordinary work bounded and lets that selection claim one foreground slot immediately.
+    @ObservationIgnored private var startupSessionPreparation: SessionPreparationPool?
+    /// Session rows awaiting their prepared transcript. Removal is the atomic "installed" claim:
+    /// both the background result stream and the foreground open waiter may receive the same
+    /// prepared value, but only one can rebuild/install its controller.
+    @ObservationIgnored private var startupHydrationSessions: [SessionID: Session] = [:]
+    @ObservationIgnored private var startupHydrationNormalized: Set<SessionID> = []
+    @ObservationIgnored private var startupHydrationGeneration: UUID?
     private var classifyTask: Task<Void, Never>?
     private var summaryTask: Task<Void, Never>?
     /// Most recently issued tool-group summary task (one of possibly several per
@@ -1812,10 +1837,10 @@ public final class AppStore: ConflictArbiter {
     /// transcript I/O (the old launch freeze + row-by-row fill-in):
     ///   • Phase 1 publishes a `SessionSummary` for every persisted session from its row
     ///     alone — no transcript reads — in one batch, so the whole sidebar paints at once.
-    ///   • Phase 2 reads each transcript ONCE off the main actor, then rebuilds the
-    ///     `SessionController` (resumable), backfills disposition, and warms the dashboard
-    ///     activity cache from those same events — installing all controllers and publishing
-    ///     all re-published summaries in one synchronous main-actor commit.
+    ///   • Phase 2 reads each transcript ONCE off the main actor through a bounded pool. Results
+    ///     install incrementally, so one pathological history cannot hold every controller behind
+    ///     a global barrier. A row selected during this phase is promoted into a foreground slot
+    ///     and opens as soon as *its own* decode completes; the rest keep hydrating behind it.
     ///
     /// `deferringStartupMaintenance` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6) is the app
     /// launch path's split: when true, the maintenance tail that used to run inline here —
@@ -1871,73 +1896,31 @@ public final class AppStore: ConflictArbiter {
                 SessionSummary($0, pendingApprovalCount: 0, movedTo: movedDestination(for: $0))
             })
 
-        // --- Phase 2: transcript-backed work, file reads off the main actor ---
-        let calendar = Calendar.current
-        let prepared = await Self.prepareSessions(
-            pending.map { (id: $0.id, path: $0.transcriptPath) }, calendar: calendar)
+        // --- Phase 2: bounded, priority-aware transcript hydration off the main actor ---
+        let generation = UUID()
+        let ordered = pending.sorted { $0.updatedAt > $1.updatedAt }
+        let preparation = SessionPreparationPool(
+            items: ordered.map {
+                .init(id: $0.id, path: $0.transcriptPath, deferred: $0.archived)
+            },
+            calendar: Calendar.current)
+        startupHydrationGeneration = generation
+        startupHydrationSessions = Dictionary(uniqueKeysWithValues: pending.map { ($0.id, $0) })
+        startupHydrationNormalized = normalized
+        startupSessionPreparation = preparation
 
-        // Reconstruct every controller first, then install + publish in ONE synchronous
-        // main-actor section with no suspension point inside (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
-        // item 6: "batch reconstructed controller installation and summary publication"): N
-        // sessions previously produced up to N sidebar invalidations, each in its own main-actor
-        // transaction because the per-session `await database.save*` hops split the loop. The DB
-        // writes (rows normalized in Phase 1 / backfilled here, plus the dashboard activity
-        // cache) follow *after* the commit — they touch no observable state, so their ordering
-        // relative to the publish is free.
-        var failed: [SessionID] = []  // transcript gone → can't reconstruct → drop from sidebar
-        var installable: [(session: Session, controller: SessionController, prep: PreparedSession?)] = []
-        var changedRows: [Session] = []  // normalized/backfilled → re-persist + re-publish
-        for var session in pending {
-            // `resolvedProject` (not `projectsByID`) so a saved ephemeral chat, whose reserved
-            // project has no DB row, still reconstructs its controller on launch.
-            guard let project = resolvedProject(session.projectID) else { continue }
-            let prep = prepared[session.id]
-            let events = prep?.events ?? []
-            var changed = normalized.contains(session.id)
-            // Backfill: an idle, unclassified session gets a cheap heuristic verdict from its
-            // last reply (computed off-main in prepareSessions), so the sidebar shows "Done"
-            // vs "Awaiting input" without waiting for a fresh turn. Live turns still use the
-            // full Intelligence provider via classifyDisposition.
-            if session.status == .awaitingInput, session.lastTurnDisposition == nil,
-               let reply = prep?.lastReply {
-                session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
-                changed = true
-            }
-            guard let controller = reconstructController(for: session, in: project, events: events)
-            else { failed.append(session.id); continue }  // transcript gone (reconcile cleans up)
-            installable.append((session, controller, prep))
-            if changed { changedRows.append(session) }
+        // `start` fills only the bounded background slots. The stream yields each finished decode
+        // immediately; `openSessionID.didSet` may consume the same value through `value(for:)` and
+        // install it first. `startupHydrationSessions.removeValue` arbitrates that harmless race.
+        let results = await preparation.start()
+        for await prepared in results {
+            await installStartupPreparedSession(prepared, from: preparation)
         }
-        // The batched commit: every controller installed and observed, then every stale
-        // (normalized/backfilled) summary re-published in a single observable update.
-        for (session, controller, _) in installable {
-            controllers[session.id] = controller
-            namedSessions.insert(session.id)  // already named; don't rename on resume
-            // An ephemeral chat still in the DB at launch survived a prior run — a truly-ephemeral
-            // one is discarded (row deleted) on window close, so its presence here means "Saved".
-            // Seed the Saved set so its scratch dir is kept and its window reads "Saved".
-            if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
-            observe(controller, session.id)
-        }
-        // Re-publish only where Phase 1's summary went stale (normalized/backfilled).
-        upsertSummaries(changedRows.map { SessionSummary($0, pendingApprovalCount: 0) })
-        if !failed.isEmpty {
-            let gone = Set(failed)
-            summaries.removeAll { gone.contains($0.id) }
-        }
-        // Persistence, after the observable commit: the normalized/backfilled rows…
-        for session in changedRows {
-            try? await database.saveSession(session)
-        }
-        // …and the dashboard activity cache, warmed from the events we already read so opening
-        // Home is instant (no transcript re-scan). Keyed by the session's lastSeq so it's
-        // reused until the next turn (or a revert) moves it.
-        for (session, _, prep) in installable {
-            guard let prep else { continue }
-            try? await database.saveActivityCache(session.id, ActivityCacheEntry(
-                lastSeq: session.lastSeq, revertEpoch: session.revertEpoch,
-                messageCount: prep.messageCount, activityByDay: prep.activityByDay,
-                tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
+        if startupHydrationGeneration == generation {
+            startupSessionPreparation = nil
+            startupHydrationSessions = [:]
+            startupHydrationNormalized = []
+            startupHydrationGeneration = nil
         }
 
         // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
@@ -2094,7 +2077,7 @@ public final class AppStore: ConflictArbiter {
     /// Per-session work derived off the main actor from a single transcript read: the
     /// event history (for the controller), the last reply (for disposition backfill), and
     /// the activity rollup (for the dashboard cache).
-    private struct PreparedSession: Sendable {
+    struct PreparedSession: Sendable {
         let id: SessionID
         let events: [AgentEvent]
         let lastReply: String?
@@ -2104,27 +2087,245 @@ public final class AppStore: ConflictArbiter {
         let tokensByDay: [Date: Int]
     }
 
-    /// Read every session's transcript concurrently OFF the main actor (this is the work
-    /// that used to freeze launch), decoding once and computing all three derived pieces.
+    /// Bounded cold-launch work queue. Three utility decodes keep SSD throughput high without the
+    /// unbounded CPU/RAM spike of one task per transcript. A newly selected queued chat may use one
+    /// extra foreground slot, so interaction never waits for an unrelated long decode to finish;
+    /// at most one such overflow exists even if the user clicks through several rows rapidly.
+    actor SessionPreparationPool {
+        struct Item: Sendable {
+            let id: SessionID
+            let path: String
+            /// Archived transcripts remain available for reconstruction, but do not enter the
+            /// startup lanes until every ordinary transcript has completed. An explicit open
+            /// still promotes one through `prioritize` below.
+            let deferred: Bool
+
+            init(id: SessionID, path: String, deferred: Bool = false) {
+                self.id = id
+                self.path = path
+                self.deferred = deferred
+            }
+        }
+
+        private struct Running: Sendable {
+            let foregroundOverflow: Bool
+            let deferred: Bool
+        }
+
+        private let calendar: Calendar
+        private let maxBackground: Int
+        private let prepare: @Sendable (Item, Calendar) -> PreparedSession
+        private var pending: [Item]
+        private var running: [SessionID: Running] = [:]
+        private var completed: [SessionID: PreparedSession] = [:]
+        private var waiters: [SessionID: [CheckedContinuation<PreparedSession?, Never>]] = [:]
+        private var output: AsyncStream<PreparedSession>.Continuation?
+        private var started = false
+
+        init(
+            items: [Item], calendar: Calendar, maxBackground: Int = 3,
+            prepare: @escaping @Sendable (Item, Calendar) -> PreparedSession = {
+                AppStore.prepareSession($0, calendar: $1)
+            }
+        ) {
+            // Preserve caller order within each tier, but never let an archived entry placed
+            // early by recency block a later active entry from reaching a free startup slot.
+            self.pending = items.enumerated().sorted { lhs, rhs in
+                if lhs.element.deferred != rhs.element.deferred {
+                    return !lhs.element.deferred
+                }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+            self.calendar = calendar
+            self.maxBackground = max(1, maxBackground)
+            self.prepare = prepare
+        }
+
+        func start() -> AsyncStream<PreparedSession> {
+            let (stream, continuation) = AsyncStream<PreparedSession>.makeStream()
+            output = continuation
+            started = true
+            scheduleBackground()
+            finishIfDrained()
+            return stream
+        }
+
+        /// Return this session's shared preparation. When it is still queued, move it to the front
+        /// and, if every ordinary slot is occupied, start it in the one user-initiated overflow.
+        func value(for id: SessionID, prioritizing: Bool) async -> PreparedSession? {
+            if let value = completed[id] { return value }
+            if prioritizing { prioritize(id) }
+            guard running[id] != nil || pending.contains(where: { $0.id == id }) else { return nil }
+            return await withCheckedContinuation { continuation in
+                waiters[id, default: []].append(continuation)
+            }
+        }
+
+        /// Release the pool's retained array once a controller owns it. `AsyncStream` and any
+        /// already-resumed foreground waiter retain their own copy-on-write references as needed.
+        /// A background replacement starts only at this handoff, providing backpressure when the
+        /// main actor is briefly busy installing controllers or persisting cache metadata.
+        func release(_ id: SessionID) {
+            completed[id] = nil
+            scheduleBackground()
+            finishIfDrained()
+        }
+
+        func isRunningForTesting(_ id: SessionID) -> Bool { running[id] != nil }
+
+        private func prioritize(_ id: SessionID) {
+            guard running[id] == nil,
+                  let index = pending.firstIndex(where: { $0.id == id }) else { return }
+            let item = pending.remove(at: index)
+            let hasForegroundOverflow = running.values.contains { $0.foregroundOverflow }
+            if running.count < maxBackground {
+                launch(item, foregroundOverflow: false, priority: .userInitiated)
+            } else if !hasForegroundOverflow {
+                launch(item, foregroundOverflow: true, priority: .userInitiated)
+            } else {
+                pending.insert(item, at: 0)
+            }
+        }
+
+        private func scheduleBackground() {
+            guard started else { return }
+            while running.values.filter({ !$0.foregroundOverflow }).count < maxBackground,
+                  let next = pending.first
+            {
+                // Do not let speculative archived reconstruction contend with even the tail of
+                // active startup hydration. Once no active background item remains, archived
+                // work may use the bounded lanes at background QoS.
+                if next.deferred,
+                   running.values.contains(where: {
+                       !$0.foregroundOverflow && !$0.deferred
+                   })
+                { break }
+                let item = pending.removeFirst()
+                launch(
+                    item, foregroundOverflow: false,
+                    priority: item.deferred ? .background : .utility)
+            }
+        }
+
+        private func launch(
+            _ item: Item, foregroundOverflow: Bool, priority: TaskPriority
+        ) {
+            running[item.id] = Running(
+                foregroundOverflow: foregroundOverflow, deferred: item.deferred)
+            let calendar = self.calendar
+            let prepare = self.prepare
+            Task.detached(priority: priority) {
+                let prepared = prepare(item, calendar)
+                await self.finished(prepared)
+            }
+        }
+
+        private func finished(_ prepared: PreparedSession) {
+            running[prepared.id] = nil
+            completed[prepared.id] = prepared
+            output?.yield(prepared)
+            for waiter in waiters.removeValue(forKey: prepared.id) ?? [] {
+                waiter.resume(returning: prepared)
+            }
+            finishIfDrained()
+        }
+
+        private func finishIfDrained() {
+            guard started, pending.isEmpty, running.isEmpty else { return }
+            output?.finish()
+            output = nil
+            // A waiter can only exist for a queued/running id, but fail closed if that invariant is
+            // ever changed so a launch task cannot remain suspended forever.
+            for continuations in waiters.values {
+                for continuation in continuations { continuation.resume(returning: nil) }
+            }
+            waiters = [:]
+        }
+    }
+
+    nonisolated private static func prepareSession(
+        _ item: SessionPreparationPool.Item, calendar: Calendar
+    ) -> PreparedSession {
+        let events = (try? TranscriptReader(
+            url: URL(fileURLWithPath: item.path)).read().events) ?? []
+        let contribution = activityContribution(events: events, calendar: calendar)
+        return PreparedSession(
+            id: item.id, events: events, lastReply: lastReply(in: events),
+            messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
+            tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay)
+    }
+
+    /// Bounded batch helper for non-interactive callers such as a stale dashboard-cache repair.
+    /// Startup uses the pool directly so a selection can dynamically promote one queued item.
     nonisolated private static func prepareSessions(
         _ items: [(id: SessionID, path: String)], calendar: Calendar
     ) async -> [SessionID: PreparedSession] {
-        await withTaskGroup(of: PreparedSession.self) { group in
-            for item in items {
-                group.addTask {
-                    let events = (try? TranscriptReader(
-                        url: URL(fileURLWithPath: item.path)).read().events) ?? []
-                    let contribution = activityContribution(events: events, calendar: calendar)
-                    return PreparedSession(
-                        id: item.id, events: events, lastReply: lastReply(in: events),
-                        messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
-                        tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay)
-                }
-            }
-            var result: [SessionID: PreparedSession] = [:]
-            for await prep in group { result[prep.id] = prep }
-            return result
+        let pool = SessionPreparationPool(
+            items: items.map { .init(id: $0.id, path: $0.path) }, calendar: calendar)
+        let stream = await pool.start()
+        var result: [SessionID: PreparedSession] = [:]
+        for await prepared in stream {
+            result[prepared.id] = prepared
+            await pool.release(prepared.id)
         }
+        return result
+    }
+
+    /// Install one decoded transcript exactly once, whether it arrived through the ordinary
+    /// background stream or the selected-chat foreground waiter. Observable state is committed
+    /// before persistence awaits, and an open row is explicitly reloaded after its controller is
+    /// present — the wake-up the old all-sessions barrier path missed.
+    private func installStartupPreparedSession(
+        _ prepared: PreparedSession, from preparation: SessionPreparationPool
+    ) async {
+        guard var session = startupHydrationSessions.removeValue(forKey: prepared.id) else {
+            await preparation.release(prepared.id)
+            if prepared.id == openSessionID, controllers[prepared.id] != nil,
+               openTranscriptReadySessionID != prepared.id
+            {
+                reloadTask = Task { await reloadOpen() }
+            }
+            return
+        }
+        let wasNormalized = startupHydrationNormalized.remove(session.id) != nil
+        // `resolvedProject` (not `projectsByID`) keeps saved ephemeral chats resumable.
+        guard let project = resolvedProject(session.projectID) else {
+            await preparation.release(prepared.id)
+            return
+        }
+
+        var changed = wasNormalized
+        if session.status == .awaitingInput, session.lastTurnDisposition == nil,
+           let reply = prepared.lastReply
+        {
+            session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
+            changed = true
+        }
+        guard let controller = reconstructController(
+            for: session, in: project, events: prepared.events)
+        else {
+            summaries.removeAll { $0.id == session.id }
+            await preparation.release(prepared.id)
+            return
+        }
+
+        controllers[session.id] = controller
+        namedSessions.insert(session.id)
+        if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
+        observe(controller, session.id)
+        if changed { upsertSummary(SessionSummary(session, pendingApprovalCount: 0)) }
+
+        // Put the selected transcript on screen before activity-cache or normalized-row writes.
+        if session.id == openSessionID, openTranscriptReadySessionID != session.id {
+            reloadTask = Task { await reloadOpen() }
+        }
+        await preparation.release(prepared.id)
+
+        if changed { try? await database.saveSession(session) }
+        try? await database.saveActivityCache(session.id, ActivityCacheEntry(
+            lastSeq: session.lastSeq, revertEpoch: session.revertEpoch,
+            messageCount: prepared.messageCount, activityByDay: prepared.activityByDay,
+            tokenCount: prepared.tokenCount, tokensByDay: prepared.tokensByDay))
     }
 
     /// The last complete assistant reply in an already-read transcript, or nil if
@@ -9015,8 +9216,29 @@ public final class AppStore: ConflictArbiter {
         // in the background. This closes the "user opens the session before the reconcile tick
         // notices the missed revert" race.
         var seededSeq: UInt64 = 0
-        let ownerEpoch = meshPeers.first(where: { $0.deviceID == deviceID })?
-            .sessions.first(where: { $0.sessionID == sessionID })?.revertEpoch
+        let ownerSummary = meshPeers.first(where: { $0.deviceID == deviceID })?
+            .sessions.first(where: { $0.sessionID == sessionID })
+        let ownerEpoch = ownerSummary?.revertEpoch
+
+        // An interactive open promotes this transcript ahead of speculative mirror work. If the
+        // coordinator is already fetching it, `prioritize` joins that single flight; otherwise it
+        // starts a foreground overflow rather than duplicating the whole history through
+        // `subscribe(sinceSeq: 0)`. Relay-only opens skip this bulk-mirror path and retain the live
+        // subscription fallback below (proactive transcript payloads deliberately avoid relay).
+        let directCandidates = meshPeers
+            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
+            .map(\.deviceID)
+        if let coordinator = transcriptSyncCoordinator, let ownerSummary,
+           !directCandidates.isEmpty
+        {
+            await coordinator.prioritize(.init(
+                sessionID: sessionID, lastSeq: ownerSummary.lastSeq,
+                revertEpoch: ownerSummary.revertEpoch, archived: ownerSummary.archived,
+                ownerDeviceID: deviceID), candidates: directCandidates)
+            guard !Task.isCancelled, openSessionID == sessionID, openHostID == deviceID else {
+                return
+            }
+        }
         let mirrorDiverged: Bool
         if let ownerEpoch {
             let heldEpoch = await mirrorStore.heldEpoch(sessionID)

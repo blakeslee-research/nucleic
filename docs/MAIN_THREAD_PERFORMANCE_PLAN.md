@@ -79,9 +79,15 @@
 - **Item 6 — done.** The launch `.task` keeps project/session hydration strictly ordered
   (`loadProjects` → `loadSessions(deferringStartupMaintenance: true)`), then runs
   activity-feed seeding, todo loading, and provider probing concurrently (`async let`).
-  `loadSessions` Phase 2 now installs every reconstructed controller and publishes every
-  re-published summary in one synchronous main-actor commit (`upsertSummaries`; DB writes
-  follow after). Lock/nvrsion reconciliation runs on its own store-owned task; commands —
+  `loadSessions` Phase 2 now reads transcripts through a three-slot bounded pool and installs
+  each reconstructed controller as soon as its transcript is ready. A chat selected while cold
+  hydration is still running receives a foreground overflow slot and is explicitly reloaded as
+  soon as its controller exists, so it cannot sit behind unrelated long transcripts. Archived
+  transcripts form a deferred tier: none begins while an active transcript is still hydrating,
+  and they run at background QoS unless the user explicitly opens one. Transcript
+  JSONL decoding is chunked to avoid additional whole-file/line-array copies; DB cache writes
+  follow the observable install. Lock/nvrsion reconciliation runs on its own store-owned task;
+  commands —
   `createSession` and all three send seams — gate on `awaitStartupLockReconciliation()`
   instead of the reconcile blocking hydration. Container and VM-disk GC reconcile
   concurrently (`reconcileSessionEnvironments`), and the rest of the maintenance tail
@@ -256,7 +262,8 @@ Keep project and session hydration ordered, then split independent work from the
 - Defer stale-base checks, orphan cleanup, and other maintenance until after the first window paint.
 - Keep commands gated until any required lock/nvrsion reconciliation is complete rather than blocking
   unrelated UI hydration.
-- Batch reconstructed controller installation and summary publication on the main actor.
+- Install reconstructed controllers incrementally on the main actor, with a user-selected queued
+  transcript promoted ahead of background hydration.
 
 Add a startup signpost spanning process launch to first interactive frame, plus separate spans for
 hydration and deferred maintenance.

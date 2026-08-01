@@ -250,8 +250,17 @@ public struct TranscriptReader: Sendable {
     public func readHeader() throws -> SessionHeader {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let data = try Data(contentsOf: url)
-        let line = data.firstIndex(of: 0x0A).map { data.subdata(in: data.startIndex..<$0) } ?? data
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var line = Data()
+        while let chunk = try handle.read(upToCount: Self.readChunkSize), !chunk.isEmpty {
+            if let newline = chunk.firstIndex(of: 0x0A) {
+                line.append(chunk[..<newline])
+                break
+            }
+            line.append(chunk)
+            if Task.isCancelled { throw CancellationError() }
+        }
         return try decoder.decode(SessionHeader.self, from: line)
     }
 
@@ -259,13 +268,50 @@ public struct TranscriptReader: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        let data = try Data(contentsOf: url)
-        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
-        guard !lines.isEmpty else {
+        // Stream JSONL in bounded chunks instead of materializing the file, its line-slice array,
+        // and every decoded event at once. The returned event array is the controller's canonical
+        // history and is unavoidable today; eliminating the other two full-file representations
+        // keeps several concurrent long-session hydrations from multiplying peak memory.
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var buffer = Data()
+        var header: SessionHeader?
+        var events: [AgentEvent] = []
+        var decodedLineCount = 0
+
+        func decodeLine(_ bytes: Data.SubSequence) throws {
+            guard !bytes.isEmpty else { return }
+            let line: Data.SubSequence
+            if bytes.last == 0x0D { line = bytes.dropLast() } else { line = bytes }
+            guard !line.isEmpty else { return }
+            if header == nil {
+                header = try decoder.decode(SessionHeader.self, from: Data(line))
+            } else {
+                events.append(try decoder.decode(AgentEvent.self, from: Data(line)))
+            }
+            decodedLineCount += 1
+            if decodedLineCount.isMultiple(of: 256), Task.isCancelled {
+                throw CancellationError()
+            }
+        }
+
+        while let chunk = try handle.read(upToCount: Self.readChunkSize), !chunk.isEmpty {
+            buffer.append(chunk)
+            var lineStart = buffer.startIndex
+            while lineStart < buffer.endIndex,
+                  let newline = buffer[lineStart...].firstIndex(of: 0x0A)
+            {
+                try decodeLine(buffer[lineStart..<newline])
+                lineStart = buffer.index(after: newline)
+            }
+            if lineStart > buffer.startIndex { buffer.removeSubrange(buffer.startIndex..<lineStart) }
+        }
+        if !buffer.isEmpty { try decodeLine(buffer[buffer.startIndex..<buffer.endIndex]) }
+        guard let header else {
             throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
         }
-        let header = try decoder.decode(SessionHeader.self, from: lines.removeFirst())
-        let events = try lines.map { try decoder.decode(AgentEvent.self, from: $0) }
         return (header, events)
     }
+
+    private static let readChunkSize = 256 * 1024
 }

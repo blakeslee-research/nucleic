@@ -242,6 +242,20 @@ private func tempRoot() -> URL {
         var count: Int { calls.count }
     }
 
+    private actor FetchGate {
+        private var released = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func wait() async {
+            if released { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        func release() {
+            released = true
+            for waiter in waiters { waiter.resume() }
+            waiters = []
+        }
+    }
+
     /// A fetch closure that serves a canned gap-fill from any holder in `goodHolders` and replies
     /// `notHeld` from everyone else, logging every call.
     private func makeFetch(log: CallLog, goodHolders: Set<String>, tip: UInt64)
@@ -290,6 +304,44 @@ private func tempRoot() -> URL {
         #expect(await store.heldSeq(sid) == 5)
         let url = try #require(await store.url(sid))
         #expect(try TranscriptReader(url: url).read().events.map(\.seq) == [1, 2, 3, 4, 5])
+    }
+
+    @Test func interactivePriorityJoinsExistingMirrorFetch() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let log = CallLog()
+        let gate = FetchGate()
+        let sid = SessionID(rawValue: "single-flight")
+        let coordinator = TranscriptSyncCoordinator(mirrorStore: store) {
+            sessionID, afterSeq, holder in
+            await log.record(sessionID, afterSeq, holder)
+            return AsyncStream { continuation in
+                Task {
+                    await gate.wait()
+                    continuation.yield(.chunk(TranscriptChunk(
+                        requestID: "joined", sessionID: sessionID, batchIndex: 0,
+                        events: (1...3).map { mirrorEvent(UInt64($0)) })))
+                    continuation.yield(.complete(TranscriptFetchComplete(
+                        requestID: "joined", sessionID: sessionID, throughSeq: 3,
+                        headerJSON: try? mirrorHeader().encodedForWire())))
+                    continuation.finish()
+                }
+            }
+        }
+        let ref = TranscriptSyncCoordinator.SessionRef(
+            sessionID: sid, lastSeq: 3, archived: false, ownerDeviceID: "owner")
+
+        await coordinator.sync(sessions: [ref], candidates: ["owner"])
+        while await log.count == 0 { await Task.yield() }
+        let foreground = Task { await coordinator.prioritize(ref, candidates: ["owner"]) }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await log.count == 1) // the open joined; it did not request the history again
+
+        await gate.release()
+        await foreground.value
+        #expect(await store.heldSeq(sid) == 3)
+        #expect(await log.count == 1)
     }
 
     @Test func fallsThroughNotHeldToNextHolder() async throws {
