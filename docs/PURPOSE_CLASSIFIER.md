@@ -1,7 +1,8 @@
 # PURPOSE_CLASSIFIER — a purpose-built prompt classifier for Intelligence routing
 
-> **Status:** runtime integrated, artifact qualification in progress, 2026-07-31. Dataset,
-> training/export, and the macOS `purpose-lite` Core ML path are implemented; see the
+> **Status:** runtime integrated, artifact qualification in progress, 2026-08-01. Synthetic
+> dataset v1, training/export, and the macOS `purpose-lite` Core ML path are implemented;
+> SWE-chat real-session dataset v2 is the next data milestone. See the
 > handoff ledger in
 > §11. Follow-on to the Intelligence slider (the purpose-routed
 > model/effort feature in `Sources/NucleicCore/IntelligenceRouting.swift` +
@@ -143,16 +144,90 @@ locked by `PromptPurposeClassifierTests` extensions.
 
 ### 4.1 Dataset
 
-- **Synthesis:** generate ~5,000–8,000 labeled prompts with a frontier model — per purpose,
-  varied register (terse/verbose), length (2 words → pasted stack traces), domain (web,
-  systems, mobile, data), language quirks, and deliberate near-boundary cases
-  (backend-vs-writing "update the API docs…", refactor-vs-quickFix "rename X everywhere").
-  Store under `ml/purpose-classifier/data/` with a generation manifest (prompts used,
-  model, date) so the set is reproducible and auditable.
-- **Curation:** dedupe (near-duplicate embedding filter), spot-check ~10% by hand, keep the
-  92 shipped fixtures **out of training** — they join the held-out eval set.
-- **Splits:** ~80/10/10 train/val/test, stratified per purpose; test set frozen at ~500+
-  prompts and versioned. The CI accuracy gate runs against the frozen test set.
+- **Synthetic v1 (implemented):** 12,214 generated records cover varied register
+  (terse/verbose), length (2 words → pasted stack traces), domain (web, systems, mobile,
+  data), language quirks, and deliberate near-boundary cases (backend-vs-writing "update
+  the API docs…", refactor-vs-quickFix "rename X everywhere"). Generation sources and the
+  deterministic curation/split contract live under `ml/purpose-classifier/data/`; §11 has
+  the exact retained counts and provenance limitations. The 92 shipped fixtures remain
+  completely outside training.
+- **Real-session v2 — `SALT-NLP/SWE-chat` (next data milestone):** augment, and measure
+  separately from, v1 using [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat).
+  This is real coding-agent traffic from Claude Code, Codex, Gemini CLI, Cursor, OpenCode,
+  and Copilot CLI. It is large but heterogeneous: the current dataset card reports 5,851
+  sessions and 2,692,480 `conversations` rows, while the
+  [project page](https://www.swe-chat.com/) reports 63K+ user prompts; the row count also
+  includes assistant replies, thinking, tool calls/results, and metadata—not 2.7M
+  independent chats.
+  The companion [paper](https://arxiv.org/abs/2604.20779) describes it as a living dataset,
+  so every import must pin and record a Hugging Face revision rather than silently tracking
+  `main`.
+
+  **Acquisition and source contract.** Dataset access is gated: a developer must accept the
+  Hugging Face conditions and share contact information before the files can be read. The
+  importer takes a normal `HF_TOKEN` from the environment, never writes it, and fails with
+  an actionable message when access has not been granted; there is no scraper or access
+  bypass. Pin the accepted repository revision and record it with source file hashes,
+  import time, row counts, and the dataset's ODC-By license in a versioned manifest. Raw
+  Parquet/transcripts and intermediate text stay in gitignored `.artifacts/`; only reviewed
+  canonical training JSONL and non-content provenance may be proposed for version control.
+  Preserve `repo_id`, `session_id`, and source `turn_id`s in a prompt-hash sidecar so a
+  source deletion request can be propagated into the next dataset version. Include dataset
+  attribution and the paper citation in the derived dataset manifest/model card. Although
+  the publishers applied Presidio and TruffleHog redaction, run the repository's own
+  secret/PII scan before retaining or committing any derived prompt.
+
+  **Mechanical extraction.** Add `export_swe_chat.py`, reading only the `conversations` and
+  `sessions` configs with column projection/streaming rather than materializing every large
+  text field. Keep rows with `turn_type == "user_prompt"`, `role == "user"`, and
+  `is_conversational == true`; reject continuation boilerplate (`is_continuation`), system
+  injections, summaries, queued/delivered/discarded message events, assistant content,
+  thinking, and tool traffic. Group by the dataset's deduplicated `session_id`, order by
+  `conversation_turn_number` with `turn_number` as the checked tie-breaker, and take exactly
+  the first three eligible, non-empty human messages. Sessions with fewer than three are
+  reported in the funnel and excluded from this path—never padded or mixed across sessions.
+  Reject malformed/NUL content, cap pathological message sizes with the existing head+tail
+  excerpt policy for labeling, and exact/near-dedupe on the *first* normalized prompt. Cap
+  examples per `repo_id` and `user_id` so a prolific repository or author cannot dominate.
+  Report counts at every filter; do not estimate the usable yield from the 2.7M row count.
+
+  **Three-message teacher, one-message student.** Add `label_swe_chat_prompts.py`, sharing
+  the hardened Codex runner and canonical label definitions from
+  `label_nucleic_prompts.py`. For each candidate it sends the ordered three user messages
+  to **`gpt-5.6-luna` through `codex exec`**, using subscription access—not an API key or a
+  direct Responses API call. Run ephemerally with ignored user config/project rules, no
+  tools, a read-only/external-isolation choice matching the existing labeler, low reasoning
+  effort initially, a strict JSON Schema, bounded character/token batches, retries, and an
+  append-only resumable state file. A one-record availability/schema canary and then a
+  roughly 100-session dry run must pass before the full subscription-backed labeling run.
+  The full prompt-injection boundary treats all three messages as untrusted quoted data.
+
+  Luna assigns the primary purpose from the existing fixed order (`planning`,
+  `backendImpl`, `frontendImpl`, `quickFix`, `refactor`, `debugging`, `review`, `writing`).
+  Message two and message three may disambiguate the intent of message one, but a later
+  correction, failure report, or new request must not replace the first message's purpose.
+  The response also uses the existing secondary/mixed/difficulty/slice/lang contract so the
+  record remains usable by the deep heads. Add an explicit `recoverableFromFirst` labeling
+  decision: if the label only becomes knowable from later messages, retain message one as
+  `vague-eval`/abstention evidence and exclude it from training. After schema validation,
+  write only the exact first message to canonical source JSONL; later message text must not
+  appear in the derived record, label state, or model input. The audit sidecar retains only
+  their hashes and source IDs. This makes the supervised task match runtime: context-rich
+  teacher labels, first-message-only student input.
+
+  **Quality and splits.** Before training, manually audit a deterministic, purpose- and
+  repository-stratified sample (at least 10%, plus all `vague-eval`, mixed, injection-like,
+  and label-boundary cases); adjudicate rather than auto-accept Luna disagreements with the
+  dataset's `prompt_intent`, whose taxonomy is different and is audit metadata only. Run
+  existing exact, lexical, semantic, fixture, and frozen-boundary dedupe against *all* v1
+  train/validation/test records. Split SWE-chat by repository, with user grouping where
+  possible, before prompt-level stratification so near-identical project/author phrasing
+  cannot cross train and evaluation. Freeze a real-session v2 holdout and first score the
+  current artifact on it; use only the SWE-chat training partition for the first
+  augmentation experiment. Validation selects the quantized candidate, while synthetic v1
+  frozen accuracy must not regress and the untouched real-session holdout must improve.
+  Record label balance, repository/user concentration, the full filter funnel, review
+  decisions, and hashes in `dataset-v2-manifest.json`.
 - **Local feedback corpus (opt-in, local-only):** when a user overrides the resolved chip's
   routed pick, append (normalized-prompt-hash, predicted purpose, chosen model) to a local
   JSONL under Application Support. Never leaves the machine; harvested manually during
@@ -516,8 +591,17 @@ path to the slider later, for free.
   count); revisit if the port's minimum OS lands lower than 24H2.
 - **Tokenizer drift:** shipping our own exported tokenizer spec avoids runtime deps but
   means the exporter must be tested against golden tokenizations (add to eval.py).
-- **Dataset bias:** synthetic prompts skew toward the generator's phrasing. Mitigations:
-  multiple generator models, the local override corpus (§4.1), per-purpose recall gates.
+- **Dataset bias and teacher leakage:** synthetic prompts skew toward the generator's
+  phrasing; SWE-chat skews toward public repositories and Entire users, and its later turns
+  can reveal facts unavailable in the first prompt. Mitigations: keep synthetic/local/real
+  source metrics separate, group SWE-chat splits by repository/user, cap source
+  concentration, require `recoverableFromFirst`, retain ambiguous cases only for
+  abstention evaluation, and enforce per-purpose/per-source recall gates.
+- **SWE-chat access and drift:** the source is gated, living, and supports removal requests.
+  Training must never depend on an unpinned `main` snapshot. The pinned revision, license,
+  hashes, source IDs, removal/tombstone procedure, and non-secret access setup are release
+  inputs; a contributor without accepted access can still train from the reviewed canonical
+  derivative if license review permits that derivative to be checked in.
 - **NucleicApp resources:** first `resources:` block for the app target (Phase 1) — verify
   `scripts/package-app.sh` carries bundle resources into the packaged .app.
 - **Silent accelerator fallback:** Core ML and Windows ML both reserve the right to
@@ -556,13 +640,13 @@ path to the slider later, for free.
 
 ## 10. Work items
 
-Status reflects this worktree as of 2026-07-31; details and continuation commands are in
+Status reflects this worktree as of 2026-08-01; details and continuation commands are in
 §11.
 
 | # | Item | Status | Deliverables |
 |---|---|---|---|
 | 1 | Phase-1 centroid classifier (Apple) | Superseded | Phase 2 reached runtime first; `.custom` provenance and calibrated acceptance ship with Core ML instead |
-| 2 | Dataset pipeline | **Complete** | `ml/purpose-classifier/` synth+curate+split scripts, frozen test set v1 (incl. the hard slice), difficulty grading pass, generation manifest |
+| 2 | Dataset pipeline | **v1 complete; SWE-chat v2 planned** | Existing synth+curate+split scripts and frozen v1; next: pinned/gated SWE-chat importer, three-message Luna-via-Codex labeler, review ledger, group-safe real-session split, frozen v2 holdout and manifest |
 | 3 | `purpose-lite` training + export | **Complete** | canonical 23.1 MB int8-QDQ ONNX, fixed-shape tokenizer contract, calibration JSON, frozen reports, selected distilled-QAT weights |
 | 4 | macOS Core ML runtime | **Integrated; qualification pending** | bundled 22.8 MB W8A8 package, exact Swift tokenizer, `PurposeMLClassifier` with `.cpuAndNeuralEngine`, lazy warm loading, kill switch/model pin, layered fallback, frozen runtime gate; formal ONNX parity + W8A8 `MLComputePlan`/energy reports remain |
 | 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
@@ -921,7 +1005,17 @@ wheel.
 Future classifier work should preserve these constraints and finish item 5's rollout
 evidence before changing the selected lite artifact:
 
-1. **Strengthen the narrow PyTorch pass with targeted data.** The dataset owner accepted
+1. **Build the pinned SWE-chat v2 data pass before another training sweep.** Implement the
+   gated importer and `gpt-5.6-luna`-via-`codex exec` labeler exactly as §4.1 specifies:
+   first three genuine user prompts provide teacher context, only the first prompt survives
+   into the classifier record, and context-dependent labels are abstention-only. Start with
+   the access/schema canary and filter-funnel report, then the 100-session dry run and human
+   audit before a resumable full run. Reserve repository/user-grouped validation and test
+   partitions before training; benchmark the accepted lite artifact on the untouched real
+   holdout and publish the pinned revision, hashes, attribution, review ledger, and removal
+   lineage in `dataset-v2-manifest.json`. Do not begin another lite/deep optimizer experiment
+   until this data gate is reviewable.
+2. **Strengthen the narrow PyTorch pass with targeted data.** The dataset owner accepted
    the existing generated labels/difficulty values as-is, so the optional 1,219-row audit
    is no longer a blocker. Exact generator model IDs and sampling parameters were not
    retained; keep that limitation explicit rather than guessing provenance. The
@@ -933,13 +1027,13 @@ evidence before changing the selected lite artifact:
    experiment, add planning-vs-writing and quick-fix-vs-debugging/refactor coverage, and
    select quantized candidates on validation before evaluating against a newly frozen
    version.
-2. **Keep the cached-teacher QAT result as the candidate of record.** The experiment is
+3. **Keep the cached-teacher QAT result as the candidate of record.** The experiment is
    complete and clears the shipping-format accuracy gate. Do not select another optimizer
    continuation against frozen v1. Preserve the selected model, calibration, export
    metrics, tokenizer contract, and float/int8 frozen reports under
    `outputs/purpose-lite-v1-distilled-qat-mlx-4e/`. Do not retry entropy calibration on
    this transformer graph.
-3. **Finish hardware-bound evidence.** W8A8 generation and app integration are complete;
+4. **Finish hardware-bound evidence.** W8A8 generation and app integration are complete;
    the native runtime clears accuracy, recall, abstention, and latency. Produce the formal
    Core ML↔ONNX label-parity report, run `inspect_coreml.py` (or its native equivalent) on
    the W8A8 package, and complete the CPU-only energy comparison in
@@ -947,7 +1041,7 @@ evidence before changing the selected lite artifact:
    `nucleic.purposeClassifierEnabled` until those rollout artifacts are reviewed. Run the
    Windows half on one NPU when that renderer exists.
 
-4. **Run and evaluate purpose-deep base on Metal.** First run
+5. **Run and evaluate purpose-deep base on Metal.** First run
    `verify_deep_mlx.py --variant base`, then use `train_deep_mlx.py --variant base` with
    `.artifacts/dataset-v1-history-first-prompts` as documented in the ML README. Evaluate
    the selected checkpoint without tuning against frozen v1. Do not start large unless
@@ -968,12 +1062,14 @@ evidence before changing the selected lite artifact:
    at **67.12%** and difficulty MAE at **0.1317**. This is a useful six-point overall and
    eight-point hard-slice gain, but it remains roughly fourteen points behind purpose-lite
    and rejects the unchanged training recipe. Do not chain another plain continuation.
-   The bounded next experiment in the ML README adds prompt-bound purpose-lite teacher
-   distillation to the continued checkpoint for two epochs. Deep selection remains purely
+   The previously bounded next experiment in the ML README adds prompt-bound purpose-lite
+   teacher distillation to the continued checkpoint for two epochs. It is now paused behind
+   §4.1's SWE-chat v2 data gate: establish the real-session baseline and reviewed training
+   split before spending another optimizer run. When resumed, deep selection remains purely
    label/hard-slice based, and epoch zero is preserved so distillation cannot replace the
-   80.31% checkpoint with a regression. If this does not close most of the primary gap,
-   stop optimizer experiments and revisit the representation/objective before any large
-   run or frozen evaluation.
+   80.31% checkpoint with a regression. If the new data plus distillation does not close
+   most of the primary gap, stop optimizer experiments and revisit the
+   representation/objective before any large run or frozen evaluation.
 
 Do not start purpose-max from this handoff. It remains optional and depends on deep first
 clearing its own comparison gates.
