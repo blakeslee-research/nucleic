@@ -18,8 +18,8 @@ struct NewChatComposer: View {
     /// that project's own session is themed (read straight from the same setting `RootView` uses).
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     /// Intelligence routing (the slider): on by default; the Settings toggle restores the
-    /// manual Model + Effort menus. A manual pick from the resolved chip also suspends
-    /// routing for this one chat (see `manualOverrideActive`).
+    /// manual Model + Effort menus. The routed model/effort subtext provides its own manual
+    /// picker while leaving the slider visible.
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
     /// Provider pin for the router ("" = any connected provider).
     @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var pinnedProviderRaw = ""
@@ -51,6 +51,11 @@ struct NewChatComposer: View {
     @State private var showingAddProject = false
     @State private var modelOverride: String?
     @State private var effortOverride: String?
+    /// A deliberate pick made from the routed model/effort subtext. Kept separate from the
+    /// legacy overrides above because those switch the composer to the standalone menus;
+    /// these values leave the Intelligence rail visible at their closest matching detent.
+    @State private var routedManualModel: String?
+    @State private var routedManualEffort: String?
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
@@ -104,6 +109,7 @@ struct NewChatComposer: View {
             // verdict, avoiding repeated AFM/escalation work on changes that cannot affect routing.
             .task(id: purposeClassificationTaskID) {
                 guard intelligenceRoutingActive, !orchestraSelected,
+                      !hasRoutedManualSelection,
                       let purposeService,
                       purposeService.prepareDraftChange(draft)
                 else { return }
@@ -114,7 +120,10 @@ struct NewChatComposer: View {
             .onChange(of: orchestraSelected) { _, selected in
                 intelligenceLevelPreview = nil
                 orchestraPreviewActive = nil
-                if selected { intelligenceLevel = .max }
+                if selected {
+                    clearRoutedManualSelection()
+                    intelligenceLevel = .max
+                }
             }
             .onAppear {
                 if initialEphemeral { ephemeralMode = true }
@@ -363,26 +372,20 @@ struct NewChatComposer: View {
                 Spacer()
                 if intelligenceRoutingActive {
                     VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 8) {
-                            IntelligenceSlider(
-                                level: $intelligenceLevel,
-                                orchestraTier: orchestraTierBinding,
-                                enabled: routedRouteAvailable,
-                                orchestraAvailable: isControlProject,
-                                animationsSettled: layoutAnimationsEnabled,
-                                composerText: draft,
-                                onLevelPreviewChanged: { preview in
-                                    if intelligenceLevelPreview != preview {
-                                        intelligenceLevelPreview = preview
-                                    }
-                                },
-                                onOrchestraPreviewChanged: { orchestraPreviewActive = $0 })
-                            resolvedChip
-                        }
-                        IntelligenceRoutePreview(
-                            model: routedPreviewModel,
-                            effort: routedPreviewEffort,
-                            isPending: routedPreviewPending)
+                        IntelligenceSlider(
+                            level: intelligenceLevelBinding,
+                            orchestraTier: orchestraTierBinding,
+                            enabled: routedRouteAvailable,
+                            orchestraAvailable: isControlProject,
+                            animationsSettled: layoutAnimationsEnabled,
+                            composerText: draft,
+                            onLevelPreviewChanged: { preview in
+                                if intelligenceLevelPreview != preview {
+                                    intelligenceLevelPreview = preview
+                                }
+                            },
+                            onOrchestraPreviewChanged: { orchestraPreviewActive = $0 })
+                        routedSelectionPreview
                     }
                 } else {
                     modelMenu
@@ -547,6 +550,7 @@ struct NewChatComposer: View {
             },
             set: { tier in
                 if let tier {
+                    clearRoutedManualSelection()
                     intelligenceLevel = tier.level
                     effortOverride = ModelCatalog.orchestraEffort
                 } else if orchestraSelected {
@@ -625,10 +629,9 @@ struct NewChatComposer: View {
 
     // MARK: - Intelligence routing
 
-    /// Whether the user has manually pinned a model/effort for this chat (via the resolved
-    /// chip's menu, or a leftover override from manual mode) — which suspends routing for
-    /// this chat only. An orchestra `effortOverride` is NOT a manual override: Orchestra
-    /// lives on the slider's Max constellation and keeps routed mode active.
+    /// Whether legacy standalone Model/Effort controls have pinned this chat, suspending the
+    /// routed presentation entirely. An orchestra `effortOverride` is NOT a manual override:
+    /// Orchestra lives on the slider's Max constellation and keeps routed mode active.
     private var manualOverrideActive: Bool {
         modelOverride != nil
             || (effortOverride != nil && !ModelCatalog.isOrchestra(effortOverride))
@@ -639,11 +642,29 @@ struct NewChatComposer: View {
         intelligenceSliderEnabled && !manualOverrideActive
     }
 
+    /// Manual choices made from the routed subtext keep the rail on screen. A complete pair is
+    /// required so send, preview, and stash behavior can never disagree about which half is pinned.
+    private var hasRoutedManualSelection: Bool {
+        routedManualModel != nil && routedManualEffort != nil
+    }
+
+    /// Touching the rail means “route this level” again. The setter intentionally clears a
+    /// routed manual pair even if the user lands on the detent already shown by that pair.
+    private var intelligenceLevelBinding: Binding<IntelligenceLevel> {
+        Binding(
+            get: { intelligenceLevel },
+            set: { next in
+                clearRoutedManualSelection()
+                intelligenceLevel = next
+            })
+    }
+
     /// Include mode in the debounce identity so returning from a manual override or Orchestra
     /// classifies an already-typed draft without requiring one more keystroke.
     private var purposeClassificationTaskID: String {
         "\(PromptPurposeService.normalizedHash(draft)):"
-            + "\(intelligenceRoutingActive):\(orchestraSelected):\(purposeService != nil)"
+            + "\(intelligenceRoutingActive):\(orchestraSelected):"
+            + "\(hasRoutedManualSelection):\(purposeService != nil)"
     }
 
     /// The Settings provider pin, resolved ("" = any connected).
@@ -692,7 +713,9 @@ struct NewChatComposer: View {
     }
 
     private var routedPreviewPending: Bool {
-        !orchestraSelected && purposeService?.previewState.isPending == true
+        !orchestraSelected
+            && !hasRoutedManualSelection
+            && purposeService?.previewState.isPending == true
     }
 
     /// No draft means there is no prompt-specific decision to announce. Orchestra is already a
@@ -700,6 +723,9 @@ struct NewChatComposer: View {
     private var routedPreviewModel: String? {
         if composerOrchestraActive {
             return store.defaultSupervisorModel ?? ModelCatalog.fallbackSupervisorModel
+        }
+        if intelligenceLevelPreview == nil, hasRoutedManualSelection {
+            return routedManualModel
         }
         guard purposeService?.previewState == .resolved,
               purposeService?.verdict != nil
@@ -709,48 +735,167 @@ struct NewChatComposer: View {
 
     private var routedPreviewEffort: String? {
         if composerOrchestraActive { return ModelCatalog.orchestraEffort }
+        if intelligenceLevelPreview == nil, hasRoutedManualSelection {
+            return routedManualEffort
+        }
         guard routedPreviewModel != nil else { return nil }
         return routedPreviewResolution.effort
     }
 
-    /// A compact manual escape hatch beside the slider. The routed model used to be the
-    /// menu label, but its changing text width pushed the slider left and right as routing
-    /// changed. Keep the resolved choice in the tooltip and give the row a stable,
-    /// icon-sized override button instead.
-    private var resolvedChip: some View {
-        let resolution = routedResolution
-        let verdict = purposeService?.verdict
-        let isPending = routedPreviewPending
-        return Menu {
+    /// Preserve the routed subtext's exact rendering and place a transparent menu hit target
+    /// over it. The resolved words themselves become the control without acquiring button chrome,
+    /// an indicator, or different spacing.
+    private var routedSelectionPreview: some View {
+        let model = routedPreviewModel
+        let effort = routedPreviewEffort
+        return IntelligenceRoutePreview(
+            model: model,
+            effort: effort,
+            isPending: routedPreviewPending)
+            .overlay {
+                if let model, let effort,
+                   !routedPreviewPending,
+                   !composerOrchestraActive
+                {
+                    Menu {
+                        routedSelectionMenu(currentModel: model, currentEffort: effort)
+                    } label: {
+                        Rectangle()
+                            .fill(.clear)
+                            .contentShape(Rectangle())
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Choose model and effort")
+                    .help(routedSelectionHelp(model: model, effort: effort))
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func routedSelectionMenu(currentModel: String, currentEffort: String) -> some View {
+        Menu("Model: \(ModelCatalog.displayName(currentModel))") {
             ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
                 if index > 0 { Divider() }
                 ForEach(group, id: \.self) { sku in
-                    Button { modelOverride = sku } label: {
+                    Button {
+                        applyRoutedManualSelection(model: sku, effort: currentEffort)
+                    } label: {
                         choiceLabel(ModelCatalog.displayName(sku),
                                     badge: ModelCatalog.contextBadge(for: sku),
-                                    isSelected: false, isDefault: sku == defaultModel)
+                                    isSelected: sku == currentModel,
+                                    isDefault: sku == defaultModel)
                     }
                 }
             }
-        } label: {
-            Image(systemName: "slider.horizontal.3")
-                .frame(width: 16, height: 16)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .controlSize(.small)
-        .fixedSize()
-        .disabled(orchestraSelected)
-        .accessibilityLabel("Override routed model")
-        .help(orchestraSelected
-            ? "Orchestra runs the supervisor model set in Settings › Agents."
-            : (isPending
-                ? "Choosing a model and effort for this prompt. "
-                : "Routed to \(ModelCatalog.displayName(resolution.model)) · "
-                + "\(ModelCatalog.effortDisplayName(resolution.effort)). \(resolution.reason). "
-                + (verdict.map { "Classified: \($0.purpose.displayName.lowercased()) (\($0.reason))." }
-                    ?? "Type a prompt and it re-routes to match. "))
-                + "Click to override the model for this chat.")
+
+        Menu(
+            "\(ModelCatalog.effortNoun(for: currentModel)): "
+                + ModelCatalog.effortDisplayName(currentEffort).localizedCapitalized
+        ) {
+            ForEach(
+                ModelCatalog.efforts(for: currentModel, codexPro: store.isCodexPro),
+                id: \.self
+            ) { level in
+                Button {
+                    applyRoutedManualSelection(model: currentModel, effort: level)
+                } label: {
+                    choiceLabel(
+                        ModelCatalog.effortDisplayName(level),
+                        isSelected: level == currentEffort,
+                        isDefault: level == defaultEffort)
+                }
+            }
+        }
+
+        if hasRoutedManualSelection {
+            Divider()
+            Button("Use Automatic Routing", systemImage: OrchestraStyle.symbol) {
+                clearRoutedManualSelection()
+            }
+        }
+    }
+
+    private func routedSelectionHelp(model: String, effort: String) -> String {
+        if hasRoutedManualSelection {
+            return "Manually selected \(ModelCatalog.displayName(model)) · "
+                + "\(ModelCatalog.effortDisplayName(effort)). Click to choose a model or effort; "
+                + "move the Intelligence rail to resume automatic routing."
+        }
+        let verdict = purposeService?.verdict
+        return "Routed to \(ModelCatalog.displayName(model)) · "
+            + "\(ModelCatalog.effortDisplayName(effort)). \(routedResolution.reason). "
+            + (verdict.map {
+                "Classified: \($0.purpose.displayName.lowercased()) (\($0.reason)). "
+            } ?? "")
+            + "Click to choose a model or effort for this chat."
+    }
+
+    private func applyRoutedManualSelection(model: String, effort: String) {
+        let supportedEffort = closestSupportedEffort(to: effort, for: model)
+        intelligenceLevelPreview = nil
+        orchestraPreviewActive = nil
+        routedManualModel = model
+        routedManualEffort = supportedEffort
+        intelligenceLevel = closestIntelligenceLevel(toModel: model, effort: supportedEffort)
+    }
+
+    private func clearRoutedManualSelection() {
+        routedManualModel = nil
+        routedManualEffort = nil
+    }
+
+    private func closestSupportedEffort(to effort: String, for model: String) -> String {
+        let supported = ModelCatalog.efforts(for: model, codexPro: store.isCodexPro)
+        if supported.contains(effort) { return effort }
+        return supported.min {
+            let lhsDistance = abs(effortRank($0) - effortRank(effort))
+            let rhsDistance = abs(effortRank($1) - effortRank(effort))
+            return lhsDistance == rhsDistance
+                ? effortRank($0) < effortRank($1)
+                : lhsDistance < rhsDistance
+        } ?? ModelCatalog.clampedEffort(effort, for: model, codexPro: store.isCodexPro)
+    }
+
+    /// Find the routed detent whose concrete pair most closely represents a manual choice.
+    /// Exact model matches win first; otherwise provider/capability proximity keeps the rail's
+    /// position meaningful even for catalog models that do not occur in the routing matrix.
+    private func closestIntelligenceLevel(toModel model: String, effort: String) -> IntelligenceLevel {
+        let requestedBackend = BackendID.forModel(model)
+        var closest = intelligenceLevel
+        var closestScore: [Int]?
+
+        for level in IntelligenceLevel.allCases {
+            let candidate = routeResolution(for: level)
+            let score = [
+                candidate.model == model ? 0 : 1,
+                BackendID.forModel(candidate.model) == requestedBackend ? 0 : 1,
+                abs(IntelligenceRouter.costTier(of: candidate.model)
+                    - IntelligenceRouter.costTier(of: model)),
+                abs(effortRank(candidate.effort) - effortRank(effort)),
+                abs(level.rawValue - intelligenceLevel.rawValue),
+            ]
+            if closestScore == nil || score.lexicographicallyPrecedes(closestScore!) {
+                closest = level
+                closestScore = score
+            }
+        }
+        return closest
+    }
+
+    private func effortRank(_ effort: String) -> Int {
+        switch effort {
+        case "low": return 0
+        case "medium": return 1
+        case "high", "auto": return 2
+        case "xhigh": return 3
+        case "max": return 4
+        case ModelCatalog.proEffort: return 5
+        default: return 2
+        }
     }
 
     /// The concrete (model, effort) the chat starts with, plus the routing note when the
@@ -758,6 +903,9 @@ struct NewChatComposer: View {
     /// a cached verdict answers instantly; an in-flight classification gets a short grace
     /// wait; otherwise the deterministic heuristic answers (never a visible stall).
     private func resolveStartSelection(for text: String) async -> (model: String, effort: String, routing: RoutingNote?) {
+        if !orchestraSelected, let routedManualModel, let routedManualEffort {
+            return (routedManualModel, routedManualEffort, nil)
+        }
         guard intelligenceRoutingActive, !orchestraSelected, let service = purposeService else {
             return (effectiveModel, effectiveEffort, nil)
         }
@@ -890,10 +1038,13 @@ struct NewChatComposer: View {
         .help("Base branch the new chat starts from")
     }
 
-    /// Whether quota-aware routing has a usable destination. Orchestra and manual mode
-    /// own their model selection, so only an active Intelligence route is gated here.
+    /// Whether quota-aware routing has a usable destination. Orchestra and either manual
+    /// selection mode own their model choice, so only a fully automatic route is gated here.
     private var routedRouteAvailable: Bool {
-        !intelligenceRoutingActive || orchestraSelected || routedResolution.isAvailable
+        !intelligenceRoutingActive
+            || hasRoutedManualSelection
+            || orchestraSelected
+            || routedResolution.isAvailable
     }
 
     /// Whether the new chat can start: a typed prompt, or staged attachments on their own (an
@@ -935,21 +1086,21 @@ struct NewChatComposer: View {
         !ephemeralMode && !isRemoteProject && selectedProject?.nvrsionActive != true
     }
 
-    /// The composer's current setup, captured alongside the prompt. Records the *routing*
-    /// level rather than the model it happens to resolve to while the Intelligence slider is
-    /// driving — routing exists to pick the model, and pinning one on a pull would quietly
-    /// switch this chat to manual. Manual model/effort picks are recorded when they're what's
-    /// actually in force.
+    /// The composer's current setup, captured alongside the prompt. Automatic routing records
+    /// its Intelligence level; a deliberate choice from the subtext records the concrete pair
+    /// even though the rail remains visible at that pair's nearest detent.
     private var stashedSettings: StashedComposerSettings {
         StashedComposerSettings(
             projectID: ephemeralMode ? nil : selectedSummary?.id.rawValue,
             projectName: ephemeralMode ? nil : selectedSummary?.name,
             branch: branchChoiceApplies ? effectiveBranch : nil,
             useWorktree: branchChoiceApplies ? useWorktree : nil,
-            intelligence: intelligenceRoutingActive ? intelligenceLevel : nil,
+            intelligence: intelligenceRoutingActive && !hasRoutedManualSelection
+                ? intelligenceLevel : nil,
             orchestra: orchestraSelected ? true : nil,
-            model: intelligenceRoutingActive ? nil : effectiveModel,
-            effort: intelligenceRoutingActive || orchestraSelected ? nil : effectiveEffort,
+            model: routedManualModel ?? (intelligenceRoutingActive ? nil : effectiveModel),
+            effort: routedManualEffort
+                ?? (intelligenceRoutingActive || orchestraSelected ? nil : effectiveEffort),
             auto: effectiveAuto,
             ship: ephemeralMode || isRemoteProject ? nil : effectiveShip,
             runOnMesh: showsMeshSelector ? runOnMesh : nil,
@@ -992,13 +1143,24 @@ struct NewChatComposer: View {
             intelligenceLevel = level
             modelOverride = nil
             effortOverride = nil
+            clearRoutedManualSelection()
         }
         if settings.orchestra == true {
+            clearRoutedManualSelection()
             intelligenceLevel = .max
             effortOverride = ModelCatalog.orchestraEffort
         }
-        if let model = settings.model { modelOverride = model }
-        if let effort = settings.effort { effortOverride = effort }
+        if intelligenceSliderEnabled,
+           let model = settings.model,
+           let effort = settings.effort
+        {
+            modelOverride = nil
+            effortOverride = nil
+            applyRoutedManualSelection(model: model, effort: effort)
+        } else {
+            if let model = settings.model { modelOverride = model }
+            if let effort = settings.effort { effortOverride = effort }
+        }
         if let auto = settings.auto { autoOverride = auto }
         if let ship = settings.ship { shipOverride = ship }
         if let mesh = settings.runOnMesh { runOnMesh = mesh }
