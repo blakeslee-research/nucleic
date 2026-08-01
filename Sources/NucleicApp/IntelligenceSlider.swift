@@ -687,6 +687,76 @@ struct IntelligenceSlider: View {
     }
 }
 
+/// The route chosen for the current prompt, tucked directly below the Intelligence rail. The
+/// fixed footprint keeps model-name changes from shifting the surrounding composer controls.
+/// While the classifier is waiting/running, a quiet horizontal sweep replaces the stale choice.
+struct IntelligenceRoutePreview: View {
+    var model: String?
+    var effort: String?
+    var isPending: Bool
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if isPending {
+                IntelligenceRoutePlaceholder()
+                    .transition(.opacity)
+                    .accessibilityLabel("Choosing model and effort")
+            } else if let model, let effort {
+                Text(
+                    "\(ModelCatalog.displayName(model))  ·  "
+                        + ModelCatalog.effortDisplayName(effort).localizedCapitalized)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+                    .accessibilityLabel(
+                        "Model \(ModelCatalog.displayName(model)), "
+                            + "\(ModelCatalog.effortNoun(for: model)) "
+                            + ModelCatalog.effortDisplayName(effort))
+            }
+        }
+        .font(.caption2.weight(.medium))
+        .frame(width: IntelligenceSlider.preferredWidth, height: 12, alignment: .trailing)
+        .animation(.easeInOut(duration: 0.18), value: isPending)
+    }
+}
+
+private struct IntelligenceRoutePlaceholder: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sweep = false
+
+    private let width: CGFloat = 132
+    private let highlightWidth: CGFloat = 48
+
+    var body: some View {
+        Capsule()
+            .fill(Color.secondary.opacity(0.12))
+            .frame(width: width, height: 7)
+            .overlay(alignment: .leading) {
+                if !reduceMotion {
+                    Capsule()
+                        .fill(LinearGradient(
+                            colors: [
+                                .white.opacity(0),
+                                .white.opacity(0.34),
+                                .white.opacity(0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing))
+                        .frame(width: highlightWidth, height: 7)
+                        .offset(x: sweep ? width : -highlightWidth)
+                }
+            }
+            .clipShape(Capsule())
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
+                    sweep = true
+                }
+            }
+    }
+}
+
 /// The animated fill: a base accent→gold gradient whose gold share grows with the level,
 /// plus a traveling specular band whose period shortens from a lazy 3 s at Quick to a brisk
 /// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). Reduce Motion, initial layout,

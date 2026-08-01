@@ -96,14 +96,17 @@ struct NewChatComposer: View {
                 await loadBranches()
                 layoutAnimationsEnabled = true
             }
-            // Classify-as-you-type: the id-keyed task auto-cancels on every material draft
-            // change, so the sleep is the debounce; only the draft the user pauses on is
-            // classified. Keyed on a whitespace-normalized hash so rewraps don't retrigger.
-            .task(id: PromptPurposeService.normalizedHash(draft)) {
-                guard intelligenceRoutingActive else { return }
-                try? await Task.sleep(for: .milliseconds(700))
+            // Classify-as-you-type: the id-keyed task auto-cancels while typing, then runs after
+            // 1.5 seconds of quiet. The service filters punctuation/typo-sized edits after a
+            // verdict, avoiding repeated AFM/escalation work on changes that cannot affect routing.
+            .task(id: purposeClassificationTaskID) {
+                guard intelligenceRoutingActive, !orchestraSelected,
+                      let purposeService,
+                      purposeService.prepareDraftChange(draft)
+                else { return }
+                try? await Task.sleep(for: .milliseconds(1_500))
                 guard !Task.isCancelled else { return }
-                await purposeService?.draftChanged(draft)
+                await purposeService.draftChanged(draft)
             }
             .onChange(of: orchestraSelected) { _, selected in
                 orchestraPreviewActive = nil
@@ -355,15 +358,23 @@ struct NewChatComposer: View {
                 }
                 Spacer()
                 if intelligenceRoutingActive {
-                    IntelligenceSlider(
-                        level: $intelligenceLevel,
-                        orchestraTier: orchestraTierBinding,
-                        enabled: routedRouteAvailable,
-                        orchestraAvailable: isControlProject,
-                        animationsSettled: layoutAnimationsEnabled,
-                        composerText: draft,
-                        onOrchestraPreviewChanged: { orchestraPreviewActive = $0 })
-                    resolvedChip
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 8) {
+                            IntelligenceSlider(
+                                level: $intelligenceLevel,
+                                orchestraTier: orchestraTierBinding,
+                                enabled: routedRouteAvailable,
+                                orchestraAvailable: isControlProject,
+                                animationsSettled: layoutAnimationsEnabled,
+                                composerText: draft,
+                                onOrchestraPreviewChanged: { orchestraPreviewActive = $0 })
+                            resolvedChip
+                        }
+                        IntelligenceRoutePreview(
+                            model: routedPreviewModel,
+                            effort: routedPreviewEffort,
+                            isPending: routedPreviewPending)
+                    }
                 } else {
                     modelMenu
                     effortMenu
@@ -619,6 +630,13 @@ struct NewChatComposer: View {
         intelligenceSliderEnabled && !manualOverrideActive
     }
 
+    /// Include mode in the debounce identity so returning from a manual override or Orchestra
+    /// classifies an already-typed draft without requiring one more keystroke.
+    private var purposeClassificationTaskID: String {
+        "\(PromptPurposeService.normalizedHash(draft)):"
+            + "\(intelligenceRoutingActive):\(orchestraSelected):\(purposeService != nil)"
+    }
+
     /// The Settings provider pin, resolved ("" = any connected).
     private var pinnedProvider: BackendID? {
         pinnedProviderRaw.isEmpty ? nil : BackendID(rawValue: pinnedProviderRaw)
@@ -638,9 +656,8 @@ struct NewChatComposer: View {
         return degraded
     }
 
-    /// What the router would run right now — drives the resolved chip. Before the first
-    /// classification lands this shows the `general` row's pick for the current level, so
-    /// the chip is always a truthful "this is what send would do".
+    /// What the router would run right now. The pre-verdict `general` route remains an internal
+    /// safe fallback; the visible preview waits for a prompt-specific classification.
     private var routedResolution: IntelligenceRouter.Resolution {
         IntelligenceRouter.route(
             purpose: purposeService?.verdict?.purpose ?? .general,
@@ -653,6 +670,26 @@ struct NewChatComposer: View {
             fallback: (defaultModel, defaultEffort))
     }
 
+    private var routedPreviewPending: Bool {
+        !orchestraSelected && purposeService?.previewState.isPending == true
+    }
+
+    /// No draft means there is no prompt-specific decision to announce. Orchestra is already a
+    /// concrete parent-model/mode choice; ordinary routing appears only after classification.
+    private var routedPreviewModel: String? {
+        if orchestraSelected { return effectiveModel }
+        guard purposeService?.previewState == .resolved,
+              purposeService?.verdict != nil
+        else { return nil }
+        return routedResolution.model
+    }
+
+    private var routedPreviewEffort: String? {
+        if orchestraSelected { return ModelCatalog.orchestraEffort }
+        guard routedPreviewModel != nil else { return nil }
+        return routedResolution.effort
+    }
+
     /// A compact manual escape hatch beside the slider. The routed model used to be the
     /// menu label, but its changing text width pushed the slider left and right as routing
     /// changed. Keep the resolved choice in the tooltip and give the row a stable,
@@ -660,6 +697,7 @@ struct NewChatComposer: View {
     private var resolvedChip: some View {
         let resolution = routedResolution
         let verdict = purposeService?.verdict
+        let isPending = routedPreviewPending
         return Menu {
             ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
                 if index > 0 { Divider() }
@@ -683,10 +721,12 @@ struct NewChatComposer: View {
         .accessibilityLabel("Override routed model")
         .help(orchestraSelected
             ? "Orchestra runs the supervisor model set in Settings › Agents."
-            : "Routed to \(ModelCatalog.displayName(resolution.model)) · "
+            : (isPending
+                ? "Choosing a model and effort for this prompt. "
+                : "Routed to \(ModelCatalog.displayName(resolution.model)) · "
                 + "\(ModelCatalog.effortDisplayName(resolution.effort)). \(resolution.reason). "
                 + (verdict.map { "Classified: \($0.purpose.displayName.lowercased()) (\($0.reason))." }
-                    ?? "Type a prompt and it re-routes to match. ")
+                    ?? "Type a prompt and it re-routes to match. "))
                 + "Click to override the model for this chat.")
     }
 
