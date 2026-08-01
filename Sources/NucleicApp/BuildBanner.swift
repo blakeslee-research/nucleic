@@ -70,10 +70,12 @@ struct BuildInfo {
 /// locally-built / pre-prod copies, canary-yellow for canary, blue for beta, gold for a release candidate. The
 /// leading edge names the channel; the commit hash and an all-caps "EXPERIMENTAL"
 /// badge sit on the trailing
-/// edge. The tint is kept translucent so it reads as a quiet marker rather than
-/// fighting the window background. Renders nothing for a shipping App Store release.
+/// edge. Light mode uses a deeper, denser channel color so the strip does not wash out against
+/// the pale window; dark mode keeps the quieter translucent treatment. Renders nothing for a
+/// shipping App Store release.
 struct BuildBanner: View {
     var info: BuildInfo = .current
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if let style = Style(channel: info.channel) {
@@ -102,7 +104,8 @@ struct BuildBanner: View {
             // — so the *toolbar* is the glassy header and this is just its colored
             // backdrop. Giving the strip its own `glassEffect` drew a bright glass edge on
             // it; the toolbar's own glass is pinned visible in `RootView` instead.
-            .background(style.tint.opacity(0.5))
+            .background(style.tint(for: colorScheme)
+                .opacity(colorScheme == .light ? 0.88 : 0.5))
             .help(style.tooltip(version: info.version, build: info.buildLabel))
         }
     }
@@ -110,6 +113,7 @@ struct BuildBanner: View {
     /// Per-channel appearance. `nil` for `.release` so the banner disappears entirely.
     private struct Style {
         var tint: Color
+        var lightTint: Color
         var label: String
         var icon: String
         // Most channels share the default glyph size; the canary bell-with-waves
@@ -120,24 +124,32 @@ struct BuildBanner: View {
             switch channel {
             case .local:
                 tint = Color(red: 0.78, green: 0.18, blue: 0.18)   // red
+                lightTint = Color(red: 0.66, green: 0.12, blue: 0.12)
                 label = "Local Development Build"
                 icon = "hammer.fill"
             case .canary:
                 tint = Color(red: 1.00, green: 0.87, blue: 0.00)   // bright canary yellow
+                lightTint = Color(red: 0.48, green: 0.32, blue: 0.02)
                 label = "Canary Build"
                 icon = "bell.and.waves.left.and.right.fill"
                 iconSize = 13
             case .beta:
                 tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
+                lightTint = Color(red: 0.08, green: 0.29, blue: 0.68)
                 label = "Public Beta"
                 icon = "person.3.fill"
             case .releaseCandidate:
                 tint = Color(red: 0.83, green: 0.65, blue: 0.12)   // gold
+                lightTint = Color(red: 0.48, green: 0.30, blue: 0.02)
                 label = "Release Candidate"
                 icon = "checkmark.seal.fill"
             case .release:
                 return nil
             }
+        }
+
+        func tint(for colorScheme: ColorScheme) -> Color {
+            colorScheme == .light ? lightTint : tint
         }
 
         func tooltip(version: String?, build: String) -> String {

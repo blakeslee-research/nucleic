@@ -316,6 +316,9 @@ struct RootView: View {
         // opaque fill, which is why its identical sidebar material reads as clear glass.
         .background { WindowTranslucencyConfigurator() }
         .preferredColorScheme(appearance.colorScheme)
+        // Soften the default near-black used by unstyled labels and sidebar titles in light mode.
+        // Explicit semantic/categorical foreground styles below still take precedence.
+        .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
         .environment(panels)
@@ -1399,6 +1402,7 @@ private extension SessionSummary {
 
 struct SessionRow: View {
     @Environment(\.appPalette) private var palette
+    @Environment(\.colorScheme) private var colorScheme
     let summary: SessionSummary
     var isSelected: Bool = false
     /// Blocked in the `LockManager` queue — the status dot becomes an hourglass so the
@@ -1426,6 +1430,16 @@ struct SessionRow: View {
     /// drives a small globe by the project subtext, the same mark the project header carries.
     /// Nil under a remote project header (the header's globe already says it) and for local rows.
     var remoteHostName: String? = nil
+
+    /// The dark selection still needs light glyphs. The much softer light selection lets each
+    /// glyph keep its normal semantic color instead of turning into a low-contrast white mark.
+    private var selectionNeutral: Color {
+        isSelected && colorScheme == .dark ? .white : .secondary
+    }
+
+    private var selectionAccent: Color {
+        isSelected && colorScheme == .dark ? .white : palette.accent
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1483,18 +1497,16 @@ struct SessionRow: View {
                         // A chat running on another device — a peer Mac or a Covalence Cloud runner
                         // — folded under this Mac's section for the same project (every device holds
                         // the same projects, so the header is shared and the row says where it runs).
-                        // White on the selection highlight so it stays legible.
                         Image(systemName: "globe").font(.system(size: 8))
-                            .foregroundStyle(isSelected ? Color.white : .secondary)
+                            .foregroundStyle(selectionNeutral)
                             .help("Runs on \(foldedHost) — mirrored live over the mesh")
                             .accessibilityLabel("On \(foldedHost)")
                     }
                     if movedToName == nil, summary.auto {
-                        // Against the mid-gray selection highlight the saturated teal
-                        // accent nearly disappears; switch to high-contrast white when
-                        // the row is selected so the bolt stays legible.
+                        // The deep dark-mode selection needs white; the subtle light-mode
+                        // selection leaves the semantic accent legible as-is.
                         Image(systemName: "bolt.fill").font(.system(size: 8))
-                            .foregroundStyle(isSelected ? Color.white : palette.accent)
+                            .foregroundStyle(selectionAccent)
                     }
                     if movedToName == nil, isOrchestraActive {
                         // Orchestration mode marker, sat beside the Auto bolt. Always the
@@ -1511,11 +1523,11 @@ struct SessionRow: View {
                         // and nothing's happened since — a glanceable marker, sat directly
                         // beside the Auto bolt. Cleared once a new turn lands, or by a
                         // later failed/conflict autoship (which never lights this). White
-                        // on the selection highlight so it stays legible. Suppressed when
+                        // on the dark selection highlight so it stays legible. Suppressed when
                         // autoship failed or a conflict is pending (the warning below takes
                         // precedence).
                         Image(systemName: "shippingbox.fill").font(.system(size: 8))
-                            .foregroundStyle(isSelected ? Color.white : palette.accent)
+                            .foregroundStyle(selectionAccent)
                             .accessibilityLabel("Autoship ran")
                     }
                 }
@@ -1544,10 +1556,11 @@ struct SessionRow: View {
             }
             if movedToName == nil, summary.unseenCompletion {
                 // Unread dot: the chat finished its work and the user hasn't opened it
-                // yet. Cleared the moment they do. White on the selection highlight so
-                // it stays legible (the row can't be both selected and unread for long,
-                // but selection can land before the open-driven clear).
-                Circle().fill(isSelected ? Color.white : palette.accent)
+                // yet. Cleared the moment they do. It keeps the semantic accent on the soft
+                // light selection and switches to white on the deeper dark selection (the row
+                // can't be both selected and unread for long, but selection can land before the
+                // open-driven clear).
+                Circle().fill(selectionAccent)
                     .frame(width: 7, height: 7)
                     .accessibilityLabel("Unread — completed")
             }

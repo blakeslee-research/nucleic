@@ -72,6 +72,7 @@ struct SettingsView: View {
         // flexible.
         .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
+        .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
         .onAppear { if selection == nil { selection = SettingsPane(rawValue: storedPane) ?? .general } }

@@ -22,7 +22,7 @@ enum AppTheme {
     /// capsule drowns out the status dot and icons in the row; a gray lets that
     /// per-row iconography read through while still marking the active chat.
     static let selection = dynamic(
-        light: NSColor(srgbRed: 155.0 / 255.0, green: 158.0 / 255.0, blue: 165.0 / 255.0, alpha: 1),
+        light: NSColor(srgbRed: 0.86, green: 0.865, blue: 0.88, alpha: 1),
         dark: NSColor(srgbRed: 0.34, green: 0.35, blue: 0.38, alpha: 1))
     /// Subtle hairline for borders/dividers.
     static let hairline = dynamic(
@@ -41,8 +41,14 @@ enum AppTheme {
     /// a soft off-white on the deep dark background reads calmly at night instead
     /// of glowing, and a near-black (not 0) keeps light mode from feeling harsh.
     static let primaryText = dynamic(
-        light: NSColor(srgbRed: 0.24, green: 0.24, blue: 0.27, alpha: 1),
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 1),
         dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1))
+    /// Default label color for views that do not choose a semantic foreground explicitly.
+    /// Light mode uses the same softened near-black as prose; dark mode delegates to AppKit's
+    /// label color so applying this at the window root does not alter the existing dark theme.
+    static let defaultText = dynamic(
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 1),
+        dark: .labelColor)
     /// The signature orchestra gold — the orchestration mode's accent for the effort pill,
     /// the composer's animated glow, and the multi-agent transcript cards. A rich amber-gold
     /// in light mode (dark enough to read on white); a bright, warm gold in dark so it glows
@@ -259,6 +265,13 @@ struct AppPalette: Equatable {
     /// the AI sidebar segment's snowflake/glow.
     var frozen: Color
     var activityBase: Color
+    /// Higher-contrast text variants for the small categorical log lines in a transcript.
+    /// Fill/status colors can stay vivid in light mode, but those same bright values wash out
+    /// against the transcript background when used as text (amber is the clearest offender).
+    /// Their dark-mode side deliberately matches the existing night-softened palette.
+    var logAttention: Color
+    var logSuccess: Color
+    var logDanger: Color
 
     static func make(_ mode: ColorVisionMode, controlled: Bool = false) -> AppPalette {
         // Cached so the resolved (dark-softened) colors keep a stable identity
@@ -296,40 +309,58 @@ struct AppPalette: Equatable {
     private static func base(_ mode: ColorVisionMode) -> AppPalette {
         switch mode {
         case .standard:
-            AppPalette(
+            let attention = Color(red: 1.00, green: 0.65, blue: 0.15)
+            let success = Color(red: 0.30, green: 0.80, blue: 0.45)
+            let danger = Color(red: 0.92, green: 0.34, blue: 0.34)
+            return AppPalette(
                 accent: Color(red: 0.04, green: 0.52, blue: 0.50),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
                 active: Color(red: 0.20, green: 0.55, blue: 0.95),      // blue
-                attention: Color(red: 1.00, green: 0.65, blue: 0.15),  // amber
-                success: Color(red: 0.30, green: 0.80, blue: 0.45),    // green
+                attention: attention,                                  // amber
+                success: success,                                      // green
                 paused: Color(red: 0.62, green: 0.49, blue: 0.93),     // purple
-                danger: Color(red: 0.92, green: 0.34, blue: 0.34),     // red
+                danger: danger,                                        // red
                 frozen: Color(red: 0.26, green: 0.64, blue: 0.96),     // cold "iced" blue
-                activityBase: Color(red: 0.30, green: 0.80, blue: 0.45))
+                activityBase: Color(red: 0.30, green: 0.80, blue: 0.45),
+                logAttention: textTone(light: Color(red: 0.61, green: 0.36, blue: 0.03), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.12, green: 0.47, blue: 0.24), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.70, green: 0.18, blue: 0.20), darkSource: danger))
         case .deuteranopia, .protanopia:
             // Okabe–Ito-derived: avoids relying on red↔green separation.
-            AppPalette(
+            let attention = Color(red: 0.90, green: 0.62, blue: 0.00)
+            let success = Color(red: 0.34, green: 0.71, blue: 0.91)
+            let danger = Color(red: 0.84, green: 0.37, blue: 0.00)
+            return AppPalette(
                 accent: Color(red: 0.00, green: 0.50, blue: 0.58),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
                 active: Color(red: 0.00, green: 0.45, blue: 0.70),     // blue
-                attention: Color(red: 0.90, green: 0.62, blue: 0.00),  // orange
-                success: Color(red: 0.34, green: 0.71, blue: 0.91),    // sky blue
+                attention: attention,                                  // orange
+                success: success,                                      // sky blue
                 paused: Color(red: 0.80, green: 0.47, blue: 0.65),     // reddish purple
-                danger: Color(red: 0.84, green: 0.37, blue: 0.00),     // vermillion
+                danger: danger,                                        // vermillion
                 frozen: Color(red: 0.20, green: 0.58, blue: 0.86),     // cool sky blue
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70),
+                logAttention: textTone(light: Color(red: 0.56, green: 0.35, blue: 0.00), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.02, green: 0.39, blue: 0.59), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.64, green: 0.25, blue: 0.00), darkSource: danger))
         case .tritanopia:
             // Blue↔yellow weak; red↔green is intact, so lean on those plus magenta.
-            AppPalette(
+            let attention = Color(red: 0.85, green: 0.20, blue: 0.46)
+            let success = Color(red: 0.00, green: 0.45, blue: 0.70)
+            let danger = Color(red: 0.79, green: 0.10, blue: 0.15)
+            return AppPalette(
                 accent: Color(red: 0.46, green: 0.33, blue: 0.78),     // indigo-violet
                 neutral: .gray,
                 active: Color(red: 0.00, green: 0.62, blue: 0.45),     // green-teal
-                attention: Color(red: 0.85, green: 0.20, blue: 0.46),  // magenta
-                success: Color(red: 0.00, green: 0.45, blue: 0.70),    // blue
+                attention: attention,                                  // magenta
+                success: success,                                      // blue
                 paused: Color(red: 0.67, green: 0.36, blue: 0.66),     // purple
-                danger: Color(red: 0.79, green: 0.10, blue: 0.15),     // red
+                danger: danger,                                        // red
                 frozen: Color(red: 0.30, green: 0.72, blue: 0.85),     // light cyan (kept bright to stay legible)
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70),
+                logAttention: textTone(light: Color(red: 0.63, green: 0.12, blue: 0.33), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.00, green: 0.38, blue: 0.59), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.66, green: 0.07, blue: 0.12), darkSource: danger))
         }
     }
 
@@ -347,7 +378,10 @@ struct AppPalette: Equatable {
             paused: AppPalette.nightSoft(paused),
             danger: AppPalette.nightSoft(danger),
             frozen: AppPalette.nightSoft(frozen),
-            activityBase: AppPalette.nightSoft(activityBase))
+            activityBase: AppPalette.nightSoft(activityBase),
+            logAttention: logAttention,
+            logSuccess: logSuccess,
+            logDanger: logDanger)
     }
 
     /// Light mode keeps `base`; dark mode gets a desaturated, dimmed variant.
@@ -361,6 +395,23 @@ struct AppPalette: Equatable {
                            alpha: a)
         return Color(nsColor: NSColor(name: nil) { appearance in
             AppearanceClassifier.isDark(appearance) ? dark : ns
+        })
+    }
+
+    /// A text color that is deliberately darker in light mode while retaining the categorical
+    /// palette's existing softened color in dark mode.
+    private static func textTone(light: Color, darkSource: Color) -> Color {
+        guard let lightNS = NSColor(light).usingColorSpace(.sRGB),
+              let sourceNS = NSColor(darkSource).usingColorSpace(.sRGB)
+        else { return light }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        sourceNS.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let dark = NSColor(hue: h,
+                           saturation: s * 0.68,
+                           brightness: min(b, 0.80) * 0.82,
+                           alpha: a)
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            AppearanceClassifier.isDark(appearance) ? dark : lightNS
         })
     }
 

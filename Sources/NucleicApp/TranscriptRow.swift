@@ -737,7 +737,7 @@ struct TranscriptRow: View, Equatable {
                 finished: true,
                 worktreeRoot: store.openSession?.worktreePath)
         case .approvalRequested(let request):
-            label("pause.circle", "Approval requested: \(request.title)", palette.attention)
+            label("pause.circle", "Approval requested: \(request.title)", palette.logAttention)
         case .approvalResolved(let resolved):
             resolvedByLabel(resolved.decidedBy)
         case .usage(let usage):
@@ -761,13 +761,13 @@ struct TranscriptRow: View, Equatable {
                 switch finished.outcome {
                 case .interrupted:
                     // A deliberate manual stop, not a failure: stop-sign octagon in amber.
-                    label("octagon", "Run stopped", palette.attention)
+                    label("octagon", "Run stopped", palette.logAttention)
                 case .errored:
-                    label("exclamationmark.triangle", "Run errored", palette.danger)
+                    label("exclamationmark.triangle", "Run errored", palette.logDanger)
                 case .completed:
-                    label("flag.checkered", "Run completed", palette.success)
+                    label("flag.checkered", "Run completed", palette.logSuccess)
                 case .maxTurns:
-                    label("flag.checkered", "Run maxTurns", palette.success)
+                    label("flag.checkered", "Run maxTurns", palette.logSuccess)
                 }
             }
         case .error(let error):
@@ -777,7 +777,7 @@ struct TranscriptRow: View, Equatable {
             if Self.isAuthError(error.message) {
                 AuthErrorRow(rawMessage: error.message, onLogin: onLogin)
             } else {
-                label("exclamationmark.triangle", error.message, palette.danger)
+                label("exclamationmark.triangle", error.message, palette.logDanger)
             }
         case .note(let note) where note.vmMonitor:
             // A "VM opened" note reads as a one-click prompt to surface the monitor panel for this
