@@ -4,8 +4,8 @@
 [MAIN_THREAD_PERFORMANCE_PLAN.md](MAIN_THREAD_PERFORMANCE_PLAN.md) and
 [TRANSCRIPT_INCREMENTAL_PROJECTION.md](TRANSCRIPT_INCREMENTAL_PROJECTION.md).*
 
-**Status: in progress (P0 measurement seam started; P1 render index and P2 demand-driven controller
-reconstruction implemented).** Existing incremental projection, Markdown caching, tail-first preview,
+**Status: in progress (P0 measurement seam started; P1 render index, P2 demand-driven controller
+reconstruction, and P3 card presentation models implemented).** Existing incremental projection, Markdown caching, tail-first preview,
 and native-list virtualization remain valuable foundations. This plan addresses the remaining cost of
 decoding large non-text payloads and constructing complex transcript cards.
 
@@ -250,6 +250,18 @@ Keep the selected-session foreground lane, but let it race only necessary work. 
 hydration must not consume CPU merely to make an unopened terminal transcript immediately resumable.
 
 ### P3 — Introduce off-main card presentation models
+
+Implementation status (2026-08-01): `TranscriptProjectionWorker` now builds and memoizes immutable,
+bounded `ToolCardPresentation` and `ToolGroupPresentation` snapshots by canonical input/result
+sequence revision. Generic, host, git, answered-question, plan, subagent, delegated-plan, and group
+cards consume prepared collapsed fields instead of parsing recursive JSON in `body`. Result payloads
+remain lazy references; disclosure materializes and caps their display body on a detached task, and
+git output is now explicitly disclosed rather than laid out in the collapsed card. Visible plan/git
+Markdown joins the segment prewarm pass. SwiftUI row/segment equality uses stable text identity plus
+the presentation revision while lossless `TranscriptItem.Equatable` remains available to projection
+tests and canonical consumers. Focused tests cover specialization, result-revision invalidation,
+bounded group headlines, the 100,000-character output cap, and separation of view equality from
+payload equality.
 
 Projection should return immutable `TranscriptRenderNode`/`ToolCardPresentation` values whose fields
 are already suitable for a collapsed view. Build and memoize them off-main by tool-call ID plus input

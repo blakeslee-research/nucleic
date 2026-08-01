@@ -112,9 +112,11 @@ struct TranscriptRenderSegmenterTests {
 
         let previewResult = await worker.update(
             events: Array(full.suffix(3)), worktreeRoot: nil,
+            projectRoot: nil,
             showDebug: true, showLock: true)
         let completeResult = await worker.update(
             events: full, worktreeRoot: nil,
+            projectRoot: nil,
             showDebug: true, showLock: true)
         let preview = try #require(previewResult)
         let complete = try #require(completeResult)
@@ -131,7 +133,8 @@ struct TranscriptRenderSegmenterTests {
         let superseded = Task {
             await Task.yield()
             return await worker.update(
-                events: [], worktreeRoot: nil, showDebug: true, showLock: true)
+                events: [], worktreeRoot: nil, projectRoot: nil,
+                showDebug: true, showLock: true)
         }
         superseded.cancel()
 

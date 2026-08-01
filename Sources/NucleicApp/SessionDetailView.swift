@@ -1144,6 +1144,7 @@ struct SessionDetailView: View {
             session: store.openSessionID,
             version: store.openTranscriptVersion,
             worktree: store.openSession?.worktreePath,
+            projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
             showDebug: showDebugLines,
             showLock: showLockEvents)
     }
@@ -1169,6 +1170,7 @@ struct SessionDetailView: View {
         guard let result = await worker.update(
             events: events,
             worktreeRoot: token.worktree,
+            projectRoot: token.projectRoot,
             showDebug: token.showDebug,
             showLock: token.showLock)
         else { return }
@@ -1181,6 +1183,7 @@ struct SessionDetailView: View {
             segments: result.segments,
             segmentEstimates: result.segmentEstimates,
             lockLines: result.lockLines,
+            cardPresentations: result.cardPresentations,
             metadata: result.metadata,
             benchmarkStatistics: result.benchmarkStatistics,
             revision: TranscriptRenderRevision(
@@ -1202,6 +1205,7 @@ struct SessionDetailView: View {
         let session: SessionID?
         let version: Int
         let worktree: String?
+        let projectRoot: String?
         let showDebug: Bool
         let showLock: Bool
     }
@@ -1216,6 +1220,7 @@ struct SessionDetailView: View {
         var segments: [TranscriptRenderSegment]
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         var lockLines: [String: [NoteLock]]
+        var cardPresentations: TranscriptCardPresentations
         var metadata: TranscriptProjectionMetadata
         var benchmarkStatistics: TranscriptRenderBenchmarkStatistics?
         /// Changes only when the projection actually rendered by this view changes.
@@ -1229,7 +1234,8 @@ struct SessionDetailView: View {
     private final class ProjectionCache {
         var token: ProjectionToken?
         var value = TranscriptViewProjection(
-            items: [], segments: [], segmentEstimates: [:], lockLines: [:], metadata: .empty,
+            items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+            cardPresentations: .empty, metadata: .empty,
             benchmarkStatistics: nil,
             revision: TranscriptRenderRevision(
                 session: nil, transcriptVersion: 0, renderedItems: []))
@@ -1286,7 +1292,8 @@ struct SessionDetailView: View {
         func resetProjection() {
             token = nil
             value = TranscriptViewProjection(
-                items: [], segments: [], segmentEstimates: [:], lockLines: [:], metadata: .empty,
+                items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+                cardPresentations: .empty, metadata: .empty,
                 benchmarkStatistics: nil,
                 revision: TranscriptRenderRevision(
                     session: nil, transcriptVersion: 0, renderedItems: []))
@@ -1461,6 +1468,31 @@ struct SessionDetailView: View {
             guard case .assistant(_, let text, _) = item else { return nil }
             return text
         }
+    }
+
+    /// Top-level Markdown that is immediately visible when a segment mounts. Card sources are
+    /// already identified by the off-main presentation pass, so this does not parse tool input or
+    /// result payloads on the main actor. Collapsed descendants remain excluded.
+    nonisolated private static func markdownForMount(
+        in items: [TranscriptItem],
+        cardPresentations: TranscriptCardPresentations
+    ) -> [String] {
+        var bodies = assistantMarkdownForMount(in: items)
+        for item in items {
+            switch item {
+            case .tool(_, let call, _, _, _):
+                bodies.append(contentsOf:
+                    cardPresentations.tools[call.toolCallID]?.alwaysVisibleMarkdown ?? [])
+            case .toolGroup(_, _, let calls):
+                for entry in calls {
+                    bodies.append(contentsOf:
+                        cardPresentations.tools[entry.call.toolCallID]?.alwaysVisibleMarkdown ?? [])
+                }
+            default:
+                break
+            }
+        }
+        return bodies
     }
 
     /// Two utility-QoS lanes keep a huge completed transcript from being serialized through one
@@ -1854,7 +1886,9 @@ struct SessionDetailView: View {
         VStack(alignment: .leading, spacing: 6) {
             transcriptPreamble(reserveCardSpace: reserveCardSpace)
             ForEach(projection.segments) { segment in
-                transcriptRows(projection.items[segment.range])
+                transcriptRows(
+                    projection.items[segment.range],
+                    cardPresentations: projection.cardPresentations)
             }
             transcriptTrailingRows
             transcriptBottomAnchor
@@ -1863,6 +1897,7 @@ struct SessionDetailView: View {
         // Hand each tool card the lock lines folded onto it (keyed by tool-call id), so the lock
         // renders as part of the edit rather than as a row that sorts after the call.
         .environment(\.lockLinesByToolCall, projection.lockLines)
+        .environment(\.transcriptCardPresentations, projection.cardPresentations)
         .frame(maxWidth: contentMaxWidth, alignment: .leading)
         .padding(.horizontal, transcriptInset)
         .padding(.top, 14)
@@ -1917,9 +1952,12 @@ struct SessionDetailView: View {
                         },
                         onPriorityMount: {
                             await prepareVisibleTranscriptSegment(
-                                segment, items: projection.items)
+                                segment, items: projection.items,
+                                cardPresentations: projection.cardPresentations)
                         }) {
-                            transcriptRows(projection.items[segment.range])
+                            transcriptRows(
+                                projection.items[segment.range],
+                                cardPresentations: projection.cardPresentations)
                         }
                 }
             }
@@ -1946,11 +1984,14 @@ struct SessionDetailView: View {
         .contentMargins(.all, 0, for: .scrollContent)
         .font(.system(size: transcriptFontSize))
         .environment(\.lockLinesByToolCall, projection.lockLines)
+        .environment(\.transcriptCardPresentations, projection.cardPresentations)
         .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
         .task(id: hydrationToken, priority: .utility)
         {
             await hydrateTranscriptSegments(
-                projection.segments, items: projection.items, token: hydrationToken)
+                projection.segments, items: projection.items,
+                cardPresentations: projection.cardPresentations,
+                token: hydrationToken)
         }
     }
 
@@ -1961,6 +2002,7 @@ struct SessionDetailView: View {
     private func hydrateTranscriptSegments(
         _ segments: [TranscriptRenderSegment],
         items: [TranscriptItem],
+        cardPresentations: TranscriptCardPresentations,
         token: TranscriptSegmentHydrationToken
     ) async {
         guard let sessionID = store.openSessionID, !segments.isEmpty else { return }
@@ -1968,7 +2010,7 @@ struct SessionDetailView: View {
             transcriptMarkdownReadyHydrationToken = nil
         }
         let collection = Task.detached(priority: .utility) {
-            Self.assistantMarkdownForMount(in: items)
+            Self.markdownForMount(in: items, cardPresentations: cardPresentations)
         }
         let bodies = await withTaskCancellationHandler {
             await collection.value
@@ -1988,11 +2030,13 @@ struct SessionDetailView: View {
     /// locally; completing this must never dirty the root transcript view.
     private func prepareVisibleTranscriptSegment(
         _ segment: TranscriptRenderSegment,
-        items: [TranscriptItem]
+        items: [TranscriptItem],
+        cardPresentations: TranscriptCardPresentations
     ) async -> Bool {
         guard let sessionID = store.openSessionID else { return false }
         let segmentItems = Array(items[segment.range])
-        let bodies = Self.assistantMarkdownForMount(in: segmentItems)
+        let bodies = Self.markdownForMount(
+            in: segmentItems, cardPresentations: cardPresentations)
         guard !bodies.isEmpty else { return true }
         let preparation = Task.detached(priority: .userInitiated) {
             await MarkdownText.prewarm(
@@ -2104,9 +2148,13 @@ struct SessionDetailView: View {
         }
     }
 
-    private func transcriptRows(_ items: ArraySlice<TranscriptItem>) -> some View {
+    private func transcriptRows(
+        _ items: ArraySlice<TranscriptItem>,
+        cardPresentations: TranscriptCardPresentations
+    ) -> some View {
         TranscriptRenderSegmentView(
             items: items,
+            cardPresentations: cardPresentations,
             // Revert is a transcript rewrite, so it's only offered while idle — never mid-turn
             // (the controller also refuses then) and never in an archived chat.
             onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
@@ -2835,6 +2883,7 @@ actor TranscriptProjectionWorker {
         let segments: [TranscriptRenderSegment]
         let segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         let lockLines: [String: [NoteLock]]
+        let cardPresentations: TranscriptCardPresentations
         let metadata: TranscriptProjectionMetadata
         let benchmarkStatistics: TranscriptRenderBenchmarkStatistics?
     }
@@ -2843,6 +2892,8 @@ actor TranscriptProjectionWorker {
     private var segmenter = TranscriptRenderSegmenter()
     private var estimateCache:
         [TranscriptRenderSegmentIdentity: TranscriptRenderSegmentEstimate] = [:]
+    /// Specialized-card parsing is memoized here, on the same off-main actor as projection.
+    private var cardPresentationBuilder = TranscriptCardPresentationBuilder()
     private let signposter = OSSignposter(
         subsystem: "com.nucleic", category: "transcript-performance")
     private let logger = Logger(
@@ -2851,6 +2902,7 @@ actor TranscriptProjectionWorker {
     func update(
         events: [AgentEvent],
         worktreeRoot: String?,
+        projectRoot: String?,
         showDebug: Bool,
         showLock: Bool
     ) -> Output? {
@@ -2866,6 +2918,13 @@ actor TranscriptProjectionWorker {
         if !showDebug { result.items = result.items.filter { !$0.isDebug } }
         if !showLock { result.items = result.items.filter { !$0.isLockEvent } }
         result.items = TranscriptRow.hidingResolvedAuthArtifacts(result.items)
+        guard !Task.isCancelled else { return nil }
+        let cardPresentations = cardPresentationBuilder.update(
+            items: result.items,
+            events: events,
+            worktreeRoot: worktreeRoot,
+            projectRoot: projectRoot,
+            lockLines: result.lockLines)
         guard !Task.isCancelled else { return nil }
         // All variants consume this exact projection. Only the text baseline derives a smaller
         // presentation list; production/skeleton/generic retain identical row identities.
@@ -2929,6 +2988,7 @@ actor TranscriptProjectionWorker {
             segments: segments,
             segmentEstimates: segmentEstimates,
             lockLines: result.lockLines,
+            cardPresentations: cardPresentations,
             metadata: metadata,
             benchmarkStatistics: benchmarkStatistics)
     }
@@ -3082,6 +3142,7 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
 /// contract.
 private struct TranscriptRenderSegmentView: View, Equatable {
     let items: ArraySlice<TranscriptItem>
+    let cardPresentations: TranscriptCardPresentations
     var benchmarkVariant = TranscriptRenderBenchmarkConfiguration.current.variant
     var onRevert: ((UInt64) -> Void)?
     var onLogin: (() -> Void)?
@@ -3094,7 +3155,12 @@ private struct TranscriptRenderSegmentView: View, Equatable {
         lhs: TranscriptRenderSegmentView, rhs: TranscriptRenderSegmentView
     ) -> Bool {
         MainActor.assumeIsolated {
-            lhs.items.elementsEqual(rhs.items)
+            lhs.items.count == rhs.items.count
+                && zip(lhs.items, rhs.items).allSatisfy { left, right in
+                    left.hasSameViewIdentityAndText(as: right)
+                        && lhs.cardPresentations.revision(for: left)
+                            == rhs.cardPresentations.revision(for: right)
+                }
                 && lhs.benchmarkVariant == rhs.benchmarkVariant
                 && (lhs.onRevert == nil) == (rhs.onRevert == nil)
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
@@ -3116,6 +3182,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     private func transcriptRow(_ item: TranscriptItem) -> some View {
         TranscriptRow(
             item: item,
+            presentationRevision: cardPresentations.revision(for: item),
             benchmarkVariant: benchmarkVariant,
             onRevert: onRevert,
             onLogin: onLogin,

@@ -157,7 +157,10 @@ struct TruncatedOutputNote: View {
 struct TranscriptRow: View, Equatable {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
+    @Environment(\.transcriptCardPresentations) private var cardPresentations
     let item: TranscriptItem
+    /// Off-main invalidation token. Tool rows compare this instead of recursive payloads.
+    var presentationRevision: UInt64 = 0
     /// Fixed for the life of a benchmark process. Production launches resolve to `.production`.
     var benchmarkVariant = TranscriptRenderBenchmarkConfiguration.current.variant
     /// Invoked with a user message's canonical `seq` when its "revert to here" arrow is
@@ -193,7 +196,8 @@ struct TranscriptRow: View, Equatable {
         // isolated (the View is), so reading them here needs the isolation asserted.
         // SwiftUI runs `.equatable()` view diffing on the main actor, so this holds.
         MainActor.assumeIsolated {
-            lhs.item == rhs.item
+            lhs.item.hasSameViewIdentityAndText(as: rhs.item)
+                && lhs.presentationRevision == rhs.presentationRevision
                 && lhs.benchmarkVariant == rhs.benchmarkVariant
                 && (lhs.onRevert == nil) == (rhs.onRevert == nil)
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
@@ -236,32 +240,45 @@ struct TranscriptRow: View, Equatable {
         case .thinking(_, let text, _):
             thinkingRow(text).modifier(NonResponsePadding())
         case .tool(_, let call, let result, let finished, let children):
-            toolRow(call: call, result: result, finished: finished, children: children)
+            toolRow(
+                call: call, result: result, finished: finished, children: children,
+                presentation: cardPresentations.tools[call.toolCallID])
                 .modifier(NonResponsePadding())
-        case .toolGroup(_, let signature, let calls):
+        case .toolGroup(let id, let signature, let calls):
             // A run made entirely of subagent spawns is a multi-agent fan-out — render it
             // as the gold orchestration card (parallel subagents with live status) rather
             // than the generic tool block.
-            if calls.allSatisfy({ DelegatedPlan.isPlanCall($0.call) }) {
+            if cardPresentations.groups[id]?.kind == .delegatedPlans
+                || (cardPresentations.groups[id] == nil
+                    && calls.allSatisfy({ DelegatedPlan.isPlanCall($0.call) })) {
                 // Each plan call is already a whole fan-out, so they stack as their own cards
                 // rather than becoming rows of one (a plan carries batches, not a single task).
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(calls, id: \.call.toolCallID) { entry in
                         OrchestrationPlanCard(
                             call: entry.call, result: entry.result, finished: entry.finished,
+                            presentation: cardPresentations.tools[entry.call.toolCallID]?.delegatedPlan,
                             onOpenSubagents: onOpenSubagents)
                     }
                 }
                 .modifier(NonResponsePadding())
-            } else if calls.allSatisfy({ Self.isSubagentCall($0.call) }) {
-                OrchestrationCard(calls: calls).modifier(NonResponsePadding())
+            } else if cardPresentations.groups[id]?.kind == .orchestration
+                || (cardPresentations.groups[id] == nil
+                    && calls.allSatisfy({ Self.isSubagentCall($0.call) })) {
+                OrchestrationCard(
+                    calls: calls,
+                    presentations: cardPresentations.tools,
+                    presentation: cardPresentations.groups[id])
+                    .modifier(NonResponsePadding())
             } else {
                 // The block supplies the single rounded container + padding; its inner
                 // rows render chrome-less so they read as one contiguous card. A
                 // non-subagent group never carries children, so they're dropped here.
                 ToolGroupRow(
                     signature: signature,
-                    calls: calls.map { (call: $0.call, result: $0.result, finished: $0.finished) })
+                    calls: calls.map { (call: $0.call, result: $0.result, finished: $0.finished) },
+                    presentation: cardPresentations.groups[id],
+                    toolPresentations: cardPresentations.tools)
                     .modifier(NonResponsePadding())
             }
         case .thinkingTokens(_, let total, let delta, let elapsed):
@@ -278,6 +295,7 @@ struct TranscriptRow: View, Equatable {
         case .tool(_, let call, let result, let finished, _):
             ToolCallRow(
                 call: call, result: result, finished: finished,
+                presentation: cardPresentations.tools[call.toolCallID],
                 worktreeRoot: store.openSession?.worktreePath)
                 .modifier(NonResponsePadding())
         case .toolGroup(_, let signature, let calls):
@@ -285,7 +303,7 @@ struct TranscriptRow: View, Equatable {
                 signature: signature,
                 calls: calls.map {
                     (call: $0.call, result: $0.result, finished: $0.finished)
-                })
+                }, presentation: nil, toolPresentations: cardPresentations.tools)
                 .modifier(NonResponsePadding())
         default:
             productionBody
@@ -329,36 +347,67 @@ struct TranscriptRow: View, Equatable {
     /// every other tool — and an as-yet-unanswered question — stays the normal collapsible
     /// `ToolCallRow`.
     @ViewBuilder
-    private func toolRow(call: ToolCall, result: ToolResult?, finished: Bool,
-                         children: [TranscriptItem]) -> some View {
+    private func toolRow(
+        call: ToolCall, result: ToolResult?, finished: Bool,
+        children: [TranscriptItem], presentation: ToolCardPresentation?
+    ) -> some View {
         // A Skip closure bound to this specific call, offered only while it's a running, skippable
         // host/VM exec call (and the host provided an `onSkip` — nil for archived / peer-owned chats).
         let skipThisCall: (() -> Void)? =
             (!finished && MCPApprovalServer.isSkippable(toolName: call.name))
             ? onSkip.map { skip in { skip(call) } }
             : nil
-        if let card = answeredQuestionCard(call: call, result: result) {
+        if let value = presentation?.questionAnswer {
+            AskUserQuestionResultCard(questions: value.questions, answers: value.answers)
+        } else if presentation == nil,
+                  let card = answeredQuestionCard(call: call, result: result) {
             card
-        } else if let card = planCard(call: call) {
+        } else if let plan = presentation?.plan {
+            ExitPlanModeCard(plan: plan)
+        } else if presentation == nil, let card = planCard(call: call) {
             card
-        } else if let card = gitCommitCard(call: call, result: result) {
+        } else if let git = presentation?.gitCommit {
+            GitBlockCard(
+                block: git.block, rawCommand: git.rawCommand,
+                outputPayload: presentation?.payload)
+        } else if presentation == nil,
+                  let card = gitCommitCard(call: call, result: result) {
             card
-        } else if let card = hostExecCard(call: call, result: result, finished: finished,
-                                          onSkip: skipThisCall) {
+        } else if let host = presentation?.host {
+            HostExecToolCard(
+                command: host.command,
+                outputPayload: presentation?.payload,
+                hasOutput: presentation?.hasOutput == true,
+                parsed: host.summary,
+                preparedHasBreakdown: host.hasBreakdown,
+                finished: finished,
+                isError: presentation?.lifecycle == .failed,
+                onSkip: skipThisCall,
+                projectRoot: host.projectRoot,
+                worktreeRoot: host.worktreeRoot)
+        } else if presentation == nil,
+                  let card = hostExecCard(
+                    call: call, result: result, finished: finished, onSkip: skipThisCall) {
             card
         } else if DelegatedPlan.isPlanCall(call) {
             // A delegation plan is a fan-out in a single call: it spawns a worker per task across
             // its batches, so it gets the same "Multiple Subagents" card a Task wave does — built
             // from the plan's dispatch ack plus each worker session's live state.
             OrchestrationPlanCard(
-                call: call, result: result, finished: finished, onOpenSubagents: onOpenSubagents)
+                call: call, result: result, finished: finished,
+                presentation: presentation?.delegatedPlan,
+                onOpenSubagents: onOpenSubagents)
         } else if Self.isSubagentCall(call) {
             // A lone subagent spawn renders as its own gold subagent card (type, task, and
             // running/done/failed status), making delegated work read distinctly from the
             // agent's own tool calls. Its inner Read/Bash/Edit stream nests inside, on expand.
-            SubagentCard(call: call, result: result, finished: finished, children: children)
+            SubagentCard(
+                call: call, result: result, finished: finished, children: children,
+                presentation: presentation?.subagent,
+                payload: presentation?.payload)
         } else {
             ToolCallRow(call: call, result: result, finished: finished,
+                        presentation: presentation,
                         worktreeRoot: store.openSession?.worktreePath,
                         onSkip: skipThisCall)
         }
@@ -547,7 +596,7 @@ struct TranscriptRow: View, Equatable {
         return cache
     }()
 
-    static func toolIcon(_ name: String) -> String {
+    nonisolated static func toolIcon(_ name: String) -> String {
         switch name {
         case "Bash": "terminal"
         case "Read": "doc.text"
@@ -569,13 +618,15 @@ struct TranscriptRow: View, Equatable {
     /// The tool name as it should read in a card headline: the pretty label for Nucleic's own
     /// VM/container tools ("macOS VM" rather than `mcp__nucleic__mac_vm_exec`), and the tool
     /// name unchanged for everything else.
-    static func toolLabel(_ name: String) -> String {
+    nonisolated static func toolLabel(_ name: String) -> String {
         SandboxToolDisplay.label(for: name) ?? name
     }
 
     /// The single most informative argument of a tool call, for the compact row. File
     /// paths render relative to `root` (the project working directory) when given.
-    static func toolDetail(_ call: ToolCall, relativeTo root: String? = nil) -> String? {
+    nonisolated static func toolDetail(
+        _ call: ToolCall, relativeTo root: String? = nil
+    ) -> String? {
         func arg(_ key: String) -> String? { call.input[key]?.stringValue }
         let detail: String? = switch call.name {
         case "Bash": arg("command")
@@ -619,22 +670,16 @@ struct TranscriptRow: View, Equatable {
     /// content) — a real cost for a multi-megabyte tool result. Collapsed rows only need
     /// existence (does the chevron show? is the row expandable?), and every row in an
     /// expanded group/subagent stream evaluates that on every render, so this must stay O(1)
-    /// in the result's size. Answers exactly like `resultText(...).isEmpty` for any value
-    /// decodable from the wire — the rows use it to promise output that `resultText` then
-    /// delivers. (Sole divergence: a hand-built NaN/Infinity number, whose encode failure
-    /// `canonicalString()` collapses to "null"; JSON can't carry one, and the expanded
-    /// branches re-check `resultText` anyway, so a false promise degrades to an empty body.)
+    /// in the result's size. Structured values are treated as printable from their top-level
+    /// shape; the expanded branch rechecks materialized text, so a rare false promise (such as
+    /// one empty MCP text part) degrades to an empty disclosure without scanning the array.
     nonisolated static func resultHasText(_ value: JSONValue) -> Bool {
         if let string = value.stringValue { return !string.isEmpty }
-        if let array = value.arrayValue {
-            let texts = array.compactMap { $0["text"]?.stringValue }
-            // joined("\n") is empty only for a single empty text; ≥2 parts always
-            // contain at least the separator. No texts falls through to canonical
-            // JSON, which for an array ("[…]") is never "null" — so non-empty.
-            if !texts.isEmpty { return texts.count > 1 || !texts[0].isEmpty }
-        }
         // Everything else prints as canonical JSON: only `null` canonicalizes to "null"
-        // (a bare string was already handled above), which `resultText` maps to "".
+        // (a bare string was already handled above), which `resultText` maps to "". A structured
+        // MCP array containing exactly one empty `text` part can therefore show a harmless
+        // disclosure that resolves empty; avoiding a payload-shaped array scan here is the more
+        // important collapsed-row contract.
         return !value.isNull
     }
 
@@ -642,13 +687,13 @@ struct TranscriptRow: View, Equatable {
     /// A revealed `Text` is laid out synchronously on the main thread even when its surrounding
     /// history is virtualized; at multi-megabyte size that still freezes the visible segment.
     /// 100k characters keeps ordinary output intact (the full text remains on the item).
-    static let outputDisplayCap = 100_000
+    nonisolated static let outputDisplayCap = 100_000
 
     /// `text` bounded to `outputDisplayCap` characters for rendering, plus how many were
     /// elided (0 when it fit — the common case, which returns the original string untouched).
     /// The size probe uses `utf8.count` (O(1) on native strings) so an un-capped result
     /// costs nothing; only an actually-huge string pays the bounded prefix copy.
-    static func cappedOutput(_ text: String) -> (text: String, elided: Int) {
+    nonisolated static func cappedOutput(_ text: String) -> (text: String, elided: Int) {
         guard text.utf8.count > outputDisplayCap else { return (text, 0) }
         let shown = String(text.prefix(outputDisplayCap))
         return (shown, text.utf8.count - shown.utf8.count)
@@ -778,7 +823,7 @@ struct TranscriptRow: View, Equatable {
         }
     }
 
-    static func compact(_ value: JSONValue) -> String {
+    nonisolated static func compact(_ value: JSONValue) -> String {
         let string = value.canonicalString()
         if string == "{}" || string == "null" { return "" }
         return String(string.prefix(160))
@@ -1390,6 +1435,9 @@ private struct ToolCallRow: View {
     let call: ToolCall
     let result: ToolResult?
     let finished: Bool
+    /// Bounded presentation prepared by `TranscriptProjectionWorker`. Nil is retained for small
+    /// standalone surfaces that do not use the main projection pipeline.
+    var presentation: ToolCardPresentation? = nil
     /// The project working directory, so the header's file path renders relative to it.
     var worktreeRoot: String? = nil
     /// When true, the row renders flush (no card background/border) because an
@@ -1413,12 +1461,22 @@ private struct ToolCallRow: View {
     private var aiSummaryLine: SummaryLine? {
         // Nested subagent rows keep their literal detail — their AFM lines are never computed
         // (only the top-level conversation is summarized), so a placeholder would never resolve.
-        guard !inGroup, !inSubagent, summarizeToolCalls,
-              let family = HeuristicSummary.families([call]).first,
+        guard !inGroup, !inSubagent, summarizeToolCalls else { return nil }
+        if let family = presentation?.family {
+            guard family.aiEligible(scope: scope) else { return nil }
+            if family.isBash {
+                return store.bashBlockLine(call.toolCallID).map(SummaryLine.ready)
+                    ?? .pending(verb: family.verb)
+            }
+            if let line = store.toolFamilyLines(family.signature)?.first { return .ready(line) }
+            return .pending(verb: family.verb)
+        }
+        guard let family = HeuristicSummary.families([call]).first,
               family.aiEligible(scope: scope) else { return nil }
         if family.isBash {
             // The block line is keyed by the block's stable id — for a lone call, its own id.
-            return store.bashBlockLine(call.toolCallID).map(SummaryLine.ready) ?? .pending(verb: family.verb)
+            return store.bashBlockLine(call.toolCallID).map(SummaryLine.ready)
+                ?? .pending(verb: family.verb)
         }
         let signature = TranscriptProjection.toolGroupSignature([call])
         if let line = store.toolFamilyLines(signature)?.first { return .ready(line) }
@@ -1431,6 +1489,7 @@ private struct ToolCallRow: View {
     /// than the raw "Grep <pattern>" tool label. Nil for other tools and for the raw per-call
     /// rows under an expanded group, which intentionally keep their literal detail.
     private var searchSummary: String? {
+        if let prepared = presentation?.searchSummary, !inGroup { return prepared }
         guard !inGroup, call.name == "Grep" else { return nil }
         return HeuristicSummary.toolGroupLines([call], relativeTo: worktreeRoot)
             .first.map(HeuristicSummary.terminated)
@@ -1442,6 +1501,7 @@ private struct ToolCallRow: View {
     /// collapsed rows a group expansion reveals), so it must stay O(1) in the result's
     /// size — `outputText` is only materialized once this row itself is expanded.
     private var hasOutput: Bool {
+        if let presentation { return presentation.hasOutput }
         guard let result else { return false }
         return result.isError || TranscriptRow.resultHasText(result.content)
     }
@@ -1490,7 +1550,11 @@ private struct ToolCallRow: View {
                 .padding(.bottom, 6)
             }
             // The full result string is built only here, for the one row actually opened.
-            if expanded, let output = outputText {
+            if expanded, let payload = presentation?.payload {
+                Divider().overlay(palette.accent.opacity(0.14))
+                AsyncToolOutput(payload: payload)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+            } else if expanded, let output = outputText {
                 Divider().overlay(palette.accent.opacity(0.14))
                 resultBody(output)
             }
@@ -1507,7 +1571,7 @@ private struct ToolCallRow: View {
 
     private func header(hasOutput: Bool) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: TranscriptRow.toolIcon(call.name))
+            Image(systemName: presentation?.icon ?? TranscriptRow.toolIcon(call.name))
                 .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
             if let aiSummaryLine {
                 // An AI-eligible lone call (Bash) reads as its model rewrite once it lands,
@@ -1532,9 +1596,10 @@ private struct ToolCallRow: View {
                     .foregroundStyle(AppTheme.primaryText)
                     .lineLimit(1).truncationMode(.middle)
             } else {
-                Text(TranscriptRow.toolLabel(call.name))
+                Text(presentation?.label ?? TranscriptRow.toolLabel(call.name))
                     .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-                if let detail = TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
+                if let detail = presentation?.detail
+                    ?? TranscriptRow.toolDetail(call, relativeTo: worktreeRoot) {
                     Text(detail)
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
@@ -1728,6 +1793,8 @@ private struct ToolGroupRow: View {
     private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
     let signature: Int
     let calls: [(call: ToolCall, result: ToolResult?, finished: Bool)]
+    var presentation: ToolGroupPresentation? = nil
+    var toolPresentations: [String: ToolCardPresentation] = [:]
     @State private var blockExpanded = false
 
     /// Expanded per-call rows reveal in bounded batches, exactly like
@@ -1747,7 +1814,9 @@ private struct ToolGroupRow: View {
     /// A collapsed block shows at most this many summary lines before a "See more".
     private static let collapsedLineLimit = 5
 
-    private var allFinished: Bool { calls.allSatisfy(\.finished) }
+    private var allFinished: Bool {
+        presentation?.allFinished ?? calls.allSatisfy(\.finished)
+    }
     private var worktreeRoot: String? { store.openSession?.worktreePath }
 
     /// The block's headline lines. With AI off, the deterministic heuristic merge of the
@@ -1757,6 +1826,26 @@ private struct ToolGroupRow: View {
     /// "all" scope) shows its model line once it lands — and a loading placeholder until
     /// then, so the heuristic never flashes in for a call that's about to be rewritten.
     private var displayLines: [SummaryLine] {
+        if let presentation {
+            guard summarizeToolCalls, !inSubagent else {
+                return presentation.plainLines.map(SummaryLine.ready)
+            }
+            return presentation.families.map { family in
+                guard family.aiEligible(scope: scope) else {
+                    return .ready(family.fallbackLine)
+                }
+                if family.isBash {
+                    if let id = family.firstToolCallID, let line = store.bashBlockLine(id) {
+                        return .ready(line)
+                    }
+                    return .pending(verb: family.verb)
+                }
+                if let lines = store.toolFamilyLines(family.signature), let line = lines.first {
+                    return .ready(line)
+                }
+                return .pending(verb: family.verb)
+            }
+        }
         let rawCalls = calls.map(\.call)
         // Off, or nested inside a subagent (whose inner calls are never AFM-summarized): show
         // the deterministic heuristic merge straight away, with no pending placeholders.
@@ -1791,6 +1880,7 @@ private struct ToolGroupRow: View {
     /// collapsed agent block says what the subagent was sent to do rather than a
     /// generic "Ran a subagent".
     private var agentPurpose: String? {
+        if let prepared = presentation?.agentPurpose { return prepared }
         guard let first = calls.first?.call, first.name == "Task" || first.name == "Agent"
         else { return nil }
         let purpose = (first.input["description"]?.stringValue ?? "")
@@ -1819,7 +1909,15 @@ private struct ToolGroupRow: View {
         return Array(lines.prefix(Self.collapsedLineLimit))
     }
 
-    private var hiddenLineCount: Int { max(0, bodyLines.count - Self.collapsedLineLimit) }
+    private var hiddenLineCount: Int {
+        guard let presentation else {
+            return max(0, bodyLines.count - Self.collapsedLineLimit)
+        }
+        let total = summarizeToolCalls && !inSubagent
+            ? presentation.familyCount : presentation.plainLineCount
+        let removedAgentLine = agentPurpose == nil ? 0 : 1
+        return max(0, total - removedAgentLine - displayedLines.count)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1834,7 +1932,9 @@ private struct ToolGroupRow: View {
                 ForEach(Array(calls.prefix(visible).enumerated()), id: \.element.call.toolCallID) { _, entry in
                     Divider().overlay(palette.accent.opacity(0.14))
                     ToolCallRow(call: entry.call, result: entry.result,
-                                finished: entry.finished, worktreeRoot: worktreeRoot, inGroup: true)
+                                finished: entry.finished,
+                                presentation: toolPresentations[entry.call.toolCallID],
+                                worktreeRoot: worktreeRoot, inGroup: true)
                 }
                 if visible < calls.count {
                     Divider().overlay(palette.accent.opacity(0.14))
@@ -1941,6 +2041,7 @@ private struct ToolGroupRow: View {
     /// calls and paths (each per-call row carries its own lock line).
     private var blockLockState: NoteLock.State? {
         guard showLockEvents else { return nil }
+        if let prepared = presentation?.activeLockState { return prepared }
         for entry in calls.reversed() {
             if let state = lockLinesByToolCall[entry.call.toolCallID]?.last?.state, state != .released {
                 return state
@@ -2258,21 +2359,11 @@ private enum Subagent {
 /// `Task` subagent, nothing about how a worker *fares* comes back through this tool call (results
 /// reach the supervisor later, through `nucleic_supervise`). So the card resolves each worker's live
 /// state from the store by session id; `sessionID` is what makes that lookup possible.
-private struct PlanWorker: Identifiable {
-    let sessionID: SessionID
-    let task: String
-    var id: String { sessionID.rawValue }
-}
+private typealias PlanWorker = ToolCardPresentation.PlanWorker
 
 /// One batch of a dispatched plan: its name, what it was for, and the workers it spawned. `rejected`
 /// carries tasks Nucleic could not spawn, so a partially-dispatched plan doesn't read as complete.
-private struct PlanBatch: Identifiable {
-    let name: String
-    let purpose: String?
-    let workers: [PlanWorker]
-    let rejected: [String]
-    var id: String { name }
-}
+private typealias PlanBatch = ToolCardPresentation.PlanBatch
 
 /// Reads the `nucleic_delegate_plan` call + result into the batches the card renders.
 private enum DelegatedPlan {
@@ -2392,15 +2483,23 @@ private struct SubagentCard: View {
     /// The subagent's own activity — its inner Read/Bash/Edit/thinking/prose — nested here so
     /// the card can show what it actually did, on expand.
     let children: [TranscriptItem]
+    var presentation: ToolCardPresentation.Subagent? = nil
+    var payload: ToolPayloadReference? = nil
     @State private var expanded = false
 
     private let accent = AppTheme.orchestra
-    private var state: SubagentRunState { SubagentRunState(result: result) }
+    private var state: SubagentRunState {
+        guard result != nil else { return .running }
+        if let presentation { return presentation.failed ? .failed : .done }
+        return SubagentRunState(result: result)
+    }
     private var report: String? { Subagent.report(result) }
     /// Expandable once there's something to reveal: a captured activity stream, or (for a
     /// replayed/legacy transcript with none) the subagent's returned report. Uses the O(1)
     /// `hasReport` probe — this runs on every render, and `report` builds the whole string.
-    private var hasDetail: Bool { !children.isEmpty || Subagent.hasReport(result) }
+    private var hasDetail: Bool {
+        !children.isEmpty || payload != nil || Subagent.hasReport(result)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2412,7 +2511,10 @@ private struct SubagentCard: View {
                 }
             if expanded, hasDetail {
                 Divider().overlay(accent.opacity(0.2))
-                SubagentActivityStream(children: children, fallbackReport: report)
+                SubagentActivityStream(
+                    children: children,
+                    fallbackReport: payload == nil ? report : nil,
+                    fallbackPayload: payload)
             }
         }
         .background(accent.opacity(0.08))
@@ -2427,8 +2529,12 @@ private struct SubagentCard: View {
                     .font(.body)
                     .foregroundStyle(accent)
                     .frame(width: 18)
-                (Text("Subagent")
-                    + (Subagent.type(call).map { Text(" · \($0)").foregroundColor(.secondary) } ?? Text("")))
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text("Subagent")
+                    if let type = presentation?.type ?? Subagent.type(call) {
+                        Text(" · \(type)").foregroundStyle(.secondary)
+                    }
+                }
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                 Spacer(minLength: 6)
@@ -2438,7 +2544,7 @@ private struct SubagentCard: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            Text(Subagent.taskLabel(call))
+            Text(presentation?.task ?? Subagent.taskLabel(call))
                 .font(.callout)
                 .foregroundStyle(AppTheme.primaryText)
                 .lineLimit(expanded ? nil : 2)
@@ -2459,6 +2565,8 @@ private struct SubagentActivityStream: View {
     /// Shown when there's no captured inner activity (a replayed/legacy transcript, or an agent
     /// that hasn't streamed anything yet) but the subagent returned a final report.
     var fallbackReport: String? = nil
+    /// Preferred lazy report path for projection-backed cards.
+    var fallbackPayload: ToolPayloadReference? = nil
 
     /// Nested rows inside this one card lay out eagerly even though long top-level history is
     /// virtualized, so revealing hundreds of steps at once stalls the main thread. Reveal them
@@ -2481,6 +2589,9 @@ private struct SubagentActivityStream: View {
             .environment(\.transcriptInSubagent, true)
             .padding(.horizontal, 12).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let fallbackPayload {
+            AsyncToolOutput(payload: fallbackPayload, mode: .subagentReport, markdown: false)
+                .padding(.horizontal, 12).padding(.vertical, 10)
         } else if let fallbackReport {
             // Bounded like a tool result body: a subagent can return a huge report, and an
             // uncapped Text would stall its visible segment when revealed.
@@ -2526,26 +2637,43 @@ private struct SubagentActivityStream: View {
 private struct OrchestrationCard: View {
     @Environment(\.appPalette) private var palette
     let calls: [ToolEntry]
+    let presentations: [String: ToolCardPresentation]
+    var presentation: ToolGroupPresentation? = nil
 
     private let accent = AppTheme.orchestra
 
     /// Overall wave status: failed if any subagent failed, else running if any is still
     /// working, else done.
     private var overall: SubagentRunState {
-        let states = calls.map { SubagentRunState(result: $0.result) }
+        if let presentation {
+            if presentation.failed { return .failed }
+            return presentation.completedCount < presentation.callCount ? .running : .done
+        }
+        let states = calls.map { entry -> SubagentRunState in
+            guard entry.result != nil else { return .running }
+            if let prepared = presentations[entry.call.toolCallID]?.subagent {
+                return prepared.failed ? .failed : .done
+            }
+            return SubagentRunState(result: entry.result)
+        }
         if states.contains(where: { if case .failed = $0 { true } else { false } }) { return .failed }
         if states.contains(where: { if case .running = $0 { true } else { false } }) { return .running }
         return .done
     }
 
-    private var doneCount: Int { calls.filter { $0.result != nil }.count }
+    private var doneCount: Int {
+        presentation?.completedCount ?? calls.filter { $0.result != nil }.count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             ForEach(Array(calls.enumerated()), id: \.element.call.toolCallID) { _, entry in
                 Divider().overlay(accent.opacity(0.18))
-                OrchestrationAgentRow(entry: entry)
+                OrchestrationAgentRow(
+                    entry: entry,
+                    presentation: presentations[entry.call.toolCallID]?.subagent,
+                    payload: presentations[entry.call.toolCallID]?.payload)
             }
         }
         .background(accent.opacity(0.08))
@@ -2580,14 +2708,22 @@ private struct OrchestrationCard: View {
 /// agents open independently.
 private struct OrchestrationAgentRow: View {
     let entry: ToolEntry
+    var presentation: ToolCardPresentation.Subagent? = nil
+    var payload: ToolPayloadReference? = nil
     @State private var expanded = false
 
     private let accent = AppTheme.orchestra
-    private var state: SubagentRunState { SubagentRunState(result: entry.result) }
+    private var state: SubagentRunState {
+        guard entry.result != nil else { return .running }
+        if let presentation { return presentation.failed ? .failed : .done }
+        return SubagentRunState(result: entry.result)
+    }
     private var report: String? { Subagent.report(entry.result) }
     /// O(1) probe (see `SubagentCard.hasDetail`): every agent row of a fan-out evaluates
     /// this on every streaming update, so it must not materialize the report string.
-    private var hasDetail: Bool { !entry.children.isEmpty || Subagent.hasReport(entry.result) }
+    private var hasDetail: Bool {
+        !entry.children.isEmpty || payload != nil || Subagent.hasReport(entry.result)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2598,7 +2734,10 @@ private struct OrchestrationAgentRow: View {
                     expanded.toggle()  // un-animated: see ToolCallRow's tap handler
                 }
             if expanded, hasDetail {
-                SubagentActivityStream(children: entry.children, fallbackReport: report)
+                SubagentActivityStream(
+                    children: entry.children,
+                    fallbackReport: payload == nil ? report : nil,
+                    fallbackPayload: payload)
             }
         }
     }
@@ -2606,7 +2745,7 @@ private struct OrchestrationAgentRow: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 9) {
             SubagentStatusGlyph(state: state)
-            Text(Subagent.headline(entry.call))
+            Text(presentation?.headline ?? Subagent.headline(entry.call))
                 .font(.callout)
                 .foregroundStyle(AppTheme.primaryText)
                 .lineLimit(1)
@@ -2642,6 +2781,7 @@ private struct OrchestrationPlanCard: View {
     let call: ToolCall
     let result: ToolResult?
     let finished: Bool
+    var presentation: ToolCardPresentation.DelegatedPlan? = nil
     /// Opens the Subagents panel; nil hides the "view all" affordance (see `TranscriptRow`'s
     /// `onOpenSubagents` — the ephemeral chat window has no panels to reveal).
     var onOpenSubagents: (() -> Void)?
@@ -2655,8 +2795,12 @@ private struct OrchestrationPlanCard: View {
     private let accent = AppTheme.orchestra
     @State private var expanded = true
 
-    private var batches: [PlanBatch]? { DelegatedPlan.batches(call: call, result: result) }
-    private var denial: String? { DelegatedPlan.denial(result) }
+    private var batches: [PlanBatch]? {
+        presentation?.batches ?? DelegatedPlan.batches(call: call, result: result)
+    }
+    private var denial: String? {
+        presentation?.denial ?? DelegatedPlan.denial(result)
+    }
     private var workers: [PlanWorker] { (batches ?? []).flatMap(\.workers) }
 
     /// Live state per worker, resolved from the store — a plan's tool result never carries it.
@@ -2887,7 +3031,7 @@ private struct OrchestrationPlanCard: View {
     private func subtitle(_ states: [SessionID: SubagentRunState]) -> String {
         guard let batches, !workers.isEmpty else {
             if denial != nil { return "Plan not dispatched" }
-            return DelegatedPlan.planText(call) ?? "Dispatching plan…"
+            return presentation?.planText ?? DelegatedPlan.planText(call) ?? "Dispatching plan…"
         }
         var parts = [
             "\(workers.count) subagent\(workers.count == 1 ? "" : "s")",
