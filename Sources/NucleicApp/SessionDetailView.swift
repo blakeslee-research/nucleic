@@ -2723,16 +2723,51 @@ struct SessionDetailView: View {
     /// several chats. Clearing the draft also ends the mesh typing indicator, exactly as
     /// sending does.
     private func stashDraft() {
-        guard PromptStash.shared.stash(draft, attachments: attachments, origin: session?.title)
+        guard PromptStash.shared.stash(
+            draft, attachments: attachments, origin: session?.title, settings: stashedSettings)
         else { return }
         draft = ""
         attachments = []
     }
 
-    /// Load a prompt pulled out of the stash back into this composer, media and all.
+    /// This chat's setup, captured alongside the prompt. The project and branch are recorded
+    /// for the viewer to show — they're fixed for an existing chat, so a pull can't change
+    /// them; what a pull actually restores is how hard the prompt was meant to be thought
+    /// about (the Intelligence level, or the manual model/effort behind it).
+    private var stashedSettings: StashedComposerSettings {
+        StashedComposerSettings(
+            projectID: session?.projectID.rawValue,
+            projectName: session.flatMap { store.project($0.projectID) }?.name,
+            branch: nvrsionActive ? nil : session?.branch,
+            intelligence: intelligenceRoutingActive && !isOrchestra ? sliderIntelligenceLevel : nil,
+            orchestra: isOrchestra ? true : nil,
+            model: intelligenceRoutingActive ? nil : effectiveModel,
+            effort: intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort,
+            auto: autoOn,
+            ship: session?.autoShip)
+    }
+
+    /// Load a prompt pulled out of the stash back into this composer, media and all, and put
+    /// this chat on the intelligence setting the prompt was written for. Project, branch and
+    /// worktree are fixed for an existing chat, and Auto/Ship are its own standing policy
+    /// rather than one prompt's — so those are shown in the viewer but not applied here.
     private func pull(_ prompt: StashedPrompt) {
         appendPulledPrompt(prompt.text, to: &draft)
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
+        guard let settings = prompt.settings, !isArchived else { return }
+        if settings.orchestra == true, isControlProject {
+            sliderOrchestraSelected = true
+            sliderIntelligenceLevel = .max
+            Task { await activateSessionOrchestra() }
+        } else if let level = settings.intelligence, intelligenceRoutingActive {
+            sliderOrchestraSelected = false
+            sliderIntelligenceLevel = level
+            Task { await applySessionIntelligenceLevel(level) }
+        } else {
+            // A manual pick travels as a concrete model/effort; apply it the way the menus do.
+            if let model = settings.model { Task { await store.setOpenSessionModel(model) } }
+            if let effort = settings.effort { Task { await store.setOpenSessionEffort(effort) } }
+        }
     }
 
     private func send() {

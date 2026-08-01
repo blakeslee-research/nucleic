@@ -858,19 +858,87 @@ struct NewChatComposer: View {
     /// with the project it was written for so the stash still reads sensibly days later.
     private func stashDraft() {
         let origin = ephemeralMode ? "Scratch" : (selectedSummary?.name ?? "New chat")
-        guard PromptStash.shared.stash(draft, attachments: attachments, origin: origin) else { return }
+        guard PromptStash.shared.stash(
+            draft, attachments: attachments, origin: origin, settings: stashedSettings)
+        else { return }
         draft = ""
         attachments = []
     }
 
-    /// Load a prompt pulled out of the stash back into this composer. Its media comes back as
-    /// staged chips — except where this composer can't stage any (a remote project has no local
-    /// worktree to materialize them into, an ephemeral chat no project at all), where the text
-    /// still lands and the files are left out.
+    /// Whether a base branch and worktree choice mean anything for the current selection —
+    /// the same gate the branch picker and Worktree toggle are shown behind. Under nvrsion or
+    /// on a peer Mac's project they're the owner's affair, so they're not worth stashing.
+    private var branchChoiceApplies: Bool {
+        !ephemeralMode && !isRemoteProject && selectedProject?.nvrsionActive != true
+    }
+
+    /// The composer's current setup, captured alongside the prompt. Records the *routing*
+    /// level rather than the model it happens to resolve to while the Intelligence slider is
+    /// driving — routing exists to pick the model, and pinning one on a pull would quietly
+    /// switch this chat to manual. Manual model/effort picks are recorded when they're what's
+    /// actually in force.
+    private var stashedSettings: StashedComposerSettings {
+        StashedComposerSettings(
+            projectID: ephemeralMode ? nil : selectedSummary?.id.rawValue,
+            projectName: ephemeralMode ? nil : selectedSummary?.name,
+            branch: branchChoiceApplies ? effectiveBranch : nil,
+            useWorktree: branchChoiceApplies ? useWorktree : nil,
+            intelligence: intelligenceRoutingActive ? intelligenceLevel : nil,
+            orchestra: orchestraSelected ? true : nil,
+            model: intelligenceRoutingActive ? nil : effectiveModel,
+            effort: intelligenceRoutingActive || orchestraSelected ? nil : effectiveEffort,
+            auto: effectiveAuto,
+            ship: ephemeralMode || isRemoteProject ? nil : effectiveShip,
+            runOnMesh: showsMeshSelector ? runOnMesh : nil,
+            ephemeral: ephemeralMode ? true : nil)
+    }
+
+    /// Load a prompt pulled out of the stash back into this composer, with the settings it was
+    /// written under. Its media comes back as staged chips — except where this composer can't
+    /// stage any (a remote project has no local worktree to materialize them into, an ephemeral
+    /// chat no project at all), where the text still lands and the files are left out.
     private func pull(_ prompt: StashedPrompt) {
+        // Settings first: they decide whether this is a project or scratch chat, and so
+        // whether the attachments below can be staged at all.
+        if let settings = prompt.settings { apply(settings) }
         appendPulledPrompt(prompt.text, to: &draft)
         guard !isRemoteProject && !ephemeralMode else { return }
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
+    }
+
+    /// Restore a stashed composer setup. The project is only retargeted when the stashed one
+    /// still resolves in the picker — a prompt must never be silently pointed at a *different*
+    /// repo because its own is gone or its Mac is offline; the rest of the setup still applies.
+    private func apply(_ settings: StashedComposerSettings) {
+        if let ephemeral = settings.ephemeral { ephemeralMode = ephemeral }
+        var projectChanged = false
+        if let id = settings.projectID,
+           store.sidebarProjects.contains(where: { $0.id.rawValue == id }) {
+            projectChanged = id != selectedSummary?.id.rawValue
+            lastProjectID = id
+        }
+        // A branch name only travels with its project: keep it if the picker just moved (the
+        // reload validates it against the new project's branches) or if it's in the list we
+        // already have, and otherwise leave the project's default alone.
+        if let branch = settings.branch, projectChanged || branches.contains(branch) {
+            selectedBranch = branch
+        }
+        if let worktree = settings.useWorktree { useWorktree = worktree }
+        if let level = settings.intelligence {
+            // Routing was in force, so clear any manual pins that would suspend it.
+            intelligenceLevel = level
+            modelOverride = nil
+            effortOverride = nil
+        }
+        if settings.orchestra == true {
+            intelligenceLevel = .max
+            effortOverride = ModelCatalog.orchestraEffort
+        }
+        if let model = settings.model { modelOverride = model }
+        if let effort = settings.effort { effortOverride = effort }
+        if let auto = settings.auto { autoOverride = auto }
+        if let ship = settings.ship { shipOverride = ship }
+        if let mesh = settings.runOnMesh { runOnMesh = mesh }
     }
 
     /// Start the chat. `background` (⌘⇧Return, or the ⌘N button default) fires it off without
