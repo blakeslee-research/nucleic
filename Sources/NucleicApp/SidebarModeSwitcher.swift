@@ -24,8 +24,8 @@ enum SidebarMode: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .recents: "clock"
-        case .systems: "square.on.square.squareshape.controlhandles"
-        case .control: "atom"
+        case .systems: "squareshape.controlhandles.on.squareshape.controlhandles"
+        case .control: "lock.shield"
         }
     }
 }
@@ -59,7 +59,7 @@ struct SidebarModeSwitcher: View {
         let selected = mode == m
         Button { onSelect(m) } label: {
             HStack(spacing: 5) {
-                icon(m, selected: selected)
+                icon(m)
                 Text(m.title)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
@@ -84,9 +84,9 @@ struct SidebarModeSwitcher: View {
         .help(helpText(m))
     }
 
-    private func icon(_ m: SidebarMode, selected: Bool) -> some View {
-        // A file-lock deadlock lights the Control segment with an amber bloom (the atom has no
-        // alert variant, so the glow + tint carry the signal in place of a filled glyph).
+    private func icon(_ m: SidebarMode) -> some View {
+        // A file-lock deadlock lights the Control segment with an amber bloom, so the glow + tint
+        // carry the signal without replacing its normal lock-shield glyph.
         let alarm = m == .control && deadlocked
         return Image(systemName: m.icon)
             .font(.system(size: 12, weight: .semibold))

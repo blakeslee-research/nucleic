@@ -19,7 +19,7 @@ struct SidebarSystemsPanel: View {
 
     var body: some View {
         SidebarPane(
-            icon: "square.on.square.squareshape.controlhandles",
+            icon: "squareshape.controlhandles.on.squareshape.controlhandles",
             summary: summary,
             maxBodyHeight: bodyHeight
         ) {
@@ -46,29 +46,14 @@ struct SidebarSystemsPanel: View {
 
     private var summary: String {
         guard let control, carbon != nil else { return "Loading systems…" }
-        let carbonLabel = carbonNeedsAttention ? "Carbon needs attention" : "Carbon active"
-        let covalenceLabel = covalenceShortLabel
         let vmCount = control.vms.count
         let containerCount = control.container.entries.count
+        let peerCount = store.meshPeers.filter(\.connected).count
         return [
-            carbonLabel,
-            covalenceLabel,
             "\(vmCount) VM\(vmCount == 1 ? "" : "s")",
             "\(containerCount) container\(containerCount == 1 ? "" : "s")",
+            "\(peerCount) peer\(peerCount == 1 ? "" : "s")",
         ].joined(separator: " · ")
-    }
-
-    private var carbonNeedsAttention: Bool {
-        guard let carbon else { return false }
-        return carbon.projects.isEmpty || !carbon.blocked.isEmpty
-            || carbon.projects.contains(where: \.keyMissing) || carbon.totalQuarantined > 0
-    }
-
-    private var covalenceShortLabel: String {
-        if store.syncRunning {
-            return store.syncActiveTransports.isEmpty ? "Covalence degraded" : "Covalence online"
-        }
-        return store.syncStartInFlight ? "Covalence starting" : "Covalence offline"
     }
 
     // MARK: - Body
