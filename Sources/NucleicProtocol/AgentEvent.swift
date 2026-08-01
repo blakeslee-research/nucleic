@@ -131,10 +131,11 @@ public struct TextChunk: Sendable, Codable, Equatable {
     /// the top-level conversation. Optional, so older transcripts (which lack it) decode as nil.
     public let parentToolCallID: String?
 
-    /// The Intelligence router decision that applied to this user turn. Present only on
-    /// Nucleic-injected `userText` events when automatic routing chose the model; assistant and
-    /// thinking chunks leave it nil. Captured on the event rather than read from mutable session
-    /// metadata so an old transcript row stays truthful after the slider or model changes.
+    /// The Intelligence router decision that selected the chat's fixed backend. Present only on
+    /// the opening Nucleic-injected `userText` event when automatic routing chose the model;
+    /// follow-up user messages, assistant text, and thinking chunks leave it nil. Captured on the
+    /// event rather than read from mutable session metadata so the opening transcript row stays
+    /// truthful after the slider or model changes.
     public let routing: PromptRoutingDecision?
 
     public init(

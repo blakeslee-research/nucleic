@@ -316,7 +316,8 @@ struct SessionControllerTests {
 
     @Test func routedPromptCapturesImmutableDecisionInTranscript() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
-        let (controller, _, cleanup) = try makeController(backend: backend, effort: "high")
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, effort: "high", conversational: true)
         defer { cleanup() }
 
         await controller.setModel("gpt-5.6-sol")
@@ -337,6 +338,18 @@ struct SessionControllerTests {
             model: "gpt-5.6-sol",
             effort: "high",
             reason: "Debugging · Deep — strongest diagnosis route. Classified by: purpose-debugging score 0.9"))
+
+        // Routing/classification happens at chat creation. The session keeps that metadata to
+        // explain its fixed backend, but a follow-up prompt must not claim it was classified.
+        try await controller.sendInput(AgentInput(text: "Does the same fix cover retries?"))
+        await controller.join()
+        let userChunks = await controller.transcriptSoFar().compactMap { event -> TextChunk? in
+            if case .userText(let chunk) = event.kind { return chunk }
+            return nil
+        }
+        #expect(userChunks.count == 2)
+        #expect(userChunks[0].routing != nil)
+        #expect(userChunks[1].routing == nil)
 
         // Later session changes cannot alter the already-persisted event's explanation.
         await controller.setModel("claude-haiku-4-5")

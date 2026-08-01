@@ -15,6 +15,10 @@ enum TranscriptDisplay {
     /// When `true` (default), file-lock lifecycle notes (waiting/acquired/released) show in
     /// the transcript; when `false`, they're hidden to keep the chat focused on the agent's work.
     static let showLockEventsKey = "nucleic.showLockEvents"
+    /// When `true`, routed user messages show the inferred purpose, selected Intelligence
+    /// level/model/effort, and routing rationale beneath the message bubble. Off by default:
+    /// this is diagnostic provenance rather than part of the conversation.
+    static let showPurposeDiagnosticsKey = "nucleic.showPurposeDiagnostics"
 
     /// Which tool-call families the AI rewrites when summarization is on (Bash only, or
     /// every non-Read family). Read is always a plain deterministic merge.
@@ -712,7 +716,10 @@ struct TranscriptRow: View, Equatable {
             // the rest, since the user turn is also non-response text.)
             UserMessageBubble(
                 text: chunk.text,
-                routing: chunk.routing,
+                // Older builds copied the chat-creation decision onto every follow-up event.
+                // Canonical opening prompts are sequence 1, so suppress those stale duplicates
+                // when replaying an existing transcript as well as preventing new ones at write time.
+                routing: event.seq == 1 ? chunk.routing : nil,
                 worktreeRoot: store.openSession?.worktreePath,
                 onRevert: onRevert.map { revert in { revert(event.seq) } })
                 .padding(.vertical, 4)
@@ -1048,6 +1055,8 @@ private struct ProcessStallRow: View {
 /// `AppStore.revertOpenSession`). The arrow is absent (`onRevert == nil`) while a turn runs.
 private struct UserMessageBubble: View {
     @Environment(\.appPalette) private var palette
+    @AppStorage(TranscriptDisplay.showPurposeDiagnosticsKey)
+    private var showPurposeDiagnostics = false
     /// The user's own text, with any attachment reference block split back out (see
     /// `AttachmentMaterializer.split`) so it renders as previews rather than a raw path list.
     let text: String
@@ -1140,7 +1149,7 @@ private struct UserMessageBubble: View {
                         .frame(alignment: .trailing)
                 }
             }
-            if let routing {
+            if showPurposeDiagnostics, let routing {
                 promptRoutingNote(routing)
             }
             if isTruncated {

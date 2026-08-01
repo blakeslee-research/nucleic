@@ -2698,6 +2698,8 @@ private struct IntelligenceSettingsTab: View {
     @Environment(AppStore.self) private var store
 
     @AppStorage(IntelligenceChoice.storageKey) private var choiceRaw = IntelligenceChoice.onDevice.rawValue
+    @AppStorage(TranscriptDisplay.showPurposeDiagnosticsKey)
+    private var showPurposeDiagnostics = false
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
 
@@ -2727,6 +2729,14 @@ private struct IntelligenceSettingsTab: View {
                         Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
                     }
                 }
+            }
+
+            Section("Diagnostics") {
+                Toggle("Show purpose diagnostics in transcripts", isOn: $showPurposeDiagnostics)
+                Text(
+                    "Shows the inferred purpose and routing rationale beneath routed messages."
+                )
+                .settingsCaption()
             }
 
             Section("Status") {
