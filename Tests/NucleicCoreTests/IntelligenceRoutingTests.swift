@@ -230,6 +230,7 @@ import Testing
         let claude = SubscriptionUsage(
             fiveHour: UsageWindow(utilization: 100, resetsAt: future),
             sevenDay: nil,
+            sevenDayFable: UsageWindow(utilization: 100, resetsAt: future),
             sevenDayOpus: UsageWindow(utilization: 100, resetsAt: future),
             sevenDaySonnet: nil)
         let codex = CodexUsage(weekly: CodexUsageWindow(
@@ -240,6 +241,7 @@ import Testing
 
         #expect(limits.providers == [.claudeCode, .codex])
         #expect(limits.models.contains("claude-opus-5"))
+        #expect(limits.models.contains("claude-fable-5"))
         // The same stale snapshots stop excluding routes as soon as their reset passes.
         let reset = IntelligenceRouter.Limits(
             claudeUsage: claude, codexUsage: codex,
@@ -268,6 +270,28 @@ import Testing
         #expect(resolution.reason.contains("usage limit"))
     }
 
+    @Test func reachedFableWindowFallsThroughWithoutBlockingClaude() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let future = now.addingTimeInterval(600)
+        let limits = IntelligenceRouter.Limits(
+            claudeUsage: SubscriptionUsage(
+                fiveHour: UsageWindow(utilization: 10, resetsAt: future),
+                sevenDay: UsageWindow(utilization: 20, resetsAt: future),
+                sevenDayFable: UsageWindow(utilization: 100, resetsAt: future),
+                sevenDayOpus: nil, sevenDaySonnet: nil),
+            codexUsage: nil, claudeRateLimit: nil, now: now)
+
+        #expect(!limits.providers.contains(.claudeCode))
+        #expect(limits.contains(model: "claude-fable-5"))
+        #expect(!limits.contains(model: "claude-opus-5"))
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .deep,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.reason.contains("usage limit"))
+    }
+
     @Test func availableCapacityBreaksClosePerformanceCall() {
         // Sol and Opus are close choices for balanced backend work. With Codex's window
         // nearly consumed and ample Claude quota, preserve the scarce Codex capacity.
@@ -288,6 +312,7 @@ import Testing
         let claude = SubscriptionUsage(
             fiveHour: UsageWindow(utilization: 10, resetsAt: future),
             sevenDay: UsageWindow(utilization: 5, resetsAt: future),
+            sevenDayFable: UsageWindow(utilization: 80, resetsAt: future),
             sevenDayOpus: UsageWindow(utilization: 15, resetsAt: future),
             sevenDaySonnet: nil)
         let codex = CodexUsage(weekly: CodexUsageWindow(
@@ -301,6 +326,7 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
         #expect(resolution.model == "claude-opus-5")
+        #expect(limits.modelUtilization["claude-fable-5"] == 80)
     }
 
     @Test func performanceKeepsCloseCallUntilCapacityGapIsMaterial() {

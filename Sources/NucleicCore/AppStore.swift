@@ -13588,6 +13588,7 @@ extension AppStore: SyncHostBridge {
         }
         return WireSubscriptionUsage(
             fiveHour: window(usage.fiveHour), sevenDay: window(usage.sevenDay),
+            sevenDayFable: window(usage.sevenDayFable),
             sevenDayOpus: window(usage.sevenDayOpus), sevenDaySonnet: window(usage.sevenDaySonnet))
     }
 

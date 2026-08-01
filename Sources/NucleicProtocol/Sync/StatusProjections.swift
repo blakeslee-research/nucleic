@@ -33,22 +33,26 @@ public struct WireUsageWindow: Sendable, Codable, Equatable {
 public struct WireSubscriptionUsage: Sendable, Codable, Equatable {
     public let fiveHour: WireUsageWindow?
     public let sevenDay: WireUsageWindow?
+    public let sevenDayFable: WireUsageWindow?
     public let sevenDayOpus: WireUsageWindow?
     public let sevenDaySonnet: WireUsageWindow?
 
     public init(
         fiveHour: WireUsageWindow?, sevenDay: WireUsageWindow?,
+        sevenDayFable: WireUsageWindow? = nil,
         sevenDayOpus: WireUsageWindow? = nil, sevenDaySonnet: WireUsageWindow? = nil
     ) {
         self.fiveHour = fiveHour
         self.sevenDay = sevenDay
+        self.sevenDayFable = sevenDayFable
         self.sevenDayOpus = sevenDayOpus
         self.sevenDaySonnet = sevenDaySonnet
     }
 
     /// The most-constrained window's utilization — the single headline number.
     public var peakUtilization: Double? {
-        [fiveHour, sevenDay, sevenDayOpus, sevenDaySonnet].compactMap { $0?.utilization }.max()
+        [fiveHour, sevenDay, sevenDayFable, sevenDayOpus, sevenDaySonnet]
+            .compactMap { $0?.utilization }.max()
     }
 }
 

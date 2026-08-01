@@ -788,6 +788,7 @@ import Testing
             usage: WireSubscriptionUsage(
                 fiveHour: WireUsageWindow(utilization: 42.5, resetsAt: Date(timeIntervalSince1970: 2)),
                 sevenDay: WireUsageWindow(utilization: 78, resetsAt: nil),
+                sevenDayFable: WireUsageWindow(utilization: 91, resetsAt: nil),
                 sevenDayOpus: nil,
                 sevenDaySonnet: WireUsageWindow(utilization: 12, resetsAt: nil)),
             statusFeeds: [WireStatusFeed(
@@ -801,7 +802,8 @@ import Testing
         guard case .dashboard(let decoded) = back else { Issue.record("not a dashboard"); return }
         #expect(decoded.todos.first?.triage == "critical")
         #expect(decoded.usage?.fiveHour?.utilization == 42.5)
-        #expect(decoded.usage?.peakUtilization == 78)
+        #expect(decoded.usage?.sevenDayFable?.utilization == 91)
+        #expect(decoded.usage?.peakUtilization == 91)
         #expect(decoded.statusFeeds.first?.hasActiveIncident == true)
     }
 

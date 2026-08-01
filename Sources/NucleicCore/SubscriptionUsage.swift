@@ -43,6 +43,8 @@ public struct SubscriptionUsage: Sendable, Equatable {
     public let fiveHour: UsageWindow?
     /// The rolling 7-day ("weekly") limit, across all models.
     public let sevenDay: UsageWindow?
+    /// The weekly Fable sub-limit (nil when the plan has no included Fable cap).
+    public let sevenDayFable: UsageWindow?
     /// The weekly Opus sub-limit (nil when the plan has no separate Opus cap).
     public let sevenDayOpus: UsageWindow?
     /// The weekly Sonnet sub-limit.
@@ -50,10 +52,12 @@ public struct SubscriptionUsage: Sendable, Equatable {
 
     public init(
         fiveHour: UsageWindow?, sevenDay: UsageWindow?,
+        sevenDayFable: UsageWindow? = nil,
         sevenDayOpus: UsageWindow?, sevenDaySonnet: UsageWindow?
     ) {
         self.fiveHour = fiveHour
         self.sevenDay = sevenDay
+        self.sevenDayFable = sevenDayFable
         self.sevenDayOpus = sevenDayOpus
         self.sevenDaySonnet = sevenDaySonnet
     }
@@ -61,7 +65,7 @@ public struct SubscriptionUsage: Sendable, Equatable {
     /// The most-constrained window's utilization — what a single headline indicator
     /// should track, since hitting *any* window throttles you.
     public var peakUtilization: Double? {
-        [fiveHour, sevenDay, sevenDayOpus, sevenDaySonnet]
+        [fiveHour, sevenDay, sevenDayFable, sevenDayOpus, sevenDaySonnet]
             .compactMap { $0?.utilization }.max()
     }
 }
@@ -121,17 +125,71 @@ public enum SubscriptionUsageFetcher {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw SubscriptionUsageError.badResponse
         }
-        func window(_ key: String) -> UsageWindow? {
-            guard let obj = json[key] as? [String: Any],
-                  let util = obj["utilization"] as? Double else { return nil }
+        func window(_ obj: [String: Any]?, utilizationKeys: [String] = ["utilization"]) -> UsageWindow? {
+            guard let obj,
+                  let util = utilizationKeys.lazy
+                    .compactMap({ (obj[$0] as? NSNumber)?.doubleValue }).first else { return nil }
             let resets = (obj["resets_at"] as? String).flatMap(parseDate)
             return UsageWindow(utilization: util, resetsAt: resets)
         }
+
+        // Anthropic's richer response shape (introduced in July 2026) carries the
+        // authoritative buckets in a generic `limits` array. In particular, Fable has no
+        // `seven_day_fable` field: it arrives as a `weekly_scoped` entry whose model id may
+        // be null and whose display name is "Fable". Prefer these entries over the legacy
+        // flat fields, which are null or can lag on migrated accounts.
+        struct LimitCandidate {
+            let window: UsageWindow
+            let isActive: Bool
+        }
+        var session: LimitCandidate?
+        var weekly: LimitCandidate?
+        var scoped: [String: LimitCandidate] = [:]
+        func prefer(_ candidate: LimitCandidate, over current: LimitCandidate?) -> Bool {
+            guard let current else { return true }
+            if candidate.isActive != current.isActive { return candidate.isActive }
+            return candidate.window.utilization > current.window.utilization
+        }
+        if let limits = json["limits"] as? [[String: Any]] {
+            for limit in limits {
+                guard let parsed = window(limit, utilizationKeys: ["percent", "utilization"]),
+                      let kind = limit["kind"] as? String else { continue }
+                let candidate = LimitCandidate(
+                    window: parsed, isActive: limit["is_active"] as? Bool ?? false)
+                switch kind {
+                case "session":
+                    if prefer(candidate, over: session) { session = candidate }
+                case "weekly_all":
+                    if prefer(candidate, over: weekly) { weekly = candidate }
+                case "weekly_scoped":
+                    guard let scope = limit["scope"] as? [String: Any],
+                          let model = scope["model"] as? [String: Any] else { continue }
+                    // `id` is currently null for Fable, so display_name is the primary key.
+                    let label = (model["display_name"] as? String)
+                        ?? (model["id"] as? String)
+                    guard let label = label?.lowercased() else { continue }
+                    // Collapse versioned labels ("Fable 5", "Claude Fable 5") into one
+                    // family so duplicate migration-era entries can be ranked together.
+                    let family = ["fable", "opus", "sonnet"].first(where: label.contains)
+                        ?? label
+                    if prefer(candidate, over: scoped[family]) { scoped[family] = candidate }
+                default:
+                    continue
+                }
+            }
+        }
+        func scopedWindow(containing family: String) -> UsageWindow? {
+            scoped.first { $0.key.contains(family) }?.value.window
+        }
+        func flatWindow(_ key: String) -> UsageWindow? {
+            window(json[key] as? [String: Any])
+        }
         return SubscriptionUsage(
-            fiveHour: window("five_hour"),
-            sevenDay: window("seven_day"),
-            sevenDayOpus: window("seven_day_opus"),
-            sevenDaySonnet: window("seven_day_sonnet"))
+            fiveHour: session?.window ?? flatWindow("five_hour"),
+            sevenDay: weekly?.window ?? flatWindow("seven_day"),
+            sevenDayFable: scopedWindow(containing: "fable") ?? flatWindow("seven_day_fable"),
+            sevenDayOpus: scopedWindow(containing: "opus") ?? flatWindow("seven_day_opus"),
+            sevenDaySonnet: scopedWindow(containing: "sonnet") ?? flatWindow("seven_day_sonnet"))
     }
 
     /// The endpoint stamps microsecond fractional seconds (`…851919+00:00`); try the

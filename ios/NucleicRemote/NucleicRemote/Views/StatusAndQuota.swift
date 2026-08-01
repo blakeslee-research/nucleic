@@ -64,6 +64,7 @@ struct QuotaCard: View {
                     }
                     windowRow("5-hour limit", icon: QuotaFormat.fiveHourIcon, usage.fiveHour, now: context.date)
                     windowRow("Weekly limit", icon: QuotaFormat.weeklyIcon, usage.sevenDay, now: context.date)
+                    windowRow("Weekly · Fable", icon: "sparkles", usage.sevenDayFable, now: context.date)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
