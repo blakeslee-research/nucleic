@@ -1395,53 +1395,68 @@ struct SessionDetailView: View {
             let progressivelyHydrates = transcriptLoaded
                 && TranscriptRenderSegmenter.shouldVirtualize(
                     rowCount: projectionCache.value.items.count)
-            Group {
-                if transcriptLoaded {
-                    // The hidden twin only needs to reserve space while the card floats
-                    // over the column; a margin-docked card overlaps no content.
-                    scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin,
-                                         containerWidth: geo.size.width)
-                        .id(store.openSessionID)
-                } else {
-                    // Brief placeholder while the (fast, local) reload fills the transcript.
-                    Color.clear
-                }
-            }
-            .overlay(alignment: .top) {
-                if showSummaryCard {
-                    if cardInMargin {
-                        // Docked just past the column's trailing edge, in the margin: left
-                        // edge pinned a gap beyond the column so it sits next to the prose
-                        // and grows rightward into the empty margin (the breakpoint
-                        // guarantees the margin can hold it).
-                        summaryCardView()
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, (geo.size.width + contentMaxWidth) / 2 + summaryCardColumnGap)
-                            .padding(.top, 14)
+            let transcriptVisible = transcriptRevealed || progressivelyHydrates
+            ZStack {
+                Group {
+                    if transcriptLoaded {
+                        // The hidden twin only needs to reserve space while the card floats
+                        // over the column; a margin-docked card overlaps no content.
+                        scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin,
+                                             containerWidth: geo.size.width)
+                            .id(store.openSessionID)
                     } else {
-                        // Floats in the top-right corner over the transcript, aligned to
-                        // the column's trailing edge; the hidden twin reserves its space.
-                        summaryCardView()
-                            .frame(maxWidth: contentMaxWidth, alignment: .trailing)
-                            .padding(.horizontal, transcriptInset)
-                            .padding(.top, 14)
-                            .frame(maxWidth: .infinity)
+                        Color.clear
                     }
                 }
-            }
-            // Short eager histories still settle their complete, exact-height stack off-screen.
-            // Long histories already have a bottom anchor plus height-reserving native rows, so
-            // hiding that list behind the same settle gate only creates a conspicuous blank pause.
-            // Show its pre-mounted tail immediately; individual chunks own their opacity fades.
-            .opacity(transcriptRevealed || progressivelyHydrates ? 1 : 0)
-            // Until the chat is revealed, suppress *every* implicit animation inside the
-            // transcript — the tool-summary cross-fades (TranscriptRow) and the scroll-anchor
-            // re-pin that fire as the layout settles on open. Animating any of those rasterizes
-            // the affected text into an offscreen layer, where macOS drops font-smoothing — the
-            // thin, fuzzy, shimmering look — until the animation lands. With them forced off, the
-            // settle is instant and the text is drawn straight to the window, so it stays crisp.
-            .transaction { txn in
-                if !transcriptRevealed, !progressivelyHydrates { txn.animation = nil }
+                .overlay(alignment: .top) {
+                    if showSummaryCard {
+                        if cardInMargin {
+                            // Docked just past the column's trailing edge, in the margin: left
+                            // edge pinned a gap beyond the column so it sits next to the prose
+                            // and grows rightward into the empty margin (the breakpoint
+                            // guarantees the margin can hold it).
+                            summaryCardView()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.leading, (geo.size.width + contentMaxWidth) / 2 + summaryCardColumnGap)
+                                .padding(.top, 14)
+                        } else {
+                            // Floats in the top-right corner over the transcript, aligned to
+                            // the column's trailing edge; the hidden twin reserves its space.
+                            summaryCardView()
+                                .frame(maxWidth: contentMaxWidth, alignment: .trailing)
+                                .padding(.horizontal, transcriptInset)
+                                .padding(.top, 14)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+                // Short eager histories still settle their complete, exact-height stack
+                // off-screen. Long histories expose their pre-mounted tail immediately.
+                .opacity(transcriptVisible ? 1 : 0)
+                .transaction { txn in
+                    if !transcriptRevealed, !progressivelyHydrates { txn.animation = nil }
+                }
+
+                // Always have something alive at the bottom of the transcript surface, including
+                // while canonical history and the first Markdown batch are still loading. It
+                // disappears over the already-positioned real text, so the scroll container never
+                // participates in this animation.
+                TranscriptLoadingGlyphs(
+                    seed: TranscriptLoadingGlyphs.seed(
+                        for: store.openSessionID?.rawValue),
+                    lineCount: TranscriptRenderSegmenter.rowsPerSegment * 2)
+                    .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                    .padding(.horizontal, transcriptInset)
+                    .padding(.bottom, transcriptBottomPadding)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .opacity(transcriptVisible ? 0 : 1)
+                    // Snap in on selection so there is no new blank interval; only its departure
+                    // fades, after the actual transcript is already present underneath it.
+                    .animation(
+                        reduceMotion || !transcriptVisible
+                            ? nil
+                            : .easeOut(duration: 0.22),
+                        value: transcriptVisible)
             }
             // End the first-paint interval only after both independent gates have crossed. This
             // records through the first visible, bottom-pinned text rather than merely through the
@@ -1746,6 +1761,7 @@ struct SessionDetailView: View {
                     top: isFirst && !reserveCardSpace ? 14 : 3
                 ) {
                     TranscriptRenderSegmentSlot(
+                        seed: segment.id,
                         length: segment.length,
                         reservedHeight: reservedHeight,
                         mounted: mountedTranscriptSegmentIDs.contains(segment.id),
@@ -2627,19 +2643,100 @@ struct SessionDetailView: View {
     }
 }
 
+/// A deliberately cheap, deterministic stand-in for prose that has not mounted yet.
+///
+/// The characters look random but are derived from the session/segment identity, so unrelated
+/// SwiftUI updates cannot make the placeholder flicker. A small fixed number of one-line `Text`
+/// views is substantially cheaper than constructing the Markdown/tool hierarchy it represents.
+private struct TranscriptLoadingGlyphs: View {
+    let seed: Int
+    let lineCount: Int
+
+    static func seed(for value: String?) -> Int {
+        // FNV-1a gives a stable seed across launches; Swift's `hashValue` is intentionally
+        // randomized per process and would change the placeholder on every reopen.
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in (value ?? "transcript").utf8 {
+            hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
+        }
+        return Int(truncatingIfNeeded: hash)
+    }
+
+    private static func makeLines(seed: Int, count: Int) -> [String] {
+        let glyphs = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+        var state = UInt64(bitPattern: Int64(truncatingIfNeeded: seed))
+            ^ 0x9E37_79B9_7F4A_7C15
+        if state == 0 { state = 0xA076_1D64_78BD_642F }
+
+        func next() -> UInt64 {
+            state ^= state >> 12
+            state ^= state << 25
+            state ^= state >> 27
+            return state &* 2_685_821_657_736_338_717
+        }
+
+        return (0..<max(1, count)).map { lineIndex in
+            // Varied line lengths read like prose once blurred. The last line is usually shorter,
+            // which keeps the silhouette from looking like a stack of uniform progress bars.
+            var length = 22 + Int(next() % 39)
+            if lineIndex == max(1, count) - 1 { length = max(14, length / 2) }
+            var characters: [Character] = []
+            characters.reserveCapacity(length)
+            for column in 0..<length {
+                if column > 4, column < length - 3, next() % 13 == 0 {
+                    characters.append(" ")
+                } else {
+                    characters.append(glyphs[Int(next() % UInt64(glyphs.count))])
+                }
+            }
+            return String(characters)
+        }
+    }
+
+    var body: some View {
+        let lines = Self.makeLines(seed: seed, count: lineCount)
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(lines.indices, id: \.self) { index in
+                Text(lines[index])
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .font(.system(size: 13, weight: .medium, design: .monospaced))
+        .foregroundStyle(LinearGradient(
+            colors: [
+                Color.accentColor.opacity(0.72),
+                AppTheme.orchestra.opacity(0.42),
+                Color.accentColor.opacity(0.58),
+            ],
+            startPoint: .leading,
+            endPoint: .trailing))
+        .blur(radius: 2.8)
+        .shadow(color: Color.accentColor.opacity(0.34), radius: 7)
+        .shadow(color: AppTheme.orchestra.opacity(0.16), radius: 12)
+        .opacity(0.72)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+        .textSelection(.disabled)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+}
+
 /// A stable, height-reserving native-list slot whose expensive body can mount later.
 ///
 /// The slot itself exists from the list's first layout, so mounting does not insert a new row. Its
-/// transparent body is measured first, then opacity alone fades it in. The reservation applies
-/// only while content is absent: retaining it as a mounted minimum and then correcting that value
-/// created a second layout pass, while a Y-offset animation made otherwise-stable text appear to
-/// bounce. This local opacity animation never animates the parent `List` or its bottom anchor.
+/// transparent body is measured first, then fades and sharpens through the placeholder. The
+/// reservation applies only while content is absent: retaining it as a mounted minimum and then
+/// correcting that value created a second layout pass. This local blur/opacity animation never
+/// animates the parent `List`, row position, or bottom anchor.
 private struct TranscriptRenderSegmentSlot<Content: View>: View {
     private struct RevealToken: Hashable {
         let mounted: Bool
         let reveal: Bool
     }
 
+    let seed: Int
     let length: Int
     let reservedHeight: CGFloat
     let mounted: Bool
@@ -2652,6 +2749,7 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
     @State private var visible = false
 
     init(
+        seed: Int,
         length: Int,
         reservedHeight: CGFloat,
         mounted: Bool,
@@ -2661,6 +2759,7 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
         onPriorityMount: @escaping () -> Void,
         @ViewBuilder content: () -> Content
     ) {
+        self.seed = seed
         self.length = length
         self.reservedHeight = reservedHeight
         self.mounted = mounted
@@ -2681,15 +2780,30 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
                         onMeasured(height)
                     }
                     .opacity(visible ? 1 : 0)
+                    // The real glyphs begin softly defocused behind the placeholder, then sharpen
+                    // as that deterministic noise layer blooms away. Blur and opacity are the only
+                    // animated properties; neither can perturb native-list row geometry.
+                    .blur(radius: visible ? 0 : 5.5)
+                    .overlay(alignment: .topLeading) {
+                        TranscriptLoadingGlyphs(
+                            seed: seed, lineCount: max(1, min(12, length * 2)))
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: max(reservedHeight, CGFloat(length)),
+                                alignment: .topLeading)
+                            .opacity(visible ? 0 : 1)
+                            .blur(radius: visible ? 7 : 0)
+                            .allowsHitTesting(false)
+                    }
                     .animation(
-                        reduceMotion ? nil : .easeOut(duration: 0.18), value: visible)
+                        reduceMotion ? nil : .easeOut(duration: 0.24), value: visible)
             } else {
                 // `length` is available synchronously even on a cold cache. `reservedHeight`
                 // already incorporates it; retaining the dependency here documents that this is
                 // a logical chunk slot, not an arbitrary loading spinner/skeleton.
-                Color.clear
+                TranscriptLoadingGlyphs(
+                    seed: seed, lineCount: max(1, min(12, length * 2)))
                     .frame(height: max(reservedHeight, CGFloat(length)))
-                    .accessibilityHidden(true)
             }
         }
         .onAppear(perform: onPriorityMount)
