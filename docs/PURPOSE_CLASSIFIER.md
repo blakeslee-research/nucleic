@@ -221,6 +221,11 @@ pipeline ablation rung rather than a shipping artifact.
      labels in the synthesis pass). *Advisory only* in v1: surfaced in the chip tooltip
      ("reads like a Deep-level task") and recorded in the routing note. The slider remains
      the user's budget dial; auto-level is a separate future decision, not smuggled in.
+- **Future document/plan parsing:** the more complex classifier should resolve referenced
+  plans or documents and classify the instruction together with their contents. For example,
+  given `Read (document) and begin work`, it should parse `(document)` and combine what the
+  document describes with `begin work` to determine whether the task is backend, frontend,
+  or another purpose; the generic action phrase alone does not contain enough signal.
 - **Artifact budget:** ≤ 850 MB fp16 / ≤ 450 MB int8 (the QNN/NPU builds take the int8-QDQ
   variant; Core ML takes fp16 for the ANE). Far too big to bundle: shipped as an on-demand
   downloadable asset (Settings › Intelligence "Download the deep classifier", plus a
