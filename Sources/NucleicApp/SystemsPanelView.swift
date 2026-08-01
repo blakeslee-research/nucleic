@@ -44,15 +44,24 @@ struct SidebarSystemsPanel: View {
 
     // MARK: - Header
 
+    /// Every live Covalence member except this Mac. Session-owning peers (Macs/runners) are
+    /// normally represented by the outbound dialer's `meshPeers`, while phones and iPads connect
+    /// only inbound and therefore live in `inboundConnectedDeviceIDs`. A Mac can appear in both,
+    /// so form a set union before counting.
+    private var connectedPeerCount: Int {
+        store.inboundConnectedDeviceIDs
+            .union(store.meshPeers.filter(\.connected).map(\.deviceID))
+            .count
+    }
+
     private var summary: String {
         guard let control, carbon != nil else { return "Loading systems…" }
         let vmCount = control.vms.count
         let containerCount = control.container.entries.count
-        let peerCount = store.meshPeers.filter(\.connected).count
         return [
             "\(vmCount) VM\(vmCount == 1 ? "" : "s")",
             "\(containerCount) container\(containerCount == 1 ? "" : "s")",
-            "\(peerCount) peer\(peerCount == 1 ? "" : "s")",
+            "\(connectedPeerCount) peer\(connectedPeerCount == 1 ? "" : "s")",
         ].joined(separator: " · ")
     }
 
@@ -131,7 +140,7 @@ struct SidebarSystemsPanel: View {
     }
 
     private var covalenceRow: some View {
-        let connected = store.meshPeers.filter(\.connected).count
+        let connected = connectedPeerCount
         let transports = store.syncActiveTransports.map(\.label).sorted()
         let status: (text: String, detail: String, tint: Color) = {
             if store.syncRunning, !transports.isEmpty {
