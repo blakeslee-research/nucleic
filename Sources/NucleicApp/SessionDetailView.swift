@@ -1182,6 +1182,7 @@ struct SessionDetailView: View {
             segmentEstimates: result.segmentEstimates,
             lockLines: result.lockLines,
             metadata: result.metadata,
+            benchmarkStatistics: result.benchmarkStatistics,
             revision: TranscriptRenderRevision(
                 session: token.session,
                 transcriptVersion: token.version,
@@ -1216,6 +1217,7 @@ struct SessionDetailView: View {
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         var lockLines: [String: [NoteLock]]
         var metadata: TranscriptProjectionMetadata
+        var benchmarkStatistics: TranscriptRenderBenchmarkStatistics?
         /// Changes only when the projection actually rendered by this view changes.
         var revision: TranscriptRenderRevision
     }
@@ -1228,6 +1230,7 @@ struct SessionDetailView: View {
         var token: ProjectionToken?
         var value = TranscriptViewProjection(
             items: [], segments: [], segmentEstimates: [:], lockLines: [:], metadata: .empty,
+            benchmarkStatistics: nil,
             revision: TranscriptRenderRevision(
                 session: nil, transcriptVersion: 0, renderedItems: []))
         /// Single-owner mutable projection state lives on its own actor. Replacing the worker on a
@@ -1271,13 +1274,20 @@ struct SessionDetailView: View {
             signposter.endInterval("TranscriptFirstPaint", interval)
             let rows = value.items.count
             let virtualized = TranscriptRenderSegmenter.shouldVirtualize(rowCount: rows)
-            logger.info("first_paint rows=\(rows) virtualized=\(virtualized)")
+            let benchmark = TranscriptRenderBenchmarkConfiguration.current
+            if benchmark.isEnabled, let stats = value.benchmarkStatistics {
+                logger.info(
+                    "benchmark_first_paint variant=\(benchmark.variant.rawValue, privacy: .public) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(rows) virtualized=\(virtualized) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) card_kinds=\(stats.cardKindSummary, privacy: .public)")
+            } else {
+                logger.info("first_paint rows=\(rows) virtualized=\(virtualized)")
+            }
         }
 
         func resetProjection() {
             token = nil
             value = TranscriptViewProjection(
                 items: [], segments: [], segmentEstimates: [:], lockLines: [:], metadata: .empty,
+                benchmarkStatistics: nil,
                 revision: TranscriptRenderRevision(
                     session: nil, transcriptVersion: 0, renderedItems: []))
             worker = TranscriptProjectionWorker()
@@ -2826,6 +2836,7 @@ actor TranscriptProjectionWorker {
         let segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         let lockLines: [String: [NoteLock]]
         let metadata: TranscriptProjectionMetadata
+        let benchmarkStatistics: TranscriptRenderBenchmarkStatistics?
     }
 
     private let projector = IncrementalTranscriptProjection()
@@ -2856,6 +2867,13 @@ actor TranscriptProjectionWorker {
         if !showLock { result.items = result.items.filter { !$0.isLockEvent } }
         result.items = TranscriptRow.hidingResolvedAuthArtifacts(result.items)
         guard !Task.isCancelled else { return nil }
+        // All variants consume this exact projection. Only the text baseline derives a smaller
+        // presentation list; production/skeleton/generic retain identical row identities.
+        let projectedItems = result.items
+        let benchmark = TranscriptRenderBenchmarkConfiguration.current
+        if benchmark.variant == .textOnly {
+            result.items = projectedItems.filter(TranscriptRow.isTextOnlyBenchmarkItem)
+        }
         let segments = segmenter.update(rowCount: result.items.count)
         var liveEstimateIdentities = Set<TranscriptRenderSegmentIdentity>()
         let tailID = segments.last?.id
@@ -2894,12 +2912,25 @@ actor TranscriptProjectionWorker {
             logger.debug(
                 "projection events=\(events.count) rows=\(result.items.count) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         }
+        let shapeStarted = ContinuousClock.now
+        let benchmarkStatistics = benchmark.isEnabled
+            ? TranscriptRenderBenchmarkStatistics.measure(projectedItems)
+            : nil
+        guard !Task.isCancelled else { return nil }
+        if let stats = benchmarkStatistics {
+            let shapeParts = (ContinuousClock.now - shapeStarted).components
+            let shapeMilliseconds = Double(shapeParts.seconds) * 1_000
+                + Double(shapeParts.attoseconds) / 1_000_000_000_000_000
+            logger.info(
+                "benchmark_shape variant=\(benchmark.variant.rawValue, privacy: .public) events=\(events.count) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(result.items.count) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) shape_elapsed_ms=\(shapeMilliseconds, format: .fixed(precision: 1)) card_kinds=\(stats.cardKindSummary, privacy: .public)")
+        }
         return Output(
             items: result.items,
             segments: segments,
             segmentEstimates: segmentEstimates,
             lockLines: result.lockLines,
-            metadata: metadata)
+            metadata: metadata,
+            benchmarkStatistics: benchmarkStatistics)
     }
 
     /// Header/summary facts formerly rediscovered by several whole-event-array scans on every
@@ -3051,6 +3082,7 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
 /// contract.
 private struct TranscriptRenderSegmentView: View, Equatable {
     let items: ArraySlice<TranscriptItem>
+    var benchmarkVariant = TranscriptRenderBenchmarkConfiguration.current.variant
     var onRevert: ((UInt64) -> Void)?
     var onLogin: (() -> Void)?
     var onOpenVMMonitor: (() -> Void)?
@@ -3063,6 +3095,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     ) -> Bool {
         MainActor.assumeIsolated {
             lhs.items.elementsEqual(rhs.items)
+                && lhs.benchmarkVariant == rhs.benchmarkVariant
                 && (lhs.onRevert == nil) == (rhs.onRevert == nil)
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
@@ -3075,18 +3108,23 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(items) { item in
-                TranscriptRow(
-                    item: item,
-                    onRevert: onRevert,
-                    onLogin: onLogin,
-                    onOpenVMMonitor: onOpenVMMonitor,
-                    onSkip: onSkip,
-                    onResolveStall: onResolveStall,
-                    onOpenSubagents: onOpenSubagents)
-                    .equatable()
-                    .id(item.id)
+                transcriptRow(item)
             }
         }
+    }
+
+    private func transcriptRow(_ item: TranscriptItem) -> some View {
+        TranscriptRow(
+            item: item,
+            benchmarkVariant: benchmarkVariant,
+            onRevert: onRevert,
+            onLogin: onLogin,
+            onOpenVMMonitor: onOpenVMMonitor,
+            onSkip: onSkip,
+            onResolveStall: onResolveStall,
+            onOpenSubagents: onOpenSubagents)
+            .equatable()
+            .id(item.id)
     }
 }
 

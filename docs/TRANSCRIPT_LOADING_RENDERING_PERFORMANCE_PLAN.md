@@ -4,9 +4,10 @@
 [MAIN_THREAD_PERFORMANCE_PLAN.md](MAIN_THREAD_PERFORMANCE_PLAN.md) and
 [TRANSCRIPT_INCREMENTAL_PROJECTION.md](TRANSCRIPT_INCREMENTAL_PROJECTION.md).*
 
-**Status: proposed.** Existing incremental projection, Markdown caching, tail-first preview, and
-native-list virtualization remain valuable foundations. This plan addresses the remaining cost of
-decoding large non-text payloads and constructing complex transcript cards.
+**Status: in progress (P0 measurement seam started).** Existing incremental projection, Markdown
+caching, tail-first preview, and native-list virtualization remain valuable foundations. This plan
+addresses the remaining cost of decoding large non-text payloads and constructing complex transcript
+cards.
 
 ## TL;DR
 
@@ -125,6 +126,18 @@ The important attribution is stable even though absolute timings vary by machine
 ## 4. Plan
 
 ### P0 — Establish an attributable benchmark
+
+Implementation status (2026-08-01): the actual transcript row hierarchy now has an explicit A/B
+selector for `production`, `skeletons`, `generic`, and `text-only`. Set
+`NUCLEIC_TRANSCRIPT_RENDER_VARIANT` or pass `--transcript-render-variant` to enable it. All variants
+consume the same decoded events and projection. Production, skeleton, and generic variants also share
+row identities and segmentation; text-only derives its smaller presentation list after projection.
+Benchmark launches log deterministic projected-shape attribution at projection and first paint:
+top-level rows, recursive child count/depth, tool calls, maximum group size, always-visible Markdown
+bytes, and card-kind counts. Ordinary launches remain on production rendering and skip the recursive
+statistics pass. Still required in P0: decode/line-byte phase metrics, local-readiness/state-swap/
+geometry attribution, frame-stall capture, deterministic fixture generation, and the repeatable
+before/after report runner.
 
 Add a deterministic transcript-render benchmark mode with four variants over the *same decoded and
 projected input*:
@@ -352,4 +365,3 @@ ship independently.
   evade virtualization.
 - **Largest delta-heavy win:** P5, because completed streaming fragments no longer have to be decoded
   and folded for ordinary display.
-

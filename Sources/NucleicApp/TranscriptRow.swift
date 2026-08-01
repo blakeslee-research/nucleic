@@ -112,6 +112,28 @@ private struct LockLineRow: View {
     }
 }
 
+/// Constant-height substitute used by the transcript renderer A/B. It deliberately reads no tool
+/// input, result, or child collection; the enclosing `ForEach` retains the production row identity.
+private struct TranscriptBenchmarkCardSkeleton: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 3)
+                .fill(Color.secondary.opacity(0.16))
+                .frame(width: 15, height: 15)
+            RoundedRectangle(cornerRadius: 3)
+                .fill(Color.secondary.opacity(0.13))
+                .frame(width: 180, height: 11)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 52)
+        .background(Color.secondary.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+}
+
 /// The tail line under a capped output body (see `TranscriptRow.cappedOutput`): says how
 /// much of a huge result was elided from *rendering*, so the cut is honest rather than a
 /// silent truncation. The full text remains on the transcript item (and in the session log).
@@ -136,6 +158,8 @@ struct TranscriptRow: View, Equatable {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     let item: TranscriptItem
+    /// Fixed for the life of a benchmark process. Production launches resolve to `.production`.
+    var benchmarkVariant = TranscriptRenderBenchmarkConfiguration.current.variant
     /// Invoked with a user message's canonical `seq` when its "revert to here" arrow is
     /// tapped. `nil` hides the arrow (e.g. while a turn is running). Only user bubbles use it.
     var onRevert: ((UInt64) -> Void)? = nil
@@ -170,6 +194,7 @@ struct TranscriptRow: View, Equatable {
         // SwiftUI runs `.equatable()` view diffing on the main actor, so this holds.
         MainActor.assumeIsolated {
             lhs.item == rhs.item
+                && lhs.benchmarkVariant == rhs.benchmarkVariant
                 && (lhs.onRevert == nil) == (rhs.onRevert == nil)
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
@@ -180,6 +205,26 @@ struct TranscriptRow: View, Equatable {
     }
 
     var body: some View {
+        switch benchmarkVariant {
+        case .production:
+            productionBody
+        case .cardSkeletons:
+            if isToolCard {
+                TranscriptBenchmarkCardSkeleton().modifier(NonResponsePadding())
+            } else {
+                productionBody
+            }
+        case .genericCards:
+            genericCardsBody
+        case .textOnly:
+            // `TranscriptProjectionWorker` filters non-text items after the shared projection but
+            // before segmentation, so they leave neither empty native rows nor `VStack` spacing.
+            productionBody
+        }
+    }
+
+    @ViewBuilder
+    private var productionBody: some View {
         switch item {
         case .assistant(_, let text, _):
             // Actual agent prose renders tight, with no extra padding — it's the
@@ -224,6 +269,56 @@ struct TranscriptRow: View, Equatable {
                 .modifier(NonResponsePadding())
         case .event(let event):
             rawEventBody(event).modifier(NonResponsePadding())
+        }
+    }
+
+    @ViewBuilder
+    private var genericCardsBody: some View {
+        switch item {
+        case .tool(_, let call, let result, let finished, _):
+            ToolCallRow(
+                call: call, result: result, finished: finished,
+                worktreeRoot: store.openSession?.worktreePath)
+                .modifier(NonResponsePadding())
+        case .toolGroup(_, let signature, let calls):
+            ToolGroupRow(
+                signature: signature,
+                calls: calls.map {
+                    (call: $0.call, result: $0.result, finished: $0.finished)
+                })
+                .modifier(NonResponsePadding())
+        default:
+            productionBody
+        }
+    }
+
+    private var isToolCard: Bool {
+        switch item {
+        case .tool, .toolGroup:
+            return true
+        case .event(let event):
+            if case .fileChange = event.kind { return true }
+            return false
+        case .assistant, .thinking, .thinkingTokens:
+            return false
+        }
+    }
+
+    nonisolated static func isTextOnlyBenchmarkItem(_ item: TranscriptItem) -> Bool {
+        switch item {
+        case .assistant:
+            return true
+        case .event(let event):
+            switch event.kind {
+            case .userText:
+                return true
+            case .assistantText(let chunk):
+                return !chunk.isPartial
+            default:
+                return false
+            }
+        case .thinking, .tool, .toolGroup, .thinkingTokens:
+            return false
         }
     }
 
@@ -274,7 +369,7 @@ struct TranscriptRow: View, Equatable {
     /// subagent / orchestration cards instead of a generic tool row. A `nucleic_subagent` worker
     /// runs as its own observed session (surfaced in the Subagents panel), so unlike a `Task` it
     /// carries no nested `children` here — its card shows the final output it returned instead.
-    static func isSubagentCall(_ call: ToolCall) -> Bool {
+    nonisolated static func isSubagentCall(_ call: ToolCall) -> Bool {
         call.name == "Task" || call.name == "Agent"
             || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
     }
