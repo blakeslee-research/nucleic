@@ -2263,8 +2263,18 @@ public final class AppStore: ConflictArbiter {
     nonisolated private static func prepareSession(
         _ item: SessionPreparationPool.Item, calendar: Calendar
     ) -> PreparedSession {
-        let events = (try? TranscriptReader(
-            url: URL(fileURLWithPath: item.path)).read().events) ?? []
+        let transcriptURL = URL(fileURLWithPath: item.path)
+        let events = (try? TranscriptReader(url: transcriptURL).read().events) ?? []
+        // A missing/stale sidecar must never block controller recovery. Once the canonical decode
+        // has paid that unavoidable fallback cost, use the already-decoded array to rebuild the
+        // derived render index on this utility/background preparation lane. Future opens can then
+        // paint from bounded records without repeating the recursive payload decode.
+        let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+        do {
+            _ = try indexReader.validate(expectedLastSequence: events.last?.seq ?? 0)
+        } catch {
+            try? TranscriptRenderIndex.rebuild(transcriptURL: transcriptURL, events: events)
+        }
         let contribution = activityContribution(events: events, calendar: calendar)
         return PreparedSession(
             id: item.id, events: events, lastReply: lastReply(in: events),
@@ -9101,13 +9111,69 @@ public final class AppStore: ConflictArbiter {
         if turnEnded { regenerateSummary() }
     }
 
-    /// While startup is still reconstructing this controller, page canonical events backward from
-    /// the transcript tail. Each page is decoded on a user-initiated worker and committed in one
-    /// small main-actor turn, so the newest conversation becomes useful without an all-file gate.
-    /// The ordinary preparation remains authoritative and replaces this preview when complete.
+    /// While startup is still reconstructing this controller, page lightweight render-index
+    /// records backward from the transcript tail (or canonical events when no valid index exists).
+    /// Each page is prepared on a user-initiated worker and committed in one small main-actor turn,
+    /// so the newest conversation becomes useful without an all-file gate. The ordinary
+    /// preparation remains authoritative and replaces this preview when complete.
     private func streamStartupTranscriptPreview(_ session: Session) async {
         let sessionID = session.id
-        let reader = TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath))
+        let transcriptURL = URL(fileURLWithPath: session.transcriptPath)
+        let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+        let validation = try? await Task.detached(priority: .userInitiated) {
+            try indexReader.validate(expectedLastSequence: session.lastSeq)
+        }.value
+
+        if let validation {
+            var indexOffset: Int?
+            var indexedPageCount = 0
+            var indexedReadFailed = false
+            repeat {
+                guard !Task.isCancelled, openSessionID == sessionID,
+                      openTranscriptReadySessionID != sessionID,
+                      controllers[sessionID] == nil
+                else { return }
+                let cursor = indexOffset
+                do {
+                    let page = try await Task.detached(priority: .userInitiated) {
+                        let records = try indexReader.readReverseBatch(
+                            beforeByteOffset: cursor, maximumRecords: 48,
+                            maximumEncodedBytes: 128 * 1024)
+                        let events = try indexReader.previewEvents(
+                            for: records.records, validation: validation)
+                        return (events, records.nextByteOffset)
+                    }.value
+                    guard !Task.isCancelled, openSessionID == sessionID,
+                          openTranscriptReadySessionID != sessionID,
+                          controllers[sessionID] == nil
+                    else { return }
+                    if !page.0.isEmpty {
+                        openTranscript.insert(contentsOf: page.0, at: 0)
+                        openTranscriptVersion &+= 1
+                        openSession = session
+                        openTranscriptPreviewSessionID = sessionID
+                    }
+                    indexOffset = page.1
+                    indexedPageCount += 1
+                    await Task.yield()
+                } catch {
+                    indexedReadFailed = true
+                    break
+                }
+            } while indexOffset != nil && indexedPageCount < 4
+            if !indexedReadFailed { return }
+
+            // A record became unreadable after header validation (for example an interrupted
+            // sidecar append). Discard the speculative indexed rows before the canonical fallback
+            // so the two sources cannot duplicate the same sequence in the visible preview.
+            if openTranscriptPreviewSessionID == sessionID {
+                openTranscript = []
+                openTranscriptVersion &+= 1
+                openTranscriptPreviewSessionID = nil
+            }
+        }
+
+        let reader = TranscriptReader(url: transcriptURL)
         var offset: Int?
         var pageCount = 0
         repeat {

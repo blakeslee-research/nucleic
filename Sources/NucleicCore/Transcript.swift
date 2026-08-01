@@ -75,6 +75,7 @@ public actor TranscriptWriter {
     private let url: URL
     private let fileHandle: FileHandle
     private let encoder: JSONEncoder
+    private var renderIndexAppender: TranscriptRenderIndexAppender?
     public private(set) var lastSeq: UInt64
 
     /// Run this actor on its own dispatch queue instead of the shared Swift cooperative
@@ -104,6 +105,7 @@ public actor TranscriptWriter {
         encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
+        renderIndexAppender = nil
 
         FileManager.default.createFile(atPath: url.path, contents: nil)
         fileHandle = try FileHandle(forWritingTo: url)
@@ -112,6 +114,9 @@ public actor TranscriptWriter {
         var headerLine = try encoder.encode(header)
         headerLine.append(0x0A)
         try fileHandle.write(contentsOf: headerLine)
+        renderIndexAppender = try? TranscriptRenderIndexAppender(
+            newTranscriptAt: url, header: header, canonicalHeaderBytes: headerLine.count)
+        if renderIndexAppender == nil { try? TranscriptRenderIndex.invalidate(for: url) }
     }
 
     /// Reopen an existing transcript for appending (resume after relaunch). Does not
@@ -121,9 +126,12 @@ public actor TranscriptWriter {
         encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
+        renderIndexAppender = nil
         fileHandle = try FileHandle(forWritingTo: url)
         try fileHandle.seekToEnd()
         self.lastSeq = lastSeq
+        renderIndexAppender = TranscriptRenderIndexAppender(
+            appendingTo: url, expectedLastSequence: lastSeq)
     }
 
     /// Appends and returns the event re-stamped with its canonical seq.
@@ -134,6 +142,7 @@ public actor TranscriptWriter {
         var line = try encoder.encode(canonical)
         line.append(0x0A)
         try fileHandle.write(contentsOf: line)
+        appendRenderIndex(canonical, canonicalByteLength: line.count)
         return canonical
     }
 
@@ -147,6 +156,7 @@ public actor TranscriptWriter {
         var line = try encoder.encode(event)
         line.append(0x0A)
         try fileHandle.write(contentsOf: line)
+        appendRenderIndex(event, canonicalByteLength: line.count)
         lastSeq = event.seq
     }
 
@@ -178,16 +188,49 @@ public actor TranscriptWriter {
         try fileHandle.truncate(atOffset: UInt64(out.count))
         try fileHandle.synchronize()
         lastSeq = events.last?.seq ?? 0
+        // Revert replaces the epoch/sequence namespace and every canonical offset after line 0.
+        // Install a fresh derived index from the already-decoded retained events.
+        try? renderIndexAppender?.close()
+        renderIndexAppender = nil
+        do {
+            try TranscriptRenderIndex.rebuild(transcriptURL: url, events: events)
+            renderIndexAppender = TranscriptRenderIndexAppender(
+                appendingTo: url, expectedLastSequence: lastSeq)
+        } catch {
+            try? TranscriptRenderIndex.invalidate(for: url)
+        }
     }
 
     /// Durability point — called at turn boundaries and approval persistence
     /// (RUNTIME open-Q #2: batched fsync).
     public func sync() throws {
         try fileHandle.synchronize()
+        do {
+            try renderIndexAppender?.sync()
+        } catch {
+            disableRenderIndex()
+        }
     }
 
     public func close() throws {
+        try? renderIndexAppender?.close()
+        renderIndexAppender = nil
         try fileHandle.close()
+    }
+
+    private func appendRenderIndex(_ event: AgentEvent, canonicalByteLength: Int) {
+        guard let renderIndexAppender else { return }
+        do {
+            try renderIndexAppender.append(event, canonicalByteLength: canonicalByteLength)
+        } catch {
+            disableRenderIndex()
+        }
+    }
+
+    private func disableRenderIndex() {
+        try? renderIndexAppender?.close()
+        renderIndexAppender = nil
+        try? TranscriptRenderIndex.invalidate(for: url)
     }
 }
 
@@ -212,6 +255,9 @@ public enum TranscriptHeaderRewriter {
         out.append(0x0A)
         out.append(body)
         try out.write(to: url, options: .atomic)
+        // Header length and identity participate in sidecar validation. Removing this derived file
+        // is cheap and prevents an equal-size rewrite from accidentally preserving stale metadata.
+        try? TranscriptRenderIndex.invalidate(for: url)
     }
 
     /// Build the destination header from a received one: keep the identity fields (version,

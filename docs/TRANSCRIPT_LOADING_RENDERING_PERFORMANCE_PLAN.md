@@ -4,10 +4,10 @@
 [MAIN_THREAD_PERFORMANCE_PLAN.md](MAIN_THREAD_PERFORMANCE_PLAN.md) and
 [TRANSCRIPT_INCREMENTAL_PROJECTION.md](TRANSCRIPT_INCREMENTAL_PROJECTION.md).*
 
-**Status: in progress (P0 measurement seam started).** Existing incremental projection, Markdown
-caching, tail-first preview, and native-list virtualization remain valuable foundations. This plan
-addresses the remaining cost of decoding large non-text payloads and constructing complex transcript
-cards.
+**Status: in progress (P0 measurement seam started; P1 render index implemented).** Existing
+incremental projection, Markdown caching, tail-first preview, and native-list virtualization remain
+valuable foundations. This plan addresses the remaining cost of decoding large non-text payloads and
+constructing complex transcript cards.
 
 ## TL;DR
 
@@ -177,6 +177,17 @@ This phase gates optimization claims: no change is considered a render win unles
 relative to skeletons on the same input.
 
 ### P1 — Add a rebuildable transcript render index
+
+Implementation status (2026-08-01): schema v1 is implemented as
+`transcript.render-index.jsonl`. Records contain bounded display metadata, lifecycle/payload shape,
+presentation revision/checkpoints, and exact canonical byte ranges. New writers maintain it across
+ordinary and verbatim appends; revert rewrites rebuild it under the new epoch; header rewrites
+invalidate it. Startup validates schema, identity, revert epoch, canonical size, and database last
+sequence without decoding a canonical event. The selected-chat preview pages the index backward,
+hydrates prose and small structural events by range, and projects bounded tool-result/raw skeletons.
+Missing, stale, or corrupt indexes retain the canonical reverse-page fallback and rebuild from the
+already-decoded event array on the bounded utility/background preparation lane. Controller
+reconstruction still requests complete canonical history; making that demand-driven is P2.
 
 Maintain a schema-versioned sidecar alongside each canonical transcript. It is derived data and may
 be deleted or rebuilt without affecting replay or resume.
