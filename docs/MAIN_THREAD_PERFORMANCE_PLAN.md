@@ -46,11 +46,13 @@
   segment has a cheap row-count `length` and an immediate transparent slot. A derived, per-session
   binary sidecar retains measured vertical lengths by content width/filter/revert epoch, but loads
   opportunistically and never gates first text. Cold misses use row-count estimates and measure
-  transparent mounted content once. Unmounted slots draw a bounded set of deterministic, blurred
-  glyph lines (also shown immediately while initial history loads); the placeholder blooms away as
-  real text locally fades and sharpens, without animating row geometry. There is no animated offset
-  or post-mount minimum-height correction to move visible text. Hydration pauses during scroll
-  gestures and prioritizes any reserved slot the user reaches. Contracts:
+  transparent mounted content once. Unmounted slots draw bounded deterministic glyph groups (also
+  shown immediately while initial history loads) in the transcript's exact 15-point regular system
+  face, primary prose color, normal line leading, and six-point inter-row rhythm. A narrow neutral
+  light sweep keeps them active; the placeholder blooms away as real text locally fades and
+  sharpens, without animating row geometry. There is no animated offset or post-mount minimum-height
+  correction to move visible text. Hydration pauses during scroll gestures and prioritizes any
+  reserved slot the user reaches. Contracts:
   `TranscriptRenderSegmenterTests`, `TranscriptRenderLengthCacheTests`,
   `TranscriptScrollFollowPolicyTests`,
   `AppStoreTests.transcriptBecomesReadyBeforeNashHistoryFinishesLoading`.
