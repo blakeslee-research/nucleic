@@ -2986,13 +2986,73 @@ struct AppStoreTests {
         let project = try #require(store2.projects.first)
         #expect(store2.summaries(for: project.id).map(\.id) == [sessionID])
         #expect(store2.summaries.first?.title == "kept-chat")
+        // A settled chat is listable without decoding its canonical transcript or constructing a
+        // controller merely to make it instantly resumable.
+        #expect(!store2.hasControllerForTesting(sessionID))
 
         // …and opening it replays the prior transcript.
         store2.openSessionID = sessionID
         await waitFor { !store2.openTranscript.isEmpty }
+        #expect(store2.hasControllerForTesting(sessionID))
         #expect(store2.openTranscript.contains {
             if case .assistantText(let c) = $0.kind { return c.text == "hello" } else { return false }
         })
+    }
+
+    @Test func launchHydratesOnlySessionsWithRecoveryObligations() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock: @Sendable () -> Date = { now }
+        let worktrees = GitWorktreeManager(now: clock)
+        let db = try GRDBMetadataStore(path: dbPath)
+
+        let interruptedID: SessionID
+        let approvalID: SessionID
+        let lockBearingID: SessionID
+        let settledID: SessionID
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: clock, backendFactory: { _ in
+                    ScriptedBackend { _, _ in }
+                })
+            let project = try #require(await store.addProject(
+                name: "demo", rootPath: repo.root, defaultBranch: "main"))
+            interruptedID = try await store.createSession(in: project, title: "interrupted")
+            approvalID = try await store.createSession(in: project, title: "approval")
+            lockBearingID = try await store.createSession(in: project, title: "lock-bearing")
+            settledID = try await store.createSession(in: project, title: "settled")
+        }
+
+        var interrupted = try #require(await db.loadSession(id: interruptedID))
+        interrupted.status = .running
+        try await db.saveSession(interrupted)
+        var lockBearing = try #require(await db.loadSession(id: lockBearingID))
+        lockBearing.diffStat = DiffStat(filesChanged: 1, added: 1, removed: 0)
+        try await db.saveSession(lockBearing)
+        try await db.saveApproval(ApprovalRequest(
+            id: .generate(), sessionID: approvalID, toolCallID: "tool-1", toolName: "Write",
+            input: .object(["path": .string("a.txt")]), title: "Write a.txt", risk: .write,
+            createdAt: now))
+
+        let reloaded = AppStore(
+            database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
+            transcriptsDir: transcriptsDir, now: clock,
+            backendFactory: { _ in ScriptedBackend { _, _ in } })
+        await reloaded.loadProjects()
+        await reloaded.loadSessions()
+
+        #expect(reloaded.hasControllerForTesting(interruptedID))
+        #expect(reloaded.hasControllerForTesting(approvalID))
+        #expect(reloaded.hasControllerForTesting(lockBearingID))
+        #expect(!reloaded.hasControllerForTesting(settledID))
+        #expect(reloaded.summaries.first { $0.id == interruptedID }?.status == .awaitingInput)
+        #expect(reloaded.summaries.first { $0.id == approvalID }?.pendingApprovalCount == 1)
+        #expect(await reloaded.liveSnapshot(approvalID)?.pendingApprovals.count == 1)
     }
 
     /// Cold launch publishes rows before controllers exist. If all ordinary decode slots are busy,
@@ -3226,13 +3286,20 @@ struct AppStoreTests {
         stored.lastTurnDisposition = nil
         try await db.saveSession(stored)
 
-        // Relaunch: loadSessions backfills the disposition from the transcript's last reply.
+        // Relaunch: the row stays lightweight, so transcript-derived backfill is deferred too.
         let store2 = AppStore(
             database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
             transcriptsDir: transcriptsDir,
             now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
         await store2.loadProjects()
         await store2.loadSessions()
+        #expect(!store2.hasControllerForTesting(sessionID))
+        #expect(store2.summaries.first { $0.id == sessionID }?.disposition == nil)
+
+        // The first controller-only demand performs the canonical decode and backfills exactly as
+        // before; it simply no longer charges that work to launch.
+        store2.openSessionID = sessionID
+        await waitFor { store2.openTranscriptReadySessionID == sessionID }
         #expect(store2.summaries.first { $0.id == sessionID }?.disposition == .completed)
     }
 

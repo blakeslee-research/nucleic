@@ -96,6 +96,7 @@ public actor SessionController {
         monitorEventSink: MonitorEventSink? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
+        initialPendingApprovals: [ApprovalRequest] = [],
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.session = session
@@ -116,6 +117,8 @@ public actor SessionController {
         self.monitorEventSink = monitorEventSink
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
+        self.pendingApprovals = Dictionary(
+            uniqueKeysWithValues: initialPendingApprovals.map { ($0.id, $0) })
         self.now = now
     }
 

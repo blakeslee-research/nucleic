@@ -4,10 +4,10 @@
 [MAIN_THREAD_PERFORMANCE_PLAN.md](MAIN_THREAD_PERFORMANCE_PLAN.md) and
 [TRANSCRIPT_INCREMENTAL_PROJECTION.md](TRANSCRIPT_INCREMENTAL_PROJECTION.md).*
 
-**Status: in progress (P0 measurement seam started; P1 render index implemented).** Existing
-incremental projection, Markdown caching, tail-first preview, and native-list virtualization remain
-valuable foundations. This plan addresses the remaining cost of decoding large non-text payloads and
-constructing complex transcript cards.
+**Status: in progress (P0 measurement seam started; P1 render index and P2 demand-driven controller
+reconstruction implemented).** Existing incremental projection, Markdown caching, tail-first preview,
+and native-list virtualization remain valuable foundations. This plan addresses the remaining cost of
+decoding large non-text payloads and constructing complex transcript cards.
 
 ## TL;DR
 
@@ -34,9 +34,10 @@ lazy payload hydration.
 - `readReverseBatch()` maps the file and scans backward for startup preview. Its 128 KiB byte limit
   is intentionally soft because a canonical event cannot be split, so a multi-megabyte event can
   occupy the first page whole.
-- `AppStore.loadSessions` eventually prepares every eligible local session in active projects.
-  Three background decoders run concurrently, with one possible foreground overflow for the
-  selected chat. Archived sessions are deferred but are still eventually decoded.
+- `AppStore.loadSessions` publishes every eligible local session from database metadata, but only
+  reconstructs controllers needed for eager recovery. Settled, ordinary awaiting-input, and archived
+  sessions decode canonical history on first controller-only demand. A selected chat retains a
+  foreground lane while its render-index preview races controller reconstruction.
 - The selected chat can publish up to four reverse pages before authoritative controller
   reconstruction completes. The complete decoded history later replaces that preview atomically.
 
@@ -219,6 +220,17 @@ store a canonical reference event. That is a later format decision; the render i
 win without changing canonical JSONL or wire compatibility.
 
 ### P2 — Make controller reconstruction demand-driven
+
+Implementation status (2026-08-01): launch now reconstructs only sessions identified from lightweight
+database facts as in-flight/interrupted, carrying unresolved approvals, potentially lock-bearing, or
+needed by transfer/orphan reconciliation. Terminal, ordinary awaiting-input, and archived sessions
+remain summary-only until open, resume, export, remote subscription, mutation, or another canonical
+controller operation requests them. On-demand hydration is single-flight and shares/promotes the
+startup preparation pool when applicable; unresolved approvals are restored into reconstructed
+controllers. Sidebar and wire summaries, environment reconciliation, and archived-worktree cleanup
+now use persisted rows/approval facts rather than `controllers.keys`. Focused launch tests cover
+summary-only relaunch, open-time hydration, transcript-derived metadata backfill, and eager recovery
+for interrupted and approval-bearing sessions.
 
 The sidebar and dashboard already have database summaries and activity caches. Use those rather than
 fully decoding every terminal controller at launch.

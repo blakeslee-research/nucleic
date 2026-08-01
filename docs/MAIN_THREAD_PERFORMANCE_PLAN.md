@@ -94,14 +94,14 @@
 - **Item 6 — done.** The launch `.task` keeps project/session hydration strictly ordered
   (`loadProjects` → `loadSessions(deferringStartupMaintenance: true)`), then runs
   activity-feed seeding, todo loading, and provider probing concurrently (`async let`).
-  `loadSessions` Phase 2 now reads transcripts through a three-slot bounded pool and installs
-  each reconstructed controller as soon as its transcript is ready. A chat selected while cold
-  hydration is still running receives a foreground overflow slot and is explicitly reloaded as
-  soon as its controller exists, so it cannot sit behind unrelated long transcripts. Archived
-  transcripts form a deferred tier: none begins while an active transcript is still hydrating,
-  and they run at background QoS unless the user explicitly opens one. Transcript
-  JSONL decoding is chunked to avoid additional whole-file/line-array copies; DB cache writes
-  follow the observable install. Lock/nvrsion reconciliation runs on its own store-owned task;
+  `loadSessions` Phase 2 now reads only eager-recovery transcripts through a three-slot bounded
+  pool and installs each reconstructed controller as soon as its transcript is ready. Terminal,
+  ordinary awaiting-input, and archived sessions remain database-summary-only until a controller
+  consumer explicitly requests one. A selected chat receives a foreground lane (promoting an
+  eager decode or starting one on demand) and is explicitly reloaded as soon as its controller
+  exists, so it cannot sit behind unrelated recovery work. Transcript JSONL decoding is chunked to
+  avoid additional whole-file/line-array copies; DB cache writes follow the observable install.
+  Lock/nvrsion reconciliation runs on its own store-owned task;
   commands —
   `createSession` and all three send seams — gate on `awaitStartupLockReconciliation()`
   instead of the reconcile blocking hydration. Container and VM-disk GC reconcile
