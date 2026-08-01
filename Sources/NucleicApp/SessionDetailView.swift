@@ -8,6 +8,7 @@ import OSLog
 struct SessionDetailView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Panel layout for the session's side panels.
     @Environment(PanelLayoutStore.self) private var panels
     @State private var integrating = false
@@ -98,6 +99,15 @@ struct SessionDetailView: View {
     /// caches. First layout is gated on this edge as well as AppStore's history-ready edge. Long
     /// histories need only their visible tail here; their full persisted snapshot follows off-main.
     @State private var markdownReadySessionID: SessionID?
+    /// Small derived sidecar loaded before the long-history `List` is created. It contains the
+    /// last measured vertical length of each six-row segment, letting the list install its full
+    /// reserved canvas immediately while the expensive row bodies hydrate independently.
+    @State private var transcriptLengthLayouts: [TranscriptRenderLengthLayout] = []
+    @State private var transcriptLengthsReadySessionID: SessionID?
+    /// Long histories begin as cheap, height-reserving slots. Segment ids enter this set one at a
+    /// time from the tail upward, with a real suspension between insertions so AppKit/SwiftUI never
+    /// receives the entire transcript's row-construction work in one main-actor slice.
+    @State private var mountedTranscriptSegmentIDs: Set<Int> = []
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
@@ -258,6 +268,9 @@ struct SessionDetailView: View {
         // to, making the live-vs-open decision independent of onChange firing order.
         .onChange(of: store.openSessionID) { _, id in
             markdownReadySessionID = nil
+            transcriptLengthLayouts = []
+            transcriptLengthsReadySessionID = nil
+            mountedTranscriptSegmentIDs = []
             summaryStatusSession = id
             summaryExpanded = summaryShouldRestExpanded
         }
@@ -1193,6 +1206,10 @@ struct SessionDetailView: View {
             subsystem: "com.nucleic", category: "transcript-performance")
         private var firstPaintSession: SessionID?
         private var firstPaintInterval: OSSignpostIntervalState?
+        /// Per-session debounce: a streaming tail can report several intermediate heights per
+        /// second. Persist only the last settled measurement, and never perform sidecar I/O on the
+        /// main actor.
+        private var lengthSaveTasks: [SessionID: Task<Void, Never>] = [:]
 
         func beginFirstPaint(session: SessionID?) {
             if let interval = firstPaintInterval {
@@ -1214,6 +1231,17 @@ struct SessionDetailView: View {
             let rows = value.items.count
             let virtualized = TranscriptRenderSegmenter.shouldVirtualize(rowCount: rows)
             logger.info("first_paint rows=\(rows) virtualized=\(virtualized)")
+        }
+
+        func scheduleLengthSave(
+            _ layout: TranscriptRenderLengthLayout, sessionID: SessionID
+        ) {
+            lengthSaveTasks[sessionID]?.cancel()
+            lengthSaveTasks[sessionID] = Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled else { return }
+                await TranscriptRenderLengthCache.shared.save(layout, sessionID: sessionID)
+            }
         }
     }
 
@@ -1251,6 +1279,7 @@ struct SessionDetailView: View {
         guard let sessionID = store.openSessionID else { return false }
         return store.openTranscriptReadySessionID == sessionID
             && markdownReadySessionID == sessionID
+            && transcriptLengthsReadySessionID == sessionID
     }
 
     private struct MarkdownPrewarmToken: Hashable {
@@ -1269,6 +1298,14 @@ struct SessionDetailView: View {
     private struct TranscriptFirstLayoutToken: Hashable {
         let session: SessionID?
         let loaded: Bool
+    }
+
+    private struct TranscriptSegmentHydrationToken: Hashable {
+        let session: SessionID?
+        let revertEpoch: UInt64
+        let segmentCount: Int
+        let revealed: Bool
+        let userScrolling: Bool
     }
 
     /// Three typical render batches covers several screens of mixed prose and tool rows. Markdown
@@ -1423,6 +1460,19 @@ struct SessionDetailView: View {
             transcriptScrollPhase = .idle
             transcriptBottomRegion = .atBottom
             jumpingToTranscriptBottom = false
+            transcriptLengthLayouts = []
+            transcriptLengthsReadySessionID = nil
+            mountedTranscriptSegmentIDs = []
+
+            // This file is intentionally tiny and lives on a private serial executor. Awaiting it
+            // here means the first `List` layout sees every cached segment length; it never creates
+            // a short canvas and stretches it as old text arrives. A miss is an immediate empty
+            // snapshot and falls back to row-count estimates for this first open.
+            guard let sessionID = store.openSessionID else { return }
+            let layouts = await TranscriptRenderLengthCache.shared.load(sessionID: sessionID)
+            guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+            transcriptLengthLayouts = layouts
+            transcriptLengthsReadySessionID = sessionID
         }
         // Start the settle budget when this session's rows actually exist, not when selection
         // begins. The old selection-keyed timer could expire during slow I/O and reveal the newly
@@ -1660,14 +1710,15 @@ struct SessionDetailView: View {
     /// AppKit-backed row virtualization for long histories. `List` recycles off-screen batches
     /// through its native table implementation and retains resolved variable row heights; unlike
     /// `LazyVStack`, it does not keep revising one coarse SwiftUI height estimate while momentum is
-    /// in flight. Each list row is an eager twelve-item segment, bounding mount/diff work without
+    /// in flight. Each list row is a six-item segment, bounding mount/diff work without
     /// turning every tiny note into a separate native row.
     private func virtualizedTranscript(
         projection: TranscriptViewProjection,
         reserveCardSpace: Bool,
         containerWidth: CGFloat
     ) -> some View {
-        List {
+        let lengthContext = transcriptLengthContext(containerWidth: containerWidth)
+        return List {
             if reserveCardSpace {
                 virtualizedTranscriptRow(top: 14) {
                     transcriptPreamble(reserveCardSpace: true)
@@ -1676,10 +1727,32 @@ struct SessionDetailView: View {
 
             ForEach(projection.segments) { segment in
                 let isFirst = segment.id == projection.segments.first?.id
+                let identity = transcriptSegmentIdentity(segment, in: projection.items)
+                let reservedHeight = transcriptSegmentReservedHeight(
+                    segment, identity: identity, context: lengthContext)
                 virtualizedTranscriptRow(
                     top: isFirst && !reserveCardSpace ? 14 : 3
                 ) {
-                    transcriptRows(projection.items[segment.range])
+                    TranscriptRenderSegmentSlot(
+                        length: segment.length,
+                        reservedHeight: reservedHeight,
+                        mounted: mountedTranscriptSegmentIDs.contains(segment.id),
+                        reveal: transcriptRevealed,
+                        reduceMotion: reduceMotion,
+                        onMeasured: { height in
+                            recordTranscriptSegmentHeight(
+                                height, identity: identity, context: lengthContext)
+                        },
+                        onPriorityMount: {
+                            // Background hydration pauses during a gesture so it cannot move
+                            // history under the pointer. If the gesture reaches a still-empty
+                            // reserved slot, mount that one immediately instead.
+                            if isUserScrollingTranscript {
+                                mountTranscriptSegment(segment.id)
+                            }
+                        }) {
+                            transcriptRows(projection.items[segment.range])
+                        }
                 }
             }
 
@@ -1706,6 +1779,135 @@ struct SessionDetailView: View {
         .font(.system(size: transcriptFontSize))
         .environment(\.lockLinesByToolCall, projection.lockLines)
         .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
+        .task(id: TranscriptSegmentHydrationToken(
+            session: store.openSessionID,
+            revertEpoch: session?.revertEpoch ?? 0,
+            segmentCount: projection.segments.count,
+            revealed: transcriptRevealed,
+            userScrolling: isUserScrollingTranscript))
+        {
+            await hydrateTranscriptSegments(projection.segments)
+        }
+    }
+
+    /// Mount one tail-first segment per main-actor slice. Before the whole transcript reveal, only
+    /// the final segment is mounted (still transparent) so its exact height can replace the cached
+    /// reservation and the bottom anchor can settle. After reveal, older chunks walk upward with a
+    /// real suspension between each; `TranscriptRenderSegmentSlot` owns the visual fade so this
+    /// parent state change never applies an animation to the list's layout or scroll anchor.
+    private func hydrateTranscriptSegments(_ segments: [TranscriptRenderSegment]) async {
+        guard let sessionID = store.openSessionID,
+              !segments.isEmpty,
+              transcriptLengthsReadySessionID == sessionID
+        else { return }
+        let newestFirst = TranscriptRenderSegmenter.newestFirst(segments)
+
+        if let tail = newestFirst.first,
+           !mountedTranscriptSegmentIDs.contains(tail.id) {
+            mountTranscriptSegment(tail.id)
+        }
+        guard transcriptRevealed, !isUserScrollingTranscript else { return }
+
+        for segment in newestFirst {
+            guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+            if !mountedTranscriptSegmentIDs.contains(segment.id) {
+                mountTranscriptSegment(segment.id)
+            }
+            // `Task.yield()` alone may immediately re-enqueue this task ahead of AppKit's pending
+            // layout/display work. One short real suspension guarantees a frame opportunity and
+            // bounds the cadence without making the upward fill feel deliberately slow.
+            try? await Task.sleep(for: .milliseconds(18))
+        }
+    }
+
+    private func mountTranscriptSegment(_ id: Int) {
+        guard !mountedTranscriptSegmentIDs.contains(id) else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            _ = mountedTranscriptSegmentIDs.insert(id)
+        }
+    }
+
+    private func transcriptLengthContext(containerWidth: CGFloat) -> TranscriptRenderLengthContext {
+        let available = max(1, containerWidth - transcriptInset * 2)
+        return TranscriptRenderLengthContext(
+            contentWidth: Int(min(contentMaxWidth, available).rounded()),
+            rowsPerSegment: TranscriptRenderSegmenter.rowsPerSegment,
+            showDebugLines: showDebugLines,
+            showLockEvents: showLockEvents,
+            revertEpoch: session?.revertEpoch ?? 0)
+    }
+
+    private func transcriptSegmentIdentity(
+        _ segment: TranscriptRenderSegment, in items: [TranscriptItem]
+    ) -> TranscriptRenderSegmentIdentity {
+        let slice = items[segment.range]
+        return TranscriptRenderSegmentIdentity(
+            lowerBound: segment.range.lowerBound,
+            rowCount: segment.length,
+            firstItemID: slice.first?.id ?? "",
+            lastItemID: slice.last?.id ?? "")
+    }
+
+    /// Every segment gets a vertical reservation before its row body mounts. A same-width stored
+    /// measurement is exact for settled history; a nearby-width one is the next-best estimate.
+    /// The cold-cache fallback is deliberately based only on the segment's `length` metadata, so
+    /// constructing the complete canvas never has to visit a transcript row or parse its text.
+    private func transcriptSegmentReservedHeight(
+        _ segment: TranscriptRenderSegment,
+        identity: TranscriptRenderSegmentIdentity,
+        context: TranscriptRenderLengthContext
+    ) -> CGFloat {
+        let exact = transcriptLengthLayouts.first { $0.context == context }
+        let compatible = transcriptLengthLayouts
+            .filter { $0.context.isCompatible(with: context) }
+            .min { abs($0.context.contentWidth - context.contentWidth)
+                < abs($1.context.contentWidth - context.contentWidth) }
+        if let height = (exact ?? compatible)?.height(for: identity),
+           height.isFinite, height > 0 {
+            return CGFloat(height)
+        }
+        let rowEstimate: CGFloat = 48
+        let internalSpacing = CGFloat(max(0, segment.length - 1)) * 6
+        return CGFloat(segment.length) * rowEstimate + internalSpacing
+    }
+
+    private func recordTranscriptSegmentHeight(
+        _ measuredHeight: CGFloat,
+        identity: TranscriptRenderSegmentIdentity,
+        context: TranscriptRenderLengthContext
+    ) {
+        guard let sessionID = store.openSessionID,
+              measuredHeight.isFinite, measuredHeight > 0
+        else { return }
+        // Half-point precision ignores harmless subpixel churn while retaining exact-enough native
+        // row geometry across reopens.
+        let height = Double((measuredHeight * 2).rounded() / 2)
+        var layouts = transcriptLengthLayouts
+        let now = Date()
+        let layout: TranscriptRenderLengthLayout
+        if let index = layouts.firstIndex(where: { $0.context == context }) {
+            if let previous = layouts[index].height(for: identity), abs(previous - height) < 0.5 {
+                return
+            }
+            layouts[index].record(height: height, for: identity, at: now)
+            layout = layouts[index]
+        } else {
+            var newLayout = TranscriptRenderLengthLayout(
+                context: context, segments: [], updatedAt: now)
+            newLayout.record(height: height, for: identity, at: now)
+            layouts.append(newLayout)
+            layout = newLayout
+        }
+        // Mirror the disk cache's bound in view state too, especially during a continuous resize
+        // where each whole-point width is technically a distinct layout context.
+        layouts.sort { $0.updatedAt > $1.updatedAt }
+        if layouts.count > TranscriptRenderLengthCache.maxLayoutsPerSession {
+            layouts.removeLast(layouts.count - TranscriptRenderLengthCache.maxLayoutsPerSession)
+        }
+        transcriptLengthLayouts = layouts
+        projectionCache.scheduleLengthSave(layout, sessionID: sessionID)
     }
 
     /// Removes every default table inset/background so a virtualized row occupies the exact same
@@ -2415,10 +2617,98 @@ struct SessionDetailView: View {
     }
 }
 
+/// A stable, height-reserving native-list slot whose expensive body can mount later.
+///
+/// The slot itself exists from the list's first layout, so mounting does not insert a new row. Its
+/// transparent body is measured first; the persisted reservation updates outside the animation,
+/// then opacity + a small positive Y offset animate to rest. This is intentionally a local state
+/// animation: applying animation to the parent `List` would also animate bottom-anchor corrections.
+private struct TranscriptRenderSegmentSlot<Content: View>: View {
+    private struct RevealToken: Hashable {
+        let mounted: Bool
+        let reveal: Bool
+    }
+
+    let length: Int
+    let reservedHeight: CGFloat
+    let mounted: Bool
+    let reveal: Bool
+    let reduceMotion: Bool
+    let onMeasured: (CGFloat) -> Void
+    let onPriorityMount: () -> Void
+    let content: Content
+
+    @State private var visible = false
+
+    init(
+        length: Int,
+        reservedHeight: CGFloat,
+        mounted: Bool,
+        reveal: Bool,
+        reduceMotion: Bool,
+        onMeasured: @escaping (CGFloat) -> Void,
+        onPriorityMount: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.length = length
+        self.reservedHeight = reservedHeight
+        self.mounted = mounted
+        self.reveal = reveal
+        self.reduceMotion = reduceMotion
+        self.onMeasured = onMeasured
+        self.onPriorityMount = onPriorityMount
+        self.content = content()
+    }
+
+    var body: some View {
+        Group {
+            if mounted {
+                content
+                    // Attached before the minimum-height frame: report the row body's natural
+                    // height, not a cold fallback reservation that happens to be taller.
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        onMeasured(height)
+                    }
+                    .opacity(visible ? 1 : 0)
+                    .offset(y: visible ? 0 : 10)
+                    // Only these two compositing properties animate. The following frame modifier
+                    // is outside this animation boundary, so length corrections remain instant.
+                    .animation(
+                        reduceMotion ? nil : .easeOut(duration: 0.18), value: visible)
+                    .frame(minHeight: reservedHeight, alignment: .topLeading)
+            } else {
+                // `length` is available synchronously even on a cold cache. `reservedHeight`
+                // already incorporates it; retaining the dependency here documents that this is
+                // a logical chunk slot, not an arbitrary loading spinner/skeleton.
+                Color.clear
+                    .frame(height: max(reservedHeight, CGFloat(length)))
+                    .accessibilityHidden(true)
+            }
+        }
+        .onAppear(perform: onPriorityMount)
+        .task(id: RevealToken(mounted: mounted, reveal: reveal)) {
+            guard mounted, reveal else {
+                visible = false
+                return
+            }
+            guard !reduceMotion else {
+                visible = true
+                return
+            }
+            visible = false
+            // Give the just-mounted transparent body one layout/measurement opportunity before
+            // starting the bottom-up fade. The parent hydrator separately spaces chunk mounts.
+            try? await Task.sleep(for: .milliseconds(12))
+            guard !Task.isCancelled else { return }
+            visible = true
+        }
+    }
+}
+
 /// One bounded batch inside the transcript's render container.
 ///
 /// A short history lays every batch out eagerly; a long history uses each batch as one recyclable
-/// native list row. SwiftUI compares at most twelve items before deciding that a settled segment's
+/// native list row. SwiftUI compares at most six items before deciding that a settled segment's
 /// row subtree and cached size can be reused. Closure identity is deliberately ignored; only
 /// whether each optional control exists affects rendering, matching `TranscriptRow`'s Equatable
 /// contract.

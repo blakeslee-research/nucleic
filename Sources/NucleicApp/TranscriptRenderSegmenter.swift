@@ -31,6 +31,12 @@ struct TranscriptRenderSegment: Identifiable, Equatable {
     /// Ranges always start at fixed multiples of `rowsPerSegment`, so the lower bound remains
     /// stable as rows append to the live tail.
     var id: Int { range.lowerBound }
+
+    /// Cheap vertical-length metadata available before the segment's view exists. Long-history
+    /// rendering uses it to create every reserved canvas slot immediately; a persisted measured
+    /// height refines the slot when one exists, while this row count supplies the cold-cache
+    /// fallback without touching any `TranscriptRow`/TextKit body.
+    var length: Int { range.count }
 }
 
 /// Incrementally maintains fixed row ranges. Appending a streaming row only extends the final
@@ -40,16 +46,23 @@ struct TranscriptRenderSegmenter {
     /// Beyond it, removing off-screen SwiftUI/TextKit trees dominates the small cost of native
     /// list row virtualization.
     static let virtualizationThreshold = 96
-    /// Coarse enough to reduce the outer stack's child count, small enough that a changing live
-    /// tail or expanded tool card only invalidates a bounded group. It is also the reuse unit for
-    /// the native list used by long histories.
-    static let rowsPerSegment = 12
+    /// Six is deliberately in the middle of the proposed 4–8-row range: four doubled native-list
+    /// bookkeeping for little additional relief, while eight still let one unusually expensive
+    /// Markdown/tool row make a main-actor slice feel lumpy. It is also the tail-first hydration
+    /// and native-list reuse unit for long histories.
+    static let rowsPerSegment = 6
 
     private(set) var rowCount = 0
     private(set) var segments: [TranscriptRenderSegment] = []
 
     static func shouldVirtualize(rowCount: Int) -> Bool {
         rowCount > virtualizationThreshold
+    }
+
+    /// The cold-open hydration order. The range table remains chronological (so scrolling and
+    /// stable ids stay conventional), but expensive row bodies mount from the live tail upward.
+    static func newestFirst(_ segments: [TranscriptRenderSegment]) -> [TranscriptRenderSegment] {
+        Array(segments.reversed())
     }
 
     mutating func update(rowCount requestedCount: Int) -> [TranscriptRenderSegment] {

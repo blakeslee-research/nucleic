@@ -54,6 +54,22 @@ struct TranscriptRenderSegmenterTests {
         #expect(segments.map(\.range) == [0..<(TranscriptRenderSegmenter.rowsPerSegment - 1)])
     }
 
+    @Test func renderBatchesUseSixRows() {
+        #expect(TranscriptRenderSegmenter.rowsPerSegment == 6)
+
+        var segmenter = TranscriptRenderSegmenter()
+        let segments = segmenter.update(rowCount: 14)
+        #expect(segments.map(\.length) == [6, 6, 2])
+    }
+
+    @Test func hydrationStartsAtTheNewestChunkAndWalksUpward() {
+        var segmenter = TranscriptRenderSegmenter()
+        let chronological = segmenter.update(rowCount: 14)
+        let hydration = TranscriptRenderSegmenter.newestFirst(chronological)
+
+        #expect(hydration.map(\.range) == [12..<14, 6..<12, 0..<6])
+    }
+
     @Test func segmentsAreContiguousAndBounded() {
         var segmenter = TranscriptRenderSegmenter()
         let segments = segmenter.update(rowCount: 1_003)
@@ -71,12 +87,14 @@ struct TranscriptRenderSegmenterTests {
 
     @Test func appendOnlyTouchesTheLiveSegment() {
         var segmenter = TranscriptRenderSegmenter()
-        let initial = segmenter.update(rowCount: 30)
-        let grown = segmenter.update(rowCount: 35)
+        let initialCount = TranscriptRenderSegmenter.rowsPerSegment * 5 + 2
+        let grownCount = initialCount + 3
+        let initial = segmenter.update(rowCount: initialCount)
+        let grown = segmenter.update(rowCount: grownCount)
 
         #expect(Array(grown.dropLast()) == Array(initial.dropLast()))
         #expect(grown.last?.id == initial.last?.id)
-        #expect(grown.last?.range == 24..<35)
+        #expect(grown.last?.range == (TranscriptRenderSegmenter.rowsPerSegment * 5)..<grownCount)
     }
 
     @Test func crossingABoundaryPreservesSettledSegmentIdentity() {
@@ -92,9 +110,13 @@ struct TranscriptRenderSegmenterTests {
     @Test func shrinkRebuildsTheRangeTableExactly() {
         var segmenter = TranscriptRenderSegmenter()
         _ = segmenter.update(rowCount: 100)
-        let shrunk = segmenter.update(rowCount: 13)
+        let tailCount = TranscriptRenderSegmenter.rowsPerSegment + 1
+        let shrunk = segmenter.update(rowCount: tailCount)
 
-        #expect(shrunk.map(\.range) == [0..<12, 12..<13])
-        #expect(segmenter.rowCount == 13)
+        #expect(shrunk.map(\.range) == [
+            0..<TranscriptRenderSegmenter.rowsPerSegment,
+            TranscriptRenderSegmenter.rowsPerSegment..<tailCount,
+        ])
+        #expect(segmenter.rowCount == tailCount)
     }
 }

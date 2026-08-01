@@ -26,7 +26,8 @@
   result-fenced scopes), and a pinned watermark records *why* it can't advance
   (`WatermarkHint`) so quiet ticks validate only the new events instead of rescanning the
   unsealed region. Previously the open Task's whole scope refolded on every display tick —
-  O(scope²) across the run. Extended 2026-07-31: render rows use stable twelve-row batches. Direct
+  O(scope²) across the run. Extended 2026-07-31/2026-08-01: render rows use stable six-row batches
+  (reduced from twelve after cold-open tuning). Direct
   `LazyVStack` virtualization was rejected after completed transcripts demonstrated estimate
   corrections while scrolling: mixed-height Markdown/tool batches moved the document even with no
   live output. Extended 2026-08-01: histories beyond 96 projected rows now use those batches as
@@ -39,12 +40,19 @@
   snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
   hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
   withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
-  before it reaches the main actor. Contracts:
-  `TranscriptRenderSegmenterTests`, `TranscriptScrollFollowPolicyTests`,
+  before it reaches the main actor. Long-history row bodies now hydrate newest-to-oldest with an
+  18 ms suspension between six-row mounts. Every segment has a cheap row-count `length` and an
+  immediate transparent slot; a derived, per-session binary sidecar retains measured vertical
+  lengths by content width/filter/revert epoch, so reopens install the full-height canvas before
+  text mounts. Cold misses use row-count estimates, measure while transparent, then locally fade
+  upward without animating the `List` layout or bottom anchor; hydration pauses during scroll
+  gestures and prioritizes any reserved slot the user reaches. Contracts:
+  `TranscriptRenderSegmenterTests`, `TranscriptRenderLengthCacheTests`,
+  `TranscriptScrollFollowPolicyTests`,
   `AppStoreTests.transcriptBecomesReadyBeforeNashHistoryFinishesLoading`.
 - **Transcript Markdown cold-open cache — done.** Assistant prose is prewarmed off-main. Short
   eager histories warm completely before first layout; long virtualized histories parse only the
-  newest 36 documents from memory before reveal, then load/refresh the full disk snapshot in the
+  newest 18 documents from memory before reveal, then load/refresh the full disk snapshot in the
   background from newest to oldest. A per-session, schema-versioned binary sidecar under
   Application Support stores renderer-neutral inline runs (text, presentation intent, link), keyed
   by the message SHA-256; it never archives SwiftUI views, fonts, widths, or row geometry. Files are
