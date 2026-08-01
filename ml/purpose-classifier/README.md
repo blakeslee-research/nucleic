@@ -83,6 +83,11 @@ run; both use Luna through subscription-backed `codex exec`, not an API key. The
 writes only the first message to canonical source JSONL; state and audit sidecars retain
 the response solely as a hash and source ID.
 
+The labeler sends all remaining explanatory response prose to Luna. It replaces fenced
+code and structured tool/reasoning payloads with size-marked placeholders, and fails on
+oversized remaining prose rather than silently truncating it. The default response limit
+is 48,000 characters; raise `--max-response-chars` only after inspecting an outlier.
+
 ```bash
 ml/purpose-classifier/.venv/bin/python \
   ml/purpose-classifier/label_swe_chat_prompts.py --limit-sessions 1

@@ -213,7 +213,9 @@ locked by `PromptPurposeClassifierTests` extensions.
   `vague-eval`/abstention evidence and exclude it from training. After schema validation,
   write only the exact first message to canonical source JSONL; response text must not
   appear in the derived record, label state, or model input. The audit sidecar retains only
-  its hash and source IDs. This makes the supervised task match runtime: context-rich
+  its hash and source IDs. Send the teacher the complete response's explanatory prose, but
+  deterministically omit fenced code and structured tool/reasoning payloads; fail rather
+  than silently truncating unusually large remaining prose. This makes the supervised task match runtime: context-rich
   teacher labels, first-message-only student input.
 
   **Quality and splits.** Before training, manually audit a deterministic, purpose- and
