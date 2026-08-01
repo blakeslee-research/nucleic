@@ -96,7 +96,7 @@ private struct IntelligenceOrchestraArc: Shape {
 ///   place; Reduce Motion and the settled state leave only the level's base fill.
 ///
 /// The level is never conveyed by hue alone (`ColorVisionMode` palettes vary): fill length,
-/// detent dots, and the fixed-width level name all carry it too.
+/// detent dots, and the accessibility value all carry it too.
 struct IntelligenceSlider: View {
     @Binding var level: IntelligenceLevel
     @Binding var orchestraTier: IntelligenceOrchestraTier?
@@ -112,7 +112,7 @@ struct IntelligenceSlider: View {
     /// The in-session host's compatibility path: its `ChatInputField` publishes draft changes
     /// from the active window rather than passing the draft through its currently locked view.
     var stopsShimmerAfterRelease: Bool = false
-    /// During a gesture, reports the same provisional Orchestra state used by the label.
+    /// During a gesture, reports the provisional Orchestra state used by the mounting composer.
     /// `nil` means the gesture ended and the committed binding is authoritative again.
     var onOrchestraPreviewChanged: ((Bool?) -> Void)? = nil
 
@@ -126,8 +126,8 @@ struct IntelligenceSlider: View {
     /// A pull that begins on Orchestra mirrors the elastic curve so the stretched knob
     /// contracts back toward Max instead of materializing there halfway through the gesture.
     @State private var dragStartedFromOrchestra = false
-    /// The nub is an interaction affordance rather than persistent decoration. The fill,
-    /// detents, and label retain the level while it is hidden.
+    /// The nub is an interaction affordance rather than persistent decoration. The fill and
+    /// detents retain the level while it is hidden.
     @State private var hoveringTrack = false
     /// Empty composers shimmer continuously. Non-empty text edits pause this until the
     /// composer's three-second inactivity debounce completes.
@@ -157,9 +157,8 @@ struct IntelligenceSlider: View {
     /// The nub center's travel inset from the track ends (half the nub, so it never
     /// overhangs the capsule).
     private var inset: CGFloat { nubSize / 2 }
-    /// Fixed footprint in the composer row (label + track); geometry inside adapts.
+    /// Fixed footprint in the composer row; geometry inside adapts.
     static let preferredWidth: CGFloat = 240
-    private static let labelWidth: CGFloat = 64
     private let controlHeight: CGFloat = 28
 
     /// Preview the active lane immediately during a drag; bindings still commit on release.
@@ -189,79 +188,69 @@ struct IntelligenceSlider: View {
     private var isBright: Bool { enabled || orchestraTier != nil }
 
     var body: some View {
-        HStack(spacing: 8) {
-            // The level name carries the value for color-vision users and Reduce Motion —
-            // fixed width so Quick → Balanced can't reflow the composer row (StreakBadge's
-            // pinned-frame rule).
-            Text(displayedName)
-                .font(.caption)
-                .foregroundStyle(isBright ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
-                .monospacedDigit()
-                .frame(width: Self.labelWidth, alignment: .leading)
-            track
-        }
-        .frame(width: Self.preferredWidth, height: controlHeight)
-        .opacity(isBright ? 1 : 0.5)
-        .focusable(isInteractive)
-        // Keep arrow-key adjustment without macOS drawing its persistent blue focus
-        // rectangle around this custom-shaped control after a pointer click.
-        .focusEffectDisabled()
-        .focused($focused)
-        .onMoveCommand { direction in
-            guard isInteractive else { return }
-            switch direction {
-            case .left: step(-1)
-            case .right: step(+1)
-            default: break
+        track
+            .frame(width: Self.preferredWidth, height: controlHeight)
+            .opacity(isBright ? 1 : 0.5)
+            .focusable(isInteractive)
+            // Keep arrow-key adjustment without macOS drawing its persistent blue focus
+            // rectangle around this custom-shaped control after a pointer click.
+            .focusEffectDisabled()
+            .focused($focused)
+            .onMoveCommand { direction in
+                guard isInteractive else { return }
+                switch direction {
+                case .left: step(-1)
+                case .right: step(+1)
+                default: break
+                }
             }
-        }
-        .accessibilityRepresentation {
-            Slider(
-                value: Binding(
-                    get: { Double(level.rawValue) },
-                    set: {
-                        guard let next = IntelligenceLevel(rawValue: Int($0.rounded())) else {
-                            return
+            .accessibilityRepresentation {
+                Slider(
+                    value: Binding(
+                        get: { Double(level.rawValue) },
+                        set: {
+                            guard let next = IntelligenceLevel(rawValue: Int($0.rounded())) else {
+                                return
+                            }
+                            setLevel(next)
                         }
-                        setLevel(next)
-                    }
-                ),
-                in: 1...Double(IntelligenceLevel.allCases.count), step: 1
-            ) {
-                Text("Intelligence")
+                    ),
+                    in: 1...Double(IntelligenceLevel.allCases.count), step: 1
+                ) {
+                    Text("Intelligence")
+                }
+                .disabled(!isInteractive)
             }
-            .disabled(!isInteractive)
-        }
-        .accessibilityValue(Text(displayedName))
-        .help(
-            "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
-                + "then pull across the short gap to the Orchestra constellation.")
-        .onAppear { DispatchQueue.main.async { settled = true } }
-        .onDisappear { onOrchestraPreviewChanged?(nil) }
-        .onReceive(NotificationCenter.default.publisher(for: .composerTextDidChange)) {
-            notification in
-            guard stopsShimmerAfterRelease,
-                  let sourceWindow = notification.object as? NSWindow,
-                  sourceWindow === NSApp.keyWindow,
-                  let text = notification.userInfo?[ComposerTextChangeNotification.textKey]
-                    as? String
-            else { return }
-            observedComposerText = text
-        }
-        .task(id: effectiveComposerText) {
-            guard !effectiveComposerText.isEmpty else {
+            .accessibilityValue(Text(displayedName))
+            .help(
+                "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
+                    + "then pull across the short gap to the Orchestra constellation.")
+            .onAppear { DispatchQueue.main.async { settled = true } }
+            .onDisappear { onOrchestraPreviewChanged?(nil) }
+            .onReceive(NotificationCenter.default.publisher(for: .composerTextDidChange)) {
+                notification in
+                guard stopsShimmerAfterRelease,
+                      let sourceWindow = notification.object as? NSWindow,
+                      sourceWindow === NSApp.keyWindow,
+                      let text = notification.userInfo?[ComposerTextChangeNotification.textKey]
+                        as? String
+                else { return }
+                observedComposerText = text
+            }
+            .task(id: effectiveComposerText) {
+                guard !effectiveComposerText.isEmpty else {
+                    energyAnimating = true
+                    return
+                }
+                energyAnimating = false
+                do {
+                    try await Task.sleep(for: .seconds(3))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
                 energyAnimating = true
-                return
             }
-            energyAnimating = false
-            do {
-                try await Task.sleep(for: .seconds(3))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            energyAnimating = true
-        }
     }
 
     private var track: some View {
@@ -722,11 +711,23 @@ struct IntelligenceRoutePreview: View {
 }
 
 private struct IntelligenceRoutePlaceholder: View {
+    var body: some View {
+        HStack(spacing: 7) {
+            IntelligenceRoutePlaceholderStripe(width: 96)
+            IntelligenceRoutePlaceholderStripe(width: 44)
+        }
+    }
+}
+
+/// Separate model and effort skeletons make the eventual two-part decision legible before its
+/// text arrives. Each stripe owns its own clipped sweep so light never bridges the gap.
+private struct IntelligenceRoutePlaceholderStripe: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sweep = false
 
-    private let width: CGFloat = 132
-    private let highlightWidth: CGFloat = 48
+    var width: CGFloat
+
+    private var highlightWidth: CGFloat { min(42, width * 0.44) }
 
     var body: some View {
         Capsule()

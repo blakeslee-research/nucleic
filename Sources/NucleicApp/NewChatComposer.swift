@@ -97,14 +97,14 @@ struct NewChatComposer: View {
                 layoutAnimationsEnabled = true
             }
             // Classify-as-you-type: the id-keyed task auto-cancels while typing, then runs after
-            // 1.5 seconds of quiet. The service filters punctuation/typo-sized edits after a
+            // 700 ms of quiet. The service filters punctuation/typo-sized edits after a
             // verdict, avoiding repeated AFM/escalation work on changes that cannot affect routing.
             .task(id: purposeClassificationTaskID) {
                 guard intelligenceRoutingActive, !orchestraSelected,
                       let purposeService,
                       purposeService.prepareDraftChange(draft)
                 else { return }
-                try? await Task.sleep(for: .milliseconds(1_500))
+                try? await Task.sleep(for: .milliseconds(700))
                 guard !Task.isCancelled else { return }
                 await purposeService.draftChanged(draft)
             }
