@@ -2993,7 +2993,12 @@ struct AppStoreTests {
         // …and opening it replays the prior transcript.
         store2.openSessionID = sessionID
         await waitFor { !store2.openTranscript.isEmpty }
+        await waitFor { store2.openTranscriptReadySessionID == sessionID }
+        await waitFor {
+            store2.openTranscriptSettledHistory?.canonicalToolPayloadsHydrated == true
+        }
         #expect(store2.hasControllerForTesting(sessionID))
+        #expect(store2.openTranscriptSettledHistory?.watermarkSequence == store2.openTranscript.last?.seq)
         #expect(store2.openTranscript.contains {
             if case .assistantText(let c) = $0.kind { return c.text == "hello" } else { return false }
         })

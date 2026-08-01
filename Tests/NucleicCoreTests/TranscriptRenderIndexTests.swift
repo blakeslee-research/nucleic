@@ -275,6 +275,201 @@ import Testing
     try TranscriptHeaderRewriter.rewrite(at: url, to: replacement)
 
     #expect(!FileManager.default.fileExists(atPath: TranscriptRenderIndex.url(for: url).path))
+    #expect(
+      !FileManager.default.fileExists(
+        atPath: TranscriptRenderIndex.settledHistoryURL(for: url).path))
     #expect(try TranscriptReader(url: url).read().events.count == 1)
+  }
+
+  @Test func settledHistoryCoalescesObsoleteDeltasAndReadsOnlyTheTail() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let writer = try TranscriptWriter(url: url, header: header)
+    try await writer.append(
+      event(.userText(TextChunk(messageID: "user-1", text: "Go", isPartial: false))))
+    for index in 0..<1_000 {
+      try await writer.append(
+        event(.assistantText(TextChunk(
+          messageID: "answer-1", text: "\(index),", isPartial: true))))
+    }
+    let finalText = String(repeating: "The finalized answer. ", count: 4_000)
+    try await writer.append(
+      event(.assistantText(TextChunk(
+        messageID: "answer-1", text: finalText, isPartial: false))))
+    _ = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.append(
+      event(.userText(TextChunk(messageID: "user-2", text: "Again", isPartial: false))))
+    try await writer.append(
+      event(.assistantText(TextChunk(
+        messageID: "answer-2", text: "Second answer", isPartial: false))))
+    let finished = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    let tail = try await writer.append(
+      event(.userText(TextChunk(messageID: "user-3", text: "One more", isPartial: false))))
+    try await writer.close()
+
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let validation = try reader.validate(expectedLastSequence: tail.seq)
+    let settled = try #require(try reader.readSettledHistory(validation: validation))
+    #expect(settled.watermarkSequence == finished.seq)
+    #expect(settled.events.count < 10)
+    let answer = try #require(settled.events.first { event in
+      if case .assistantText = event.kind { return true }
+      return false
+    })
+    guard case .assistantText(let chunk) = answer.kind else {
+      Issue.record("expected compact assistant text")
+      return
+    }
+    #expect(chunk.text == finalText)
+    #expect(!chunk.isPartial)
+
+    let suffix = try reader.readForwardBatch(
+      startingAtByteOffset: settled.renderIndexByteOffset,
+      maximumRecords: 10, maximumEncodedBytes: 1_000_000)
+    #expect(suffix.records.map(\.sequence) == [tail.seq])
+    #expect(suffix.nextByteOffset == nil)
+
+    let canonical = try TranscriptReader(url: url).read().events
+    let reference = TranscriptProjection.items(canonical, worktreeRoot: nil)
+    let projector = IncrementalTranscriptProjection()
+    projector.setSettledPrefix(settled)
+    let projected = projector.update(events: [tail], worktreeRoot: nil)
+    #expect(projected.items == reference.items)
+    #expect(projected.lockLines == reference.lockLines)
+    let rootedSeeded = projector.update(events: [tail], worktreeRoot: "/tmp/wt")
+    let rootedReference = TranscriptProjection.items(canonical, worktreeRoot: "/tmp/wt")
+    #expect(rootedSeeded.items == rootedReference.items)
+    #expect(rootedSeeded.lockLines == rootedReference.lockLines)
+    projector.setSettledPrefix(nil)
+    let canonicalFallback = projector.update(events: canonical, worktreeRoot: "/tmp/wt")
+    #expect(canonicalFallback.items == rootedReference.items)
+    #expect(canonicalFallback.lockLines == rootedReference.lockLines)
+  }
+
+  @Test func settledHistoryKeepsLargeToolBodiesOutOfTheCheckpoint() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let writer = try TranscriptWriter(url: url, header: header)
+    let inputSentinel = "UNSETTLED-INPUT-SENTINEL"
+    let resultSentinel = "UNSETTLED-RESULT-SENTINEL"
+    try await writer.append(event(.toolCallCompleted(ToolCall(
+      toolCallID: "large-tool", name: "Write",
+      input: ["file_path": .string("/tmp/large"),
+              "content": .string(String(repeating: "i", count: 100_000) + inputSentinel)]))))
+    try await writer.append(event(.toolResult(ToolResult(
+      toolCallID: "large-tool",
+      content: .string(String(repeating: "o", count: 200_000) + resultSentinel),
+      isError: false))))
+    let finished = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.close()
+
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let validation = try reader.validate(expectedLastSequence: finished.seq)
+    let settled = try #require(try reader.readSettledHistory(validation: validation))
+    let encoded = try Data(contentsOf: TranscriptRenderIndex.settledHistoryURL(for: url))
+    let canonicalSize = try Data(contentsOf: url).count
+    let encodedText = String(decoding: encoded, as: UTF8.self)
+    #expect(!encodedText.contains(inputSentinel))
+    #expect(!encodedText.contains(resultSentinel))
+    #expect(encoded.count < canonicalSize / 20)
+
+    let items = TranscriptProjection.items(settled.events)
+    let tool = try #require(items.first { item in
+      if case .tool = item { return true }
+      return false
+    })
+    guard case .tool(_, let call, let result, let isFinished, _) = tool else {
+      Issue.record("expected compact tool")
+      return
+    }
+    #expect(call.toolCallID == "large-tool")
+    #expect(isFinished)
+    #expect((result?.content.stringValue?.utf8.count ?? 0)
+      <= TranscriptRenderIndex.maximumPlainTextExcerptBytes)
+
+    let canonical = try TranscriptReader(url: url).read().events
+    let hydrated = settled.hydratingToolPayloads(from: canonical)
+    #expect(hydrated.canonicalToolPayloadsHydrated)
+    let hydratedItems = TranscriptProjection.items(hydrated.events)
+    #expect(hydratedItems == TranscriptProjection.items(canonical))
+    guard case .tool(_, let hydratedCall, let hydratedResult, _, _) = hydratedItems[0] else {
+      Issue.record("expected hydrated tool")
+      return
+    }
+    #expect(hydratedCall.input["content"]?.stringValue?.hasSuffix(inputSentinel) == true)
+    #expect(hydratedResult?.content.stringValue?.hasSuffix(resultSentinel) == true)
+  }
+
+  @Test func staleSettledCursorFailsClosedWithoutInvalidatingCanonicalHistory() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let writer = try TranscriptWriter(url: url, header: header)
+    try await writer.append(
+      event(.assistantText(TextChunk(messageID: "m", text: "done", isPartial: false))))
+    let finished = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.close()
+
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let validation = try reader.validate(expectedLastSequence: finished.seq)
+    let settled = try #require(try reader.readSettledHistory(validation: validation))
+    let snapshotURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    let original = String(decoding: try Data(contentsOf: snapshotURL), as: UTF8.self)
+    let stale = original.replacingOccurrences(
+      of: "\"renderIndexByteEndOffset\":\(settled.renderIndexByteOffset)",
+      with: "\"renderIndexByteEndOffset\":\(settled.renderIndexByteOffset - 1)")
+    try Data(stale.utf8).write(to: snapshotURL, options: .atomic)
+
+    #expect(throws: TranscriptRenderIndex.IndexError.self) {
+      _ = try reader.readSettledHistory(validation: validation)
+    }
+    #expect(try TranscriptReader(url: url).read().events.last?.seq == finished.seq)
+    #expect(try reader.validate(expectedLastSequence: finished.seq).lastSequence == finished.seq)
+  }
+
+  @Test func missingSettledHistoryRebuildsFromDecodedEvents() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let writer = try TranscriptWriter(url: url, header: header)
+    try await writer.append(
+      event(.assistantText(TextChunk(messageID: "m", text: "done", isPartial: false))))
+    let finished = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.close()
+    let events = try TranscriptReader(url: url).read().events
+
+    try TranscriptRenderIndex.invalidateSettledHistory(for: url)
+    try TranscriptRenderIndex.rebuildSettledHistory(transcriptURL: url, events: events)
+
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let validation = try reader.validate(expectedLastSequence: finished.seq)
+    let settled = try #require(try reader.readSettledHistory(validation: validation))
+    #expect(settled.watermarkSequence == finished.seq)
+    #expect(settled.events.contains { event in
+      if case .assistantText(let chunk) = event.kind { return chunk.text == "done" }
+      return false
+    })
+  }
+
+  @Test func sequenceDiscontinuityDisablesOnlyTheSettledCheckpoint() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let writer = try TranscriptWriter(url: url, header: header)
+    try await writer.appendVerbatim(event(
+      .assistantText(TextChunk(messageID: "m1", text: "one", isPartial: false)), seq: 1))
+    try await writer.appendVerbatim(event(
+      .assistantText(TextChunk(messageID: "m3", text: "three", isPartial: false)), seq: 3))
+    let finished = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.close()
+
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let validation = try reader.validate(expectedLastSequence: finished.seq)
+    #expect(try reader.readSettledHistory(validation: validation) == nil)
+    #expect(try TranscriptReader(url: url).read().events.map(\.seq) == [1, 3, 4])
+    #expect(try reader.readReverseBatch(maximumRecords: 10).records.map(\.sequence) == [1, 3, 4])
   }
 }

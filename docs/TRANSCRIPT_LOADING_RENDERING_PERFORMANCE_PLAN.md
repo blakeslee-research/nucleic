@@ -5,7 +5,8 @@
 [TRANSCRIPT_INCREMENTAL_PROJECTION.md](TRANSCRIPT_INCREMENTAL_PROJECTION.md).*
 
 **Status: in progress (P0 measurement seam started; P1 render index, P2 demand-driven controller
-reconstruction, P3 card presentation models, and P4 cost-aware virtualization implemented).**
+reconstruction, P3 card presentation models, P4 cost-aware virtualization, and P5 settled-history
+snapshots implemented).**
 Existing incremental projection, Markdown caching, tail-first preview, and native-list virtualization
 remain valuable foundations. This plan addresses the remaining cost of decoding large non-text
 payloads and constructing complex transcript cards.
@@ -336,6 +337,23 @@ Additional bounds:
 - include always-visible plan/git Markdown in visible-segment prewarm.
 
 ### P5 — Add settled-history snapshots for delta-heavy sessions
+
+Implementation status (2026-08-01): completed turns now append compact, independently rebuildable
+records to `transcript.render-settled.jsonl`. Each record coalesces finalized prose, retains bounded
+tool skeletons, omits obsolete input/text deltas and hidden raw telemetry, and carries canonical plus
+render-index byte watermarks. Startup validates identity, schema, revert epoch, byte boundaries, and
+sequence continuity, seeds the incremental projector once from all valid settled turns, then pages
+only post-watermark index records. Canonical controller hydration remains authoritative; ordinary
+rendering keeps the compact seed across that handoff and rehydrates its tool payloads off-main from
+the decoded canonical array for exact disclosure, while advanced detail explicitly reprojects
+canonical history. Writers checkpoint on `runFinished`, resumed writers prime only the unsettled
+suffix, and background fallback rebuilds stream records without retaining a second event-sized
+array. Revert/header transfer rewrites invalidate or rebuild the companion; corruption and sequence
+gaps fall back without affecting the canonical transcript or P1 index. The kill switch is
+`NUCLEIC_TRANSCRIPT_SETTLED_SNAPSHOTS=0` (or
+`--disable-transcript-settled-snapshots`). Focused tests cover multi-turn/delta compaction, seeded
+projection equivalence and canonical fallback, large lazy tool bodies, cursor corruption, missing
+snapshot rebuild, sequence discontinuity, and selected-session relaunch.
 
 The render index should optionally checkpoint settled projected messages/turns. Once a turn is
 complete, store a derived representation containing finalized prose, finalized tool skeletons, and

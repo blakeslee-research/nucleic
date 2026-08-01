@@ -9,6 +9,7 @@ import Foundation
 /// rebuild this derived file at background QoS.
 public enum TranscriptRenderIndex {
   public static let currentSchemaVersion = 1
+  public static let currentSettledHistorySchemaVersion = 1
   public static let maximumDisplayLabelBytes = 160
   public static let maximumDisplayDetailBytes = 512
   public static let maximumPlainTextExcerptBytes = 2_048
@@ -16,6 +17,28 @@ public enum TranscriptRenderIndex {
   /// `transcript.jsonl` -> `transcript.render-index.jsonl`.
   public static func url(for transcriptURL: URL) -> URL {
     transcriptURL.deletingPathExtension().appendingPathExtension("render-index.jsonl")
+  }
+
+  /// `transcript.jsonl` -> `transcript.render-settled.jsonl`.
+  ///
+  /// This second derived stream contains one compact record per completed turn. Keeping it
+  /// separate from the per-event render index is important for delta-heavy histories: finding a
+  /// checkpoint must be proportional to completed turns/display rows, not to the hundreds of
+  /// thousands of obsolete delta records the checkpoint exists to skip.
+  public static func settledHistoryURL(for transcriptURL: URL) -> URL {
+    transcriptURL.deletingPathExtension().appendingPathExtension("render-settled.jsonl")
+  }
+
+  /// Emergency rollout switch. The canonical transcript and ordinary render index remain fully
+  /// usable when this is disabled; only settled-prefix seeding is bypassed.
+  public static var settledHistoryEnabled: Bool {
+    let environment = ProcessInfo.processInfo.environment
+    if let value = environment["NUCLEIC_TRANSCRIPT_SETTLED_SNAPSHOTS"]?.lowercased(),
+      ["0", "false", "no", "off"].contains(value)
+    {
+      return false
+    }
+    return !ProcessInfo.processInfo.arguments.contains("--disable-transcript-settled-snapshots")
   }
 
   public struct Header: Sendable, Codable, Equatable {
@@ -188,6 +211,127 @@ public enum TranscriptRenderIndex {
     }
   }
 
+  public struct ForwardBatch: Sendable, Equatable {
+    public let records: [Record]
+    /// Byte cursor immediately after this page in the index JSONL. Nil means EOF.
+    public let nextByteOffset: Int?
+
+    public init(records: [Record], nextByteOffset: Int?) {
+      self.records = records
+      self.nextByteOffset = nextByteOffset
+    }
+  }
+
+  public struct SettledHistoryHeader: Sendable, Codable, Equatable {
+    public let schemaVersion: Int
+    public let renderIndexSchemaVersion: Int
+    public let transcriptID: SessionID
+    public let backend: BackendID
+    public let revertEpoch: UInt64
+    public let canonicalHeaderByteLength: UInt64
+
+    public init(
+      schemaVersion: Int = TranscriptRenderIndex.currentSettledHistorySchemaVersion,
+      renderIndexSchemaVersion: Int = TranscriptRenderIndex.currentSchemaVersion,
+      transcriptID: SessionID,
+      backend: BackendID,
+      revertEpoch: UInt64,
+      canonicalHeaderByteLength: UInt64
+    ) {
+      self.schemaVersion = schemaVersion
+      self.renderIndexSchemaVersion = renderIndexSchemaVersion
+      self.transcriptID = transcriptID
+      self.backend = backend
+      self.revertEpoch = revertEpoch
+      self.canonicalHeaderByteLength = canonicalHeaderByteLength
+    }
+  }
+
+  /// One independently rebuildable settled turn. `events` is event-shaped projection input:
+  /// finalized prose is coalesced to one event per message, tool input/output is represented by
+  /// the same bounded skeleton contract as render-index preview, and hidden raw/delta records are
+  /// omitted. The canonical sequence/byte ranges remain the authority for every exact consumer.
+  public struct SettledTurn: Sendable, Codable, Equatable {
+    public let lowerSequence: UInt64
+    public let upperSequence: UInt64
+    public let canonicalByteEndOffset: UInt64
+    /// Offset immediately after the matching terminal record in `render-index.jsonl`.
+    public let renderIndexByteEndOffset: Int
+    public let events: [AgentEvent]
+
+    public init(
+      lowerSequence: UInt64,
+      upperSequence: UInt64,
+      canonicalByteEndOffset: UInt64,
+      renderIndexByteEndOffset: Int,
+      events: [AgentEvent]
+    ) {
+      self.lowerSequence = lowerSequence
+      self.upperSequence = upperSequence
+      self.canonicalByteEndOffset = canonicalByteEndOffset
+      self.renderIndexByteEndOffset = renderIndexByteEndOffset
+      self.events = events
+    }
+  }
+
+  /// All valid settled chunks through the latest watermark. The compact event list is suitable
+  /// only for ordinary collapsed display; replay/export/search/debug continue to use canonical
+  /// events. `renderIndexByteOffset` is the O(1) cursor for reading the live canonical tail.
+  public struct SettledHistory: Sendable, Equatable {
+    public let events: [AgentEvent]
+    public let watermarkSequence: UInt64
+    public let canonicalByteOffset: UInt64
+    public let renderIndexByteOffset: Int
+    public let canonicalToolPayloadsHydrated: Bool
+
+    public init(
+      events: [AgentEvent], watermarkSequence: UInt64,
+      canonicalByteOffset: UInt64, renderIndexByteOffset: Int,
+      canonicalToolPayloadsHydrated: Bool = false
+    ) {
+      self.events = events
+      self.watermarkSequence = watermarkSequence
+      self.canonicalByteOffset = canonicalByteOffset
+      self.renderIndexByteOffset = renderIndexByteOffset
+      self.canonicalToolPayloadsHydrated = canonicalToolPayloadsHydrated
+    }
+
+    /// Replace bounded tool skeletons with canonical payloads after controller hydration, without
+    /// reintroducing obsolete deltas or re-folding the canonical prefix. This restores ordinary
+    /// disclosure/copy behavior while keeping projection proportional to finalized rows.
+    public func hydratingToolPayloads(from canonicalEvents: [AgentEvent]) -> SettledHistory {
+      var starts: [String: AgentEvent] = [:]
+      var completions: [String: AgentEvent] = [:]
+      var results: [String: AgentEvent] = [:]
+      for event in canonicalEvents {
+        if event.seq > watermarkSequence { break }
+        switch event.kind {
+        case .toolCallStarted(let call): starts[call.toolCallID] = event
+        case .toolCallCompleted(let call): completions[call.toolCallID] = event
+        case .toolResult(let result): results[result.toolCallID] = event
+        default: break
+        }
+      }
+      let hydrated = events.map { compact -> AgentEvent in
+        switch compact.kind {
+        case .toolCallStarted(let call):
+          return starts[call.toolCallID] ?? compact
+        case .toolCallCompleted(let call):
+          return completions[call.toolCallID] ?? compact
+        case .toolResult(let result):
+          return results[result.toolCallID] ?? compact
+        default:
+          return compact
+        }
+      }
+      return SettledHistory(
+        events: hydrated, watermarkSequence: watermarkSequence,
+        canonicalByteOffset: canonicalByteOffset,
+        renderIndexByteOffset: renderIndexByteOffset,
+        canonicalToolPayloadsHydrated: true)
+    }
+  }
+
   public enum IndexError: Error, Sendable, Equatable, CustomStringConvertible {
     case missing
     case unsupportedSchema(Int)
@@ -335,6 +479,149 @@ public enum TranscriptRenderIndex {
       if upper <= recordsStart { exhausted = true }
       let next = exhausted ? nil : data.distance(from: data.startIndex, to: upper)
       return ReverseBatch(records: newestFirst.reversed(), nextByteOffset: next)
+    }
+
+    /// Read lightweight records forward from an exact settled-history cursor. This is the
+    /// checkpoint counterpart to reverse paging: it visits only the still-live events after the
+    /// latest settled turn, never the obsolete deltas before it.
+    public func readForwardBatch(
+      startingAtByteOffset byteOffset: Int,
+      maximumRecords: Int = 96,
+      maximumEncodedBytes: Int = 256 * 1024
+    ) throws -> ForwardBatch {
+      let recordLimit = max(1, maximumRecords)
+      let byteLimit = max(1, maximumEncodedBytes)
+      let data = try Data(contentsOf: indexURL, options: .mappedIfSafe)
+      guard let headerLF = data.firstIndex(of: 0x0A) else {
+        throw IndexError.corrupt("missing header line")
+      }
+      let recordsStart = data.index(after: headerLF)
+      guard byteOffset >= data.distance(from: data.startIndex, to: recordsStart),
+        byteOffset <= data.count
+      else { throw IndexError.stale("settled render-index cursor is outside the file") }
+
+      var lower = data.index(data.startIndex, offsetBy: byteOffset)
+      if lower < data.endIndex, lower > data.startIndex, data[data.index(before: lower)] != 0x0A {
+        throw IndexError.stale("settled render-index cursor is not on a record boundary")
+      }
+      let decoder = Self.decoder()
+      var records: [Record] = []
+      records.reserveCapacity(recordLimit)
+      var encodedBytes = 0
+      while lower < data.endIndex, records.count < recordLimit, encodedBytes < byteLimit {
+        if Task.isCancelled { throw CancellationError() }
+        let newline = data[lower...].firstIndex(of: 0x0A)
+        let upper = newline ?? data.endIndex
+        var line = data[lower..<upper]
+        if line.last == 0x0D { line = line.dropLast() }
+        lower = newline.map { data.index(after: $0) } ?? data.endIndex
+        guard !line.isEmpty else { continue }
+        do {
+          records.append(try decoder.decode(Record.self, from: Data(line)))
+        } catch {
+          throw IndexError.corrupt("invalid forward record")
+        }
+        encodedBytes += line.count
+      }
+      let next = lower >= data.endIndex
+        ? nil : data.distance(from: data.startIndex, to: lower)
+      return ForwardBatch(records: records, nextByteOffset: next)
+    }
+
+    /// Load and validate the compact settled prefix. A missing/invalid companion is an ordinary
+    /// cache miss: callers fall back to reverse index paging or canonical decoding.
+    public func readSettledHistory(validation: Validation) throws -> SettledHistory? {
+      guard TranscriptRenderIndex.settledHistoryEnabled else { return nil }
+      let settledURL = TranscriptRenderIndex.settledHistoryURL(for: transcriptURL)
+      guard FileManager.default.fileExists(atPath: settledURL.path) else { return nil }
+      let data = try Data(contentsOf: settledURL, options: .mappedIfSafe)
+      guard !data.isEmpty, let firstLF = data.firstIndex(of: 0x0A) else {
+        throw IndexError.corrupt("settled history is missing its header")
+      }
+      let decoder = Self.decoder()
+      let header: SettledHistoryHeader
+      do {
+        header = try decoder.decode(SettledHistoryHeader.self, from: Data(data[..<firstLF]))
+      } catch {
+        throw IndexError.corrupt("invalid settled-history header")
+      }
+      guard header.schemaVersion == currentSettledHistorySchemaVersion,
+        header.renderIndexSchemaVersion == currentSchemaVersion
+      else { throw IndexError.unsupportedSchema(header.schemaVersion) }
+      guard header.transcriptID == validation.header.transcriptID,
+        header.backend == validation.header.backend,
+        header.revertEpoch == validation.header.revertEpoch,
+        header.canonicalHeaderByteLength == validation.header.canonicalHeaderByteLength
+      else { throw IndexError.stale("settled-history identity changed") }
+
+      var compactEvents: [AgentEvent] = []
+      var expectedLower: UInt64 = 1
+      var latest: SettledTurn?
+      var lineStart = data.index(after: firstLF)
+      while lineStart < data.endIndex {
+        if Task.isCancelled { throw CancellationError() }
+        let newline = data[lineStart...].firstIndex(of: 0x0A)
+        let contentEnd = newline ?? data.endIndex
+        var content = data[lineStart..<contentEnd]
+        if content.last == 0x0D { content = content.dropLast() }
+        lineStart = newline.map { data.index(after: $0) } ?? data.endIndex
+        guard !content.isEmpty else { continue }
+        let chunk: SettledTurn
+        do {
+          chunk = try decoder.decode(SettledTurn.self, from: Data(content))
+        } catch {
+          throw IndexError.corrupt("invalid settled turn")
+        }
+        guard chunk.lowerSequence == expectedLower,
+          chunk.upperSequence >= chunk.lowerSequence,
+          chunk.upperSequence <= validation.lastSequence,
+          chunk.canonicalByteEndOffset <= validation.canonicalFileSize,
+          chunk.renderIndexByteEndOffset > 0
+        else { throw IndexError.stale("settled-turn sequence or byte range changed") }
+        if let prior = latest {
+          guard chunk.canonicalByteEndOffset > prior.canonicalByteEndOffset,
+            chunk.renderIndexByteEndOffset > prior.renderIndexByteEndOffset
+          else { throw IndexError.corrupt("settled-turn watermarks do not advance") }
+        }
+        guard chunk.events.allSatisfy({
+          $0.sessionID == header.transcriptID && $0.backend == header.backend
+            && $0.seq >= chunk.lowerSequence && $0.seq <= chunk.upperSequence
+        }), chunk.events.contains(where: {
+          guard $0.seq == chunk.upperSequence else { return false }
+          if case .runFinished = $0.kind { return true }
+          return false
+        })
+        else { throw IndexError.corrupt("settled event lies outside its canonical sequence range") }
+        compactEvents.append(contentsOf: chunk.events)
+        latest = chunk
+        guard chunk.upperSequence < UInt64.max else {
+          throw IndexError.corrupt("settled sequence overflows")
+        }
+        expectedLower = chunk.upperSequence + 1
+      }
+      guard let latest else { return nil }
+
+      // Validate both byte watermarks against the render index. The first tail record must be the
+      // canonical successor, or EOF when the transcript is exactly settled. This catches stale
+      // snapshots, index rebuild offset drift, truncation, and sequence discontinuity without
+      // decoding historical canonical events.
+      let tail = try readForwardBatch(
+        startingAtByteOffset: latest.renderIndexByteEndOffset,
+        maximumRecords: 1, maximumEncodedBytes: 1)
+      if let first = tail.records.first {
+        guard first.sequence == latest.upperSequence + 1,
+          first.canonicalByteOffset == latest.canonicalByteEndOffset
+        else { throw IndexError.stale("settled-history tail is discontinuous") }
+      } else {
+        guard latest.upperSequence == validation.lastSequence,
+          latest.canonicalByteEndOffset == validation.canonicalFileSize
+        else { throw IndexError.stale("settled-history tail is missing") }
+      }
+      return SettledHistory(
+        events: compactEvents,
+        watermarkSequence: latest.upperSequence,
+        canonicalByteOffset: latest.canonicalByteEndOffset,
+        renderIndexByteOffset: latest.renderIndexByteEndOffset)
     }
 
     /// Decode one complete canonical event by its indexed range and verify that the address
@@ -526,6 +813,14 @@ public enum TranscriptRenderIndex {
       try manager.moveItem(at: temporary, to: destination)
     }
     installed = true
+    // Settled checkpoints are optional and must never make a valid render-index rebuild fail.
+    // Rebuild them only when the caller already owns canonical events; a no-events rebuild keeps
+    // its streaming memory bound and simply leaves P5 as a cache miss until the ordinary
+    // preparation path supplies that array.
+    try? invalidateSettledHistory(for: transcriptURL)
+    if let knownEvents, settledHistoryEnabled {
+      try? rebuildSettledHistory(transcriptURL: transcriptURL, events: knownEvents)
+    }
   }
 
   /// Delete only the rebuildable sidecar. Canonical transcript bytes are never touched.
@@ -534,6 +829,74 @@ public enum TranscriptRenderIndex {
     if FileManager.default.fileExists(atPath: indexURL.path) {
       try FileManager.default.removeItem(at: indexURL)
     }
+    try invalidateSettledHistory(for: transcriptURL)
+  }
+
+  public static func invalidateSettledHistory(for transcriptURL: URL) throws {
+    let settledURL = settledHistoryURL(for: transcriptURL)
+    if FileManager.default.fileExists(atPath: settledURL.path) {
+      try FileManager.default.removeItem(at: settledURL)
+    }
+  }
+
+  /// Rebuild only P5's compact settled-turn stream from an already-decoded canonical history and
+  /// a valid render index. Used when an older installation has a P1 index but no P5 companion.
+  public static func rebuildSettledHistory(
+    transcriptURL: URL, events: [AgentEvent]
+  ) throws {
+    guard settledHistoryEnabled else {
+      try? invalidateSettledHistory(for: transcriptURL)
+      return
+    }
+    let reader = Reader(transcriptURL: transcriptURL)
+    let validation = try reader.validate(expectedLastSequence: events.last?.seq ?? 0)
+    let indexData = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe)
+    guard let headerLF = indexData.firstIndex(of: 0x0A) else {
+      throw IndexError.corrupt("missing render-index header")
+    }
+    let decoder = Reader.decoder()
+    let destination = settledHistoryURL(for: transcriptURL)
+    let appender = try TranscriptSettledHistoryAppender(
+      newHistoryAt: destination,
+      transcriptHeader: validation.transcriptHeader,
+      canonicalHeaderBytes: Int(validation.header.canonicalHeaderByteLength))
+    var eventIndex = 0
+    var lineStart = indexData.index(after: headerLF)
+    do {
+      while lineStart < indexData.endIndex {
+        if eventIndex.isMultiple(of: 256), Task.isCancelled { throw CancellationError() }
+        let newline = indexData[lineStart...].firstIndex(of: 0x0A)
+        let contentEnd = newline ?? indexData.endIndex
+        var content = indexData[lineStart..<contentEnd]
+        if content.last == 0x0D { content = content.dropLast() }
+        let lineEnd = newline.map { indexData.index(after: $0) } ?? indexData.endIndex
+        if !content.isEmpty {
+          guard eventIndex < events.count else {
+            throw IndexError.stale("render-index event count exceeds canonical history")
+          }
+          let record = try decoder.decode(Record.self, from: Data(content))
+          let event = events[eventIndex]
+          guard record.sequence == event.seq, record.kind == event.kind.tag else {
+            throw IndexError.stale("render-index record no longer matches canonical history")
+          }
+          try appender.consume(
+            event: event, record: record,
+            renderIndexByteEndOffset: indexData.distance(
+              from: indexData.startIndex, to: lineEnd))
+          eventIndex += 1
+        }
+        lineStart = lineEnd
+      }
+      guard eventIndex == events.count else {
+        throw IndexError.stale("render-index event count is shorter than canonical history")
+      }
+      try appender.sync()
+      try appender.close()
+    } catch {
+      try? appender.close()
+      try? invalidateSettledHistory(for: transcriptURL)
+      throw error
+    }
   }
 
   static func makeEncoder() -> JSONEncoder {
@@ -541,6 +904,119 @@ public enum TranscriptRenderIndex {
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     encoder.dateEncodingStrategy = .iso8601
     return encoder
+  }
+
+  /// Collapse one complete canonical turn to the minimum event-shaped input that reproduces its
+  /// ordinary projected rows. `flatItems` is deliberately the source of truth for streaming
+  /// replacement/append semantics; converting its rows back to events avoids maintaining a
+  /// second handwritten delta reducer.
+  fileprivate static func compactSettledTurn(
+    _ indexed: [(event: AgentEvent, record: Record)], header: SessionHeader
+  ) -> [AgentEvent] {
+    guard !indexed.isEmpty else { return [] }
+    var preview: [AgentEvent] = []
+    preview.reserveCapacity(indexed.count)
+    for pair in indexed {
+      let record = pair.record
+      switch pair.event.kind {
+      case .raw, .rateLimit, .codexUsage, .toolCallInputDelta:
+        continue
+      case .userText, .assistantText, .thinking, .sessionStarted, .usage,
+        .turnCompleted, .runFinished:
+        // Final prose is the point of the checkpoint and must remain exact regardless of size.
+        // Terminal/session facts are small in practice and preserve metadata/row semantics.
+        preview.append(pair.event)
+      case .toolResult:
+        preview.append(record.skeletonEvent(header: header))
+      default:
+        if record.canonicalByteLength <= 64 * 1024 {
+          preview.append(pair.event)
+        } else {
+          preview.append(record.skeletonEvent(header: header))
+        }
+      }
+    }
+
+    var firstMessageEvent: [String: AgentEvent] = [:]
+    var firstToolEvent: [String: AgentEvent] = [:]
+    var resultEvent: [String: AgentEvent] = [:]
+    var latestUsage: AgentEvent?
+    for event in preview {
+      switch event.kind {
+      case .assistantText(let chunk):
+        let key = "assistant:\(chunk.messageID)"
+        if firstMessageEvent[key] == nil { firstMessageEvent[key] = event }
+      case .thinking(let chunk):
+        let key = "thinking:\(chunk.messageID)"
+        if firstMessageEvent[key] == nil { firstMessageEvent[key] = event }
+      case .toolCallStarted(let call), .toolCallCompleted(let call):
+        if firstToolEvent[call.toolCallID] == nil { firstToolEvent[call.toolCallID] = event }
+      case .toolResult(let result):
+        resultEvent[result.toolCallID] = event
+      case .usage:
+        latestUsage = event
+      default:
+        break
+      }
+    }
+
+    var output: [AgentEvent] = []
+    output.reserveCapacity(min(preview.count, indexed.count / 2 + 8))
+    for item in TranscriptProjection.flatItems(preview) {
+      switch item {
+      case .assistant(let id, let text, _):
+        guard let source = firstMessageEvent["assistant:\(id)"],
+          case .assistantText(let original) = source.kind
+        else { continue }
+        output.append(AgentEvent(
+          sessionID: source.sessionID, seq: source.seq, at: source.at,
+          backend: source.backend, nativeType: source.nativeType,
+          kind: .assistantText(TextChunk(
+            messageID: id, text: text, isPartial: false,
+            parentToolCallID: original.parentToolCallID, routing: original.routing))))
+      case .thinking(let id, let text, _):
+        guard let source = firstMessageEvent["thinking:\(id)"],
+          case .thinking(let original) = source.kind
+        else { continue }
+        output.append(AgentEvent(
+          sessionID: source.sessionID, seq: source.seq, at: source.at,
+          backend: source.backend, nativeType: source.nativeType,
+          kind: .thinking(TextChunk(
+            messageID: id, text: text, isPartial: false,
+            parentToolCallID: original.parentToolCallID, routing: original.routing))))
+      case .tool(_, let call, let result, let finished, _):
+        guard let source = firstToolEvent[call.toolCallID] else { continue }
+        output.append(AgentEvent(
+          sessionID: source.sessionID, seq: source.seq, at: source.at,
+          backend: source.backend, nativeType: source.nativeType,
+          kind: finished ? .toolCallCompleted(call) : .toolCallStarted(call)))
+        if let result {
+          let resultSource = resultEvent[call.toolCallID] ?? source
+          output.append(AgentEvent(
+            sessionID: resultSource.sessionID, seq: resultSource.seq, at: resultSource.at,
+            backend: resultSource.backend, nativeType: resultSource.nativeType,
+            kind: .toolResult(result)))
+        }
+      case .event(let event):
+        if case .usage = event.kind { continue }
+        output.append(event)
+      case .toolGroup:
+        // `flatItems` never coalesces runs; retained for exhaustiveness if that contract changes.
+        continue
+      case .thinkingTokens:
+        continue
+      }
+    }
+    if let latestUsage {
+      // Metadata needs the latest context-window reading, but ordinary projection filters this
+      // debug row. One per settled turn is bounded and replaces arbitrary telemetry chatter.
+      let insertion = output.lastIndex {
+        if case .runFinished = $0.kind { return true }
+        return false
+      } ?? output.endIndex
+      output.insert(latestUsage, at: insertion)
+    }
+    return output
   }
 }
 
@@ -819,6 +1295,161 @@ extension TranscriptRenderIndex.Record {
   }
 }
 
+/// Append-only P5 checkpoint writer. It retains only the current unsettled turn; completed turns
+/// are immediately compacted and appended, so memory and disk growth are linear rather than a
+/// cumulative-snapshot triangle.
+final class TranscriptSettledHistoryAppender {
+  private let url: URL
+  private let handle: FileHandle
+  private let encoder: JSONEncoder
+  private let transcriptHeader: SessionHeader
+  private var pending: [(event: AgentEvent, record: TranscriptRenderIndex.Record)] = []
+  private var expectedSequence: UInt64
+  private(set) var watermarkSequence: UInt64
+
+  init(
+    newHistoryAt url: URL, transcriptHeader: SessionHeader, canonicalHeaderBytes: Int
+  ) throws {
+    self.url = url
+    self.transcriptHeader = transcriptHeader
+    self.encoder = TranscriptRenderIndex.makeEncoder()
+    self.expectedSequence = 1
+    self.watermarkSequence = 0
+    let header = TranscriptRenderIndex.SettledHistoryHeader(
+      transcriptID: transcriptHeader.sessionID,
+      backend: transcriptHeader.backend,
+      revertEpoch: transcriptHeader.revertEpoch ?? 0,
+      canonicalHeaderByteLength: UInt64(canonicalHeaderBytes))
+    var line = try encoder.encode(header)
+    line.append(0x0A)
+    try line.write(to: url, options: .atomic)
+    self.handle = try FileHandle(forWritingTo: url)
+    try self.handle.seekToEnd()
+  }
+
+  init?(
+    appendingTo transcriptURL: URL,
+    validation: TranscriptRenderIndex.Validation,
+    initialHistory: [AgentEvent]?
+  ) {
+    do {
+      let historyURL = TranscriptRenderIndex.settledHistoryURL(for: transcriptURL)
+      let reader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+      let settled = try reader.readSettledHistory(validation: validation)
+      self.url = historyURL
+      self.transcriptHeader = validation.transcriptHeader
+      self.encoder = TranscriptRenderIndex.makeEncoder()
+      self.watermarkSequence = settled?.watermarkSequence ?? 0
+      self.expectedSequence = watermarkSequence + 1
+
+      if !FileManager.default.fileExists(atPath: historyURL.path) {
+        let header = TranscriptRenderIndex.SettledHistoryHeader(
+          transcriptID: validation.header.transcriptID,
+          backend: validation.header.backend,
+          revertEpoch: validation.header.revertEpoch,
+          canonicalHeaderByteLength: validation.header.canonicalHeaderByteLength)
+        var line = try encoder.encode(header)
+        line.append(0x0A)
+        try line.write(to: historyURL, options: .atomic)
+      }
+      self.handle = try FileHandle(forWritingTo: historyURL)
+      try self.handle.seekToEnd()
+
+      // A reconstructed local controller already owns canonical history. Prime the unfinished
+      // suffix so its next runFinished can checkpoint across the relaunch boundary. Mirroring
+      // callers that do not supply history can continue only when the existing file is exactly
+      // settled; otherwise checkpointing safely pauses until a background rebuild.
+      if let initialHistory {
+        let suffix = initialHistory.filter { $0.seq >= expectedSequence }
+        guard suffix.first?.seq == expectedSequence || suffix.isEmpty else {
+          throw TranscriptRenderIndex.IndexError.stale(
+            "initial settled-history suffix is discontinuous")
+        }
+        if !suffix.isEmpty {
+          let startingOffset: Int
+          if let settled {
+            startingOffset = settled.renderIndexByteOffset
+          } else {
+            let indexData = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe)
+            guard let headerLF = indexData.firstIndex(of: 0x0A) else {
+              throw TranscriptRenderIndex.IndexError.corrupt("missing render-index header")
+            }
+            startingOffset = indexData.distance(
+              from: indexData.startIndex, to: indexData.index(after: headerLF))
+          }
+          let records = try Self.records(
+            for: suffix, reader: reader, startingAt: startingOffset)
+          self.pending = Array(zip(suffix, records)).map { ($0.0, $0.1) }
+          self.expectedSequence = (suffix.last?.seq ?? watermarkSequence) + 1
+        }
+      } else if watermarkSequence != validation.lastSequence {
+        throw TranscriptRenderIndex.IndexError.stale(
+          "uncheckpointed history requires canonical priming")
+      }
+    } catch {
+      return nil
+    }
+  }
+
+  func consume(
+    event: AgentEvent,
+    record: TranscriptRenderIndex.Record,
+    renderIndexByteEndOffset: Int
+  ) throws {
+    guard event.seq == expectedSequence, record.sequence == event.seq else {
+      throw TranscriptRenderIndex.IndexError.stale("settled-history sequence discontinuity")
+    }
+    pending.append((event, record))
+    expectedSequence += 1
+    guard case .runFinished = event.kind else { return }
+
+    let lower = pending.first?.event.seq ?? event.seq
+    let canonicalEnd = record.canonicalByteOffset + UInt64(record.canonicalByteLength)
+    let compact = TranscriptRenderIndex.compactSettledTurn(
+      pending, header: transcriptHeader)
+    let chunk = TranscriptRenderIndex.SettledTurn(
+      lowerSequence: lower,
+      upperSequence: event.seq,
+      canonicalByteEndOffset: canonicalEnd,
+      renderIndexByteEndOffset: renderIndexByteEndOffset,
+      events: compact)
+    var line = try encoder.encode(chunk)
+    line.append(0x0A)
+    try handle.write(contentsOf: line)
+    watermarkSequence = event.seq
+    pending.removeAll(keepingCapacity: true)
+  }
+
+  func sync() throws { try handle.synchronize() }
+  func close() throws { try handle.close() }
+
+  private static func records(
+    for events: [AgentEvent], reader: TranscriptRenderIndex.Reader, startingAt offset: Int
+  ) throws -> [TranscriptRenderIndex.Record] {
+    var cursor: Int? = offset
+    var records: [TranscriptRenderIndex.Record] = []
+    while let current = cursor, records.count < events.count {
+      let page = try reader.readForwardBatch(
+        startingAtByteOffset: current, maximumRecords: min(256, events.count - records.count),
+        maximumEncodedBytes: 512 * 1024)
+      records.append(contentsOf: page.records)
+      cursor = page.nextByteOffset
+      if page.records.isEmpty { break }
+    }
+    guard records.count == events.count else {
+      throw TranscriptRenderIndex.IndexError.stale(
+        "render-index suffix does not match canonical priming")
+    }
+    for (event, record) in zip(events, records) {
+      guard event.seq == record.sequence, event.kind.tag == record.kind else {
+        throw TranscriptRenderIndex.IndexError.stale(
+          "render-index suffix is discontinuous")
+      }
+    }
+    return records
+  }
+}
+
 /// Append-only sidecar handle owned exclusively by ``TranscriptWriter``'s serial actor executor.
 /// Failures disable/delete the derived index but never turn a successful canonical append into an
 /// application error.
@@ -828,6 +1459,8 @@ final class TranscriptRenderIndexAppender {
   private let handle: FileHandle
   private let encoder: JSONEncoder
   private(set) var canonicalOffset: UInt64
+  private var indexOffset: Int
+  private var settledAppender: TranscriptSettledHistoryAppender?
 
   init(newTranscriptAt transcriptURL: URL, header: SessionHeader, canonicalHeaderBytes: Int) throws
   {
@@ -835,6 +1468,8 @@ final class TranscriptRenderIndexAppender {
     self.indexURL = TranscriptRenderIndex.url(for: transcriptURL)
     self.encoder = TranscriptRenderIndex.makeEncoder()
     self.canonicalOffset = UInt64(canonicalHeaderBytes)
+    self.indexOffset = 0
+    self.settledAppender = nil
     let indexHeader = TranscriptRenderIndex.Header(
       transcriptID: header.sessionID, backend: header.backend,
       revertEpoch: header.revertEpoch ?? 0,
@@ -842,11 +1477,20 @@ final class TranscriptRenderIndexAppender {
     var line = try encoder.encode(indexHeader)
     line.append(0x0A)
     try line.write(to: indexURL, options: .atomic)
+    self.indexOffset = line.count
     self.handle = try FileHandle(forWritingTo: indexURL)
     try self.handle.seekToEnd()
+    if TranscriptRenderIndex.settledHistoryEnabled {
+      self.settledAppender = try? TranscriptSettledHistoryAppender(
+        newHistoryAt: TranscriptRenderIndex.settledHistoryURL(for: transcriptURL),
+        transcriptHeader: header, canonicalHeaderBytes: canonicalHeaderBytes)
+    }
   }
 
-  init?(appendingTo transcriptURL: URL, expectedLastSequence: UInt64) {
+  init?(
+    appendingTo transcriptURL: URL, expectedLastSequence: UInt64,
+    initialHistory: [AgentEvent]? = nil
+  ) {
     do {
       let reader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
       let validation = try reader.validate(expectedLastSequence: expectedLastSequence)
@@ -854,8 +1498,15 @@ final class TranscriptRenderIndexAppender {
       self.indexURL = reader.indexURL
       self.encoder = TranscriptRenderIndex.makeEncoder()
       self.canonicalOffset = validation.canonicalFileSize
+      self.indexOffset = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe).count
+      self.settledAppender = nil
       self.handle = try FileHandle(forWritingTo: reader.indexURL)
       try self.handle.seekToEnd()
+      if TranscriptRenderIndex.settledHistoryEnabled {
+        self.settledAppender = TranscriptSettledHistoryAppender(
+          appendingTo: transcriptURL, validation: validation,
+          initialHistory: initialHistory)
+      }
     } catch {
       try? TranscriptRenderIndex.invalidate(for: transcriptURL)
       return nil
@@ -869,9 +1520,33 @@ final class TranscriptRenderIndexAppender {
     var line = try encoder.encode(record)
     line.append(0x0A)
     try handle.write(contentsOf: line)
+    indexOffset += line.count
+    if let settledAppender {
+      do {
+        try settledAppender.consume(
+          event: event, record: record, renderIndexByteEndOffset: indexOffset)
+      } catch {
+        try? settledAppender.close()
+        self.settledAppender = nil
+        try? TranscriptRenderIndex.invalidateSettledHistory(for: transcriptURL)
+      }
+    }
     canonicalOffset += UInt64(canonicalByteLength)
   }
 
-  func sync() throws { try handle.synchronize() }
-  func close() throws { try handle.close() }
+  func sync() throws {
+    try handle.synchronize()
+    do {
+      try settledAppender?.sync()
+    } catch {
+      try? settledAppender?.close()
+      settledAppender = nil
+      try? TranscriptRenderIndex.invalidateSettledHistory(for: transcriptURL)
+    }
+  }
+  func close() throws {
+    try? settledAppender?.close()
+    settledAppender = nil
+    try handle.close()
+  }
 }

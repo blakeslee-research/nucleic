@@ -1177,9 +1177,16 @@ struct SessionDetailView: View {
               store.openTranscriptAvailableSessionID == sessionID
         else { return }
         let events = store.openTranscript
+        // Advanced detail is an exact canonical consumer. Ordinary rendering may seed from P5's
+        // bounded settled prefix; while canonical hydration is still racing, retaining the seed
+        // is preferable to blanking the already-visible transcript.
+        let settledHistory = token.showDebug
+            && store.openTranscriptReadySessionID == sessionID
+            ? nil : store.openTranscriptSettledHistory
         let worker = projectionCache.worker
         guard let result = await worker.update(
             events: events,
+            settledHistory: settledHistory,
             worktreeRoot: token.worktree,
             projectRoot: token.projectRoot,
             showDebug: token.showDebug,
@@ -2894,6 +2901,8 @@ actor TranscriptProjectionWorker {
     /// Specialized-card parsing is memoized here, on the same off-main actor as projection.
     private var cardPresentationBuilder = TranscriptCardPresentationBuilder()
     private var renderCostBuilder = TranscriptRenderCostBuilder()
+    private var settledMetadataWatermark: UInt64?
+    private var settledMetadata: TranscriptProjectionMetadata = .empty
     private let signposter = OSSignposter(
         subsystem: "com.nucleic", category: "transcript-performance")
     private let logger = Logger(
@@ -2901,6 +2910,7 @@ actor TranscriptProjectionWorker {
 
     func update(
         events: [AgentEvent],
+        settledHistory: TranscriptRenderIndex.SettledHistory? = nil,
         worktreeRoot: String?,
         projectRoot: String?,
         showDebug: Bool,
@@ -2914,7 +2924,21 @@ actor TranscriptProjectionWorker {
         let started = ContinuousClock.now
         let interval = signposter.beginInterval("TranscriptProjection")
         defer { signposter.endInterval("TranscriptProjection", interval) }
-        var result = projector.update(events: events, worktreeRoot: worktreeRoot)
+        projector.setSettledPrefix(settledHistory)
+        let projectionEvents: [AgentEvent]
+        if let settledHistory {
+            let boundary = Self.firstEvent(after: settledHistory.watermarkSequence, in: events)
+            projectionEvents = Array(events[boundary...])
+            if settledMetadataWatermark != settledHistory.watermarkSequence {
+                settledMetadata = Self.metadata(in: settledHistory.events)
+                settledMetadataWatermark = settledHistory.watermarkSequence
+            }
+        } else {
+            projectionEvents = events
+            settledMetadata = .empty
+            settledMetadataWatermark = nil
+        }
+        var result = projector.update(events: projectionEvents, worktreeRoot: worktreeRoot)
         guard !Task.isCancelled else { return nil }
         if !showDebug { result.items = result.items.filter { !$0.isDebug } }
         if !showLock { result.items = result.items.filter { !$0.isLockEvent } }
@@ -2922,7 +2946,9 @@ actor TranscriptProjectionWorker {
         guard !Task.isCancelled else { return nil }
         let cardPresentations = cardPresentationBuilder.update(
             items: result.items,
-            events: events,
+            // Settled cards use their bounded payload fingerprint fallback. Only the live tail's
+            // canonical revisions need scanning on each streaming update.
+            events: projectionEvents,
             worktreeRoot: worktreeRoot,
             projectRoot: projectRoot,
             lockLines: result.lockLines)
@@ -2965,7 +2991,7 @@ actor TranscriptProjectionWorker {
         }
         estimateCache = estimateCache.filter { liveEstimateIdentities.contains($0.key) }
         guard !Task.isCancelled else { return nil }
-        let metadata = Self.metadata(in: events)
+        let metadata = Self.metadata(in: projectionEvents, seededBy: settledMetadata)
         guard !Task.isCancelled else { return nil }
 
         let parts = (ContinuousClock.now - started).components
@@ -2973,10 +2999,10 @@ actor TranscriptProjectionWorker {
             + Double(parts.attoseconds) / 1_000_000_000_000_000
         if milliseconds >= 50 {
             logger.notice(
-                "slow_projection events=\(events.count) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "slow_projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         } else {
             logger.debug(
-                "projection events=\(events.count) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         }
         let shapeStarted = ContinuousClock.now
         let benchmarkStatistics = benchmark.isEnabled
@@ -2988,7 +3014,7 @@ actor TranscriptProjectionWorker {
             let shapeMilliseconds = Double(shapeParts.seconds) * 1_000
                 + Double(shapeParts.attoseconds) / 1_000_000_000_000_000
             logger.info(
-                "benchmark_shape variant=\(benchmark.variant.rawValue, privacy: .public) events=\(events.count) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(result.items.count) virtualized=\(usesVirtualizedLayout) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) markdown_cache=\(renderCost.markdownCacheState.rawValue, privacy: .public) presentation_misses=\(renderCost.coldPresentationCount) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) shape_elapsed_ms=\(shapeMilliseconds, format: .fixed(precision: 1)) card_kinds=\(stats.cardKindSummary, privacy: .public)")
+                "benchmark_shape variant=\(benchmark.variant.rawValue, privacy: .public) events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(result.items.count) virtualized=\(usesVirtualizedLayout) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) markdown_cache=\(renderCost.markdownCacheState.rawValue, privacy: .public) presentation_misses=\(renderCost.coldPresentationCount) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) shape_elapsed_ms=\(shapeMilliseconds, format: .fixed(precision: 1)) card_kinds=\(stats.cardKindSummary, privacy: .public)")
         }
         return Output(
             items: result.items,
@@ -3005,13 +3031,28 @@ actor TranscriptProjectionWorker {
     /// Header/summary facts formerly rediscovered by several whole-event-array scans on every
     /// SwiftUI body evaluation. Fold them once beside projection so long histories never leak an
     /// O(events) main-actor cost back in through otherwise unrelated header rendering.
-    private static func metadata(in events: [AgentEvent]) -> TranscriptProjectionMetadata {
-        var hasResponse = false
-        var tokenTotal = 0
-        var sawTokens = false
-        var contextInputTokens: Int?
-        var currentTurnStart: Date?
-        var lastRunDurationMs: Int?
+    private static func firstEvent(after sequence: UInt64, in events: [AgentEvent]) -> Int {
+        var lower = 0
+        var upper = events.count
+        // Snapshot events may have non-monotone representative sequences, but every one is at or
+        // below the watermark and every canonical tail event is above it. The predicate therefore
+        // remains partitioned and binary search avoids rescanning a large canonical prefix.
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if events[middle].seq <= sequence { lower = middle + 1 } else { upper = middle }
+        }
+        return lower
+    }
+
+    private static func metadata(
+        in events: [AgentEvent], seededBy seed: TranscriptProjectionMetadata = .empty
+    ) -> TranscriptProjectionMetadata {
+        var hasResponse = seed.hasResponse
+        var tokenTotal = seed.sessionTokens ?? 0
+        var sawTokens = seed.sessionTokens != nil
+        var contextInputTokens = seed.contextInputTokens
+        var currentTurnStart = seed.currentTurnStart
+        var lastRunDurationMs = seed.lastRunDurationMs
 
         for event in events {
             switch event.kind {

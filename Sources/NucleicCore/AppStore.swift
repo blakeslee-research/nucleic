@@ -528,6 +528,7 @@ public final class AppStore: ConflictArbiter {
             // Reset synchronously so the (possibly shorter) newly-selected session's
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
+            openTranscriptSettledHistory = nil
             openTranscriptVersion &+= 1
             openTranscriptReadySessionID = nil
             openTranscriptPreviewSessionID = nil
@@ -580,6 +581,10 @@ public final class AppStore: ConflictArbiter {
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
     public private(set) var openTranscript: [AgentEvent] = []
+    /// Optional P5 display seed for the selected local transcript. Its event-shaped rows are a
+    /// lossy, bounded derived cache through `watermarkSequence`; `openTranscript` remains the
+    /// canonical source for replay, actions, advanced detail, export, search, and sync.
+    public private(set) var openTranscriptSettledHistory: TranscriptRenderIndex.SettledHistory?
     /// The selected session whose authoritative initial history has been installed in
     /// `openTranscript`. Reset synchronously on every real selection change, then set by the
     /// local reload (or remote catch-up) only after it has pulled the transcript through the
@@ -597,9 +602,9 @@ public final class AppStore: ConflictArbiter {
     public var openTranscriptAvailableSessionID: SessionID? {
         openTranscriptReadySessionID ?? openTranscriptPreviewSessionID
     }
-    /// Monotonic token bumped on every assignment to `openTranscript` (the three writers:
-    /// the session-switch reset above, `revertOpenSession`, and `applyOpenTranscript`). The
-    /// transcript view keys its projection cache on this, so the many body re-evaluations
+    /// Monotonic render-input token bumped on every assignment to `openTranscript` and when a P5
+    /// settled seed swaps bounded tool skeletons for canonical disclosure payloads. The transcript
+    /// view keys its projection cache on this, so the many body re-evaluations
     /// that don't touch the transcript (scrolling, hover, viewport measurement) can skip
     /// recomputing the O(n) projection. A plain `count`/`last.seq` signature is *not* enough:
     /// `revert` resets the canonical seq counter (Transcript.swift), so a revert-then-regrow
@@ -2339,7 +2344,13 @@ public final class AppStore: ConflictArbiter {
         // paint from bounded records without repeating the recursive payload decode.
         let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
         do {
-            _ = try indexReader.validate(expectedLastSequence: events.last?.seq ?? 0)
+            let validation = try indexReader.validate(expectedLastSequence: events.last?.seq ?? 0)
+            if TranscriptRenderIndex.settledHistoryEnabled,
+               (try? indexReader.readSettledHistory(validation: validation)) == nil
+            {
+                try? TranscriptRenderIndex.rebuildSettledHistory(
+                    transcriptURL: transcriptURL, events: events)
+            }
         } catch {
             try? TranscriptRenderIndex.rebuild(transcriptURL: transcriptURL, events: events)
         }
@@ -2541,7 +2552,8 @@ public final class AppStore: ConflictArbiter {
     ) -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
         guard let writer = try? TranscriptWriter(
-            appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq)
+            appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq,
+            initialHistory: events)
         else { return nil }  // transcript file gone — skip (reconcile would clean it up)
 
         var worktree: Worktree?
@@ -8181,6 +8193,7 @@ public final class AppStore: ConflictArbiter {
         let history = await controller.transcriptSoFar()
         let snapshot = await controller.snapshot
         openTranscript = history
+        openTranscriptSettledHistory = nil
         openTranscriptVersion &+= 1
         openSession = snapshot.session
         openApprovals = visibleApprovals(snapshot.pendingApprovals)
@@ -9283,6 +9296,78 @@ public final class AppStore: ConflictArbiter {
         }.value
 
         if let validation {
+            // P5: a settled-turn checkpoint represents the complete ordinary display prefix in
+            // O(final rows) records. Publish it first, then visit only render-index records after
+            // its exact watermark. Canonical controller hydration continues independently.
+            let settled = try? await Task.detached(priority: .userInitiated) {
+                try indexReader.readSettledHistory(validation: validation)
+            }.value
+            if let settled {
+                guard !Task.isCancelled, openSessionID == sessionID,
+                      openTranscriptReadySessionID != sessionID,
+                      controllers[sessionID] == nil
+                else { return }
+                openTranscript = settled.events
+                openTranscriptSettledHistory = settled
+                openTranscriptVersion &+= 1
+                openSession = session
+                openTranscriptPreviewSessionID = sessionID
+
+                var forwardOffset: Int? = settled.renderIndexByteOffset
+                var expectedSequence = settled.watermarkSequence + 1
+                var pageCount = 0
+                var failed = false
+                while let cursor = forwardOffset, pageCount < 4 {
+                    guard !Task.isCancelled, openSessionID == sessionID,
+                          openTranscriptReadySessionID != sessionID,
+                          controllers[sessionID] == nil
+                    else { return }
+                    do {
+                        let expected = expectedSequence
+                        let page = try await Task.detached(priority: .userInitiated) {
+                            let records = try indexReader.readForwardBatch(
+                                startingAtByteOffset: cursor, maximumRecords: 96,
+                                maximumEncodedBytes: 256 * 1024)
+                            if let first = records.records.first,
+                               first.sequence != expected {
+                                throw TranscriptRenderIndex.IndexError.stale(
+                                    "settled preview tail is discontinuous")
+                            }
+                            for (prior, next) in zip(records.records, records.records.dropFirst())
+                            where next.sequence != prior.sequence + 1 {
+                                throw TranscriptRenderIndex.IndexError.stale(
+                                    "settled preview tail is discontinuous")
+                            }
+                            let events = try indexReader.previewEvents(
+                                for: records.records, validation: validation)
+                            return (events, records.records.last?.sequence, records.nextByteOffset)
+                        }.value
+                        guard !Task.isCancelled, openSessionID == sessionID,
+                              openTranscriptReadySessionID != sessionID,
+                              controllers[sessionID] == nil
+                        else { return }
+                        if !page.0.isEmpty {
+                            openTranscript.append(contentsOf: page.0)
+                            openTranscriptVersion &+= 1
+                        }
+                        if let last = page.1 { expectedSequence = last + 1 }
+                        forwardOffset = page.2
+                        pageCount += 1
+                        await Task.yield()
+                    } catch {
+                        failed = true
+                        break
+                    }
+                }
+                if !failed { return }
+                // The compact prefix is disposable. Clear it together with its speculative tail
+                // before falling back so no duplicate sequence can survive the source switch.
+                openTranscript = []
+                openTranscriptSettledHistory = nil
+                openTranscriptVersion &+= 1
+                openTranscriptPreviewSessionID = nil
+            }
+
             var indexOffset: Int?
             var indexedPageCount = 0
             var indexedReadFailed = false
@@ -9326,6 +9411,7 @@ public final class AppStore: ConflictArbiter {
             // so the two sources cannot duplicate the same sequence in the visible preview.
             if openTranscriptPreviewSessionID == sessionID {
                 openTranscript = []
+                openTranscriptSettledHistory = nil
                 openTranscriptVersion &+= 1
                 openTranscriptPreviewSessionID = nil
             }
@@ -9408,6 +9494,20 @@ public final class AppStore: ConflictArbiter {
         // and install the scroll surface before doing whole-history summary bookkeeping or
         // unrelated sidebar/Nash restoration on the main actor.
         await Task.yield()
+        if let settled = openTranscriptSettledHistory {
+            let hydrated = await Task.detached(priority: .utility) {
+                settled.hydratingToolPayloads(from: events)
+            }.value
+            guard !Task.isCancelled, sessionID == openSessionID,
+                  openTranscriptSettledHistory?.watermarkSequence == settled.watermarkSequence,
+                  openTranscriptSettledHistory?.canonicalByteOffset == settled.canonicalByteOffset
+            else { return }
+            // The row count/shape is unchanged; this revision only swaps bounded preview payloads
+            // for canonical disclosure bodies and specialized-card inputs off-main.
+            openTranscriptSettledHistory = hydrated
+            openTranscriptVersion &+= 1
+            await Task.yield()
+        }
         await toolSummaryHydration
         guard !Task.isCancelled, sessionID == openSessionID else { return }
 

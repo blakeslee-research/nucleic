@@ -121,7 +121,9 @@ public actor TranscriptWriter {
 
     /// Reopen an existing transcript for appending (resume after relaunch). Does not
     /// rewrite the header; continues numbering from `lastSeq`.
-    public init(appendingTo url: URL, lastSeq: UInt64) throws {
+    public init(
+        appendingTo url: URL, lastSeq: UInt64, initialHistory: [AgentEvent]? = nil
+    ) throws {
         self.url = url
         encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -131,7 +133,8 @@ public actor TranscriptWriter {
         try fileHandle.seekToEnd()
         self.lastSeq = lastSeq
         renderIndexAppender = TranscriptRenderIndexAppender(
-            appendingTo: url, expectedLastSequence: lastSeq)
+            appendingTo: url, expectedLastSequence: lastSeq,
+            initialHistory: initialHistory)
     }
 
     /// Appends and returns the event re-stamped with its canonical seq.
@@ -195,7 +198,8 @@ public actor TranscriptWriter {
         do {
             try TranscriptRenderIndex.rebuild(transcriptURL: url, events: events)
             renderIndexAppender = TranscriptRenderIndexAppender(
-                appendingTo: url, expectedLastSequence: lastSeq)
+                appendingTo: url, expectedLastSequence: lastSeq,
+                initialHistory: events)
         } catch {
             try? TranscriptRenderIndex.invalidate(for: url)
         }
