@@ -311,6 +311,10 @@ def record_from_decision(candidate: Candidate, decision: dict[str, Any]) -> dict
     record = {field: decision[field] for field in SOURCE_FIELDS - {"prompt"}}
     record["prompt"] = candidate.prompt
     if not decision["recoverableFromFirst"]:
+        # `vague-eval` records model first-message uncertainty, so they cannot also
+        # claim a context-derived second deliverable. Preserve the primary label only.
+        record["secondary"] = None
+        record["mixed"] = False
         record["slice"] = "vague-eval"
     validate_source_record(record, candidate.id)
     return record
@@ -334,7 +338,9 @@ def run(args: argparse.Namespace) -> dict[str, int]:
     states = _load_state(args.state, by_line) if args.resume else {}
     pending = [candidate for candidate in source if candidate.line.number not in states]
     if args.limit_sessions is not None:
-        pending = pending[:args.limit_sessions]
+        # A resumed bounded canary/dry run retains its original total limit rather
+        # than processing another full limit beyond already persisted decisions.
+        pending = pending[:max(0, args.limit_sessions - len(states))]
     batch_list = batches(
         pending, batch_size=args.batch_size, batch_chars=args.batch_chars,
         max_prompt_chars=args.max_prompt_chars, max_response_chars=args.max_response_chars,
