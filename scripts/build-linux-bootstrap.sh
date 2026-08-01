@@ -5,9 +5,9 @@
 # raw root disk, unpacks the Ubuntu rootfs handed in over virtiofs, and bakes in the Nucleic agent —
 # the in-guest half of "assemble a Linux rootfs from macOS, which has no Linux FS tools."
 #
-# Portable by design: it needs only a static busybox (downloaded), plus `ar`, `tar`, `gzip`, and
-# `python3` — all present in the Nucleic Linux build container AND on a dev Mac with the Xcode command
-# line tools. The Swift engine invokes this at base-build time (or a CI job pre-bakes the output).
+# Portable by design: it needs only a static busybox (downloaded) plus macOS base utilities. In
+# particular, it must not require Python, cpio, `ar`, Homebrew, or the Xcode command-line tools: the
+# Swift engine invokes this on an end user's Mac at base-build time.
 #
 # Output: a gzipped newc cpio at $OUT (default guest/linux-base/bootstrap/build/nucleic-bootstrap.cpio.gz).
 set -euo pipefail
@@ -28,7 +28,7 @@ if [ -n "${BUSYBOX_BIN:-}" ] && [ -x "${BUSYBOX_BIN}" ]; then
     cp "$BUSYBOX_BIN" "$work/busybox"
 else
     curl -fSL "$busybox_deb_url" -o "$work/busybox.deb"
-    ( cd "$work" && ar x busybox.deb )
+    bash "$here/scripts/lib/extract-deb-data.sh" "$work/busybox.deb" "$work"
     # data.tar.{xz,gz,zst} — extract whichever is present.
     if [ -f "$work/data.tar.xz" ]; then tar -C "$work" -xJf "$work/data.tar.xz"
     elif [ -f "$work/data.tar.gz" ]; then tar -C "$work" -xzf "$work/data.tar.gz"
@@ -47,7 +47,7 @@ ln -sf busybox "$root/bin/sh"
 
 echo "==> packing newc cpio + gzip"
 mkdir -p "$(dirname "$out")"
-# newc cpio via python3 (no cpio binary needed, and byte-identical on Linux/macOS).
-python3 "$here/scripts/lib/mkcpio.py" "$root" | gzip -9 > "$out"
+# The shell packer emits newc directly, avoiding both Python and macOS' absent `cpio` binary.
+bash "$here/scripts/lib/mkcpio.sh" "$root" | gzip -n -9 > "$out"
 
 echo "built $out ($(wc -c < "$out") bytes)"

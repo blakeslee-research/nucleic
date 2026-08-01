@@ -322,6 +322,26 @@ else
   echo "  • kernel not bundled — it downloads automatically at runtime (optional: scripts/fetch-kernel.sh)"
 fi
 
+# Linux-VM base builder. MacVMEngine resolves these under Resources/LinuxAssets in a packaged app;
+# its #filePath fallback is intentionally only for source-tree development. Omitting this directory
+# makes `/bin/bash <missing build-linux-bootstrap.sh>` exit 127 on an installed app before a guest can
+# boot. Preserve the repo-relative layout because linuxAsset(_:) takes repo-relative paths.
+LINUX_RES="$CONTENTS/Resources/LinuxAssets"
+mkdir -p "$LINUX_RES/scripts/lib" "$LINUX_RES/guest/linux-base/bootstrap" \
+  "$LINUX_RES/guest/linux-base/provision"
+cp "$ROOT/scripts/build-linux-bootstrap.sh" "$LINUX_RES/scripts/"
+cp "$ROOT/scripts/fetch-kernel-modules.sh" "$LINUX_RES/scripts/"
+cp "$ROOT/scripts/lib/extract-deb-data.sh" "$LINUX_RES/scripts/lib/"
+cp "$ROOT/scripts/lib/mkcpio.sh" "$LINUX_RES/scripts/lib/"
+cp "$ROOT/guest/linux-base/bootstrap/init" "$LINUX_RES/guest/linux-base/bootstrap/"
+cp "$ROOT/guest/linux-base/provision/provision-linux-guest.sh" "$LINUX_RES/guest/linux-base/provision/"
+cp "$ROOT/guest/linux-base/provision/nucleic-firstboot.service" "$LINUX_RES/guest/linux-base/provision/"
+cp "$ROOT/guest/linux-base/provision/nucleic-modsetup.service" "$LINUX_RES/guest/linux-base/provision/"
+cp "$ROOT/guest/linux-base/provision/nucleic-modsetup.sh" "$LINUX_RES/guest/linux-base/provision/"
+cp "$ROOT/guest/linux-base/provision/nucleic-bootdebug.service" "$LINUX_RES/guest/linux-base/provision/"
+cp "$ROOT/guest/linux-base/provision/nucleic-bootdebug.sh" "$LINUX_RES/guest/linux-base/provision/"
+echo "  • embedded LinuxAssets (Linux VM base builder + provisioning payload)"
+
 # Optional icon. Prefer a themed Icon Composer package (.icon → Assets.car via actool);
 # fall back to a flat .icns. Per-channel files win over the generic names.
 ICON_PLIST=""

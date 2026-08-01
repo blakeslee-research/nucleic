@@ -93,7 +93,8 @@ storageRoot/
 ### Prebuilt artifacts
 
 - The **bootstrap initramfs** is built on-demand on the Mac (`scripts/build-linux-bootstrap.sh` needs
-  only a busybox download + `ar`/`tar`/`gzip`/`python3`, all present with the Xcode command line tools).
+  only a busybox download plus macOS base utilities; it does not require Python, `cpio`, Homebrew, or
+  the Xcode command-line tools).
 - The **agent binaries** (static-C `nucleic-linux-agent`, Rust AT-SPI `nucleic-a11y-agent` — see
   docs/LINUX_VM_SEMANTIC_AGENT.md) are **not** host-side artifacts at all: they arrive **inside the
   rootfs**. `naros.yml` cross-builds both for arm64 + amd64 (zig/musl), packages them as debs, publishes
