@@ -345,8 +345,15 @@ struct MarkdownText: View {
         }
         stats.elapsedMilliseconds = Date().timeIntervalSince(started) * 1_000
         let logger = Logger(subsystem: "com.nucleic", category: "transcript-markdown")
-        logger.info(
-            "prewarm documents=\(stats.documents) memory=\(stats.memoryHits) disk=\(stats.diskHits) parsed=\(stats.parsed) elapsed_ms=\(stats.elapsedMilliseconds, format: .fixed(precision: 1))")
+        if diskAccess == .sessionSnapshot {
+            logger.info(
+                "prewarm documents=\(stats.documents) memory=\(stats.memoryHits) disk=\(stats.diskHits) parsed=\(stats.parsed) elapsed_ms=\(stats.elapsedMilliseconds, format: .fixed(precision: 1))")
+        } else {
+            // Long histories invoke memory-only prewarm once per tiny render segment. Keep the
+            // measurement available without flooding the default log with thousands of lines.
+            logger.debug(
+                "segment_prewarm documents=\(stats.documents) memory=\(stats.memoryHits) parsed=\(stats.parsed) elapsed_ms=\(stats.elapsedMilliseconds, format: .fixed(precision: 1))")
+        }
         return stats
     }
 

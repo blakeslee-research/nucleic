@@ -73,6 +73,39 @@ import Testing
         } == [large, "done"])
     }
 
+    @Test func reverseReaderPublishesBoundedTailPagesWithoutFullDecodeBarrier() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let header = SessionHeader(
+            sessionID: SessionID(rawValue: "t-session"), backend: .claudeCode,
+            worktree: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_750_000_000))
+        let writer = try TranscriptWriter(url: url, header: header)
+        for index in 1...23 {
+            try await writer.append(makeEvent(
+                seq: 0,
+                kind: .assistantText(TextChunk(
+                    messageID: "m\(index)", text: "event \(index)", isPartial: false))))
+        }
+        try await writer.close()
+
+        let reader = TranscriptReader(url: url)
+        var offset: Int?
+        var reconstructed: [AgentEvent] = []
+        var pageSizes: [Int] = []
+        repeat {
+            let page = try reader.readReverseBatch(
+                beforeByteOffset: offset, maximumEvents: 5,
+                maximumEncodedBytes: 1_000_000)
+            pageSizes.append(page.events.count)
+            reconstructed.insert(contentsOf: page.events, at: 0)
+            offset = page.nextByteOffset
+        } while offset != nil
+
+        #expect(pageSizes == [5, 5, 5, 5, 3])
+        #expect(reconstructed.map(\.seq) == Array(1...23).map(UInt64.init))
+        #expect(reconstructed == (try reader.read().events))
+    }
+
     // MARK: revert epoch (truncate + header stamp)
 
     @Test func truncateWithReplacementHeaderStampsLine0() async throws {

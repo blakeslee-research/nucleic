@@ -693,7 +693,7 @@ struct TranscriptRow: View, Equatable {
     /// the user fixes by logging in again (an expired/missing Claude Code OAuth login, or a
     /// bad API key). Matched on the message text since it arrives synthesized from CLI
     /// stderr or an `api_retry` event, not as a structured status code.
-    static func isAuthError(_ message: String) -> Bool {
+    nonisolated static func isAuthError(_ message: String) -> Bool {
         let m = message.lowercased()
         return m.contains("401")
             || m.contains("authentication_error")
@@ -714,7 +714,7 @@ struct TranscriptRow: View, Equatable {
 
     /// Whether an event, rendered on its own, is an auth-failure "log in" prompt row (either an
     /// `.error` whose message reads as an auth failure, or a run that dead-ended on one).
-    static func isAuthPromptEvent(_ kind: AgentEvent.Kind) -> Bool {
+    nonisolated static func isAuthPromptEvent(_ kind: AgentEvent.Kind) -> Bool {
         switch kind {
         case .error(let error):
             return isAuthError(error.message)
@@ -730,7 +730,7 @@ struct TranscriptRow: View, Equatable {
     /// (phone-brokered) flow's "<device> signed in to <provider> on this host." audit line, so a
     /// sign-in driven from a paired phone clears the Mac's "Log in" row the same as a local one
     /// (`AppStore.remoteAgentLoginSucceeded` / `loginClaude` / `loginCodex`).
-    static func isAuthResolvedNote(_ text: String) -> Bool {
+    nonisolated static func isAuthResolvedNote(_ text: String) -> Bool {
         text.range(of: "sign-in complete", options: .caseInsensitive) != nil
             || text.range(of: "signed in to", options: .caseInsensitive) != nil
     }
@@ -740,7 +740,9 @@ struct TranscriptRow: View, Equatable {
     /// progress note that precede the newest sign-in-completion note. The completion note itself and
     /// any *newer* auth failure (a sign-in that later lapsed again) are kept, so the affordance still
     /// appears when it's actually needed.
-    static func hidingResolvedAuthArtifacts(_ items: [TranscriptItem]) -> [TranscriptItem] {
+    nonisolated static func hidingResolvedAuthArtifacts(
+        _ items: [TranscriptItem]
+    ) -> [TranscriptItem] {
         var resolvedSeq: UInt64?
         for item in items {
             guard case .event(let event) = item, case .note(let note) = event.kind,

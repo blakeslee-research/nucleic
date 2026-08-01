@@ -11,11 +11,15 @@
   stops the sidebar/Recents/dashboard invalidation at the source. Regression test:
   `streamingDeltasDoNotRestampUpdatedAt`. (The ID-keyed summary index was judged not
   worth the churn once upserts dropped to one per coalesced batch.)
-- **Item 4 — incremental projection done; off-main move deferred.**
+- **Item 4 — done, including off-main projection.**
   `IncrementalTranscriptProjection` (stable-prefix sealing, live-tail refold, full-fold
-  fallback on any doubt) is wired into `SessionDetailView.projectedTranscript()`.
-  Prefix-equivalence suite: `IncrementalTranscriptProjectionTests`. Moving the
-  remaining O(tail) fold off the main actor is deferred until measurement shows it matters.
+  fallback on any doubt) is owned by a per-open-chat `TranscriptProjectionWorker` actor.
+  Projection, display filtering, auth cleanup, and segment-range construction all run away from
+  the main actor; SwiftUI reads only the worker's immutable cached result. A worker is replaced on
+  selection, so an abandoned giant fold cannot serialize the newly opened chat behind it. During
+  startup, the bounded tail preview remains interactive while authoritative full-history projection
+  completes. Prefix-equivalence suite: `IncrementalTranscriptProjectionTests`; preview-to-full
+  worker replacement is covered by `TranscriptRenderSegmenterTests`.
   Extended 2026-07-28: (a) the store's throttled summary pass
   (`AppStore.regenerateToolGroupSummaries` and its staleness guards) now derives its units
   through the same projector (`summarizableUnits(events:)`, a second lazily-primed consumer
@@ -26,8 +30,8 @@
   result-fenced scopes), and a pinned watermark records *why* it can't advance
   (`WatermarkHint`) so quiet ticks validate only the new events instead of rescanning the
   unsealed region. Previously the open Task's whole scope refolded on every display tick —
-  O(scope²) across the run. Extended 2026-07-31/2026-08-01: render rows use stable six-row batches
-  (reduced from twelve after cold-open tuning). Direct
+  O(scope²) across the run. Extended 2026-07-31/2026-08-01: render rows use stable two-row batches
+  (reduced from twelve, then six, after cold-open tuning). Direct
   `LazyVStack` virtualization was rejected after completed transcripts demonstrated estimate
   corrections while scrolling: mixed-height Markdown/tool batches moved the document even with no
   live output. Extended 2026-08-01: histories beyond 96 projected rows now use those batches as
@@ -36,13 +40,21 @@
   Segment ranges append incrementally, and Equatable boundaries let settled subtrees and sizes be
   reused while only the live batch changes. Initial/passive following keys off the rendered tail
   revision (so autoship notes and other log entries count as the end); the scroll surface's first
-  appearance is gated by `AppStore.openTranscriptReadySessionID`, raised after an ordered
-  snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
+  appearance is gated by `AppStore.openTranscriptAvailableSessionID`: during cold startup a
+  reverse 48-event/128-KiB cursor can publish the newest canonical tail before the controller's
+  full decode completes; `openTranscriptReadySessionID` remains the separate authoritative edge
+  raised after the ordered snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
   hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
   withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
-  before it reaches the main actor. Long histories mount the three-segment visible tail in one
-  non-animated state transaction; older rows remain cheap until the native list reaches them, then
-  mount immediately on demand. After the first real tail chunk exists, an explicit unanimated pin
+  before it reaches the main actor. Long histories prepare every two-row segment off-main,
+  newest-to-oldest with a scheduler yield between segments. Older rows remain cheap until the
+  native list reaches them, then mount immediately on demand; visibility is never gated on scroll
+  phase, so a prefetched row cannot spend its one lifecycle edge and remain a placeholder. Native
+  rows on/near the viewport form a foreground barrier: a fast scroll cancels the one speculative
+  tail-up Markdown slice, pauses that background walk, and prepares the rows where scrolling
+  settles at user-initiated priority. Recycling a row cancels its detached preparation; once all
+  current viewport demand drains, the newest-to-oldest walk resumes where it left off. After
+  the first real tail chunk exists, an explicit unanimated pin
   targets the fixed sentinel below all prose, autoship/lock/status rows, and bottom padding rather
   than relying on `List`'s early estimated bottom. Every segment has a cheap row-count `length` and
   an immediate transparent slot. A derived, per-session
@@ -53,15 +65,21 @@
   face, primary prose color, normal line leading, and six-point inter-row rhythm. A narrow neutral
   light sweep keeps them active; the placeholder blooms away as real text locally fades and
   sharpens, without animating row geometry. There is no animated offset or post-mount minimum-height
-  correction to move visible text. Hydration pauses during scroll gestures and prioritizes any
-  reserved slot the user reaches. Contracts:
+  correction to move visible text. A visible reserved slot joins/upgrades the background
+  single-flight preparation immediately. A mount slice warms only Markdown directly present in its
+  two top-level rows; a collapsed tool/subagent row's potentially huge descendant stream is left to
+  the background-priority durable snapshot. `TranscriptProjection`,
+  `TranscriptChunkHydration`, and `TranscriptChunkMount` signposts distinguish full projection,
+  per-slice preparation, and first native geometry; preparation or mount slices over 50 ms are
+  logged explicitly. Contracts:
   `TranscriptRenderSegmenterTests`, `TranscriptRenderLengthCacheTests`,
   `TranscriptScrollFollowPolicyTests`,
   `AppStoreTests.transcriptBecomesReadyBeforeNashHistoryFinishesLoading`.
-- **Transcript Markdown cold-open cache — done.** Assistant prose is prewarmed off-main. Short
-  eager histories warm completely before first layout; long virtualized histories parse only the
-  newest six documents from memory before reveal, then load/refresh the full disk snapshot in the
-  background from newest to oldest. A per-session, schema-versioned binary sidecar under
+- **Transcript Markdown cold-open cache — done.** Assistant prose is prewarmed off-main. Both
+  layout modes warm only Markdown directly present in their first top-level render set before
+  layout; long virtualized histories limit that set to the newest two-row segment. Collapsed nested
+  streams and the full disk snapshot load/refresh at background priority after reveal. A
+  per-session, schema-versioned binary sidecar under
   Application Support stores renderer-neutral inline runs (text, presentation intent, link), keyed
   by the message SHA-256; it never archives SwiftUI views, fonts, widths, or row geometry. Files are
   atomic, owner-only, excluded from backup, and bounded by a 128 MiB/96 MiB high/low-water budget.
@@ -221,7 +239,7 @@ ordinary token streaming.
 Acceptance criterion: a background session streaming prose must not cause full-sidebar recomputation at
 token cadence.
 
-### 4. Incrementalize macOS transcript projection
+### 4. Incrementalize macOS transcript projection — completed
 
 The open chat currently pulls and reassigns full history, then performs an O(n) projection whenever the
 transcript version changes. Port the stable-prefix incremental projection already implemented for iOS.

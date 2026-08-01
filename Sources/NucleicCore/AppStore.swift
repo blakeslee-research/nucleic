@@ -530,6 +530,7 @@ public final class AppStore: ConflictArbiter {
             openTranscript = []
             openTranscriptVersion &+= 1
             openTranscriptReadySessionID = nil
+            openTranscriptPreviewSessionID = nil
             openApprovals = []
             openSession = nil
             openSummary = ""
@@ -557,7 +558,13 @@ public final class AppStore: ConflictArbiter {
                 // install it as soon as its own decode completes, then run the ordinary open path.
                 // This is also the missing wake-up: `reloadOpen` used to return on the absent
                 // controller and nothing retried it when the all-sessions barrier finally lifted.
+                let previewSession = startupHydrationSessions[id]
                 reloadTask = Task { [weak self] in
+                    let previewTask = Task { [weak self] in
+                        guard let previewSession else { return }
+                        await self?.streamStartupTranscriptPreview(previewSession)
+                    }
+                    defer { previewTask.cancel() }
                     guard let prepared = await preparation.value(for: id, prioritizing: true),
                           !Task.isCancelled else { return }
                     await self?.installStartupPreparedSession(prepared, from: preparation)
@@ -582,6 +589,16 @@ public final class AppStore: ConflictArbiter {
     /// rather than on `openTranscript.isEmpty == false`: an early message-only snapshot must not
     /// establish the initial bottom before trailing autoship/system notes arrive.
     public private(set) var openTranscriptReadySessionID: SessionID?
+    /// A tail-first startup preview may make canonical events displayable before the controller's
+    /// full history reconstruction completes. This remains separate from the authoritative-ready
+    /// edge so summary/unread bookkeeping still waits for the complete history.
+    private var openTranscriptPreviewSessionID: SessionID?
+    /// The selected session with enough canonical history to construct the transcript surface.
+    /// During cold startup this can precede `openTranscriptReadySessionID` by many full-file decode
+    /// batches; remote and already-reconstructed sessions normally raise both together.
+    public var openTranscriptAvailableSessionID: SessionID? {
+        openTranscriptReadySessionID ?? openTranscriptPreviewSessionID
+    }
     /// Monotonic token bumped on every assignment to `openTranscript` (the three writers:
     /// the session-switch reset above, `revertOpenSession`, and `applyOpenTranscript`). The
     /// transcript view keys its projection cache on this, so the many body re-evaluations
@@ -9084,6 +9101,53 @@ public final class AppStore: ConflictArbiter {
         if turnEnded { regenerateSummary() }
     }
 
+    /// While startup is still reconstructing this controller, page canonical events backward from
+    /// the transcript tail. Each page is decoded on a user-initiated worker and committed in one
+    /// small main-actor turn, so the newest conversation becomes useful without an all-file gate.
+    /// The ordinary preparation remains authoritative and replaces this preview when complete.
+    private func streamStartupTranscriptPreview(_ session: Session) async {
+        let sessionID = session.id
+        let reader = TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath))
+        var offset: Int?
+        var pageCount = 0
+        repeat {
+            guard !Task.isCancelled, openSessionID == sessionID,
+                  openTranscriptReadySessionID != sessionID,
+                  controllers[sessionID] == nil
+            else { return }
+            let cursor = offset
+            let page: TranscriptReader.ReverseBatch
+            do {
+                page = try await Task.detached(priority: .userInitiated) {
+                    try reader.readReverseBatch(
+                        beforeByteOffset: cursor,
+                        maximumEvents: 48,
+                        maximumEncodedBytes: 128 * 1024)
+                }.value
+            } catch { return }
+            guard !Task.isCancelled, openSessionID == sessionID,
+                  openTranscriptReadySessionID != sessionID,
+                  controllers[sessionID] == nil
+            else { return }
+            if !page.events.isEmpty {
+                // Pages arrive newest first, but each page itself is chronological. Prepending the
+                // next page therefore preserves canonical order while keeping the visible bottom
+                // stable as older history becomes available above it.
+                openTranscript.insert(contentsOf: page.events, at: 0)
+                openTranscriptVersion &+= 1
+                openSession = session
+                openTranscriptPreviewSessionID = sessionID
+            }
+            offset = page.nextByteOffset
+            pageCount += 1
+            await Task.yield()
+            // The preview exists to remove the first-content barrier, not to build a second full
+            // transcript through repeated Array prepends while the authoritative decode is already
+            // in flight. Four bounded pages cover a generous visible tail; render segmentation
+            // takes over when the complete array is atomically installed.
+        } while offset != nil && pageCount < 4
+    }
+
     private func reloadOpen() async {
         // A remote (peer Mac) session streams via `streamRemoteSession`, not a local controller.
         guard openHostID == nil else { return }
@@ -9096,7 +9160,14 @@ public final class AppStore: ConflictArbiter {
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
         guard !Task.isCancelled, sessionID == openSessionID else { return }
-        applyOpenTranscript(events, for: sessionID)
+        if openTranscriptPreviewSessionID == sessionID {
+            // The preview is a chronological tail, not a prefix, so the append-only writer cannot
+            // merge it by count. Replace it atomically with the authoritative complete history.
+            openTranscript = events
+            openTranscriptVersion &+= 1
+        } else {
+            applyOpenTranscript(events, for: sessionID)
+        }
 
         openSession = snapshot.session
         openApprovals = visibleApprovals(snapshot.pendingApprovals)
@@ -9104,7 +9175,10 @@ public final class AppStore: ConflictArbiter {
         // derived post-open work below and must not delay transcript creation.
         let hasCachedSummary = snapshot.session.summary?.isEmpty == false
         if let cached = snapshot.session.summary, !cached.isEmpty { openSummary = cached }
+        // Raise authoritative readiness before clearing preview availability so the computed
+        // display edge never flickers nil between the two phases.
         openTranscriptReadySessionID = sessionID
+        openTranscriptPreviewSessionID = nil
 
         // Readiness is the critical edge: let SwiftUI project, warm the visible Markdown tail,
         // and install the scroll surface before doing whole-history summary bookkeeping or

@@ -54,34 +54,88 @@ struct TranscriptRenderSegmenterTests {
         #expect(segments.map(\.range) == [0..<(TranscriptRenderSegmenter.rowsPerSegment - 1)])
     }
 
-    @Test func renderBatchesUseSixRows() {
-        #expect(TranscriptRenderSegmenter.rowsPerSegment == 6)
+    @Test func renderBatchesUseTwoRows() {
+        #expect(TranscriptRenderSegmenter.rowsPerSegment == 2)
 
         var segmenter = TranscriptRenderSegmenter()
-        let segments = segmenter.update(rowCount: 14)
-        #expect(segments.map(\.length) == [6, 6, 2])
+        let segments = segmenter.update(rowCount: 5)
+        #expect(segments.map(\.length) == [2, 2, 1])
     }
 
     @Test func hydrationStartsAtTheNewestChunkAndWalksUpward() {
         var segmenter = TranscriptRenderSegmenter()
         let chronological = segmenter.update(rowCount: 14)
-        let hydration = TranscriptRenderSegmenter.initialHydration(chronological)
+        let hydration = TranscriptRenderSegmenter.hydrationOrder(chronological)
 
-        #expect(hydration.map(\.range) == [12..<14, 6..<12, 0..<6])
+        #expect(hydration.map(\.range) == [
+            12..<14, 10..<12, 8..<10, 6..<8, 4..<6, 2..<4, 0..<2,
+        ])
     }
 
-    @Test func automaticHydrationIsBoundedToTheVisibleTail() {
+    @Test func progressiveHydrationEventuallyIncludesEveryChunk() {
         var segmenter = TranscriptRenderSegmenter()
         let chronological = segmenter.update(
             rowCount: TranscriptRenderSegmenter.rowsPerSegment * 5 + 2)
-        let hydration = TranscriptRenderSegmenter.initialHydration(chronological)
+        let hydration = TranscriptRenderSegmenter.hydrationOrder(chronological)
 
-        #expect(TranscriptRenderSegmenter.initialHydrationSegmentCount == 3)
         #expect(hydration.map(\.range) == [
-            30..<32,
-            24..<30,
-            18..<24,
+            10..<12, 8..<10, 6..<8, 4..<6, 2..<4, 0..<2,
         ])
+    }
+
+    @Test @MainActor
+    func viewportDemandPreemptsSpeculationAndParksTheTailWalk() async {
+        let gate = TranscriptHydrationPriorityGate()
+        var speculativeCanceled = false
+        _ = gate.registerSpeculative { speculativeCanceled = true }
+
+        let priority = gate.beginPriority()
+        #expect(speculativeCanceled)
+        #expect(gate.hasPriorityDemand)
+
+        var competingSpeculationCanceled = false
+        _ = gate.registerSpeculative { competingSpeculationCanceled = true }
+        #expect(competingSpeculationCanceled)
+
+        let parkedTailWalk = Task { @MainActor in
+            await gate.waitUntilPriorityDrains()
+        }
+        for _ in 0..<20 where gate.waitingBackgroundCountForTesting == 0 {
+            await Task.yield()
+        }
+        #expect(gate.waitingBackgroundCountForTesting == 1)
+
+        gate.endPriority(priority)
+        await parkedTailWalk.value
+        #expect(!gate.hasPriorityDemand)
+        #expect(gate.waitingBackgroundCountForTesting == 0)
+    }
+
+    @Test func projectionWorkerReplacesATailPreviewWithCompleteHistory() async {
+        let session = SessionID(rawValue: "projection-preview")
+        let full = (1...11).map { seq in
+            AgentEvent(
+                sessionID: session,
+                seq: UInt64(seq),
+                at: Date(timeIntervalSince1970: TimeInterval(seq)),
+                backend: .codex,
+                nativeType: nil,
+                kind: .note(NoteEvent(text: "event \(seq)")))
+        }
+        let worker = TranscriptProjectionWorker()
+
+        let preview = await worker.update(
+            events: Array(full.suffix(3)), worktreeRoot: nil,
+            showDebug: true, showLock: true)
+        let complete = await worker.update(
+            events: full, worktreeRoot: nil,
+            showDebug: true, showLock: true)
+        let expected = TranscriptProjection.items(full, worktreeRoot: nil)
+
+        #expect(preview.items.map(\.id) == ["seq-9", "seq-10", "seq-11"])
+        #expect(complete.items == expected.items)
+        #expect(complete.lockLines == expected.lockLines)
+        #expect(complete.segments.flatMap { Array($0.range) } == Array(full.indices))
     }
 
     @Test func segmentsAreContiguousAndBounded() {
@@ -101,8 +155,8 @@ struct TranscriptRenderSegmenterTests {
 
     @Test func appendOnlyTouchesTheLiveSegment() {
         var segmenter = TranscriptRenderSegmenter()
-        let initialCount = TranscriptRenderSegmenter.rowsPerSegment * 5 + 2
-        let grownCount = initialCount + 3
+        let initialCount = TranscriptRenderSegmenter.rowsPerSegment * 5 + 1
+        let grownCount = initialCount + 1
         let initial = segmenter.update(rowCount: initialCount)
         let grown = segmenter.update(rowCount: grownCount)
 

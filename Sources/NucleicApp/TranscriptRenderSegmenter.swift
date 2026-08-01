@@ -8,11 +8,20 @@ import NucleicCore
 struct TranscriptRenderRevision: Equatable {
     let session: SessionID?
     let transcriptVersion: Int
+    /// Raw-stream head identity. Tail-first startup preview replacement prepends history; this
+    /// changes even if coalescing preserves the same projected row count and endpoint ids.
+    let firstEventSeq: UInt64?
     let tailItemID: String?
 
-    init(session: SessionID?, transcriptVersion: Int, renderedItems: [TranscriptItem]) {
+    init(
+        session: SessionID?,
+        transcriptVersion: Int,
+        firstEventSeq: UInt64? = nil,
+        renderedItems: [TranscriptItem]
+    ) {
         self.session = session
         self.transcriptVersion = transcriptVersion
+        self.firstEventSeq = firstEventSeq
         self.tailItemID = renderedItems.last?.id
     }
 }
@@ -25,7 +34,7 @@ struct TranscriptRenderRevision: Equatable {
 /// changing off-screen height estimates moved mixed Markdown/tool histories under the pointer.
 /// Small eager batches give the native list a useful reuse unit while a live-tail change only
 /// rebuilds the final batch.
-struct TranscriptRenderSegment: Identifiable, Equatable {
+struct TranscriptRenderSegment: Identifiable, Equatable, Sendable {
     let range: Range<Int>
 
     /// Ranges always start at fixed multiples of `rowsPerSegment`, so the lower bound remains
@@ -46,16 +55,10 @@ struct TranscriptRenderSegmenter {
     /// Beyond it, removing off-screen SwiftUI/TextKit trees dominates the small cost of native
     /// list row virtualization.
     static let virtualizationThreshold = 96
-    /// Six is deliberately in the middle of the proposed 4–8-row range: four doubled native-list
-    /// bookkeeping for little additional relief, while eight still let one unusually expensive
-    /// Markdown/tool row make a main-actor slice feel lumpy. It is also the tail-first hydration
-    /// and native-list reuse unit for long histories.
-    static let rowsPerSegment = 6
-    /// Only enough history to cover the initial viewport is mounted automatically. Keeping this
-    /// small makes the first visible tail cheap; older native-list slots mount on demand as the
-    /// user scrolls toward them.
-    static let initialHydrationSegmentCount = 3
-
+    /// Keep hydration work small enough to land within a frame even when a row contains Markdown
+    /// or a tool card. Six-row batches made one unlucky segment a multi-second unit on massive
+    /// histories; two rows retain useful native-list reuse while bounding each promotion tightly.
+    static let rowsPerSegment = 2
     private(set) var rowCount = 0
     private(set) var segments: [TranscriptRenderSegment] = []
 
@@ -63,13 +66,13 @@ struct TranscriptRenderSegmenter {
         rowCount > virtualizationThreshold
     }
 
-    /// The bounded tail used for automatic cold-open hydration. The complete range table remains
-    /// installed from the start, but mounting every old row body in the background would recreate
-    /// the same long main-actor workload that virtualization is intended to avoid.
-    static func initialHydration(
+    /// Every render segment participates in progressive preparation, newest first. Native `List`
+    /// still decides which prepared bodies are mounted, so covering the whole order does not
+    /// eagerly instantiate off-screen SwiftUI/TextKit trees.
+    static func hydrationOrder(
         _ segments: [TranscriptRenderSegment]
     ) -> [TranscriptRenderSegment] {
-        Array(segments.suffix(initialHydrationSegmentCount).reversed())
+        Array(segments.reversed())
     }
 
     mutating func update(rowCount requestedCount: Int) -> [TranscriptRenderSegment] {
