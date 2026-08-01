@@ -9,6 +9,8 @@ enum SubmitKeyMode: String, CaseIterable, Identifiable {
     case returnSends
     /// Return and Shift+Return both insert a newline; only ⌘Return sends.
     case modifierSends
+    /// Shift+Return sends the message; Return inserts a newline. (⌘⇧Return also sends.)
+    case shiftReturnSends
 
     var id: String { rawValue }
     static let storageKey = "nucleic.composer.submitKey"
@@ -17,6 +19,7 @@ enum SubmitKeyMode: String, CaseIterable, Identifiable {
         switch self {
         case .returnSends: "Return"
         case .modifierSends: "⌘ + Return"
+        case .shiftReturnSends: "⇧ + Return"
         }
     }
 
@@ -24,12 +27,26 @@ enum SubmitKeyMode: String, CaseIterable, Identifiable {
         switch self {
         case .returnSends: "Press Return to send. Shift+Return adds a new line."
         case .modifierSends: "Press ⌘Return to send. Return and Shift+Return add a new line."
+        case .shiftReturnSends: "Press Shift+Return to send. Return adds a new line."
+        }
+    }
+
+    /// Whether a Return key event with these modifiers should send the message. Kept here,
+    /// separately from the text view, so every composer shares the same shortcut contract.
+    func sends(command: Bool, shift: Bool) -> Bool {
+        switch self {
+        case .returnSends:
+            command || !shift
+        case .modifierSends:
+            command
+        case .shiftReturnSends:
+            shift
         }
     }
 }
 
-/// Small glyph mirroring the keystroke that sends the message — the Return symbol on
-/// its own, or ⌘ + Return — so the send button shows exactly which key fires it.
+/// Small glyph mirroring the keystroke that sends the message, so the send button shows
+/// exactly which key fires it.
 struct SubmitKeyIcon: View {
     let mode: SubmitKeyMode
 
@@ -41,6 +58,12 @@ struct SubmitKeyIcon: View {
         case .modifierSends:
             HStack(spacing: 1) {
                 Image(systemName: "command")
+                Image(systemName: "return")
+            }
+            .font(.system(size: 12, weight: .semibold))
+        case .shiftReturnSends:
+            HStack(spacing: 1) {
+                Image(systemName: "shift")
                 Image(systemName: "return")
             }
             .font(.system(size: 12, weight: .semibold))
@@ -63,9 +86,9 @@ struct ChatInputField: NSViewRepresentable {
     /// view scrolls inside that frame. A binding rather than `intrinsicContentSize`
     /// because SwiftUI lets an unconstrained `NSScrollView` grow to fill its parent.
     @Binding var height: CGFloat
-    /// Fires when the send keystroke is pressed. The `background` flag carries whether Shift
-    /// was held (⌘⇧Return), so the host can choose to fire off in the background vs. follow
-    /// into the result; hosts that don't distinguish simply ignore it.
+    /// Fires when the send keystroke is pressed. The `background` flag carries whether both
+    /// Command and Shift were held (⌘⇧Return), so the host can choose to fire off in the
+    /// background vs. follow into the result; hosts that don't distinguish simply ignore it.
     var onSend: (_ background: Bool) -> Void
     /// Files/images pasted into or dropped onto the field, handed up so the composer can stage
     /// them as attachment chips. Defaulted so callers that don't accept attachments are unaffected.
@@ -322,7 +345,7 @@ final class HeightTrackingScrollView: NSScrollView {
 final class ComposerTextView: NSTextView {
     var placeholderString: String = "" { didSet { needsDisplay = true } }
     var submitMode: SubmitKeyMode = .modifierSends
-    /// Send callback; the flag is true when Shift was held with the send keystroke (⌘⇧Return).
+    /// Send callback; the flag is true when Command and Shift were held (⌘⇧Return).
     var onSend: ((_ background: Bool) -> Void)?
     /// Files/images pasted or dropped onto the field. Set by `ChatInputField`.
     var onAttach: (([ComposerAttachment]) -> Void)?
@@ -394,17 +417,10 @@ final class ComposerTextView: NSTextView {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let shift = flags.contains(.shift)
             let command = flags.contains(.command)
-            let send: Bool
-            switch submitMode {
-            case .returnSends: send = command || !shift   // Return / ⌘Return send; Shift+Return = newline
-            case .modifierSends: send = command           // only ⌘Return sends
-            }
-            if send {
-                // Shift held with the send keystroke (⌘⇧Return) asks the host to fire off in the
-                // background rather than follow into the result. Whenever a send carries Shift,
-                // Command is also held (Shift-only Return inserts a newline in both modes), so the
-                // flag cleanly distinguishes ⌘Return from ⌘⇧Return.
-                onSend?(shift)
+            if submitMode.sends(command: command, shift: shift) {
+                // ⌘⇧Return asks the host to fire off in the background rather than follow into
+                // the result. In Shift+Return mode, Shift alone is the normal foreground send.
+                onSend?(command && shift)
                 return
             }
             // Otherwise fall through so AppKit inserts the newline.
