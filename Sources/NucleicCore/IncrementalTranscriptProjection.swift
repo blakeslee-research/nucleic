@@ -87,6 +87,31 @@ public final class IncrementalTranscriptProjection {
 
     public init() {}
 
+    // MARK: - Optional settled-prefix seed (P5)
+
+    /// Compact, finalized display input through a completed-turn watermark. These events are a
+    /// disposable projection seed, not canonical history. They are folded once into the same
+    /// sealed arrays the ordinary incremental path builds over time; subsequent `update` calls
+    /// therefore receive and scan only canonical events after the watermark.
+    private var settledPrefix: TranscriptRenderIndex.SettledHistory?
+    private var settledDisplayPrimed = false
+    private var settledUnitsPrimed = false
+
+    public func setSettledPrefix(_ history: TranscriptRenderIndex.SettledHistory?) {
+        if let current = settledPrefix, let history,
+           current.watermarkSequence == history.watermarkSequence,
+           current.canonicalByteOffset == history.canonicalByteOffset,
+           current.renderIndexByteOffset == history.renderIndexByteOffset,
+           current.canonicalToolPayloadsHydrated == history.canonicalToolPayloadsHydrated,
+           current.events.count == history.events.count
+        {
+            return
+        }
+        if settledPrefix == nil, history == nil { return }
+        settledPrefix = history
+        reset()
+    }
+
     // MARK: - Sealed state
 
     /// Watermark into the raw stream: `events[0..<sealedEventCount]` is the sealed prefix.
@@ -199,10 +224,12 @@ public final class IncrementalTranscriptProjection {
             sealedLockLines = [:]
             sealedEdits = []
             itemsSealedThrough = 0
+            settledDisplayPrimed = false
         }
         self.worktreeRoot = worktreeRoot
         hasWorktreeRoot = true
         itemsRequested = true
+        if !settledDisplayPrimed { restoreSettledDisplayPrefix() }
 
         advance(events)
 
@@ -230,6 +257,10 @@ public final class IncrementalTranscriptProjection {
         if unitsMemoKey == key { return memoUnits }
 
         unitsRequested = true
+        if !settledUnitsPrimed, let settledPrefix {
+            sealedUnits = TranscriptProjection.summarizableUnits(settledPrefix.events)
+            settledUnitsPrimed = true
+        }
         advance(events)
 
         let result: [TranscriptProjection.SummarizableUnit]
@@ -298,6 +329,34 @@ public final class IncrementalTranscriptProjection {
         memoUnits = []
         watermarkHint = nil
         tailCache = nil
+        settledDisplayPrimed = false
+        settledUnitsPrimed = false
+        restoreSettledPrefix()
+    }
+
+    /// Restore the compact base after a tail reset. This is deliberately independent of the
+    /// tail's `sealedEventCount`: indices and identity guards remain relative to the canonical
+    /// post-watermark suffix while the already-folded rows live in `sealedItems`.
+    private func restoreSettledPrefix() {
+        guard let settledPrefix else { return }
+        for event in settledPrefix.events {
+            for id in Self.refs(of: event) { sealedIDs.insert(id) }
+        }
+        if itemsRequested { restoreSettledDisplayPrefix() }
+        if unitsRequested {
+            sealedUnits = TranscriptProjection.summarizableUnits(settledPrefix.events)
+            settledUnitsPrimed = true
+        }
+    }
+
+    private func restoreSettledDisplayPrefix() {
+        guard let settledPrefix else { return }
+        let segment = TranscriptProjection.buildSegment(
+            settledPrefix.events[...], worktreeRoot: worktreeRoot, priorEdits: [])
+        sealedItems = segment.items
+        sealedLockLines = segment.lockLines
+        sealedEdits = segment.edits
+        settledDisplayPrimed = true
     }
 
     // MARK: - Watermark selection

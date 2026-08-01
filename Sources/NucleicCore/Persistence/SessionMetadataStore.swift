@@ -114,6 +114,10 @@ public protocol SessionMetadataStore: Sendable {
     /// Mark an approval resolved with the winning decision.
     func resolveApproval(_ resolved: ApprovalResolved) async throws
     func pendingApprovals(sessionID: SessionID) async throws -> [ApprovalRequest]
+    /// Every unresolved approval, grouped by session. This is the launch fast path: recovery can
+    /// identify the handful of sessions that need controllers without issuing one query per row
+    /// or decoding any transcript.
+    func loadPendingApprovals() async throws -> [SessionID: [ApprovalRequest]]
 
     /// Insert-or-update a captured idea (the home "to-do" inbox).
     func saveTodo(_ todo: Todo) async throws

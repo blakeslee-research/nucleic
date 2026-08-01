@@ -60,6 +60,34 @@ private actor TestGate {
     }
 }
 
+/// Holds Nash's first durable read until the test releases it. This makes the transcript's
+/// readiness edge observable without relying on database size or wall-clock timing.
+private final class GatedNashPersistence: NashEventPersisting, @unchecked Sendable {
+    private let readStarted = TestGate()
+    private let releaseRead = TestGate()
+
+    func waitUntilReadStarts() async { await readStarted.wait() }
+    func release() async { await releaseRead.open() }
+
+    func saveNashEvents(_ records: [NashEventRecord], retention: NashRetention) async throws {}
+
+    func loadNashEvents(
+        sessionID: SessionID, excludingLaunch: String, limit: Int
+    ) async throws -> [NashEventRecord] {
+        []
+    }
+
+    func nashEventTotals(
+        sessionID: SessionID, excludingLaunch: String
+    ) async throws -> [NashEvent.Kind: Int] {
+        await readStarted.open()
+        await releaseRead.wait()
+        return [:]
+    }
+
+    func deleteNashEvents(sessionID: SessionID) async throws {}
+}
+
 /// Counts group-gist passes STARTED, per group, and holds each in flight on a gate — so a
 /// test can keep a pass running while it triggers more regenerations, the window in which the
 /// duplicate-enqueue bug fired.
@@ -120,6 +148,7 @@ private struct FixedTrunkSummaryIntelligence: IntelligenceProviding {
 struct AppStoreTests {
     private func makeStore(
         repo: GitTestRepo,
+        nashEventLog: NashEventLog? = nil,
         now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
     ) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
@@ -128,6 +157,7 @@ struct AppStoreTests {
             .appendingPathComponent("transcripts"))
         return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            nashEventLog: nashEventLog,
             now: now
         ) { session in
             // A scripted agent that writes a file into its worktree, then finishes.
@@ -379,6 +409,58 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(
             atPath: (repo.root as NSString)
                 .appendingPathComponent(".nucleic/worktrees/make-a-file/made.txt")))
+    }
+
+    @Test func reopenedTranscriptBecomesReadyWithItsTrailingLogEntry() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let sessionID = try await store.createSession(
+            in: project, title: "ship me", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        await store.noteToOpenSession(
+            NoteEvent.autoshipPrefix + " merged into main", icon: "checkmark.circle")
+        store.openSessionID = nil
+        #expect(store.openTranscriptReadySessionID == nil)
+        store.openSessionID = sessionID
+        #expect(store.openTranscriptReadySessionID == nil)
+
+        await store.awaitOpenSessionSettled()
+
+        #expect(store.openTranscriptReadySessionID == sessionID)
+        let finalEvent = try #require(store.openTranscript.last)
+        guard case .note(let note) = finalEvent.kind else {
+            Issue.record("expected the trailing autoship note to be the final loaded event")
+            return
+        }
+        #expect(note.text.contains("merged into main"))
+    }
+
+    @Test func transcriptBecomesReadyBeforeNashHistoryFinishesLoading() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let nashPersistence = GatedNashPersistence()
+        let nashLog = NashEventLog(store: nashPersistence, launchID: "readiness-test")
+        let store = makeStore(repo: repo, nashEventLog: nashLog)
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let sessionID = try await store.createSession(
+            in: project, title: "long history", prompt: "go")
+
+        store.openSessionID = sessionID
+        // Nash hydration is the final phase of reloadOpen and is now blocked inside its first
+        // database read. Reaching that call proves every preceding post-open operation finished;
+        // transcript readiness must already have crossed before this unrelated panel I/O.
+        await nashPersistence.waitUntilReadStarts()
+        #expect(store.openTranscriptReadySessionID == sessionID)
+        #expect(!store.openTranscript.isEmpty)
+
+        await nashPersistence.release()
+        await store.awaitOpenSessionSettled()
     }
 
     // MARK: - Ephemeral (out-of-project / Scratch) chats
@@ -2904,13 +2986,160 @@ struct AppStoreTests {
         let project = try #require(store2.projects.first)
         #expect(store2.summaries(for: project.id).map(\.id) == [sessionID])
         #expect(store2.summaries.first?.title == "kept-chat")
+        // A settled chat is listable without decoding its canonical transcript or constructing a
+        // controller merely to make it instantly resumable.
+        #expect(!store2.hasControllerForTesting(sessionID))
 
         // …and opening it replays the prior transcript.
         store2.openSessionID = sessionID
         await waitFor { !store2.openTranscript.isEmpty }
+        await waitFor { store2.openTranscriptReadySessionID == sessionID }
+        await waitFor {
+            store2.openTranscriptSettledHistory?.canonicalToolPayloadsHydrated == true
+        }
+        #expect(store2.hasControllerForTesting(sessionID))
+        #expect(store2.openTranscriptSettledHistory?.watermarkSequence == store2.openTranscript.last?.seq)
         #expect(store2.openTranscript.contains {
             if case .assistantText(let c) = $0.kind { return c.text == "hello" } else { return false }
         })
+    }
+
+    @Test func launchHydratesOnlySessionsWithRecoveryObligations() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock: @Sendable () -> Date = { now }
+        let worktrees = GitWorktreeManager(now: clock)
+        let db = try GRDBMetadataStore(path: dbPath)
+
+        let interruptedID: SessionID
+        let approvalID: SessionID
+        let lockBearingID: SessionID
+        let settledID: SessionID
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                now: clock, backendFactory: { _ in
+                    ScriptedBackend { _, _ in }
+                })
+            let project = try #require(await store.addProject(
+                name: "demo", rootPath: repo.root, defaultBranch: "main"))
+            interruptedID = try await store.createSession(in: project, title: "interrupted")
+            approvalID = try await store.createSession(in: project, title: "approval")
+            lockBearingID = try await store.createSession(in: project, title: "lock-bearing")
+            settledID = try await store.createSession(in: project, title: "settled")
+        }
+
+        var interrupted = try #require(await db.loadSession(id: interruptedID))
+        interrupted.status = .running
+        try await db.saveSession(interrupted)
+        var lockBearing = try #require(await db.loadSession(id: lockBearingID))
+        lockBearing.diffStat = DiffStat(filesChanged: 1, added: 1, removed: 0)
+        try await db.saveSession(lockBearing)
+        try await db.saveApproval(ApprovalRequest(
+            id: .generate(), sessionID: approvalID, toolCallID: "tool-1", toolName: "Write",
+            input: .object(["path": .string("a.txt")]), title: "Write a.txt", risk: .write,
+            createdAt: now))
+
+        let reloaded = AppStore(
+            database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
+            transcriptsDir: transcriptsDir, now: clock,
+            backendFactory: { _ in ScriptedBackend { _, _ in } })
+        await reloaded.loadProjects()
+        await reloaded.loadSessions()
+
+        #expect(reloaded.hasControllerForTesting(interruptedID))
+        #expect(reloaded.hasControllerForTesting(approvalID))
+        #expect(reloaded.hasControllerForTesting(lockBearingID))
+        #expect(!reloaded.hasControllerForTesting(settledID))
+        #expect(reloaded.summaries.first { $0.id == interruptedID }?.status == .awaitingInput)
+        #expect(reloaded.summaries.first { $0.id == approvalID }?.pendingApprovalCount == 1)
+        #expect(await reloaded.liveSnapshot(approvalID)?.pendingApprovals.count == 1)
+    }
+
+    /// Cold launch publishes rows before controllers exist. If all ordinary decode slots are busy,
+    /// clicking a queued prior chat must create a foreground lane rather than waiting for an
+    /// unrelated long transcript to release one of those slots.
+    @Test func selectedStartupTranscriptBypassesBusyBackgroundHydration() async throws {
+        let background = SessionID(rawValue: "background-long")
+        let selected = SessionID(rawValue: "selected-chat")
+        let releaseBackground = DispatchSemaphore(value: 0)
+        let starts = LockedBox([SessionID]())
+
+        let pool = AppStore.SessionPreparationPool(
+            items: [
+                .init(id: background, path: "/background"),
+                .init(id: selected, path: "/selected"),
+            ],
+            calendar: Calendar(identifier: .gregorian),
+            maxBackground: 1
+        ) { item, _ in
+            var seen = starts.get()
+            seen.append(item.id)
+            starts.set(seen)
+            if item.id == background { releaseBackground.wait() }
+            return AppStore.PreparedSession(
+                id: item.id, events: [], lastReply: nil, messageCount: 0,
+                activityByDay: [:], tokenCount: 0, tokensByDay: [:])
+        }
+
+        let results = await pool.start()
+        await waitFor { starts.get().contains(background) }
+        #expect(!starts.get().contains(selected))
+
+        let foreground = Task { await pool.value(for: selected, prioritizing: true) }
+        await waitFor { starts.get().contains(selected) }
+        let prepared = try #require(await foreground.value)
+        #expect(prepared.id == selected)
+
+        // The selected decode completed even though the sole ordinary slot is still blocked.
+        #expect(await pool.isRunningForTesting(background))
+        releaseBackground.signal()
+        var completed: Set<SessionID> = []
+        for await result in results { completed.insert(result.id) }
+        #expect(completed == Set([background, selected]))
+    }
+
+    /// Archived chats remain openable, but their transcripts must not consume startup decode
+    /// capacity while any non-archived chat is still hydrating.
+    @Test func archivedStartupTranscriptsRunAfterActiveTier() async throws {
+        let archived = SessionID(rawValue: "archived")
+        let active = SessionID(rawValue: "active")
+        let releaseActive = DispatchSemaphore(value: 0)
+        let starts = LockedBox([SessionID]())
+
+        let pool = AppStore.SessionPreparationPool(
+            items: [
+                .init(id: archived, path: "/archived", deferred: true),
+                .init(id: active, path: "/active"),
+            ],
+            calendar: Calendar(identifier: .gregorian),
+            maxBackground: 1
+        ) { item, _ in
+            var seen = starts.get()
+            seen.append(item.id)
+            starts.set(seen)
+            if item.id == active { releaseActive.wait() }
+            return AppStore.PreparedSession(
+                id: item.id, events: [], lastReply: nil, messageCount: 0,
+                activityByDay: [:], tokenCount: 0, tokensByDay: [:])
+        }
+
+        let results = await pool.start()
+        await waitFor { starts.get().contains(active) }
+        #expect(starts.get() == [active])
+        releaseActive.signal()
+
+        var completed: [SessionID] = []
+        for await result in results {
+            completed.append(result.id)
+            await pool.release(result.id)
+        }
+        #expect(completed == [active, archived])
+        #expect(starts.get() == [active, archived])
     }
 
     /// A session moved to another Mac (mesh P5) never rebuilds a runnable controller on relaunch,
@@ -3062,13 +3291,20 @@ struct AppStoreTests {
         stored.lastTurnDisposition = nil
         try await db.saveSession(stored)
 
-        // Relaunch: loadSessions backfills the disposition from the transcript's last reply.
+        // Relaunch: the row stays lightweight, so transcript-derived backfill is deferred too.
         let store2 = AppStore(
             database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
             transcriptsDir: transcriptsDir,
             now: { Date(timeIntervalSince1970: 1_700_000_000) }, backendFactory: makeBackend)
         await store2.loadProjects()
         await store2.loadSessions()
+        #expect(!store2.hasControllerForTesting(sessionID))
+        #expect(store2.summaries.first { $0.id == sessionID }?.disposition == nil)
+
+        // The first controller-only demand performs the canonical decode and backfills exactly as
+        // before; it simply no longer charges that work to launch.
+        store2.openSessionID = sessionID
+        await waitFor { store2.openTranscriptReadySessionID == sessionID }
         #expect(store2.summaries.first { $0.id == sessionID }?.disposition == .completed)
     }
 

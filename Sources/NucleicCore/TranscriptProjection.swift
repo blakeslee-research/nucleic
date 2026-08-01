@@ -8,7 +8,7 @@ import Foundation
 /// Pure data (no SwiftUI), so it lives in Core: the view renders it, and the store
 /// reuses the same coalescing to enumerate tool-call groups for AFM summarization —
 /// one source of truth, so the group boundaries and signatures always agree.
-public enum TranscriptItem: Identifiable {
+public enum TranscriptItem: Identifiable, Sendable {
     /// A pass-through event rendered as-is (everything that isn't streamed prose).
     case event(AgentEvent)
     case assistant(id: String, text: String, partial: Bool)
@@ -126,6 +126,35 @@ extension TranscriptItem: Equatable {
                   x.children == y.children else { return false }
         }
         return true
+    }
+}
+
+extension TranscriptItem {
+    /// SwiftUI-facing comparison that deliberately excludes recursive tool payloads and child
+    /// arrays. Views pair this with the off-main card presentation revision, which is derived from
+    /// the canonical input/result event sequences. `Equatable` above stays lossless for projection
+    /// correctness tests and canonical consumers.
+    public func hasSameViewIdentityAndText(as other: TranscriptItem) -> Bool {
+        switch (self, other) {
+        case (.event(let a), .event(let b)):
+            // Canonical sequence identifies an immutable event within a revert epoch.
+            return a.seq == b.seq
+        case (.assistant(let idA, let textA, let partialA),
+              .assistant(let idB, let textB, let partialB)),
+             (.thinking(let idA, let textA, let partialA),
+              .thinking(let idB, let textB, let partialB)):
+            return idA == idB && partialA == partialB && textA == textB
+        case (.tool(let idA, _, _, _, _), .tool(let idB, _, _, _, _)):
+            return idA == idB
+        case (.toolGroup(let idA, let signatureA, _),
+              .toolGroup(let idB, let signatureB, _)):
+            return idA == idB && signatureA == signatureB
+        case (.thinkingTokens(let idA, let totalA, let deltaA, let elapsedA),
+              .thinkingTokens(let idB, let totalB, let deltaB, let elapsedB)):
+            return idA == idB && totalA == totalB && deltaA == deltaB && elapsedA == elapsedB
+        default:
+            return false
+        }
     }
 }
 

@@ -53,6 +53,10 @@ public actor TranscriptSyncCoordinator {
     /// once the fetch clears the guard, and tops it up.
     private var inFlight: Set<SessionID> = []
     private var activeCount = 0
+    /// Foreground opens join an existing mirror fetch instead of issuing a second full-history
+    /// subscription. Waiters are resumed after success or failure; the caller then reads whatever
+    /// mirror is available and falls back to the ordinary live subscription when necessary.
+    private var completionWaiters: [SessionID: [CheckedContinuation<Void, Never>]] = [:]
     /// The owner epoch each session was last *epoch-healed* at — the loop guard for a heal that
     /// can't be confirmed. A heal refetches from any holder; an old-build holder re-serves a
     /// header whose epoch was stripped at its own mirror write, so the refetched copy still can't
@@ -134,6 +138,43 @@ public actor TranscriptSyncCoordinator {
     /// Whether a backfill is currently running for `id` — for tests/observability.
     public func isFetching(_ id: SessionID) -> Bool { inFlight.contains(id) }
 
+    /// Promote one session for an interactive open. If background reconciliation is already
+    /// fetching it, join that exact transfer. If it was skipped because all background slots were
+    /// occupied, start it immediately in a foreground overflow slot. This deliberately may take
+    /// `activeCount` one past `maxConcurrent`: user interaction outranks speculative mirroring,
+    /// while repeated opens of the same transcript remain single-flight.
+    public func prioritize(
+        _ ref: SessionRef, candidates: [String]
+    ) async {
+        guard !ref.archived else { return }
+        if inFlight.contains(ref.sessionID) {
+            await waitForCompletion(ref.sessionID)
+            return
+        }
+
+        let held = await mirrorStore.heldSeq(ref.sessionID)
+        let diverged = await epochDiverged(ref)
+        guard held > ref.lastSeq || diverged || ref.lastSeq > held else { return }
+        let holders = orderedCandidates(ref: ref, candidates: candidates)
+        guard !holders.isEmpty else { return }
+
+        inFlight.insert(ref.sessionID)
+        activeCount += 1
+        if held > ref.lastSeq || diverged {
+            Task { await self.runHeal(ref, holders: holders) }
+        } else {
+            Task { await self.runFetch(ref, held: held, holders: holders) }
+        }
+        await waitForCompletion(ref.sessionID)
+    }
+
+    private func waitForCompletion(_ id: SessionID) async {
+        guard inFlight.contains(id) else { return }
+        await withCheckedContinuation { continuation in
+            completionWaiters[id, default: []].append(continuation)
+        }
+    }
+
     /// Whether the mirror for `ref` was synced at a different revert epoch than the owner now
     /// advertises — the tip-independent "we missed a revert" detector. No mirror or no advertised
     /// epoch (old owner) ⇒ false. A mirror with no recorded epoch (written before the field, or
@@ -156,8 +197,7 @@ public actor TranscriptSyncCoordinator {
         for holder in holders {
             if await attempt(ref, held: held, holder: holder) { break }  // stop at the first that serves it
         }
-        inFlight.remove(ref.sessionID)
-        activeCount -= 1
+        finish(ref.sessionID)
     }
 
     /// Heal a mirror that missed a revert (its cursor outran the owner's tip, or its revert
@@ -171,8 +211,13 @@ public actor TranscriptSyncCoordinator {
         for holder in holders {
             if await attempt(ref, held: 0, holder: holder) { break }  // stop at the first that serves it
         }
-        inFlight.remove(ref.sessionID)
-        activeCount -= 1
+        finish(ref.sessionID)
+    }
+
+    private func finish(_ id: SessionID) {
+        inFlight.remove(id)
+        activeCount = max(0, activeCount - 1)
+        for waiter in completionWaiters.removeValue(forKey: id) ?? [] { waiter.resume() }
     }
 
     /// Drain one holder's fetch stream into a buffer and, on `complete`, commit it to the mirror.

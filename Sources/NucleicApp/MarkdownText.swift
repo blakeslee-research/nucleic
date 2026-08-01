@@ -1,5 +1,23 @@
 import Foundation
+import NucleicCore
+import OSLog
 import SwiftUI
+
+struct MarkdownPrewarmStats: Equatable, Sendable {
+    var documents = 0
+    var memoryHits = 0
+    var diskHits = 0
+    var parsed = 0
+    var elapsedMilliseconds: Double = 0
+}
+
+enum MarkdownPrewarmDiskAccess: Sendable, Equatable {
+    /// Read the session snapshot and replace it with the exact supplied document set.
+    case sessionSnapshot
+    /// Populate only the process cache. Used by long-history first paint so decoding or rewriting
+    /// a large session sidecar can never sit between selection and visible text.
+    case memoryOnly
+}
 
 /// A lightweight Markdown renderer for chat messages: fenced code blocks, headings,
 /// bullet/numbered lists, and inline emphasis/links/`code`. Not a full CommonMark
@@ -33,20 +51,23 @@ struct MarkdownText: View {
 
     // MARK: - blocks
 
-    private enum Block { case code(String), text(String), table([[String]]) }
+    private enum Block: Sendable { case code(String), text(String), table([[String]]) }
 
     /// Parsed-block cache. The same message string is re-parsed on every body
     /// re-evaluation (scrolling, hover, a sibling row streaming) and on every chat
     /// reopen, yet structural parsing is independent of `bodySize` — so the source
     /// string is a complete key. Bounded; `NSCache` also evicts under memory pressure.
-    private final class ParsedBlocks { let blocks: [Block]; init(_ b: [Block]) { self.blocks = b } }
-    private static let blockCache: NSCache<NSString, ParsedBlocks> = {
+    private final class ParsedBlocks: @unchecked Sendable {
+        let blocks: [Block]
+        init(_ b: [Block]) { blocks = b }
+    }
+    nonisolated(unsafe) private static let blockCache: NSCache<NSString, ParsedBlocks> = {
         let cache = NSCache<NSString, ParsedBlocks>()
         cache.countLimit = 2048
         return cache
     }()
 
-    private static func parse(_ markdown: String) -> [Block] {
+    nonisolated private static func parse(_ markdown: String) -> [Block] {
         let key = markdown as NSString
         if let hit = blockCache.object(forKey: key) { return hit.blocks }
         let blocks = parseUncached(markdown)
@@ -54,7 +75,7 @@ struct MarkdownText: View {
         return blocks
     }
 
-    private static func parseUncached(_ markdown: String) -> [Block] {
+    nonisolated private static func parseUncached(_ markdown: String) -> [Block] {
         var blocks: [Block] = []
         var textBuffer: [String] = []
         func flush() {
@@ -99,12 +120,12 @@ struct MarkdownText: View {
 
     /// A GitHub-style table: a `|`-bearing header line immediately followed by a
     /// `|---|:--:|` separator line.
-    private static func isTableStart(_ lines: [String], _ index: Int) -> Bool {
+    nonisolated private static func isTableStart(_ lines: [String], _ index: Int) -> Bool {
         guard lines[index].contains("|"), index + 1 < lines.count else { return false }
         return isSeparatorRow(lines[index + 1])
     }
 
-    private static func isSeparatorRow(_ line: String) -> Bool {
+    nonisolated private static func isSeparatorRow(_ line: String) -> Bool {
         let cells = tableCells(line)
         guard !cells.isEmpty else { return false }
         return cells.allSatisfy { cell in
@@ -114,7 +135,7 @@ struct MarkdownText: View {
 
     /// Split a table row into trimmed cells, dropping the empties created by the
     /// leading/trailing pipes.
-    private static func tableCells(_ line: String) -> [String] {
+    nonisolated private static func tableCells(_ line: String) -> [String] {
         var trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("|") { trimmed.removeFirst() }
         if trimmed.hasSuffix("|") { trimmed.removeLast() }
@@ -202,7 +223,7 @@ struct MarkdownText: View {
     }
 
     /// Returns the content after a `- `, `* `, `+ ` or `N. ` list marker, else nil.
-    private static func bulletContent(_ trimmed: String) -> String? {
+    nonisolated private static func bulletContent(_ trimmed: String) -> String? {
         for marker in ["- ", "* ", "+ "] where trimmed.hasPrefix(marker) {
             return String(trimmed.dropFirst(marker.count))
         }
@@ -223,22 +244,188 @@ struct MarkdownText: View {
     /// when a transcript first lays out — it runs once per prose line — and the same lines
     /// recur across re-renders and reopens, so memoize the parsed result. Independent of
     /// `bodySize` (callers apply the font), so the source string is a complete key.
-    private final class InlineBox { let value: AttributedString; init(_ v: AttributedString) { self.value = v } }
-    private static let inlineCache: NSCache<NSString, InlineBox> = {
+    private final class InlineBox: @unchecked Sendable {
+        let value: AttributedString
+        init(_ v: AttributedString) { value = v }
+    }
+    nonisolated(unsafe) private static let inlineCache: NSCache<NSString, InlineBox> = {
         let cache = NSCache<NSString, InlineBox>()
         cache.countLimit = 16384
         return cache
     }()
 
-    private static func attributedInline(_ string: String) -> AttributedString {
+    nonisolated private static func attributedInline(_ string: String) -> AttributedString {
         let key = string as NSString
         if let hit = inlineCache.object(forKey: key) { return hit.value }
+        let parsed = parseInlineUncached(string)
+        inlineCache.setObject(InlineBox(parsed), forKey: key)
+        return parsed
+    }
+
+    nonisolated private static func parseInlineUncached(_ string: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace)
         // Fall back to the plain string on parse failure — `Text(AttributedString(string))`
         // renders identically to `Text(string)`, so callers see no behavioral change.
-        let parsed = (try? AttributedString(markdown: string, options: options)) ?? AttributedString(string)
-        inlineCache.setObject(InlineBox(parsed), forKey: key)
-        return parsed
+        return (try? AttributedString(markdown: string, options: options)) ?? AttributedString(string)
     }
+
+    // MARK: - Cold-open prewarming + durable parse cache
+
+    /// Load a session's parsed inline Markdown from disk, parse only misses off-main, and populate
+    /// the same `NSCache` the SwiftUI body reads synchronously. A long transcript first calls this
+    /// for its visible tail in `.memoryOnly` mode, reveals the virtualized list, then loads/refreshes
+    /// the complete session snapshot in the background. Short eager transcripts still warm their
+    /// complete history before first layout.
+    ///
+    /// The disk representation is renderer-neutral: text runs + presentation intents + links.
+    /// Width, fonts, colors, and SwiftUI layout remain live inputs and are never persisted.
+    nonisolated static func prewarm(
+        _ markdowns: [String],
+        sessionID: SessionID,
+        diskCache: MarkdownRenderDiskCache = .shared,
+        diskAccess: MarkdownPrewarmDiskAccess = .sessionSnapshot
+    ) async -> MarkdownPrewarmStats {
+        let started = Date()
+        let signposter = OSSignposter(subsystem: "com.nucleic", category: "transcript-markdown")
+        let signpostID = signposter.makeSignpostID()
+        let interval = signposter.beginInterval("MarkdownPrewarm", id: signpostID)
+        defer { signposter.endInterval("MarkdownPrewarm", interval) }
+
+        var stats = MarkdownPrewarmStats()
+        let stored: [String: MarkdownCachedDocument]
+        switch diskAccess {
+        case .sessionSnapshot:
+            stored = await diskCache.load(sessionID: sessionID)
+        case .memoryOnly:
+            stored = [:]
+        }
+        var current: [String: MarkdownCachedDocument] = [:]
+
+        // A repeated message body is one parse/cache entry. Preserve order so the tail (the rows
+        // first exposed on open) warms first when cancellation races a session switch.
+        var seen = Set<String>()
+        let unique = markdowns.reversed().filter { seen.insert($0).inserted }
+        for markdown in unique {
+            if Task.isCancelled { break }
+            stats.documents += 1
+            let documentKey = MarkdownRenderDiskCache.documentKey(for: markdown)
+            let storedDocument = stored[documentKey]
+            let storedInlines = Dictionary(
+                uniqueKeysWithValues: (storedDocument?.inlines ?? []).map { ($0.source, $0) })
+            var cachedInlines: [MarkdownCachedInline] = []
+
+            for source in inlineSources(in: markdown) {
+                if Task.isCancelled { break }
+                let key = source as NSString
+                if let memory = inlineCache.object(forKey: key)?.value {
+                    stats.memoryHits += 1
+                    cachedInlines.append(cacheRecord(source: source, attributed: memory))
+                } else if storedDocument?.sourceByteCount == markdown.utf8.count,
+                          let disk = storedInlines[source]
+                {
+                    let attributed = attributedString(from: disk)
+                    inlineCache.setObject(InlineBox(attributed), forKey: key)
+                    stats.diskHits += 1
+                    cachedInlines.append(disk)
+                } else {
+                    let parsed = parseInlineUncached(source)
+                    inlineCache.setObject(InlineBox(parsed), forKey: key)
+                    stats.parsed += 1
+                    cachedInlines.append(cacheRecord(source: source, attributed: parsed))
+                }
+            }
+            current[documentKey] = MarkdownCachedDocument(
+                sourceByteCount: markdown.utf8.count,
+                inlines: cachedInlines)
+        }
+
+        if !Task.isCancelled, diskAccess == .sessionSnapshot, current != stored {
+            await diskCache.save(current, sessionID: sessionID)
+        }
+        stats.elapsedMilliseconds = Date().timeIntervalSince(started) * 1_000
+        let logger = Logger(subsystem: "com.nucleic", category: "transcript-markdown")
+        if diskAccess == .sessionSnapshot {
+            logger.info(
+                "prewarm documents=\(stats.documents) memory=\(stats.memoryHits) disk=\(stats.diskHits) parsed=\(stats.parsed) elapsed_ms=\(stats.elapsedMilliseconds, format: .fixed(precision: 1))")
+        } else {
+            // Memory-only work includes the continuous long-history pass and viewport-priority
+            // fills. Keep its measurement available without flooding the default log.
+            logger.debug(
+                "segment_prewarm documents=\(stats.documents) memory=\(stats.memoryHits) parsed=\(stats.parsed) elapsed_ms=\(stats.elapsedMilliseconds, format: .fixed(precision: 1))")
+        }
+        return stats
+    }
+
+    /// The exact strings that flow into `AttributedString(markdown:)` during rendering.
+    nonisolated private static func inlineSources(in markdown: String) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        func append(_ source: String) {
+            if seen.insert(source).inserted { result.append(source) }
+        }
+        for block in parse(markdown) {
+            switch block {
+            case .code:
+                break
+            case .table(let rows):
+                for row in rows { for cell in row { append(cell) } }
+            case .text(let text):
+                for raw in text.components(separatedBy: "\n") {
+                    if let source = inlineSource(for: raw) { append(source) }
+                }
+            }
+        }
+        return result
+    }
+
+    nonisolated private static func inlineSource(for raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("### ") { return String(trimmed.dropFirst(4)) }
+        if trimmed.hasPrefix("## ") { return String(trimmed.dropFirst(3)) }
+        if trimmed.hasPrefix("# ") { return String(trimmed.dropFirst(2)) }
+        if let bullet = bulletContent(trimmed) { return bullet }
+        return raw
+    }
+
+    nonisolated private static func cacheRecord(
+        source: String, attributed: AttributedString
+    ) -> MarkdownCachedInline {
+        var runs: [MarkdownCachedRun] = []
+        for run in attributed.runs {
+            let record = MarkdownCachedRun(
+                text: String(attributed.characters[run.range]),
+                presentationIntent: run.inlinePresentationIntent?.rawValue,
+                link: run.link?.absoluteString)
+            runs.append(record)
+        }
+        return MarkdownCachedInline(source: source, runs: runs)
+    }
+
+    nonisolated private static func attributedString(
+        from cached: MarkdownCachedInline
+    ) -> AttributedString {
+        var attributed = AttributedString()
+        for record in cached.runs {
+            var run = AttributedString(record.text)
+            if let rawValue = record.presentationIntent {
+                run.inlinePresentationIntent = InlinePresentationIntent(rawValue: rawValue)
+            }
+            if let link = record.link, let url = URL(string: link) { run.link = url }
+            attributed.append(run)
+        }
+        return attributed
+    }
+
+    #if DEBUG
+    nonisolated static func clearMemoryCachesForTesting() {
+        blockCache.removeAllObjects()
+        inlineCache.removeAllObjects()
+    }
+
+    nonisolated static func cachedInlineForTesting(_ source: String) -> AttributedString? {
+        inlineCache.object(forKey: source as NSString)?.value
+    }
+    #endif
 }

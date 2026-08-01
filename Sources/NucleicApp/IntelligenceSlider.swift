@@ -6,6 +6,16 @@ private func intelligenceShimmerPeriod(fraction: Double) -> Double {
     3.0 - 2.1 * fraction
 }
 
+extension Notification.Name {
+    /// Emitted by `ChatInputField` for the in-session slider, whose large host view keeps its
+    /// existing construction API. The source object is the field's window.
+    static let composerTextDidChange = Notification.Name("nucleic.composerTextDidChange")
+}
+
+enum ComposerTextChangeNotification {
+    static let textKey = "text"
+}
+
 /// The subagent constellation just beyond Max. It selects the existing Orchestra backend mode
 /// while keeping the single-agent capability level at Max.
 enum IntelligenceOrchestraTier: Int, CaseIterable, Identifiable {
@@ -72,8 +82,8 @@ private struct IntelligenceOrchestraArc: Shape {
 /// Its fill briefly "energizes"
 /// while its level changes — the fill behind the nub carries a traveling shimmer that speeds
 /// up, and a glow that brightens, with each stop, cresting into the signature orchestra gold
-/// at Max. New-chat composers keep that motion alive; the quieter in-session composer returns
-/// to the level's base fill after three complete sweeps.
+/// at Max. The motion runs continuously while the composer is empty, pauses while the user is
+/// actively editing text, and resumes after three quiet seconds.
 /// Replaces the Model + Effort menus when Intelligence routing is on.
 ///
 /// Design lineage (deliberate, so it feels native to the app):
@@ -86,7 +96,7 @@ private struct IntelligenceOrchestraArc: Shape {
 ///   place; Reduce Motion and the settled state leave only the level's base fill.
 ///
 /// The level is never conveyed by hue alone (`ColorVisionMode` palettes vary): fill length,
-/// detent dots, and the fixed-width level name all carry it too.
+/// detent dots, and the accessibility value all carry it too.
 struct IntelligenceSlider: View {
     @Binding var level: IntelligenceLevel
     @Binding var orchestraTier: IntelligenceOrchestraTier?
@@ -96,10 +106,16 @@ struct IntelligenceSlider: View {
     /// Off until the mounting composer has settled its first layout
     /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
     var animationsSettled: Bool = true
-    /// The quieter in-session composer freezes the shimmer after three post-release sweeps.
-    /// New-chat composers leave this off so an awakened shimmer keeps traveling.
+    /// Draft text from the mounting composer. Its changes pause the shimmer while the user is
+    /// typing; an empty draft or three seconds without another edit lets it run continuously.
+    var composerText: String = ""
+    /// The in-session host's compatibility path: its `ChatInputField` publishes draft changes
+    /// from the active window rather than passing the draft through its currently locked view.
     var stopsShimmerAfterRelease: Bool = false
-    /// During a gesture, reports the same provisional Orchestra state used by the label.
+    /// During a drag, reports the detent under the pointer before the binding commits on release.
+    /// `nil` means the gesture ended and the committed binding is authoritative again.
+    var onLevelPreviewChanged: ((IntelligenceLevel?) -> Void)? = nil
+    /// During a gesture, reports the provisional Orchestra state used by the mounting composer.
     /// `nil` means the gesture ended and the committed binding is authoritative again.
     var onOrchestraPreviewChanged: ((Bool?) -> Void)? = nil
 
@@ -113,14 +129,14 @@ struct IntelligenceSlider: View {
     /// A pull that begins on Orchestra mirrors the elastic curve so the stretched knob
     /// contracts back toward Max instead of materializing there halfway through the gesture.
     @State private var dragStartedFromOrchestra = false
-    /// The nub is an interaction affordance rather than persistent decoration. The fill,
-    /// detents, and label retain the level while it is hidden.
+    /// The nub is an interaction affordance rather than persistent decoration. The fill and
+    /// detents retain the level while it is hidden.
     @State private var hoveringTrack = false
-    /// A swipe wakes the shimmer. The mounting composer decides whether it keeps traveling
-    /// or freezes after three clean post-release sweeps.
-    @State private var energyAnimating = false
-    @State private var energyStopGeneration = 0
-    @State private var energyStopFraction = IntelligenceLevel.fallback.fraction
+    /// Empty composers shimmer continuously. Non-empty text edits pause this until the
+    /// composer's three-second inactivity debounce completes.
+    @State private var energyAnimating = true
+    @State private var energyRestartGeneration = 0
+    @State private var observedComposerText = ""
     /// The stretch rumble is spaced by actual elastic progress, not pointer-update cadence,
     /// so holding still is silent and fast hardware cannot turn it into a buzz.
     @State private var orchestraRumbleAnchor: Double?
@@ -144,9 +160,8 @@ struct IntelligenceSlider: View {
     /// The nub center's travel inset from the track ends (half the nub, so it never
     /// overhangs the capsule).
     private var inset: CGFloat { nubSize / 2 }
-    /// Fixed footprint in the composer row (label + track); geometry inside adapts.
+    /// Fixed footprint in the composer row; geometry inside adapts.
     static let preferredWidth: CGFloat = 240
-    private static let labelWidth: CGFloat = 64
     private let controlHeight: CGFloat = 28
 
     /// Preview the active lane immediately during a drag; bindings still commit on release.
@@ -169,70 +184,79 @@ struct IntelligenceSlider: View {
     private var displayedName: String {
         displayedOrchestraTier?.displayName ?? displayedLevel.displayName
     }
+    private var effectiveComposerText: String {
+        stopsShimmerAfterRelease ? observedComposerText : composerText
+    }
     private var isInteractive: Bool { enabled }
     private var isBright: Bool { enabled || orchestraTier != nil }
 
     var body: some View {
-        HStack(spacing: 8) {
-            // The level name carries the value for color-vision users and Reduce Motion —
-            // fixed width so Quick → Balanced can't reflow the composer row (StreakBadge's
-            // pinned-frame rule).
-            Text(displayedName)
-                .font(.caption)
-                .foregroundStyle(isBright ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
-                .monospacedDigit()
-                .frame(width: Self.labelWidth, alignment: .leading)
-            track
-        }
-        .frame(width: Self.preferredWidth, height: controlHeight)
-        .opacity(isBright ? 1 : 0.5)
-        .focusable(isInteractive)
-        // Keep arrow-key adjustment without macOS drawing its persistent blue focus
-        // rectangle around this custom-shaped control after a pointer click.
-        .focusEffectDisabled()
-        .focused($focused)
-        .onMoveCommand { direction in
-            guard isInteractive else { return }
-            switch direction {
-            case .left: step(-1)
-            case .right: step(+1)
-            default: break
+        track
+            .frame(width: Self.preferredWidth, height: controlHeight)
+            .opacity(isBright ? 1 : 0.5)
+            .focusable(isInteractive)
+            // Keep arrow-key adjustment without macOS drawing its persistent blue focus
+            // rectangle around this custom-shaped control after a pointer click.
+            .focusEffectDisabled()
+            .focused($focused)
+            .onMoveCommand { direction in
+                guard isInteractive else { return }
+                switch direction {
+                case .left: step(-1)
+                case .right: step(+1)
+                default: break
+                }
             }
-        }
-        .accessibilityRepresentation {
-            Slider(
-                value: Binding(
-                    get: { Double(level.rawValue) },
-                    set: {
-                        guard let next = IntelligenceLevel(rawValue: Int($0.rounded())) else {
-                            return
+            .accessibilityRepresentation {
+                Slider(
+                    value: Binding(
+                        get: { Double(level.rawValue) },
+                        set: {
+                            guard let next = IntelligenceLevel(rawValue: Int($0.rounded())) else {
+                                return
+                            }
+                            setLevel(next)
                         }
-                        setLevel(next)
-                    }
-                ),
-                in: 1...Double(IntelligenceLevel.allCases.count), step: 1
-            ) {
-                Text("Intelligence")
+                    ),
+                    in: 1...Double(IntelligenceLevel.allCases.count), step: 1
+                ) {
+                    Text("Intelligence")
+                }
+                .disabled(!isInteractive)
             }
-            .disabled(!isInteractive)
-        }
-        .accessibilityValue(Text(displayedName))
-        .help(
-            "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
-                + "then pull across the short gap to the Orchestra constellation.")
-        .onAppear { DispatchQueue.main.async { settled = true } }
-        .onDisappear { onOrchestraPreviewChanged?(nil) }
-        .task(id: energyStopGeneration) {
-            guard stopsShimmerAfterRelease,
-                  energyStopGeneration > 0,
-                  dragLane == nil,
-                  energyAnimating
-            else { return }
-            let duration = intelligenceShimmerPeriod(fraction: energyStopFraction) * 3
-            try? await Task.sleep(for: .seconds(duration))
-            guard !Task.isCancelled, dragLane == nil else { return }
-            energyAnimating = false
-        }
+            .accessibilityValue(Text(displayedName))
+            .help(
+                "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
+                    + "then pull across the short gap to the Orchestra constellation.")
+            .onAppear { DispatchQueue.main.async { settled = true } }
+            .onDisappear {
+                onLevelPreviewChanged?(nil)
+                onOrchestraPreviewChanged?(nil)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .composerTextDidChange)) {
+                notification in
+                guard stopsShimmerAfterRelease,
+                      let sourceWindow = notification.object as? NSWindow,
+                      sourceWindow === NSApp.keyWindow,
+                      let text = notification.userInfo?[ComposerTextChangeNotification.textKey]
+                        as? String
+                else { return }
+                observedComposerText = text
+            }
+            .task(id: effectiveComposerText) {
+                guard !effectiveComposerText.isEmpty else {
+                    energyAnimating = true
+                    return
+                }
+                energyAnimating = false
+                do {
+                    try await Task.sleep(for: .seconds(3))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                energyAnimating = true
+            }
     }
 
     private var track: some View {
@@ -264,7 +288,7 @@ struct IntelligenceSlider: View {
             // Lift Deep a little without increasing Max's peak: the small ease-out gives
             // the middle of this ramp more presence while still converging to 1 at Max.
             let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
-            let animating = settled && animationsSettled && isInteractive && energyAnimating
+            let animationEligible = settled && animationsSettled && isInteractive
             let reversingFromOrchestra = dragStartedFromOrchestra && dragLane == .orchestra
             let nubVisible = (dragLane != nil || hoveringTrack)
                 && (activeTier == nil || reversingFromOrchestra)
@@ -304,8 +328,9 @@ struct IntelligenceSlider: View {
 
                 IntelligenceEnergyFill(
                     fraction: standardFraction, accent: palette.accent,
-                    animating: animating && !reduceMotion,
-                    restartToken: energyStopGeneration)
+                    animating: animationEligible && !reduceMotion,
+                    pauseAfterCurrentSweep: !energyAnimating,
+                    restartToken: energyRestartGeneration)
                     .frame(width: fillWidth, height: trackHeight)
                     .clipShape(Capsule())
                     .position(x: railLeading + fillWidth / 2, y: trackY)
@@ -455,8 +480,7 @@ struct IntelligenceSlider: View {
                 if !dragHasMoved {
                     dragHasMoved = true
                     dragStartedFromOrchestra = orchestraTier != nil
-                    energyStopGeneration += 1
-                    energyAnimating = true
+                    energyRestartGeneration += 1
                 }
                 let previousName = displayedName
                 let previousOrchestra = displayedOrchestraTier != nil
@@ -470,18 +494,22 @@ struct IntelligenceSlider: View {
                 dragFraction = selection.fraction
                 updateOrchestraRumble(for: selection)
 
+                let nextLevel: IntelligenceLevel
                 let nextName: String
                 let nextOrchestra: Bool
                 if selection.lane == .orchestra {
+                    nextLevel = .max
                     nextOrchestra = selection.fraction >= orchestraActivationProgress
                     nextName = nextOrchestra
                         ? IntelligenceOrchestraTier.orchestra.displayName
                         : IntelligenceLevel.max.displayName
                 } else {
+                    nextLevel = IntelligenceSliderMath.nearestLevel(
+                        fraction: selection.fraction)
                     nextOrchestra = false
-                    nextName = IntelligenceSliderMath.nearestLevel(
-                        fraction: selection.fraction).displayName
+                    nextName = nextLevel.displayName
                 }
+                onLevelPreviewChanged?(nextLevel)
                 if nextOrchestra != previousOrchestra {
                     onOrchestraPreviewChanged?(nextOrchestra)
                 }
@@ -489,9 +517,6 @@ struct IntelligenceSlider: View {
             }
             .onEnded { value in
                 let clicked = !dragHasMoved
-                if clicked {
-                    energyAnimating = true
-                }
                 let selection = dragSelection(
                     at: value.location,
                     width: width,
@@ -513,22 +538,21 @@ struct IntelligenceSlider: View {
                 {
                     let tier = IntelligenceOrchestraTier.orchestra
                     orchestraTier = tier
-                    energyStopFraction = tier.level.fraction
                 } else {
                     let landed = selection.lane == .orchestra
                         ? IntelligenceLevel.max
                         : IntelligenceSliderMath.nearestLevel(fraction: selection.fraction)
                     orchestraTier = nil
                     level = landed
-                    energyStopFraction = landed.fraction
                 }
                 dragFraction = nil
                 dragLane = nil
                 dragHasMoved = false
                 dragStartedFromOrchestra = false
                 orchestraRumbleAnchor = nil
+                onLevelPreviewChanged?(nil)
                 onOrchestraPreviewChanged?(nil)
-                energyStopGeneration += 1
+                energyRestartGeneration += 1
             }
     }
 
@@ -663,24 +687,138 @@ struct IntelligenceSlider: View {
     }
 }
 
+/// The route chosen for the current prompt, tucked directly below the Intelligence rail. The
+/// fixed footprint keeps model-name changes from shifting the surrounding composer controls.
+/// While the classifier is waiting/running, a quiet horizontal sweep replaces the stale choice.
+struct IntelligenceRoutePreview: View {
+    var model: String?
+    var effort: String?
+    var isPending: Bool
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if isPending {
+                IntelligenceRoutePlaceholder()
+                    .transition(.opacity)
+                    .accessibilityLabel("Choosing model and effort")
+            } else if let model, let effort {
+                Text(
+                    "\(ModelCatalog.displayName(model))  ·  "
+                        + ModelCatalog.effortDisplayName(effort).localizedCapitalized)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+                    .accessibilityLabel(
+                        "Model \(ModelCatalog.displayName(model)), "
+                            + "\(ModelCatalog.effortNoun(for: model)) "
+                            + ModelCatalog.effortDisplayName(effort))
+            }
+        }
+        .font(.caption2.weight(.medium))
+        .padding(.trailing, 16)
+        .frame(width: IntelligenceSlider.preferredWidth, height: 12, alignment: .trailing)
+        .animation(.easeInOut(duration: 0.18), value: isPending)
+    }
+}
+
+private struct IntelligenceRoutePlaceholder: View {
+    var body: some View {
+        HStack(spacing: 7) {
+            IntelligenceRoutePlaceholderStripe(width: 96)
+            IntelligenceRoutePlaceholderStripe(width: 44)
+        }
+    }
+}
+
+/// Separate model and effort skeletons make the eventual two-part decision legible before its
+/// text arrives. Each stripe owns its own clipped sweep so light never bridges the gap.
+private struct IntelligenceRoutePlaceholderStripe: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sweep = false
+
+    var width: CGFloat
+
+    private var highlightWidth: CGFloat { min(42, width * 0.44) }
+
+    var body: some View {
+        Capsule()
+            .fill(Color.secondary.opacity(0.12))
+            .frame(width: width, height: 7)
+            .overlay(alignment: .leading) {
+                if !reduceMotion {
+                    Capsule()
+                        .fill(LinearGradient(
+                            colors: [
+                                .white.opacity(0),
+                                .white.opacity(0.34),
+                                .white.opacity(0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing))
+                        .frame(width: highlightWidth, height: 7)
+                        .offset(x: sweep ? width : -highlightWidth)
+                }
+            }
+            .clipShape(Capsule())
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
+                    sweep = true
+                }
+            }
+    }
+}
+
 /// The animated fill: a base accent→gold gradient whose gold share grows with the level,
 /// plus a traveling specular band whose period shortens from a lazy 3 s at Quick to a brisk
-/// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). `animating == false`
-/// (settled, Reduce Motion, initial layout, or disabled) removes the band and leaves the
-/// level’s base color undisturbed.
+/// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). Reduce Motion, initial layout,
+/// and disabled controls remove the band immediately. A composer typing pause is gentler: the
+/// current band first travels fully beyond the trailing edge, then the base color remains.
 private struct IntelligenceEnergyFill: View {
     var fraction: Double
     var accent: Color
     var animating: Bool
+    var pauseAfterCurrentSweep: Bool
     var restartToken: Int
     /// A phase/date anchor lets the animation change speed without changing position.
     /// Computing `time % period` directly makes every level use a different clock; moving the
     /// slider then jumps to an unrelated point in the shimmer cycle.
     @State private var phaseAnchor = 0.0
     @State private var phaseAnchorDate = Date()
+    /// Unlike the global animation gates, typing never cuts a visible sweep in half. This flips
+    /// only after the band has cleared the trailing edge.
+    @State private var pausedForComposer: Bool
+
+    init(
+        fraction: Double,
+        accent: Color,
+        animating: Bool,
+        pauseAfterCurrentSweep: Bool,
+        restartToken: Int
+    ) {
+        self.fraction = fraction
+        self.accent = accent
+        self.animating = animating
+        self.pauseAfterCurrentSweep = pauseAfterCurrentSweep
+        self.restartToken = restartToken
+        _pausedForComposer = State(initialValue: pauseAfterCurrentSweep)
+    }
+
+    private var sweepAnimating: Bool {
+        animating && !pausedForComposer
+    }
+
+    private var pauseTaskID: IntelligenceShimmerPauseTaskID {
+        IntelligenceShimmerPauseTaskID(
+            requested: pauseAfterCurrentSweep,
+            eligible: animating,
+            fraction: fraction,
+            restartToken: restartToken)
+    }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !animating)) { context in
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !sweepAnimating)) { context in
             Canvas { graphics, size in
                 let gold = AppTheme.orchestra
                 // Base fill: accent shading into gold; the gold share scales with level so
@@ -712,7 +850,7 @@ private struct IntelligenceEnergyFill: View {
                             endPoint: CGPoint(x: size.width, y: 0)))
                 }
 
-                if animating {
+                if sweepAnimating {
                     // Sweep from fully off the left edge to fully off the right, so the band
                     // enters and exits cleanly instead of popping.
                     let phase = phase(at: context.date, fraction: fraction)
@@ -733,15 +871,16 @@ private struct IntelligenceEnergyFill: View {
             }
         }
         .onChange(of: fraction) { oldFraction, _ in
-            guard animating else { return }
+            guard sweepAnimating else { return }
             // Re-anchor at the current visual position using the old rate. The next frame
             // continues from exactly here using the new rate instead of phase-jumping.
             let now = Date()
             phaseAnchor = phase(at: now, fraction: oldFraction)
             phaseAnchorDate = now
         }
-        .onChange(of: animating) { _, _ in
-            // Begin off the leading edge so a whole-number cycle count can stop invisibly.
+        .onChange(of: animating) { _, isEligible in
+            guard isEligible else { return }
+            // Re-enter from the leading edge after a lifecycle or accessibility gate reopens.
             phaseAnchor = 0
             phaseAnchorDate = Date()
         }
@@ -751,6 +890,36 @@ private struct IntelligenceEnergyFill: View {
             phaseAnchor = 0
             phaseAnchorDate = Date()
         }
+        .task(id: pauseTaskID) {
+            guard pauseAfterCurrentSweep else {
+                pausedForComposer = false
+                phaseAnchor = 0
+                phaseAnchorDate = Date()
+                return
+            }
+            guard animating, !pausedForComposer else { return }
+
+            // Keep the current visual phase and wait only for the remainder of this sweep.
+            // Including fraction and restartToken in the task ID keeps the deadline aligned
+            // when a concurrent slider gesture changes the speed or deliberately restarts it.
+            let now = Date()
+            let currentPhase = phase(at: now, fraction: fraction)
+            let remaining = max(
+                (1 - currentPhase) * intelligenceShimmerPeriod(fraction: fraction),
+                1 / 30)
+            do {
+                try await Task.sleep(for: .seconds(remaining))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, pauseAfterCurrentSweep, animating else { return }
+
+            // At phase 1 the gradient band is wholly past the trailing edge, so hiding it here
+            // is visually identical to the natural end of the sweep.
+            phaseAnchor = 0
+            phaseAnchorDate = Date()
+            pausedForComposer = true
+        }
     }
 
     private func phase(at date: Date, fraction: Double) -> Double {
@@ -758,6 +927,13 @@ private struct IntelligenceEnergyFill: View {
         let elapsed = max(0, date.timeIntervalSince(phaseAnchorDate))
         return (phaseAnchor + elapsed / period).truncatingRemainder(dividingBy: 1)
     }
+}
+
+private struct IntelligenceShimmerPauseTaskID: Hashable {
+    var requested: Bool
+    var eligible: Bool
+    var fraction: Double
+    var restartToken: Int
 }
 
 extension Color {

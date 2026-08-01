@@ -28,9 +28,55 @@ struct StashedAttachment: Identifiable, Codable, Equatable {
     }
 }
 
-/// One prompt the user set aside from a composer — its text plus whatever was staged
-/// alongside it. Codable so the whole stash round-trips through `UserDefaults`: a stashed
-/// prompt is work you meant to send, so it has to survive a quit as reliably as a draft does.
+/// The composer configuration a prompt was written under — the project and branch it was
+/// meant for, the intelligence level (or the manual model/effort) it was to run at, and the
+/// Auto/Ship/worktree/Covalence choices around it. A stashed prompt is usually half a decision
+/// ("run *this*, on *that* repo, with *that* much thinking"), so restoring the words without
+/// the settings would leave the other half to be remembered by hand.
+///
+/// Every field is optional: each composer records only what it actually governs (a scratch
+/// chat has no project or branch; an open chat has no worktree choice), and an entry stashed
+/// before this existed decodes with the whole thing absent.
+struct StashedComposerSettings: Codable, Equatable {
+    var projectID: String?
+    /// Stored beside the id so the viewer can still name the project when it no longer
+    /// resolves — a peer Mac that's offline, or a project since removed.
+    var projectName: String?
+    var branch: String?
+    var useWorktree: Bool?
+    /// The Intelligence slider's stop, when routing was driving the chat. Restored in
+    /// preference to a concrete model/effort, which is what routing exists to choose.
+    var intelligence: IntelligenceLevel?
+    /// Orchestra was the selected mode (the slider's tier above Max).
+    var orchestra: Bool?
+    /// Manual model/effort picks — recorded only when routing was off (or overridden), so
+    /// pulling never silently pins a model the router would have chosen for itself.
+    var model: String?
+    var effort: String?
+    var auto: Bool?
+    var ship: Bool?
+    /// Covalence: the chat was aimed at the mesh rather than this Mac.
+    var runOnMesh: Bool?
+    /// The prompt was written for a scratch (out-of-project) chat.
+    var ephemeral: Bool?
+
+    var isEmpty: Bool {
+        projectID == nil && projectName == nil && branch == nil && useWorktree == nil
+            && intelligence == nil && orchestra == nil && model == nil && effort == nil
+            && auto == nil && ship == nil && runOnMesh == nil && ephemeral == nil
+    }
+
+    var modelDisplay: String? { model.map(ModelCatalog.displayName) }
+
+    var effortDisplay: String? {
+        effort.flatMap { ModelCatalog.isOrchestra($0) ? nil : ModelCatalog.effortDisplayName($0) }
+    }
+}
+
+/// One prompt the user set aside from a composer — its text, whatever was staged alongside it,
+/// and the composer settings it was written under. Codable so the whole stash round-trips
+/// through `UserDefaults`: a stashed prompt is work you meant to send, so it has to survive a
+/// quit as reliably as a draft does.
 struct StashedPrompt: Identifiable, Codable, Equatable {
     var id: UUID
     var text: String
@@ -39,18 +85,22 @@ struct StashedPrompt: Identifiable, Codable, Equatable {
     /// subtitle so a stash gathered across several chats still tells you what's what.
     var origin: String?
     var attachments: [StashedAttachment]
+    /// The composer setup the prompt was written under, restored on a pull.
+    var settings: StashedComposerSettings?
 
     init(id: UUID = UUID(), text: String, stashedAt: Date = Date(), origin: String? = nil,
-         attachments: [StashedAttachment] = []) {
+         attachments: [StashedAttachment] = [], settings: StashedComposerSettings? = nil) {
         self.id = id
         self.text = text
         self.stashedAt = stashedAt
         self.origin = origin
         self.attachments = attachments
+        self.settings = settings
     }
 
-    /// Hand-written so an entry written before attachments existed still decodes (the
-    /// synthesized initializer would throw on the missing key and drop the whole stash).
+    /// Hand-written so an entry written before attachments (or before settings) existed still
+    /// decodes — the synthesized initializer would throw on the missing key and drop the
+    /// whole stash with it.
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -58,6 +108,7 @@ struct StashedPrompt: Identifiable, Codable, Equatable {
         stashedAt = try container.decode(Date.self, forKey: .stashedAt)
         origin = try container.decodeIfPresent(String.self, forKey: .origin)
         attachments = try container.decodeIfPresent([StashedAttachment].self, forKey: .attachments) ?? []
+        settings = try container.decodeIfPresent(StashedComposerSettings.self, forKey: .settings)
     }
 
     /// First non-blank line, for the row's title.
@@ -134,13 +185,14 @@ final class PromptStash {
     var isEmpty: Bool { prompts.isEmpty }
     var count: Int { prompts.count }
 
-    /// Set a prompt aside, taking the composer's staged attachments with it. Blank text with
-    /// nothing staged is ignored (the button is disabled then anyway), and re-stashing plain
-    /// text that's already in the stash moves that entry to the top rather than piling up
-    /// duplicates. Returns whether anything was stashed, so the caller only clears its
-    /// composer when the text actually landed.
+    /// Set a prompt aside, taking the composer's staged attachments and its settings with it.
+    /// Blank text with nothing staged is ignored (the button is disabled then anyway), and
+    /// re-stashing plain text that's already in the stash moves that entry to the top rather
+    /// than piling up duplicates. Returns whether anything was stashed, so the caller only
+    /// clears its composer when the text actually landed.
     @discardableResult
-    func stash(_ text: String, attachments: [ComposerAttachment] = [], origin: String? = nil) -> Bool {
+    func stash(_ text: String, attachments: [ComposerAttachment] = [], origin: String? = nil,
+               settings: StashedComposerSettings? = nil) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
         let id = UUID()
@@ -155,7 +207,10 @@ final class PromptStash {
             prompts.removeAll { $0.text == trimmed && $0.attachments.isEmpty }
         }
         prompts.insert(
-            StashedPrompt(id: id, text: trimmed, origin: origin, attachments: captured), at: 0)
+            StashedPrompt(
+                id: id, text: trimmed, origin: origin, attachments: captured,
+                settings: (settings?.isEmpty ?? true) ? nil : settings),
+            at: 0)
         while prompts.count > Self.capacity, let dropped = prompts.popLast() {
             discardPayloads(of: dropped)
         }
@@ -508,12 +563,17 @@ private struct PromptStashRow: View {
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        if let settings = prompt.settings {
+                            settingsChips(settings)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Pull this prompt into the composer")
+                .help(prompt.settings == nil
+                    ? "Pull this prompt into the composer"
+                    : "Pull this prompt — and the settings it was written under — into the composer")
 
                 if prompt.hasDetail {
                     Button(action: onToggle) {
@@ -555,6 +615,47 @@ private struct PromptStashRow: View {
             Divider()
             Button("Delete", role: .destructive, action: onDelete)
         }
+    }
+
+    /// The composer setup the prompt was written under, as a row of small chips — what a pull
+    /// will put back. Scrolls sideways rather than wrapping, so a fully-specified prompt
+    /// (project, branch, level, Auto, Ship, Covalence) never makes the row two lines taller.
+    private func settingsChips(_ settings: StashedComposerSettings) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                // The origin already names where it came from; only repeat the project when
+                // the two differ (a chat's title isn't its project's name).
+                if let project = settings.projectName, project != prompt.origin {
+                    chip("folder", project)
+                }
+                if let branch = settings.branch { chip("arrow.triangle.branch", branch) }
+                if settings.useWorktree == false { chip("point.3.connected.trianglepath.dotted", "no worktree") }
+                if settings.orchestra == true {
+                    chip(OrchestraStyle.symbol, "Orchestra")
+                } else if let level = settings.intelligence {
+                    chip("dial.medium", level.displayName)
+                }
+                if let model = settings.modelDisplay { chip("cpu", model) }
+                if let effort = settings.effortDisplay { chip("gauge.with.dots.needle.50percent", effort) }
+                if settings.auto == true { chip("bolt.fill", "Auto") }
+                if settings.ship == true { chip("shippingbox.fill", "Ship") }
+                if settings.runOnMesh == true { chip("circle.dotted.and.circle", "Covalence") }
+                if settings.ephemeral == true { chip("bolt", "Scratch") }
+            }
+            .padding(.vertical, 1)
+        }
+    }
+
+    private func chip(_ symbol: String, _ text: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol)
+            Text(text).lineLimit(1)
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(.quaternary.opacity(0.5), in: .capsule)
     }
 
     /// The expanded body: the full prompt (scrolling once it's taller than the cap, so a very

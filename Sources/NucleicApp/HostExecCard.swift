@@ -237,6 +237,16 @@ struct HostExecToolCard: View {
     let command: String
     /// The command's output, revealed on tap once it has run; nil while still running or empty.
     var output: String? = nil
+    /// Canonical output handle used by transcript cards. Materialization happens asynchronously
+    /// only after disclosure.
+    var outputPayload: ToolPayloadReference? = nil
+    /// O(1) output-existence bit prepared off-main.
+    var hasOutput: Bool = false
+    /// Deterministic command parse prepared off-main. The fallback parse only serves legacy/small
+    /// surfaces that instantiate this card without the transcript projection worker.
+    var parsed: HostCommandSummary.Summary? = nil
+    /// Prepared expansion bit so collapsed rendering never scans a long invocation list.
+    var preparedHasBreakdown: Bool? = nil
     /// Whether the command has finished — a spinner shows in the header until it has.
     let finished: Bool
     /// Whether the result came back an error, which tints the output and its glyph `danger`.
@@ -257,22 +267,27 @@ struct HostExecToolCard: View {
     /// The deterministic, command-derived breakdown (program, actions, flags, inferred purpose) —
     /// parsed from the command string alone, so the collapsed line can lead with what the call
     /// *does* rather than the raw command. Recomputed cheaply from the command on each render.
-    private var parsed: HostCommandSummary.Summary? { HostCommandSummary.summary(for: command) }
+    private var resolvedSummary: HostCommandSummary.Summary? {
+        parsed ?? HostCommandSummary.summary(for: command)
+    }
 
     /// Whether there's output to reveal.
-    private var hasOutput: Bool { !(output ?? "").isEmpty }
+    private var outputAvailable: Bool {
+        hasOutput || outputPayload != nil || !(output ?? "").isEmpty
+    }
 
     /// Whether the parse carries structure worth revealing (a working dir, more than one step, or
     /// any flags/args/env) — so a richer command is expandable even before it has output.
     private var hasBreakdown: Bool {
-        guard let parsed else { return false }
+        if let preparedHasBreakdown { return preparedHasBreakdown }
+        guard let parsed = resolvedSummary else { return false }
         if parsed.workingDirectory != nil || parsed.invocations.count > 1 { return true }
         return parsed.invocations.contains {
             $0.control != nil || !$0.flags.isEmpty || !$0.arguments.isEmpty || !$0.env.isEmpty
         }
     }
 
-    private var canExpand: Bool { hasOutput || hasBreakdown }
+    private var canExpand: Bool { outputAvailable || hasBreakdown }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -285,13 +300,17 @@ struct HostExecToolCard: View {
                     expanded.toggle()
                 }
             if expanded {
-                if hasBreakdown, let parsed {
+                if hasBreakdown, let parsed = resolvedSummary {
                     Divider().overlay(accent.opacity(0.14))
                     HostCommandBreakdown(summary: parsed, accent: accent, showPurpose: false,
                                          projectRoot: projectRoot, worktreeRoot: worktreeRoot)
                         .padding(.horizontal, 10).padding(.vertical, 8)
                 }
-                if let output, !output.isEmpty {
+                if let outputPayload {
+                    Divider().overlay(accent.opacity(0.14))
+                    AsyncToolOutput(payload: outputPayload, markdown: false)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                } else if let output, !output.isEmpty {
                     Divider().overlay(accent.opacity(0.14))
                     outputBody(output)
                 }
@@ -318,7 +337,7 @@ struct HostExecToolCard: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("HOST")
                             .font(.caption2.weight(.bold)).foregroundStyle(accent)
-                        if let parsed {
+                        if let parsed = resolvedSummary {
                             // The command-derived purpose leads as the bold headline — what the call
                             // looks like it does — rendered with its `code` spans; "HOST" is just a
                             // quiet tag beside it (the desktop glyph already marks it as a host call).

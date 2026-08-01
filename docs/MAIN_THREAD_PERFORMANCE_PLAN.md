@@ -1,6 +1,6 @@
 # Main-Thread Performance Plan
 
-## Status (2026-07-20)
+## Status (2026-07-31)
 
 - **Item 2 — done.** `SessionUIProjector` (one actor per live session) reduces each
   controller stream off-main and commits batched deltas (~11/s open, ~3/s background);
@@ -11,11 +11,15 @@
   stops the sidebar/Recents/dashboard invalidation at the source. Regression test:
   `streamingDeltasDoNotRestampUpdatedAt`. (The ID-keyed summary index was judged not
   worth the churn once upserts dropped to one per coalesced batch.)
-- **Item 4 — incremental projection done; off-main move deferred.**
+- **Item 4 — done, including off-main projection.**
   `IncrementalTranscriptProjection` (stable-prefix sealing, live-tail refold, full-fold
-  fallback on any doubt) is wired into `SessionDetailView.projectedTranscript()`.
-  Prefix-equivalence suite: `IncrementalTranscriptProjectionTests`. Moving the
-  remaining O(tail) fold off the main actor is deferred until measurement shows it matters.
+  fallback on any doubt) is owned by a per-open-chat `TranscriptProjectionWorker` actor.
+  Projection, display filtering, auth cleanup, and segment-range construction all run away from
+  the main actor; SwiftUI reads only the worker's immutable cached result. A worker is replaced on
+  selection, so an abandoned giant fold cannot serialize the newly opened chat behind it. During
+  startup, the bounded tail preview remains interactive while authoritative full-history projection
+  completes. Prefix-equivalence suite: `IncrementalTranscriptProjectionTests`; preview-to-full
+  worker replacement is covered by `TranscriptRenderSegmenterTests`.
   Extended 2026-07-28: (a) the store's throttled summary pass
   (`AppStore.regenerateToolGroupSummaries` and its staleness guards) now derives its units
   through the same projector (`summarizableUnits(events:)`, a second lazily-primed consumer
@@ -26,7 +30,59 @@
   result-fenced scopes), and a pinned watermark records *why* it can't advance
   (`WatermarkHint`) so quiet ticks validate only the new events instead of rescanning the
   unsealed region. Previously the open Task's whole scope refolded on every display tick —
-  O(scope²) across the run.
+  O(scope²) across the run. Extended 2026-07-31/2026-08-01: render rows use stable two-row batches
+  (reduced from twelve, then six, after cold-open tuning). Direct
+  `LazyVStack` virtualization was rejected after completed transcripts demonstrated estimate
+  corrections while scrolling: mixed-height Markdown/tool batches moved the document even with no
+  live output. Extended 2026-08-01: histories beyond 96 projected rows now use those batches as
+  native macOS `List` rows. Its AppKit-backed reuse removes off-screen SwiftUI/TextKit hierarchies
+  while retaining resolved variable row heights; shorter histories keep exact eager geometry.
+  Segment ranges append incrementally, and Equatable boundaries let settled subtrees and sizes be
+  reused while only the live batch changes. Initial/passive following keys off the rendered tail
+  revision (so autoship notes and other log entries count as the end); the scroll surface's first
+  appearance is gated by `AppStore.openTranscriptAvailableSessionID`: during cold startup a
+  reverse 48-event/128-KiB cursor can publish the newest canonical tail before the controller's
+  full decode completes; `openTranscriptReadySessionID` remains the separate authoritative edge
+  raised after the ordered snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
+  hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
+  withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
+  before it reaches the main actor. Long-history top-level Markdown warms continuously
+  newest-to-oldest on two bounded utility-QoS lanes. This replaces one detached task, signpost,
+  actor round-trip, and set mutation per two-row segment. Native rows have local readiness state:
+  a visible row performs an independent user-initiated cache fill while the background walk keeps
+  advancing, and completing it does not invalidate the root transcript or every other List row.
+  Recycling cancels only that row's cache fill; there is no cancel/restart priority barrier.
+  Off-main projection likewise continues during interaction/deceleration, while canceled obsolete
+  preview revisions are rejected before they can queue another whole-history fold. After
+  the first real tail chunk exists, an explicit unanimated pin
+  targets the fixed sentinel below all prose, autoship/lock/status rows, and bottom padding rather
+  than relying on `List`'s early estimated bottom. Every segment has a cheap row-count `length` and
+  an immediate transparent slot. A derived, per-session
+  binary sidecar retains measured vertical lengths by content width/filter/revert epoch, but loads
+  opportunistically and never gates first text. Its in-memory form is dictionary-backed and
+  unobserved: height lookup/recording is O(1), and measuring a row no longer writes root `@State` or
+  rebuilds the whole List. Cold misses use content-derived estimates computed with projection
+  off-main, so a multi-page response reserves roughly its actual canvas instead of 48 points and
+  no longer makes the document grow repeatedly during a fast scroll. Unmounted slots draw only a
+  constant-size pair of neutral bars. Placeholder and real content are exclusive, unanimated
+  branches—no fake-text typesetting, gradient mask, blur, infinite sweep, or simultaneous
+  focused/unfocused layers. Collapsed tool/subagent descendants remain outside the mount path and
+  join the background-priority durable snapshot. `TranscriptProjection` and `MarkdownPrewarm`
+  retain coarse instrumentation without per-chunk logging overhead. Contracts:
+  `TranscriptRenderSegmenterTests`, `TranscriptRenderLengthCacheTests`,
+  `TranscriptScrollFollowPolicyTests`,
+  `AppStoreTests.transcriptBecomesReadyBeforeNashHistoryFinishesLoading`.
+- **Transcript Markdown cold-open cache — done.** Assistant prose is prewarmed off-main. Both
+  layout modes warm only Markdown directly present in their first top-level render set before
+  layout; long virtualized histories limit that set to the newest two-row segment. Collapsed nested
+  streams and the full disk snapshot load/refresh at background priority after reveal. A
+  per-session, schema-versioned binary sidecar under
+  Application Support stores renderer-neutral inline runs (text, presentation intent, link), keyed
+  by the message SHA-256; it never archives SwiftUI views, fonts, widths, or row geometry. Files are
+  atomic, owner-only, excluded from backup, and bounded by a 128 MiB/96 MiB high/low-water budget.
+  `TranscriptFirstPaint` spans selection through visible, bottom-pinned text and logs the projected
+  row count/layout mode; `MarkdownPrewarm` plus structural hit/miss logs split memory hits, disk hits,
+  and real Foundation Markdown parses. Contracts: `MarkdownRenderDiskCacheTests`.
 - **Item 5 — done.** Literal `type` payloads over the host surface are bounded
   (`MacVMEngine.typeLongSurfaceText`): text ≤ 64 chars keeps the direct low-latency path;
   longer text routes through the in-guest agent's `type` op when available (typed in-guest,
@@ -38,9 +94,15 @@
 - **Item 6 — done.** The launch `.task` keeps project/session hydration strictly ordered
   (`loadProjects` → `loadSessions(deferringStartupMaintenance: true)`), then runs
   activity-feed seeding, todo loading, and provider probing concurrently (`async let`).
-  `loadSessions` Phase 2 now installs every reconstructed controller and publishes every
-  re-published summary in one synchronous main-actor commit (`upsertSummaries`; DB writes
-  follow after). Lock/nvrsion reconciliation runs on its own store-owned task; commands —
+  `loadSessions` Phase 2 now reads only eager-recovery transcripts through a three-slot bounded
+  pool and installs each reconstructed controller as soon as its transcript is ready. Terminal,
+  ordinary awaiting-input, and archived sessions remain database-summary-only until a controller
+  consumer explicitly requests one. A selected chat receives a foreground lane (promoting an
+  eager decode or starting one on demand) and is explicitly reloaded as soon as its controller
+  exists, so it cannot sit behind unrelated recovery work. Transcript JSONL decoding is chunked to
+  avoid additional whole-file/line-array copies; DB cache writes follow the observable install.
+  Lock/nvrsion reconciliation runs on its own store-owned task;
+  commands —
   `createSession` and all three send seams — gate on `awaitStartupLockReconciliation()`
   instead of the reconcile blocking hydration. Container and VM-disk GC reconcile
   concurrently (`reconcileSessionEnvironments`), and the rest of the maintenance tail
@@ -174,7 +236,7 @@ ordinary token streaming.
 Acceptance criterion: a background session streaming prose must not cause full-sidebar recomputation at
 token cadence.
 
-### 4. Incrementalize macOS transcript projection
+### 4. Incrementalize macOS transcript projection — completed
 
 The open chat currently pulls and reassigns full history, then performs an O(n) projection whenever the
 transcript version changes. Port the stable-prefix incremental projection already implemented for iOS.
@@ -188,8 +250,9 @@ transcript version changes. Port the stable-prefix incremental projection alread
 - Add prefix-by-prefix equivalence tests against `TranscriptProjection.items` for representative
   Claude, Codex, ACP, subagent, approval, error, and lock streams.
 
-After projection is incremental, measure eager `VStack` layout separately. If settled rows still
-dominate frame time, introduce segmented virtualization or cached row heights without regressing
+After projection is incremental, keep stable render batches on both layout paths: exact eager layout
+through 96 rows, then native macOS list virtualization for longer histories. Do not restore direct
+lazy-stack virtualization; its changing mixed-content estimates regress inertial scrolling and
 initial bottom anchoring.
 
 ### 5. Bound main-actor VM text injection
@@ -214,7 +277,8 @@ Keep project and session hydration ordered, then split independent work from the
 - Defer stale-base checks, orphan cleanup, and other maintenance until after the first window paint.
 - Keep commands gated until any required lock/nvrsion reconciliation is complete rather than blocking
   unrelated UI hydration.
-- Batch reconstructed controller installation and summary publication on the main actor.
+- Install reconstructed controllers incrementally on the main actor, with a user-selected queued
+  transcript promoted ahead of background hydration.
 
 Add a startup signpost spanning process launch to first interactive frame, plus separate spans for
 hydration and deferred maintenance.

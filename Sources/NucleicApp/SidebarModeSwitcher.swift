@@ -3,15 +3,12 @@ import AppKit
 import NucleicCore
 
 /// The three things the top region of the sidebar can show. "Recents" is the default
-/// (recent chats across every project, with the project list beneath it); the other two
-/// pull the cross-session Apple Intelligence queue and the Nucleic Control panel — previously
-/// a floating panel and a sheet — inline so they're a flick of the switcher away. "Control"
-/// gathers the whole Nucleic Control subsystem (shared container, per-session VMs, autoship, file
-/// locks, and the git-interceptor activity feed); its `atom` glyph matches the one Control projects
-/// carry in the project tree.
+/// (recent chats across every project, with the project list beneath it); "Systems" gives a
+/// compact health overview of Carbon, Covalence, VMs, and containers; and "Control" gathers
+/// autoship, file locks, and intercepted command activity alongside its resource detail.
 enum SidebarMode: String, CaseIterable, Identifiable {
     case recents
-    case intelligence
+    case systems
     case control
 
     var id: String { rawValue }
@@ -19,7 +16,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .recents: "Recents"
-        case .intelligence: "Queue"
+        case .systems: "Systems"
         case .control: "Control"
         }
     }
@@ -27,8 +24,8 @@ enum SidebarMode: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .recents: "clock"
-        case .intelligence: "sparkles"
-        case .control: "atom"
+        case .systems: "squareshape.controlhandles.on.squareshape.controlhandles"
+        case .control: "lock.shield"
         }
     }
 }
@@ -36,18 +33,10 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 /// A compact bordered segmented control that drives `SidebarMode`. Every segment shows its
 /// icon *and* label at all times; the selected one gets a neutral rounded-rect fill that
 /// slides between segments (`matchedGeometryEffect`). The two non-Recents segments keep the
-/// glanceable signals their old toolbar buttons had — the AI icon glows and pulses while the
-/// on-device model is busy and shows a waiting count, and the Control icon takes on an amber
-/// alarm glow + tint on a genuine file-lock deadlock.
+/// glanceable signal its old toolbar button had: the Control icon takes on an amber alarm glow
+/// and tint on a genuine file-lock deadlock.
 struct SidebarModeSwitcher: View {
     let mode: SidebarMode
-    /// On-device model is running or has queued work — drives the AI glow/pulse.
-    var afmActive: Bool
-    /// How many soft-AI requests are queued behind the running one.
-    var afmWaiting: Int
-    /// The queue is frozen for inspection — swaps the AI sparkle for a snowflake and lights
-    /// the segment with a steady (non-pulsing) glow.
-    var afmFrozen: Bool
     /// A wait-for cycle the lock queue can't clear itself — lights the Control segment amber.
     var deadlocked: Bool
     var onSelect: (SidebarMode) -> Void
@@ -70,7 +59,7 @@ struct SidebarModeSwitcher: View {
         let selected = mode == m
         Button { onSelect(m) } label: {
             HStack(spacing: 5) {
-                icon(m, selected: selected)
+                icon(m)
                 Text(m.title)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
@@ -95,69 +84,35 @@ struct SidebarModeSwitcher: View {
         .help(helpText(m))
     }
 
-    private func icon(_ m: SidebarMode, selected: Bool) -> some View {
-        // Frozen wins over the busy state for the AI segment: a snowflake in place of the
-        // sparkle, lit by a cold blue bloom (vs. the white busy bloom) so the two read apart.
-        let frozen = m == .intelligence && afmFrozen
-        // A file-lock deadlock lights the Control segment with an amber bloom (the atom has no
-        // alert variant, so the glow + tint carry the signal in place of a filled glyph).
+    private func icon(_ m: SidebarMode) -> some View {
+        // A file-lock deadlock lights the Control segment with an amber bloom, so the glow + tint
+        // carry the signal without replacing its normal lock-shield glyph.
         let alarm = m == .control && deadlocked
-        let name = frozen ? "snowflake" : m.icon
-        let busy = m == .intelligence && afmActive && !frozen
-        let glowing = busy || frozen || alarm
-        // White bloom while the model is busy; a bright icy blue while frozen; amber on a Control
-        // deadlock. The bloom is kept lighter than the (night-softened) `palette.frozen` used for
-        // the button/tint — that resolved blue is too dim to read as a glow on the dark sidebar,
-        // same reason the busy bloom is pure white.
-        let glowColor: Color = frozen ? Color(red: 0.45, green: 0.78, blue: 1.0)
-            : alarm ? palette.attention : .white
-        return Image(systemName: name)
+        return Image(systemName: m.icon)
             .font(.system(size: 12, weight: .semibold))
-            // Swap the symbol (sparkle ↔ snowflake) instantly rather than cross-fading: the
-            // default content transition blends the two glyphs, which — caught between the glow
-            // fade and the phase animator — stalls mid-blend on a sparkle/snowflake composite.
-            .contentTransition(.identity)
             // The icon itself never dims: a faint bloom breathes on top of it, from nothing up
             // to a subtle peak and back, so its lowest state is exactly its normal (un-glowing)
-            // brightness — the glow only ever adds light. Slow cycle so it's a calm sheen, not a
-            // throb. (A symbol `.pulse` would instead fade the icon below its normal brightness.)
+            // brightness — the glow only ever adds light. Slow cycle so the deadlock signal is a
+            // calm sheen, not a throb.
             .phaseAnimator([false, true]) { view, lit in
-                view.shadow(color: glowing ? glowColor.opacity(lit ? 0.5 : 0) : .clear,
-                            radius: glowing ? 1 : 0)
+                view.shadow(color: alarm ? palette.attention.opacity(lit ? 0.5 : 0) : .clear,
+                            radius: alarm ? 1 : 0)
             } animation: { _ in .easeInOut(duration: 1.6) }
-            .animation(.easeInOut(duration: 0.35), value: glowing)
+            .animation(.easeInOut(duration: 0.35), value: alarm)
     }
 
-    /// Idle-segment tint: amber on a lock deadlock, a light icy blue on a frozen AI queue,
-    /// otherwise a calm secondary.
+    /// Idle-segment tint: amber on a lock deadlock, otherwise a calm secondary.
     private func tint(_ m: SidebarMode) -> Color {
         if m == .control, deadlocked { return palette.attention }
-        if m == .intelligence, afmFrozen { return frozenTint }
         return .secondary
     }
-
-    /// The inactive AI segment's snowflake + label color while frozen. A light icy blue that
-    /// keeps strong contrast on the dark sidebar — the night-softened `palette.frozen` resolved
-    /// too dim — while dropping to a deeper blue in light mode so it stays legible there.
-    /// Static so the dynamic color is built once, not on every render.
-    private var frozenTint: Color { Self.frozenTintColor }
-    private static let frozenTintColor = Color(nsColor: NSColor(name: nil) { appearance in
-        AppearanceClassifier.isDark(appearance)
-            ? NSColor(srgbRed: 0.66, green: 0.86, blue: 1.0, alpha: 1)
-            : NSColor(srgbRed: 0.13, green: 0.46, blue: 0.84, alpha: 1)
-    })
 
     private func helpText(_ m: SidebarMode) -> String {
         switch m {
         case .recents:
             return "Recent chats across every project"
-        case .intelligence:
-            if afmFrozen {
-                let held = afmWaiting > 0 ? " — \(afmWaiting) held" : ""
-                return "Apple Intelligence — queue frozen\(held)"
-            }
-            if afmWaiting > 0 { return "Apple Intelligence queue — \(afmWaiting) waiting" }
-            return afmActive ? "Apple Intelligence — model is busy" : "Apple Intelligence queue"
+        case .systems:
+            return "Carbon, Covalence, virtual machines, and containers"
         case .control:
             return deadlocked
                 ? "Nucleic Control — file-lock deadlock detected; release one holder to break it"

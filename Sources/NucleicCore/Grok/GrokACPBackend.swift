@@ -188,6 +188,9 @@ public actor ACPBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
+        // Every ACP profile (Grok, OpenCode, OpenClaw, Hermes, Cursor, and custom agents) shares
+        // this provider-neutral tool runtime. Reap host commands it launched just as Claude does.
+        await nucleicToolRuntime.interruptPlatformToolProcesses()
         await cancelCurrentSession()
     }
 

@@ -517,6 +517,19 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         }
     }
 
+    public func loadPendingApprovals() async throws -> [SessionID: [ApprovalRequest]] {
+        try await writer.read { db in
+            try ApprovalRow
+                .filter(Column("resolved_at") == nil)
+                .order(Column("created_at"))
+                .fetchAll(db)
+                .compactMap { try? $0.toRequest() }
+                .reduce(into: [:]) { approvals, request in
+                    approvals[request.sessionID, default: []].append(request)
+                }
+        }
+    }
+
     // MARK: - Todos
 
     public func saveTodo(_ todo: Todo) async throws {

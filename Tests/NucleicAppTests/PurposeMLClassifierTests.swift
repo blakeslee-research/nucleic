@@ -121,6 +121,50 @@ struct PurposeMLClassifierTests {
         #expect(result == local)
     }
 
+    @Test func draftEditFilterIgnoresCosmeticChanges() {
+        let original = "Review the authentication flow and identify any unsafe behavior."
+        #expect(!PromptPurposeService.isSubstantialChange(
+            from: original,
+            to: "  Review the authentication flow and identify any unsafe behavior!  "))
+        #expect(!PromptPurposeService.isSubstantialChange(
+            from: original,
+            to: "Review the authentication flow and identify any unsafe behaviours."))
+    }
+
+    @Test func draftEditFilterRerunsForMeaningfulChanges() {
+        #expect(PromptPurposeService.isSubstantialChange(
+            from: "Fix this bug",
+            to: "Review this bug"))
+        #expect(PromptPurposeService.isSubstantialChange(
+            from: "Review the authentication flow and identify any unsafe behavior",
+            to: "Review the authentication flow and then implement the required fixes"))
+        #expect(PromptPurposeService.isSubstantialChange(
+            from: "Review the implementation",
+            to: ""))
+    }
+
+    @Test @MainActor func draftPreviewMovesBetweenPendingAndResolved() async {
+        let local = PurposeVerdict(
+            purpose: .review, confidence: .medium, source: .custom,
+            reason: "test local model")
+        let service = PromptPurposeService(
+            intelligence: FixedIntelligence(verdict: .general),
+            modelClassifier: FixedModel(verdict: local), escalation: nil)
+        let initial = "Please consider the authentication behavior in this implementation"
+
+        #expect(service.prepareDraftChange(initial))
+        #expect(service.previewState == .pending)
+        #expect(await service.draftChanged(initial) == local)
+        #expect(service.previewState == .resolved)
+
+        #expect(!service.prepareDraftChange(initial + "."))
+        #expect(service.previewState == .resolved)
+        #expect(service.verdict == local)
+
+        #expect(service.prepareDraftChange(initial + " and then implement the required fixes"))
+        #expect(service.previewState == .pending)
+    }
+
     @Test func bundledW8A8ModelLoadsAndPredicts() async {
         let defaults = UserDefaults.standard
         let oldEnabled = defaults.object(forKey: PurposeMLClassifier.enabledKey)

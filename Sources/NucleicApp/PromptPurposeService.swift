@@ -23,9 +23,20 @@ import Observation
 @MainActor
 @Observable
 final class PromptPurposeService {
-    /// The newest verdict for the current draft — drives the resolved chip. Nil until the
-    /// first classification lands (the chip shows the `general` resolution meanwhile).
+    enum PreviewState: Equatable {
+        case idle
+        case pending
+        case classifying
+        case resolved
+
+        var isPending: Bool { self == .pending || self == .classifying }
+    }
+
+    /// The newest completed verdict — drives the resolved chip and model/effort sublabel. The
+    /// preview state hides it while a materially changed draft waits for a new verdict; retaining
+    /// it privately lets a user undo that edit without paying for another classification.
     private(set) var verdict: PurposeVerdict?
+    private(set) var previewState: PreviewState = .idle
 
     /// The primary (AFM-backed) provider. A value, not a factory: the provider itself reads
     /// `IntelligenceChoice.current` live, so a mid-session Settings change still applies.
@@ -38,11 +49,15 @@ final class PromptPurposeService {
     private let escalation: (any IntelligenceProviding)?
 
     /// Verdicts keyed by normalized draft hash, so backspacing to a prior draft (or the
-    /// send following the last debounce tick) never re-classifies. Bounded — drafts churn.
+    /// send following the last debounce tick) never re-classifies. Bounded — drafts churn,
+    /// and retaining eight full pasted prompts just for cache keys would waste memory.
     private var cache: [Int: PurposeVerdict] = [:]
     private var cacheOrder: [Int] = []
     private var inFlight: Task<PurposeVerdict, Never>?
-    private var inFlightHash: Int?
+    private var inFlightDraft: String?
+    /// The normalized prompt that produced `verdict`. Small edits keep using that verdict; a
+    /// meaningful change clears it and starts another debounced classification.
+    private var classifiedDraft: String?
 
     /// Drafts shorter than this carry too little signal to spend a model call on — the
     /// heuristic (which handles the "fix typo"-sized prompts well) answers alone.
@@ -62,22 +77,81 @@ final class PromptPurposeService {
         self.escalation = escalation
     }
 
+    /// Registers an immediate text edit, before the composer's debounce. Returns true only when
+    /// the caller should schedule classification after its quiet interval. Exact cache hits land
+    /// immediately, while punctuation/whitespace-sized edits retain the previous decision and
+    /// avoid waking AFM or the escalation agent.
+    @discardableResult
+    func prepareDraftChange(_ text: String) -> Bool {
+        let normalized = Self.normalize(text)
+        guard !normalized.isEmpty else {
+            inFlight?.cancel()
+            inFlight = nil
+            inFlightDraft = nil
+            verdict = nil
+            classifiedDraft = nil
+            previewState = .idle
+            return false
+        }
+        if let cached = cache[normalized.hashValue] {
+            inFlight?.cancel()
+            inFlight = nil
+            inFlightDraft = nil
+            verdict = cached
+            classifiedDraft = normalized
+            previewState = .resolved
+            return false
+        }
+        if let classifiedDraft, let verdict,
+           !Self.isSubstantialChange(from: classifiedDraft, to: normalized)
+        {
+            // Keep the resolved label stable through typo fixes and punctuation changes. The
+            // send path uses the same test, so the visible choice and the actual route agree.
+            inFlight?.cancel()
+            inFlight = nil
+            inFlightDraft = nil
+            self.verdict = verdict
+            previewState = .resolved
+            return false
+        }
+        inFlight?.cancel()
+        inFlight = nil
+        inFlightDraft = nil
+        previewState = .pending
+        return true
+    }
+
     /// Called from the composer's debounced `.task(id:)` whenever the draft has materially
     /// changed. Cheap on cache hits; otherwise kicks off (and publishes) a classification.
-    func draftChanged(_ text: String) async {
+    @discardableResult
+    func draftChanged(_ text: String) async -> PurposeVerdict? {
         let normalized = Self.normalize(text)
         guard !normalized.isEmpty else {
             verdict = nil
-            return
+            classifiedDraft = nil
+            previewState = .idle
+            return nil
         }
-        let hash = normalized.hashValue
-        if let cached = cache[hash] {
+        if let cached = cache[normalized.hashValue] {
             verdict = cached
-            return
+            classifiedDraft = normalized
+            previewState = .resolved
+            return cached
         }
-        if inFlightHash == hash { return }  // already classifying this exact draft
+        if let inFlight, inFlightDraft == normalized {
+            let result = await inFlight.value
+            guard !Task.isCancelled, self.inFlightDraft == normalized else { return nil }
+            remember(draft: normalized, verdict: result)
+            verdict = result
+            classifiedDraft = normalized
+            self.inFlight = nil
+            inFlightDraft = nil
+            previewState = .resolved
+            return result
+        }
         inFlight?.cancel()
-        inFlightHash = hash
+        inFlightDraft = normalized
+        previewState = .classifying
         let task = Task { [intelligence, modelClassifier, escalation] in
             await Self.classifyLayered(
                 normalized, modelClassifier: modelClassifier,
@@ -85,22 +159,29 @@ final class PromptPurposeService {
         }
         inFlight = task
         let result = await task.value
-        guard !Task.isCancelled, inFlightHash == hash else { return }
-        remember(hash: hash, verdict: result)
+        guard !Task.isCancelled, inFlightDraft == normalized else { return nil }
+        remember(draft: normalized, verdict: result)
         verdict = result
+        classifiedDraft = normalized
         inFlight = nil
-        inFlightHash = nil
+        inFlightDraft = nil
+        previewState = .resolved
+        return result
     }
 
     /// The verdict to route the send on — never blocks perceptibly (see latency contract).
     func resolveForSend(_ text: String) async -> PurposeVerdict {
         let normalized = Self.normalize(text)
         guard !normalized.isEmpty else { return .general }
-        let hash = normalized.hashValue
-        if let cached = cache[hash] { return cached }
-        if let task = inFlight, inFlightHash == hash {
+        if let cached = cache[normalized.hashValue] { return cached }
+        if let classifiedDraft, let verdict,
+           !Self.isSubstantialChange(from: classifiedDraft, to: normalized)
+        {
+            return verdict
+        }
+        if let task = inFlight, inFlightDraft == normalized {
             if let result = await withTimeout(Self.sendGraceSeconds, { await task.value }) {
-                remember(hash: hash, verdict: result)
+                remember(draft: normalized, verdict: result)
                 return result
             }
         }
@@ -139,7 +220,8 @@ final class PromptPurposeService {
         return primary
     }
 
-    private func remember(hash: Int, verdict: PurposeVerdict) {
+    private func remember(draft: String, verdict: PurposeVerdict) {
+        let hash = draft.hashValue
         if cache[hash] == nil {
             cacheOrder.append(hash)
             if cacheOrder.count > 8 { cache[cacheOrder.removeFirst()] = nil }
@@ -147,13 +229,48 @@ final class PromptPurposeService {
         cache[hash] = verdict
     }
 
+    /// A bounded, linear edit test used between classifier runs. Three changed words is always
+    /// meaningful; short prompts also rerun when a single word changes at least a quarter of the
+    /// request ("fix this" → "review this"). Long prose needs a larger edit, keeping pasted
+    /// prompts and one-character corrections from repeatedly invoking the expensive layers.
+    nonisolated static func isSubstantialChange(from previous: String, to current: String) -> Bool {
+        let oldWords = words(in: normalize(previous))
+        let newWords = words(in: normalize(current))
+        guard oldWords != newWords else { return false }
+        guard !oldWords.isEmpty, !newWords.isEmpty else { return true }
+
+        var prefix = 0
+        while prefix < min(oldWords.count, newWords.count),
+              oldWords[prefix] == newWords[prefix]
+        {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < min(oldWords.count, newWords.count) - prefix,
+              oldWords[oldWords.count - 1 - suffix] == newWords[newWords.count - 1 - suffix]
+        {
+            suffix += 1
+        }
+        let oldChanged = oldWords.count - prefix - suffix
+        let newChanged = newWords.count - prefix - suffix
+        let changed = max(oldChanged, newChanged)
+        let relativeChange = Double(changed) / Double(max(oldWords.count, newWords.count))
+        return changed >= 3 || relativeChange >= 0.25
+    }
+
     /// Whitespace-collapsed draft text, so a re-wrap or trailing newline doesn't read as a
     /// materially different prompt. The composer keys its debounce `.task(id:)` on the same
     /// normalization (`normalizedHash`).
-    private static func normalize(_ text: String) -> String {
+    nonisolated private static func normalize(_ text: String) -> String {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    /// Word comparison ignores case and surrounding punctuation; those edits do not alter the
+    /// router's purpose signal and should not trigger another model pass.
+    nonisolated private static func words(in text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
     /// The debounce key for the composer's `.task(id:)`.
-    static func normalizedHash(_ text: String) -> Int { normalize(text).hashValue }
+    nonisolated static func normalizedHash(_ text: String) -> Int { normalize(text).hashValue }
 }

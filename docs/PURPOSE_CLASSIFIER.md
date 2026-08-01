@@ -221,6 +221,11 @@ pipeline ablation rung rather than a shipping artifact.
      labels in the synthesis pass). *Advisory only* in v1: surfaced in the chip tooltip
      ("reads like a Deep-level task") and recorded in the routing note. The slider remains
      the user's budget dial; auto-level is a separate future decision, not smuggled in.
+- **Future document/plan parsing:** the more complex classifier should resolve referenced
+  plans or documents and classify the instruction together with their contents. For example,
+  given `Read (document) and begin work`, it should parse `(document)` and combine what the
+  document describes with `begin work` to determine whether the task is backend, frontend,
+  or another purpose; the generic action phrase alone does not contain enough signal.
 - **Artifact budget:** ≤ 850 MB fp16 / ≤ 450 MB int8 (the QNN/NPU builds take the int8-QDQ
   variant; Core ML takes fp16 for the ANE). Far too big to bundle: shipped as an on-demand
   downloadable asset (Settings › Intelligence "Download the deep classifier", plus a
@@ -956,8 +961,19 @@ evidence before changing the selected lite artifact:
    the large rung. Primary training loss and both selected accuracies improved every epoch,
    however, so the base recipe ended underfit rather than plateaued. The trainer now has a
    strict `--resume-from` continuation path that restores all 144 tensors—including all
-   four task heads—and starts a fresh optimizer; run the conservative continuation in the
-   ML README before changing the model or dataset.
+   four task heads—and starts a fresh optimizer.
+
+   The conservative three-epoch continuation then selected its third epoch at **80.31%**
+   primary and **78.28%** hard-slice validation accuracy, with calibrated mixed-intent F1
+   at **67.12%** and difficulty MAE at **0.1317**. This is a useful six-point overall and
+   eight-point hard-slice gain, but it remains roughly fourteen points behind purpose-lite
+   and rejects the unchanged training recipe. Do not chain another plain continuation.
+   The bounded next experiment in the ML README adds prompt-bound purpose-lite teacher
+   distillation to the continued checkpoint for two epochs. Deep selection remains purely
+   label/hard-slice based, and epoch zero is preserved so distillation cannot replace the
+   80.31% checkpoint with a regression. If this does not close most of the primary gap,
+   stop optimizer experiments and revisit the representation/objective before any large
+   run or frozen evaluation.
 
 Do not start purpose-max from this handoff. It remains optional and depends on deep first
 clearing its own comparison gates.

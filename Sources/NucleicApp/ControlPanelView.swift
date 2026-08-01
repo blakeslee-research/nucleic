@@ -6,36 +6,32 @@ import NucleicCore
 ///
 ///  1. **Container** — health of the shared `nucleic-control` sandbox (running/stopped, resources,
 ///     how many Control sessions and projects it serves).
-///  2. **Virtual Machines** — the per-session guest VMs running now, each labeled by the session
-///     that started it and whether it's a macOS or Linux guest, with a live CPU/RAM meter.
-///  3. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
+///  2. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
 ///     shipped / failed).
-///  4. **File locks** — which sessions hold a lock on each file and which are queued behind them
+///  3. **File locks** — which sessions hold a lock on each file and which are queued behind them
 ///     (with the deadlock banner + release controls), exactly as the old Interlock pane.
-///  5. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
+///  4. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
 ///     observed with certainty, newest-first.
 ///
-/// These are Control-adjacent by design (locking, autoship, the container, the per-session VMs, and
-/// the interceptor are one bundle), so this panel is the single place that surfaces them. It polls
-/// while shown — the container/VM probes and lock footprints aren't observable — and the loop cancels
-/// on a mode switch.
+/// These are Control-adjacent by design (locking, autoship, the container, and the interceptor are
+/// one bundle), so this panel is the single place that surfaces them. It polls while shown — the
+/// runtime probes and lock footprints aren't observable — and the loop cancels on a mode switch.
 struct SidebarControlPanel: View {
     /// Cap for the card list — eight session cards, matching the Recents section. The pane
     /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
     let bodyHeight: CGFloat
     /// The sidebar omnisearch query. When non-empty, the pane is filtered in place to the
-    /// entries (VMs, autoship, locks, activity, commands) tied to matching chats; the
+    /// entries (autoship, locks, activity, commands) tied to matching chats; the
     /// session-less container section is hidden. Empty = show everything.
     var query: String = ""
     @Environment(AppStore.self) private var store
-    @Environment(PanelLayoutStore.self) private var panels
     @Environment(\.appPalette) private var palette
 
     @State private var snapshot: ControlSnapshot?
     @State private var confirmingReleaseAll = false
 
     var body: some View {
-        SidebarPane(icon: "atom", summary: summary, maxBodyHeight: bodyHeight) {
+        SidebarPane(icon: "lock.shield", summary: summary, maxBodyHeight: bodyHeight) {
             releaseAllButton
         } content: {
             content
@@ -78,8 +74,6 @@ struct SidebarControlPanel: View {
         }
         let inFlight = snapshot.autoship.filter { $0.isInFlight }.count
         if inFlight > 0 { bits.append("\(inFlight) shipping") }
-        let vmCount = snapshot.vms.count
-        if vmCount > 0 { bits.append("\(vmCount) VM\(vmCount == 1 ? "" : "s")") }
         return bits.joined(separator: " · ")
     }
 
@@ -112,16 +106,14 @@ struct SidebarControlPanel: View {
             let searching = !q.isEmpty
             // Filter each session-bearing section to the search when active; the container
             // section has no session, so it's hidden entirely under a query.
-            let vms = searching ? snapshot.vms.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.title) } : snapshot.vms
             let autoship = searching ? snapshot.autoship.filter { matchesQuery(q, sessionID: $0.id, title: $0.title) } : snapshot.autoship
             let activity = searching ? snapshot.activity.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.activity
             let commands = searching ? snapshot.commands.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.commands
             let locks = searching ? filteredLocks(snapshot.locks, q) : snapshot.locks
-            let nothingMatches = searching && vms.isEmpty && locks.isEmpty
+            let nothingMatches = searching && locks.isEmpty
                 && autoship.isEmpty && activity.isEmpty && commands.isEmpty
             VStack(alignment: .leading, spacing: 16) {
                 if !searching { containerSection(snapshot.container) }
-                if !vms.isEmpty { vmSection(vms) }
                 // Locks stay always-shown when not searching (as before); under a search only
                 // when some file's holder/waiter matches.
                 if !searching || !locks.isEmpty { locksSection(locks) }
@@ -276,41 +268,6 @@ struct SidebarControlPanel: View {
             String(format: "%.1f", Double(bytes) / 1_073_741_824)
         }
         return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
-    }
-
-    // MARK: - Virtual Machines
-
-    /// The per-session guest VMs running right now — one card each, showing the session that started
-    /// it, whether it's a macOS or Linux guest, a live CPU/RAM meter, and an "Observe" button that
-    /// opens the session and hangs the live screen monitor off it. Shown only while at least one VM
-    /// is up.
-    @ViewBuilder
-    private func vmSection(_ vms: [ControlVMEntry]) -> some View {
-        section("Virtual Machines") {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(vms) { vm in
-                    MacVMRow(vm: vm, onObserve: { observe(vm) }, onStop: { stop(vm) })
-                }
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
-    /// Open the VM's session and surface its live screen monitor. No-op for a VM we couldn't map back
-    /// to a live session (the button is hidden in that case, so this is belt-and-suspenders).
-    private func observe(_ vm: ControlVMEntry) {
-        guard let sessionID = vm.sessionID else { return }
-        store.openSessionID = sessionID
-        panels.revealVMMonitor()
-    }
-
-    /// Stop this VM now to free its host RAM. The on-disk clone stays, so its chat reboots it on the
-    /// next turn. Refresh the snapshot right after so the row drops out once the guest is down.
-    private func stop(_ vm: ControlVMEntry) {
-        Task {
-            await store.stopControlVM(name: vm.name)
-            snapshot = await store.controlSnapshot()
-        }
     }
 
     // MARK: - Autoship
@@ -625,7 +582,7 @@ private struct ResourceMeter: View {
     }
 }
 
-/// One per-session guest VM in the Control panel's Virtual Machines section: an identity row (status
+/// One per-session guest VM in the Systems panel's Virtual Machines section: an identity row (status
 /// dot + the session's title, with the opaque VM name in the tooltip and the guest OS — "macOS"/"Linux"
 /// — as the subtext) trailed by an "Observe" button, over either the CPU/RAM meters (running) or a
 /// paused-state indicator (suspended/resuming). The dot carries lifecycle: amber while booting or
@@ -633,7 +590,7 @@ private struct ResourceMeter: View {
 /// so a frozen guest never reads as a live one behind stale meters. "Observe" opens the session and
 /// hangs its live screen monitor off the chat; it's hidden when the VM couldn't be mapped back to a
 /// live session (nothing to open).
-private struct MacVMRow: View {
+struct MacVMRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let vm: ControlVMEntry

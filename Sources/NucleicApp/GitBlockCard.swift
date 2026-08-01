@@ -17,16 +17,21 @@ struct GitBlockCard: View {
     var rawCommand: String? = nil
     /// The tool result text, shown beneath the card once the command has executed.
     var output: String? = nil
+    /// Canonical transcript output. Unlike the approval-time `output` compatibility field, this
+    /// stays lazy and is only joined/encoded after the user opens its disclosure.
+    var outputPayload: ToolPayloadReference? = nil
     /// The card's accent — `attention` in a pending approval, `accent` in the transcript.
     var tint: Color? = nil
 
     private var accent: Color { tint ?? palette.accent }
+    @State private var outputExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let commit = block.commit { commitSection(commit) }
             if block.steps.count > 1 { stepList }
-            if let output, !output.isEmpty { outputRow(output) }
+            if outputPayload != nil { outputDisclosure }
+            else if let output, !output.isEmpty { outputRow(output) }
             if let rawCommand, !rawCommand.isEmpty {
                 CommandDisclosure(command: rawCommand, accent: accent)
             }
@@ -85,15 +90,42 @@ struct GitBlockCard: View {
     }
 
     private func outputRow(_ output: String) -> some View {
-        HStack(alignment: .top, spacing: 9) {
+        let capped = TranscriptRow.cappedOutput(output)
+        return HStack(alignment: .top, spacing: 9) {
             Image(systemName: "arrow.turn.down.right")
                 .font(.caption2).foregroundStyle(.tertiary).frame(width: 16)
-            Text(output)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(3).truncationMode(.tail)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(capped.text)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3).truncationMode(.tail)
+                    .textSelection(.enabled)
+                if capped.elided > 0 { TruncatedOutputNote(elided: capped.elided) }
+            }
             Spacer(minLength: 0)
+        }
+    }
+
+    private var outputDisclosure: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                outputExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .rotationEffect(.degrees(outputExpanded ? 90 : 0))
+                    Text(outputExpanded ? "Hide output" : "Show output")
+                        .font(.caption.weight(.medium))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(accent)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if outputExpanded, let outputPayload {
+                AsyncToolOutput(payload: outputPayload, markdown: false)
+            }
         }
     }
 

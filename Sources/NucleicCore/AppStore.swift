@@ -497,6 +497,10 @@ public final class AppStore: ConflictArbiter {
     public var openSessionID: SessionID? {
         didSet {
             guard oldValue != openSessionID else { return }
+            // A reload can outlive a quick A → Home → A round-trip. Cancel it before resetting
+            // readiness so that stale work for the same raw SessionID cannot raise the new
+            // selection's gate early; `reloadOpen` checks cancellation again at its commit edge.
+            reloadTask?.cancel()
             // Opening a real session supersedes any pending-Covalence provisioning view (item 5).
             if openSessionID != nil { openPendingCovalence = nil }
             // Tear down any open *remote* session subscription (mesh session sync): stop consuming
@@ -524,7 +528,10 @@ public final class AppStore: ConflictArbiter {
             // Reset synchronously so the (possibly shorter) newly-selected session's
             // transcript can replace the previous one; the async reload then fills it.
             openTranscript = []
+            openTranscriptSettledHistory = nil
             openTranscriptVersion &+= 1
+            openTranscriptReadySessionID = nil
+            openTranscriptPreviewSessionID = nil
             openApprovals = []
             openSession = nil
             openSummary = ""
@@ -544,7 +551,26 @@ public final class AppStore: ConflictArbiter {
                     await self?.streamRemoteSession(id, on: remote.deviceID)
                 }
             }
-            reloadTask = Task { await reloadOpen() }
+            if let id = openSessionID, controllers[id] == nil,
+               let previewSession = persistedSessionRecords[id]
+            {
+                // Most settled sessions intentionally have no launch-time controller. Opening one
+                // starts its one foreground hydration (or promotes the same session when it belongs
+                // to the small eager-recovery pool), while the render index races a bounded tail to
+                // first paint. Concurrent controller-only callers share this hydration.
+                reloadTask = Task { [weak self] in
+                    let previewTask = Task { [weak self] in
+                        await self?.streamStartupTranscriptPreview(previewSession)
+                    }
+                    defer { previewTask.cancel() }
+                    guard let self,
+                          await self.ensureController(for: id, prioritizing: true) != nil,
+                          !Task.isCancelled else { return }
+                    await self.reloadOpen()
+                }
+            } else {
+                reloadTask = Task { await reloadOpen() }
+            }
         }
     }
     /// When the open session lives on a *peer* Mac (mesh session sync), its `HostID`; `nil` for a
@@ -555,9 +581,30 @@ public final class AppStore: ConflictArbiter {
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
     public private(set) var openTranscript: [AgentEvent] = []
-    /// Monotonic token bumped on every assignment to `openTranscript` (the three writers:
-    /// the session-switch reset above, `revertOpenSession`, and `applyOpenTranscript`). The
-    /// transcript view keys its projection cache on this, so the many body re-evaluations
+    /// Optional P5 display seed for the selected local transcript. Its event-shaped rows are a
+    /// lossy, bounded derived cache through `watermarkSequence`; `openTranscript` remains the
+    /// canonical source for replay, actions, advanced detail, export, search, and sync.
+    public private(set) var openTranscriptSettledHistory: TranscriptRenderIndex.SettledHistory?
+    /// The selected session whose authoritative initial history has been installed in
+    /// `openTranscript`. Reset synchronously on every real selection change, then set by the
+    /// local reload (or remote catch-up) only after it has pulled the transcript through the
+    /// session's known tail. The macOS view gates the ScrollView's *first appearance* on this,
+    /// rather than on `openTranscript.isEmpty == false`: an early message-only snapshot must not
+    /// establish the initial bottom before trailing autoship/system notes arrive.
+    public private(set) var openTranscriptReadySessionID: SessionID?
+    /// A tail-first startup preview may make canonical events displayable before the controller's
+    /// full history reconstruction completes. This remains separate from the authoritative-ready
+    /// edge so summary/unread bookkeeping still waits for the complete history.
+    private var openTranscriptPreviewSessionID: SessionID?
+    /// The selected session with enough canonical history to construct the transcript surface.
+    /// During cold startup this can precede `openTranscriptReadySessionID` by many full-file decode
+    /// batches; remote and already-reconstructed sessions normally raise both together.
+    public var openTranscriptAvailableSessionID: SessionID? {
+        openTranscriptReadySessionID ?? openTranscriptPreviewSessionID
+    }
+    /// Monotonic render-input token bumped on every assignment to `openTranscript` and when a P5
+    /// settled seed swaps bounded tool skeletons for canonical disclosure payloads. The transcript
+    /// view keys its projection cache on this, so the many body re-evaluations
     /// that don't touch the transcript (scrolling, hover, viewport measurement) can skip
     /// recomputing the O(n) projection. A plain `count`/`last.seq` signature is *not* enough:
     /// `revert` resets the canonical seq counter (Transcript.swift), so a revert-then-regrow
@@ -742,6 +789,15 @@ public final class AppStore: ConflictArbiter {
     /// (see `awaitOpenSessionSettled`) instead of sleeping. These chain: reopening a
     /// session can spawn a summary, and a turn's classification spawns a summary too.
     private var reloadTask: Task<Void, Never>?
+    /// Cold-launch eager-recovery hydration. Sidebar rows are published before this small set of
+    /// controllers is rebuilt; a user selection can promote one queued recovery transcript.
+    @ObservationIgnored private var startupSessionPreparation: SessionPreparationPool?
+    /// Session rows awaiting their prepared transcript. Removal is the atomic "installed" claim:
+    /// both the background result stream and the foreground open waiter may receive the same
+    /// prepared value, but only one can rebuild/install its controller.
+    @ObservationIgnored private var startupHydrationSessions: [SessionID: Session] = [:]
+    @ObservationIgnored private var startupHydrationNormalized: Set<SessionID> = []
+    @ObservationIgnored private var startupHydrationGeneration: UUID?
     private var classifyTask: Task<Void, Never>?
     private var summaryTask: Task<Void, Never>?
     /// Most recently issued tool-group summary task (one of possibly several per
@@ -881,6 +937,18 @@ public final class AppStore: ConflictArbiter {
     private let conflictCoordinator: ConflictCoordinator?
 
     private var controllers: [SessionID: SessionController] = [:]
+    /// Lightweight rows for every locally-owned persisted session in an active project. These are
+    /// retained independently of controllers so list/sync/environment reconciliation never treats
+    /// `controllers.keys` as the persisted-session roster. Event bodies remain in canonical JSONL.
+    @ObservationIgnored private var persistedSessionRecords: [SessionID: Session] = [:]
+    /// Unresolved approval rows loaded beside the session roster. They are small recovery facts and
+    /// let controller installation stay synchronous through its single-flight commit edge.
+    @ObservationIgnored private var persistedPendingApprovals:
+        [SessionID: [ApprovalRequest]] = [:]
+    /// Single-flight full transcript decodes for on-demand controller construction. Completed tasks
+    /// are removed immediately after installation so their large event arrays are not retained.
+    @ObservationIgnored private var controllerHydrationTasks:
+        [SessionID: Task<PreparedSession, Never>] = [:]
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
     /// The per-session event reducers behind `observers` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
@@ -1629,6 +1697,7 @@ public final class AppStore: ConflictArbiter {
         codexCredentialBroker: CodexCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
+        nashEventLog: NashEventLog? = nil,
         codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
             CodexAuthFile.currentSubscriptionPlanType()
         },
@@ -1637,8 +1706,9 @@ public final class AppStore: ConflictArbiter {
     ) {
         self.database = database
         // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
-        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4).
-        self.nashEvents = NashEventLog(store: database as? NashEventPersisting)
+        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4). The explicit
+        // injection keeps the transcript-readiness ordering deterministically testable.
+        self.nashEvents = nashEventLog ?? NashEventLog(store: database as? NashEventPersisting)
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
@@ -1790,18 +1860,16 @@ public final class AppStore: ConflictArbiter {
         startImageUpdateChecksIfNeeded()
     }
 
-    /// Reload persisted sessions into the sidebar on launch and rebuild a resumable
-    /// (idle) controller for each — without this, chats vanish from the sidebar after
-    /// a relaunch even though they're still in the database.
+    /// Reload persisted sessions into the sidebar on launch. Controllers are rebuilt only for
+    /// sessions with a recovery obligation; settled sessions hydrate when a caller needs canonical
+    /// controller semantics (open/resume/export/mutation).
     ///
     /// Two phases so the sidebar appears instantly and the main thread never blocks on
     /// transcript I/O (the old launch freeze + row-by-row fill-in):
     ///   • Phase 1 publishes a `SessionSummary` for every persisted session from its row
     ///     alone — no transcript reads — in one batch, so the whole sidebar paints at once.
-    ///   • Phase 2 reads each transcript ONCE off the main actor, then rebuilds the
-    ///     `SessionController` (resumable), backfills disposition, and warms the dashboard
-    ///     activity cache from those same events — installing all controllers and publishing
-    ///     all re-published summaries in one synchronous main-actor commit.
+    ///   • Phase 2 reads only eager-recovery transcripts off the main actor through a bounded pool.
+    ///     A selected row gets a foreground lane, including a settled row that was never queued.
     ///
     /// `deferringStartupMaintenance` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6) is the app
     /// launch path's split: when true, the maintenance tail that used to run inline here —
@@ -1820,18 +1888,35 @@ public final class AppStore: ConflictArbiter {
         // Restore any still-parked Covalence chats as provisioning rows (item 5).
         await rehydratePendingCovalence()
         // Match the original scope: only sessions of *active* (non-archived) projects feed
-        // the sidebar and get a reconstructed controller.
+        // the sidebar and remain locally addressable.
         let activeProjectIDs = Set(projects.map(\.id))
         let allSessions = (try? await database.loadAllSessions()) ?? []
+        let ownedSessions = allSessions.filter {
+            activeProjectIDs.contains($0.projectID) && $0.movedToDeviceID == nil
+        }
+        let pendingApprovals = (try? await database.loadPendingApprovals()) ?? [:]
+        let activeTransfers = (try? await database.allActiveTransfers()) ?? []
+        let transferRecoveryIDs = Set(activeTransfers.compactMap { lock -> SessionID? in
+            guard lock.direction == .outbound, lock.state != .tombstoned else { return nil }
+            return lock.sessionID
+        })
+        let knownSessionIDs = Set(allSessions.map(\.id))
+        let orphanedWorkerIDs = Set(allSessions.compactMap { session -> SessionID? in
+            guard let supervisorID = session.spawnedBySessionID,
+                  !knownSessionIDs.contains(supervisorID) else { return nil }
+            return session.id
+        })
 
         // --- Phase 1: instant sidebar, no transcripts ---
         var pending: [Session] = []
-        var normalized: Set<SessionID> = []  // status was reset → needs a persist in Phase 2
+        var eagerRecoveryIDs: Set<SessionID> = []
+        var normalized: Set<SessionID> = []  // status was reset → persist without transcript I/O
         for var session in allSessions
         where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID)
             // A session moved to another Mac (mesh P5) is a tombstone — never rebuild a live,
             // runnable controller for it, or a relaunch would resurrect it on the source.
             && session.movedToDeviceID == nil {
+            let statusBeforeRecovery = session.status
             // A session that was mid-run when the app last quit has no live process now;
             // make it resumable rather than stuck "running". The interrupted turn's outcome
             // is unknown, so drop any stale disposition — but a session already idle at
@@ -1842,6 +1927,19 @@ public final class AppStore: ConflictArbiter {
                 normalized.insert(session.id)
             }
             pending.append(session)
+            if Self.requiresEagerControllerRecovery(
+                session: session, persistedStatus: statusBeforeRecovery,
+                hasPendingApproval: pendingApprovals[session.id]?.isEmpty == false,
+                neededByStartupReconciliation: transferRecoveryIDs.contains(session.id)
+                    || orphanedWorkerIDs.contains(session.id))
+            {
+                eagerRecoveryIDs.insert(session.id)
+            }
+        }
+        persistedSessionRecords.merge(
+            Dictionary(uniqueKeysWithValues: ownedSessions.map { ($0.id, $0) })) { _, new in new }
+        for session in pending {
+            persistedPendingApprovals[session.id] = pendingApprovals[session.id] ?? []
         }
         // Moved-away sessions (mesh P5) get no controller (see the tombstone guard above), but they
         // still surface as read-only "Moved to <Mac>" rows so the move stays visible after a
@@ -1852,78 +1950,43 @@ public final class AppStore: ConflictArbiter {
         }
         // One assignment → one observable update → the sidebar fills in all at once.
         upsertSummaries(
-            pending.map { SessionSummary($0, pendingApprovalCount: 0) }
+            pending.map { SessionSummary($0, pendingApprovals: pendingApprovals[$0.id] ?? []) }
             + movedTombstones.map {
                 SessionSummary($0, pendingApprovalCount: 0, movedTo: movedDestination(for: $0))
             })
 
-        // --- Phase 2: transcript-backed work, file reads off the main actor ---
-        let calendar = Calendar.current
-        let prepared = await Self.prepareSessions(
-            pending.map { (id: $0.id, path: $0.transcriptPath) }, calendar: calendar)
-
-        // Reconstruct every controller first, then install + publish in ONE synchronous
-        // main-actor section with no suspension point inside (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
-        // item 6: "batch reconstructed controller installation and summary publication"): N
-        // sessions previously produced up to N sidebar invalidations, each in its own main-actor
-        // transaction because the per-session `await database.save*` hops split the loop. The DB
-        // writes (rows normalized in Phase 1 / backfilled here, plus the dashboard activity
-        // cache) follow *after* the commit — they touch no observable state, so their ordering
-        // relative to the publish is free.
-        var failed: [SessionID] = []  // transcript gone → can't reconstruct → drop from sidebar
-        var installable: [(session: Session, controller: SessionController, prep: PreparedSession?)] = []
-        var changedRows: [Session] = []  // normalized/backfilled → re-persist + re-publish
-        for var session in pending {
-            // `resolvedProject` (not `projectsByID`) so a saved ephemeral chat, whose reserved
-            // project has no DB row, still reconstructs its controller on launch.
-            guard let project = resolvedProject(session.projectID) else { continue }
-            let prep = prepared[session.id]
-            let events = prep?.events ?? []
-            var changed = normalized.contains(session.id)
-            // Backfill: an idle, unclassified session gets a cheap heuristic verdict from its
-            // last reply (computed off-main in prepareSessions), so the sidebar shows "Done"
-            // vs "Awaiting input" without waiting for a fresh turn. Live turns still use the
-            // full Intelligence provider via classifyDisposition.
-            if session.status == .awaitingInput, session.lastTurnDisposition == nil,
-               let reply = prep?.lastReply {
-                session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
-                changed = true
-            }
-            guard let controller = reconstructController(for: session, in: project, events: events)
-            else { failed.append(session.id); continue }  // transcript gone (reconcile cleans up)
-            installable.append((session, controller, prep))
-            if changed { changedRows.append(session) }
-        }
-        // The batched commit: every controller installed and observed, then every stale
-        // (normalized/backfilled) summary re-published in a single observable update.
-        for (session, controller, _) in installable {
-            controllers[session.id] = controller
-            namedSessions.insert(session.id)  // already named; don't rename on resume
-            // An ephemeral chat still in the DB at launch survived a prior run — a truly-ephemeral
-            // one is discarded (row deleted) on window close, so its presence here means "Saved".
-            // Seed the Saved set so its scratch dir is kept and its window reads "Saved".
-            if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
-            observe(controller, session.id)
-        }
-        // Re-publish only where Phase 1's summary went stale (normalized/backfilled).
-        upsertSummaries(changedRows.map { SessionSummary($0, pendingApprovalCount: 0) })
-        if !failed.isEmpty {
-            let gone = Set(failed)
-            summaries.removeAll { gone.contains($0.id) }
-        }
-        // Persistence, after the observable commit: the normalized/backfilled rows…
-        for session in changedRows {
+        // Recovery normalization is metadata-only. Persist it now: an on-demand session may not
+        // decode during this process lifetime, so tying this write to controller installation would
+        // leave it looking perpetually in-flight on every launch.
+        for session in pending where normalized.contains(session.id) {
             try? await database.saveSession(session)
         }
-        // …and the dashboard activity cache, warmed from the events we already read so opening
-        // Home is instant (no transcript re-scan). Keyed by the session's lastSeq so it's
-        // reused until the next turn (or a revert) moves it.
-        for (session, _, prep) in installable {
-            guard let prep else { continue }
-            try? await database.saveActivityCache(session.id, ActivityCacheEntry(
-                lastSeq: session.lastSeq, revertEpoch: session.revertEpoch,
-                messageCount: prep.messageCount, activityByDay: prep.activityByDay,
-                tokenCount: prep.tokenCount, tokensByDay: prep.tokensByDay))
+
+        // --- Phase 2: bounded eager-recovery hydration off the main actor ---
+        let generation = UUID()
+        let ordered = pending
+            .filter { eagerRecoveryIDs.contains($0.id) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        let preparation = SessionPreparationPool(
+            items: ordered.map { .init(id: $0.id, path: $0.transcriptPath) },
+            calendar: Calendar.current)
+        startupHydrationGeneration = generation
+        startupHydrationSessions = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0) })
+        startupHydrationNormalized = Set(ordered.map(\.id)).intersection(normalized)
+        startupSessionPreparation = preparation
+
+        // `start` fills only the bounded background slots. The stream yields each finished decode
+        // immediately; `openSessionID.didSet` may consume the same value through `value(for:)` and
+        // install it first. `startupHydrationSessions.removeValue` arbitrates that harmless race.
+        let results = await preparation.start()
+        for await prepared in results {
+            await installStartupPreparedSession(prepared, from: preparation)
+        }
+        if startupHydrationGeneration == generation {
+            startupSessionPreparation = nil
+            startupHydrationSessions = [:]
+            startupHydrationNormalized = []
+            startupHydrationGeneration = nil
         }
 
         // Teach the VM engine which chats' VMs are reclaimable when the concurrent-VM ceiling is hit,
@@ -1944,8 +2007,8 @@ public final class AppStore: ConflictArbiter {
             // Every other caller (mid-run rebuilds, nucleicd, tests): the original inline tail,
             // in the original order — settled locks and maintenance on return.
             await sweepOrphanedOrchestraWorkers(in: allSessions)
-            await reconcileSessionEnvironments()
-            // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
+            await reconcileSessionEnvironments(persistedSessions: ownedSessions)
+            // Rebuild held locks from authoritative git state for the eager recovery set (LOCKING §6).
             await reconstructLocks()
             // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
             await reconcileNvrsionTrunks()
@@ -1953,6 +2016,20 @@ public final class AppStore: ConflictArbiter {
             // — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
             backfillSessionKeywords()
         }
+    }
+
+    /// Pure launch classifier over database facts. Transcript contents are deliberately absent:
+    /// deciding whether to decode a transcript must not require decoding it first.
+    nonisolated static func requiresEagerControllerRecovery(
+        session: Session, persistedStatus: SessionStatus, hasPendingApproval: Bool,
+        neededByStartupReconciliation: Bool
+    ) -> Bool {
+        if persistedStatus.hasTurnInFlight || persistedStatus == .interrupted { return true }
+        if hasPendingApproval || neededByStartupReconciliation { return true }
+        guard !session.archived, session.worktreePath != nil else { return false }
+        // `diffStat` covers working-tree residue; `ahead` covers already-committed work that has
+        // not landed in the parent. Either can imply launch-time lock ownership.
+        return (session.diffStat?.filesChanged ?? 0) > 0 || (session.ahead ?? 0) > 0
     }
 
     /// Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
@@ -1980,11 +2057,21 @@ public final class AppStore: ConflictArbiter {
     /// GC the two per-session environment stores orphaned by a previous run/crash: sandbox
     /// containers and macOS-VM disk clones (daemonless — no live guest survives the process).
     /// The stores are independent, so the two reconciles run CONCURRENTLY
-    /// (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6). Must run only after every persisted
-    /// session has its controller reconstructed: both take the live-session set as the
-    /// keep-list, so running early would GC a still-loading session's container/disks.
-    private func reconcileSessionEnvironments() async {
-        let active = Array(controllers.keys)
+    /// (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6). The keep-list comes directly from persisted
+    /// ownership facts, so controller hydration is irrelevant to whether an environment survives.
+    private func reconcileSessionEnvironments(persistedSessions supplied: [Session]? = nil) async {
+        let rows: [Session]
+        if let supplied {
+            rows = supplied
+        } else {
+            rows = (try? await database.loadAllSessions()) ?? []
+        }
+        let activeProjectIDs = Set(projects.map(\.id))
+        // Environment lifetime follows persisted ownership, not whether the transcript happened to
+        // be hydrated in this process. Moved-away tombstones are no longer owned here.
+        let active = rows.filter {
+            $0.movedToDeviceID == nil && activeProjectIDs.contains($0.projectID)
+        }.map(\.id)
         // A chat that was already Done when the app last quit gets no amnesty from the restart: the
         // in-process Done reap died with the process, so drop those clones from the VM keep-list and let
         // this GC collect them. Uses the same grace as the live reaper, measured from the chat's last
@@ -2020,7 +2107,7 @@ public final class AppStore: ConflictArbiter {
             StartupSignposts.begin(.lockReconcile)
             defer { StartupSignposts.end(.lockReconcile) }
             guard let self else { return }
-            // Rebuild held locks from authoritative git state now that controllers exist (LOCKING §6).
+            // Rebuild held locks from authoritative git state for eager recovery controllers.
             await self.reconstructLocks()
             // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
             await self.reconcileNvrsionTrunks()
@@ -2048,7 +2135,7 @@ public final class AppStore: ConflictArbiter {
     ///      locks; a tombstoned source's commit finishes when its peer reconnects (via
     ///      `meshPeersChanged`);
     ///   3. orphan cleanup — interrupted Orchestra delete-cascades, then ephemeral scratch dirs
-    ///      (safe: `loadSessions` has already reconstructed every persisted scratch chat);
+    ///      (safe: scratch ownership is represented by persisted rows, not controller presence);
     ///   4. container + VM-disk GC, concurrently (independent stores);
     ///   5. the omnisearch keyword backfill (a low-priority AFM pass), and the stale-base
     ///      re-provision check on its own task — it re-runs full provisioning when it fires
@@ -2068,7 +2155,7 @@ public final class AppStore: ConflictArbiter {
             await self.sweepOrphanedOrchestraWorkers(in: allSessions)
             // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close.
             self.sweepOrphanedScratchDirs()
-            await self.reconcileSessionEnvironments()
+            await self.reconcileSessionEnvironments(persistedSessions: allSessions)
             // Backfill the omnisearch keyword index for pre-existing chats that don't have one
             // yet — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
             self.backfillSessionKeywords()
@@ -2080,7 +2167,7 @@ public final class AppStore: ConflictArbiter {
     /// Per-session work derived off the main actor from a single transcript read: the
     /// event history (for the controller), the last reply (for disposition backfill), and
     /// the activity rollup (for the dashboard cache).
-    private struct PreparedSession: Sendable {
+    struct PreparedSession: Sendable {
         let id: SessionID
         let events: [AgentEvent]
         let lastReply: String?
@@ -2090,27 +2177,333 @@ public final class AppStore: ConflictArbiter {
         let tokensByDay: [Date: Int]
     }
 
-    /// Read every session's transcript concurrently OFF the main actor (this is the work
-    /// that used to freeze launch), decoding once and computing all three derived pieces.
+    /// Bounded cold-launch work queue. Three utility decodes keep SSD throughput high without the
+    /// unbounded CPU/RAM spike of one task per transcript. A newly selected queued chat may use one
+    /// extra foreground slot, so interaction never waits for an unrelated long decode to finish;
+    /// at most one such overflow exists even if the user clicks through several rows rapidly.
+    actor SessionPreparationPool {
+        struct Item: Sendable {
+            let id: SessionID
+            let path: String
+            /// Archived transcripts remain available for reconstruction, but do not enter the
+            /// startup lanes until every ordinary transcript has completed. An explicit open
+            /// still promotes one through `prioritize` below.
+            let deferred: Bool
+
+            init(id: SessionID, path: String, deferred: Bool = false) {
+                self.id = id
+                self.path = path
+                self.deferred = deferred
+            }
+        }
+
+        private struct Running: Sendable {
+            let foregroundOverflow: Bool
+            let deferred: Bool
+        }
+
+        private let calendar: Calendar
+        private let maxBackground: Int
+        private let prepare: @Sendable (Item, Calendar) -> PreparedSession
+        private var pending: [Item]
+        private var running: [SessionID: Running] = [:]
+        private var completed: [SessionID: PreparedSession] = [:]
+        private var waiters: [SessionID: [CheckedContinuation<PreparedSession?, Never>]] = [:]
+        private var output: AsyncStream<PreparedSession>.Continuation?
+        private var started = false
+
+        init(
+            items: [Item], calendar: Calendar, maxBackground: Int = 3,
+            prepare: @escaping @Sendable (Item, Calendar) -> PreparedSession = {
+                AppStore.prepareSession($0, calendar: $1)
+            }
+        ) {
+            // Preserve caller order within each tier, but never let an archived entry placed
+            // early by recency block a later active entry from reaching a free startup slot.
+            self.pending = items.enumerated().sorted { lhs, rhs in
+                if lhs.element.deferred != rhs.element.deferred {
+                    return !lhs.element.deferred
+                }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+            self.calendar = calendar
+            self.maxBackground = max(1, maxBackground)
+            self.prepare = prepare
+        }
+
+        func start() -> AsyncStream<PreparedSession> {
+            let (stream, continuation) = AsyncStream<PreparedSession>.makeStream()
+            output = continuation
+            started = true
+            scheduleBackground()
+            finishIfDrained()
+            return stream
+        }
+
+        /// Return this session's shared preparation. When it is still queued, move it to the front
+        /// and, if every ordinary slot is occupied, start it in the one user-initiated overflow.
+        func value(for id: SessionID, prioritizing: Bool) async -> PreparedSession? {
+            if let value = completed[id] { return value }
+            if prioritizing { prioritize(id) }
+            guard running[id] != nil || pending.contains(where: { $0.id == id }) else { return nil }
+            return await withCheckedContinuation { continuation in
+                waiters[id, default: []].append(continuation)
+            }
+        }
+
+        /// Release the pool's retained array once a controller owns it. `AsyncStream` and any
+        /// already-resumed foreground waiter retain their own copy-on-write references as needed.
+        /// A background replacement starts only at this handoff, providing backpressure when the
+        /// main actor is briefly busy installing controllers or persisting cache metadata.
+        func release(_ id: SessionID) {
+            completed[id] = nil
+            scheduleBackground()
+            finishIfDrained()
+        }
+
+        func isRunningForTesting(_ id: SessionID) -> Bool { running[id] != nil }
+
+        private func prioritize(_ id: SessionID) {
+            guard running[id] == nil,
+                  let index = pending.firstIndex(where: { $0.id == id }) else { return }
+            let item = pending.remove(at: index)
+            let hasForegroundOverflow = running.values.contains { $0.foregroundOverflow }
+            if running.count < maxBackground {
+                launch(item, foregroundOverflow: false, priority: .userInitiated)
+            } else if !hasForegroundOverflow {
+                launch(item, foregroundOverflow: true, priority: .userInitiated)
+            } else {
+                pending.insert(item, at: 0)
+            }
+        }
+
+        private func scheduleBackground() {
+            guard started else { return }
+            while running.values.filter({ !$0.foregroundOverflow }).count < maxBackground,
+                  let next = pending.first
+            {
+                // Do not let speculative archived reconstruction contend with even the tail of
+                // active startup hydration. Once no active background item remains, archived
+                // work may use the bounded lanes at background QoS.
+                if next.deferred,
+                   running.values.contains(where: {
+                       !$0.foregroundOverflow && !$0.deferred
+                   })
+                { break }
+                let item = pending.removeFirst()
+                launch(
+                    item, foregroundOverflow: false,
+                    priority: item.deferred ? .background : .utility)
+            }
+        }
+
+        private func launch(
+            _ item: Item, foregroundOverflow: Bool, priority: TaskPriority
+        ) {
+            running[item.id] = Running(
+                foregroundOverflow: foregroundOverflow, deferred: item.deferred)
+            let calendar = self.calendar
+            let prepare = self.prepare
+            Task.detached(priority: priority) {
+                let prepared = prepare(item, calendar)
+                await self.finished(prepared)
+            }
+        }
+
+        private func finished(_ prepared: PreparedSession) {
+            running[prepared.id] = nil
+            completed[prepared.id] = prepared
+            output?.yield(prepared)
+            for waiter in waiters.removeValue(forKey: prepared.id) ?? [] {
+                waiter.resume(returning: prepared)
+            }
+            finishIfDrained()
+        }
+
+        private func finishIfDrained() {
+            guard started, pending.isEmpty, running.isEmpty else { return }
+            output?.finish()
+            output = nil
+            // A waiter can only exist for a queued/running id, but fail closed if that invariant is
+            // ever changed so a launch task cannot remain suspended forever.
+            for continuations in waiters.values {
+                for continuation in continuations { continuation.resume(returning: nil) }
+            }
+            waiters = [:]
+        }
+    }
+
+    nonisolated private static func prepareSession(
+        _ item: SessionPreparationPool.Item, calendar: Calendar
+    ) -> PreparedSession {
+        let transcriptURL = URL(fileURLWithPath: item.path)
+        let events = (try? TranscriptReader(url: transcriptURL).read().events) ?? []
+        // A missing/stale sidecar must never block controller recovery. Once the canonical decode
+        // has paid that unavoidable fallback cost, use the already-decoded array to rebuild the
+        // derived render index on this utility/background preparation lane. Future opens can then
+        // paint from bounded records without repeating the recursive payload decode.
+        let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+        do {
+            let validation = try indexReader.validate(expectedLastSequence: events.last?.seq ?? 0)
+            if TranscriptRenderIndex.settledHistoryEnabled,
+               (try? indexReader.readSettledHistory(validation: validation)) == nil
+            {
+                try? TranscriptRenderIndex.rebuildSettledHistory(
+                    transcriptURL: transcriptURL, events: events)
+            }
+        } catch {
+            try? TranscriptRenderIndex.rebuild(transcriptURL: transcriptURL, events: events)
+        }
+        let contribution = activityContribution(events: events, calendar: calendar)
+        return PreparedSession(
+            id: item.id, events: events, lastReply: lastReply(in: events),
+            messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
+            tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay)
+    }
+
+    /// Bounded batch helper for non-interactive callers such as a stale dashboard-cache repair.
+    /// Startup uses the pool directly so a selection can dynamically promote one queued item.
     nonisolated private static func prepareSessions(
         _ items: [(id: SessionID, path: String)], calendar: Calendar
     ) async -> [SessionID: PreparedSession] {
-        await withTaskGroup(of: PreparedSession.self) { group in
-            for item in items {
-                group.addTask {
-                    let events = (try? TranscriptReader(
-                        url: URL(fileURLWithPath: item.path)).read().events) ?? []
-                    let contribution = activityContribution(events: events, calendar: calendar)
-                    return PreparedSession(
-                        id: item.id, events: events, lastReply: lastReply(in: events),
-                        messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
-                        tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay)
-                }
-            }
-            var result: [SessionID: PreparedSession] = [:]
-            for await prep in group { result[prep.id] = prep }
-            return result
+        let pool = SessionPreparationPool(
+            items: items.map { .init(id: $0.id, path: $0.path) }, calendar: calendar)
+        let stream = await pool.start()
+        var result: [SessionID: PreparedSession] = [:]
+        for await prepared in stream {
+            result[prepared.id] = prepared
+            await pool.release(prepared.id)
         }
+        return result
+    }
+
+    /// Return an existing controller or construct it from canonical history exactly once. During
+    /// startup this shares/promotes the eager-recovery pool; settled sessions use an independent
+    /// foreground decode only after a controller-only consumer asks for one.
+    private func ensureController(
+        for id: SessionID, prioritizing: Bool = false
+    ) async -> SessionController? {
+        if let controller = controllers[id] { return controller }
+        guard !transferringSessions.contains(id) else { return nil }
+
+        if let preparation = startupSessionPreparation,
+           startupHydrationSessions[id] != nil
+        {
+            guard let prepared = await preparation.value(for: id, prioritizing: prioritizing)
+            else { return controllers[id] }
+            await installStartupPreparedSession(prepared, from: preparation)
+            return controllers[id]
+        }
+
+        let loadedSession: Session?
+        if let persisted = persistedSessionRecords[id] {
+            loadedSession = persisted
+        } else {
+            loadedSession = try? await database.loadSession(id: id)
+        }
+        guard let session = loadedSession,
+            session.movedToDeviceID == nil,
+            resolvedProject(session.projectID) != nil
+        else { return nil }
+
+        let task: Task<PreparedSession, Never>
+        if let existing = controllerHydrationTasks[id] {
+            task = existing
+        } else {
+            let item = SessionPreparationPool.Item(id: id, path: session.transcriptPath)
+            let calendar = Calendar.current
+            task = Task.detached(priority: prioritizing ? .userInitiated : .utility) {
+                AppStore.prepareSession(item, calendar: calendar)
+            }
+            controllerHydrationTasks[id] = task
+        }
+
+        let prepared = await task.value
+        if let existing = controllers[id] {
+            controllerHydrationTasks[id] = nil
+            return existing
+        }
+        let installed = await installPreparedSession(
+            prepared, for: session, wasNormalized: false,
+            pendingApprovals: persistedPendingApprovals[id] ?? [])
+        controllerHydrationTasks[id] = nil
+        return installed
+    }
+
+    func hasControllerForTesting(_ id: SessionID) -> Bool { controllers[id] != nil }
+
+    /// Install one decoded transcript exactly once, whether it arrived through the ordinary
+    /// background stream or the selected-chat foreground waiter. Observable state is committed
+    /// before persistence awaits, and an open row is explicitly reloaded after its controller is
+    /// present — the wake-up the old all-sessions barrier path missed.
+    private func installStartupPreparedSession(
+        _ prepared: PreparedSession, from preparation: SessionPreparationPool
+    ) async {
+        guard let session = startupHydrationSessions.removeValue(forKey: prepared.id) else {
+            await preparation.release(prepared.id)
+            if prepared.id == openSessionID, controllers[prepared.id] != nil,
+               openTranscriptReadySessionID != prepared.id
+            {
+                reloadTask = Task { await reloadOpen() }
+            }
+            return
+        }
+        let wasNormalized = startupHydrationNormalized.remove(session.id) != nil
+        _ = await installPreparedSession(
+            prepared, for: session, wasNormalized: wasNormalized,
+            pendingApprovals: persistedPendingApprovals[session.id] ?? [])
+        await preparation.release(prepared.id)
+    }
+
+    /// Install one prepared history into a controller and refresh only the derived metadata that
+    /// required that history. The method is shared by eager recovery and later on-demand hydration.
+    @discardableResult
+    private func installPreparedSession(
+        _ prepared: PreparedSession, for storedSession: Session, wasNormalized: Bool,
+        pendingApprovals approvals: [ApprovalRequest]
+    ) async -> SessionController? {
+        if let controller = controllers[prepared.id] { return controller }
+        var session = storedSession
+        // `resolvedProject` (not `projectsByID`) keeps saved ephemeral chats resumable.
+        guard let project = resolvedProject(session.projectID) else {
+            return nil
+        }
+
+        var changed = wasNormalized
+        if session.status == .awaitingInput, session.lastTurnDisposition == nil,
+           let reply = prepared.lastReply
+        {
+            session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
+            changed = true
+        }
+        guard let controller = reconstructController(
+            for: session, in: project, events: prepared.events, pendingApprovals: approvals)
+        else {
+            summaries.removeAll { $0.id == session.id }
+            persistedSessionRecords[session.id] = nil
+            return nil
+        }
+
+        controllers[session.id] = controller
+        persistedSessionRecords[session.id] = session
+        namedSessions.insert(session.id)
+        if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
+        observe(controller, session.id)
+        if changed || !approvals.isEmpty {
+            upsertSummary(SessionSummary(session, pendingApprovals: approvals))
+        }
+
+        // Put the selected transcript on screen before activity-cache or normalized-row writes.
+        if session.id == openSessionID, openTranscriptReadySessionID != session.id {
+            reloadTask = Task { await reloadOpen() }
+        }
+
+        if changed { try? await database.saveSession(session) }
+        try? await database.saveActivityCache(session.id, ActivityCacheEntry(
+            lastSeq: session.lastSeq, revertEpoch: session.revertEpoch,
+            messageCount: prepared.messageCount, activityByDay: prepared.activityByDay,
+            tokenCount: prepared.tokenCount, tokensByDay: prepared.tokensByDay))
+        return controller
     }
 
     /// The last complete assistant reply in an already-read transcript, or nil if
@@ -2154,11 +2547,13 @@ public final class AppStore: ConflictArbiter {
     }
 
     private func reconstructController(
-        for session: Session, in project: Project, events: [AgentEvent]
+        for session: Session, in project: Project, events: [AgentEvent],
+        pendingApprovals: [ApprovalRequest] = []
     ) -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
         guard let writer = try? TranscriptWriter(
-            appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq)
+            appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq,
+            initialHistory: events)
         else { return nil }  // transcript file gone — skip (reconcile would clean it up)
 
         var worktree: Worktree?
@@ -2174,7 +2569,7 @@ public final class AppStore: ConflictArbiter {
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
             claudeCredentialBroker: claudeCredentialBroker,
-            initialHistory: events, now: now)
+            initialHistory: events, initialPendingApprovals: pendingApprovals, now: now)
     }
 
     @discardableResult
@@ -2441,8 +2836,7 @@ public final class AppStore: ConflictArbiter {
     private func reapSharedControlContainerIfUnused() async {
         guard let containerManager else { return }
         let stillUsed = summaries.contains { s in
-            !s.archived && controllers[s.id] != nil
-                && (projectsByID[s.projectID]?.usesSharedControlContainer ?? false)
+            !s.archived && (projectsByID[s.projectID]?.usesSharedControlContainer ?? false)
         }
         if !stillUsed { await containerManager.teardownShared() }
     }
@@ -3615,19 +4009,19 @@ public final class AppStore: ConflictArbiter {
     /// The current session record + pending approvals for a live session, or nil if it has no
     /// controller (e.g. already discarded).
     public func liveSnapshot(_ id: SessionID) async -> SessionController.Snapshot? {
-        await controllers[id]?.snapshot
+        await ensureController(for: id, prioritizing: true)?.snapshot
     }
 
     /// The full transcript so far for a live session — the popup's initial seed before it starts
     /// streaming new events via `subscribeLive`.
     public func liveTranscript(_ id: SessionID) async -> [AgentEvent] {
-        await controllers[id]?.transcriptSoFar() ?? []
+        await ensureController(for: id, prioritizing: true)?.transcriptSoFar() ?? []
     }
 
     /// A live event stream for a session, for the popup to follow output as it arrives. nil if the
     /// session has no controller.
     public func subscribeLive(_ id: SessionID) async -> AsyncStream<AgentEvent>? {
-        await controllers[id]?.subscribe()
+        await ensureController(for: id, prioritizing: true)?.subscribe()
     }
 
     /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
@@ -3636,7 +4030,8 @@ public final class AppStore: ConflictArbiter {
         // against not-yet-rebuilt lock state. Free once the gate completes.
         await awaitStartupLockReconciliation()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let controller = controllers[id] else { return }
+        guard !trimmed.isEmpty,
+              let controller = await ensureController(for: id, prioritizing: true) else { return }
         autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
         do {
             try await controller.sendInput(AgentInput(text: trimmed), display: QueuedMessage(text: text))
@@ -3650,7 +4045,7 @@ public final class AppStore: ConflictArbiter {
     public func respondToApproval(
         _ approvalID: ApprovalID, _ decision: Decision, inSession id: SessionID
     ) async {
-        guard let controller = controllers[id] else { return }
+        guard let controller = await ensureController(for: id, prioritizing: true) else { return }
         // Same optimistic retirement as `respondToOpenApproval` — the popup can be answering the
         // chat that's also open in the main window, whose bar must not outlive the click.
         markApprovalAnswered(approvalID)
@@ -3663,7 +4058,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Interrupt the running turn of a specific session — the popup's Stop button.
     public func interruptSession(_ id: SessionID) async {
-        await controllers[id]?.interrupt()
+        await ensureController(for: id, prioritizing: true)?.interrupt()
     }
 
     /// Stall ids for which a "host command looks hung" alert has been resolved (killed / dismissed /
@@ -3684,7 +4079,8 @@ public final class AppStore: ConflictArbiter {
     /// resolution note.
     public func resolveProcessStall(_ stallID: String, kill: Bool, inSession id: SessionID) async {
         resolvedStalls.insert(stallID)
-        await controllers[id]?.resolveProcessStall(stallID: stallID, kill: kill)
+        await ensureController(for: id, prioritizing: true)?
+            .resolveProcessStall(stallID: stallID, kill: kill)
     }
 
     /// Local branches in a project's repo, for the new-chat base-branch selector.
@@ -7797,6 +8193,7 @@ public final class AppStore: ConflictArbiter {
         let history = await controller.transcriptSoFar()
         let snapshot = await controller.snapshot
         openTranscript = history
+        openTranscriptSettledHistory = nil
         openTranscriptVersion &+= 1
         openSession = snapshot.session
         openApprovals = visibleApprovals(snapshot.pendingApprovals)
@@ -8135,14 +8532,19 @@ public final class AppStore: ConflictArbiter {
     /// domain — is unchanged, so no locks move; the child releases against and updates from the
     /// grandparent from now on, and the reconcile loop re-checks it.
     private func cascadeChildren(of parentID: SessionID) async {
-        guard let parent = await controllers[parentID]?.snapshot.session else { return }
+        guard let parentController = await ensureController(for: parentID, prioritizing: true) else { return }
+        let parent = await parentController.snapshot.session
         let grandRef = parent.parentRef
         let grandSessionID = parent.parentSessionID
+        var childIDs = Set(persistedSessionRecords.values.compactMap {
+            $0.parentSessionID == parentID ? $0.id : nil
+        })
         for (sid, controller) in controllers where sid != parentID {
-            let child = await controller.snapshot.session
-            guard child.parentSessionID == parentID else { continue }
+            if await controller.snapshot.session.parentSessionID == parentID { childIDs.insert(sid) }
+        }
+        for sid in childIDs {
             await mutateSession(sid) { await $0.setParent(ref: grandRef, sessionID: grandSessionID) }
-            await controller.note(
+            await controllers[sid]?.note(
                 "Parent “\(parent.title)” was removed — now based on \(grandRef ?? "the project default").",
                 icon: "arrow.triangle.branch")
         }
@@ -8166,6 +8568,9 @@ public final class AppStore: ConflictArbiter {
             lastError = "This session is being moved to another Mac — try again once that finishes."
             return
         }
+        // Deletion needs canonical controller semantics to finalize/discard a worktree. This is an
+        // explicit demand edge for a settled session, not launch-time speculative hydration.
+        _ = await ensureController(for: id, prioritizing: true)
         // Orchestra cascade: a supervisor's workers are reachable only through its Subagents
         // panel (the sidebar hides them — `isSubagent`), so they'd be stranded invisible if the
         // supervisor went away alone. Delete them with it, recursively covering a worker that
@@ -8190,6 +8595,9 @@ public final class AppStore: ConflictArbiter {
         observers[id] = nil
         projectors[id] = nil
         controllers[id] = nil
+        persistedSessionRecords[id] = nil
+        persistedPendingApprovals[id] = nil
+        controllerHydrationTasks.removeValue(forKey: id)?.cancel()
         nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         try? await database.deleteSession(id: id)
@@ -8216,9 +8624,11 @@ public final class AppStore: ConflictArbiter {
     }
 
     private func mutateSession(_ id: SessionID, _ body: (SessionController) async -> Void) async {
-        guard let controller = controllers[id] else { return }
+        guard let controller = await ensureController(for: id, prioritizing: true) else { return }
         await body(controller)
         let snapshot = await controller.snapshot
+        persistedSessionRecords[id] = snapshot.session
+        persistedPendingApprovals[id] = snapshot.pendingApprovals
         if id == openSessionID { openSession = snapshot.session }
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // These mutations (favorite/archive/rename/disposition) emit no transcript event, so
@@ -8231,13 +8641,15 @@ public final class AppStore: ConflictArbiter {
     /// Append a system log line to the open session's chat (e.g. header git actions).
     /// No-op if there's no open session.
     public func noteToOpenSession(_ text: String, icon: String? = nil) async {
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        guard let sessionID = openSessionID,
+              let controller = await ensureController(for: sessionID, prioritizing: true) else { return }
         await controller.note(text, icon: icon)
     }
 
     @discardableResult
     public func integrateOpenSession(strategy: IntegrationStrategy) async -> IntegrationResult? {
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
+        guard let sessionID = openSessionID,
+              let controller = await ensureController(for: sessionID, prioritizing: true) else { return nil }
         do {
             let result = try await controller.integrate(strategy: strategy)
             if case .clean = result {  // mediated release, fenced (§17.4)
@@ -8252,7 +8664,8 @@ public final class AppStore: ConflictArbiter {
     /// Full Markdown export of the open session (metadata, backend/debug fields,
     /// conversation, and raw event JSONL) plus a suggested filename.
     public func exportOpenSession() async -> (filename: String, contents: String)? {
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return nil }
+        guard let sessionID = openSessionID,
+              let controller = await ensureController(for: sessionID, prioritizing: true) else { return nil }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
         let project = projectsByID[snapshot.session.projectID]
@@ -8479,9 +8892,8 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Reclaim ephemeral scratch directories with no live session — orphans left by a crash or by a
-    /// truly-ephemeral chat whose window never got a clean close. Run at launch, after `loadSessions`
-    /// has reconstructed every persisted (Saved) ephemeral chat into a controller, so any scratch dir
-    /// not backed by a controller is genuinely dead. Best-effort; failures are retried next launch.
+    /// truly-ephemeral chat whose window never got a clean close. Best-effort; failures are retried
+    /// next launch.
     public func sweepOrphanedScratchDirs() {
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(
@@ -8505,8 +8917,7 @@ public final class AppStore: ConflictArbiter {
         // A session mid-transfer must never have its worktree reclaimed/committed-WIP under it
         // (mesh P5) — the transfer owns the worktree until it discards it post-commit.
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
-        for (id, controller) in controllers {
-            let session = await controller.snapshot.session
+        for session in persistedSessionRecords.values {
             guard !transferring.contains(session.id),
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   let path = session.worktreePath, let branch = session.branch,
@@ -8515,7 +8926,7 @@ public final class AppStore: ConflictArbiter {
                   let project = project(session.projectID)
             else { continue }
             let worktree = Worktree(
-                sessionID: id, path: path, branch: branch, baseSHA: baseSHA,
+                sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,
                 createdAt: session.createdAt)
             do { try await worktrees.reclaim(worktree, in: project) }
             catch { /* best-effort — leave it for the next sweep */ }
@@ -8727,6 +9138,8 @@ public final class AppStore: ConflictArbiter {
                     detail: finished.finalText.map { String($0.prefix(200)) })
             }
         }
+        persistedSessionRecords[sessionID] = snapshot.session
+        persistedPendingApprovals[sessionID] = snapshot.pendingApprovals
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // This batch may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
@@ -8869,50 +9282,257 @@ public final class AppStore: ConflictArbiter {
         if turnEnded { regenerateSummary() }
     }
 
+    /// While startup is still reconstructing this controller, page lightweight render-index
+    /// records backward from the transcript tail (or canonical events when no valid index exists).
+    /// Each page is prepared on a user-initiated worker and committed in one small main-actor turn,
+    /// so the newest conversation becomes useful without an all-file gate. The ordinary
+    /// preparation remains authoritative and replaces this preview when complete.
+    private func streamStartupTranscriptPreview(_ session: Session) async {
+        let sessionID = session.id
+        let transcriptURL = URL(fileURLWithPath: session.transcriptPath)
+        let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+        let validation = try? await Task.detached(priority: .userInitiated) {
+            try indexReader.validate(expectedLastSequence: session.lastSeq)
+        }.value
+
+        if let validation {
+            // P5: a settled-turn checkpoint represents the complete ordinary display prefix in
+            // O(final rows) records. Publish it first, then visit only render-index records after
+            // its exact watermark. Canonical controller hydration continues independently.
+            let settled = try? await Task.detached(priority: .userInitiated) {
+                try indexReader.readSettledHistory(validation: validation)
+            }.value
+            if let settled {
+                guard !Task.isCancelled, openSessionID == sessionID,
+                      openTranscriptReadySessionID != sessionID,
+                      controllers[sessionID] == nil
+                else { return }
+                openTranscript = settled.events
+                openTranscriptSettledHistory = settled
+                openTranscriptVersion &+= 1
+                openSession = session
+                openTranscriptPreviewSessionID = sessionID
+
+                var forwardOffset: Int? = settled.renderIndexByteOffset
+                var expectedSequence = settled.watermarkSequence + 1
+                var pageCount = 0
+                var failed = false
+                while let cursor = forwardOffset, pageCount < 4 {
+                    guard !Task.isCancelled, openSessionID == sessionID,
+                          openTranscriptReadySessionID != sessionID,
+                          controllers[sessionID] == nil
+                    else { return }
+                    do {
+                        let expected = expectedSequence
+                        let page = try await Task.detached(priority: .userInitiated) {
+                            let records = try indexReader.readForwardBatch(
+                                startingAtByteOffset: cursor, maximumRecords: 96,
+                                maximumEncodedBytes: 256 * 1024)
+                            if let first = records.records.first,
+                               first.sequence != expected {
+                                throw TranscriptRenderIndex.IndexError.stale(
+                                    "settled preview tail is discontinuous")
+                            }
+                            for (prior, next) in zip(records.records, records.records.dropFirst())
+                            where next.sequence != prior.sequence + 1 {
+                                throw TranscriptRenderIndex.IndexError.stale(
+                                    "settled preview tail is discontinuous")
+                            }
+                            let events = try indexReader.previewEvents(
+                                for: records.records, validation: validation)
+                            return (events, records.records.last?.sequence, records.nextByteOffset)
+                        }.value
+                        guard !Task.isCancelled, openSessionID == sessionID,
+                              openTranscriptReadySessionID != sessionID,
+                              controllers[sessionID] == nil
+                        else { return }
+                        if !page.0.isEmpty {
+                            openTranscript.append(contentsOf: page.0)
+                            openTranscriptVersion &+= 1
+                        }
+                        if let last = page.1 { expectedSequence = last + 1 }
+                        forwardOffset = page.2
+                        pageCount += 1
+                        await Task.yield()
+                    } catch {
+                        failed = true
+                        break
+                    }
+                }
+                if !failed { return }
+                // The compact prefix is disposable. Clear it together with its speculative tail
+                // before falling back so no duplicate sequence can survive the source switch.
+                openTranscript = []
+                openTranscriptSettledHistory = nil
+                openTranscriptVersion &+= 1
+                openTranscriptPreviewSessionID = nil
+            }
+
+            var indexOffset: Int?
+            var indexedPageCount = 0
+            var indexedReadFailed = false
+            repeat {
+                guard !Task.isCancelled, openSessionID == sessionID,
+                      openTranscriptReadySessionID != sessionID,
+                      controllers[sessionID] == nil
+                else { return }
+                let cursor = indexOffset
+                do {
+                    let page = try await Task.detached(priority: .userInitiated) {
+                        let records = try indexReader.readReverseBatch(
+                            beforeByteOffset: cursor, maximumRecords: 48,
+                            maximumEncodedBytes: 128 * 1024)
+                        let events = try indexReader.previewEvents(
+                            for: records.records, validation: validation)
+                        return (events, records.nextByteOffset)
+                    }.value
+                    guard !Task.isCancelled, openSessionID == sessionID,
+                          openTranscriptReadySessionID != sessionID,
+                          controllers[sessionID] == nil
+                    else { return }
+                    if !page.0.isEmpty {
+                        openTranscript.insert(contentsOf: page.0, at: 0)
+                        openTranscriptVersion &+= 1
+                        openSession = session
+                        openTranscriptPreviewSessionID = sessionID
+                    }
+                    indexOffset = page.1
+                    indexedPageCount += 1
+                    await Task.yield()
+                } catch {
+                    indexedReadFailed = true
+                    break
+                }
+            } while indexOffset != nil && indexedPageCount < 4
+            if !indexedReadFailed { return }
+
+            // A record became unreadable after header validation (for example an interrupted
+            // sidecar append). Discard the speculative indexed rows before the canonical fallback
+            // so the two sources cannot duplicate the same sequence in the visible preview.
+            if openTranscriptPreviewSessionID == sessionID {
+                openTranscript = []
+                openTranscriptSettledHistory = nil
+                openTranscriptVersion &+= 1
+                openTranscriptPreviewSessionID = nil
+            }
+        }
+
+        let reader = TranscriptReader(url: transcriptURL)
+        var offset: Int?
+        var pageCount = 0
+        repeat {
+            guard !Task.isCancelled, openSessionID == sessionID,
+                  openTranscriptReadySessionID != sessionID,
+                  controllers[sessionID] == nil
+            else { return }
+            let cursor = offset
+            let page: TranscriptReader.ReverseBatch
+            do {
+                page = try await Task.detached(priority: .userInitiated) {
+                    try reader.readReverseBatch(
+                        beforeByteOffset: cursor,
+                        maximumEvents: 48,
+                        maximumEncodedBytes: 128 * 1024)
+                }.value
+            } catch { return }
+            guard !Task.isCancelled, openSessionID == sessionID,
+                  openTranscriptReadySessionID != sessionID,
+                  controllers[sessionID] == nil
+            else { return }
+            if !page.events.isEmpty {
+                // Pages arrive newest first, but each page itself is chronological. Prepending the
+                // next page therefore preserves canonical order while keeping the visible bottom
+                // stable as older history becomes available above it.
+                openTranscript.insert(contentsOf: page.events, at: 0)
+                openTranscriptVersion &+= 1
+                openSession = session
+                openTranscriptPreviewSessionID = sessionID
+            }
+            offset = page.nextByteOffset
+            pageCount += 1
+            await Task.yield()
+            // The preview exists to remove the first-content barrier, not to build a second full
+            // transcript through repeated Array prepends while the authoritative decode is already
+            // in flight. Four bounded pages cover a generous visible tail; render segmentation
+            // takes over when the complete array is atomically installed.
+        } while offset != nil && pageCount < 4
+    }
+
     private func reloadOpen() async {
         // A remote (peer Mac) session streams via `streamRemoteSession`, not a local controller.
         guard openHostID == nil else { return }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
-        // Opening a chat means the user sees its autoship failure note (if any), so retire
-        // the sidebar's sticky "autoship failed" icon before we snapshot for display.
-        await clearAutoShipFailedSeen(sessionID)
+        // Start the indexed Bash-headline read while the controller serves its authoritative
+        // state. The derived lines must land before summary bookkeeping, but not before transcript
+        // readiness: a large cache may refine tool cards after first paint without withholding all
+        // prose. Snapshot-before-transcript guarantees history reaches `snapshot.lastSeq`.
+        async let toolSummaryHydration: Void = hydrateToolSummaries(sessionID)
         let snapshot = await controller.snapshot
-        // Opening a chat marks it seen: clear any "completed but unopened" unread dot.
-        await reconcileUnseenCompletion(sessionID, snapshot)
         let events = await controller.transcriptSoFar()
-        applyOpenTranscript(events, for: sessionID)
-        // Bring back the Bash headlines the model already wrote for this chat, before either
-        // the heuristic seed or the summary pass runs — so a reopened chat renders its real
-        // lines instead of re-summarizing (or degrading to the deterministic merge).
-        await hydrateToolSummaries(sessionID)
-        // Same idea for the Nash Viewer: restore the shell emissions previous runs recorded for
-        // this chat, so opening it shows its history rather than starting from empty. Done on open
-        // rather than at launch because it is per-session work — the panel only ever renders the
-        // open chat's feed (docs/NASH.md §9.4).
-        await nashEvents.hydrate(sessionID: sessionID)
-        if sessionID == openSessionID {
-            // Baseline the tool groups present at open as "history" for a chat carried
-            // over from a previous run, so opening it doesn't retroactively AI-summarize
-            // its whole transcript. A chat created this run has no history — leave it empty
-            // so its (live) groups summarize normally.
-            historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
-                ? []
-                : Set(openSummarizableUnits(events).map(\.signature))
-            openSession = snapshot.session
-            openApprovals = visibleApprovals(snapshot.pendingApprovals)
-            // History is never AFM-summarized, so give its eligible families their final
-            // heuristic line up front — otherwise the view's loading placeholder would spin
-            // forever waiting on an AI line that's never generated.
-            seedHistoricalToolGroupLines(events, root: snapshot.session.worktreePath)
-            regenerateToolGroupSummaries()  // summarize the reopened transcript's tool-call groups
-            // Show the cached summary immediately; only regenerate if we've never
-            // produced one for this chat (otherwise it refreshes on each turn end).
-            if let cached = snapshot.session.summary, !cached.isEmpty {
-                openSummary = cached
-            } else {
-                regenerateSummary()
-            }
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+        if openTranscriptPreviewSessionID == sessionID {
+            // The preview is a chronological tail, not a prefix, so the append-only writer cannot
+            // merge it by count. Replace it atomically with the authoritative complete history.
+            openTranscript = events
+            openTranscriptVersion &+= 1
+        } else {
+            applyOpenTranscript(events, for: sessionID)
         }
+
+        openSession = snapshot.session
+        openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        // Show a cached summary at the readiness edge; generating a missing one belongs to the
+        // derived post-open work below and must not delay transcript creation.
+        let hasCachedSummary = snapshot.session.summary?.isEmpty == false
+        if let cached = snapshot.session.summary, !cached.isEmpty { openSummary = cached }
+        // Raise authoritative readiness before clearing preview availability so the computed
+        // display edge never flickers nil between the two phases.
+        openTranscriptReadySessionID = sessionID
+        openTranscriptPreviewSessionID = nil
+
+        // Readiness is the critical edge: let SwiftUI project, warm the visible Markdown tail,
+        // and install the scroll surface before doing whole-history summary bookkeeping or
+        // unrelated sidebar/Nash restoration on the main actor.
+        await Task.yield()
+        if let settled = openTranscriptSettledHistory {
+            let hydrated = await Task.detached(priority: .utility) {
+                settled.hydratingToolPayloads(from: events)
+            }.value
+            guard !Task.isCancelled, sessionID == openSessionID,
+                  openTranscriptSettledHistory?.watermarkSequence == settled.watermarkSequence,
+                  openTranscriptSettledHistory?.canonicalByteOffset == settled.canonicalByteOffset
+            else { return }
+            // The row count/shape is unchanged; this revision only swaps bounded preview payloads
+            // for canonical disclosure bodies and specialized-card inputs off-main.
+            openTranscriptSettledHistory = hydrated
+            openTranscriptVersion &+= 1
+            await Task.yield()
+        }
+        await toolSummaryHydration
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+
+        // Baseline the tool groups present at open as "history" for a chat carried over from a
+        // previous run, so opening it doesn't retroactively AI-summarize its whole transcript. A
+        // chat created this run has no history — leave it empty so live groups summarize normally.
+        historicalToolGroupSignatures = sessionsCreatedThisRun.contains(sessionID)
+            ? []
+            : Set(openSummarizableUnits(events).map(\.signature))
+        // History is never AFM-summarized, so give its eligible families their final heuristic
+        // line up front; persisted AI lines loaded above always win over these fallbacks.
+        seedHistoricalToolGroupLines(events, root: snapshot.session.worktreePath)
+        regenerateToolGroupSummaries()
+        if !hasCachedSummary { regenerateSummary() }
+
+        // These restore auxiliary UI state but do not affect transcript completeness. Keeping
+        // them after readiness prevents an unread-marker write or a large Nash event-log read from
+        // leaving the transcript canvas blank. Each guard also makes a quick session switch cheap.
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+        await clearAutoShipFailedSeen(sessionID)
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+        let seenSnapshot = await controller.snapshot
+        await reconcileUnseenCompletion(sessionID, seenSnapshot)
+        guard !Task.isCancelled, sessionID == openSessionID else { return }
+        await nashEvents.hydrate(sessionID: sessionID)
     }
 
     // MARK: - Open a remote (peer Mac) session (mesh session sync)
@@ -8994,8 +9614,29 @@ public final class AppStore: ConflictArbiter {
         // in the background. This closes the "user opens the session before the reconcile tick
         // notices the missed revert" race.
         var seededSeq: UInt64 = 0
-        let ownerEpoch = meshPeers.first(where: { $0.deviceID == deviceID })?
-            .sessions.first(where: { $0.sessionID == sessionID })?.revertEpoch
+        let ownerSummary = meshPeers.first(where: { $0.deviceID == deviceID })?
+            .sessions.first(where: { $0.sessionID == sessionID })
+        let ownerEpoch = ownerSummary?.revertEpoch
+
+        // An interactive open promotes this transcript ahead of speculative mirror work. If the
+        // coordinator is already fetching it, `prioritize` joins that single flight; otherwise it
+        // starts a foreground overflow rather than duplicating the whole history through
+        // `subscribe(sinceSeq: 0)`. Relay-only opens skip this bulk-mirror path and retain the live
+        // subscription fallback below (proactive transcript payloads deliberately avoid relay).
+        let directCandidates = meshPeers
+            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
+            .map(\.deviceID)
+        if let coordinator = transcriptSyncCoordinator, let ownerSummary,
+           !directCandidates.isEmpty
+        {
+            await coordinator.prioritize(.init(
+                sessionID: sessionID, lastSeq: ownerSummary.lastSeq,
+                revertEpoch: ownerSummary.revertEpoch, archived: ownerSummary.archived,
+                ownerDeviceID: deviceID), candidates: directCandidates)
+            guard !Task.isCancelled, openSessionID == sessionID, openHostID == deviceID else {
+                return
+            }
+        }
         let mirrorDiverged: Bool
         if let ownerEpoch {
             let heldEpoch = await mirrorStore.heldEpoch(sessionID)
@@ -9006,16 +9647,26 @@ public final class AppStore: ConflictArbiter {
         if !mirrorDiverged,
            let url = await mirrorStore.url(sessionID),
            let mirrored = try? TranscriptReader(url: url).read().events, !mirrored.isEmpty {
+            guard !Task.isCancelled else { return }
             applyOpenTranscript(mirrored, for: sessionID)
             seededSeq = mirrored.last?.seq ?? 0
+            markOpenTranscriptReadyIfCaughtUp(sessionID)
         }
         // Seeding happens above this guard on purpose: with no sync server running (or none yet
         // at launch) the mirror is all we have, and returning before the seed left the pane blank
         // for a session whose full history is sitting on disk.
-        guard let pc = peerClient else { return }
+        guard let pc = peerClient else {
+            // Offline: the persisted mirror is the authoritative history available now. Reveal
+            // it (including an intentionally empty mirror) rather than leave the detail blank.
+            if !Task.isCancelled, openSessionID == sessionID {
+                openTranscriptReadySessionID = sessionID
+            }
+            return
+        }
         let stream = await pc.openRemoteSession(sessionID, on: deviceID, sinceSeq: seededSeq)
         for await update in stream {
-            guard openSessionID == sessionID, openHostID == deviceID else { break }
+            guard !Task.isCancelled,
+                  openSessionID == sessionID, openHostID == deviceID else { break }
             switch update {
             case .snapshot(let snap):
                 // Merge (not replace) so the mirror-seeded history survives — the host's replay
@@ -9031,10 +9682,12 @@ public final class AppStore: ConflictArbiter {
                     .sessions.first(where: { $0.sessionID == sessionID }) {
                     openSession = Self.remoteSession(from: s)
                 }
+                markOpenTranscriptReadyIfCaughtUp(sessionID)
             case .events(let batch):
                 let known = Set(openTranscript.map(\.seq))
                 let merged = openTranscript + batch.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
+                markOpenTranscriptReadyIfCaughtUp(sessionID)
             case .approvalRequested(let req):
                 if !answeredApprovalIDs.contains(req.id),
                    !openApprovals.contains(where: { $0.id == req.id }) {
@@ -9053,9 +9706,28 @@ public final class AppStore: ConflictArbiter {
                 openTranscript = openTranscript.filter { $0.seq <= throughSeq }
                 openTranscriptVersion &+= 1
             case .disconnected:
+                // If the owner vanished mid-catch-up, show the best complete prefix we received
+                // instead of keeping an otherwise usable mirrored transcript hidden forever.
+                if openTranscriptReadySessionID == nil {
+                    openTranscriptReadySessionID = sessionID
+                }
                 lastError = "\(openSession?.title ?? "That chat")'s Mac went offline."
                 return
             }
+        }
+    }
+
+    /// Mark a remote open ready once the transcript reaches the owner's advertised canonical
+    /// tail. A zero cursor means the cached row predates `lastSeq`; any fetched/mirrored state is
+    /// then the best known history and is safe to reveal. Readiness is one-way until selection
+    /// changes, so a live owner advancing `lastSeq` cannot tear an already-visible ScrollView down.
+    private func markOpenTranscriptReadyIfCaughtUp(_ sessionID: SessionID) {
+        guard sessionID == openSessionID,
+              openTranscriptReadySessionID != sessionID else { return }
+        let expectedSeq = openSession?.lastSeq ?? 0
+        let loadedSeq = openTranscript.last?.seq ?? 0
+        if expectedSeq == 0 || loadedSeq >= expectedSeq {
+            openTranscriptReadySessionID = sessionID
         }
     }
 
@@ -12400,6 +13072,7 @@ extension AppStore: SyncHostBridge {
     /// session is tombstoned here and leaves the live list. Throws `SessionTransferError`
     /// (including a typed classification reject) on failure, leaving the session untouched.
     public func moveSession(_ id: SessionID, to peerDeviceID: String) async throws {
+        _ = await ensureController(for: id, prioritizing: true)
         guard !transferringSessions.contains(id), !deletingSessions.contains(id),
               let controller = controllers[id] else {
             throw SessionTransferError.rejected(.internalError, message: "Session not found or already moving.")
@@ -12664,27 +13337,31 @@ extension AppStore: SyncHostBridge {
 
     public func sessionSummaries() async -> [WireSessionSummary] {
         var result: [WireSessionSummary] = []
-        for (id, controller) in controllers where !transferringSessions.contains(id) {
-            let snap = await controller.snapshot
-            // Ephemeral (Scratch) chats are local-only — never surface them to phones/peers.
-            if isEphemeral(snap.session) { continue }
-            result.append(wireSummary(for: snap.session, pendingApprovals: snap.pendingApprovals))
-        }
-        // Moved-away sessions (mesh P5) have no controller but still ship as read-only "Moved to
-        // <Mac>" tombstones, so a phone that (re)subscribes after the move sees where the session
-        // went rather than it silently vanishing. Their project must be active (matches the sidebar).
         let activeProjectIDs = Set(projects.map(\.id))
-        let moved = (try? await database.loadAllSessions())?.filter {
-            $0.movedToDeviceID != nil && controllers[$0.id] == nil
-                && activeProjectIDs.contains($0.projectID)
-        } ?? []
-        result += moved.map { wireSummary(for: $0) }
+        let rows = (try? await database.loadAllSessions()) ?? []
+        let approvals = (try? await database.loadPendingApprovals()) ?? [:]
+        for row in rows
+        where activeProjectIDs.contains(row.projectID) && !transferringSessions.contains(row.id) {
+            // Ephemeral (Scratch) chats are local-only — never surface them to phones/peers.
+            if isEphemeral(row) { continue }
+            if let controller = controllers[row.id] {
+                let snap = await controller.snapshot
+                result.append(wireSummary(
+                    for: snap.session, pendingApprovals: snap.pendingApprovals))
+            } else {
+                // Settled on-demand sessions and moved-away tombstones are completely describable
+                // from metadata; listing them must not decode canonical event bodies.
+                result.append(wireSummary(
+                    for: row, pendingApprovals: approvals[row.id] ?? []))
+            }
+        }
         return result.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     public func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
         // A session mid-transfer is inert here (mesh P5) — don't hand out a subscribable snapshot.
-        guard !transferringSessions.contains(id), let controller = controllers[id] else { return nil }
+        guard !transferringSessions.contains(id),
+              let controller = await ensureController(for: id, prioritizing: true) else { return nil }
         let snap = await controller.snapshot
         // Ephemeral (Scratch) chats are local-only — a peer should never be able to subscribe to one
         // (belt-and-suspenders: they're already absent from `sessionSummaries`, so undiscoverable).
@@ -12934,7 +13611,7 @@ extension AppStore: SyncHostBridge {
     /// The phone Diff tab's on-demand patch. Caps the patch text to protect the encrypted
     /// LAN channel — the file list and stat always arrive complete.
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? {
-        guard let controller = controllers[id] else { return nil }
+        guard let controller = await ensureController(for: id, prioritizing: true) else { return nil }
         guard let diff = try? await controller.diff() else { return nil }
         let cap = 512_000  // ~0.5 MB of patch text; plenty for phone review
         var patch = diff.patch
@@ -13053,7 +13730,7 @@ extension AppStore: SyncHostBridge {
     /// remote session verbs share; the summary push is what `mutateSessionForRemote` would have
     /// done, issued after the finalization so the broadcast carries the settled state.
     public func markSessionDoneRemote(_ id: SessionID) async throws {
-        guard let controller = controllers[id] else {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         await markSessionDone(id)
@@ -13064,7 +13741,7 @@ extension AppStore: SyncHostBridge {
         await pushDashboard()
     }
     public func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {
-        guard let controller = controllers[id] else {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         let strategy: IntegrationStrategy
@@ -13192,7 +13869,7 @@ extension AppStore: SyncHostBridge {
         guard !transferringSessions.contains(id) else {
             throw WireError(code: .unsupported, message: "session is being moved to another Mac", sessionID: id)
         }
-        guard let controller = controllers[id] else {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a remotely-driven turn
@@ -13209,12 +13886,14 @@ extension AppStore: SyncHostBridge {
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
         let snapshot = await controller.snapshot
+        persistedSessionRecords[id] = snapshot.session
+        persistedPendingApprovals[id] = snapshot.pendingApprovals
         broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         if id == openSessionID { openSession = snapshot.session }
     }
 
     public func interrupt(_ id: SessionID) async throws {
-        guard let controller = controllers[id] else {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         // Unblock a `nucleic_wait_for_message` parked in this session so the interrupt takes
@@ -13225,7 +13904,7 @@ extension AppStore: SyncHostBridge {
     }
 
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {
-        guard controllers[id] != nil else {
+        guard await ensureController(for: id, prioritizing: true) != nil else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         // Reuse the same path the Mac's own transcript buttons take: mark the alert resolved so its
@@ -13235,7 +13914,7 @@ extension AppStore: SyncHostBridge {
     }
 
     public func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
-        guard let controller = controllers[id] else {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         // The phone already has the message text locally (it's showing the pill), so the removed
@@ -13243,6 +13922,8 @@ extension AppStore: SyncHostBridge {
         // emits no transcript event) so the phone's queued list updates.
         _ = await controller.cancelQueuedMessage(id: messageID)
         let snapshot = await controller.snapshot
+        persistedSessionRecords[id] = snapshot.session
+        persistedPendingApprovals[id] = snapshot.pendingApprovals
         if id == openSessionID { openSession = snapshot.session }
         broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
     }
@@ -13272,7 +13953,7 @@ extension AppStore: SyncHostBridge {
     private func mutateSessionForRemote(
         _ id: SessionID, _ body: (SessionController) async -> Void
     ) async throws {
-        guard let controller = controllers[id] else {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
         }
         await body(controller)
@@ -13285,6 +13966,8 @@ extension AppStore: SyncHostBridge {
     /// controller setter.
     private func pushSessionSummary(for controller: SessionController, id: SessionID) async {
         let snapshot = await controller.snapshot
+        persistedSessionRecords[id] = snapshot.session
+        persistedPendingApprovals[id] = snapshot.pendingApprovals
         if id == openSessionID { openSession = snapshot.session }
         // Refresh this Mac's own sidebar too — a favorite/archive/rename arriving over the
         // wire is the same mutation the local UI makes, and must render the same way.

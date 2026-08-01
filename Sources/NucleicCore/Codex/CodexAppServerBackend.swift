@@ -207,6 +207,9 @@ public actor CodexAppServerBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
+        // Platform tools are served by a provider-neutral helper. Reap any host command it launched
+        // too, so Stop has the same whole-turn semantics as it does for Claude.
+        await platformToolRuntime.interruptPlatformToolProcesses()
         await interruptCurrentTurn()
     }
 
@@ -654,15 +657,15 @@ public actor CodexAppServerBackend: AgentBackend {
             handle?.interruptThenKill()  // no live turn id → signal + escalate so Stop always lands
             return
         }
+        // Arm the hard-stop BEFORE awaiting the cooperative request. A wedged app-server can accept
+        // the JSON-RPC write yet never answer it; arming afterward leaves `interrupt()` suspended and
+        // means the Stop button never reaches its advertised force-stop path.
+        handle?.killGroupAfter(graceNanos: 8 * 1_000_000_000)
         // Cooperative: the server replies `{}` then emits turn/completed(interrupted) (§2.6).
         _ = try? await rpc.request("turn/interrupt", params: .object([
             "threadId": .string(threadID),
             "turnId": .string(turnID),
         ]))
-        // Safety net: if the agent ignores the cooperative interrupt and the turn never completes,
-        // force-stop the process group after a grace so Stop still takes effect (the next resume
-        // reattaches the same thread, so the session survives).
-        handle?.killGroupAfter(graceNanos: 8 * 1_000_000_000)
     }
 
     // MARK: - Approval bridge (server→client requests, ADAPTERS §2.4)
