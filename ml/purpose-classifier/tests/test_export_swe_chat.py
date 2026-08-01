@@ -68,6 +68,18 @@ class ExportSWEChatTests(unittest.TestCase):
         self.assertEqual("answer", value["teacherResponse"])
         self.assertNotIn("answer", value["teacherResponseHash"])
 
+    def test_duplicate_response_ordinal_uses_turn_number_tie_breaker(self):
+        rows = [
+            row("s", "t1", "first", conversation_turn_number=0, turn_number=10),
+            row("s", "t3", "later response", conversation_turn_number=1, turn_number=12, turn_type="assistant_response", role="assistant"),
+            row("s", "t2", "first response", conversation_turn_number=1, turn_number=11, turn_type="assistant_response", role="assistant"),
+        ]
+        candidates, funnel = export_swe_chat.select_candidates(
+            rows, sessions={}, max_per_repo=10, max_per_user=10
+        )
+        self.assertEqual("first response", candidates[0].response_turn.prompt)
+        self.assertEqual(1, funnel["multipleAssistantResponsesAtFirstResponseOrdinal"])
+
 
 if __name__ == "__main__":
     unittest.main()
