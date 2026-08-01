@@ -105,8 +105,12 @@ struct SessionDetailView: View {
     @State private var transcriptContentHeight: CGFloat = 0
     /// The session whose first-paint Markdown has been loaded into `MarkdownText`'s in-memory
     /// caches. First layout is gated on this edge as well as AppStore's history-ready edge. Long
-    /// histories need only their visible tail here; their full persisted snapshot follows off-main.
+    /// histories need only their visible tail here; their top-level persisted snapshot follows.
     @State private var markdownReadySessionID: SessionID?
+    /// Projection version whose immediately visible Markdown was actually warmed. A later streamed
+    /// revision can introduce a cold tail even though the session-level first-paint gate remains
+    /// satisfied, so render-cost attribution must not treat the whole session as warm forever.
+    @State private var markdownReadyProjectionVersion: Int?
     /// One observable edge for the opportunistic length-sidecar load. The actual lookup table lives
     /// in the unobserved projection cache so recording each row does not invalidate the whole List.
     @State private var transcriptLengthCacheReadySessionID: SessionID?
@@ -276,6 +280,7 @@ struct SessionDetailView: View {
             transcriptBottomRegion = .atBottom
             jumpingToTranscriptBottom = false
             markdownReadySessionID = nil
+            markdownReadyProjectionVersion = nil
             transcriptProjectionReadyToken = nil
             transcriptLengthCacheReadySessionID = nil
             projectionCache.resetProjection()
@@ -332,12 +337,12 @@ struct SessionDetailView: View {
         .task(id: transcriptProjectionWorkToken, priority: .userInitiated) {
             await refreshTranscriptProjection()
         }
-        // Warm the exact assistant prose installed by the store without making a long history's
+        // Warm the exact top-level Markdown installed by the store without making a long history's
         // entire parse snapshot part of first paint. A virtualized transcript warms only its tail,
         // reveals immediately, then continues backward through the rest off-main; the native list
         // won't construct those older rows until they approach the viewport. Short transcripts
         // retain the all-before-layout path because their eager stack needs every row. A turn
-        // transition refreshes the complete durable snapshot without hiding an already-open chat.
+        // transition refreshes the top-level durable snapshot without hiding an open chat.
         .task(id: MarkdownPrewarmToken(
             session: store.openSessionID,
             historyReady: store.openTranscriptAvailableSessionID,
@@ -351,20 +356,21 @@ struct SessionDetailView: View {
                   projectionReady == currentProjectionToken
             else { return }
             let projection = projectedTranscript()
-            let usesVirtualizedLayout = TranscriptRenderSegmenter.shouldVirtualize(
-                rowCount: projection.items.count)
+            let usesVirtualizedLayout = projection.usesVirtualizedLayout
 
             if markdownReadySessionID != sessionID {
                 if usesVirtualizedLayout {
-                    // Warm only Markdown directly rendered by the newest two-row segment. A
+                    // Warm only Markdown directly rendered by the newest bounded segment. A
                     // collapsed subagent/tool row can own thousands of descendants; traversing
-                    // those here made one nominally tiny chunk take seconds. The complete nested
-                    // snapshot follows at background priority after visible chunks are ready.
+                    // those here made one nominally tiny chunk take seconds. Older top-level
+                    // segments follow at background priority after visible chunks are ready.
                     let tailSegment = projection.segments.last
                     let tailItems = tailSegment.map {
                         Array(projection.items[$0.range])
                     } ?? []
-                    let tail = Self.assistantMarkdownForMount(in: tailItems)
+                    let tail = Self.markdownForMount(
+                        in: tailItems,
+                        cardPresentations: projection.cardPresentations)
                     _ = await MarkdownText.prewarm(
                         tail, sessionID: sessionID, diskAccess: .memoryOnly)
                     guard !Task.isCancelled, store.openSessionID == sessionID else { return }
@@ -372,19 +378,23 @@ struct SessionDetailView: View {
                     // No root-level mounted set is mutated: one dictionary write per chunk forced
                     // SwiftUI to rebuild the complete long-history List during rapid scrolling.
                     markdownReadySessionID = sessionID
-                    // The complete snapshot is a separate, reveal-keyed task below. Returning is
+                    markdownReadyProjectionVersion = projectionReady.version
+                    // The top-level snapshot is a separate, reveal-keyed task below. Returning is
                     // important: even collecting all body strings is an O(history) main-actor walk
                     // and must not sneak back into the first-paint critical path.
                     return
                 } else {
                     // Eager top-level layout is small, but any one collapsed tool/subagent row may
-                    // own a massive nested stream. Only its header mounts now; descendants warm in
-                    // the background snapshot below.
-                    let bodies = Self.assistantMarkdownForMount(in: projection.items)
+                    // own a massive nested stream. Only its header mounts now; descendants remain
+                    // cold until their independently paginated disclosure is opened.
+                    let bodies = Self.markdownForMount(
+                        in: projection.items,
+                        cardPresentations: projection.cardPresentations)
                     _ = await MarkdownText.prewarm(
                         bodies, sessionID: sessionID, diskAccess: .memoryOnly)
                     guard !Task.isCancelled, store.openSessionID == sessionID else { return }
                     markdownReadySessionID = sessionID
+                    markdownReadyProjectionVersion = projectionReady.version
                     return
                 }
             }
@@ -413,15 +423,16 @@ struct SessionDetailView: View {
                   transcriptProjectionReadyToken == currentProjectionToken
             else { return }
             let projection = projectedTranscript()
-            let virtualized = TranscriptRenderSegmenter.shouldVirtualize(
-                rowCount: projection.items.count)
+            let virtualized = projection.usesVirtualizedLayout
             guard !virtualized
                     || transcriptMarkdownReadyHydrationToken
                         == transcriptSegmentHydrationToken(for: projection)
             else { return }
             let items = projection.items
+            let cardPresentations = projection.cardPresentations
             let bodies = await Task.detached(priority: .background) {
-                Self.assistantMarkdown(in: items)
+                Self.markdownForMount(
+                    in: items, cardPresentations: cardPresentations)
             }.value
             guard !Task.isCancelled, store.openSessionID == sessionID else { return }
             _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
@@ -1172,7 +1183,9 @@ struct SessionDetailView: View {
             worktreeRoot: token.worktree,
             projectRoot: token.projectRoot,
             showDebug: token.showDebug,
-            showLock: token.showLock)
+            showLock: token.showLock,
+            markdownCacheWarm: markdownReadySessionID == sessionID
+                && markdownReadyProjectionVersion == token.version)
         else { return }
         guard !Task.isCancelled,
               store.openTranscriptAvailableSessionID == sessionID,
@@ -1184,6 +1197,8 @@ struct SessionDetailView: View {
             segmentEstimates: result.segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: result.cardPresentations,
+            renderCost: result.renderCost,
+            usesVirtualizedLayout: result.usesVirtualizedLayout,
             metadata: result.metadata,
             benchmarkStatistics: result.benchmarkStatistics,
             revision: TranscriptRenderRevision(
@@ -1221,6 +1236,8 @@ struct SessionDetailView: View {
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         var lockLines: [String: [NoteLock]]
         var cardPresentations: TranscriptCardPresentations
+        var renderCost: TranscriptRenderCost
+        var usesVirtualizedLayout: Bool
         var metadata: TranscriptProjectionMetadata
         var benchmarkStatistics: TranscriptRenderBenchmarkStatistics?
         /// Changes only when the projection actually rendered by this view changes.
@@ -1235,7 +1252,8 @@ struct SessionDetailView: View {
         var token: ProjectionToken?
         var value = TranscriptViewProjection(
             items: [], segments: [], segmentEstimates: [:], lockLines: [:],
-            cardPresentations: .empty, metadata: .empty,
+            cardPresentations: .empty, renderCost: .empty, usesVirtualizedLayout: false,
+            metadata: .empty,
             benchmarkStatistics: nil,
             revision: TranscriptRenderRevision(
                 session: nil, transcriptVersion: 0, renderedItems: []))
@@ -1279,13 +1297,14 @@ struct SessionDetailView: View {
             firstPaintSession = nil
             signposter.endInterval("TranscriptFirstPaint", interval)
             let rows = value.items.count
-            let virtualized = TranscriptRenderSegmenter.shouldVirtualize(rowCount: rows)
+            let virtualized = value.usesVirtualizedLayout
             let benchmark = TranscriptRenderBenchmarkConfiguration.current
             if benchmark.isEnabled, let stats = value.benchmarkStatistics {
                 logger.info(
-                    "benchmark_first_paint variant=\(benchmark.variant.rawValue, privacy: .public) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(rows) virtualized=\(virtualized) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) card_kinds=\(stats.cardKindSummary, privacy: .public)")
+                    "benchmark_first_paint variant=\(benchmark.variant.rawValue, privacy: .public) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(rows) virtualized=\(virtualized) render_weight=\(self.value.renderCost.totalWeight) max_row_weight=\(self.value.renderCost.maximumRowWeight) markdown_cache=\(self.value.renderCost.markdownCacheState.rawValue, privacy: .public) presentation_misses=\(self.value.renderCost.coldPresentationCount) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) card_kinds=\(stats.cardKindSummary, privacy: .public)")
             } else {
-                logger.info("first_paint rows=\(rows) virtualized=\(virtualized)")
+                logger.info(
+                    "first_paint rows=\(rows) virtualized=\(virtualized) render_weight=\(self.value.renderCost.totalWeight) max_row_weight=\(self.value.renderCost.maximumRowWeight)")
             }
         }
 
@@ -1293,7 +1312,8 @@ struct SessionDetailView: View {
             token = nil
             value = TranscriptViewProjection(
                 items: [], segments: [], segmentEstimates: [:], lockLines: [:],
-                cardPresentations: .empty, metadata: .empty,
+                cardPresentations: .empty, renderCost: .empty,
+                usesVirtualizedLayout: false, metadata: .empty,
                 benchmarkStatistics: nil,
                 revision: TranscriptRenderRevision(
                     session: nil, transcriptVersion: 0, renderedItems: []))
@@ -1437,28 +1457,6 @@ struct SessionDetailView: View {
             firstEventSeq: projection.revision.firstEventSeq)
     }
 
-    /// Assistant messages can live at the top level or inside nested subagent cards. Walk the
-    /// projected tree so expanding a settled subagent never discovers a cold Markdown body.
-    nonisolated private static func assistantMarkdown(in items: [TranscriptItem]) -> [String] {
-        var bodies: [String] = []
-        func append(from items: [TranscriptItem]) {
-            for item in items {
-                switch item {
-                case .assistant(_, let text, _):
-                    bodies.append(text)
-                case .tool(_, _, _, _, let children):
-                    append(from: children)
-                case .toolGroup(_, _, let calls):
-                    for call in calls { append(from: call.children) }
-                case .event, .thinking, .thinkingTokens:
-                    break
-                }
-            }
-        }
-        append(from: items)
-        return bodies
-    }
-
     /// Markdown that is part of the segment being mounted now. Descendants belong to collapsed
     /// cards and are deliberately excluded from the mount's latency budget.
     nonisolated private static func assistantMarkdownForMount(
@@ -1540,8 +1538,7 @@ struct SessionDetailView: View {
             // when the margin is too narrow it falls back to floating over the column.
             let cardInMargin = showSummaryCard && summaryCardFitsInMargin(width: geo.size.width)
             let progressivelyHydrates = transcriptLoaded
-                && TranscriptRenderSegmenter.shouldVirtualize(
-                    rowCount: projectionCache.value.items.count)
+                && projectionCache.value.usesVirtualizedLayout
             let transcriptVisible = transcriptRevealed || progressivelyHydrates
             ZStack {
                 Group {
@@ -1642,9 +1639,7 @@ struct SessionDetailView: View {
             session: store.openSessionID, loaded: transcriptLoaded))
         {
             guard transcriptLoaded else { return }
-            if TranscriptRenderSegmenter.shouldVirtualize(
-                rowCount: projectedTranscript().items.count)
-            {
+            if projectedTranscript().usesVirtualizedLayout {
                 // The newest chunk was mounted before this list's first appearance. There is no
                 // complete-stack settle to wait for, so make the long-history path interactive on
                 // its first frame and let older chunks hydrate independently.
@@ -1673,8 +1668,7 @@ struct SessionDetailView: View {
 
     private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
         let projection = projectedTranscript()
-        let usesVirtualizedLayout = TranscriptRenderSegmenter.shouldVirtualize(
-            rowCount: projection.items.count)
+        let usesVirtualizedLayout = projection.usesVirtualizedLayout
         let tailSegmentID = projection.segments.last?.id
         return ScrollViewReader { proxy in
             Group {
@@ -2884,6 +2878,8 @@ actor TranscriptProjectionWorker {
         let segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         let lockLines: [String: [NoteLock]]
         let cardPresentations: TranscriptCardPresentations
+        let renderCost: TranscriptRenderCost
+        let usesVirtualizedLayout: Bool
         let metadata: TranscriptProjectionMetadata
         let benchmarkStatistics: TranscriptRenderBenchmarkStatistics?
     }
@@ -2892,8 +2888,12 @@ actor TranscriptProjectionWorker {
     private var segmenter = TranscriptRenderSegmenter()
     private var estimateCache:
         [TranscriptRenderSegmentIdentity: TranscriptRenderSegmentEstimate] = [:]
+    /// Once a session takes the native-list path, keep that hierarchy stable as Markdown and
+    /// presentation caches warm or a tail revision becomes temporarily cheaper.
+    private var hasVirtualized = false
     /// Specialized-card parsing is memoized here, on the same off-main actor as projection.
     private var cardPresentationBuilder = TranscriptCardPresentationBuilder()
+    private var renderCostBuilder = TranscriptRenderCostBuilder()
     private let signposter = OSSignposter(
         subsystem: "com.nucleic", category: "transcript-performance")
     private let logger = Logger(
@@ -2904,7 +2904,8 @@ actor TranscriptProjectionWorker {
         worktreeRoot: String?,
         projectRoot: String?,
         showDebug: Bool,
-        showLock: Bool
+        showLock: Bool,
+        markdownCacheWarm: Bool = false
     ) -> Output? {
         // SwiftUI cancels the prior `.task(id:)` as soon as a newer preview/full-history revision
         // arrives. Actor calls already queued before that cancellation still enter this method;
@@ -2933,7 +2934,13 @@ actor TranscriptProjectionWorker {
         if benchmark.variant == .textOnly {
             result.items = projectedItems.filter(TranscriptRow.isTextOnlyBenchmarkItem)
         }
-        let segments = segmenter.update(rowCount: result.items.count)
+        let renderCost = renderCostBuilder.update(
+            items: result.items,
+            cardPresentations: cardPresentations,
+            markdownCacheState: markdownCacheWarm ? .warm : .cold)
+        if renderCost.shouldVirtualize { hasVirtualized = true }
+        let usesVirtualizedLayout = hasVirtualized
+        let segments = segmenter.update(rowWeights: renderCost.rowWeights)
         var liveEstimateIdentities = Set<TranscriptRenderSegmentIdentity>()
         let tailID = segments.last?.id
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate] = [:]
@@ -2966,10 +2973,10 @@ actor TranscriptProjectionWorker {
             + Double(parts.attoseconds) / 1_000_000_000_000_000
         if milliseconds >= 50 {
             logger.notice(
-                "slow_projection events=\(events.count) rows=\(result.items.count) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "slow_projection events=\(events.count) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         } else {
             logger.debug(
-                "projection events=\(events.count) rows=\(result.items.count) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "projection events=\(events.count) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         }
         let shapeStarted = ContinuousClock.now
         let benchmarkStatistics = benchmark.isEnabled
@@ -2981,7 +2988,7 @@ actor TranscriptProjectionWorker {
             let shapeMilliseconds = Double(shapeParts.seconds) * 1_000
                 + Double(shapeParts.attoseconds) / 1_000_000_000_000_000
             logger.info(
-                "benchmark_shape variant=\(benchmark.variant.rawValue, privacy: .public) events=\(events.count) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(result.items.count) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) shape_elapsed_ms=\(shapeMilliseconds, format: .fixed(precision: 1)) card_kinds=\(stats.cardKindSummary, privacy: .public)")
+                "benchmark_shape variant=\(benchmark.variant.rawValue, privacy: .public) events=\(events.count) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(result.items.count) virtualized=\(usesVirtualizedLayout) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) markdown_cache=\(renderCost.markdownCacheState.rawValue, privacy: .public) presentation_misses=\(renderCost.coldPresentationCount) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) shape_elapsed_ms=\(shapeMilliseconds, format: .fixed(precision: 1)) card_kinds=\(stats.cardKindSummary, privacy: .public)")
         }
         return Output(
             items: result.items,
@@ -2989,6 +2996,8 @@ actor TranscriptProjectionWorker {
             segmentEstimates: segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: cardPresentations,
+            renderCost: renderCost,
+            usesVirtualizedLayout: usesVirtualizedLayout,
             metadata: metadata,
             benchmarkStatistics: benchmarkStatistics)
     }

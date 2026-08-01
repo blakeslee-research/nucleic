@@ -169,4 +169,38 @@ struct TranscriptCardPresentationTests {
         #expect(group?.plainLineCount == 20)
         #expect(group?.familyCount == 20)
     }
+
+    @Test func repeatedGroupProjectionReportsWarmPresentationCacheHits() {
+        let calls = (0..<12).map { index in
+            ToolCall(
+                toolCallID: "warm-\(index)", name: "CustomTool",
+                input: ["value": .string("value-\(index)")])
+        }
+        let entries: [ToolEntry] = calls.map {
+            (call: $0, result: nil, finished: true, children: [])
+        }
+        let item = TranscriptItem.toolGroup(id: "warm-group", signature: 7, calls: entries)
+        let events = calls.enumerated().map { offset, call in
+            event(UInt64(offset + 1), .toolCallCompleted(call))
+        }
+
+        var builder = TranscriptCardPresentationBuilder()
+        let cold = builder.update(
+            items: [item], events: events, worktreeRoot: nil,
+            projectRoot: nil, lockLines: [:])
+        let warm = builder.update(
+            items: [item], events: events, worktreeRoot: nil,
+            projectRoot: nil, lockLines: [:])
+        let coldCost = TranscriptRenderCost.measure(
+            [item], cardPresentations: cold, markdownCacheState: .warm)
+        let warmCost = TranscriptRenderCost.measure(
+            [item], cardPresentations: warm, markdownCacheState: .warm)
+
+        #expect(cold.coldToolIDs.count == calls.count)
+        #expect(cold.coldGroupIDs == ["warm-group"])
+        #expect(warm.coldToolIDs.isEmpty)
+        #expect(warm.coldGroupIDs.isEmpty)
+        #expect(coldCost.coldPresentationCount == calls.count + 1)
+        #expect(coldCost.totalWeight > warmCost.totalWeight)
+    }
 }

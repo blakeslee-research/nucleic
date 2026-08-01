@@ -189,10 +189,15 @@ struct ToolGroupPresentation: Sendable {
 /// The projection worker publishes one immutable lookup with its item array. Values compare by
 /// their small revisions at the row boundary; no SwiftUI equality path touches JSON or descendants.
 struct TranscriptCardPresentations: Sendable {
-    static let empty = Self(tools: [:], groups: [:], nodeRevisions: [:])
+    static let empty = Self(
+        tools: [:], groups: [:], nodeRevisions: [:], coldToolIDs: [], coldGroupIDs: [])
     let tools: [String: ToolCardPresentation]
     let groups: [String: ToolGroupPresentation]
     let nodeRevisions: [String: UInt64]
+    /// Presentation models built (rather than memoization hits) in this projection revision.
+    /// The render-cost pass uses these sets as a deterministic cold/warm construction signal.
+    let coldToolIDs: Set<String>
+    let coldGroupIDs: Set<String>
 
     func revision(for item: TranscriptItem) -> UInt64 {
         nodeRevisions[item.id] ?? 0
@@ -256,6 +261,8 @@ struct TranscriptCardPresentationBuilder {
         var nodeRevisions: [String: UInt64] = [:]
         var liveCallKeys = Set<CallKey>()
         var liveGroupKeys = Set<GroupKey>()
+        var coldToolIDs = Set<String>()
+        var coldGroupIDs = Set<String>()
 
         func fallbackRevision(_ value: some Hashable) -> UInt64 {
             var hasher = Hasher()
@@ -324,6 +331,7 @@ struct TranscriptCardPresentationBuilder {
                 worktreeRoot: worktreeRoot,
                 projectRoot: projectRoot)
             callCache[key] = value
+            coldToolIDs.insert(call.toolCallID)
             return value
         }
 
@@ -390,6 +398,7 @@ struct TranscriptCardPresentationBuilder {
                             lockLines: lockLines)
                         groupCache[key] = value
                         groups[id] = value
+                        coldGroupIDs.insert(id)
                     }
                     let nodeRevision = combined([
                         groups[id]?.revision ?? groupRevision, groupRevision,
@@ -418,7 +427,11 @@ struct TranscriptCardPresentationBuilder {
         callCache = callCache.filter { liveCallKeys.contains($0.key) }
         groupCache = groupCache.filter { liveGroupKeys.contains($0.key) }
         return TranscriptCardPresentations(
-            tools: tools, groups: groups, nodeRevisions: nodeRevisions)
+            tools: tools,
+            groups: groups,
+            nodeRevisions: nodeRevisions,
+            coldToolIDs: coldToolIDs,
+            coldGroupIDs: coldGroupIDs)
     }
 
     private static func eventRevisions(_ events: [AgentEvent]) -> [String: EventRevision] {

@@ -7,10 +7,111 @@ import Testing
 @Suite("Transcript render batching")
 struct TranscriptRenderSegmenterTests {
     @Test func onlyLongHistoriesUseNativeVirtualization() {
+        func cost(rowCount: Int) -> TranscriptRenderCost {
+            let session = SessionID(rawValue: "cost-threshold")
+            let items: [TranscriptItem] = (0..<rowCount).map { index in
+                .event(AgentEvent(
+                    sessionID: session,
+                    seq: UInt64(index + 1),
+                    at: Date(timeIntervalSince1970: 0),
+                    backend: .codex,
+                    nativeType: nil,
+                    kind: .note(NoteEvent(text: "note"))))
+            }
+            return TranscriptRenderCost.measure(
+                items, cardPresentations: .empty, markdownCacheState: .warm)
+        }
+
         #expect(!TranscriptRenderSegmenter.shouldVirtualize(
-            rowCount: TranscriptRenderSegmenter.virtualizationThreshold))
+            renderCost: cost(rowCount: TranscriptRenderSegmenter.virtualizationThreshold)))
         #expect(TranscriptRenderSegmenter.shouldVirtualize(
-            rowCount: TranscriptRenderSegmenter.virtualizationThreshold + 1))
+            renderCost: cost(rowCount: TranscriptRenderSegmenter.virtualizationThreshold + 1)))
+    }
+
+    @Test func oneHugeToolGroupVirtualizesAShortTranscript() {
+        let entries: [ToolEntry] = (0..<900).map { index in
+            let call = ToolCall(
+                toolCallID: "call-\(index)", name: "Read",
+                input: ["file_path": .string("file-\(index)")])
+            return (call: call, result: nil, finished: true, children: [])
+        }
+        let items: [TranscriptItem] = [
+            .toolGroup(id: "huge", signature: 1, calls: entries),
+        ]
+
+        let cost = TranscriptRenderCost.measure(
+            items, cardPresentations: .empty, markdownCacheState: .warm)
+
+        #expect(cost.topLevelRowCount == 1)
+        #expect(cost.toolGroupCallCount == 900)
+        #expect(cost.maximumRowWeight >= TranscriptRenderCost.expensiveRowWeightThreshold)
+        #expect(cost.shouldVirtualize)
+    }
+
+    @Test func coldMarkdownAndPresentationStateContributeToRenderWeight() {
+        let markdown = Array(repeating: "- structured Markdown block", count: 80)
+            .joined(separator: "\n")
+        let item = TranscriptItem.assistant(id: "markdown", text: markdown, partial: false)
+        let cold = TranscriptRenderCost.measure(
+            [item], cardPresentations: .empty, markdownCacheState: .cold)
+        let warm = TranscriptRenderCost.measure(
+            [item], cardPresentations: .empty, markdownCacheState: .warm)
+
+        #expect(cold.markdownBytes == markdown.utf8.count)
+        #expect(cold.markdownBlockCount >= 80)
+        #expect(cold.totalWeight > warm.totalWeight)
+    }
+
+    @Test func incrementalCostBuilderUpdatesAChangedTailRevision() {
+        let settled = TranscriptItem.assistant(
+            id: "settled", text: "A settled response.", partial: false)
+        let firstTail = TranscriptItem.assistant(
+            id: "tail", text: "Short tail", partial: true)
+        let expandedTail = TranscriptItem.assistant(
+            id: "tail",
+            text: Array(repeating: "- streamed block", count: 120).joined(separator: "\n"),
+            partial: true)
+        let firstPresentations = TranscriptCardPresentations(
+            tools: [:], groups: [:],
+            nodeRevisions: [settled.id: 1, firstTail.id: 2],
+            coldToolIDs: [], coldGroupIDs: [])
+        let nextPresentations = TranscriptCardPresentations(
+            tools: [:], groups: [:],
+            nodeRevisions: [settled.id: 1, expandedTail.id: 3],
+            coldToolIDs: [], coldGroupIDs: [])
+        var builder = TranscriptRenderCostBuilder()
+
+        let first = builder.update(
+            items: [settled, firstTail], cardPresentations: firstPresentations,
+            markdownCacheState: .cold)
+        let next = builder.update(
+            items: [settled, expandedTail], cardPresentations: nextPresentations,
+            markdownCacheState: .cold)
+
+        #expect(first.rowWeights[0] == next.rowWeights[0])
+        #expect(next.rowWeights[1] > first.rowWeights[1])
+        #expect(next.totalWeight > first.totalWeight)
+    }
+
+    @Test func expensiveRowsOccupyTheirOwnNativeSegments() {
+        var segmenter = TranscriptRenderSegmenter()
+        let segments = segmenter.update(rowWeights: [1, 45, 52, 1, 1])
+
+        #expect(segments.map(\.range) == [0..<1, 1..<2, 2..<3, 3..<5])
+    }
+
+    @Test func nestedActivityPagesNeverAccumulateMoreThanTheBound() {
+        let first = TranscriptNestedActivityPage.resolve(index: 0, itemCount: 105)
+        let middle = TranscriptNestedActivityPage.resolve(index: 1, itemCount: 105)
+        let clamped = TranscriptNestedActivityPage.resolve(index: 99, itemCount: 105)
+
+        #expect(first.range == 0..<40)
+        #expect(middle.range == 40..<80)
+        #expect(clamped.index == 2)
+        #expect(clamped.range == 80..<105)
+        #expect([first, middle, clamped].allSatisfy {
+            $0.range.count <= TranscriptNestedActivityPage.itemLimit
+        })
     }
 
     @Test func renderedTailIncludesAStandaloneLogNoteAfterTheLastMessage() {

@@ -5,9 +5,10 @@
 [TRANSCRIPT_INCREMENTAL_PROJECTION.md](TRANSCRIPT_INCREMENTAL_PROJECTION.md).*
 
 **Status: in progress (P0 measurement seam started; P1 render index, P2 demand-driven controller
-reconstruction, and P3 card presentation models implemented).** Existing incremental projection, Markdown caching, tail-first preview,
-and native-list virtualization remain valuable foundations. This plan addresses the remaining cost of
-decoding large non-text payloads and constructing complex transcript cards.
+reconstruction, P3 card presentation models, and P4 cost-aware virtualization implemented).**
+Existing incremental projection, Markdown caching, tail-first preview, and native-list virtualization
+remain valuable foundations. This plan addresses the remaining cost of decoding large non-text
+payloads and constructing complex transcript cards.
 
 ## TL;DR
 
@@ -292,6 +293,21 @@ presentation revision/result sequence. Payload equality remains available to cor
 canonical logic, but SwiftUI diffing must not walk multi-megabyte JSON or nested child arrays.
 
 ### P4 — Make virtualization cost-aware
+
+Implementation status (2026-08-01): projection now publishes a deterministic render-cost snapshot
+covering top-level rows, visible Markdown bytes/block structure, group calls, orchestration workers,
+nested count/depth, specialized-card weight, and presentation/Markdown cache state. Settled row
+costs are memoized by the P3 presentation revision, so a live-tail update only remeasures changed
+rows. All layout and first-paint gates consume one sticky cost-based virtualization decision. Native
+segments remain at most two rows, while an expensive logical row occupies a segment alone. Ordinary
+orchestration cards show at most eight workers and hand overflow to the Subagents panel; nested
+subagent activity uses independent 40-row replacement pages; tool-group call reveals remain
+incremental and consume the bounded P3 headline snapshot. Collapsed descendants are excluded from
+body construction and Markdown prewarm, while visible assistant/plan/git Markdown participates in
+tail, segment, and durable top-level prewarm. Benchmark/projection logs now include total/max-row
+render weight and cache state.
+Focused tests cover a one-row 900-call group, cache-sensitive Markdown/presentation scoring,
+expensive-row segmentation, and bounded nested pages.
 
 Keep native `List` and two-row batches, but decide whether to virtualize from estimated render cost,
 not top-level row count alone.

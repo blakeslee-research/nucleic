@@ -268,7 +268,8 @@ struct TranscriptRow: View, Equatable {
                 OrchestrationCard(
                     calls: calls,
                     presentations: cardPresentations.tools,
-                    presentation: cardPresentations.groups[id])
+                    presentation: cardPresentations.groups[id],
+                    onOpenSubagents: onOpenSubagents)
                     .modifier(NonResponsePadding())
             } else {
                 // The block supplies the single rounded container + padding; its inner
@@ -298,12 +299,13 @@ struct TranscriptRow: View, Equatable {
                 presentation: cardPresentations.tools[call.toolCallID],
                 worktreeRoot: store.openSession?.worktreePath)
                 .modifier(NonResponsePadding())
-        case .toolGroup(_, let signature, let calls):
+        case .toolGroup(let id, let signature, let calls):
             ToolGroupRow(
                 signature: signature,
                 calls: calls.map {
                     (call: $0.call, result: $0.result, finished: $0.finished)
-                }, presentation: nil, toolPresentations: cardPresentations.tools)
+                }, presentation: cardPresentations.groups[id],
+                toolPresentations: cardPresentations.tools)
                 .modifier(NonResponsePadding())
         default:
             productionBody
@@ -2568,22 +2570,20 @@ private struct SubagentActivityStream: View {
     /// Preferred lazy report path for projection-backed cards.
     var fallbackPayload: ToolPayloadReference? = nil
 
-    /// Nested rows inside this one card lay out eagerly even though long top-level history is
-    /// virtualized, so revealing hundreds of steps at once stalls the main thread. Reveal them
-    /// in bounded batches instead: the first `stepBatch` when the card expands, then `stepBatch`
-    /// more per tap — so no single interaction ever lays out an unbounded tree.
-    private static let stepBatch = 40
-    @State private var shown = stepBatch
+    /// Replacing pages rather than accumulating every reveal keeps the nested hierarchy bounded
+    /// while its parent native-list row remains mounted.
+    @State private var pageIndex = 0
 
     var body: some View {
         if !children.isEmpty {
-            let visible = min(shown, children.count)
+            let page = TranscriptNestedActivityPage.resolve(
+                index: pageIndex, itemCount: children.count)
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(children.prefix(visible)) { child in
+                ForEach(children[page.range]) { child in
                     TranscriptRow(item: child)
                 }
-                if visible < children.count {
-                    revealMore(remaining: children.count - visible)
+                if page.count > 1 {
+                    pageControls(page)
                 }
             }
             .environment(\.transcriptInSubagent, true)
@@ -2608,21 +2608,28 @@ private struct SubagentActivityStream: View {
         }
     }
 
-    /// The "Show N more steps" reveal at the tail of a truncated stream — each tap lays out one
-    /// more bounded batch, keeping every step reachable without a single unbounded render.
-    private func revealMore(remaining: Int) -> some View {
-        let next = min(Self.stepBatch, remaining)
-        return Button {
-            shown += Self.stepBatch  // un-animated: see ToolCallRow's tap handler
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.down")
-                Text("Show \(next) more step\(next == 1 ? "" : "s")")
-                Text("· \(remaining) remaining").foregroundStyle(.secondary)
+    private func pageControls(_ page: TranscriptNestedActivityPage) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                pageIndex = max(0, page.index - 1)
+            } label: {
+                Label("Previous", systemImage: "chevron.up")
             }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(AppTheme.orchestra)
+            .disabled(page.index == 0)
+            Spacer(minLength: 0)
+            Text("Steps \(page.range.lowerBound + 1)–\(page.range.upperBound) of \(children.count)")
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button {
+                pageIndex = min(page.count - 1, page.index + 1)
+            } label: {
+                Label("Next", systemImage: "chevron.down")
+            }
+            .disabled(page.index + 1 >= page.count)
         }
+        .labelStyle(.titleAndIcon)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(AppTheme.orchestra)
         .buttonStyle(.plain)
         .padding(.top, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2639,8 +2646,12 @@ private struct OrchestrationCard: View {
     let calls: [ToolEntry]
     let presentations: [String: ToolCardPresentation]
     var presentation: ToolGroupPresentation? = nil
+    var onOpenSubagents: (() -> Void)?
 
     private let accent = AppTheme.orchestra
+    /// Match delegated-plan cards: the transcript shows a bounded worker summary and the
+    /// Subagents panel owns the complete fan-out.
+    private static let inlineLimit = 8
 
     /// Overall wave status: failed if any subagent failed, else running if any is still
     /// working, else done.
@@ -2668,12 +2679,17 @@ private struct OrchestrationCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            ForEach(Array(calls.enumerated()), id: \.element.call.toolCallID) { _, entry in
+            ForEach(Array(calls.prefix(Self.inlineLimit).enumerated()),
+                    id: \.element.call.toolCallID) { _, entry in
                 Divider().overlay(accent.opacity(0.18))
                 OrchestrationAgentRow(
                     entry: entry,
                     presentation: presentations[entry.call.toolCallID]?.subagent,
                     payload: presentations[entry.call.toolCallID]?.payload)
+            }
+            if calls.count > Self.inlineLimit {
+                Divider().overlay(accent.opacity(0.18))
+                overflowRow(hidden: calls.count - Self.inlineLimit)
             }
         }
         .background(accent.opacity(0.08))
@@ -2699,6 +2715,29 @@ private struct OrchestrationCard: View {
             SubagentStatusChip(state: overall)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    private func overflowRow(hidden: Int) -> some View {
+        Group {
+            if let onOpenSubagents {
+                Button(action: onOpenSubagents) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.2.fill")
+                        Text("View \(hidden) more in Subagents panel")
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.caption2)
+                    }
+                    .contentShape(Rectangle())
+                }
+            } else {
+                Label("\(hidden) more subagents", systemImage: "person.2.fill")
+            }
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(accent)
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 8)
     }
 }
 
