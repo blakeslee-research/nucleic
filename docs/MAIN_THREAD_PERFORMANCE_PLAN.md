@@ -40,10 +40,12 @@
   snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
   hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
   withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
-  before it reaches the main actor. Long histories build their newest six-row body into the first
-  visible frame, then hydrate only the next two tail segments newest-to-oldest with an 18 ms
-  suspension between mounts; older rows remain cheap until the native list reaches them. Every
-  segment has a cheap row-count `length` and an immediate transparent slot. A derived, per-session
+  before it reaches the main actor. Long histories mount the three-segment visible tail in one
+  non-animated state transaction; older rows remain cheap until the native list reaches them, then
+  mount immediately on demand. After the first real tail chunk exists, an explicit unanimated pin
+  targets the fixed sentinel below all prose, autoship/lock/status rows, and bottom padding rather
+  than relying on `List`'s early estimated bottom. Every segment has a cheap row-count `length` and
+  an immediate transparent slot. A derived, per-session
   binary sidecar retains measured vertical lengths by content width/filter/revert epoch, but loads
   opportunistically and never gates first text. Cold misses use row-count estimates and measure
   transparent mounted content once. Unmounted slots draw bounded deterministic glyph groups (also
