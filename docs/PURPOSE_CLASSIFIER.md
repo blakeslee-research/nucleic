@@ -183,36 +183,37 @@ locked by `PromptPurposeClassifierTests` extensions.
   `is_conversational == true`; reject continuation boilerplate (`is_continuation`), system
   injections, summaries, queued/delivered/discarded message events, assistant content,
   thinking, and tool traffic. Group by the dataset's deduplicated `session_id`, order by
-  `conversation_turn_number` with `turn_number` as the checked tie-breaker, and take exactly
-  the first three eligible, non-empty human messages. Sessions with fewer than three are
-  reported in the funnel and excluded from this path—never padded or mixed across sessions.
+  `conversation_turn_number` with `turn_number` as the checked tie-breaker, take the first
+  eligible, non-empty human message, and require its immediately following conversational
+  `assistant_response`. Sessions without that prompt/response pair are reported in the
+  funnel and excluded—never padded or mixed across sessions.
   Reject malformed/NUL content, cap pathological message sizes with the existing head+tail
   excerpt policy for labeling, and exact/near-dedupe on the *first* normalized prompt. Cap
   examples per `repo_id` and `user_id` so a prolific repository or author cannot dominate.
   Report counts at every filter; do not estimate the usable yield from the 2.7M row count.
 
-  **Three-message teacher, one-message student.** Add `label_swe_chat_prompts.py`, sharing
+  **Prompt-and-response teacher, one-message student.** Add `label_swe_chat_prompts.py`, sharing
   the hardened Codex runner and canonical label definitions from
-  `label_nucleic_prompts.py`. For each candidate it sends the ordered three user messages
-  to **`gpt-5.6-luna` through `codex exec`**, using subscription access—not an API key or a
+  `label_nucleic_prompts.py`. For each candidate it sends the first user message and its
+  conversational agent response to **`gpt-5.6-luna` through `codex exec`**, using subscription access—not an API key or a
   direct Responses API call. Run ephemerally with ignored user config/project rules, no
   tools, a read-only/external-isolation choice matching the existing labeler, low reasoning
   effort initially, a strict JSON Schema, bounded character/token batches, retries, and an
   append-only resumable state file. A one-record availability/schema canary and then a
   roughly 100-session dry run must pass before the full subscription-backed labeling run.
-  The full prompt-injection boundary treats all three messages as untrusted quoted data.
+  The full prompt-injection boundary treats both quoted strings as untrusted data.
 
   Luna assigns the primary purpose from the existing fixed order (`planning`,
   `backendImpl`, `frontendImpl`, `quickFix`, `refactor`, `debugging`, `review`, `writing`).
-  Message two and message three may disambiguate the intent of message one, but a later
-  correction, failure report, or new request must not replace the first message's purpose.
+  The agent response may clarify how the request was understood, but it must not replace
+  the first message's purpose.
   The response also uses the existing secondary/mixed/difficulty/slice/lang contract so the
   record remains usable by the deep heads. Add an explicit `recoverableFromFirst` labeling
-  decision: if the label only becomes knowable from later messages, retain message one as
+  decision: if the label only becomes knowable from the agent response, retain message one as
   `vague-eval`/abstention evidence and exclude it from training. After schema validation,
-  write only the exact first message to canonical source JSONL; later message text must not
+  write only the exact first message to canonical source JSONL; response text must not
   appear in the derived record, label state, or model input. The audit sidecar retains only
-  their hashes and source IDs. This makes the supervised task match runtime: context-rich
+  its hash and source IDs. This makes the supervised task match runtime: context-rich
   teacher labels, first-message-only student input.
 
   **Quality and splits.** Before training, manually audit a deterministic, purpose- and
@@ -646,7 +647,7 @@ Status reflects this worktree as of 2026-08-01; details and continuation command
 | # | Item | Status | Deliverables |
 |---|---|---|---|
 | 1 | Phase-1 centroid classifier (Apple) | Superseded | Phase 2 reached runtime first; `.custom` provenance and calibrated acceptance ship with Core ML instead |
-| 2 | Dataset pipeline | **v1 complete; SWE-chat v2 planned** | Existing synth+curate+split scripts and frozen v1; next: pinned/gated SWE-chat importer, three-message Luna-via-Codex labeler, review ledger, group-safe real-session split, frozen v2 holdout and manifest |
+| 2 | Dataset pipeline | **v1 complete; SWE-chat v2 planned** | Existing synth+curate+split scripts and frozen v1; next: pinned/gated SWE-chat importer, prompt-and-response Luna-via-Codex labeler, review ledger, group-safe real-session split, frozen v2 holdout and manifest |
 | 3 | `purpose-lite` training + export | **Complete** | canonical 23.1 MB int8-QDQ ONNX, fixed-shape tokenizer contract, calibration JSON, frozen reports, selected distilled-QAT weights |
 | 4 | macOS Core ML runtime | **Integrated; qualification pending** | bundled 22.8 MB W8A8 package, exact Swift tokenizer, `PurposeMLClassifier` with `.cpuAndNeuralEngine`, lazy warm loading, kill switch/model pin, layered fallback, frozen runtime gate; formal ONNX parity + W8A8 `MLComputePlan`/energy reports remain |
 | 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
@@ -1007,7 +1008,7 @@ evidence before changing the selected lite artifact:
 
 1. **Build the pinned SWE-chat v2 data pass before another training sweep.** Implement the
    gated importer and `gpt-5.6-luna`-via-`codex exec` labeler exactly as §4.1 specifies:
-   first three genuine user prompts provide teacher context, only the first prompt survives
+   first genuine user prompt plus its agent response provide teacher context, only the prompt survives
    into the classifier record, and context-dependent labels are abstention-only. Start with
    the access/schema canary and filter-funnel report, then the 100-session dry run and human
    audit before a resumable full run. Reserve repository/user-grouped validation and test
