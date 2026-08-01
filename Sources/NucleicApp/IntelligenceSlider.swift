@@ -293,7 +293,7 @@ struct IntelligenceSlider: View {
             // Lift Deep a little without increasing Max's peak: the small ease-out gives
             // the middle of this ramp more presence while still converging to 1 at Max.
             let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
-            let animating = settled && animationsSettled && isInteractive && energyAnimating
+            let animationEligible = settled && animationsSettled && isInteractive
             let reversingFromOrchestra = dragStartedFromOrchestra && dragLane == .orchestra
             let nubVisible = (dragLane != nil || hoveringTrack)
                 && (activeTier == nil || reversingFromOrchestra)
@@ -333,7 +333,8 @@ struct IntelligenceSlider: View {
 
                 IntelligenceEnergyFill(
                     fraction: standardFraction, accent: palette.accent,
-                    animating: animating && !reduceMotion,
+                    animating: animationEligible && !reduceMotion,
+                    pauseAfterCurrentSweep: !energyAnimating,
                     restartToken: energyRestartGeneration)
                     .frame(width: fillWidth, height: trackHeight)
                     .clipShape(Capsule())
@@ -688,22 +689,53 @@ struct IntelligenceSlider: View {
 
 /// The animated fill: a base accent→gold gradient whose gold share grows with the level,
 /// plus a traveling specular band whose period shortens from a lazy 3 s at Quick to a brisk
-/// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). `animating == false`
-/// (active typing, Reduce Motion, initial layout, or disabled) removes the band and leaves
-/// the level’s base color undisturbed.
+/// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). Reduce Motion, initial layout,
+/// and disabled controls remove the band immediately. A composer typing pause is gentler: the
+/// current band first travels fully beyond the trailing edge, then the base color remains.
 private struct IntelligenceEnergyFill: View {
     var fraction: Double
     var accent: Color
     var animating: Bool
+    var pauseAfterCurrentSweep: Bool
     var restartToken: Int
     /// A phase/date anchor lets the animation change speed without changing position.
     /// Computing `time % period` directly makes every level use a different clock; moving the
     /// slider then jumps to an unrelated point in the shimmer cycle.
     @State private var phaseAnchor = 0.0
     @State private var phaseAnchorDate = Date()
+    /// Unlike the global animation gates, typing never cuts a visible sweep in half. This flips
+    /// only after the band has cleared the trailing edge.
+    @State private var pausedForComposer: Bool
+
+    init(
+        fraction: Double,
+        accent: Color,
+        animating: Bool,
+        pauseAfterCurrentSweep: Bool,
+        restartToken: Int
+    ) {
+        self.fraction = fraction
+        self.accent = accent
+        self.animating = animating
+        self.pauseAfterCurrentSweep = pauseAfterCurrentSweep
+        self.restartToken = restartToken
+        _pausedForComposer = State(initialValue: pauseAfterCurrentSweep)
+    }
+
+    private var sweepAnimating: Bool {
+        animating && !pausedForComposer
+    }
+
+    private var pauseTaskID: IntelligenceShimmerPauseTaskID {
+        IntelligenceShimmerPauseTaskID(
+            requested: pauseAfterCurrentSweep,
+            eligible: animating,
+            fraction: fraction,
+            restartToken: restartToken)
+    }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !animating)) { context in
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !sweepAnimating)) { context in
             Canvas { graphics, size in
                 let gold = AppTheme.orchestra
                 // Base fill: accent shading into gold; the gold share scales with level so
@@ -735,7 +767,7 @@ private struct IntelligenceEnergyFill: View {
                             endPoint: CGPoint(x: size.width, y: 0)))
                 }
 
-                if animating {
+                if sweepAnimating {
                     // Sweep from fully off the left edge to fully off the right, so the band
                     // enters and exits cleanly instead of popping.
                     let phase = phase(at: context.date, fraction: fraction)
@@ -756,15 +788,16 @@ private struct IntelligenceEnergyFill: View {
             }
         }
         .onChange(of: fraction) { oldFraction, _ in
-            guard animating else { return }
+            guard sweepAnimating else { return }
             // Re-anchor at the current visual position using the old rate. The next frame
             // continues from exactly here using the new rate instead of phase-jumping.
             let now = Date()
             phaseAnchor = phase(at: now, fraction: oldFraction)
             phaseAnchorDate = now
         }
-        .onChange(of: animating) { _, _ in
-            // Begin off the leading edge so a whole-number cycle count can stop invisibly.
+        .onChange(of: animating) { _, isEligible in
+            guard isEligible else { return }
+            // Re-enter from the leading edge after a lifecycle or accessibility gate reopens.
             phaseAnchor = 0
             phaseAnchorDate = Date()
         }
@@ -774,6 +807,36 @@ private struct IntelligenceEnergyFill: View {
             phaseAnchor = 0
             phaseAnchorDate = Date()
         }
+        .task(id: pauseTaskID) {
+            guard pauseAfterCurrentSweep else {
+                pausedForComposer = false
+                phaseAnchor = 0
+                phaseAnchorDate = Date()
+                return
+            }
+            guard animating, !pausedForComposer else { return }
+
+            // Keep the current visual phase and wait only for the remainder of this sweep.
+            // Including fraction and restartToken in the task ID keeps the deadline aligned
+            // when a concurrent slider gesture changes the speed or deliberately restarts it.
+            let now = Date()
+            let currentPhase = phase(at: now, fraction: fraction)
+            let remaining = max(
+                (1 - currentPhase) * intelligenceShimmerPeriod(fraction: fraction),
+                1 / 30)
+            do {
+                try await Task.sleep(for: .seconds(remaining))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, pauseAfterCurrentSweep, animating else { return }
+
+            // At phase 1 the gradient band is wholly past the trailing edge, so hiding it here
+            // is visually identical to the natural end of the sweep.
+            phaseAnchor = 0
+            phaseAnchorDate = Date()
+            pausedForComposer = true
+        }
     }
 
     private func phase(at date: Date, fraction: Double) -> Double {
@@ -781,6 +844,13 @@ private struct IntelligenceEnergyFill: View {
         let elapsed = max(0, date.timeIntervalSince(phaseAnchorDate))
         return (phaseAnchor + elapsed / period).truncatingRemainder(dividingBy: 1)
     }
+}
+
+private struct IntelligenceShimmerPauseTaskID: Hashable {
+    var requested: Bool
+    var eligible: Bool
+    var fraction: Double
+    var restartToken: Int
 }
 
 extension Color {
