@@ -46,32 +46,29 @@
   raised after the ordered snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
   hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
   withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
-  before it reaches the main actor. Long histories prepare every two-row segment off-main,
-  newest-to-oldest with a scheduler yield between segments. Older rows remain cheap until the
-  native list reaches them, then mount immediately on demand; visibility is never gated on scroll
-  phase, so a prefetched row cannot spend its one lifecycle edge and remain a placeholder. Native
-  rows on/near the viewport form a foreground barrier: a fast scroll cancels the one speculative
-  tail-up Markdown slice, pauses that background walk, and prepares the rows where scrolling
-  settles at user-initiated priority. Recycling a row cancels its detached preparation; once all
-  current viewport demand drains, the newest-to-oldest walk resumes where it left off. After
+  before it reaches the main actor. Long-history top-level Markdown warms continuously
+  newest-to-oldest on two bounded utility-QoS lanes. This replaces one detached task, signpost,
+  actor round-trip, and set mutation per two-row segment. Native rows have local readiness state:
+  a visible row performs an independent user-initiated cache fill while the background walk keeps
+  advancing, and completing it does not invalidate the root transcript or every other List row.
+  Recycling cancels only that row's cache fill; there is no cancel/restart priority barrier.
+  Off-main projection likewise continues during interaction/deceleration, while canceled obsolete
+  preview revisions are rejected before they can queue another whole-history fold. After
   the first real tail chunk exists, an explicit unanimated pin
   targets the fixed sentinel below all prose, autoship/lock/status rows, and bottom padding rather
   than relying on `List`'s early estimated bottom. Every segment has a cheap row-count `length` and
   an immediate transparent slot. A derived, per-session
   binary sidecar retains measured vertical lengths by content width/filter/revert epoch, but loads
-  opportunistically and never gates first text. Cold misses use row-count estimates and measure
-  transparent mounted content once. Unmounted slots draw bounded deterministic glyph groups (also
-  shown immediately while initial history loads) in the transcript's exact 15-point regular system
-  face, primary prose color, normal line leading, and six-point inter-row rhythm. A narrow neutral
-  light sweep keeps them active; the placeholder blooms away as real text locally fades and
-  sharpens, without animating row geometry. There is no animated offset or post-mount minimum-height
-  correction to move visible text. A visible reserved slot joins/upgrades the background
-  single-flight preparation immediately. A mount slice warms only Markdown directly present in its
-  two top-level rows; a collapsed tool/subagent row's potentially huge descendant stream is left to
-  the background-priority durable snapshot. `TranscriptProjection`,
-  `TranscriptChunkHydration`, and `TranscriptChunkMount` signposts distinguish full projection,
-  per-slice preparation, and first native geometry; preparation or mount slices over 50 ms are
-  logged explicitly. Contracts:
+  opportunistically and never gates first text. Its in-memory form is dictionary-backed and
+  unobserved: height lookup/recording is O(1), and measuring a row no longer writes root `@State` or
+  rebuilds the whole List. Cold misses use content-derived estimates computed with projection
+  off-main, so a multi-page response reserves roughly its actual canvas instead of 48 points and
+  no longer makes the document grow repeatedly during a fast scroll. Unmounted slots draw only a
+  constant-size pair of neutral bars. Placeholder and real content are exclusive, unanimated
+  branches—no fake-text typesetting, gradient mask, blur, infinite sweep, or simultaneous
+  focused/unfocused layers. Collapsed tool/subagent descendants remain outside the mount path and
+  join the background-priority durable snapshot. `TranscriptProjection` and `MarkdownPrewarm`
+  retain coarse instrumentation without per-chunk logging overhead. Contracts:
   `TranscriptRenderSegmenterTests`, `TranscriptRenderLengthCacheTests`,
   `TranscriptScrollFollowPolicyTests`,
   `AppStoreTests.transcriptBecomesReadyBeforeNashHistoryFinishesLoading`.

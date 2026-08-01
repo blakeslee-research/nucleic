@@ -83,35 +83,21 @@ struct TranscriptRenderSegmenterTests {
         ])
     }
 
-    @Test @MainActor
-    func viewportDemandPreemptsSpeculationAndParksTheTailWalk() async {
-        let gate = TranscriptHydrationPriorityGate()
-        var speculativeCanceled = false
-        _ = gate.registerSpeculative { speculativeCanceled = true }
+    @Test func coldHeightEstimateTracksLongProseBeforeItMounts() {
+        let text = Array(repeating: "A long transcript line with enough words to wrap.", count: 180)
+            .joined(separator: " ")
+        let items: [TranscriptItem] = [
+            .assistant(id: "long", text: text, partial: false)
+        ]
+        let estimate = TranscriptRenderSegmentEstimate.measure(items[...])
 
-        let priority = gate.beginPriority()
-        #expect(speculativeCanceled)
-        #expect(gate.hasPriorityDemand)
-
-        var competingSpeculationCanceled = false
-        _ = gate.registerSpeculative { competingSpeculationCanceled = true }
-        #expect(competingSpeculationCanceled)
-
-        let parkedTailWalk = Task { @MainActor in
-            await gate.waitUntilPriorityDrains()
-        }
-        for _ in 0..<20 where gate.waitingBackgroundCountForTesting == 0 {
-            await Task.yield()
-        }
-        #expect(gate.waitingBackgroundCountForTesting == 1)
-
-        gate.endPriority(priority)
-        await parkedTailWalk.value
-        #expect(!gate.hasPriorityDemand)
-        #expect(gate.waitingBackgroundCountForTesting == 0)
+        let wide = estimate.height(contentWidth: 720)
+        let narrow = estimate.height(contentWidth: 360)
+        #expect(wide > 1_000)
+        #expect(narrow > wide * 1.7)
     }
 
-    @Test func projectionWorkerReplacesATailPreviewWithCompleteHistory() async {
+    @Test func projectionWorkerReplacesATailPreviewWithCompleteHistory() async throws {
         let session = SessionID(rawValue: "projection-preview")
         let full = (1...11).map { seq in
             AgentEvent(
@@ -124,18 +110,32 @@ struct TranscriptRenderSegmenterTests {
         }
         let worker = TranscriptProjectionWorker()
 
-        let preview = await worker.update(
+        let previewResult = await worker.update(
             events: Array(full.suffix(3)), worktreeRoot: nil,
             showDebug: true, showLock: true)
-        let complete = await worker.update(
+        let completeResult = await worker.update(
             events: full, worktreeRoot: nil,
             showDebug: true, showLock: true)
+        let preview = try #require(previewResult)
+        let complete = try #require(completeResult)
         let expected = TranscriptProjection.items(full, worktreeRoot: nil)
 
         #expect(preview.items.map(\.id) == ["seq-9", "seq-10", "seq-11"])
         #expect(complete.items == expected.items)
         #expect(complete.lockLines == expected.lockLines)
         #expect(complete.segments.flatMap { Array($0.range) } == Array(full.indices))
+    }
+
+    @Test func projectionWorkerDropsASupersededQueuedRevision() async {
+        let worker = TranscriptProjectionWorker()
+        let superseded = Task {
+            await Task.yield()
+            return await worker.update(
+                events: [], worktreeRoot: nil, showDebug: true, showLock: true)
+        }
+        superseded.cancel()
+
+        #expect(await superseded.value == nil)
     }
 
     @Test func segmentsAreContiguousAndBounded() {

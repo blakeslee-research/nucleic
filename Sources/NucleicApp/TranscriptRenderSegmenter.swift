@@ -1,3 +1,4 @@
+import Foundation
 import NucleicCore
 
 /// Identity of the projection currently installed in the transcript view.
@@ -46,6 +47,112 @@ struct TranscriptRenderSegment: Identifiable, Equatable, Sendable {
     /// height refines the slot when one exists, while this row count supplies the cold-cache
     /// fallback without touching any `TranscriptRow`/TextKit body.
     var length: Int { range.count }
+}
+
+/// Cheap content-derived cold height for a native-list segment. This is computed beside transcript
+/// projection, away from the main actor, and prevents the old fixed 48pt-per-item reservation from
+/// understating a multi-page assistant response by an order of magnitude. Persisted measurements
+/// still win whenever available.
+struct TranscriptRenderSegmentEstimate: Equatable, Sendable {
+    private static let referenceWidth = 720.0
+    private static let referenceCharactersPerLine = 92.0
+
+    let fixedHeight: Double
+    let wrappingHeightAtReferenceWidth: Double
+
+    func height(contentWidth: Int) -> Double {
+        let width = Double(max(240, contentWidth))
+        let scale = min(2.8, max(0.72, Self.referenceWidth / width))
+        return max(28, fixedHeight + wrappingHeightAtReferenceWidth * scale)
+    }
+
+    static func measure(_ items: ArraySlice<TranscriptItem>) -> Self {
+        var fixed = 0.0
+        var wrapping = 0.0
+
+        func wrappedHeight(_ text: String, lineHeight: Double, maxLines: Int? = nil) -> Double {
+            guard !text.isEmpty else { return lineHeight }
+            var lines = 0
+            for sourceLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                let count = max(1, sourceLine.utf8.count)
+                lines += max(1, Int(ceil(Double(count) / referenceCharactersPerLine)))
+                if let maxLines, lines >= maxLines {
+                    lines = maxLines
+                    break
+                }
+            }
+            return Double(max(1, lines)) * lineHeight
+        }
+
+        func markdownHeight(_ text: String) -> (fixed: Double, wrapping: Double) {
+            var fixed = 0.0
+            var wrapping = 0.0
+            var codeLines = 0
+            var inCode = false
+            for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                if String(line).trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                    if inCode {
+                        fixed += Double(max(1, codeLines)) * 20 + 16
+                        codeLines = 0
+                    }
+                    inCode.toggle()
+                } else if inCode {
+                    codeLines += 1
+                } else if line.isEmpty {
+                    fixed += 10
+                } else {
+                    let count = max(1, line.utf8.count)
+                    let visualLines = max(
+                        1, Int(ceil(Double(count) / referenceCharactersPerLine)))
+                    wrapping += Double(visualLines) * 22
+                }
+            }
+            if inCode { fixed += Double(max(1, codeLines)) * 20 + 16 }
+            return (fixed, max(22, wrapping))
+        }
+
+        for item in items {
+            switch item {
+            case .assistant(_, let text, _):
+                let estimate = markdownHeight(text)
+                fixed += estimate.fixed
+                wrapping += estimate.wrapping
+            case .thinking(_, let text, _):
+                fixed += 18
+                wrapping += wrappedHeight(text, lineHeight: 20)
+            case .tool(_, _, _, _, _):
+                fixed += 64
+            case .toolGroup(_, _, let calls):
+                fixed += 32 + Double(max(1, calls.count)) * 38
+            case .thinkingTokens:
+                fixed += 38
+            case .event(let event):
+                switch event.kind {
+                case .userText(let chunk):
+                    fixed += 44
+                    wrapping += wrappedHeight(chunk.text, lineHeight: 21, maxLines: 12)
+                case .assistantText(let chunk):
+                    let estimate = markdownHeight(chunk.text)
+                    fixed += estimate.fixed
+                    wrapping += estimate.wrapping
+                case .thinking(let chunk):
+                    fixed += 18
+                    wrapping += wrappedHeight(chunk.text, lineHeight: 20)
+                case .fileChange:
+                    fixed += 64
+                case .error(let error):
+                    fixed += 26
+                    wrapping += wrappedHeight(error.message, lineHeight: 18, maxLines: 3)
+                case .note(let note):
+                    fixed += 20
+                    wrapping += wrappedHeight(note.text, lineHeight: 18, maxLines: 3)
+                default:
+                    fixed += 38
+                }
+            }
+        }
+        return Self(fixedHeight: fixed, wrappingHeightAtReferenceWidth: wrapping)
+    }
 }
 
 /// Incrementally maintains fixed row ranges. Appending a streaming row only extends the final

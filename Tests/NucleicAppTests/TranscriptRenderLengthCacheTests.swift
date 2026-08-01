@@ -29,6 +29,8 @@ struct TranscriptRenderLengthCacheTests {
         let loaded = await reopened.load(sessionID: sessionID)
         #expect(loaded.count == 1)
         #expect(loaded.first?.height(for: segment) == 318.5)
+        let lookup = TranscriptRenderLengthLookup(layouts: loaded)
+        #expect(lookup.heights[context]?[segment] == 318.5)
 
         var replacement = layout
         replacement.record(height: 401, for: segment, at: Date(timeIntervalSince1970: 2))

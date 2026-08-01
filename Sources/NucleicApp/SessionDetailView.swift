@@ -107,18 +107,13 @@ struct SessionDetailView: View {
     /// caches. First layout is gated on this edge as well as AppStore's history-ready edge. Long
     /// histories need only their visible tail here; their full persisted snapshot follows off-main.
     @State private var markdownReadySessionID: SessionID?
-    /// Small derived sidecar containing the last measured vertical length of each bounded
-    /// segment. It is loaded opportunistically: a cache hit can refine the reserved canvas before
-    /// the long-history `List` appears, but cache I/O is never a prerequisite for first text.
-    @State private var transcriptLengthLayouts: [TranscriptRenderLengthLayout] = []
-    /// Long histories begin as cheap, height-reserving slots. The viewport-sized tail enters this
-    /// set in one transaction; older segment ids join immediately when native-list visibility asks
-    /// for them, without constructing the entire transcript hierarchy up front.
-    /// Mounted content is keyed by both stable range id and its current endpoint identity. Startup
-    /// preview pages prepend history, so a numeric range can acquire different rows; retaining only
-    /// the integer id would incorrectly treat that replacement as already prepared/mounted.
-    @State private var mountedTranscriptSegments: [Int: TranscriptRenderSegmentIdentity] = [:]
-    @State private var transcriptSegmentsHydratedSessionID: SessionID?
+    /// One observable edge for the opportunistic length-sidecar load. The actual lookup table lives
+    /// in the unobserved projection cache so recording each row does not invalidate the whole List.
+    @State private var transcriptLengthCacheReadySessionID: SessionID?
+    /// Exact long-history range table whose top-level Markdown has completed the continuous
+    /// off-main warm pass. Individual visible rows become ready in local row state, avoiding a
+    /// full transcript invalidation for every two-row chunk.
+    @State private var transcriptMarkdownReadyHydrationToken: TranscriptSegmentHydrationToken?
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
@@ -282,11 +277,10 @@ struct SessionDetailView: View {
             jumpingToTranscriptBottom = false
             markdownReadySessionID = nil
             transcriptProjectionReadyToken = nil
-            transcriptLengthLayouts = []
-            mountedTranscriptSegments = [:]
+            transcriptLengthCacheReadySessionID = nil
             projectionCache.resetProjection()
             projectionCache.resetChunkHydration()
-            transcriptSegmentsHydratedSessionID = nil
+            transcriptMarkdownReadyHydrationToken = nil
             summaryStatusSession = id
             summaryExpanded = summaryShouldRestExpanded
         }
@@ -374,13 +368,9 @@ struct SessionDetailView: View {
                     _ = await MarkdownText.prewarm(
                         tail, sessionID: sessionID, diskAccess: .memoryOnly)
                     guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-                    // Build the first visible frame with its newest chunk already real. The
-                    // remaining visible-tail chunks are mounted on separate frame opportunities
-                    // after the list appears.
-                    if let tailSegment {
-                        mountTranscriptSegment(
-                            transcriptSegmentIdentity(tailSegment, in: projection.items))
-                    }
+                    // The tail row seeds its own local readiness from this completed warm-up.
+                    // No root-level mounted set is mutated: one dictionary write per chunk forced
+                    // SwiftUI to rebuild the complete long-history List during rapid scrolling.
                     markdownReadySessionID = sessionID
                     // The complete snapshot is a separate, reveal-keyed task below. Returning is
                     // important: even collecting all body strings is an O(history) main-actor walk
@@ -403,18 +393,20 @@ struct SessionDetailView: View {
             // transcript whose apparent single tool row contains a very large nested stream.
             return
         }
-        // Finish the durable Markdown snapshot only after text is on screen. Long histories also
-        // wait for every top-level segment's tiny preparation pass; short/eager histories can
-        // begin immediately. Keying on `busy` retains turn-transition refresh behavior.
+        // Finish the durable Markdown snapshot only after text is on screen and a live turn is not
+        // producing revisions. Long histories also wait for the continuous top-level pass. This
+        // keeps disk snapshot reconstruction out of both first paint and rapid streaming/scrolling;
+        // the `busy` edge starts one exact refresh when the turn settles.
         .task(id: MarkdownSnapshotRefreshToken(
             session: store.openSessionID,
             historyReady: store.openTranscriptReadySessionID,
             projectionReadyVersion: transcriptProjectionReadyToken?.version,
             busy: isBusy,
             revealed: transcriptRevealed,
-            segmentsHydrated: transcriptSegmentsHydratedSessionID), priority: .background)
+            segmentsHydrated: transcriptMarkdownReadyHydrationToken), priority: .background)
         {
             guard transcriptRevealed,
+                  !isBusy,
                   let sessionID = store.openSessionID,
                   store.openTranscriptReadySessionID == sessionID,
                   markdownReadySessionID == sessionID,
@@ -423,7 +415,10 @@ struct SessionDetailView: View {
             let projection = projectedTranscript()
             let virtualized = TranscriptRenderSegmenter.shouldVirtualize(
                 rowCount: projection.items.count)
-            guard !virtualized || transcriptSegmentsHydratedSessionID == sessionID else { return }
+            guard !virtualized
+                    || transcriptMarkdownReadyHydrationToken
+                        == transcriptSegmentHydrationToken(for: projection)
+            else { return }
             let items = projection.items
             let bodies = await Task.detached(priority: .background) {
                 Self.assistantMarkdown(in: items)
@@ -1156,35 +1151,35 @@ struct SessionDetailView: View {
     private var transcriptProjectionWorkToken: ProjectionWorkToken {
         ProjectionWorkToken(
             projection: currentProjectionToken,
-            historyAvailable: store.openTranscriptAvailableSessionID,
-            userScrolling: isUserScrollingTranscript)
+            historyAvailable: store.openTranscriptAvailableSessionID)
     }
 
     /// Project one canonical revision at foreground priority without occupying the main actor.
-    /// Results from a superseded preview, filter, or session are discarded. A new worker is
-    /// installed on chat selection, so a canceled giant projection from the prior chat cannot
-    /// serialize the newly selected chat behind itself.
+    /// Loading never parks for a scroll gesture: native-list rows are stable and off-main projection
+    /// can keep advancing while AppKit handles momentum. Results from a superseded preview, filter,
+    /// or session are discarded. The worker drops canceled calls before they enter the fold, so
+    /// rapid preview publications do not leave a queue of obsolete whole-history passes behind.
     private func refreshTranscriptProjection() async {
         let token = currentProjectionToken
         guard let sessionID = token.session,
-              store.openTranscriptAvailableSessionID == sessionID,
-              !isUserScrollingTranscript
+              store.openTranscriptAvailableSessionID == sessionID
         else { return }
         let events = store.openTranscript
         let worker = projectionCache.worker
-        let result = await worker.update(
+        guard let result = await worker.update(
             events: events,
             worktreeRoot: token.worktree,
             showDebug: token.showDebug,
             showLock: token.showLock)
+        else { return }
         guard !Task.isCancelled,
               store.openTranscriptAvailableSessionID == sessionID,
-              currentProjectionToken == token,
-              !isUserScrollingTranscript
+              currentProjectionToken == token
         else { return }
         let viewResult = TranscriptViewProjection(
             items: result.items,
             segments: result.segments,
+            segmentEstimates: result.segmentEstimates,
             lockLines: result.lockLines,
             metadata: result.metadata,
             revision: TranscriptRenderRevision(
@@ -1213,17 +1208,15 @@ struct SessionDetailView: View {
     private struct ProjectionWorkToken: Hashable {
         let projection: ProjectionToken
         let historyAvailable: SessionID?
-        let userScrolling: Bool
     }
 
     private struct TranscriptViewProjection {
         var items: [TranscriptItem]
         var segments: [TranscriptRenderSegment]
+        var segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         var lockLines: [String: [NoteLock]]
         var metadata: TranscriptProjectionMetadata
-        /// Changes only when the projection actually rendered by this view changes. During a
-        /// gesture `projectedTranscript()` returns the frozen cached value, so tail-follow work is
-        /// deferred with the rows and catches up once momentum ends.
+        /// Changes only when the projection actually rendered by this view changes.
         var revision: TranscriptRenderRevision
     }
 
@@ -1234,7 +1227,7 @@ struct SessionDetailView: View {
     private final class ProjectionCache {
         var token: ProjectionToken?
         var value = TranscriptViewProjection(
-            items: [], segments: [], lockLines: [:], metadata: .empty,
+            items: [], segments: [], segmentEstimates: [:], lockLines: [:], metadata: .empty,
             revision: TranscriptRenderRevision(
                 session: nil, transcriptVersion: 0, renderedItems: []))
         /// Single-owner mutable projection state lives on its own actor. Replacing the worker on a
@@ -1248,21 +1241,12 @@ struct SessionDetailView: View {
             subsystem: "com.nucleic", category: "transcript-performance")
         private var firstPaintSession: SessionID?
         private var firstPaintInterval: OSSignpostIntervalState?
-        /// Non-observable single-flight bookkeeping. Updating these once per tiny chunk must not
-        /// invalidate the view graph; only `mountedTranscriptSegments` is presentation state.
-        var hydratingSegments: Set<TranscriptRenderSegmentIdentity> = []
-        var preparedSegments: Set<TranscriptRenderSegmentIdentity> = []
-        let hydrationPriorityGate = TranscriptHydrationPriorityGate()
-        var segmentWaiters: [TranscriptRenderSegmentIdentity: [CheckedContinuation<Void, Never>]] = [:]
-        private struct ChunkMountMeasurement {
-            let interval: OSSignpostIntervalState
-            let started: ContinuousClock.Instant
-            let sessionID: SessionID
-        }
-        /// Hydration timing ends when Markdown is ready; mount timing continues through the first
-        /// real geometry result so a slow SwiftUI/AppKit layout cannot hide behind a fast parser.
-        private var chunkMountMeasurements:
-            [TranscriptRenderSegmentIdentity: ChunkMountMeasurement] = [:]
+        /// Runtime length lookup is intentionally unobserved and dictionary-backed. The former
+        /// array scan plus `@State` write for every measured chunk rebuilt the entire List and
+        /// approached quadratic work while scrolling through a long transcript.
+        private var segmentHeights:
+            [TranscriptRenderLengthContext: [TranscriptRenderSegmentIdentity: Double]] = [:]
+        private var lengthUpdatedAt: [TranscriptRenderLengthContext: Date] = [:]
         /// Per-session debounce: a streaming tail can report several intermediate heights per
         /// second. Persist only the last settled measurement, and never perform sidecar I/O on the
         /// main actor.
@@ -1290,107 +1274,72 @@ struct SessionDetailView: View {
             logger.info("first_paint rows=\(rows) virtualized=\(virtualized)")
         }
 
-        func beginChunkHydration() -> OSSignpostIntervalState {
-            signposter.beginInterval("TranscriptChunkHydration")
-        }
-
         func resetProjection() {
             token = nil
             value = TranscriptViewProjection(
-                items: [], segments: [], lockLines: [:], metadata: .empty,
+                items: [], segments: [], segmentEstimates: [:], lockLines: [:], metadata: .empty,
                 revision: TranscriptRenderRevision(
                     session: nil, transcriptVersion: 0, renderedItems: []))
             worker = TranscriptProjectionWorker()
         }
 
         func resetChunkHydration() {
-            hydrationPriorityGate.reset()
-            hydratingSegments = []
-            preparedSegments = []
-            for measurement in chunkMountMeasurements.values {
-                signposter.endInterval("TranscriptChunkMount", measurement.interval)
-            }
-            chunkMountMeasurements = [:]
-            for waiters in segmentWaiters.values {
-                for waiter in waiters { waiter.resume() }
-            }
-            segmentWaiters = [:]
+            for task in lengthSaveTasks.values { task.cancel() }
+            lengthSaveTasks = [:]
+            segmentHeights = [:]
+            lengthUpdatedAt = [:]
         }
 
-        func waitForChunk(_ segment: TranscriptRenderSegmentIdentity) async {
-            guard hydratingSegments.contains(segment) else { return }
-            await withCheckedContinuation { continuation in
-                segmentWaiters[segment, default: []].append(continuation)
-            }
+        func installLengthLookup(_ lookup: TranscriptRenderLengthLookup) {
+            segmentHeights = lookup.heights
+            lengthUpdatedAt = lookup.updatedAt
         }
 
-        func finishChunk(_ segment: TranscriptRenderSegmentIdentity) {
-            hydratingSegments.remove(segment)
-            for waiter in segmentWaiters.removeValue(forKey: segment) ?? [] { waiter.resume() }
+        func segmentHeight(
+            for segment: TranscriptRenderSegmentIdentity,
+            context: TranscriptRenderLengthContext
+        ) -> Double? {
+            if let exact = segmentHeights[context]?[segment] { return exact }
+            let compatible = segmentHeights.keys
+                .filter { $0.isCompatible(with: context) }
+                .min { abs($0.contentWidth - context.contentWidth)
+                    < abs($1.contentWidth - context.contentWidth) }
+            return compatible.flatMap { segmentHeights[$0]?[segment] }
         }
 
-        func endChunkHydration(
-            _ interval: OSSignpostIntervalState,
-            sessionID: SessionID,
-            segmentID: Int,
-            rows: Int,
-            elapsed: Duration
+        func recordSegmentHeight(
+            _ height: Double,
+            for segment: TranscriptRenderSegmentIdentity,
+            context: TranscriptRenderLengthContext,
+            sessionID: SessionID
         ) {
-            signposter.endInterval("TranscriptChunkHydration", interval)
-            let milliseconds = Self.milliseconds(elapsed)
-            if milliseconds >= 50 {
-                logger.notice(
-                    "slow_chunk_prepare session=\(sessionID.rawValue, privacy: .public) segment=\(segmentID) rows=\(rows) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
-            } else {
-                logger.debug(
-                    "chunk_prepare session=\(sessionID.rawValue, privacy: .public) segment=\(segmentID) rows=\(rows) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
-            }
-        }
-
-        func beginChunkMount(
-            _ segment: TranscriptRenderSegmentIdentity, sessionID: SessionID
-        ) {
-            guard chunkMountMeasurements[segment] == nil else { return }
-            chunkMountMeasurements[segment] = ChunkMountMeasurement(
-                interval: signposter.beginInterval("TranscriptChunkMount"),
-                started: .now,
-                sessionID: sessionID)
-        }
-
-        func endChunkMount(
-            _ segment: TranscriptRenderSegmentIdentity, sessionID: SessionID
-        ) {
-            guard let measurement = chunkMountMeasurements.removeValue(forKey: segment) else {
+            if let previous = segmentHeights[context]?[segment], abs(previous - height) < 0.5 {
                 return
             }
-            signposter.endInterval("TranscriptChunkMount", measurement.interval)
-            let measuredSessionID = measurement.sessionID
-            // Selection reset normally closes these intervals first; keep the identity check here
-            // too so a late native geometry callback cannot be attributed to the next chat.
-            guard measuredSessionID == sessionID else { return }
-            let milliseconds = Self.milliseconds(ContinuousClock.now - measurement.started)
-            if milliseconds >= 50 {
-                logger.notice(
-                    "slow_chunk_mount session=\(measuredSessionID.rawValue, privacy: .public) segment=\(segment.lowerBound) rows=\(segment.rowCount) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
-            } else {
-                logger.debug(
-                    "chunk_mount session=\(measuredSessionID.rawValue, privacy: .public) segment=\(segment.lowerBound) rows=\(segment.rowCount) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+            segmentHeights[context, default: [:]][segment] = height
+            lengthUpdatedAt[context] = Date()
+
+            // Keep width-resize churn bounded without touching observable view state.
+            while segmentHeights.count > TranscriptRenderLengthCache.maxLayoutsPerSession,
+                  let oldest = lengthUpdatedAt.min(by: { $0.value < $1.value })?.key
+            {
+                segmentHeights[oldest] = nil
+                lengthUpdatedAt[oldest] = nil
             }
-        }
 
-        private static func milliseconds(_ duration: Duration) -> Double {
-            let parts = duration.components
-            return Double(parts.seconds) * 1_000
-                + Double(parts.attoseconds) / 1_000_000_000_000_000
-        }
-
-        func scheduleLengthSave(
-            _ layout: TranscriptRenderLengthLayout, sessionID: SessionID
-        ) {
             lengthSaveTasks[sessionID]?.cancel()
-            lengthSaveTasks[sessionID] = Task {
+            lengthSaveTasks[sessionID] = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      let self,
+                      let heights = self.segmentHeights[context]
+                else { return }
+                let layout = TranscriptRenderLengthLayout(
+                    context: context,
+                    segments: heights.map {
+                        TranscriptRenderSegmentLength(segment: $0.key, height: $0.value)
+                    }.sorted { $0.segment.lowerBound < $1.segment.lowerBound },
+                    updatedAt: self.lengthUpdatedAt[context] ?? Date())
                 await TranscriptRenderLengthCache.shared.save(layout, sessionID: sessionID)
             }
         }
@@ -1441,7 +1390,7 @@ struct SessionDetailView: View {
         let projectionReadyVersion: Int?
         let busy: Bool
         let revealed: Bool
-        let segmentsHydrated: SessionID?
+        let segmentsHydrated: TranscriptSegmentHydrationToken?
     }
 
     private struct TranscriptFirstLayoutToken: Hashable {
@@ -1459,7 +1408,16 @@ struct SessionDetailView: View {
     private struct TranscriptInitialBottomPinToken: Hashable {
         let session: SessionID?
         let tailSegmentID: Int?
-        let tailMounted: Bool
+    }
+
+    private func transcriptSegmentHydrationToken(
+        for projection: TranscriptViewProjection
+    ) -> TranscriptSegmentHydrationToken {
+        TranscriptSegmentHydrationToken(
+            session: projection.revision.session,
+            revertEpoch: session?.revertEpoch ?? 0,
+            segmentCount: projection.segments.count,
+            firstEventSeq: projection.revision.firstEventSeq)
     }
 
     /// Assistant messages can live at the top level or inside nested subagent cards. Walk the
@@ -1492,6 +1450,34 @@ struct SessionDetailView: View {
         items.compactMap { item in
             guard case .assistant(_, let text, _) = item else { return nil }
             return text
+        }
+    }
+
+    /// Two utility-QoS lanes keep a huge completed transcript from being serialized through one
+    /// CPU core, while remaining bounded so background parsing cannot swamp input/layout work.
+    /// Each lane preserves chronological input; `MarkdownText.prewarm` reverses it internally, so
+    /// both advance from newer prose toward older prose.
+    nonisolated private static func prewarmTopLevelMarkdown(
+        _ bodies: [String], sessionID: SessionID
+    ) async {
+        guard bodies.count >= 24 else {
+            _ = await MarkdownText.prewarm(
+                bodies, sessionID: sessionID, diskAccess: .memoryOnly)
+            return
+        }
+        var lanes = [[String](), [String]()]
+        lanes[0].reserveCapacity((bodies.count + 1) / 2)
+        lanes[1].reserveCapacity(bodies.count / 2)
+        for (index, body) in bodies.enumerated() {
+            lanes[index & 1].append(body)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for lane in lanes where !lane.isEmpty {
+                group.addTask(priority: .utility) {
+                    _ = await MarkdownText.prewarm(
+                        lane, sessionID: sessionID, diskAccess: .memoryOnly)
+                }
+            }
         }
     }
 
@@ -1556,28 +1542,20 @@ struct SessionDetailView: View {
                     if !transcriptRevealed, !progressivelyHydrates { txn.animation = nil }
                 }
 
-                // Always have something alive at the bottom of the transcript surface, including
-                // while canonical history and the first Markdown batch are still loading. It
-                // disappears over the already-positioned real text, so the scroll container never
-                // participates in this animation.
-                TranscriptLoadingGlyphs(
-                    seed: TranscriptLoadingGlyphs.seed(
-                        for: store.openSessionID?.rawValue),
-                    rowCount: TranscriptRenderSegmenter.rowsPerSegment,
-                    fontSize: transcriptFontSize,
-                    active: !transcriptVisible)
-                    .frame(maxWidth: contentMaxWidth, alignment: .leading)
-                    .padding(.horizontal, transcriptInset)
-                    .padding(.bottom, transcriptBottomPadding)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .opacity(transcriptVisible ? 0 : 1)
-                    // Snap in on selection so there is no new blank interval; only its departure
-                    // fades, after the actual transcript is already present underneath it.
-                    .animation(
-                        reduceMotion || !transcriptVisible
-                            ? nil
-                            : .easeOut(duration: 0.22),
-                        value: transcriptVisible)
+                // Keep a constant-cost stand-in at the bottom until the first real text is ready.
+                // This is a structural branch—not an opacity crossfade—so placeholder and focused
+                // transcript layers can never be composited in the same frame.
+                if !transcriptVisible {
+                    TranscriptChunkPlaceholder(
+                        seed: TranscriptChunkPlaceholder.seed(
+                            for: store.openSessionID?.rawValue),
+                        rowCount: TranscriptRenderSegmenter.rowsPerSegment,
+                        fontSize: transcriptFontSize)
+                        .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                        .padding(.horizontal, transcriptInset)
+                        .padding(.bottom, transcriptBottomPadding)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                }
             }
             // End the first-paint interval only after both independent gates have crossed. This
             // records through the first visible, bottom-pinned text rather than merely through the
@@ -1605,9 +1583,15 @@ struct SessionDetailView: View {
             // geometry instead of applying late estimates underneath visible text.
             guard let sessionID = store.openSessionID else { return }
             let layouts = await TranscriptRenderLengthCache.shared.load(sessionID: sessionID)
+            let lookup = await Task.detached(priority: .utility) {
+                TranscriptRenderLengthLookup(layouts: layouts)
+            }.value
             guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-            guard mountedTranscriptSegments.isEmpty, !transcriptRevealed else { return }
-            transcriptLengthLayouts = layouts
+            guard !transcriptRevealed else { return }
+            projectionCache.installLengthLookup(lookup)
+            // One early invalidation installs every cached height at once. Later measurements stay
+            // entirely inside ProjectionCache and never redraw the whole transcript.
+            transcriptLengthCacheReadySessionID = sessionID
         }
         // Start the settle budget when this session's rows actually exist, not when selection
         // begins. The old selection-keyed timer could expire during slow I/O and reveal the newly
@@ -1650,9 +1634,6 @@ struct SessionDetailView: View {
         let usesVirtualizedLayout = TranscriptRenderSegmenter.shouldVirtualize(
             rowCount: projection.items.count)
         let tailSegmentID = projection.segments.last?.id
-        let tailSegmentIdentity = projection.segments.last.map {
-            transcriptSegmentIdentity($0, in: projection.items)
-        }
         return ScrollViewReader { proxy in
             Group {
                 if usesVirtualizedLayout {
@@ -1766,8 +1747,9 @@ struct SessionDetailView: View {
             // revision's rows. This is intentionally not keyed to a message count: autoship
             // notes and every other standalone transcript/log entry advance `tailItemID` too.
             // The fixed anchor sits after trailing status rows and padding, so "end" always
-            // means the bottom of the final entry of any kind. Scrolling up still freezes the
-            // projection and fails the gate, so history reading is never yanked downward.
+            // means the bottom of the final entry of any kind. Scrolling up fails only the follow
+            // gate, so history reading is never yanked downward while projection and hydration
+            // continue independently.
             // Passive follow is deliberately unanimated. The native bottom anchor supplies
             // visual continuity as the last row grows; this call only closes any rounding gap.
             // Animating every ~90 ms display batch started overlapping scroll animations faster
@@ -1781,25 +1763,17 @@ struct SessionDetailView: View {
                 }
                 scrollToEnd(proxy, animated: false)
             }
-            // Native `List` can establish its initial bottom before the mounted tail's exact row
-            // height and trailing log/status rows have resolved. Once the first real tail chunk is
-            // present, explicitly target the fixed sentinel after *all* transcript rows and bottom
-            // padding. The jump latch keeps follow authority engaged through any final AppKit
-            // geometry callback, so opening lands below autoship, lock, and status lines—not merely
-            // below the last prose message.
+            // The tail Markdown is warm before the List exists, so its local row state begins with
+            // real content. Yield one native layout turn, then pin to the sentinel below every
+            // trailing row and the bottom padding.
             .task(id: TranscriptInitialBottomPinToken(
                 session: store.openSessionID,
-                tailSegmentID: tailSegmentID,
-                tailMounted: tailSegmentIdentity.map {
-                    mountedTranscriptSegments[$0.lowerBound] == $0
-                } ?? false))
+                tailSegmentID: tailSegmentID))
             {
                 guard usesVirtualizedLayout,
                       let sessionID = store.openSessionID,
                       transcriptInitialBottomPinnedSessionID != sessionID,
-                      let tailSegmentID,
-                      let tailSegmentIdentity,
-                      mountedTranscriptSegments[tailSegmentID] == tailSegmentIdentity
+                      tailSegmentID != nil
                 else { return }
                 await Task.yield()
                 guard !Task.isCancelled, store.openSessionID == sessionID else { return }
@@ -1900,6 +1874,8 @@ struct SessionDetailView: View {
     ) -> some View {
         let lengthContext = transcriptLengthContext(containerWidth: containerWidth)
         let renderedSessionID = projection.revision.session
+        let hydrationToken = transcriptSegmentHydrationToken(for: projection)
+        let tailSegmentID = projection.segments.last?.id
         return List {
             if reserveCardSpace {
                 virtualizedTranscriptRow(top: 14) {
@@ -1911,7 +1887,9 @@ struct SessionDetailView: View {
                 let isFirst = segment.id == projection.segments.first?.id
                 let identity = transcriptSegmentIdentity(segment, in: projection.items)
                 let reservedHeight = transcriptSegmentReservedHeight(
-                    segment, identity: identity, context: lengthContext)
+                    segment, identity: identity,
+                    estimate: projection.segmentEstimates[segment.id],
+                    context: lengthContext)
                 virtualizedTranscriptRow(
                     top: isFirst && !reserveCardSpace ? 14 : 3
                 ) {
@@ -1919,23 +1897,17 @@ struct SessionDetailView: View {
                         seed: segment.id,
                         identity: identity,
                         length: segment.length,
-                        placeholderItems: projection.items[segment.range],
                         fontSize: transcriptFontSize,
                         reservedHeight: reservedHeight,
-                        mounted: mountedTranscriptSegments[segment.id] == identity,
-                        reduceMotion: reduceMotion,
+                        initiallyReady: segment.id == tailSegmentID,
                         onMeasured: { height in
                             recordTranscriptSegmentHeight(
                                 height, identity: identity, context: lengthContext,
                                 sessionID: renderedSessionID)
                         },
                         onPriorityMount: {
-                            // `List` may create a reserved row just ahead of the viewport while
-                            // scroll phase is idle. Its on-appear edge is one-shot; ignoring it
-                            // here left that chunk as a placeholder forever. Always honor native
-                            // visibility, preparing its tiny Markdown batch off-main first.
-                            await hydrateTranscriptSegment(
-                                segment, items: projection.items, mountWhenReady: true)
+                            await prepareVisibleTranscriptSegment(
+                                segment, items: projection.items)
                         }) {
                             transcriptRows(projection.items[segment.range])
                         }
@@ -1965,132 +1937,65 @@ struct SessionDetailView: View {
         .font(.system(size: transcriptFontSize))
         .environment(\.lockLinesByToolCall, projection.lockLines)
         .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
-        .task(id: TranscriptSegmentHydrationToken(
-            session: store.openSessionID,
-            revertEpoch: session?.revertEpoch ?? 0,
-            segmentCount: projection.segments.count,
-            firstEventSeq: projection.revision.firstEventSeq), priority: .utility)
+        .task(id: hydrationToken, priority: .utility)
         {
             await hydrateTranscriptSegments(
-                projection.segments, items: projection.items)
+                projection.segments, items: projection.items, token: hydrationToken)
         }
     }
 
-    /// Prepare long history newest-to-oldest in independently cancellable, two-row slices. Nothing
-    /// here waits seconds between chunks: each slice yields back to the runtime, and native-list
-    /// visibility can request any not-yet-reached slice through the priority path above.
+    /// Continuously warm all top-level Markdown newest-to-oldest on two bounded utility lanes. The
+    /// shared pass avoids thousands of detached tasks, actor hops, signposts, and main-actor sets.
+    /// A visible row may warm the same tiny cache entry concurrently at user-initiated priority;
+    /// the background pass is never canceled or restarted merely because the user scrolls.
     private func hydrateTranscriptSegments(
-        _ segments: [TranscriptRenderSegment], items: [TranscriptItem]
+        _ segments: [TranscriptRenderSegment],
+        items: [TranscriptItem],
+        token: TranscriptSegmentHydrationToken
     ) async {
         guard let sessionID = store.openSessionID, !segments.isEmpty else { return }
-        transcriptSegmentsHydratedSessionID = nil
-        for segment in TranscriptRenderSegmenter.hydrationOrder(segments) {
-            guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-            // Native-list row demand is the foreground lane. If the user flings far into an old
-            // history, stop walking upward from the tail until every row still on/near the new
-            // viewport has either mounted or been recycled.
-            await projectionCache.hydrationPriorityGate.waitUntilPriorityDrains()
-            guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-            await hydrateTranscriptSegment(segment, items: items, mountWhenReady: false)
-            // One scheduler turn is the cadence—not a timer measured in hundreds of milliseconds
-            // or seconds—so visible work and input always have an opportunity between slices.
-            await Task.yield()
+        if transcriptMarkdownReadyHydrationToken != token {
+            transcriptMarkdownReadyHydrationToken = nil
+        }
+        let collection = Task.detached(priority: .utility) {
+            Self.assistantMarkdownForMount(in: items)
+        }
+        let bodies = await withTaskCancellationHandler {
+            await collection.value
+        } onCancel: {
+            collection.cancel()
         }
         guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-        transcriptSegmentsHydratedSessionID = sessionID
+        await Self.prewarmTopLevelMarkdown(bodies, sessionID: sessionID)
+        guard !Task.isCancelled,
+              store.openSessionID == sessionID,
+              transcriptSegmentHydrationToken(for: projectedTranscript()) == token
+        else { return }
+        transcriptMarkdownReadyHydrationToken = token
     }
 
-    /// Prewarm one bounded segment off-main, then optionally replace its reserved slot. Calls are
-    /// single-flight. A native-list visibility request preempts speculative tail-up work, and
-    /// cancellation follows recycled rows into their detached Markdown preparation.
-    private func hydrateTranscriptSegment(
+    /// Foreground cache fill for one native row. Readiness is returned to that row, which stores it
+    /// locally; completing this must never dirty the root transcript view.
+    private func prepareVisibleTranscriptSegment(
         _ segment: TranscriptRenderSegment,
-        items: [TranscriptItem],
-        mountWhenReady: Bool
-    ) async {
-        guard let sessionID = store.openSessionID else { return }
-        let identity = transcriptSegmentIdentity(segment, in: items)
-        let priorityToken = mountWhenReady
-            ? projectionCache.hydrationPriorityGate.beginPriority()
-            : nil
-        defer {
-            if let priorityToken {
-                projectionCache.hydrationPriorityGate.endPriority(priorityToken)
-            }
-        }
-        if mountedTranscriptSegments[segment.id] == identity { return }
-        if projectionCache.preparedSegments.contains(identity) {
-            if mountWhenReady { mountTranscriptSegment(identity) }
-            return
-        }
-        if projectionCache.hydratingSegments.contains(identity) {
-            await projectionCache.waitForChunk(identity)
-            guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-            if projectionCache.preparedSegments.contains(identity) {
-                if mountWhenReady { mountTranscriptSegment(identity) }
-            } else {
-                await hydrateTranscriptSegment(
-                    segment, items: items, mountWhenReady: mountWhenReady)
-            }
-            return
-        }
-
-        projectionCache.hydratingSegments.insert(identity)
-        let started = ContinuousClock.now
-        let interval = projectionCache.beginChunkHydration()
+        items: [TranscriptItem]
+    ) async -> Bool {
+        guard let sessionID = store.openSessionID else { return false }
         let segmentItems = Array(items[segment.range])
         let bodies = Self.assistantMarkdownForMount(in: segmentItems)
-        let priority: TaskPriority = mountWhenReady ? .userInitiated : .utility
-        var completed = !Task.isCancelled
-        if !bodies.isEmpty {
-            let preparation = Task.detached(priority: priority) {
-                await MarkdownText.prewarm(
-                    bodies, sessionID: sessionID, diskAccess: .memoryOnly)
-            }
-            let speculativeToken = mountWhenReady
-                ? nil
-                : projectionCache.hydrationPriorityGate.registerSpeculative {
-                    preparation.cancel()
-                }
-            _ = await withTaskCancellationHandler {
-                await preparation.value
-            } onCancel: {
-                preparation.cancel()
-            }
-            if let speculativeToken {
-                projectionCache.hydrationPriorityGate.clearSpeculative(speculativeToken)
-            }
-            completed = !Task.isCancelled && !preparation.isCancelled
+        guard !bodies.isEmpty else { return true }
+        let preparation = Task.detached(priority: .userInitiated) {
+            await MarkdownText.prewarm(
+                bodies, sessionID: sessionID, diskAccess: .memoryOnly)
         }
-        let elapsed = ContinuousClock.now - started
-        projectionCache.endChunkHydration(
-            interval, sessionID: sessionID, segmentID: segment.id,
-            rows: segment.length, elapsed: elapsed)
-
-        // Always release same-session waiters. A canceled speculative owner deliberately leaves
-        // the segment unprepared so the foreground waiter retries it at user-initiated priority.
-        // A chat switch is different: reset already resumed old waiters, and touching the new
-        // chat's same-looking identity would corrupt its flight.
-        guard store.openSessionID == sessionID else { return }
-        if completed {
-            projectionCache.preparedSegments.insert(identity)
+        _ = await withTaskCancellationHandler {
+            await preparation.value
+        } onCancel: {
+            preparation.cancel()
         }
-        projectionCache.finishChunk(identity)
-        if completed && mountWhenReady {
-            mountTranscriptSegment(identity)
-        }
-    }
-
-    private func mountTranscriptSegment(_ identity: TranscriptRenderSegmentIdentity) {
-        guard mountedTranscriptSegments[identity.lowerBound] != identity else { return }
-        if let sessionID = store.openSessionID {
-            projectionCache.beginChunkMount(identity, sessionID: sessionID)
-        }
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            mountedTranscriptSegments[identity.lowerBound] = identity
-        }
+        return !Task.isCancelled
+            && !preparation.isCancelled
+            && store.openSessionID == sessionID
     }
 
     private func transcriptLengthContext(containerWidth: CGFloat) -> TranscriptRenderLengthContext {
@@ -2121,20 +2026,20 @@ struct SessionDetailView: View {
     private func transcriptSegmentReservedHeight(
         _ segment: TranscriptRenderSegment,
         identity: TranscriptRenderSegmentIdentity,
+        estimate: TranscriptRenderSegmentEstimate?,
         context: TranscriptRenderLengthContext
     ) -> CGFloat {
-        let exact = transcriptLengthLayouts.first { $0.context == context }
-        let compatible = transcriptLengthLayouts
-            .filter { $0.context.isCompatible(with: context) }
-            .min { abs($0.context.contentWidth - context.contentWidth)
-                < abs($1.context.contentWidth - context.contentWidth) }
-        if let height = (exact ?? compatible)?.height(for: identity),
+        // Establish the one observable dependency for an asynchronously installed sidecar. The
+        // heights themselves stay in ProjectionCache, where both lookup and recording are O(1).
+        _ = transcriptLengthCacheReadySessionID
+        if let height = projectionCache.segmentHeight(for: identity, context: context),
            height.isFinite, height > 0 {
             return CGFloat(height)
         }
-        let rowEstimate: CGFloat = 48
         let internalSpacing = CGFloat(max(0, segment.length - 1)) * 6
-        return CGFloat(segment.length) * rowEstimate + internalSpacing
+        let coldEstimate = estimate?.height(contentWidth: context.contentWidth)
+            ?? Double(segment.length * 48)
+        return CGFloat(coldEstimate) + internalSpacing
     }
 
     private func recordTranscriptSegmentHeight(
@@ -2147,34 +2052,11 @@ struct SessionDetailView: View {
               store.openSessionID == sessionID,
               measuredHeight.isFinite, measuredHeight > 0
         else { return }
-        projectionCache.endChunkMount(identity, sessionID: sessionID)
         // Half-point precision ignores harmless subpixel churn while retaining exact-enough native
         // row geometry across reopens.
         let height = Double((measuredHeight * 2).rounded() / 2)
-        var layouts = transcriptLengthLayouts
-        let now = Date()
-        let layout: TranscriptRenderLengthLayout
-        if let index = layouts.firstIndex(where: { $0.context == context }) {
-            if let previous = layouts[index].height(for: identity), abs(previous - height) < 0.5 {
-                return
-            }
-            layouts[index].record(height: height, for: identity, at: now)
-            layout = layouts[index]
-        } else {
-            var newLayout = TranscriptRenderLengthLayout(
-                context: context, segments: [], updatedAt: now)
-            newLayout.record(height: height, for: identity, at: now)
-            layouts.append(newLayout)
-            layout = newLayout
-        }
-        // Mirror the disk cache's bound in view state too, especially during a continuous resize
-        // where each whole-point width is technically a distinct layout context.
-        layouts.sort { $0.updatedAt > $1.updatedAt }
-        if layouts.count > TranscriptRenderLengthCache.maxLayoutsPerSession {
-            layouts.removeLast(layouts.count - TranscriptRenderLengthCache.maxLayoutsPerSession)
-        }
-        transcriptLengthLayouts = layouts
-        projectionCache.scheduleLengthSave(layout, sessionID: sessionID)
+        projectionCache.recordSegmentHeight(
+            height, for: identity, context: context, sessionID: sessionID)
     }
 
     /// Removes every default table inset/background so a virtualized row occupies the exact same
@@ -2919,376 +2801,6 @@ struct SessionDetailView: View {
     }
 }
 
-/// A deliberately cheap, deterministic stand-in for transcript content that has not mounted yet.
-///
-/// The preview preserves each chunk's prose wrapping and lightweight row silhouette (notes, user
-/// bubbles, and tool cards), but obscures its text and avoids constructing the real Markdown/tool
-/// hierarchy. Its session/segment-derived glyphs remain stable across unrelated SwiftUI updates.
-private struct TranscriptLoadingGlyphs: View {
-    private struct SweepToken: Hashable {
-        let seed: Int
-        let active: Bool
-        let reduceMotion: Bool
-    }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.appPalette) private var palette
-
-    let seed: Int
-    let rowCount: Int
-    var items: ArraySlice<TranscriptItem>? = nil
-    let fontSize: CGFloat
-    let active: Bool
-
-    @State private var sweepAtTrailingEdge = false
-
-    static func seed(for value: String?) -> Int {
-        // FNV-1a gives a stable seed across launches; Swift's `hashValue` is intentionally
-        // randomized per process and would change the placeholder on every reopen.
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in (value ?? "transcript").utf8 {
-            hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
-        }
-        return Int(truncatingIfNeeded: hash)
-    }
-
-    private static func makeRows(seed: Int, count: Int) -> [String] {
-        let glyphs = Array("abcdefghijklmnopqrstuvwxyz0123456789")
-        var state = UInt64(bitPattern: Int64(truncatingIfNeeded: seed))
-            ^ 0x9E37_79B9_7F4A_7C15
-        if state == 0 { state = 0xA076_1D64_78BD_642F }
-
-        func next() -> UInt64 {
-            state ^= state >> 12
-            state ^= state << 25
-            state ^= state >> 27
-            return state &* 2_685_821_657_736_338_717
-        }
-
-        func line(length: Int) -> String {
-            var characters: [Character] = []
-            characters.reserveCapacity(length)
-            for column in 0..<length {
-                if column > 4, column < length - 3, next() % 13 == 0 {
-                    characters.append(" ")
-                } else {
-                    characters.append(glyphs[Int(next() % UInt64(glyphs.count))])
-                }
-            }
-            return String(characters)
-        }
-
-        return (0..<max(1, count)).map { _ in
-            // Two normal-leading prose lines approximate one typical transcript row. Row groups
-            // are separated by the transcript's actual six-point stack spacing below.
-            let firstLength = 28 + Int(next() % 33)
-            let secondLength = max(16, (22 + Int(next() % 31)) * 3 / 4)
-            return line(length: firstLength) + "\n" + line(length: secondLength)
-        }
-    }
-
-    /// Preserve word lengths, whitespace, punctuation, and explicit newlines while replacing
-    /// readable characters. That reproduces the real prose wrapping without parsing Markdown or
-    /// exposing half-loaded transcript content.
-    private static func obscured(_ source: String, seed: Int, limit: Int = 3_000) -> String {
-        let letters = Array("abcdefghijklmnopqrstuvwxyz")
-        let digits = Array("0123456789")
-        var state = UInt64(bitPattern: Int64(truncatingIfNeeded: seed))
-            ^ 0xD1B5_4A32_D192_ED03
-        if state == 0 { state = 0x94D0_49BB_1331_11EB }
-        func next() -> UInt64 {
-            state ^= state >> 12
-            state ^= state << 25
-            state ^= state >> 27
-            return state &* 2_685_821_657_736_338_717
-        }
-        var output = ""
-        output.reserveCapacity(min(source.utf8.count, limit))
-        for character in source.prefix(limit) {
-            if character.isLetter {
-                output.append(letters[Int(next() % UInt64(letters.count))])
-            } else if character.isNumber {
-                output.append(digits[Int(next() % UInt64(digits.count))])
-            } else {
-                output.append(character)
-            }
-        }
-        return output
-    }
-
-    private func prose(_ text: String, rowSeed: Int) -> some View {
-        // Fenced code is the one Markdown feature whose chrome changes the chunk silhouette
-        // dramatically. Recognize only that cheap boundary; the full renderer remains unmounted.
-        let blocks = String(text.prefix(3_000)).components(separatedBy: "```")
-        return VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks.indices, id: \.self) { index in
-                let text = Self.obscured(blocks[index], seed: rowSeed &+ index &* 1_009)
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(text)
-                        .font(.system(
-                            size: fontSize,
-                            design: index.isMultiple(of: 2) ? .default : .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(index.isMultiple(of: 2) ? 0 : 8)
-                        .background {
-                            if !index.isMultiple(of: 2) {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(Color.primary.opacity(0.075))
-                            }
-                        }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func statusRow(_ text: String, rowSeed: Int) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: "cube").font(.caption).frame(width: 16)
-            Text(Self.obscured(text, seed: rowSeed, limit: 220))
-                .font(.callout)
-                .lineLimit(3)
-        }
-        .foregroundStyle(Color.secondary)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func userRow(_ text: String, rowSeed: Int) -> some View {
-        Text(Self.obscured(text, seed: rowSeed, limit: 800))
-            .font(.system(size: fontSize))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color.primary.opacity(0.075), in: .rect(cornerRadius: 12))
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-
-    private func toolCard(rowSeed: Int, lines: Int) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<max(1, min(lines, 6)), id: \.self) { index in
-                if index > 0 { Divider().overlay(palette.accent.opacity(0.12)) }
-                HStack(spacing: 9) {
-                    Image(systemName: "terminal")
-                        .font(.caption)
-                        .foregroundStyle(palette.accent)
-                        .frame(width: 16)
-                    Text(Self.makeRows(seed: rowSeed &+ index &* 977, count: 1)[0]
-                        .replacingOccurrences(of: "\n", with: " "))
-                        .font(.callout.weight(index == 0 ? .medium : .regular))
-                        .lineLimit(2)
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-            }
-        }
-        .foregroundStyle(AppTheme.primaryText)
-        .background(palette.accent.opacity(0.06))
-        .overlay(RoundedRectangle(cornerRadius: 8)
-            .strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
-        .clipShape(.rect(cornerRadius: 8))
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private func pendingRow(_ item: TranscriptItem, index: Int) -> some View {
-        let rowSeed = seed &+ index &* 7_919
-        switch item {
-        case .assistant(_, let text, _):
-            prose(text, rowSeed: rowSeed)
-        case .thinking(_, let text, _):
-            statusRow(text, rowSeed: rowSeed).italic()
-        case .tool(_, _, _, _, let children):
-            toolCard(rowSeed: rowSeed, lines: children.isEmpty ? 1 : min(3, children.count + 1))
-        case .toolGroup(_, _, let calls):
-            toolCard(rowSeed: rowSeed, lines: calls.count)
-        case .thinkingTokens:
-            statusRow("Thinking through the next step", rowSeed: rowSeed)
-        case .event(let event):
-            switch event.kind {
-            case .userText(let chunk):
-                userRow(chunk.text, rowSeed: rowSeed)
-            case .assistantText(let chunk):
-                prose(chunk.text, rowSeed: rowSeed)
-            case .thinking(let chunk):
-                statusRow(chunk.text, rowSeed: rowSeed).italic()
-            case .fileChange:
-                toolCard(rowSeed: rowSeed, lines: 1)
-            case .note(let note):
-                statusRow(note.text, rowSeed: rowSeed)
-            case .error(let error):
-                statusRow(error.message, rowSeed: rowSeed)
-            default:
-                statusRow("Transcript activity is loading", rowSeed: rowSeed)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func glyphStack(_ rows: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let items {
-                ForEach(items.indices, id: \.self) { index in
-                    pendingRow(items[index], index: index - items.startIndex)
-                }
-            } else {
-                ForEach(rows.indices, id: \.self) { index in
-                    Text(rows[index])
-                        .font(.system(size: fontSize))
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    var body: some View {
-        let rows = Self.makeRows(seed: seed, count: rowCount)
-        glyphStack(rows)
-            // Match real transcript prose exactly: same regular system face, base size, primary
-            // text color, and six-point spacing between logical rows. Blur is the only baseline
-            // distinction from content that has finished mounting.
-            .foregroundStyle(AppTheme.primaryText.opacity(0.42))
-            .overlay {
-                GeometryReader { geometry in
-                    let bandWidth = max(72, geometry.size.width * 0.22)
-                    LinearGradient(
-                        colors: [
-                            .clear,
-                            AppTheme.primaryText.opacity(0.88),
-                            .clear,
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing)
-                        .frame(width: bandWidth)
-                        .offset(x: sweepAtTrailingEdge
-                            ? geometry.size.width + bandWidth
-                            : -bandWidth)
-                }
-                .mask { glyphStack(rows) }
-                .shadow(color: AppTheme.primaryText.opacity(0.28), radius: 7)
-            }
-            .blur(radius: 2.4)
-            .opacity(0.82)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .clipped()
-            .textSelection(.disabled)
-            .accessibilityHidden(true)
-            .allowsHitTesting(false)
-            .task(id: SweepToken(seed: seed, active: active, reduceMotion: reduceMotion)) {
-                var reset = Transaction(animation: nil)
-                reset.disablesAnimations = true
-                withTransaction(reset) { sweepAtTrailingEdge = false }
-                guard active, !reduceMotion else { return }
-                // Let the placeholder draw once at its neutral resting state, then keep a narrow
-                // light band moving across it. Only the overlay offset animates; layout stays inert.
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-                withAnimation(.linear(duration: 1.55).repeatForever(autoreverses: false)) {
-                    sweepAtTrailingEdge = true
-                }
-            }
-    }
-}
-
-/// Coordinates the single speculative newest-to-oldest hydration lane with native-list viewport
-/// demand. Viewport requests form a foreground barrier and cancel the one speculative task; once
-/// every current request finishes or is recycled, background walking resumes where it left off.
-@MainActor
-final class TranscriptHydrationPriorityGate {
-    struct PriorityToken: Hashable {
-        fileprivate let id: UUID
-    }
-
-    struct SpeculativeToken: Hashable {
-        fileprivate let id: UUID
-    }
-
-    private struct DrainWaiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Void, Never>
-    }
-
-    private var priorities: Set<PriorityToken> = []
-    private var drainWaiters: [DrainWaiter] = []
-    private var speculative: (token: SpeculativeToken, cancel: () -> Void)?
-
-    var hasPriorityDemand: Bool { !priorities.isEmpty }
-    var waitingBackgroundCountForTesting: Int { drainWaiters.count }
-
-    func beginPriority() -> PriorityToken {
-        let token = PriorityToken(id: UUID())
-        priorities.insert(token)
-        speculative?.cancel()
-        speculative = nil
-        return token
-    }
-
-    func endPriority(_ token: PriorityToken) {
-        priorities.remove(token)
-        guard priorities.isEmpty else { return }
-        let waiters = drainWaiters
-        drainWaiters = []
-        for waiter in waiters { waiter.continuation.resume() }
-    }
-
-    func waitUntilPriorityDrains() async {
-        guard !priorities.isEmpty else { return }
-        let id = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                // The cancellation handler hops back to this actor. Check cancellation again
-                // before parking so either ordering releases the background walker promptly.
-                if priorities.isEmpty || Task.isCancelled {
-                    continuation.resume()
-                } else {
-                    drainWaiters.append(DrainWaiter(id: id, continuation: continuation))
-                }
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.cancelDrainWaiter(id)
-            }
-        }
-    }
-
-    private func cancelDrainWaiter(_ id: UUID) {
-        guard let index = drainWaiters.firstIndex(where: { $0.id == id }) else { return }
-        drainWaiters.remove(at: index).continuation.resume()
-    }
-
-    func registerSpeculative(cancel: @escaping () -> Void) -> SpeculativeToken {
-        speculative?.cancel()
-        let token = SpeculativeToken(id: UUID())
-        if priorities.isEmpty {
-            speculative = (token, cancel)
-        } else {
-            cancel()
-        }
-        return token
-    }
-
-    func clearSpeculative(_ token: SpeculativeToken) {
-        guard speculative?.token == token else { return }
-        speculative = nil
-    }
-
-    func reset() {
-        speculative?.cancel()
-        speculative = nil
-        priorities = []
-        let waiters = drainWaiters
-        drainWaiters = []
-        for waiter in waiters { waiter.continuation.resume() }
-    }
-}
-
 struct TranscriptProjectionMetadata: Sendable {
     let hasResponse: Bool
     let sessionTokens: Int?
@@ -3311,12 +2823,15 @@ actor TranscriptProjectionWorker {
     struct Output: Sendable {
         let items: [TranscriptItem]
         let segments: [TranscriptRenderSegment]
+        let segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         let lockLines: [String: [NoteLock]]
         let metadata: TranscriptProjectionMetadata
     }
 
     private let projector = IncrementalTranscriptProjection()
     private var segmenter = TranscriptRenderSegmenter()
+    private var estimateCache:
+        [TranscriptRenderSegmentIdentity: TranscriptRenderSegmentEstimate] = [:]
     private let signposter = OSSignposter(
         subsystem: "com.nucleic", category: "transcript-performance")
     private let logger = Logger(
@@ -3327,16 +2842,47 @@ actor TranscriptProjectionWorker {
         worktreeRoot: String?,
         showDebug: Bool,
         showLock: Bool
-    ) -> Output {
+    ) -> Output? {
+        // SwiftUI cancels the prior `.task(id:)` as soon as a newer preview/full-history revision
+        // arrives. Actor calls already queued before that cancellation still enter this method;
+        // rejecting them here prevents obsolete O(history) folds from serializing the newest one.
+        guard !Task.isCancelled else { return nil }
         let started = ContinuousClock.now
         let interval = signposter.beginInterval("TranscriptProjection")
+        defer { signposter.endInterval("TranscriptProjection", interval) }
         var result = projector.update(events: events, worktreeRoot: worktreeRoot)
+        guard !Task.isCancelled else { return nil }
         if !showDebug { result.items = result.items.filter { !$0.isDebug } }
         if !showLock { result.items = result.items.filter { !$0.isLockEvent } }
         result.items = TranscriptRow.hidingResolvedAuthArtifacts(result.items)
+        guard !Task.isCancelled else { return nil }
         let segments = segmenter.update(rowCount: result.items.count)
+        var liveEstimateIdentities = Set<TranscriptRenderSegmentIdentity>()
+        let tailID = segments.last?.id
+        var segmentEstimates: [Int: TranscriptRenderSegmentEstimate] = [:]
+        segmentEstimates.reserveCapacity(segments.count)
+        for (ordinal, segment) in segments.enumerated() {
+            if ordinal.isMultiple(of: 64), Task.isCancelled { return nil }
+            let slice = result.items[segment.range]
+            let identity = TranscriptRenderSegmentIdentity(
+                lowerBound: segment.range.lowerBound,
+                rowCount: segment.length,
+                firstItemID: slice.first?.id ?? "",
+                lastItemID: slice.last?.id ?? "")
+            liveEstimateIdentities.insert(identity)
+            let estimate: TranscriptRenderSegmentEstimate
+            if segment.id != tailID, let cached = estimateCache[identity] {
+                estimate = cached
+            } else {
+                estimate = TranscriptRenderSegmentEstimate.measure(slice)
+                estimateCache[identity] = estimate
+            }
+            segmentEstimates[segment.id] = estimate
+        }
+        estimateCache = estimateCache.filter { liveEstimateIdentities.contains($0.key) }
+        guard !Task.isCancelled else { return nil }
         let metadata = Self.metadata(in: events)
-        signposter.endInterval("TranscriptProjection", interval)
+        guard !Task.isCancelled else { return nil }
 
         let parts = (ContinuousClock.now - started).components
         let milliseconds = Double(parts.seconds) * 1_000
@@ -3351,6 +2897,7 @@ actor TranscriptProjectionWorker {
         return Output(
             items: result.items,
             segments: segments,
+            segmentEstimates: segmentEstimates,
             lockLines: result.lockLines,
             metadata: metadata)
     }
@@ -3395,116 +2942,102 @@ actor TranscriptProjectionWorker {
     }
 }
 
-/// A stable, height-reserving native-list slot whose expensive body can mount later.
-///
-/// The slot itself exists from the list's first layout, so mounting does not insert a new row. Its
-/// transparent body is measured first, then fades and sharpens through the placeholder. The
-/// reservation applies only while content is absent: retaining it as a mounted minimum and then
-/// correcting that value created a second layout pass. This local blur/opacity animation never
-/// animates the parent `List`, row position, or bottom anchor.
+/// Constant-cost reserved canvas for one unloaded native row. It deliberately does not typeset
+/// fake prose, mask a gradient, blur layers, or run an infinite animation: all four happened for
+/// every transient row during a fling and could cost more than rendering the real transcript.
+private struct TranscriptChunkPlaceholder: View {
+    let seed: Int
+    let rowCount: Int
+    let fontSize: CGFloat
+
+    static func seed(for value: String?) -> Int {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in (value ?? "transcript").utf8 {
+            hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
+        }
+        return Int(truncatingIfNeeded: hash)
+    }
+
+    private func trailingInset(row: Int, line: Int) -> CGFloat {
+        let mixed = UInt(truncatingIfNeeded: seed &+ row &* 7_919 &+ line &* 1_009)
+        return CGFloat(44 + mixed % 164)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(0..<max(1, min(rowCount, 3)), id: \.self) { row in
+                VStack(alignment: .leading, spacing: 7) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.secondary.opacity(0.16))
+                        .frame(height: max(5, fontSize * 0.48))
+                        .padding(.trailing, trailingInset(row: row, line: 0))
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.secondary.opacity(0.10))
+                        .frame(height: max(5, fontSize * 0.42))
+                        .padding(.trailing, trailingInset(row: row, line: 1) + 70)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+}
+
+/// A stable native-list slot whose readiness belongs to the recycled row, not the transcript root.
+/// The placeholder and real content are mutually exclusive branches and swap without animation.
 private struct TranscriptRenderSegmentSlot<Content: View>: View {
     let seed: Int
     let identity: TranscriptRenderSegmentIdentity
     let length: Int
-    let placeholderItems: ArraySlice<TranscriptItem>
     let fontSize: CGFloat
     let reservedHeight: CGFloat
-    let mounted: Bool
-    let reduceMotion: Bool
     let onMeasured: (CGFloat) -> Void
-    let onPriorityMount: () async -> Void
+    let onPriorityMount: () async -> Bool
     let content: Content
 
-    @State private var visible = false
+    @State private var readyIdentity: TranscriptRenderSegmentIdentity?
 
     init(
         seed: Int,
         identity: TranscriptRenderSegmentIdentity,
         length: Int,
-        placeholderItems: ArraySlice<TranscriptItem>,
         fontSize: CGFloat,
         reservedHeight: CGFloat,
-        mounted: Bool,
-        reduceMotion: Bool,
+        initiallyReady: Bool,
         onMeasured: @escaping (CGFloat) -> Void,
-        onPriorityMount: @escaping () async -> Void,
+        onPriorityMount: @escaping () async -> Bool,
         @ViewBuilder content: () -> Content
     ) {
         self.seed = seed
         self.identity = identity
         self.length = length
-        self.placeholderItems = placeholderItems
         self.fontSize = fontSize
         self.reservedHeight = reservedHeight
-        self.mounted = mounted
-        self.reduceMotion = reduceMotion
         self.onMeasured = onMeasured
         self.onPriorityMount = onPriorityMount
         self.content = content()
-        // The newest chunk is mounted before the list's first construction. Seed its local state
-        // from that fact so real text is present in frame one rather than waiting for `.task`.
-        _visible = State(initialValue: mounted)
+        _readyIdentity = State(initialValue: initiallyReady ? identity : nil)
     }
 
     var body: some View {
         Group {
-            if mounted {
+            if readyIdentity == identity {
                 content
-                    // Attached before the minimum-height frame: report the row body's natural
-                    // height, not a cold fallback reservation that happens to be taller.
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                         onMeasured(height)
                     }
-                    .opacity(visible ? 1 : 0)
-                    // The real glyphs begin softly defocused behind the placeholder, then sharpen
-                    // as that deterministic noise layer blooms away. Blur and opacity are the only
-                    // animated properties; neither can perturb native-list row geometry.
-                    .blur(radius: visible ? 0 : 5.5)
-                    .overlay(alignment: .topLeading) {
-                        TranscriptLoadingGlyphs(
-                            seed: seed,
-                            rowCount: length,
-                            items: placeholderItems,
-                            fontSize: fontSize,
-                            active: !visible)
-                            .frame(
-                                maxWidth: .infinity,
-                                minHeight: max(reservedHeight, CGFloat(length)),
-                                alignment: .topLeading)
-                            .opacity(visible ? 0 : 1)
-                            .blur(radius: visible ? 7 : 0)
-                            .allowsHitTesting(false)
-                    }
-                    .animation(
-                        reduceMotion ? nil : .easeOut(duration: 0.24), value: visible)
             } else {
-                // `length` is available synchronously even on a cold cache. `reservedHeight`
-                // already incorporates it; retaining the dependency here documents that this is
-                // a logical chunk slot, not an arbitrary loading spinner/skeleton.
-                TranscriptLoadingGlyphs(
-                    seed: seed,
-                    rowCount: length,
-                    items: placeholderItems,
-                    fontSize: fontSize,
-                    active: true)
+                TranscriptChunkPlaceholder(seed: seed, rowCount: length, fontSize: fontSize)
                     .frame(height: max(reservedHeight, CGFloat(length)))
             }
         }
-        // Key this request to content identity as well as native row lifetime. Authoritative
-        // startup replacement can reuse the same range id while mounted remains false; relying on
-        // either on-appear or the boolean would strand that replacement behind a consumed edge.
         .task(id: identity) {
-            guard !mounted else { return }
-            await onPriorityMount()
-        }
-        .task(id: mounted) {
-            guard mounted else {
-                visible = false
-                return
-            }
-            // Mounting already happens after the row exists. Begin the focus transition in this
-            // same lifecycle turn—there is no extra sleep between a needed chunk and its text.
-            visible = true
+            guard readyIdentity != identity else { return }
+            guard await onPriorityMount(), !Task.isCancelled else { return }
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { readyIdentity = identity }
         }
     }
 }

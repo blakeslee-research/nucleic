@@ -61,6 +61,31 @@ struct TranscriptRenderLengthLayout: Codable, Equatable, Sendable {
     }
 }
 
+/// Dictionary form used by the live transcript. Building it can touch thousands of persisted
+/// records, so callers construct it off-main and install the copy-on-write value in one assignment.
+struct TranscriptRenderLengthLookup: Sendable {
+    let heights: [
+        TranscriptRenderLengthContext: [TranscriptRenderSegmentIdentity: Double]
+    ]
+    let updatedAt: [TranscriptRenderLengthContext: Date]
+
+    init(layouts: [TranscriptRenderLengthLayout]) {
+        var heights: [
+            TranscriptRenderLengthContext: [TranscriptRenderSegmentIdentity: Double]
+        ] = [:]
+        var updatedAt: [TranscriptRenderLengthContext: Date] = [:]
+        for layout in layouts {
+            var records: [TranscriptRenderSegmentIdentity: Double] = [:]
+            records.reserveCapacity(layout.segments.count)
+            for record in layout.segments { records[record.segment] = record.height }
+            heights[layout.context] = records
+            updatedAt[layout.context] = layout.updatedAt
+        }
+        self.heights = heights
+        self.updatedAt = updatedAt
+    }
+}
+
 private struct TranscriptRenderLengthFile: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let layouts: [TranscriptRenderLengthLayout]
