@@ -128,12 +128,23 @@ struct SessionDetailView: View {
     /// provider has an active incident (see `showsStatusIndicator`).
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
     /// Intelligence routing: on by default; the Settings toggle restores the manual
-    /// Model + Effort menus. A routed chat keeps its recorded purpose, while this local
-    /// level mirrors the in-session slider and re-resolves the next turn on release.
+    /// Model + Effort menus. A routed chat snapshots its recorded purpose when opened —
+    /// typing later turns never reclassifies it — while this local level mirrors the
+    /// in-session slider and re-resolves the next turn on release.
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
     @State private var sliderIntelligenceLevel = IntelligenceLevel.fallback
+    @State private var sliderIntelligenceLevelPreview: IntelligenceLevel?
     @State private var sliderOrchestraSelected = false
     @State private var sliderOrchestraPreview: Bool?
+    @State private var lockedRoutedPurpose = PromptPurpose.general
+    /// Optimistic pair chosen from the labels. It keeps both words instant while the session
+    /// mutation crosses an actor or the mesh; the persisted session remains authoritative.
+    @State private var sliderManualModel: String?
+    @State private var sliderManualEffort: String?
+    /// The corresponding optimistic pair for a rail-driven route. Kept distinct so quota,
+    /// stashing, and the “automatic routing” menu state do not mistake latency for a manual pin.
+    @State private var sliderRoutedModel: String?
+    @State private var sliderRoutedEffort: String?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -301,13 +312,40 @@ struct SessionDetailView: View {
             orchestraGlowSession = id
             orchestraTurnStarted = false
             orchestraTurnElapsed = false
-            sliderIntelligenceLevel = recordedIntelligenceLevel
+            let purpose = session?.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+            lockedRoutedPurpose = purpose
+            if let raw = session?.routedLevel, let recorded = IntelligenceLevel(rawValue: raw) {
+                sliderIntelligenceLevel = recorded
+            } else {
+                sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+                    toModel: effectiveModel,
+                    effort: effectiveEffort,
+                    purpose: purpose)
+            }
+            sliderIntelligenceLevelPreview = nil
             sliderOrchestraSelected = isOrchestra
             sliderOrchestraPreview = nil
+            clearSessionManualSelection()
+            clearSessionRoutedSelection()
         }
+        // A non-nil routing purpose can arrive after a mirrored session's first paint. Adopt it
+        // once, but deliberately ignore nil when a manual pick clears routing provenance so the
+        // session's original purpose remains locked for any later rail movement.
+        .onChange(of: session?.routedPurpose, initial: true) { _, raw in
+            guard let raw, let purpose = PromptPurpose(rawValue: raw) else { return }
+            lockedRoutedPurpose = purpose
+            reconcileSessionSelections()
+        }
+        .onChange(of: session?.model) { _, _ in reconcileSessionSelections() }
+        .onChange(of: session?.effort) { _, _ in reconcileSessionSelections() }
         .onChange(of: isOrchestra) { _, selected in
             sliderOrchestraSelected = selected
-            if selected { sliderIntelligenceLevel = .max }
+            if selected {
+                clearSessionManualSelection()
+                clearSessionRoutedSelection()
+                sliderIntelligenceLevelPreview = nil
+                sliderIntelligenceLevel = .max
+            }
         }
         // Retire that glow once a turn has run start-to-finish under orchestra: arm on an orchestra
         // turn beginning, extinguish when it ends. Guarded to the open chat so a trailing status
@@ -680,8 +718,9 @@ struct SessionDetailView: View {
     }
 
     /// The Intelligence slider replaces the classic model/reasoning pair in every in-session
-    /// composer whose backend has a real routing matrix. Existing pre-routing chats begin at
-    /// the user's default level and acquire provenance on their first adjustment.
+    /// composer whose backend has a real routing matrix. Existing pre-routing chats place the
+    /// rail at the closest match for their already-fixed pair and acquire provenance only when
+    /// the user deliberately moves it.
     private var intelligenceRoutingActive: Bool {
         intelligenceSliderEnabled && backendSupportsRouting
     }
@@ -690,12 +729,17 @@ struct SessionDetailView: View {
         if isOrchestra { return .max }
         guard let raw = session?.routedLevel,
               let level = IntelligenceLevel(rawValue: raw)
-        else { return ModelCatalog.storedDefaultIntelligenceLevel }
+        else {
+            return closestSessionIntelligenceLevel(
+                toModel: effectiveModel,
+                effort: effectiveEffort,
+                purpose: lockedRoutedPurpose)
+        }
         return level
     }
 
     private var routedPurpose: PromptPurpose {
-        session?.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+        lockedRoutedPurpose
     }
 
     private var degradedRoutingProviders: Set<BackendID> {
@@ -711,11 +755,12 @@ struct SessionDetailView: View {
     }
 
     private func routedResolution(
-        for level: IntelligenceLevel
+        for level: IntelligenceLevel,
+        purpose: PromptPurpose? = nil
     ) -> IntelligenceRouter.Resolution? {
         guard let backend = session?.backend else { return nil }
         return IntelligenceRouter.route(
-            purpose: routedPurpose,
+            purpose: purpose ?? routedPurpose,
             level: level,
             connected: store.connectedProviders,
             backendLock: backend,
@@ -732,6 +777,8 @@ struct SessionDetailView: View {
         Binding(
             get: { sliderIntelligenceLevel },
             set: { next in
+                clearSessionManualSelection()
+                setOptimisticSessionRoute(for: next)
                 sliderIntelligenceLevel = next
                 Task { await applySessionIntelligenceLevel(next) }
             })
@@ -741,6 +788,8 @@ struct SessionDetailView: View {
         Binding(
             get: { sliderOrchestraSelected ? .orchestra : nil },
             set: { tier in
+                clearSessionManualSelection()
+                clearSessionRoutedSelection()
                 sliderOrchestraSelected = tier != nil
                 guard tier != nil else { return }
                 sliderIntelligenceLevel = .max
@@ -752,6 +801,7 @@ struct SessionDetailView: View {
         guard let resolution = routedResolution(for: level) else { return }
         guard resolution.isAvailable else {
             store.lastError = resolution.reason
+            clearSessionRoutedSelection()
             sliderIntelligenceLevel = recordedIntelligenceLevel
             sliderOrchestraSelected = isOrchestra
             return
@@ -759,12 +809,15 @@ struct SessionDetailView: View {
         await store.setOpenSessionModel(resolution.model)
         await store.setOpenSessionEffort(resolution.effort)
         await store.setOpenSessionRoutingNote(RoutingNote(resolution))
+        reconcileSessionSelections()
     }
 
     private func activateSessionOrchestra() async {
         guard isControlProject,
               let resolution = routedResolution(for: .max)
         else { return }
+        clearSessionManualSelection()
+        clearSessionRoutedSelection()
         // Max supplies the supervisor; the resisted overrun adds managed subagents to it.
         // Keep the session's backend lane fixed, just as every other in-session level does.
         await store.setOpenSessionModel(resolution.model)
@@ -782,43 +835,251 @@ struct SessionDetailView: View {
         let limits = store.intelligenceRoutingLimits
         let lane = session?.backend == .codexExec ? BackendID.codex : session?.backend
         if let lane, limits.providers.contains(lane) { return true }
-        return limits.contains(model: effectiveModel)
+        return limits.contains(model: sessionPreviewModel)
     }
 
-    /// Compact manual escape hatch beside the in-session slider. A manual pick clears the
-    /// routing note and pins that model; moving the bar later resumes level routing.
-    private var routedChip: some View {
-        // Precomputed: composing these inline in `.help` blows the type-checker budget.
-        let routed = "Next turn: \(ModelCatalog.displayName(effectiveModel)) · "
-            + "\(ModelCatalog.effortDisplayName(effectiveEffort)). "
-        let reason = session?.routedReason.map { "\($0). " } ?? ""
-        let helpText = routed + reason
-            + "Moving the Intelligence bar re-resolves the next turn. Pick a model here "
-            + "to pin it manually; moving the bar later resumes routing."
-        return Menu {
-            ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
-                Button {
-                    Task {
-                        await store.setOpenSessionRoutingNote(nil)
-                        await store.setOpenSessionModel(sku)
+    private var hasOptimisticSessionManualSelection: Bool {
+        sliderManualModel != nil && sliderManualEffort != nil
+    }
+
+    private var hasOptimisticSessionRoutedSelection: Bool {
+        sliderRoutedModel != nil && sliderRoutedEffort != nil
+    }
+
+    /// A missing routing note means this existing chat's concrete pair is intentionally pinned.
+    /// The optimistic state covers the short interval before that persisted change arrives.
+    private var sessionManualSelectionActive: Bool {
+        !hasOptimisticSessionRoutedSelection
+            && (hasOptimisticSessionManualSelection || session?.routedPurpose == nil)
+    }
+
+    private var sessionPreviewResolution: IntelligenceRouter.Resolution? {
+        routedResolution(for: sliderIntelligenceLevelPreview ?? sliderIntelligenceLevel)
+    }
+
+    private var sessionPreviewOrchestraActive: Bool {
+        sliderOrchestraPreview ?? sliderOrchestraSelected
+    }
+
+    private var sessionPreviewModel: String {
+        if sessionPreviewOrchestraActive {
+            return routedResolution(for: .max)?.model ?? effectiveModel
+        }
+        if sliderIntelligenceLevelPreview != nil {
+            return sessionPreviewResolution?.model ?? effectiveModel
+        }
+        if hasOptimisticSessionManualSelection, let sliderManualModel {
+            return sliderManualModel
+        }
+        if hasOptimisticSessionRoutedSelection, let sliderRoutedModel {
+            return sliderRoutedModel
+        }
+        return effectiveModel
+    }
+
+    private var sessionPreviewEffort: String {
+        if sessionPreviewOrchestraActive { return ModelCatalog.orchestraEffort }
+        if sliderIntelligenceLevelPreview != nil {
+            return sessionPreviewResolution?.effort ?? effectiveEffort
+        }
+        if hasOptimisticSessionManualSelection, let sliderManualEffort {
+            return sliderManualEffort
+        }
+        if hasOptimisticSessionRoutedSelection, let sliderRoutedEffort {
+            return sliderRoutedEffort
+        }
+        return effectiveEffort
+    }
+
+    /// The same fixed-footprint subtext as the new-chat composer, with a transparent Menu over
+    /// the resolved words so becoming interactive adds no chrome, indicator, or spacing change.
+    private var sessionRouteSelectionPreview: some View {
+        let model = sessionPreviewModel
+        let effort = sessionPreviewEffort
+        return IntelligenceRoutePreview(model: model, effort: effort, isPending: false)
+            .overlay {
+                if !sessionPreviewOrchestraActive {
+                    Menu {
+                        sessionRouteSelectionMenu(currentModel: model, currentEffort: effort)
+                    } label: {
+                        Rectangle()
+                            .fill(.clear)
+                            .contentShape(Rectangle())
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                } label: {
-                    choiceLabel(ModelCatalog.displayName(sku),
-                                badge: ModelCatalog.contextBadge(for: sku),
-                                isSelected: sku == effectiveModel, isDefault: sku == defaultModel)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Choose model and effort")
+                    .help(sessionRouteSelectionHelp(model: model, effort: effort))
                 }
             }
-        } label: {
-            Image(systemName: "slider.horizontal.3")
-                .frame(width: 16, height: 16)
+    }
+
+    @ViewBuilder
+    private func sessionRouteSelectionMenu(
+        currentModel: String,
+        currentEffort: String
+    ) -> some View {
+        Menu("Model: \(ModelCatalog.displayName(currentModel))") {
+            ForEach(ModelCatalog.models(for: session?.backend ?? .claudeCode), id: \.self) { sku in
+                Button {
+                    applySessionManualSelection(model: sku, effort: currentEffort)
+                } label: {
+                    choiceLabel(
+                        ModelCatalog.displayName(sku),
+                        badge: ModelCatalog.contextBadge(for: sku),
+                        isSelected: sku == currentModel,
+                        isDefault: sku == defaultModel)
+                }
+            }
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .controlSize(.small)
-        .fixedSize()
-        .disabled(sliderOrchestraSelected)
-        .accessibilityLabel("Override routed model")
-        .help(helpText)
+
+        Menu(
+            "\(ModelCatalog.effortNoun(for: currentModel)): "
+                + ModelCatalog.effortDisplayName(currentEffort).localizedCapitalized
+        ) {
+            ForEach(
+                ModelCatalog.efforts(for: currentModel, codexPro: store.isCodexPro),
+                id: \.self
+            ) { level in
+                Button {
+                    applySessionManualSelection(model: currentModel, effort: level)
+                } label: {
+                    choiceLabel(
+                        ModelCatalog.effortDisplayName(level),
+                        isSelected: level == currentEffort,
+                        isDefault: level == defaultEffort)
+                }
+            }
+        }
+
+        if sessionManualSelectionActive {
+            Divider()
+            Button("Use Automatic Routing", systemImage: OrchestraStyle.symbol) {
+                clearSessionManualSelection()
+                setOptimisticSessionRoute(for: sliderIntelligenceLevel)
+                Task { await applySessionIntelligenceLevel(sliderIntelligenceLevel) }
+            }
+        }
+    }
+
+    private func sessionRouteSelectionHelp(model: String, effort: String) -> String {
+        let choice = "Next turn: \(ModelCatalog.displayName(model)) · "
+            + "\(ModelCatalog.effortDisplayName(effort)). "
+        if sessionManualSelectionActive {
+            return choice
+                + "Manually selected. Click to choose a model or effort; move the Intelligence "
+                + "bar to resume routing with this chat's locked purpose."
+        }
+        let reason = session?.routedReason.map { "\($0). " } ?? ""
+        return choice + reason
+            + "This chat keeps its original purpose and does not reclassify later messages. "
+            + "Click to choose a model or effort."
+    }
+
+    private func applySessionManualSelection(model: String, effort: String) {
+        let supportedEffort = closestSessionSupportedEffort(to: effort, for: model)
+        sliderIntelligenceLevelPreview = nil
+        sliderOrchestraPreview = nil
+        sliderOrchestraSelected = false
+        clearSessionRoutedSelection()
+        sliderManualModel = model
+        sliderManualEffort = supportedEffort
+        sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+            toModel: model,
+            effort: supportedEffort,
+            purpose: routedPurpose)
+        Task {
+            await store.setOpenSessionRoutingNote(nil)
+            await store.setOpenSessionModel(model)
+            await store.setOpenSessionEffort(supportedEffort)
+        }
+    }
+
+    private func clearSessionManualSelection() {
+        sliderManualModel = nil
+        sliderManualEffort = nil
+    }
+
+    private func setOptimisticSessionRoute(for level: IntelligenceLevel) {
+        guard let resolution = routedResolution(for: level), resolution.isAvailable else {
+            clearSessionRoutedSelection()
+            return
+        }
+        sliderRoutedModel = resolution.model
+        sliderRoutedEffort = resolution.effort
+    }
+
+    private func clearSessionRoutedSelection() {
+        sliderRoutedModel = nil
+        sliderRoutedEffort = nil
+    }
+
+    private func reconcileSessionSelections() {
+        if sliderManualModel == effectiveModel,
+           sliderManualEffort == effectiveEffort,
+           session?.routedPurpose == nil
+        {
+            clearSessionManualSelection()
+        }
+        if sliderRoutedModel == effectiveModel,
+           sliderRoutedEffort == effectiveEffort,
+           session?.routedPurpose != nil
+        {
+            clearSessionRoutedSelection()
+        }
+    }
+
+    private func closestSessionSupportedEffort(to effort: String, for model: String) -> String {
+        let supported = ModelCatalog.efforts(for: model, codexPro: store.isCodexPro)
+        if supported.contains(effort) { return effort }
+        return supported.min {
+            let lhsDistance = abs(sessionEffortRank($0) - sessionEffortRank(effort))
+            let rhsDistance = abs(sessionEffortRank($1) - sessionEffortRank(effort))
+            return lhsDistance == rhsDistance
+                ? sessionEffortRank($0) < sessionEffortRank($1)
+                : lhsDistance < rhsDistance
+        } ?? ModelCatalog.clampedEffort(effort, for: model, codexPro: store.isCodexPro)
+    }
+
+    private func closestSessionIntelligenceLevel(
+        toModel model: String,
+        effort: String,
+        purpose: PromptPurpose
+    ) -> IntelligenceLevel {
+        let requestedBackend = BackendID.forModel(model)
+        var closest = sliderIntelligenceLevel
+        var closestScore: [Int]?
+
+        for level in IntelligenceLevel.allCases {
+            guard let candidate = routedResolution(for: level, purpose: purpose) else { continue }
+            let score = [
+                candidate.model == model ? 0 : 1,
+                BackendID.forModel(candidate.model) == requestedBackend ? 0 : 1,
+                abs(IntelligenceRouter.costTier(of: candidate.model)
+                    - IntelligenceRouter.costTier(of: model)),
+                abs(sessionEffortRank(candidate.effort) - sessionEffortRank(effort)),
+                abs(level.rawValue - sliderIntelligenceLevel.rawValue),
+            ]
+            if closestScore == nil || score.lexicographicallyPrecedes(closestScore!) {
+                closest = level
+                closestScore = score
+            }
+        }
+        return closest
+    }
+
+    private func sessionEffortRank(_ effort: String) -> Int {
+        switch effort {
+        case "low": return 0
+        case "medium": return 1
+        case "high", "auto": return 2
+        case "xhigh": return 3
+        case "max": return 4
+        case ModelCatalog.proEffort: return 5
+        default: return 2
+        }
     }
 
     private var autoToggle: some View {
@@ -2346,15 +2607,18 @@ struct SessionDetailView: View {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
-    /// Hold a routed send when its current lane is quota-blocked. Orchestra owns its model
-    /// choice and remains sendable, matching the new-chat composer.
+    /// Hold a fully automatic routed send when its current lane is quota-blocked. Orchestra
+    /// and a concrete manual pair own their choices, matching the new-chat composer.
     private var routedRouteAvailable: Bool {
-        !intelligenceRoutingActive || isOrchestra || !sessionQuotaBlocked
+        !intelligenceRoutingActive
+            || sessionManualSelectionActive
+            || isOrchestra
+            || !sessionQuotaBlocked
     }
 
     /// The send button's tooltip while quota-held (mirrors the send guard's message).
     private var quotaHoldNote: String {
-        "\(ModelCatalog.displayName(effectiveModel))'s provider has reached its usage "
+        "\(ModelCatalog.displayName(sessionPreviewModel))'s provider has reached its usage "
             + "limit — send again after the window resets, or move the Intelligence bar "
             + "to another level."
     }
@@ -2499,15 +2763,22 @@ struct SessionDetailView: View {
                 }
                 Spacer()
                 if intelligenceRoutingActive {
-                    IntelligenceSlider(
-                        level: sessionIntelligenceLevelBinding,
-                        orchestraTier: sessionOrchestraTierBinding,
-                        enabled: !isArchived,
-                        orchestraAvailable: isControlProject,
-                        animationsSettled: !transcriptSettling,
-                        stopsShimmerAfterRelease: true,
-                        onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
-                    routedChip
+                    VStack(alignment: .leading, spacing: 1) {
+                        IntelligenceSlider(
+                            level: sessionIntelligenceLevelBinding,
+                            orchestraTier: sessionOrchestraTierBinding,
+                            enabled: !isArchived,
+                            orchestraAvailable: isControlProject,
+                            animationsSettled: !transcriptSettling,
+                            stopsShimmerAfterRelease: true,
+                            onLevelPreviewChanged: { preview in
+                                if sliderIntelligenceLevelPreview != preview {
+                                    sliderIntelligenceLevelPreview = preview
+                                }
+                            },
+                            onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
+                        sessionRouteSelectionPreview
+                    }
                 } else {
                     modelMenu
                     effortMenu
@@ -2671,19 +2942,23 @@ struct SessionDetailView: View {
         attachments = []
     }
 
-    /// This chat's setup, captured alongside the prompt. The project and branch are recorded
-    /// for the viewer to show — they're fixed for an existing chat, so a pull can't change
-    /// them; what a pull actually restores is how hard the prompt was meant to be thought
-    /// about (the Intelligence level, or the manual model/effort behind it).
+    /// This chat's setup, captured alongside the prompt. Automatic routing records its level;
+    /// a concrete choice from the clickable labels records the pair while the rail remains at
+    /// its nearest matching detent.
     private var stashedSettings: StashedComposerSettings {
         StashedComposerSettings(
             projectID: session?.projectID.rawValue,
             projectName: session.flatMap { store.project($0.projectID) }?.name,
             branch: nvrsionActive ? nil : session?.branch,
-            intelligence: intelligenceRoutingActive && !isOrchestra ? sliderIntelligenceLevel : nil,
+            intelligence: intelligenceRoutingActive
+                && !sessionManualSelectionActive
+                && !isOrchestra ? sliderIntelligenceLevel : nil,
             orchestra: isOrchestra ? true : nil,
-            model: intelligenceRoutingActive ? nil : effectiveModel,
-            effort: intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort,
+            model: sessionManualSelectionActive
+                ? sessionPreviewModel : (intelligenceRoutingActive ? nil : effectiveModel),
+            effort: sessionManualSelectionActive
+                ? sessionPreviewEffort
+                : (intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort),
             auto: autoOn,
             ship: session?.autoShip)
     }
@@ -2697,17 +2972,25 @@ struct SessionDetailView: View {
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
         guard let settings = prompt.settings, !isArchived else { return }
         if settings.orchestra == true, isControlProject {
+            clearSessionManualSelection()
+            clearSessionRoutedSelection()
             sliderOrchestraSelected = true
             sliderIntelligenceLevel = .max
             Task { await activateSessionOrchestra() }
         } else if let level = settings.intelligence, intelligenceRoutingActive {
+            clearSessionManualSelection()
+            setOptimisticSessionRoute(for: level)
             sliderOrchestraSelected = false
             sliderIntelligenceLevel = level
             Task { await applySessionIntelligenceLevel(level) }
         } else {
-            // A manual pick travels as a concrete model/effort; apply it the way the menus do.
-            if let model = settings.model { Task { await store.setOpenSessionModel(model) } }
-            if let effort = settings.effort { Task { await store.setOpenSessionEffort(effort) } }
+            // A manual pair travels together so its labels and nearest detent update atomically.
+            if let model = settings.model, let effort = settings.effort {
+                applySessionManualSelection(model: model, effort: effort)
+            } else {
+                if let model = settings.model { Task { await store.setOpenSessionModel(model) } }
+                if let effort = settings.effort { Task { await store.setOpenSessionEffort(effort) } }
+            }
         }
     }
 
