@@ -112,6 +112,9 @@ struct IntelligenceSlider: View {
     /// The in-session host's compatibility path: its `ChatInputField` publishes draft changes
     /// from the active window rather than passing the draft through its currently locked view.
     var stopsShimmerAfterRelease: Bool = false
+    /// During a drag, reports the detent under the pointer before the binding commits on release.
+    /// `nil` means the gesture ended and the committed binding is authoritative again.
+    var onLevelPreviewChanged: ((IntelligenceLevel?) -> Void)? = nil
     /// During a gesture, reports the provisional Orchestra state used by the mounting composer.
     /// `nil` means the gesture ended and the committed binding is authoritative again.
     var onOrchestraPreviewChanged: ((Bool?) -> Void)? = nil
@@ -226,7 +229,10 @@ struct IntelligenceSlider: View {
                 "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
                     + "then pull across the short gap to the Orchestra constellation.")
             .onAppear { DispatchQueue.main.async { settled = true } }
-            .onDisappear { onOrchestraPreviewChanged?(nil) }
+            .onDisappear {
+                onLevelPreviewChanged?(nil)
+                onOrchestraPreviewChanged?(nil)
+            }
             .onReceive(NotificationCenter.default.publisher(for: .composerTextDidChange)) {
                 notification in
                 guard stopsShimmerAfterRelease,
@@ -488,18 +494,22 @@ struct IntelligenceSlider: View {
                 dragFraction = selection.fraction
                 updateOrchestraRumble(for: selection)
 
+                let nextLevel: IntelligenceLevel
                 let nextName: String
                 let nextOrchestra: Bool
                 if selection.lane == .orchestra {
+                    nextLevel = .max
                     nextOrchestra = selection.fraction >= orchestraActivationProgress
                     nextName = nextOrchestra
                         ? IntelligenceOrchestraTier.orchestra.displayName
                         : IntelligenceLevel.max.displayName
                 } else {
+                    nextLevel = IntelligenceSliderMath.nearestLevel(
+                        fraction: selection.fraction)
                     nextOrchestra = false
-                    nextName = IntelligenceSliderMath.nearestLevel(
-                        fraction: selection.fraction).displayName
+                    nextName = nextLevel.displayName
                 }
+                onLevelPreviewChanged?(nextLevel)
                 if nextOrchestra != previousOrchestra {
                     onOrchestraPreviewChanged?(nextOrchestra)
                 }
@@ -540,6 +550,7 @@ struct IntelligenceSlider: View {
                 dragHasMoved = false
                 dragStartedFromOrchestra = false
                 orchestraRumbleAnchor = nil
+                onLevelPreviewChanged?(nil)
                 onOrchestraPreviewChanged?(nil)
                 energyRestartGeneration += 1
             }
@@ -705,6 +716,7 @@ struct IntelligenceRoutePreview: View {
             }
         }
         .font(.caption2.weight(.medium))
+        .padding(.trailing, 16)
         .frame(width: IntelligenceSlider.preferredWidth, height: 12, alignment: .trailing)
         .animation(.easeInOut(duration: 0.18), value: isPending)
     }

@@ -73,8 +73,11 @@ struct NewChatComposer: View {
     /// The Intelligence slider's level for the chat about to start (seeded from the Settings
     /// default; per-composer state like `modelOverride`).
     @State private var intelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
+    /// The detent currently under the pointer. Routing text follows this before the level binding
+    /// commits on release, matching the slider's immediate visual and haptic feedback.
+    @State private var intelligenceLevelPreview: IntelligenceLevel?
     /// Live Orchestra preview from the slider while its binding is intentionally uncommitted.
-    /// The composer glow follows this just like the slider label does.
+    /// The composer glow and routed subtext follow it before release.
     @State private var orchestraPreviewActive: Bool?
     /// Classifies the draft's purpose as the user types (debounced), so routing is already
     /// resolved by send time. Created on appear — it captures the store's provider.
@@ -109,6 +112,7 @@ struct NewChatComposer: View {
                 await purposeService.draftChanged(draft)
             }
             .onChange(of: orchestraSelected) { _, selected in
+                intelligenceLevelPreview = nil
                 orchestraPreviewActive = nil
                 if selected { intelligenceLevel = .max }
             }
@@ -367,6 +371,11 @@ struct NewChatComposer: View {
                                 orchestraAvailable: isControlProject,
                                 animationsSettled: layoutAnimationsEnabled,
                                 composerText: draft,
+                                onLevelPreviewChanged: { preview in
+                                    if intelligenceLevelPreview != preview {
+                                        intelligenceLevelPreview = preview
+                                    }
+                                },
                                 onOrchestraPreviewChanged: { orchestraPreviewActive = $0 })
                             resolvedChip
                         }
@@ -659,9 +668,21 @@ struct NewChatComposer: View {
     /// What the router would run right now. The pre-verdict `general` route remains an internal
     /// safe fallback; the visible preview waits for a prompt-specific classification.
     private var routedResolution: IntelligenceRouter.Resolution {
+        routeResolution(for: intelligenceLevel)
+    }
+
+    /// The routed values beneath the rail follow its provisional detent during a drag, while
+    /// send/availability continue to use the committed selection until release.
+    private var routedPreviewResolution: IntelligenceRouter.Resolution {
+        routeResolution(for: intelligenceLevelPreview ?? intelligenceLevel)
+    }
+
+    private func routeResolution(
+        for level: IntelligenceLevel
+    ) -> IntelligenceRouter.Resolution {
         IntelligenceRouter.route(
             purpose: purposeService?.verdict?.purpose ?? .general,
-            level: intelligenceLevel,
+            level: level,
             connected: store.connectedProviders,
             pinned: pinnedProvider,
             degraded: degradedProviders,
@@ -677,17 +698,19 @@ struct NewChatComposer: View {
     /// No draft means there is no prompt-specific decision to announce. Orchestra is already a
     /// concrete parent-model/mode choice; ordinary routing appears only after classification.
     private var routedPreviewModel: String? {
-        if orchestraSelected { return effectiveModel }
+        if composerOrchestraActive {
+            return store.defaultSupervisorModel ?? ModelCatalog.fallbackSupervisorModel
+        }
         guard purposeService?.previewState == .resolved,
               purposeService?.verdict != nil
         else { return nil }
-        return routedResolution.model
+        return routedPreviewResolution.model
     }
 
     private var routedPreviewEffort: String? {
-        if orchestraSelected { return ModelCatalog.orchestraEffort }
+        if composerOrchestraActive { return ModelCatalog.orchestraEffort }
         guard routedPreviewModel != nil else { return nil }
-        return routedResolution.effort
+        return routedPreviewResolution.effort
     }
 
     /// A compact manual escape hatch beside the slider. The routed model used to be the
