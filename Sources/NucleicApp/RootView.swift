@@ -24,20 +24,17 @@ struct RootView: View {
     /// so the event-driven `syncPictureInPictureMonitor` calls can reuse it without re-resolving.
     @State private var pictureInPictureVMCandidates: [Session] = []
     /// Which of the three things the sidebar's top region shows — recent chats (default),
-    /// the Apple Intelligence queue, or the file-lock queue. Driven by `SidebarModeSwitcher`.
+    /// system health, or the Control activity panel. Driven by `SidebarModeSwitcher`.
     @State private var sidebarMode: SidebarMode = .recents
     /// The sidebar omnisearch text. When non-empty it filters, in place, the per-project
-    /// session rows, the Recents rows, and the active Queue/Control pane's entries (all by
+    /// session rows, the Recents rows, and the active Systems/Control pane's entries (all by
     /// their associated session), and surfaces a "To-dos" results group. Empty = no filtering.
     @State private var searchText = ""
     /// Measured height of one recent-session row, sampled from a hidden row (see
-    /// `cardHeightSampler`). The swappable top region (recents / queue panels) is capped at
+    /// `cardHeightSampler`). The swappable top region (recents / overview panels) is capped at
     /// eight of these so it never crowds out the project tree below. Seeded with a sensible
     /// default for the brief moment before the sample lands (or when there are no recents).
     @State private var sessionCardHeight: CGFloat = 44
-    /// Polls the on-device Apple Foundation Model queue so the mode switcher can show, at a
-    /// glance, whether the model is busy and how much soft-AI work is waiting behind it.
-    @State private var afmActivity = AFMActivityMonitor.shared
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
@@ -270,9 +267,6 @@ struct RootView: View {
         // Pin the unified toolbar's background so it never falls through to the clear
         // host window. Full Glass keeps the system toolbar material; with Full Glass off,
         // explicitly paint the opaque app surface to match the detail pane below it.
-        // Keep the on-device-model activity light live the whole time the window is up,
-        // so the toolbar reflects soft-AI work running in any session, not just the open one.
-        .task { await afmActivity.run() }
         // Keep the "Automatically open VM monitors" watcher live for the whole window: it docks the
         // VM Monitor in the right column while the open chat has a VM up and retracts it when the open
         // chat has none. Event-driven (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md): VM
@@ -412,13 +406,13 @@ struct RootView: View {
     /// The mode-dependent leading region of `sidebarList` — the "Recents area" the switcher
     /// drives. Only this swaps between modes; the project tree below is unaffected. Each
     /// branch is a top-level List row (not nested in a `Section`) to keep the flush-edge
-    /// layout, and the two queue panels render `embedded` so they scroll with the list.
+    /// layout, and the two overview panels render embedded so they scroll with the list.
     @ViewBuilder
     private var topModeSection: some View {
         let query = SearchQuery(searchText)
         switch sidebarMode {
         case .recents:
-            // Lead with a status header, the way the AI and Control panels open with
+            // Lead with a status header, the way the Systems and Control panels open with
             // their own one-line summary (running/idle, lock counts) and a divider. Here
             // it's a glanceable rollup of the recent chats — how many there are, how many
             // are working, how many are waiting on you — so the space above the list
@@ -449,8 +443,8 @@ struct RootView: View {
                 recentsRow(summary)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
-        case .intelligence:
-            SidebarIntelligencePanel(bodyHeight: sectionMaxHeight, query: searchText)
+        case .systems:
+            SidebarSystemsPanel(bodyHeight: sectionMaxHeight, query: searchText)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -479,7 +473,7 @@ struct RootView: View {
             // horizontal row inset of its own, so (sitting inside the same list, inheriting the
             // list's `safeAreaPadding`) it spans the full row width — exactly as wide as the
             // pane divider lines below and the mode switcher. Typing here filters the session
-            // rows, the active Recents/Queue/Control pane, and surfaces matching to-dos.
+            // rows, the active Recents/Systems/Control pane, and surfaces matching to-dos.
             SearchField(text: $searchText, placeholder: "Search chats & to-dos")
                 .padding(.top, 8).padding(.bottom, 8)
                 .listRowInsets(EdgeInsets())
@@ -491,9 +485,6 @@ struct RootView: View {
             // divider lines below.
             SidebarModeSwitcher(
                 mode: sidebarMode,
-                afmActive: afmActivity.hasActivity,
-                afmWaiting: afmActivity.waiting,
-                afmFrozen: afmActivity.frozen,
                 deadlocked: !store.deadlockedSessions.isEmpty
             ) { selectMode($0) }
                 .padding(.top, 2).padding(.bottom, 8)
@@ -665,7 +656,7 @@ struct RootView: View {
     }
 
     /// Maximum height for the swappable top region — eight recent-session cards' worth.
-    /// Recents already cap at eight, so this mainly bounds the queue panels.
+    /// Recents already cap at eight, so this mainly bounds the overview panels.
     private var sectionMaxHeight: CGFloat { sessionCardHeight * 8 }
 
     /// Window title: the app name on the dashboard, the project name once a chat is

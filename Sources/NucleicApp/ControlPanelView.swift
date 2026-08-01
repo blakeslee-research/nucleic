@@ -633,7 +633,7 @@ private struct ResourceMeter: View {
 /// so a frozen guest never reads as a live one behind stale meters. "Observe" opens the session and
 /// hangs its live screen monitor off the chat; it's hidden when the VM couldn't be mapped back to a
 /// live session (nothing to open).
-private struct MacVMRow: View {
+struct MacVMRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let vm: ControlVMEntry

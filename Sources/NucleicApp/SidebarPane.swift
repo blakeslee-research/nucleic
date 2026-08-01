@@ -1,7 +1,7 @@
 import SwiftUI
 
-// Shared design pattern for the three swappable sidebar panes — Recents, Intelligence (AI),
-// and Control — so they read and render identically. Each pane opens with a
+// Shared design pattern for the three swappable sidebar panes — Recents, Systems, and Control —
+// so they read and render identically. Each pane opens with a
 // one-line summary header (an accent glyph, a terse status line, and an optional trailing
 // control) over a divider, then a body of cards.
 //
@@ -10,7 +10,7 @@ import SwiftUI
 // (`recentSummaries(limit:)`); it never scrolls on its own, since every session is also listed
 // in the project tree just below. It therefore uses only `SidebarPaneHeader`.
 //
-// The queue panes are each a single List row built from `SidebarPane`: a header over a body
+// The overview panes are each a single List row built from `SidebarPane`: a header over a body
 // that shrinks to fit its content and scrolls within an eight-card cap when there's more (their
 // contents aren't shown anywhere else). The cap is eight session-card heights, matching Recents.
 
@@ -60,7 +60,7 @@ extension SidebarPaneHeader where Trailing == EmptyView {
     }
 }
 
-/// A queue pane (Intelligence, Control): the shared header over a body that **shrinks to fit**
+/// An overview pane (Systems, Control): the shared header over a body that **shrinks to fit**
 /// its content and scrolls within `maxBodyHeight` (eight session-card heights, matching Recents)
 /// once the content is taller. Idle/few-card panes stay compact; busy ones cap and scroll, with
 /// a bottom fade.
@@ -107,7 +107,7 @@ struct SidebarPane<Trailing: View, Content: View>: View {
     }
 }
 
-/// An idle/loading placeholder for the queue panes — sized to its content (so the pane shrinks
+/// An idle/loading placeholder for the overview panes — sized to its content (so the pane shrinks
 /// to fit it), centered horizontally with a little breathing room.
 struct SidebarPanePlaceholder<Content: View>: View {
     @ViewBuilder var content: () -> Content
@@ -119,7 +119,7 @@ struct SidebarPanePlaceholder<Content: View>: View {
     }
 }
 
-/// Bottom fade for the queue panes' scrollable body: opaque over the list, fading to clear
+/// Bottom fade for the overview panes' scrollable body: opaque over the list, fading to clear
 /// across the last `fade` points so a row that doesn't fully fit trails off instead of shearing
 /// at the frame edge. `clipped` is false to stay fully opaque when nothing can scroll.
 struct BottomFadeMask: View {
