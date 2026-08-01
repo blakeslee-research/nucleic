@@ -322,7 +322,7 @@ struct SessionControllerTests {
         await controller.setModel("gpt-5.6-sol")
         await controller.setRoutingNote(RoutingNote(
             purpose: .debugging, level: .deep,
-            reason: "Debugging · Deep — strongest diagnosis route. Classified by custom: stack trace"))
+            reason: "Debugging · Deep — strongest diagnosis route. Classified by: purpose-debugging score 0.9"))
         await controller.start(prompt: AgentInput(text: "Why does this crash?"))
         await controller.join()
 
@@ -336,7 +336,7 @@ struct SessionControllerTests {
             level: IntelligenceLevel.deep.rawValue,
             model: "gpt-5.6-sol",
             effort: "high",
-            reason: "Debugging · Deep — strongest diagnosis route. Classified by custom: stack trace"))
+            reason: "Debugging · Deep — strongest diagnosis route. Classified by: purpose-debugging score 0.9"))
 
         // Later session changes cannot alter the already-persisted event's explanation.
         await controller.setModel("claude-haiku-4-5")

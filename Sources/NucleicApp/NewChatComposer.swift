@@ -919,7 +919,7 @@ struct NewChatComposer: View {
             limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
             fallback: (defaultModel, defaultEffort))
-        let classification = "Classified by \(verdict.source.rawValue): \(verdict.reason)"
+        let classification = verdict.routingClassificationDescription
         let routing = RoutingNote(
             purpose: resolution.purpose,
             level: resolution.level,
@@ -1269,6 +1269,13 @@ struct NewChatComposer: View {
         // Close the floating panel once started. In reveal mode startChat opens the new chat so
         // it's revealed underneath; in background mode it stays on the current view.
         if floating { dismiss() }
+    }
+}
+
+extension PurposeVerdict {
+    var routingClassificationDescription: String {
+        let source = self.source == .custom ? "" : " \(self.source.rawValue)"
+        return "Classified by\(source): \(reason)"
     }
 }
 
