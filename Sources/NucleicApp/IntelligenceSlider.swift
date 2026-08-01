@@ -6,6 +6,16 @@ private func intelligenceShimmerPeriod(fraction: Double) -> Double {
     3.0 - 2.1 * fraction
 }
 
+extension Notification.Name {
+    /// Emitted by `ChatInputField` for the in-session slider, whose large host view keeps its
+    /// existing construction API. The source object is the field's window.
+    static let composerTextDidChange = Notification.Name("nucleic.composerTextDidChange")
+}
+
+enum ComposerTextChangeNotification {
+    static let textKey = "text"
+}
+
 /// The subagent constellation just beyond Max. It selects the existing Orchestra backend mode
 /// while keeping the single-agent capability level at Max.
 enum IntelligenceOrchestraTier: Int, CaseIterable, Identifiable {
@@ -72,8 +82,8 @@ private struct IntelligenceOrchestraArc: Shape {
 /// Its fill briefly "energizes"
 /// while its level changes — the fill behind the nub carries a traveling shimmer that speeds
 /// up, and a glow that brightens, with each stop, cresting into the signature orchestra gold
-/// at Max. New-chat composers keep that motion alive; the quieter in-session composer returns
-/// to the level's base fill after three complete sweeps.
+/// at Max. The motion runs continuously while the composer is empty, pauses while the user is
+/// actively editing text, and resumes after three quiet seconds.
 /// Replaces the Model + Effort menus when Intelligence routing is on.
 ///
 /// Design lineage (deliberate, so it feels native to the app):
@@ -96,8 +106,11 @@ struct IntelligenceSlider: View {
     /// Off until the mounting composer has settled its first layout
     /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
     var animationsSettled: Bool = true
-    /// The quieter in-session composer freezes the shimmer after three post-release sweeps.
-    /// New-chat composers leave this off so an awakened shimmer keeps traveling.
+    /// Draft text from the mounting composer. Its changes pause the shimmer while the user is
+    /// typing; an empty draft or three seconds without another edit lets it run continuously.
+    var composerText: String = ""
+    /// The in-session host's compatibility path: its `ChatInputField` publishes draft changes
+    /// from the active window rather than passing the draft through its currently locked view.
     var stopsShimmerAfterRelease: Bool = false
     /// During a gesture, reports the same provisional Orchestra state used by the label.
     /// `nil` means the gesture ended and the committed binding is authoritative again.
@@ -116,11 +129,11 @@ struct IntelligenceSlider: View {
     /// The nub is an interaction affordance rather than persistent decoration. The fill,
     /// detents, and label retain the level while it is hidden.
     @State private var hoveringTrack = false
-    /// A swipe wakes the shimmer. The mounting composer decides whether it keeps traveling
-    /// or freezes after three clean post-release sweeps.
-    @State private var energyAnimating = false
-    @State private var energyStopGeneration = 0
-    @State private var energyStopFraction = IntelligenceLevel.fallback.fraction
+    /// Empty composers shimmer continuously. Non-empty text edits pause this until the
+    /// composer's three-second inactivity debounce completes.
+    @State private var energyAnimating = true
+    @State private var energyRestartGeneration = 0
+    @State private var observedComposerText = ""
     /// The stretch rumble is spaced by actual elastic progress, not pointer-update cadence,
     /// so holding still is silent and fast hardware cannot turn it into a buzz.
     @State private var orchestraRumbleAnchor: Double?
@@ -168,6 +181,9 @@ struct IntelligenceSlider: View {
 
     private var displayedName: String {
         displayedOrchestraTier?.displayName ?? displayedLevel.displayName
+    }
+    private var effectiveComposerText: String {
+        stopsShimmerAfterRelease ? observedComposerText : composerText
     }
     private var isInteractive: Bool { enabled }
     private var isBright: Bool { enabled || orchestraTier != nil }
@@ -222,16 +238,29 @@ struct IntelligenceSlider: View {
                 + "then pull across the short gap to the Orchestra constellation.")
         .onAppear { DispatchQueue.main.async { settled = true } }
         .onDisappear { onOrchestraPreviewChanged?(nil) }
-        .task(id: energyStopGeneration) {
+        .onReceive(NotificationCenter.default.publisher(for: .composerTextDidChange)) {
+            notification in
             guard stopsShimmerAfterRelease,
-                  energyStopGeneration > 0,
-                  dragLane == nil,
-                  energyAnimating
+                  let sourceWindow = notification.object as? NSWindow,
+                  sourceWindow === NSApp.keyWindow,
+                  let text = notification.userInfo?[ComposerTextChangeNotification.textKey]
+                    as? String
             else { return }
-            let duration = intelligenceShimmerPeriod(fraction: energyStopFraction) * 3
-            try? await Task.sleep(for: .seconds(duration))
-            guard !Task.isCancelled, dragLane == nil else { return }
+            observedComposerText = text
+        }
+        .task(id: effectiveComposerText) {
+            guard !effectiveComposerText.isEmpty else {
+                energyAnimating = true
+                return
+            }
             energyAnimating = false
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            energyAnimating = true
         }
     }
 
@@ -305,7 +334,7 @@ struct IntelligenceSlider: View {
                 IntelligenceEnergyFill(
                     fraction: standardFraction, accent: palette.accent,
                     animating: animating && !reduceMotion,
-                    restartToken: energyStopGeneration)
+                    restartToken: energyRestartGeneration)
                     .frame(width: fillWidth, height: trackHeight)
                     .clipShape(Capsule())
                     .position(x: railLeading + fillWidth / 2, y: trackY)
@@ -455,8 +484,7 @@ struct IntelligenceSlider: View {
                 if !dragHasMoved {
                     dragHasMoved = true
                     dragStartedFromOrchestra = orchestraTier != nil
-                    energyStopGeneration += 1
-                    energyAnimating = true
+                    energyRestartGeneration += 1
                 }
                 let previousName = displayedName
                 let previousOrchestra = displayedOrchestraTier != nil
@@ -489,9 +517,6 @@ struct IntelligenceSlider: View {
             }
             .onEnded { value in
                 let clicked = !dragHasMoved
-                if clicked {
-                    energyAnimating = true
-                }
                 let selection = dragSelection(
                     at: value.location,
                     width: width,
@@ -513,14 +538,12 @@ struct IntelligenceSlider: View {
                 {
                     let tier = IntelligenceOrchestraTier.orchestra
                     orchestraTier = tier
-                    energyStopFraction = tier.level.fraction
                 } else {
                     let landed = selection.lane == .orchestra
                         ? IntelligenceLevel.max
                         : IntelligenceSliderMath.nearestLevel(fraction: selection.fraction)
                     orchestraTier = nil
                     level = landed
-                    energyStopFraction = landed.fraction
                 }
                 dragFraction = nil
                 dragLane = nil
@@ -528,7 +551,7 @@ struct IntelligenceSlider: View {
                 dragStartedFromOrchestra = false
                 orchestraRumbleAnchor = nil
                 onOrchestraPreviewChanged?(nil)
-                energyStopGeneration += 1
+                energyRestartGeneration += 1
             }
     }
 
@@ -666,8 +689,8 @@ struct IntelligenceSlider: View {
 /// The animated fill: a base accent→gold gradient whose gold share grows with the level,
 /// plus a traveling specular band whose period shortens from a lazy 3 s at Quick to a brisk
 /// 0.9 s at Max (StreakBadge's accelerate-with-intensity ramp). `animating == false`
-/// (settled, Reduce Motion, initial layout, or disabled) removes the band and leaves the
-/// level’s base color undisturbed.
+/// (active typing, Reduce Motion, initial layout, or disabled) removes the band and leaves
+/// the level’s base color undisturbed.
 private struct IntelligenceEnergyFill: View {
     var fraction: Double
     var accent: Color

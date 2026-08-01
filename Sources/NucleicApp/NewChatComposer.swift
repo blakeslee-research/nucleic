@@ -361,6 +361,7 @@ struct NewChatComposer: View {
                         enabled: routedRouteAvailable,
                         orchestraAvailable: isControlProject,
                         animationsSettled: layoutAnimationsEnabled,
+                        composerText: draft,
                         onOrchestraPreviewChanged: { orchestraPreviewActive = $0 })
                     resolvedChip
                 } else {

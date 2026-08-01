@@ -153,7 +153,10 @@ struct ChatInputField: NSViewRepresentable {
         context.coordinator.parent = self
         guard let textView = scroll.documentView as? ComposerTextView else { return }
         let textChanged = textView.string != text
-        if textChanged { textView.string = text }
+        if textChanged {
+            textView.string = text
+            context.coordinator.publishComposerTextChange()
+        }
         apply(to: textView, coordinator: context.coordinator)
         // The composer re-renders with every parent update — every streamed transcript
         // event — so the height pass (a full `ensureLayout`) runs only when this update
@@ -201,7 +204,19 @@ struct ChatInputField: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             parent.text = textView.string
+            publishComposerTextChange()
             recomputeHeight()
+        }
+
+        /// Let the in-session Intelligence slider follow this AppKit-backed field without
+        /// coupling the representable to its SwiftUI host. Direct-bound new-chat sliders do
+        /// not consume this compatibility notification.
+        func publishComposerTextChange() {
+            guard let textView, let window = textView.window else { return }
+            NotificationCenter.default.post(
+                name: .composerTextDidChange,
+                object: window,
+                userInfo: [ComposerTextChangeNotification.textKey: textView.string])
         }
 
         /// Make the text view first responder once it has a window — the auto-focus path for a
