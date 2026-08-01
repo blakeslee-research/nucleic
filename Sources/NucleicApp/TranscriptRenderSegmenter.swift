@@ -51,6 +51,10 @@ struct TranscriptRenderSegmenter {
     /// Markdown/tool row make a main-actor slice feel lumpy. It is also the tail-first hydration
     /// and native-list reuse unit for long histories.
     static let rowsPerSegment = 6
+    /// Only enough history to cover the initial viewport is mounted automatically. Keeping this
+    /// small makes the first visible tail cheap; older native-list slots mount on demand as the
+    /// user scrolls toward them.
+    static let initialHydrationSegmentCount = 3
 
     private(set) var rowCount = 0
     private(set) var segments: [TranscriptRenderSegment] = []
@@ -59,10 +63,13 @@ struct TranscriptRenderSegmenter {
         rowCount > virtualizationThreshold
     }
 
-    /// The cold-open hydration order. The range table remains chronological (so scrolling and
-    /// stable ids stay conventional), but expensive row bodies mount from the live tail upward.
-    static func newestFirst(_ segments: [TranscriptRenderSegment]) -> [TranscriptRenderSegment] {
-        Array(segments.reversed())
+    /// The bounded tail used for automatic cold-open hydration. The complete range table remains
+    /// installed from the start, but mounting every old row body in the background would recreate
+    /// the same long main-actor workload that virtualization is intended to avoid.
+    static func initialHydration(
+        _ segments: [TranscriptRenderSegment]
+    ) -> [TranscriptRenderSegment] {
+        Array(segments.suffix(initialHydrationSegmentCount).reversed())
     }
 
     mutating func update(rowCount requestedCount: Int) -> [TranscriptRenderSegment] {

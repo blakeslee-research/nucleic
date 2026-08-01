@@ -65,9 +65,23 @@ struct TranscriptRenderSegmenterTests {
     @Test func hydrationStartsAtTheNewestChunkAndWalksUpward() {
         var segmenter = TranscriptRenderSegmenter()
         let chronological = segmenter.update(rowCount: 14)
-        let hydration = TranscriptRenderSegmenter.newestFirst(chronological)
+        let hydration = TranscriptRenderSegmenter.initialHydration(chronological)
 
         #expect(hydration.map(\.range) == [12..<14, 6..<12, 0..<6])
+    }
+
+    @Test func automaticHydrationIsBoundedToTheVisibleTail() {
+        var segmenter = TranscriptRenderSegmenter()
+        let chronological = segmenter.update(
+            rowCount: TranscriptRenderSegmenter.rowsPerSegment * 5 + 2)
+        let hydration = TranscriptRenderSegmenter.initialHydration(chronological)
+
+        #expect(TranscriptRenderSegmenter.initialHydrationSegmentCount == 3)
+        #expect(hydration.map(\.range) == [
+            30..<32,
+            24..<30,
+            18..<24,
+        ])
     }
 
     @Test func segmentsAreContiguousAndBounded() {

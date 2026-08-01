@@ -40,19 +40,21 @@
   snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
   hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
   withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
-  before it reaches the main actor. Long-history row bodies now hydrate newest-to-oldest with an
-  18 ms suspension between six-row mounts. Every segment has a cheap row-count `length` and an
-  immediate transparent slot; a derived, per-session binary sidecar retains measured vertical
-  lengths by content width/filter/revert epoch, so reopens install the full-height canvas before
-  text mounts. Cold misses use row-count estimates, measure while transparent, then locally fade
-  upward without animating the `List` layout or bottom anchor; hydration pauses during scroll
-  gestures and prioritizes any reserved slot the user reaches. Contracts:
+  before it reaches the main actor. Long histories build their newest six-row body into the first
+  visible frame, then hydrate only the next two tail segments newest-to-oldest with an 18 ms
+  suspension between mounts; older rows remain cheap until the native list reaches them. Every
+  segment has a cheap row-count `length` and an immediate transparent slot. A derived, per-session
+  binary sidecar retains measured vertical lengths by content width/filter/revert epoch, but loads
+  opportunistically and never gates first text. Cold misses use row-count estimates and measure
+  transparent mounted content once; chunks fade in with opacity alone in bottom-to-top order, with
+  no animated offset or post-mount minimum-height correction to move visible text. Hydration pauses
+  during scroll gestures and prioritizes any reserved slot the user reaches. Contracts:
   `TranscriptRenderSegmenterTests`, `TranscriptRenderLengthCacheTests`,
   `TranscriptScrollFollowPolicyTests`,
   `AppStoreTests.transcriptBecomesReadyBeforeNashHistoryFinishesLoading`.
 - **Transcript Markdown cold-open cache — done.** Assistant prose is prewarmed off-main. Short
   eager histories warm completely before first layout; long virtualized histories parse only the
-  newest 18 documents from memory before reveal, then load/refresh the full disk snapshot in the
+  newest six documents from memory before reveal, then load/refresh the full disk snapshot in the
   background from newest to oldest. A per-session, schema-versioned binary sidecar under
   Application Support stores renderer-neutral inline runs (text, presentation intent, link), keyed
   by the message SHA-256; it never archives SwiftUI views, fonts, widths, or row geometry. Files are

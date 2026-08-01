@@ -99,11 +99,10 @@ struct SessionDetailView: View {
     /// caches. First layout is gated on this edge as well as AppStore's history-ready edge. Long
     /// histories need only their visible tail here; their full persisted snapshot follows off-main.
     @State private var markdownReadySessionID: SessionID?
-    /// Small derived sidecar loaded before the long-history `List` is created. It contains the
-    /// last measured vertical length of each six-row segment, letting the list install its full
-    /// reserved canvas immediately while the expensive row bodies hydrate independently.
+    /// Small derived sidecar containing the last measured vertical length of each six-row
+    /// segment. It is loaded opportunistically: a cache hit can refine the reserved canvas before
+    /// the long-history `List` appears, but cache I/O is never a prerequisite for first text.
     @State private var transcriptLengthLayouts: [TranscriptRenderLengthLayout] = []
-    @State private var transcriptLengthsReadySessionID: SessionID?
     /// Long histories begin as cheap, height-reserving slots. Segment ids enter this set one at a
     /// time from the tail upward, with a real suspension between insertions so AppKit/SwiftUI never
     /// receives the entire transcript's row-construction work in one main-actor slice.
@@ -267,9 +266,15 @@ struct SessionDetailView: View {
         // live transitions. `summaryStatusSession` records which chat the expand state belongs
         // to, making the live-vs-open decision independent of onChange firing order.
         .onChange(of: store.openSessionID) { _, id in
+            transcriptSettling = true
+            transcriptRevealed = false
+            transcriptContentHeight = 0
+            isScrolledToBottom = true
+            transcriptScrollPhase = .idle
+            transcriptBottomRegion = .atBottom
+            jumpingToTranscriptBottom = false
             markdownReadySessionID = nil
             transcriptLengthLayouts = []
-            transcriptLengthsReadySessionID = nil
             mountedTranscriptSegmentIDs = []
             summaryStatusSession = id
             summaryExpanded = summaryShouldRestExpanded
@@ -345,6 +350,12 @@ struct SessionDetailView: View {
                     _ = await MarkdownText.prewarm(
                         tail, sessionID: sessionID, diskAccess: .memoryOnly)
                     guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+                    // Build the first visible frame with its newest chunk already real. The
+                    // remaining visible-tail chunks are mounted on separate frame opportunities
+                    // after the list appears.
+                    if let tailSegment = projection.segments.last {
+                        mountTranscriptSegment(tailSegment.id)
+                    }
                     markdownReadySessionID = sessionID
                     // The complete snapshot is a separate, reveal-keyed task below. Returning is
                     // important: even collecting all body strings is an O(history) main-actor walk
@@ -1279,7 +1290,6 @@ struct SessionDetailView: View {
         guard let sessionID = store.openSessionID else { return false }
         return store.openTranscriptReadySessionID == sessionID
             && markdownReadySessionID == sessionID
-            && transcriptLengthsReadySessionID == sessionID
     }
 
     private struct MarkdownPrewarmToken: Hashable {
@@ -1308,11 +1318,10 @@ struct SessionDetailView: View {
         let userScrolling: Bool
     }
 
-    /// Three typical render batches covers several screens of mixed prose and tool rows. Markdown
-    /// warming itself walks newest-to-oldest, so the complete follow-up stays ahead of a user who
-    /// immediately scrolls upward after first paint.
+    /// Only the newest render batch blocks first text. The reveal-keyed background pass warms the
+    /// rest after the live tail is visible, matching the six-row visual hydration cadence.
     private static let initialMarkdownPrewarmDocumentLimit =
-        TranscriptRenderSegmenter.rowsPerSegment * 3
+        TranscriptRenderSegmenter.rowsPerSegment
 
     /// Assistant messages can live at the top level or inside nested subagent cards. Walk the
     /// projected tree so expanding a settled subagent never discovers a cold Markdown body.
@@ -1383,6 +1392,9 @@ struct SessionDetailView: View {
             // On a wide window the card docks in the right margin, clear of the prose;
             // when the margin is too narrow it falls back to floating over the column.
             let cardInMargin = showSummaryCard && summaryCardFitsInMargin(width: geo.size.width)
+            let progressivelyHydrates = transcriptLoaded
+                && TranscriptRenderSegmenter.shouldVirtualize(
+                    rowCount: projectionCache.value.items.count)
             Group {
                 if transcriptLoaded {
                     // The hidden twin only needs to reserve space while the card floats
@@ -1417,12 +1429,11 @@ struct SessionDetailView: View {
                     }
                 }
             }
-            // Hold the whole transcript (prose + summary card) invisible until its initial layout
-            // has pinned to the bottom, then reveal it in one shot. The settle happens off-screen,
-            // so the chat appears already at the tail — no visible scroll, no prose composited
-            // mid-move (the thin/fuzzy look). The flip is set outside any animation, so it snaps
-            // rather than fading (a fade would re-introduce the compositing blur it's avoiding).
-            .opacity(transcriptRevealed ? 1 : 0)
+            // Short eager histories still settle their complete, exact-height stack off-screen.
+            // Long histories already have a bottom anchor plus height-reserving native rows, so
+            // hiding that list behind the same settle gate only creates a conspicuous blank pause.
+            // Show its pre-mounted tail immediately; individual chunks own their opacity fades.
+            .opacity(transcriptRevealed || progressivelyHydrates ? 1 : 0)
             // Until the chat is revealed, suppress *every* implicit animation inside the
             // transcript — the tool-summary cross-fades (TranscriptRow) and the scroll-anchor
             // re-pin that fire as the layout settles on open. Animating any of those rasterizes
@@ -1430,7 +1441,7 @@ struct SessionDetailView: View {
             // thin, fuzzy, shimmering look — until the animation lands. With them forced off, the
             // settle is instant and the text is drawn straight to the window, so it stays crisp.
             .transaction { txn in
-                if !transcriptRevealed { txn.animation = nil }
+                if !transcriptRevealed, !progressivelyHydrates { txn.animation = nil }
             }
             // End the first-paint interval only after both independent gates have crossed. This
             // records through the first visible, bottom-pinned text rather than merely through the
@@ -1446,33 +1457,21 @@ struct SessionDetailView: View {
                 }
             }
         }
-        // A freshly opened chat must land at the bottom against its OWN geometry, not
-        // the previous chat's last-measured position. Reset to the at-bottom default,
-        // and hold the settling guard up while the new transcript performs its first
-        // layout passes — long enough to cover the open, short enough that subsequent
-        // live output animates normally.
+        // The selection handler above synchronously resets scroll/reveal state before any async
+        // history can arrive. Start the first-paint interval and optional geometry-cache read here;
+        // neither operation is allowed to withhold the transcript itself.
         .task(id: store.openSessionID) {
             projectionCache.beginFirstPaint(session: store.openSessionID)
-            transcriptSettling = true
-            transcriptRevealed = false
-            transcriptContentHeight = 0
-            isScrolledToBottom = true
-            transcriptScrollPhase = .idle
-            transcriptBottomRegion = .atBottom
-            jumpingToTranscriptBottom = false
-            transcriptLengthLayouts = []
-            transcriptLengthsReadySessionID = nil
-            mountedTranscriptSegmentIDs = []
 
-            // This file is intentionally tiny and lives on a private serial executor. Awaiting it
-            // here means the first `List` layout sees every cached segment length; it never creates
-            // a short canvas and stretches it as old text arrives. A miss is an immediate empty
-            // snapshot and falls back to row-count estimates for this first open.
+            // This file is intentionally tiny and lives on a private serial executor, but it is
+            // only a refinement. Never let derived cache I/O withhold the canonical live tail. If
+            // the list has already started mounting by the time it arrives, keep the established
+            // geometry instead of applying late estimates underneath visible text.
             guard let sessionID = store.openSessionID else { return }
             let layouts = await TranscriptRenderLengthCache.shared.load(sessionID: sessionID)
             guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+            guard mountedTranscriptSegmentIDs.isEmpty, !transcriptRevealed else { return }
             transcriptLengthLayouts = layouts
-            transcriptLengthsReadySessionID = sessionID
         }
         // Start the settle budget when this session's rows actually exist, not when selection
         // begins. The old selection-keyed timer could expire during slow I/O and reveal the newly
@@ -1481,6 +1480,16 @@ struct SessionDetailView: View {
             session: store.openSessionID, loaded: transcriptLoaded))
         {
             guard transcriptLoaded else { return }
+            if TranscriptRenderSegmenter.shouldVirtualize(
+                rowCount: projectedTranscript().items.count)
+            {
+                // The newest chunk was mounted before this list's first appearance. There is no
+                // complete-stack settle to wait for, so make the long-history path interactive on
+                // its first frame and let older chunks hydrate independently.
+                transcriptSettling = false
+                transcriptRevealed = true
+                return
+            }
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, transcriptLoaded else { return }
             transcriptSettling = false
@@ -1600,7 +1609,10 @@ struct SessionDetailView: View {
             .task(id: transcriptContentHeight) {
                 guard !transcriptRevealed, transcriptContentHeight > 0 else { return }
                 try? await Task.sleep(for: .milliseconds(80))
-                if Task.isCancelled { return }
+                // A long virtualized transcript reveals immediately. Its first geometry sample
+                // can race this debounce onto the task queue; do not perform a stale delayed
+                // scroll after the tail is already visible.
+                guard !Task.isCancelled, !transcriptRevealed else { return }
                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                 // The user can take control as soon as the text becomes visible. Leaving the
                 // settling guard raised for the rest of its fallback timer made an immediate
@@ -1737,7 +1749,9 @@ struct SessionDetailView: View {
                         length: segment.length,
                         reservedHeight: reservedHeight,
                         mounted: mountedTranscriptSegmentIDs.contains(segment.id),
-                        reveal: transcriptRevealed,
+                        // The virtualized path is itself the progressive reveal. Its newest chunk
+                        // is present on the first frame, without waiting for whole-list settling.
+                        reveal: true,
                         reduceMotion: reduceMotion,
                         onMeasured: { height in
                             recordTranscriptSegmentHeight(
@@ -1790,25 +1804,21 @@ struct SessionDetailView: View {
         }
     }
 
-    /// Mount one tail-first segment per main-actor slice. Before the whole transcript reveal, only
-    /// the final segment is mounted (still transparent) so its exact height can replace the cached
-    /// reservation and the bottom anchor can settle. After reveal, older chunks walk upward with a
-    /// real suspension between each; `TranscriptRenderSegmentSlot` owns the visual fade so this
-    /// parent state change never applies an animation to the list's layout or scroll anchor.
+    /// Mount one tail-first segment per main-actor slice. Only enough segments to cover the initial
+    /// viewport hydrate automatically; the native list keeps the older history as cheap reserved
+    /// slots and mounts one when a scroll reaches it. `TranscriptRenderSegmentSlot` owns the local
+    /// opacity fade, so this parent state change never animates list layout or the scroll anchor.
     private func hydrateTranscriptSegments(_ segments: [TranscriptRenderSegment]) async {
-        guard let sessionID = store.openSessionID,
-              !segments.isEmpty,
-              transcriptLengthsReadySessionID == sessionID
-        else { return }
-        let newestFirst = TranscriptRenderSegmenter.newestFirst(segments)
+        guard let sessionID = store.openSessionID, !segments.isEmpty else { return }
+        let visibleTail = TranscriptRenderSegmenter.initialHydration(segments)
 
-        if let tail = newestFirst.first,
+        if let tail = visibleTail.first,
            !mountedTranscriptSegmentIDs.contains(tail.id) {
             mountTranscriptSegment(tail.id)
         }
         guard transcriptRevealed, !isUserScrollingTranscript else { return }
 
-        for segment in newestFirst {
+        for segment in visibleTail {
             guard !Task.isCancelled, store.openSessionID == sessionID else { return }
             if !mountedTranscriptSegmentIDs.contains(segment.id) {
                 mountTranscriptSegment(segment.id)
@@ -2620,9 +2630,10 @@ struct SessionDetailView: View {
 /// A stable, height-reserving native-list slot whose expensive body can mount later.
 ///
 /// The slot itself exists from the list's first layout, so mounting does not insert a new row. Its
-/// transparent body is measured first; the persisted reservation updates outside the animation,
-/// then opacity + a small positive Y offset animate to rest. This is intentionally a local state
-/// animation: applying animation to the parent `List` would also animate bottom-anchor corrections.
+/// transparent body is measured first, then opacity alone fades it in. The reservation applies
+/// only while content is absent: retaining it as a mounted minimum and then correcting that value
+/// created a second layout pass, while a Y-offset animation made otherwise-stable text appear to
+/// bounce. This local opacity animation never animates the parent `List` or its bottom anchor.
 private struct TranscriptRenderSegmentSlot<Content: View>: View {
     private struct RevealToken: Hashable {
         let mounted: Bool
@@ -2670,12 +2681,8 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
                         onMeasured(height)
                     }
                     .opacity(visible ? 1 : 0)
-                    .offset(y: visible ? 0 : 10)
-                    // Only these two compositing properties animate. The following frame modifier
-                    // is outside this animation boundary, so length corrections remain instant.
                     .animation(
                         reduceMotion ? nil : .easeOut(duration: 0.18), value: visible)
-                    .frame(minHeight: reservedHeight, alignment: .topLeading)
             } else {
                 // `length` is available synchronously even on a cold cache. `reservedHeight`
                 // already incorporates it; retaining the dependency here documents that this is
@@ -2697,7 +2704,8 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
             }
             visible = false
             // Give the just-mounted transparent body one layout/measurement opportunity before
-            // starting the bottom-up fade. The parent hydrator separately spaces chunk mounts.
+            // starting its fade. The parent hydrator's tail-first cadence supplies the perceived
+            // bottom-to-top direction without moving any transcript element.
             try? await Task.sleep(for: .milliseconds(12))
             guard !Task.isCancelled else { return }
             visible = true
