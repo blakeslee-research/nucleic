@@ -261,6 +261,24 @@ enum ComposerGlass {
     }
 }
 
+/// Vertical motion shared by the in-session composer's multiline field and the user-input
+/// surfaces that attach to its top edge. Keeping this separate from panel motion gives the
+/// composer a calmer, more tightly damped response than large rearrangeable panes.
+enum ComposerMotion {
+    static func layout(_ reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.14)
+            : .spring(response: 0.36, dampingFraction: 0.86)
+    }
+
+    static func inputTransition(_ reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .offset(y: 12).combined(with: .opacity),
+            removal: .offset(y: 8).combined(with: .opacity))
+    }
+}
+
 /// Safari's sidebar glass: the system `.sidebar` material blurring *behind-window* content only
 /// (the desktop — the host window is made non-opaque by `WindowTranslucencyConfigurator`). It
 /// deliberately never samples in-window content, the way `NavigationSplitView`'s built-in Liquid
