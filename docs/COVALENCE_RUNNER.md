@@ -880,10 +880,10 @@ this ships, either press Stop then Provision, or just Provision (stale-recovery 
 - **`swift test` on Linux builds the whole package graph** — a compile break in any target
   blocks the protocol suite; the Darwin-only test fixtures (`fake-claude`/`fake-grok`, which
   use `FileHandle.bytes`) are excluded from the Linux manifest for exactly this reason.
-- **`ContainerServiceSettings.serviceEnabled` is hard-false on Linux.** Controlled projects —
-  the runner's default project shape — pin the container service on via
-  `reconcileContainerService`, and with it on, `SessionController.isSandboxed` routes every
-  dispatch into the stub `ContainerManager`, which throws ("the Apple-containerization sandbox
+- **`ContainerServiceSettings.serviceEnabled` is hard-false on Linux.** The container service is
+  always on everywhere else (Nucleic Control has no off switch), and with it on,
+  `SessionController.isSandboxed` routes every dispatch on a controlled project — the runner's
+  default project shape — into the stub `ContainerManager`, which throws ("the Apple-containerization sandbox
   service does not exist on Linux"). The `#if os(Linux)` gate in `Project.swift` makes tier-0
   in-place execution (`RunSpec.container == nil`) the only path, per §4. Don't "fix" a dead
   dispatch by enabling the service on Linux — wire the RunnerPool sandbox provider (item 7)

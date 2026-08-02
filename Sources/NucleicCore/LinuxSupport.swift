@@ -253,6 +253,7 @@ public actor ContainerManager {
     public func restartShared() async {}
     public func updateAgentCLIs() async -> [AgentCLIUpdateResult] { [] }
     public func checkImageUpdate() async -> ImageUpdateStatus { .idle }
+    public func prefetchImage() async {}
     public func reclaimMemoryNow() async {}
     public func sessionHostGateway() async throws -> String? { nil }
     public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {

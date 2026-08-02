@@ -354,10 +354,10 @@ struct AppStoreMoveTests {
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
 
-        // Nucleic Control requires the container service; enable it in this test's isolated,
-        // task-local defaults suite (never the global domain).
-        ContainerServiceSettings.defaults.set(
-            true, forKey: ContainerServiceSettings.serviceEnabledKey)
+        // Nucleic Control requires the container service; lift the suite's test-only
+        // "service disabled" override in this test's isolated, task-local defaults suite.
+        ContainerServiceSettings.defaults.removeObject(
+            forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
 
         let project = try #require(await store.addProject(
             name: "demo", rootPath: repo.root, defaultBranch: "main"))

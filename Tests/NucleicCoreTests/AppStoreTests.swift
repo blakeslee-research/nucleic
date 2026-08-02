@@ -142,8 +142,9 @@ private struct FixedTrunkSummaryIntelligence: IntelligenceProviding {
 // `waitFor`, so they can't truly run in parallel anyway — parallel scheduling only adds
 // main-actor contention that stretches turn pipelines past the poll timeouts and flakes
 // the timing-based assertions.
-// `.isolatedContainerSettings`: registering a controlled project runs reconcileContainerService →
-// enableService(), which must land in a task-local test suite, never the process-global domain.
+// `.isolatedContainerSettings`: these tests construct an AppStore whose spawn gate reads
+// ContainerServiceSettings — pin them to a clean task-local suite with the service overridden off,
+// never the process-global domain.
 @Suite("AppStore — object-graph root", .serialized, .isolatedContainerSettings)
 struct AppStoreTests {
     private func makeStore(

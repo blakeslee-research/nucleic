@@ -373,26 +373,11 @@ public enum ContainerServiceSettings {
             DefaultsBox(defaults: store), operation: operation)
     }
 
-    /// Master switch. Off → the per-project "run sessions in a sandbox container" option is
-    /// unavailable and no session runs in a container, regardless of its stored setting.
-    /// Turning it on only enables the *ability* to opt a project in; it does not sandbox
-    /// anything by itself. Off by default — the container runtime adds 2+ GB of memory
-    /// overhead per running session.
-    public static let serviceEnabledKey = "nucleic.container.serviceEnabled"
-
-    /// When on, newly added projects start with sandboxing enabled. Only takes effect while
-    /// the container service (above) is also on. Off by default.
+    /// When on, newly added projects start with sandboxing enabled. Off by default.
     public static let sandboxByDefaultKey = "nucleic.container.sandboxByDefault"
 
-    /// When on, newly *cloned* projects default to Nucleic Control (cloned under
-    /// `~/.nucleic/control/`, managed by Nucleic — shared sandbox, git interceptor,
-    /// autoship-eligible). Off by default. The Add-Project sheet seeds its Nucleic Control
-    /// switch from this.
-    public static let controlByDefaultKey = "nucleic.container.controlByDefault"
-
     /// When on, new Nucleic Control projects start with **nvrsion** enabled (NVRSION) — the
-    /// shared-trunk versioning mode. Beta, off by default. Only meaningful for Control projects with
-    /// the container service on; a per-project toggle still overrides it.
+    /// shared-trunk versioning mode. Beta, off by default. A per-project toggle still overrides it.
     public static let nvrsionByDefaultKey = "nucleic.container.nvrsionByDefault"
 
     /// CPU count and memory (GiB) for Nucleic container VMs, split into two pools: the shared
@@ -453,49 +438,45 @@ public enum ContainerServiceSettings {
         return physGiB > 0 ? physGiB : defaultControlContainerMemoryGiB
     }
 
-    /// Whether the container service is enabled app-wide.
+    /// Whether the container service is available. **Always on** where it exists: Nucleic Control
+    /// is the app's baseline, so the service it rides on (the shared sandbox container + git
+    /// interceptor) has no off switch — the sandbox image is fetched on first launch and Control is
+    /// enabled for every project.
     ///
     /// Always false on Linux: the Apple-containerization service exists only on macOS, and on a
     /// runner the surrounding container IS the sandbox (docs/COVALENCE_RUNNER.md §4 tier 0) —
     /// sessions run in place (`RunSpec.container == nil`) and tier-1 isolation arrives through
-    /// the RunnerPool acquire seam, not this switch. Without this gate, a controlled project
-    /// (the runner's default project shape) would pin the service on via
-    /// `reconcileContainerService` and every dispatch would die in the `ContainerManager` stub.
+    /// the RunnerPool acquire seam, not this switch. Without this gate, every dispatch on a
+    /// controlled project (the runner's default project shape) would die in the
+    /// `ContainerManager` stub.
     public static var serviceEnabled: Bool {
         #if os(Linux)
         return false
         #else
-        return defaults.bool(forKey: serviceEnabledKey)
+        return !defaults.bool(forKey: serviceDisabledForTestingKey)
         #endif
     }
 
-    /// Set once the app has finished its first-launch bootstrap, so the one-time remnant scan
-    /// (`AppStore.reconcileContainerService`) runs only on a genuinely fresh install and never
-    /// again. `bool(forKey:)` is false when absent, which is exactly "haven't launched yet".
-    public static let didCompleteFirstLaunchKey = "nucleic.firstLaunchCompleted"
-
-    /// Force the container-service master switch on. Called when a Nucleic Control project
-    /// exists — registered, or a leftover remnant on disk from a prior install — because Control
-    /// cannot function with the service off, so its presence pins the switch. Idempotent.
-    public static func enableService() {
-        defaults.set(true, forKey: serviceEnabledKey)
-    }
+    /// **Test-only** escape hatch. There is no user-facing off switch: production always reports
+    /// the service on. The unit-test bundle binds an isolated in-memory defaults suite (see the
+    /// `.isolatedContainerSettings` trait) and sets this so a `SessionController` over a controlled
+    /// project stays on the host-run path — otherwise `containerSpec()` would seed a claude-home
+    /// from the developer's real `~/.claude` and block forever on the login-Keychain ACL prompt
+    /// when run headless. Never written by the app.
+    public static let serviceDisabledForTestingKey = "nucleic.container.serviceDisabledForTesting"
 
     /// Whether new projects should default to sandboxing on. Only meaningful — and only
-    /// reported true — while the container service is enabled.
+    /// reported true — where the container service exists.
     public static var sandboxByDefault: Bool {
         serviceEnabled && defaults.bool(forKey: sandboxByDefaultKey)
     }
 
-    /// Whether newly cloned projects default to Nucleic Control. Nucleic Control requires the
-    /// container service (its whole point is the shared sandbox container + git interceptor), so
-    /// this is only reported true while the service is on.
-    public static var controlByDefault: Bool {
-        serviceEnabled && defaults.bool(forKey: controlByDefaultKey)
-    }
+    /// Whether new projects default to Nucleic Control. Always true where the container service
+    /// exists — Control is on for every project and can't be turned off.
+    public static var controlByDefault: Bool { serviceEnabled }
 
     /// Whether new Nucleic Control projects should start with nvrsion on (NVRSION). Beta; only
-    /// reported true while the container service is enabled (nvrsion needs the shared control
+    /// reported true where the container service exists (nvrsion needs the shared control
     /// container). A per-project setting still overrides this default.
     public static var nvrsionByDefault: Bool {
         serviceEnabled && defaults.bool(forKey: nvrsionByDefaultKey)
