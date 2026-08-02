@@ -335,6 +335,10 @@ struct NewChatComposer: View {
                     // action), and focus lands in the field the moment the panel opens (a sheet
                     // window used to grant that by becoming key; the overlay must ask).
                     onEscape: floating ? { closeFloatingPanel() } : nil,
+                    // ⌥-arrow moves the Intelligence rail from inside the field. Only offered
+                    // while the rail is actually on screen; otherwise the model/effort menus
+                    // are the control and ⌥-arrow stays ordinary text navigation.
+                    onIntelligenceStep: intelligenceRoutingActive ? { stepIntelligence($0) } : nil,
                     autoFocus: floating)
                     .frame(height: entryFrameHeight)
                     .padding(8)
@@ -766,6 +770,26 @@ struct NewChatComposer: View {
         }
         guard routedPreviewModel != nil else { return nil }
         return routedPreviewResolution.effort
+    }
+
+    /// ⌥↑/⌥→ and ⌥↓/⌥← from the text field, moving the rail exactly as its own arrow keys do
+    /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
+    /// Inert when the rail is disabled, matching the slider, which ignores its own keys there.
+    private func stepIntelligence(_ delta: Int) {
+        guard routedRouteAvailable else { return }
+        guard let next = IntelligenceRailStep.stepped(
+            from: intelligenceLevel,
+            orchestraTier: orchestraSelected ? .orchestra : nil,
+            delta: delta,
+            orchestraAvailable: isControlProject)
+        else { return }
+        if let tier = next.orchestraTier {
+            orchestraTierBinding.wrappedValue = tier
+        } else {
+            orchestraTierBinding.wrappedValue = nil
+            intelligenceLevelBinding.wrappedValue = next.level
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     /// The resolved route spoken as part of the rail's own accessibility value. The subtext below

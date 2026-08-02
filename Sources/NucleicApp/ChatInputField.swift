@@ -101,6 +101,11 @@ struct ChatInputField: NSViewRepresentable {
     /// action, and the text view would otherwise swallow Escape itself. `nil` leaves the text
     /// view's default Escape behavior untouched.
     var onEscape: (() -> Void)?
+    /// Moves the Intelligence rail one detent: ⌥↑/⌥→ pass `+1`, ⌥↓/⌥← pass `-1`. Lets the level
+    /// be adjusted mid-sentence without leaving the field or reaching for the rail. `nil` for
+    /// hosts with no rail (the quick-capture box), which keeps ⌥-arrow as ordinary text
+    /// navigation there.
+    var onIntelligenceStep: ((Int) -> Void)?
     /// When true, the field grabs first-responder focus once it's on-screen — for sheets/panels
     /// (e.g. the quick-capture idea box) that should be ready to type into the moment they open.
     /// Off by default so an inline composer doesn't steal focus on appear.
@@ -224,6 +229,10 @@ struct ChatInputField: NSViewRepresentable {
         // install a closure when the host actually handles Escape.
         textView.onEscape = onEscape == nil ? nil : { [weak coordinator] in
             coordinator?.parent.onEscape?()
+        }
+        // Same gating: nil leaves ⌥-arrow as the field's ordinary by-word/by-paragraph motion.
+        textView.onIntelligenceStep = onIntelligenceStep == nil ? nil : { [weak coordinator] delta in
+            coordinator?.parent.onIntelligenceStep?(delta)
         }
     }
 
@@ -357,6 +366,9 @@ final class ComposerTextView: NSTextView {
     /// Escape handler for hosts that close on Escape (the floating new-chat overlay). When set,
     /// Escape runs it instead of the text view's default `cancelOperation` handling.
     var onEscape: (() -> Void)?
+    /// Intelligence-rail step for ⌥-arrow (see `ChatInputField.onIntelligenceStep`). When set,
+    /// it takes ⌥↑/⌥↓/⌥←/⌥→ ahead of the field's by-word/by-paragraph motion.
+    var onIntelligenceStep: ((Int) -> Void)?
 
     /// Escape reaches the text view as `cancelOperation` (via the standard key binding). With
     /// no host handler installed, defer to the superclass so inline composers keep the default
@@ -449,6 +461,19 @@ final class ComposerTextView: NSTextView {
         if event.keyCode == 53, let onEscape, !hasMarkedText() {  // Escape
             onEscape()
             return
+        }
+        // ⌥-arrow moves the Intelligence rail instead of the insertion point. Matched on ⌥
+        // *alone* so the selection-extending ⌥⇧-arrow — and every other modifier combination —
+        // keeps its standard by-word/by-paragraph meaning; only the bare chord is taken. Not
+        // while an input method is composing, where the arrows still pick a candidate.
+        if let onIntelligenceStep, !hasMarkedText(),
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .option
+        {
+            switch event.keyCode {
+            case 126, 124: onIntelligenceStep(+1); return  // Up, Right
+            case 125, 123: onIntelligenceStep(-1); return  // Down, Left
+            default: break
+            }
         }
         let isReturn = event.keyCode == 36 || event.keyCode == 76  // Return, numeric-keypad Enter
         // Don't hijack Return while an input method is composing (e.g. confirming

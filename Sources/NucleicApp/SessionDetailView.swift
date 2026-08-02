@@ -805,6 +805,28 @@ struct SessionDetailView: View {
             })
     }
 
+    /// ⌥↑/⌥→ and ⌥↓/⌥← from the message field, moving the rail exactly as its own arrow keys do
+    /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
+    /// Inert in an archived chat, matching the rail, which is disabled there.
+    private func stepSessionIntelligence(_ delta: Int) {
+        guard session != nil, !isArchived else { return }
+        guard let next = IntelligenceRailStep.stepped(
+            from: sliderIntelligenceLevel,
+            orchestraTier: sliderOrchestraSelected ? .orchestra : nil,
+            delta: delta,
+            orchestraAvailable: isControlProject)
+        else { return }
+        if let tier = next.orchestraTier {
+            sessionOrchestraTierBinding.wrappedValue = tier
+        } else {
+            // Clearing the tier alone leaves the level untouched (its setter returns early on
+            // nil), so the step off Orchestra has to state the level it lands on.
+            sessionOrchestraTierBinding.wrappedValue = nil
+            sessionIntelligenceLevelBinding.wrappedValue = next.level
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
     private func applySessionIntelligenceLevel(_ level: IntelligenceLevel) async {
         guard let resolution = routedResolution(for: level) else { return }
         guard resolution.isAvailable else {
@@ -2702,7 +2724,12 @@ struct SessionDetailView: View {
                     isEnabled: session != nil && !isArchived && remoteTyping == nil,
                     height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
-                    onDropTargetedChanged: { composerDropTargeted = $0 })
+                    onDropTargetedChanged: { composerDropTargeted = $0 },
+                    // ⌥-arrow moves the Intelligence rail from inside the field. Only offered
+                    // while the rail is actually on screen; otherwise the model/effort menus
+                    // are the control and ⌥-arrow stays ordinary text navigation.
+                    onIntelligenceStep: intelligenceRoutingActive
+                        ? { stepSessionIntelligence($0) } : nil)
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
