@@ -1189,12 +1189,14 @@ struct SessionDetailView: View {
         }
     }
 
-    /// Optical trim on the Intelligence stack as a whole. The rail's 28pt frame carries dead space
-    /// above the track as well as below it, so the stack is lifted by this much (a negative top
-    /// inset) to close the gap to the text field, and handed the same amount back under the
-    /// caption — which otherwise sits nearly on the card's bottom edge. Net height is unchanged,
-    /// so the reserved footprint beside it still matches exactly.
-    private static let intelligenceStackLift: CGFloat = 3
+    /// Optical trim on the Intelligence stack. The rail's 28pt frame carries dead space above the
+    /// track as well as below it, so a small negative top inset closes the gap to the text field —
+    /// small, because taking all of that space made the rail crowd the field — while the caption
+    /// is handed a little room beneath, where it would otherwise sit nearly on the card's bottom
+    /// edge. Two values because the ends want different amounts; both are applied to the reserved
+    /// footprint as well, so its invariant height stays exact.
+    private static let intelligenceStackLift: CGFloat = 1
+    private static let intelligenceCaptionBottomInset: CGFloat = 3
 
     /// Gap between the Intelligence rail and the model·effort caption it resolves to. Negative on
     /// purpose: the rail is drawn centered in a 28pt frame sized for its 20pt nub, so it carries
@@ -3163,7 +3165,7 @@ struct SessionDetailView: View {
                             sessionRouteSelectionPreview
                         }
                         .padding(.top, -Self.intelligenceStackLift)
-                        .padding(.bottom, Self.intelligenceStackLift)
+                        .padding(.bottom, Self.intelligenceCaptionBottomInset)
                     } else {
                         HStack(spacing: 8) {
                             modelMenu
@@ -3301,7 +3303,7 @@ struct SessionDetailView: View {
             IntelligenceRoutePreview(model: nil, effort: nil, isPending: false)
         }
         .padding(.top, -Self.intelligenceStackLift)
-        .padding(.bottom, Self.intelligenceStackLift)
+        .padding(.bottom, Self.intelligenceCaptionBottomInset)
         .hidden()
         .accessibilityHidden(true)
         .allowsHitTesting(false)
