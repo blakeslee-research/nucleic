@@ -100,6 +100,20 @@ struct RootView: View {
                         controlled: project.isNucleicControlled)
     }
 
+    /// Runs a state change that opens an alert/sheet/dialog *after* the context menu that asked
+    /// for it has finished tearing down.
+    ///
+    /// Flipping the presentation state straight from a `contextMenu` button lands while AppKit is
+    /// still dismissing the NSMenu, and a window-modal presentation begun against that window is
+    /// silently dropped. The binding stays true, so nothing appears until some *other*
+    /// presentation churns this window's presentation machinery and flushes the pending one:
+    /// right-click → "Rename" does nothing, then the chat header's "Rename" opens its own alert,
+    /// and dismissing that finally surfaces the sidebar's. One main-loop hop puts the mutation
+    /// after the menu is gone, so the popup shows on the first ask.
+    private func afterContextMenuDismissal(_ mutate: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async { MainActor.assumeIsolated(mutate) }
+    }
+
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
@@ -901,14 +915,16 @@ struct RootView: View {
                     // still carry the full menu).
                     if let localProject {
                         Button("Rename…") {
-                            renameProjectDraft = localProject.name
-                            renamingProject = localProject
+                            afterContextMenuDismissal {
+                                renameProjectDraft = localProject.name
+                                renamingProject = localProject
+                            }
                         }
                         // A controlled repo is already under ~/.nucleic/control/ and can't be moved
                         // or released, so offer the conversion only for non-controlled projects.
                         if !localProject.isNucleicControlled {
                             Button("Convert to Nucleic Control…") {
-                                convertingProject = localProject
+                                afterContextMenuDismissal { convertingProject = localProject }
                             }
                         }
                         Divider()
@@ -916,7 +932,7 @@ struct RootView: View {
                             Task { await store.setProjectArchived(localProject.id, true) }
                         }
                         Button("Delete Project…", role: .destructive) {
-                            deletingProject = localProject
+                            afterContextMenuDismissal { deletingProject = localProject }
                         }
                     }
                 }
@@ -1134,7 +1150,7 @@ struct RootView: View {
             }
             Divider()
             Button("Delete Project…", role: .destructive) {
-                deletingProject = project
+                afterContextMenuDismissal { deletingProject = project }
             }
         }
     }
@@ -1296,8 +1312,10 @@ struct RootView: View {
                         Divider()
                     }
                     Button("Rename…", systemImage: "pencil") {
-                        renameSessionDraft = summary.title
-                        renamingSession = summary
+                        afterContextMenuDismissal {
+                            renameSessionDraft = summary.title
+                            renamingSession = summary
+                        }
                     }
                     Button(summary.favorite ? "Unfavorite" : "Favorite",
                            systemImage: summary.favorite ? "star.slash" : "star") {
