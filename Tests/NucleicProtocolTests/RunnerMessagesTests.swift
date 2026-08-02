@@ -187,8 +187,8 @@ import Crypto
     }
 
     @Test func sessionNameTemplateRoutesOnContext() throws {
-        // Without a digest: the few-shot first-message template; with one: the rename template
-        // grounded in what the agent actually did.
+        // Without a digest: the first-message template; with one: the rename template grounded
+        // in what the agent actually did.
         let fresh = WireIntelligenceRequest(id: "r", kind: .sessionName, inputs: ["fix login"])
         let renamed = WireIntelligenceRequest(
             id: "r", kind: .sessionName, inputs: ["continue"], context: "edited auth.swift")
@@ -197,6 +197,26 @@ import Crypto
         #expect(freshJob.prompt.contains("fix login"))
         #expect(renameJob.prompt.contains("edited auth.swift"))
         #expect(freshJob.instructions != renameJob.instructions)
+    }
+
+    @Test func sessionNameTemplateCarriesNoExampleTitles() throws {
+        // Regression guard: these templates used to few-shot the format with sample
+        // `Request:`/`Title:` pairs. The macOS 27 seed planned tool calls over the SAMPLES
+        // rather than titling the request, so unrelated chats came back named "Fix Login
+        // Button Tap" / "Explore Repository Contents". A title the model can copy must not
+        // exist in the context at all — the framing pins the format instead.
+        for request in [
+            WireIntelligenceRequest(id: "r", kind: .sessionName, inputs: ["make the toolbar nicer"]),
+            WireIntelligenceRequest(id: "r", kind: .sessionName, inputs: ["continue"],
+                                    context: "edited auth.swift"),
+        ] {
+            let job = try #require(IntelligenceDelegate.job(for: request))
+            let context = (job.instructions + "\n" + job.prompt).lowercased()
+            for exemplar in ["login button", "toolbar styling", "repository contents", "ship icon"] {
+                #expect(!context.contains(exemplar), "\(exemplar) is copyable from the prompt")
+            }
+            #expect(!context.contains("title:"))
+        }
     }
 
     @Test func credentialVerbsRoundTripThroughEnvelope() throws {
