@@ -666,7 +666,11 @@ def build_parser() -> argparse.ArgumentParser:
     commands_parser = subparsers.add_parser(
         "train-commands", help="print clean from-base training commands"
     )
-    commands_parser.add_argument("--python", default="$PY")
+    commands_parser.add_argument(
+        "--python",
+        default=sys.executable,
+        help="Python interpreter to print in each command (default: this interpreter)",
+    )
     return parser
 
 

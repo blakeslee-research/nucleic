@@ -77,6 +77,10 @@ Print the two clean, from-pretrained-base training commands after promotion:
 "$PY" ml/purpose-classifier/rebuild_sol_high.py train-commands
 ```
 
+By default the generated commands use the Python interpreter that invoked
+`rebuild_sol_high.py`, so running this from an activated virtual environment emits that
+environment's concrete Python path. Pass `--python <path>` only to override it.
+
 The purpose-lite command starts from the pinned MiniLM revision. The purpose-deep command
 starts from the pinned ModernBERT base variant; neither command supplies a prior classifier
 checkpoint or continuation flag.
