@@ -1366,6 +1366,10 @@ struct NewChatComposerSheet: View {
             // panel a hit shape over its whole rounded rect so those interior clicks are absorbed;
             // only the surrounding space (outside this shape) still reaches the backdrop.
             .contentShape(.rect(cornerRadius: 16))
+            // The card's own drop shadow. With the window-level chrome cleared below, the sheet
+            // window no longer draws a shadow (it would trace the whole stage, not the card), so
+            // the card carries its own — sized to read like the standard sheet shadow it replaces.
+            .shadow(color: .black.opacity(0.35), radius: 28, x: 0, y: 12)
             // The fixed stage (see the type comment): the card floats centered in it, and the
             // sheet window takes this constant size instead of tracking the card.
             .frame(width: NewChatComposer.floatingWidth, height: stageHeight)
@@ -1377,9 +1381,41 @@ struct NewChatComposerSheet: View {
                     .contentShape(Rectangle())
                     .onTapGesture { dismiss() }
             }
+            // Clear the sheet window's own chrome, which is stage-sized and would otherwise
+            // paint the whole stage as a dark rounded slab (see `SheetStageWindowClearer`).
+            .background { SheetStageWindowClearer() }
             // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
             // around the floating panel instead of a full-window sheet fill.
             .presentationBackground(.clear)
+    }
+}
+
+/// Strips the composer sheet's window-level chrome so only the glass card is visible on the
+/// fixed stage. A macOS sheet window carries its own backing — an `NSVisualEffectView` filling
+/// the window frame (measured on macOS 27: a 0.12-gray, 90%-alpha slab that
+/// `presentationBackground(.clear)` does not remove) plus the window's background color and a
+/// window-shaped shadow. While the sheet window was sized to the card, the card covered all of
+/// it; on the stage (see `NewChatComposerSheet`) the window is deliberately larger than the
+/// card, so that chrome showed as a massive dark rounded rectangle behind the composer. Hide
+/// the effect view, clear the window color, and drop the window shadow (the card draws its own
+/// SwiftUI shadow instead). Reapplied on every update — cheap, and it keeps the state pinned
+/// if AppKit ever re-asserts it.
+private struct SheetStageWindowClearer: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        // Hop to the next runloop pass so `nsView.window` is resolved (same pattern as
+        // `WindowTranslucencyConfigurator` in RootView).
+        DispatchQueue.main.async {
+            guard let window = nsView.window else { return }
+            window.backgroundColor = .clear
+            window.isOpaque = false
+            window.hasShadow = false
+            guard let frameView = window.contentView?.superview else { return }
+            for subview in frameView.subviews where subview is NSVisualEffectView {
+                subview.isHidden = true
+            }
+        }
     }
 }
 
