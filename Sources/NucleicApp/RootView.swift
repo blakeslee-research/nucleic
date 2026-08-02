@@ -653,7 +653,7 @@ struct RootView: View {
         // Inset the row content from the column edges so text/icons aren't flush
         // against the sides. Applied before `.background` so the sidebar fill stays
         // full-bleed — only the scrollable content is padded.
-        .safeAreaPadding(.horizontal, 5)
+        .safeAreaPadding(.horizontal, SidebarRowMetrics.listSafeAreaInset)
         .scrollContentBackground(.hidden)
         // Kill the list's elastic overscroll: the top rubber-band bounce is a relayout that
         // makes the unified toolbar's Liquid Glass momentarily re-sample the BuildBanner beneath
@@ -1406,7 +1406,16 @@ struct RootView: View {
             Spacer()
         }
         .padding(.vertical, 4).padding(.horizontal, 6)
-        .background(isSelected ? pal.accent.opacity(0.18) : .clear, in: .rect(cornerRadius: 6))
+        .background {
+            // Same as SessionRow: drawn to the cell rect so the fill sits inside the
+            // right-click ring rather than floating in it (see `SidebarRowMetrics`).
+            SidebarRowMetrics.expandToCell(
+                RoundedRectangle(cornerRadius: SidebarRowMetrics.highlightCornerRadius,
+                                 style: .continuous)
+                    .fill(isSelected ? pal.accent.opacity(0.18) : .clear),
+                verticalGap: 0
+            )
+        }
         .contentShape(Rectangle())
         .onTapGesture { store.reopenPendingCovalence(pending.id) }
         .contextMenu {
@@ -1426,6 +1435,31 @@ private extension SessionSummary {
     /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
     /// stays put and never leaks onto the in-project row.
     var recentsRowID: String { "recents-\(id.rawValue)" }
+}
+
+/// Geometry shared between the sidebar List and the row highlights drawn inside it.
+///
+/// Right-clicking a row makes AppKit stroke its blue context-menu ring around the *cell* —
+/// the full table-row rect, which ignores the list's `safeAreaPadding` and includes the
+/// 1pt gap between rows. SwiftUI offers no hook to reshape that ring on macOS
+/// (`ContentShapeKinds.contextMenuPreview` is unavailable here), so the fills underneath
+/// are drawn to the cell's rect instead: they bleed back over the list's horizontal safe
+/// area and the inter-row gap, and use the ring's rounder corner. That way the gray
+/// selection pill (and the attention/unseen washes layered on it) sit exactly inside the
+/// blue box rather than as a smaller, squarer rectangle floating in it.
+enum SidebarRowMetrics {
+    /// The List's horizontal safe-area inset — row content is inset by it, the cell is not.
+    static let listSafeAreaInset: CGFloat = 5
+    /// Half the gap between rows; the cell spans it, the row content doesn't.
+    static let rowGap: CGFloat = 1
+    /// Matches the corner AppKit rounds the context-menu ring to.
+    static let highlightCornerRadius: CGFloat = 8
+
+    /// Grows a row-sized highlight out to the cell rect the context-menu ring traces.
+    /// `verticalGap` is the row's own outer padding — 0 for a row that adds none.
+    static func expandToCell<V: View>(_ view: V, verticalGap: CGFloat = rowGap) -> some View {
+        view.padding(.horizontal, -listSafeAreaInset).padding(.vertical, -verticalGap)
+    }
 }
 
 struct SessionRow: View {
@@ -1606,19 +1640,24 @@ struct SessionRow: View {
             // its appearance/removal starts and ends the animation. A finished-but-unseen
             // chat (the same state that bolds its title) gets a steady green wash instead —
             // calmer than the pulse, and it clears the moment the chat is viewed.
-            ZStack {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(AppTheme.selection)
+            // Grown out to the cell rect so the fill lines up with the blue context-menu
+            // ring AppKit strokes there — see `SidebarRowMetrics`.
+            SidebarRowMetrics.expandToCell(
+                ZStack {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: SidebarRowMetrics.highlightCornerRadius,
+                                         style: .continuous)
+                            .fill(AppTheme.selection)
+                    }
+                    if summary.needsAttention {
+                        AttentionPulseFill()
+                    } else if summary.unseenCompletion {
+                        UnseenCompletionFill()
+                    }
                 }
-                if summary.needsAttention {
-                    AttentionPulseFill()
-                } else if summary.unseenCompletion {
-                    UnseenCompletionFill()
-                }
-            }
+            )
         }
-        .padding(.vertical, 1)
+        .padding(.vertical, SidebarRowMetrics.rowGap)
         .contentShape(Rectangle())
     }
 }
@@ -1640,7 +1679,7 @@ private struct AttentionPulseFill: View {
         // Steady mid tint under Reduce Motion; otherwise oscillate faint (0.10) ↔ bright
         // (0.30). The status dot and trailing icons stay legible over the wash.
         let opacity = reduceMotion ? 0.18 : (pulsing ? 0.30 : 0.10)
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
+        RoundedRectangle(cornerRadius: SidebarRowMetrics.highlightCornerRadius, style: .continuous)
             .fill(palette.attention.opacity(opacity))
             .animation(reduceMotion ? nil
                        : .easeInOut(duration: 1.3).repeatForever(autoreverses: true),
@@ -1662,7 +1701,7 @@ private struct UnseenCompletionFill: View {
     var body: some View {
         // A steady mid tint — matching the resting weight of the attention wash so the two
         // read as siblings — minus the pulse. The status dot and trailing icons stay legible.
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
+        RoundedRectangle(cornerRadius: SidebarRowMetrics.highlightCornerRadius, style: .continuous)
             .fill(palette.success.opacity(0.18))
             .accessibilityHidden(true)
     }
