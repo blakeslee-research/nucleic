@@ -81,14 +81,16 @@ struct SessionDetailView: View {
     /// wheel-tick and scrollbar-drag sample gaps without noticeably delaying legitimate
     /// follow re-pins once the user truly stops.
     @State private var transcriptUserMotionClock = MotionClock(freshInterval: 0.6)
-    /// Unobserved timestamp of the most recent programmatic `scrollToEnd`. An unanimated
-    /// snap lands as an offset-bucket change with heights constant — the exact signature of
-    /// a phase-less user scroll — so without this exclusion every snap marked the *user*
-    /// clock, which then suppressed all follow re-pins for its freshness window: growth
-    /// drifted the viewport off the bottom until the clock expired, snapped, and re-poisoned
-    /// it, a visible once-per-window jump cycle while parked at the tail. The short window
-    /// covers an unanimated snap's landing sample; animated jumps are already excluded via
-    /// the `jumpingToTranscriptBottom` latch.
+    /// Unobserved timestamp of the most recent programmatic `scrollToEnd`, serving twice.
+    /// Attribution: an unanimated snap lands as an offset-bucket change with heights
+    /// constant — the exact signature of a phase-less user scroll — so without this
+    /// exclusion every snap marked the *user* clock, which then suppressed all follow
+    /// re-pins for its freshness window: growth drifted the viewport off the bottom until
+    /// the clock expired, snapped, and re-poisoned it, a visible once-per-window jump cycle
+    /// while parked at the tail. Cooldown: the drift snap also refuses to fire while this is
+    /// fresh, so a snap's own knock-on measurements can't ring it into rapid opposing
+    /// corrections. The short window covers a snap's landing sample and settle; animated
+    /// jumps are already excluded via the `jumpingToTranscriptBottom` latch.
     @State private var transcriptProgrammaticScrollClock = MotionClock(freshInterval: 0.25)
 
     /// See `transcriptUserMotionClock` / `transcriptProgrammaticScrollClock`.
@@ -2288,9 +2290,18 @@ struct SessionDetailView: View {
                 // the motion clock keeps growth samples that *interleave* with a phase-less
                 // scroll (wheel, scrollbar; the phases read `.idle` throughout) from snapping
                 // while the user is demonstrably still moving.
+                //
+                // The snap also honors its own cooldown (the programmatic clock it stamps).
+                // A snap realizes rows at new positions; their measured heights land as
+                // another `layoutMoved` sample with the region nudged off the bottom, which
+                // an uncooled snap answered instantly — several opposing corrections inside a
+                // few frames, each against freshly shifted geometry: a violent, fast jolt
+                // near the tail. One correction per cooldown converges on settled geometry
+                // instead of ringing against moving geometry.
                 if next, region != .atBottom, layoutMoved,
                    !isUserScrollingTranscript, transcriptScrollPhase == .idle,
-                   !transcriptUserMotionClock.isFresh {
+                   !transcriptUserMotionClock.isFresh,
+                   !transcriptProgrammaticScrollClock.isFresh {
                     scrollToEnd(proxy, animated: false)
                 }
             }
