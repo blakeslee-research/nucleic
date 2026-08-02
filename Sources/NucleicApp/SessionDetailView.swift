@@ -251,7 +251,11 @@ struct SessionDetailView: View {
             Divider()
             transcript
             if let approval = store.openApprovals.first {
-                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+                // No divider above the card. Both approval bars are self-contained cards that
+                // draw their own rounded border, so a full-width rule sitting flush against
+                // that border reads as a stray second edge across the top of the card (and the
+                // composer's divider does the same underneath). Vertical padding is what
+                // separates the card from the transcript above and the composer below.
                 Group {
                     if approval.toolName == AskUserQuestion.toolName,
                         let questions = AskUserQuestion.questions(from: approval.input)
@@ -261,6 +265,7 @@ struct SessionDetailView: View {
                         ApprovalBar(request: approval)
                     }
                 }
+                .padding(.vertical, 10)
                 .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
             }
             Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
@@ -805,7 +810,7 @@ struct SessionDetailView: View {
             })
     }
 
-    /// ⌥↑/⌥→ and ⌥↓/⌥← from the message field, moving the rail exactly as its own arrow keys do
+    /// ⌘⌥↑/⌘⌥→ and ⌘⌥↓/⌘⌥← from the message field, moving the rail exactly as its own arrows do
     /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
     /// Inert in an archived chat, matching the rail, which is disabled there.
     private func stepSessionIntelligence(_ delta: Int) {
@@ -2725,9 +2730,9 @@ struct SessionDetailView: View {
                     height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 },
-                    // ⌥-arrow moves the Intelligence rail from inside the field. Only offered
+                    // ⌘⌥-arrow moves the Intelligence rail from inside the field. Only offered
                     // while the rail is actually on screen; otherwise the model/effort menus
-                    // are the control and ⌥-arrow stays ordinary text navigation.
+                    // are the control and the chord is left alone.
                     onIntelligenceStep: intelligenceRoutingActive
                         ? { stepSessionIntelligence($0) } : nil)
                     .frame(height: composerHeight)

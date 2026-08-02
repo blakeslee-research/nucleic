@@ -23,7 +23,7 @@ private enum IntelligenceSliderLane {
 
 /// One detent of movement along the rail, as a pure function of where it currently sits.
 ///
-/// Shared by the slider's own arrow keys and the composer's ⌥-arrow shortcut so the two can't
+/// Shared by the slider's own arrow keys and the composer's ⌘⌥-arrow shortcut so the two can't
 /// drift — in particular over the Max ⇄ Orchestra half-step, which is not an ordinary detent
 /// and is easy to get subtly wrong in a second implementation.
 enum IntelligenceRailStep {
@@ -150,6 +150,7 @@ struct IntelligenceSlider: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
     /// Non-nil while the nub is being dragged — the displayed position, magnetized toward
     /// detents. The binding only commits on release.
     @State private var dragFraction: Double?
@@ -242,6 +243,15 @@ struct IntelligenceSlider: View {
         highContrast ? raised : base
     }
 
+    /// `Color.secondary` resolves to a dark gray in light mode, so the unfilled rail lands close
+    /// in weight to the accent fill running over it and the two read as one bar. Over a dark
+    /// background the same opacity already sits well under the fill, so only light mode lightens.
+    /// High contrast keeps its raised values in both schemes.
+    private func railOpacity(_ base: Double, _ raised: Double) -> Double {
+        if highContrast { return raised }
+        return colorScheme == .light ? base * 0.55 : base
+    }
+
     // MARK: - Accessibility
 
     /// Orchestra occupies one stop past Max on the represented slider. It is a distinct backend
@@ -293,7 +303,7 @@ struct IntelligenceSlider: View {
         }
         var hint = "Sets how much model capability this chat gets. "
             + "Higher levels give more thorough results and cost more. "
-            + "Option with an arrow key adjusts this from the message field."
+            + "Command Option with an arrow key adjusts this from the message field."
         if orchestraAvailable {
             hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
         }
@@ -308,8 +318,8 @@ struct IntelligenceSlider: View {
             return "Intelligence: \(displayedName) — \(reason)"
         }
         var text = "Intelligence: \(displayedName) — higher levels route to more capable models "
-            + "and cost more. Drag the rail, use the arrow keys, or press ⌥↑/⌥↓ "
-            + "(⌥→/⌥←) while typing."
+            + "and cost more. Drag the rail, use the arrow keys, or press ⌘⌥↑/⌘⌥↓ "
+            + "(⌘⌥→/⌘⌥←) while typing."
         if orchestraAvailable {
             text += " The node past Max is Orchestra: parallel subagents."
         }
@@ -454,7 +464,7 @@ struct IntelligenceSlider: View {
                 // so Orchestra reads as an extension rather than a sixth point on the rail.
                 if orchestraAvailable {
                     Capsule()
-                        .fill(Color.secondary.opacity(contrasted(0.15, 0.34)))
+                        .fill(Color.secondary.opacity(railOpacity(0.15, 0.34)))
                         .frame(width: orchestraGuideWidth, height: trackHeight)
                         .position(
                             x: railLeading + orchestraGuideWidth / 2,
@@ -462,7 +472,7 @@ struct IntelligenceSlider: View {
                 }
 
                 Capsule()
-                    .fill(Color.secondary.opacity(contrasted(0.18, 0.42)))
+                    .fill(Color.secondary.opacity(railOpacity(0.18, 0.42)))
                     .frame(width: mainRailWidth, height: trackHeight)
                     .position(x: railLeading + mainRailWidth / 2, y: trackY)
 
