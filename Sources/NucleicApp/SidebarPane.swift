@@ -37,7 +37,7 @@ struct SidebarPaneHeader<Trailing: View>: View {
                 Image(systemName: icon)
                     .font(.caption).foregroundStyle(palette.accent)
                 Text(summary)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(AppTheme.softText)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 trailing()

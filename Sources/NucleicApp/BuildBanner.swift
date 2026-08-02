@@ -48,6 +48,12 @@ struct BuildInfo {
         channel = Self.detectChannel()
     }
 
+    /// Whether this build paints a channel banner under the unified toolbar. The toolbar's
+    /// Liquid Glass samples that strip, so on a bannered build the whole header carries the
+    /// channel's saturated tint — and the window title and trailing toolbar buttons have to be
+    /// white to stay legible on it (see ``ChannelBannerHeader`` and ``WindowTitleTint``).
+    var hasChannelBanner: Bool { channel != .release }
+
     /// The channel is fixed at build time by the `NUCLEIC_CHANNEL` setting, which
     /// Package.swift turns into one of these defines. Defaults to `.local` (the `dev`
     /// channel) when nothing is set.
@@ -156,5 +162,68 @@ struct BuildBanner: View {
             let v = version.map { "\($0) " } ?? ""
             return "\(label) — \(v)commit \(build). Not a release build."
         }
+    }
+}
+
+/// Forces white glyphs on the trailing toolbar items while a channel banner is up. The toolbar's
+/// glass sits directly over the banner strip and takes on its tint, so the default `.primary`
+/// label color (a near-black in light mode) all but disappears against the deep red / blue /
+/// gold behind it. On a shipping release there is no banner and the items keep their normal
+/// adaptive color.
+struct ChannelBannerHeader: ViewModifier {
+    var info: BuildInfo = .current
+
+    func body(content: Content) -> some View {
+        if info.hasChannelBanner {
+            content.foregroundStyle(.white).tint(.white)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// See ``ChannelBannerHeader``. Apply to toolbar items that sit over the banner tint.
+    func channelBannerHeader() -> some View { modifier(ChannelBannerHeader()) }
+}
+
+/// Paints the window's *title* white while a channel banner is up. The title is drawn by AppKit
+/// in the titlebar, not by SwiftUI, so `.navigationTitle` gives us no way to color it — instead
+/// find the title `NSTextField` in the window's frame view and set its color directly. Reapplied
+/// on every SwiftUI update (`title` is a stored property so a title change re-runs this), since
+/// AppKit rebuilds that field whenever the title, toolbar, or titlebar layout changes.
+struct WindowTitleTint: NSViewRepresentable {
+    /// The current window title. Not read directly — it exists so a title change invalidates the
+    /// representable and re-runs `updateNSView` against the freshly rebuilt text field.
+    var title: String
+    var info: BuildInfo = .current
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard info.hasChannelBanner else { return }
+        // Hop to the next runloop pass so `nsView.window` is resolved and AppKit has finished
+        // laying the titlebar out (same pattern as the other window configurators in RootView).
+        DispatchQueue.main.async {
+            guard let window = nsView.window, let frame = window.contentView?.superview else { return }
+            for field in Self.titleFields(in: frame, matching: window.title) {
+                field.textColor = .white
+            }
+        }
+    }
+
+    /// Every `NSTextField` under `root` showing `title` — the titlebar's title label, plus the
+    /// duplicate AppKit keeps for the toolbar's own title area in some layouts. Matched on the
+    /// string rather than a private class name so a titlebar reshuffle degrades to a no-op
+    /// (an uncolored title) instead of recoloring some unrelated label.
+    private static func titleFields(in root: NSView, matching title: String) -> [NSTextField] {
+        guard !title.isEmpty else { return [] }
+        var found: [NSTextField] = []
+        var stack = [root]
+        while let view = stack.popLast() {
+            if let field = view as? NSTextField, field.stringValue == title { found.append(field) }
+            stack.append(contentsOf: view.subviews)
+        }
+        return found
     }
 }

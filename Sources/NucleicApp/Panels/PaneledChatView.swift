@@ -133,7 +133,7 @@ struct PaneledChatView: View {
             .onGeometryChange(for: CGSize.self) { $0.size } action: { rootSize = $0 }
         }
         .environment(drag)
-        .toolbar { ToolbarItem { panelsMenu } }
+        .toolbar { ToolbarItem { panelsMenu.channelBannerHeader() } }
         // A file path is worktree-relative to the open chat; clear the shared
         // selection when the chat changes so the Editor never shows another
         // worktree's file.

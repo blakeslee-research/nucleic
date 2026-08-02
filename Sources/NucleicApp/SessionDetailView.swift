@@ -476,6 +476,11 @@ struct SessionDetailView: View {
             _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
         }
         .toolbar {
+            // Every item in this group sits on the trailing end of the unified toolbar, directly
+            // over the channel banner's tint on a non-release build — `.channelBannerHeader()`
+            // turns each white so it stays legible there, and is a no-op on a shipping release
+            // (where the header carries no banner color). It replaces the Git menu's old
+            // unconditional `.tint(.white)`, which was wrong on exactly that release build.
             ToolbarItemGroup {
                 // No Stop item here: the composer's own stop-circle already interrupts the
                 // running turn, and status refreshes itself, so the toolbar stays uncluttered.
@@ -484,6 +489,7 @@ struct SessionDetailView: View {
                         project: project,
                         workingDirectory: session.worktreePath,
                         compact: true)
+                    .channelBannerHeader()
                 }
                 Menu {
                     if nvrsionActive {
@@ -537,16 +543,18 @@ struct SessionDetailView: View {
                 } label: {
                     Label("Git", systemImage: "arrow.triangle.branch")
                 }
-                .tint(.white)
                 .disabled(integrating)
                 .help("Merge, or open this chat's worktree for any git command")
+                .channelBannerHeader()
                 Button { Task { await exportSession() } } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
                 .help("Export the full chat (with backend/debug info) to a file")
+                .channelBannerHeader()
                 Button(role: .destructive) { Task { await store.discardOpenSession() } } label: {
                     Label("Discard", systemImage: "trash")
                 }
+                .channelBannerHeader()
             }
         }
         .alert("Rename chat", isPresented: $renaming) {

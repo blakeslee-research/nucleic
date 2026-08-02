@@ -76,6 +76,7 @@ struct RootView: View {
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
+    @AppStorage(HighContrast.enabledKey) private var highContrast = false
 
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
@@ -315,7 +316,14 @@ struct RootView: View {
         // that smears in the adjacent BuildBanner color. The Settings window has no such
         // opaque fill, which is why its identical sidebar material reads as clear glass.
         .background { WindowTranslucencyConfigurator() }
+        // A bannered (non-release) build tints the whole unified toolbar, so recolor the AppKit
+        // title that sits in it — the toolbar buttons handle themselves via `.channelBannerHeader()`.
+        .background { WindowTitleTint(title: windowTitle) }
         .preferredColorScheme(appearance.colorScheme)
+        // High Contrast swaps values *inside* the theme's `NSColor` providers, which AppKit only
+        // re-resolves on an appearance change — so re-key the tree on the setting to force every
+        // one of them to run again. Only ever costs a rebuild when the user flips the toggle.
+        .id(highContrast)
         // Soften the default near-black used by unstyled labels and sidebar titles in light mode.
         // Explicit semantic/categorical foreground styles below still take precedence.
         .foregroundStyle(AppTheme.defaultText)
@@ -500,7 +508,7 @@ struct RootView: View {
             // read far too tall. The first project header's top inset carries the separation.
             topModeSection
             if store.sidebarProjects.isEmpty {
-                Text("Add a project to begin").foregroundStyle(.secondary)
+                Text("Add a project to begin").foregroundStyle(AppTheme.softText)
             }
             // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
             // list style indents everything nested inside a Section (to reserve room
@@ -540,7 +548,7 @@ struct RootView: View {
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                     if sessions.isEmpty && !searching {
-                        Text("No chats yet").font(.caption).foregroundStyle(.secondary)
+                        Text("No chats yet").font(.caption).foregroundStyle(AppTheme.softText)
                     }
                     // Collapsed projects show only their top few chats; the footer below toggles
                     // it. A search overrides the collapse so every match is visible.
@@ -863,7 +871,7 @@ struct RootView: View {
                         if project.isRemote {
                             Image(systemName: "globe")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppTheme.softText)
                                 .help("\(project.name) is on \(project.hostLabel ?? "another Mac")"
                                     + " — mirrored live over the mesh")
                         }
@@ -873,7 +881,7 @@ struct RootView: View {
                         if move == nil {
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(AppTheme.softTextDim)
                         } else {
                             Text("Moving, this may take a while…")
                                 .font(.caption.weight(.semibold))
@@ -960,7 +968,7 @@ struct RootView: View {
                         } else {
                             Image(systemName: "checkmark.circle")
                                 .font(.title3)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppTheme.softText)
                         }
                     }
                     .buttonStyle(.plain)
@@ -999,7 +1007,7 @@ struct RootView: View {
                                 ProgressView().controlSize(.mini)  // spinning ⇒ actively working
                             }
                             Text(move.phase)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppTheme.softText)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             Button("Cancel") { store.cancelMove(project.id) }
@@ -1034,12 +1042,12 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .frame(width: 8, alignment: .leading)
                 Text("Archived (\(count))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -1063,12 +1071,12 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(collapsed ? 0 : 90))
                     .frame(width: 8, alignment: .leading)
                 Text(collapsed ? "Show \(total - collapsedSessionLimit) more" : "Show less")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -1087,12 +1095,12 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(archivedProjectsExpanded ? 90 : 0))
                     .frame(width: 8, alignment: .leading)
                 Text("Archived Projects (\(count))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -1108,7 +1116,7 @@ struct RootView: View {
         HStack(spacing: 4) {
             Text(project.name)
                 .font(.callout.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.softText)
                 .textCase(nil)
             if project.isNucleicControlled {
                 Image(systemName: "atom")
@@ -1139,10 +1147,10 @@ struct RootView: View {
         HStack(spacing: 6) {
             Image(systemName: "checklist")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.softText)
             Text("To-dos (\(count))")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.softText)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 4)
@@ -1162,7 +1170,7 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "circle")
                     .font(.system(size: 7))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(AppTheme.softTextDim)
                     .frame(width: 8, alignment: .leading)
                 Text(display)
                     .font(.callout)
@@ -1370,10 +1378,10 @@ struct RootView: View {
                 HStack(spacing: 4) {
                     Text(pending.titleLine).lineLimit(1)
                     Image(systemName: "globe")
-                        .font(.system(size: 8)).foregroundStyle(.secondary)
+                        .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                 }
                 Text(store.pendingCovalenceStatus(pending))
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
             }
             Spacer()
         }
@@ -1434,7 +1442,7 @@ struct SessionRow: View {
     /// The dark selection still needs light glyphs. The much softer light selection lets each
     /// glyph keep its normal semantic color instead of turning into a low-contrast white mark.
     private var selectionNeutral: Color {
-        isSelected && colorScheme == .dark ? .white : .secondary
+        isSelected && colorScheme == .dark ? .white : AppTheme.softText
     }
 
     private var selectionAccent: Color {
@@ -1466,32 +1474,32 @@ struct SessionRow: View {
                     // marker; the source name rides its tooltip so it doesn't crowd the row.
                     if let arrivedFromName {
                         Image(systemName: "arrow.down.forward")
-                            .font(.system(size: 8)).foregroundStyle(.secondary)
+                            .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                             .help("Arrived from \(arrivedFromName)")
                     }
                 }
                 HStack(spacing: 4) {
                     if let projectName {
                         Text(projectName)
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
                         // A chat on a peer Mac carries the same globe its project header
                         // shows, so a Recents row (which has no header above it) still reads
                         // its origin at a glance.
                         if let remoteHostName {
                             Image(systemName: "globe")
-                                .font(.system(size: 8)).foregroundStyle(.secondary)
+                                .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                                 .help("On \(remoteHostName) — mirrored live over the mesh")
                         }
-                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                        Text("·").font(.caption2).foregroundStyle(AppTheme.softTextDim)
                     }
                     if let movedToName {
                         Image(systemName: "arrow.up.forward")
-                            .font(.system(size: 8)).foregroundStyle(.secondary)
+                            .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                         Text("Moved to \(movedToName)")
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
                     } else {
                         Text(summary.statusLabel)
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .font(.caption2).foregroundStyle(AppTheme.softText)
                     }
                     if movedToName == nil, let foldedHost = summary.foldedHostLabel {
                         // A chat running on another device — a peer Mac or a Covalence Cloud runner
@@ -1552,7 +1560,7 @@ struct SessionRow: View {
             }
             if let diff = summary.diffStat, diff.filesChanged > 0 {
                 Text("+\(diff.added) −\(diff.removed)")
-                    .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    .font(.caption2.monospaced()).foregroundStyle(AppTheme.softText)
             }
             if movedToName == nil, summary.unseenCompletion {
                 // Unread dot: the chat finished its work and the user hasn't opened it

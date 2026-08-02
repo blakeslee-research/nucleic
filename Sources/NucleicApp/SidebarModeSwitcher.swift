@@ -60,8 +60,12 @@ struct SidebarModeSwitcher: View {
         Button { onSelect(m) } label: {
             HStack(spacing: 5) {
                 icon(m)
+                // `.subheadline` rather than `.caption`: at caption's 10pt these three labels
+                // land on sub-pixel stem widths once a non-Retina external display scales them,
+                // which reads as a soft blur. A point larger puts them back on a weight the
+                // rasterizer can render crisply, and still sits below the row titles below.
                 Text(m.title)
-                    .font(.caption.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .fixedSize()
             }
@@ -70,7 +74,7 @@ struct SidebarModeSwitcher: View {
             // Each segment takes an equal share so the bar spans the column, lining its
             // edges up with the session-row members below it.
             .frame(maxWidth: .infinity)
-            .foregroundStyle(selected ? .primary : tint(m))
+            .foregroundStyle(selected ? AppTheme.switcherSelectedText : tint(m))
             .background {
                 if selected {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -101,10 +105,10 @@ struct SidebarModeSwitcher: View {
             .animation(.easeInOut(duration: 0.35), value: alarm)
     }
 
-    /// Idle-segment tint: amber on a lock deadlock, otherwise a calm secondary.
+    /// Idle-segment tint: amber on a lock deadlock, otherwise the sidebar's soft label gray.
     private func tint(_ m: SidebarMode) -> Color {
         if m == .control, deadlocked { return palette.attention }
-        return .secondary
+        return AppTheme.softText
     }
 
     private func helpText(_ m: SidebarMode) -> String {

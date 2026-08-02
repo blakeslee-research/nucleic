@@ -39,13 +39,13 @@ struct UpdateSidebarBanner: View {
                         .font(.caption.weight(.semibold))
                     Text("Version \(version) — click to update")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppTheme.softText)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
             }
             .modifier(BannerChrome(tint: palette.accent))
         }

@@ -820,14 +820,15 @@ struct TranscriptRow: View, Equatable {
     /// secondary. A bare sentinel responder ("always-rule", "system") renders name-only.
     private func resolvedByLabel(_ decidedBy: String) -> some View {
         let parts = ResponderLabel.split(decidedBy)
-        var text = Text("Resolved by \(parts.name)").foregroundStyle(.secondary)
+        var text = Text("Resolved by \(parts.name)").foregroundStyle(AppTheme.softText)
         if let fingerprint = parts.fingerprint {
-            let fp = Text(fingerprint).font(.callout.monospaced()).foregroundStyle(.tertiary)
+            let fp = Text(fingerprint).font(.callout.monospaced())
+                .foregroundStyle(AppTheme.softTextDim)
             text = Text("\(text)  \(fp)")
         }
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "arrow.right.circle").font(.caption)
-                .foregroundStyle(Color.secondary).frame(width: 16)
+                .foregroundStyle(AppTheme.softText).frame(width: 16)
             text.font(.callout).lineLimit(2).textSelection(.enabled)
         }
     }
