@@ -2848,7 +2848,10 @@ struct SessionDetailView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // Tighter than the 8pt used between controls *within* a row: the things stacked here are
+        // small pills, a rail and its caption, and a full 8pt gap around each left the card's
+        // lower half reading much taller than the field it belongs to.
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 // A per-session branch name only makes sense on the classic worktree path. nvrsion
                 // sessions share one workspace, so instead of leaking that internal name we show a
@@ -3029,13 +3032,18 @@ struct SessionDetailView: View {
             .disabled(isArchived)
         }
         // Card padding — the chrome inside the glass, in place of the bare top/bottom insets the
-        // divider-ruled strip used to carry.
+        // divider-ruled strip used to carry. The bottom is trimmed below the top: the controls
+        // row ends in a caption line ("GPT-5.6 Sol · Extra") whose descender space already reads
+        // as padding, so matching the top's inset there left the card bottom-heavy.
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 7)
         // Backed by the system Liquid Glass material, exactly like the floating new-chat
         // composer: the input area is a card hovering over the conversation, sampling and
         // refracting the transcript that scrolls behind it — no opaque backing, no divider.
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        // `.clear` rather than `.regular` so it stays a window onto the conversation: the
+        // regular material's frost is nearly opaque over a dark transcript.
+        .glassEffect(.clear, in: .rect(cornerRadius: 16))
         // The glass renders but doesn't hit-test, so give the card a solid hit shape. It now
         // floats over live transcript, so this is load-bearing: without it a click in the gap
         // between two controls would land on the message underneath.
