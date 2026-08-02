@@ -2210,6 +2210,66 @@ import UniformTypeIdentifiers
         #expect(MacVMEngine.ocrFold("Install") != MacVMEngine.ocrFold("Installed"))
     }
 
+    /// The recoveryOS `csrutil` run is answered prompt-driven: the scanner reduces one OCR'd Terminal
+    /// frame to occurrence counts of what csrutil can print, and the typing loop acts only on counts
+    /// rising above a pre-command baseline. Blind fixed-timing answers submitted "y" AS the password
+    /// on the macOS 27 builds that skip the `[y/n]` confirmation and ask for the password directly.
+    @Test func recoveryTerminalScanCountsPromptsAndOutcomes() {
+        // The macOS 27 shape: no confirmation, straight to the getpass prompt.
+        let prompt = MacVMEngine.scanRecoveryTerminal(
+            "-bash-3.2# csrutil disable Enter password for user agent:")
+        #expect(prompt.passwordPrompts == 1)
+        #expect(prompt.confirmPrompts == 0)
+        #expect(prompt.failures == 0)
+        #expect(prompt.successes == 0)
+
+        // The confirmation shape other builds print first.
+        let confirm = MacVMEngine.scanRecoveryTerminal(
+            "Turning off System Integrity Protection requires modifying system security. "
+                + "Allow booting unsigned operating systems? [y/n]:")
+        #expect(confirm.confirmPrompts == 1)
+        #expect(confirm.passwordPrompts == 0)
+
+        // The failure the wrong-prompt answer produced on a live run.
+        let failed = MacVMEngine.scanRecoveryTerminal(
+            "Enter password for user agent: csrutil: failed to set credential: Authentication "
+                + "failure. csrutil: Failed to authenticate.")
+        #expect(failed.failures >= 2)
+        #expect(failed.passwordPrompts == 1)
+
+        let success = MacVMEngine.scanRecoveryTerminal(
+            "Successfully disabled System Integrity Protection. "
+                + "Please restart the machine for the changes to take effect.")
+        #expect(success.successes == 1)
+        #expect(success.failures == 0)
+    }
+
+    /// The recovery Terminal keeps its scrollback, so an earlier attempt's prompt and failure lines
+    /// are still on screen during the next one — presence is not news, only a count RISING above the
+    /// baseline taken just before the command was typed.
+    @Test func recoveryTerminalScanBaselinesSurviveScrollback() {
+        let afterFirstFailure = "-bash-3.2# csrutil disable Enter password for user agent: "
+            + "csrutil: Failed to authenticate."
+        let secondPromptUp = afterFirstFailure
+            + " -bash-3.2# csrutil disable Enter password for user agent:"
+        let baseline = MacVMEngine.scanRecoveryTerminal(afterFirstFailure)
+        let fresh = MacVMEngine.scanRecoveryTerminal(secondPromptUp)
+        #expect(fresh.passwordPrompts > baseline.passwordPrompts)
+        #expect(fresh.failures == baseline.failures)
+    }
+
+    /// Occurrence counting is word-anchored on both ends: "y n" (the fold of "[y/n]") must not match
+    /// inside ordinary words, and back-to-back occurrences must all count.
+    @Test func ocrOccurrencesAreWordAnchored() {
+        #expect(MacVMEngine.ocrOccurrences(of: "y n", in: "[y/n]:") == 1)
+        #expect(MacVMEngine.ocrOccurrences(of: "y n", in: "many nights") == 0)
+        #expect(MacVMEngine.ocrOccurrences(of: "failed", in: "failed failed") == 2)
+        #expect(MacVMEngine.ocrOccurrences(of: "failed", in: "unfailed") == 0)
+        #expect(MacVMEngine.ocrOccurrences(
+            of: "enter password", in: "Enter password for user agent:") == 1)
+        #expect(MacVMEngine.ocrOccurrences(of: "anything", in: "") == 0)
+    }
+
     /// Vision ranks several readings per line and we ask for them; preferring the one carrying more of
     /// this flow's vocabulary recovers a line whose top reading was the damaged one. It must never
     /// invent text — only choose among readings Vision itself proposed — and must keep Vision's own

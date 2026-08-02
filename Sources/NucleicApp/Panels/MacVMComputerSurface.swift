@@ -41,6 +41,9 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     private struct Entry {
         let window: KeyableWindow
+        /// The window's content view: presents `view` scaled-to-fit, so the monitor window's size
+        /// never touches the view's own (fixed) geometry.
+        let container: GuestScalingContainer
         let view: VZVirtualMachineView
     }
     /// Registered live guests. Registration is deliberately framework-light: it creates no view,
@@ -66,6 +69,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     // nonisolated deinit touch these non-Sendable tokens without a concurrency race.
     private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
     private nonisolated(unsafe) var windowCloseObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var backingObserver: NSObjectProtocol?
 
     init() {
         // Attaching or detaching a display makes the WindowServer relocate windows that lie entirely
@@ -88,11 +92,29 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             guard let window = note.object as? NSWindow else { return }
             MainActor.assumeIsolated { self?.handleWindowWillClose(window) }
         }
+        // The guest view's fixed point size is derived from the window's backing scale (see
+        // `applyGuestGeometry`), which changes when the window lands on a display of different
+        // density — e.g. the user drags the diagnostic monitor to a 1× screen. Re-derive it so the
+        // view keeps backing at the guest's native pixels wherever the window lives.
+        backingObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeBackingPropertiesNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let window = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated { self?.handleBackingChange(window) }
+        }
     }
 
     deinit {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         if let windowCloseObserver { NotificationCenter.default.removeObserver(windowCloseObserver) }
+        if let backingObserver { NotificationCenter.default.removeObserver(backingObserver) }
+    }
+
+    /// A window moved to a display with a different backing scale — if it's one of ours, re-fix the
+    /// guest view's point size so it still backs at the guest's native pixels. Ignores other windows.
+    private func handleBackingChange(_ window: NSWindow) {
+        guard let e = entries.first(where: { $0.value.window === window })?.value else { return }
+        applyGuestGeometry(e)
     }
 
     /// A window is closing. If it's one of our on-screen viewers (diagnostic monitor / operator-assist),
@@ -126,22 +148,36 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             // have moved it between a 1× and a 2× screen, which changes the point size that yields the
             // guest's native pixels (see `offScreenContentSize`).
             w.setContentSize(offScreenContentSize(for: w))
+            applyGuestGeometry(e)
             w.setFrameOrigin(Self.offScreenOrigin)
             w.orderFrontRegardless()
         }
     }
 
-    /// The off-screen HID window's content size, in **points**, chosen so that `cacheDisplay` renders
-    /// the guest at its native ``guestPixelWidth``×``guestPixelHeight`` pixels on this host.
+    /// Pin the guest view's own frame to the fixed backend size — the point size whose layer backs at
+    /// the guest's native ``guestPixelWidth``×``guestPixelHeight`` pixels on this host (see
+    /// ``offScreenContentSize(for:)``) — and re-fit the container's presentation around it. The view's
+    /// geometry is the capture + input coordinate space, so it must NEVER follow the window: only the
+    /// container's scaling changes with the diagnostic monitor's size.
+    private func applyGuestGeometry(_ e: Entry) {
+        let size = offScreenContentSize(for: e.window)
+        if e.view.frame.size != size { e.view.setFrameSize(size) }
+        e.view.setFrameOrigin(.zero)
+        e.container.applyScaling()
+    }
+
+    /// The guest view's **fixed point size** (and the off-screen HID window's content size), chosen so
+    /// the view's layer backs at the guest's native ``guestPixelWidth``×``guestPixelHeight`` pixels on
+    /// this host.
     ///
-    /// `bitmapImageRepForCachingDisplay` allocates at the view's *backing scale*, so the pixels a grab
-    /// can contain are `points × backingScaleFactor` — and the backing scale belongs to the **host's**
-    /// display, not the guest's. A 1920×1200-pt view therefore yielded the guest's native 3840×2400
-    /// only on a Retina host; on a 1× host every grab was a 2:1 downsample of the guest's panel before
-    /// anything else touched it. That is invisible in a screenshot and fatal to OCR, and it made the
-    /// MDM approval loop's reliability depend on which display the user happened to be running on.
-    /// Sizing in the opposite direction removes the host from the equation: 1920 pt @ 2× and 3840 pt
-    /// @ 1× both grab 3840 px.
+    /// A view's layer backing is `points × backingScaleFactor` — and the backing scale belongs to the
+    /// **host's** display, not the guest's. A 1920×1200-pt view therefore carried the guest's native
+    /// 3840×2400 only on a Retina host; on a 1× host every grab was a 2:1 downsample of the guest's
+    /// panel before anything else touched it. That is invisible in a screenshot and fatal to OCR, and
+    /// it made the MDM approval loop's reliability depend on which display the user happened to be
+    /// running on. Sizing in the opposite direction removes the host from the equation: 1920 pt @ 2×
+    /// and 3840 pt @ 1× both back 3840 px. `grabFramebuffer` then renders that into an explicit
+    /// native-pixel rep, so captures are the same fixed size everywhere.
     ///
     /// Input coordinates are unaffected — `guestPoint` maps the 1920×1200 input space through the
     /// view's *live* bounds — and ``capture(name:)`` still normalizes to 1920×1200, so the public
@@ -177,15 +213,20 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let frame = NSRect(x: 0, y: 0, width: Self.fbWidth, height: Self.fbHeight)
         let view = VZVirtualMachineView(frame: frame)
         view.virtualMachine = vm
+        // The guest's display mode is part of the fixed backend contract (makeGraphics' 3840×2400@2×
+        // panel); the view must never renegotiate it to chase a window size.
+        view.automaticallyReconfiguresDisplay = false
         // Off-screen (agent-driven) the view must NEVER capture the user's physical keyboard: the agent
         // injects HID by handing synthesized events straight to the view's responder (`postStroke` /
         // `postMouse`), which needs neither a key window nor system-key capture. `capturesSystemKeys` is
         // turned on ONLY while the window is deliberately on-screen for the diagnostic monitor /
         // operator-assist hand-off, where the user IS driving the guest (see `setWindowOnScreen`).
         view.capturesSystemKeys = false
-        // Scale with the window so the diagnostic monitor can present at a smaller size (the view
-        // letterboxes the guest to fit); off-screen it stays at native 1920×1200 for capture/HID.
-        view.autoresizingMask = [.width, .height]
+        // Deliberately NO autoresizing: the view's size is the fixed backend geometry (set by
+        // `applyGuestGeometry`) and must not follow the window. The diagnostic monitor presents it at
+        // any window size through `GuestScalingContainer`'s bounds scaling instead — resizing the view
+        // itself is what made framebuffer grabs (and through them OCR) resolution-dependent on whether
+        // the monitor was open and how big the user had made it.
 
         // Off-screen host window: ordered-in (so the view's Metal layer renders) but positioned far
         // off any display. It must never become key while off-screen — a `VZVirtualMachineView` in a key
@@ -197,7 +238,9 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         // refuses to render an off-screen window, host this view in the VM monitor instead.
         let window = KeyableWindow(
             contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = view
+        let container = GuestScalingContainer(frame: frame)
+        container.addSubview(view)
+        window.contentView = container
         window.isReleasedWhenClosed = false
         // Belt-and-suspenders input lock: while the agent drives, the window must NEVER accept the
         // user's real mouse — even if the WindowServer relocates it onto a live display after a monitor
@@ -209,14 +252,15 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         // changes (see `KeyableWindow.constrainFrameRect` and `reparkOffScreenWindows`).
         window.pinnedOffScreen = true
         // Size for a native-resolution framebuffer grab now that the window exists and can report its
-        // backing scale (the view autoresizes with the content view).
+        // backing scale.
         window.setContentSize(offScreenContentSize(for: window))
         window.setFrameOrigin(Self.offScreenOrigin)
         window.orderFrontRegardless()
         window.makeFirstResponder(view)
 
-        let entry = Entry(window: window, view: view)
+        let entry = Entry(window: window, container: container, view: view)
         entries[name] = entry
+        applyGuestGeometry(entry)
         markUsed(name)
         // Let the newly ordered view commit one frame before its first cacheDisplay. Without this,
         // the first computer-use screenshot after a long headless stretch can race the Metal layer and
@@ -300,8 +344,9 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         let w = e.window
         if visible {
             // Give the (normally off-screen, borderless) HID window real chrome and bring it on-screen.
-            // The VM view scales to fit (autoresizing), so a 1280×800 window shows the whole 1920×1200
-            // guest. Hand the user the keyboard/mouse ONLY for an explicit `interactive` hand-off —
+            // The container presents the guest scaled-to-fit, so a 1280×800 window shows the whole
+            // guest while the VM view itself — the capture/HID backend — keeps its fixed geometry.
+            // Hand the user the keyboard/mouse ONLY for an explicit `interactive` hand-off —
             // where they're deliberately driving the guest; a non-interactive show stays observe-only
             // (unkeyable, no system-key capture), so the guest still can't take the user's input.
             e.view.capturesSystemKeys = interactive
@@ -313,8 +358,11 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             w.ignoresMouseEvents = !interactive
             w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
             w.title = title
+            // Keep user resizes at the guest's aspect so the letterboxed presentation stays edge-to-edge.
+            w.contentAspectRatio = NSSize(width: Self.fbWidth, height: Self.fbHeight)
             w.setContentSize(NSSize(width: 1280, height: 800))
             w.center()
+            applyGuestGeometry(e)
             if interactive {
                 w.makeKeyAndOrderFront(nil)
                 w.makeFirstResponder(e.view)
@@ -361,6 +409,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         w.level = .floating
         w.orderFrontRegardless()               // never makes it key (isKeyable == false)
         w.makeFirstResponder(e.view)
+        applyGuestGeometry(e)
         markUsed(name)
     }
 
@@ -381,6 +430,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         w.orderOut(nil)
         w.styleMask = [.borderless]
         w.setContentSize(offScreenContentSize(for: w))
+        applyGuestGeometry(e)
         w.setFrameOrigin(Self.offScreenOrigin)
         w.orderFrontRegardless()
         markUsed(name)
@@ -445,6 +495,13 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
     /// budget. Boxed for the hop off the main actor: the rep is freshly allocated per call and touched
     /// nowhere else once filled, so the hand-off is safe even though `NSBitmapImageRep` isn't
     /// `Sendable`. Only this step must run on the main actor — every encode is a background task.
+    ///
+    /// The rep is allocated EXPLICITLY at the guest's native ``guestPixelWidth``×``guestPixelHeight``
+    /// pixels — never via `bitmapImageRepForCachingDisplay`, whose pixel size follows the view's
+    /// current presentation. That derivation is what made grabs (and through them OCR) come back at a
+    /// different resolution whenever the diagnostic monitor was open. Setting the rep's point `size`
+    /// to the view's bounds maps the full view onto the full pixel grid, so every grab is the same
+    /// fixed backend size regardless of any window's size or display.
     private func grabFramebuffer(_ name: String) async -> UncheckedSendableBox<NSBitmapImageRep>? {
         guard let e = await activate(name) else { return nil }
         markUsed(name)
@@ -452,7 +509,14 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         // The budget wait yields the main actor; a concurrent VM stop may have detached this entry.
         guard let active = entries[name], active.window === e.window else { return nil }
         let view = active.view
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        guard view.bounds.width > 0, view.bounds.height > 0,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: Self.guestPixelWidth, pixelsHigh: Self.guestPixelHeight,
+                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                  colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return nil }
+        rep.size = view.bounds.size
         view.cacheDisplay(in: view.bounds, to: rep)
         return UncheckedSendableBox(value: rep)
     }
@@ -590,21 +654,21 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
     // MARK: - NSEvent synthesis (delivered to the view; no system event posting ⇒ no permissions)
 
-    /// Guest (top-left origin, 1920×1200 logical) → window point (AppKit bottom-left origin), **scaled
-    /// to the view's current size**.
+    /// Guest (top-left origin, 1920×1200 logical) → **window** point (AppKit bottom-left origin):
+    /// mapped through the view's fixed bounds, then converted to window space.
     ///
-    /// Off-screen the HID window is a native 1920×1200, so this is the identity flip. But when the
-    /// diagnostic monitor / operator-assist viewer is shown, the window is resized (1280×800) and the
-    /// `VZVirtualMachineView` autoresizes to fit — so an event location computed for 1920×1200 lands in
-    /// the wrong place (a base-build double-click on the enrollment row hit the desktop instead). The
-    /// event's `locationInWindow` must be in the *current* window/view space, so scale by the view's
-    /// live bounds; VZ maps that back to the guest. Reduces to `(x, 1200−y)` when the view is 1920×1200.
+    /// The view's bounds are the fixed backend geometry (`applyGuestGeometry`) — they never follow the
+    /// diagnostic monitor. What DOES change when the monitor is shown is the container's presentation
+    /// scaling, and `convert(_:to:)` folds exactly that (scale + letterbox offset) into the event's
+    /// `locationInWindow`; VZ maps it back to the guest. Off-screen the container is identity, so this
+    /// reduces to the plain flip-and-scale.
     private func guestPoint(_ x: Int, _ y: Int, in view: NSView) -> NSPoint {
         let w = view.bounds.width, h = view.bounds.height
         guard w > 0, h > 0 else { return NSPoint(x: CGFloat(x), y: CGFloat(Self.fbHeight - y)) }
-        return NSPoint(
+        let viewPoint = NSPoint(
             x: CGFloat(x) / CGFloat(Self.fbWidth) * w,
             y: (1 - CGFloat(y) / CGFloat(Self.fbHeight)) * h)
+        return view.convert(viewPoint, to: nil)
     }
 
     private struct MouseStep {
@@ -742,6 +806,35 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
 
 extension NSEvent.EventType {
     fileprivate var isMouseDown: Bool { self == .leftMouseDown || self == .rightMouseDown }
+}
+
+/// The surface window's content view: presents the fixed-size guest view scaled-to-fit (letterboxed,
+/// aspect-preserving) at ANY window size via **bounds scaling**, so showing or resizing the diagnostic
+/// monitor never resizes the `VZVirtualMachineView` itself. The view's own bounds — the capture and
+/// input coordinate space, sized by `applyGuestGeometry` — stay fixed; only this container's bounds
+/// transform changes, and `guestPoint`'s `convert(_:to:)` folds it into synthesized event locations
+/// (AppKit routes the user's real monitor clicks through the same transform).
+private final class GuestScalingContainer: NSView {
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyScaling()
+    }
+
+    /// Recompute the bounds transform that fits the guest subview into the current frame. Identity
+    /// when they already match (the off-screen / headless-render configurations).
+    func applyScaling() {
+        guard let guest = subviews.first,
+              guest.frame.width > 0, guest.frame.height > 0,
+              frame.width > 0, frame.height > 0
+        else { return }
+        let scale = min(frame.width / guest.frame.width, frame.height / guest.frame.height)
+        let bounds = NSSize(width: frame.width / scale, height: frame.height / scale)
+        setBoundsSize(bounds)
+        // Center the guest in the letterboxed axis (origin 0 when the aspects match).
+        setBoundsOrigin(NSPoint(
+            x: -(bounds.width - guest.frame.width) / 2,
+            y: -(bounds.height - guest.frame.height) / 2))
+    }
 }
 
 /// A borderless window whose ability to become key/main is opt-in via ``isKeyable``, defaulting to
