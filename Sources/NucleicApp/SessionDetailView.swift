@@ -1584,6 +1584,12 @@ struct SessionDetailView: View {
         /// approached quadratic work while scrolling through a long transcript.
         private var segmentHeights:
             [TranscriptRenderLengthContext: [TranscriptRenderSegmentIdentity: Double]] = [:]
+        /// Segments whose Markdown finished a warm pass and mounted real content at least once.
+        /// Row readiness used to live only in each recycled row's `@State`; when the table
+        /// released a scrolled-away row, that state vanished and scrolling back re-showed the
+        /// placeholder, replaying the placeholder→content height change as a visible jump.
+        /// Unobserved on purpose — rows consult it while they mount, never through the List body.
+        private var readySegments: Set<TranscriptRenderSegmentIdentity> = []
         private var lengthUpdatedAt: [TranscriptRenderLengthContext: Date] = [:]
         /// Per-session debounce: a streaming tail can report several intermediate heights per
         /// second. Persist only the last settled measurement, and never perform sidecar I/O on the
@@ -1636,6 +1642,15 @@ struct SessionDetailView: View {
             lengthSaveTasks = [:]
             segmentHeights = [:]
             lengthUpdatedAt = [:]
+            readySegments = []
+        }
+
+        func isSegmentReady(_ segment: TranscriptRenderSegmentIdentity) -> Bool {
+            readySegments.contains(segment)
+        }
+
+        func markSegmentReady(_ segment: TranscriptRenderSegmentIdentity) {
+            readySegments.insert(segment)
         }
 
         func installLengthLookup(_ lookup: TranscriptRenderLengthLookup) {
@@ -2226,6 +2241,10 @@ struct SessionDetailView: View {
         let renderedSessionID = projection.revision.session
         let hydrationToken = transcriptSegmentHydrationToken(for: projection)
         let tailSegmentID = projection.segments.last?.id
+        // Once the continuous warm pass has parsed the whole history, every row can mount its
+        // real content synchronously: the row then realizes at its final height and there is no
+        // later placeholder→content swap to shift the document under an in-flight scroll.
+        let markdownFullyWarm = transcriptMarkdownReadyHydrationToken == hydrationToken
         return List {
             if reserveCardSpace {
                 virtualizedTranscriptRow(top: 14) {
@@ -2249,11 +2268,16 @@ struct SessionDetailView: View {
                         length: segment.length,
                         fontSize: transcriptFontSize,
                         reservedHeight: reservedHeight,
-                        initiallyReady: segment.id == tailSegmentID,
+                        mountsReady: segment.id == tailSegmentID
+                            || markdownFullyWarm
+                            || projectionCache.isSegmentReady(identity),
                         onMeasured: { height in
                             recordTranscriptSegmentHeight(
                                 height, identity: identity, context: lengthContext,
                                 sessionID: renderedSessionID)
+                        },
+                        onReady: {
+                            projectionCache.markSegmentReady(identity)
                         },
                         onPriorityMount: {
                             await prepareVisibleTranscriptSegment(
@@ -3517,13 +3541,22 @@ private struct TranscriptChunkPlaceholder: View {
 
 /// A stable native-list slot whose readiness belongs to the recycled row, not the transcript root.
 /// The placeholder and real content are mutually exclusive branches and swap without animation.
+///
+/// `mountsReady` is the caller's synchronous verdict (tail segment, completed warm pass, or a
+/// segment that already mounted once, remembered in the unobserved `ProjectionCache`). A ready
+/// mount realizes the row at its final height in one pass; the async placeholder→content swap —
+/// each one a height correction that shifts the document under an in-flight scroll — remains only
+/// for genuinely cold segments. Local `@State` still carries readiness earned by this row's own
+/// prewarm across re-renders, because `mountsReady` was captured before that prewarm finished.
 private struct TranscriptRenderSegmentSlot<Content: View>: View {
     let seed: Int
     let identity: TranscriptRenderSegmentIdentity
     let length: Int
     let fontSize: CGFloat
     let reservedHeight: CGFloat
+    let mountsReady: Bool
     let onMeasured: (CGFloat) -> Void
+    let onReady: () -> Void
     let onPriorityMount: () async -> Bool
     let content: Content
 
@@ -3535,8 +3568,9 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
         length: Int,
         fontSize: CGFloat,
         reservedHeight: CGFloat,
-        initiallyReady: Bool,
+        mountsReady: Bool,
         onMeasured: @escaping (CGFloat) -> Void,
+        onReady: @escaping () -> Void,
         onPriorityMount: @escaping () async -> Bool,
         @ViewBuilder content: () -> Content
     ) {
@@ -3545,15 +3579,19 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
         self.length = length
         self.fontSize = fontSize
         self.reservedHeight = reservedHeight
+        self.mountsReady = mountsReady
         self.onMeasured = onMeasured
+        self.onReady = onReady
         self.onPriorityMount = onPriorityMount
         self.content = content()
-        _readyIdentity = State(initialValue: initiallyReady ? identity : nil)
+        _readyIdentity = State(initialValue: mountsReady ? identity : nil)
     }
+
+    private var isReady: Bool { mountsReady || readyIdentity == identity }
 
     var body: some View {
         Group {
-            if readyIdentity == identity {
+            if isReady {
                 content
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                         onMeasured(height)
@@ -3564,11 +3602,15 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
             }
         }
         .task(id: identity) {
-            guard readyIdentity != identity else { return }
+            if isReady {
+                onReady()
+                return
+            }
             guard await onPriorityMount(), !Task.isCancelled else { return }
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) { readyIdentity = identity }
+            onReady()
         }
     }
 }
