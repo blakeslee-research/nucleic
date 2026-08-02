@@ -1378,9 +1378,12 @@ struct NewChatComposerOverlay: View {
             ZStack {
                 // The dimming veil the sheet presentation used to provide, and the
                 // click-outside-to-close surface: a click anywhere off the card dismisses.
-                Color.black.opacity(0.22)
-                    .contentShape(Rectangle())
-                    .onTapGesture { close() }
+                // The veil is deliberately scroll-transparent — a wheel or trackpad scroll
+                // with the cursor off the card keeps scrolling whatever sits beneath it
+                // (transcript, dashboard), Spotlight-style; only clicks are claimed. The
+                // color itself never hit-tests: `ScrollPassthroughVeil` owns all routing.
+                ScrollPassthroughVeil(onClick: close)
+                    .background { Color.black.opacity(0.22).allowsHitTesting(false) }
                 NewChatComposer(
                     draft: $draft, floating: true,
                     background: request.background,
@@ -1416,6 +1419,55 @@ struct NewChatComposerOverlay: View {
     /// Retire the presentation request — the single source of truth for the panel being open.
     private func close() {
         store.newChatComposerRequest = nil
+    }
+}
+
+/// The overlay veil's event surface: claims clicks (close the panel) while letting scroll
+/// events fall through to the content beneath the veil, so the background stays scrollable
+/// while the composer floats over it. Scroll-wheel events are re-dispatched by hit-testing
+/// the window with this view opted out (see `hitTest`), which finds the scroll view (or any
+/// scrollable ancestor chain) under the cursor exactly as if the veil weren't there. Pure
+/// SwiftUI can't express this split — a hit-testable view swallows scrolls, a non-hit-testable
+/// one gives up clicks too — hence the AppKit escape hatch.
+private struct ScrollPassthroughVeil: NSViewRepresentable {
+    var onClick: () -> Void
+
+    func makeNSView(context: Context) -> VeilView {
+        let view = VeilView()
+        view.onClick = onClick
+        return view
+    }
+
+    func updateNSView(_ nsView: VeilView, context: Context) {
+        nsView.onClick = onClick
+    }
+
+    final class VeilView: NSView {
+        var onClick: (() -> Void)?
+        /// True while a scroll event is being re-dispatched, so the window hit-test that
+        /// finds the forwarding target skips this view (and can't loop back into it).
+        private var routingScroll = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            routingScroll ? nil : super.hitTest(point)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            onClick?()
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            guard !routingScroll,
+                  let contentView = window?.contentView,
+                  let frameView = contentView.superview else { return }
+            routingScroll = true
+            defer { routingScroll = false }
+            // `hitTest` expects the point in the receiver's superview's coordinates.
+            let point = frameView.convert(event.locationInWindow, from: nil)
+            guard let target = contentView.hitTest(point),
+                  target !== self, !target.isDescendant(of: self) else { return }
+            target.scrollWheel(with: event)
+        }
     }
 }
 

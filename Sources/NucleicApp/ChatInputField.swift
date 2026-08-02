@@ -161,6 +161,12 @@ struct ChatInputField: NSViewRepresentable {
         scroll.autohidesScrollers = true
         // Overlay from the start; the override above keeps AppKit from switching it back.
         scroll.scrollerStyle = .overlay
+        // The field never scrolls horizontally (the container tracks the view's width), so a
+        // trackpad swipe must not rubber-band sideways either. Vertical elasticity is managed
+        // dynamically in `recomputeHeight()` — none until the text actually overflows, so a
+        // fitted field doesn't scroll or bounce at all.
+        scroll.horizontalScrollElasticity = .none
+        scroll.verticalScrollElasticity = .none
 
         context.coordinator.textView = textView
         context.coordinator.scrollView = scroll
@@ -286,6 +292,17 @@ struct ChatInputField: NSViewRepresentable {
             let windowHalf = referenceWindow.map { $0.contentLayoutRect.height / 2 }
             let maxH = max(minH, windowHalf ?? (lineHeight * 6 + inset))
             let clamped = min(max(content, minH), maxH)
+            // Scrolling (and its rubber-band) becomes available only once the text overflows
+            // the field's visible frame; a fitted field must not scroll or bounce at all.
+            // Compare against the clip view's real laid-out height, not `clamped`: the caller
+            // can frame the field shorter than the fitted height (the floating panel's
+            // `maxEntryHeight`, the home hero's floor), and the clip bounds are the one
+            // ground truth for what is actually visible. Runs ahead of the height guard
+            // below — overflow can change while the fitted height stays pinned at its cap.
+            if let scrollView {
+                let overflows = content > scrollView.contentView.bounds.height + 0.5
+                scrollView.verticalScrollElasticity = overflows ? .automatic : .none
+            }
             guard abs(parent.height - clamped) > 0.5 else { return }
             // Defer the binding write: recompute can fire from inside a SwiftUI
             // update (updateNSView) or AppKit layout pass.
