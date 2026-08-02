@@ -60,6 +60,9 @@ struct NewChatComposer: View {
     /// these values leave the Intelligence rail visible at their closest matching detent.
     @State private var routedManualModel: String?
     @State private var routedManualEffort: String?
+    /// The rail setting that was visible before typed override syntax took control. Removing the
+    /// token restores it, so trying an override never silently changes automatic routing policy.
+    @State private var preComposerOverrideIntelligenceLevel: IntelligenceLevel?
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
     @State private var useWorktree = true
@@ -124,14 +127,32 @@ struct NewChatComposer: View {
             // 700 ms of quiet. The service filters punctuation/typo-sized edits after a
             // verdict, avoiding repeated AFM/escalation work on changes that cannot affect routing.
             .task(id: purposeClassificationTaskID) {
+                let prompt = composerModelOverride?.promptText(in: draft) ?? draft
                 guard intelligenceRoutingActive, !orchestraSelected,
                       !hasRoutedManualSelection,
                       let purposeService,
-                      purposeService.prepareDraftChange(draft)
+                      purposeService.prepareDraftChange(prompt)
                 else { return }
                 try? await Task.sleep(for: .milliseconds(700))
                 guard !Task.isCancelled else { return }
-                await purposeService.draftChanged(draft)
+                await purposeService.draftChanged(prompt)
+            }
+            .onChange(of: composerModelOverride?.selection) { old, selection in
+                intelligenceLevelPreview = nil
+                orchestraPreviewActive = nil
+                if let selection {
+                    if old == nil { preComposerOverrideIntelligenceLevel = intelligenceLevel }
+                    intelligenceLevel = closestIntelligenceLevel(
+                        toModel: selection.model, effort: selection.effort)
+                } else if old != nil, let previous = preComposerOverrideIntelligenceLevel {
+                    intelligenceLevel = previous
+                    preComposerOverrideIntelligenceLevel = nil
+                }
+            }
+            .onChange(of: purposeService?.verdict?.purpose) { _, _ in
+                guard let selection = composerModelOverride?.selection else { return }
+                intelligenceLevel = closestIntelligenceLevel(
+                    toModel: selection.model, effort: selection.effort)
             }
             .onChange(of: orchestraSelected) { _, selected in
                 intelligenceLevelPreview = nil
@@ -342,7 +363,9 @@ struct NewChatComposer: View {
                     // ⌘⌥-arrow moves the Intelligence rail from inside the field. Only offered
                     // while the rail is actually on screen; otherwise the model/effort menus
                     // are the control and the chord is left alone.
-                    onIntelligenceStep: intelligenceRoutingActive ? { stepIntelligence($0) } : nil,
+                    onIntelligenceStep: intelligenceRoutingActive && composerModelOverride == nil
+                        ? { stepIntelligence($0) } : nil,
+                    modelOverride: composerModelOverride,
                     autoFocus: floating)
                     .frame(height: entryFrameHeight)
                     .padding(8)
@@ -405,14 +428,14 @@ struct NewChatComposer: View {
                         IntelligenceSlider(
                             level: intelligenceLevelBinding,
                             orchestraTier: orchestraTierBinding,
-                            enabled: routedRouteAvailable,
+                            enabled: routedRouteAvailable && composerModelOverride == nil,
                             orchestraAvailable: isControlProject,
                             animationsSettled: layoutAnimationsEnabled,
                             composerText: draft,
                             routeDescription: routedAccessibilityDescription,
                             routePending: routedPreviewPending,
-                            unavailableReason: routedRouteAvailable
-                                ? nil : routedResolution.reason,
+                            unavailableReason: composerOverrideLockReason
+                                ?? (routedRouteAvailable ? nil : routedResolution.reason),
                             onLevelPreviewChanged: { preview in
                                 if intelligenceLevelPreview != preview {
                                     intelligenceLevelPreview = preview
@@ -563,7 +586,8 @@ struct NewChatComposer: View {
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
 
     private var composerOrchestraActive: Bool {
-        orchestraPreviewActive ?? orchestraSelected
+        if composerModelOverride != nil { return false }
+        return orchestraPreviewActive ?? orchestraSelected
     }
 
     /// Whether Orchestra is the selected mode, computed *without* going through `effectiveModel`
@@ -579,10 +603,11 @@ struct NewChatComposer: View {
     private var orchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
         Binding(
             get: {
-                guard orchestraSelected else { return nil }
+                guard composerModelOverride == nil, orchestraSelected else { return nil }
                 return .orchestra
             },
             set: { tier in
+                guard composerModelOverride == nil else { return }
                 if let tier {
                     clearRoutedManualSelection()
                     intelligenceLevel = tier.level
@@ -682,12 +707,31 @@ struct NewChatComposer: View {
         routedManualModel != nil && routedManualEffort != nil
     }
 
+    /// A valid typed directive controls the same concrete pair as a routed-label manual pick, but
+    /// remains separate so deleting the token restores whatever rail/manual state preceded it.
+    private var composerModelOverride: ComposerModelOverride? {
+        ComposerModelOverride.parse(in: draft, codexPro: store.isCodexPro)
+    }
+
+    private var composerOverrideLockReason: String? {
+        guard let selection = composerModelOverride?.selection else { return nil }
+        return "Locked by /override: \(ModelCatalog.displayName(selection.model)) · "
+            + ModelCatalog.effortDisplayName(selection.effort)
+    }
+
     /// Touching the rail means “route this level” again. The setter intentionally clears a
     /// routed manual pair even if the user lands on the detent already shown by that pair.
     private var intelligenceLevelBinding: Binding<IntelligenceLevel> {
         Binding(
-            get: { intelligenceLevel },
+            get: {
+                guard let selection = composerModelOverride?.selection else {
+                    return intelligenceLevel
+                }
+                return closestIntelligenceLevel(
+                    toModel: selection.model, effort: selection.effort)
+            },
             set: { next in
+                guard composerModelOverride == nil else { return }
                 clearRoutedManualSelection()
                 intelligenceLevel = next
             })
@@ -696,9 +740,14 @@ struct NewChatComposer: View {
     /// Include mode in the debounce identity so returning from a manual override or Orchestra
     /// classifies an already-typed draft without requiring one more keystroke.
     private var purposeClassificationTaskID: String {
-        "\(PromptPurposeService.normalizedHash(draft)):"
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        let overrideID = composerModelOverride.map {
+            "\($0.selection.model):\($0.selection.effort)"
+        } ?? "automatic"
+        return "\(PromptPurposeService.normalizedHash(prompt)):"
             + "\(intelligenceRoutingActive):\(orchestraSelected):"
-            + "\(hasRoutedManualSelection):\(purposeService != nil)"
+            + "\(hasRoutedManualSelection):\(overrideID):"
+            + "\(purposeService != nil)"
     }
 
     /// The Settings provider pin, resolved ("" = any connected).
@@ -757,11 +806,13 @@ struct NewChatComposer: View {
     /// space doesn't count as a prompt — it matches `PromptPurposeService`, which normalizes the
     /// same draft to empty and leaves its preview state idle.
     private var draftIsBlank: Bool {
-        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        return prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var routedPreviewPending: Bool {
-        !orchestraSelected
+        composerModelOverride == nil
+            && !orchestraSelected
             && !hasRoutedManualSelection
             && purposeService?.previewState.isPending == true
     }
@@ -769,6 +820,9 @@ struct NewChatComposer: View {
     /// No draft means there is no prompt-specific decision to announce. Orchestra is already a
     /// concrete parent-model/mode choice; ordinary routing appears only after classification.
     private var routedPreviewModel: String? {
+        if intelligenceLevelPreview == nil, let selection = composerModelOverride?.selection {
+            return selection.model
+        }
         if composerOrchestraActive {
             return store.defaultSupervisorModel ?? ModelCatalog.fallbackSupervisorModel
         }
@@ -782,6 +836,9 @@ struct NewChatComposer: View {
     }
 
     private var routedPreviewEffort: String? {
+        if intelligenceLevelPreview == nil, let selection = composerModelOverride?.selection {
+            return selection.effort
+        }
         if composerOrchestraActive { return ModelCatalog.orchestraEffort }
         if intelligenceLevelPreview == nil, hasRoutedManualSelection {
             return routedManualEffort
@@ -794,7 +851,7 @@ struct NewChatComposer: View {
     /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
     /// Inert when the rail is disabled, matching the slider, which ignores its own keys there.
     private func stepIntelligence(_ delta: Int) {
-        guard routedRouteAvailable else { return }
+        guard routedRouteAvailable, composerModelOverride == nil else { return }
         guard let next = IntelligenceRailStep.stepped(
             from: intelligenceLevel,
             orchestraTier: orchestraSelected ? .orchestra : nil,
@@ -834,7 +891,8 @@ struct NewChatComposer: View {
             .overlay {
                 if let model, let effort,
                    !routedPreviewPending,
-                   !composerOrchestraActive
+                   !composerOrchestraActive,
+                   composerModelOverride == nil
                 {
                     Menu {
                         routedSelectionMenu(currentModel: model, currentEffort: effort)
@@ -981,7 +1039,13 @@ struct NewChatComposer: View {
     /// Intelligence router made the pick. Routed sends resolve against the *final* draft —
     /// a cached verdict answers instantly; an in-flight classification gets a short grace
     /// wait; otherwise the deterministic heuristic answers (never a visible stall).
-    private func resolveStartSelection(for text: String) async -> (model: String, effort: String, routing: RoutingNote?) {
+    private func resolveStartSelection(
+        for text: String,
+        composerOverride: ComposerModelOverride.Selection? = nil
+    ) async -> (model: String, effort: String, routing: RoutingNote?) {
+        if let composerOverride {
+            return (composerOverride.model, composerOverride.effort, nil)
+        }
         if !orchestraSelected, let routedManualModel, let routedManualEffort {
             return (routedManualModel, routedManualEffort, nil)
         }
@@ -1121,6 +1185,7 @@ struct NewChatComposer: View {
     /// selection mode own their model choice, so only a fully automatic route is gated here.
     private var routedRouteAvailable: Bool {
         !intelligenceRoutingActive
+            || composerModelOverride != nil
             || hasRoutedManualSelection
             || orchestraSelected
             || routedResolution.isAvailable
@@ -1132,7 +1197,8 @@ struct NewChatComposer: View {
     /// the thing that lights the send button.
     private var canStart: Bool {
         guard routedRouteAvailable else { return false }
-        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // An ephemeral chat has no project and no attachments — text is the only requirement.
         if ephemeralMode { return hasText }
         // A project chat needs a resolved project selection (the send button would otherwise start
@@ -1144,7 +1210,9 @@ struct NewChatComposer: View {
     /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
     /// attachments on their own (which the stash carries along with the prompt).
     private var hasStashableDraft: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        return !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
     }
 
     /// Set the typed prompt (and anything staged with it) aside and clear the composer, tagged
@@ -1175,10 +1243,12 @@ struct NewChatComposer: View {
             branch: branchChoiceApplies ? effectiveBranch : nil,
             useWorktree: branchChoiceApplies ? useWorktree : nil,
             intelligence: intelligenceRoutingActive && !hasRoutedManualSelection
+                && composerModelOverride == nil
                 ? intelligenceLevel : nil,
-            orchestra: orchestraSelected ? true : nil,
-            model: routedManualModel ?? (intelligenceRoutingActive ? nil : effectiveModel),
-            effort: routedManualEffort
+            orchestra: composerModelOverride == nil && orchestraSelected ? true : nil,
+            model: composerModelOverride?.selection.model
+                ?? routedManualModel ?? (intelligenceRoutingActive ? nil : effectiveModel),
+            effort: composerModelOverride?.selection.effort ?? routedManualEffort
                 ?? (intelligenceRoutingActive || orchestraSelected ? nil : effectiveEffort),
             auto: effectiveAuto,
             ship: ephemeralMode || isRemoteProject ? nil : effectiveShip,
@@ -1261,7 +1331,9 @@ struct NewChatComposer: View {
             store.lastError = routedResolution.reason
             return
         }
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typedOverride = composerModelOverride
+        let trimmed = (typedOverride?.promptText(in: draft) ?? draft)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         // Ephemeral, out-of-project (Scratch) chat: no project/branch/worktree/ship — it runs the
         // full agent in a disposable scratch dir and opens in its own popup window (never the main
         // detail pane, whose sidebar has no reserved project to reveal). `background` is irrelevant
@@ -1272,7 +1344,8 @@ struct NewChatComposer: View {
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
-                let picked = await resolveStartSelection(for: trimmed)
+                let picked = await resolveStartSelection(
+                    for: trimmed, composerOverride: typedOverride?.selection)
                 if let id = await store.startEphemeralChat(
                     message: text, model: picked.model, effort: picked.effort,
                     routing: picked.routing, auto: auto) {
@@ -1301,7 +1374,8 @@ struct NewChatComposer: View {
             Task {
                 // The wire start carries only the concrete strings; the routing note stays
                 // local (the owner records its own if it routes).
-                let picked = await resolveStartSelection(for: trimmed)
+                let picked = await resolveStartSelection(
+                    for: trimmed, composerOverride: typedOverride?.selection)
                 await store.startRemoteChat(
                     in: summary, message: text, model: picked.model, effort: picked.effort,
                     auto: auto)
@@ -1323,7 +1397,8 @@ struct NewChatComposer: View {
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
-                let picked = await resolveStartSelection(for: trimmed)
+                let picked = await resolveStartSelection(
+                    for: trimmed, composerOverride: typedOverride?.selection)
                 await store.dispatchChatToMesh(
                     project: project, message: text, model: picked.model,
                     effort: picked.effort, auto: auto)
@@ -1347,7 +1422,8 @@ struct NewChatComposer: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
-            let picked = await resolveStartSelection(for: trimmed)
+            let picked = await resolveStartSelection(
+                for: trimmed, composerOverride: typedOverride?.selection)
             await store.startChat(
                 in: project, message: text, model: picked.model, effort: picked.effort,
                 routing: picked.routing,
