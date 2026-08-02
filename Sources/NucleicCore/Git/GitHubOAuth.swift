@@ -24,13 +24,15 @@ import FoundationNetworking
 public struct GitHubOAuth: Sendable {
     // MARK: - Client configuration
 
-    /// The OAuth App client id compiled into Nucleic, or empty when none has been baked in.
+    /// The OAuth App client id compiled into Nucleic.
     ///
-    /// GitHub publishes no shared client id, so this is a Nucleic-owned OAuth App registered at
-    /// <https://github.com/settings/developers> with **Enable Device Flow** checked. A client id is
-    /// public (the device flow has no secret), so shipping it here is safe. Until one is baked in,
-    /// the user can paste their own into Settings ▸ Git, which is what ``clientID`` prefers.
-    public static let builtInClientID = ""
+    /// GitHub publishes no shared client id the way Anthropic and OpenAI do for their CLIs, so this
+    /// is a Nucleic-owned OAuth App registered at <https://github.com/settings/developers> with
+    /// **Enable Device Flow** checked. Shipping it in the binary is correct, not a leak: the device
+    /// flow is a *public client* flow — it authenticates with the client id alone and has no client
+    /// secret to protect (a secret embedded in a distributed app wouldn't be one anyway). A user who
+    /// wants to run sign-in against their own OAuth App overrides it via ``clientIDKey``.
+    public static let builtInClientID = "Ov23liFCGvKvJYcmU8JY"
 
     /// `UserDefaults` override for ``builtInClientID`` — lets a user (or a build that hasn't baked an
     /// app id in yet) point sign-in at their own OAuth App. Plain text, not a secret.
