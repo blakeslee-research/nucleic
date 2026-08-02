@@ -73,19 +73,22 @@ enum AppTheme {
     /// the "Resolved by …" line in a transcript. AppKit's `.secondary` is a 50%-alpha black in
     /// light mode, which sits noticeably paler on the sidebar's tinted panel than it does on
     /// white; this is an opaque gray picked to stay clearly readable there while still reading
-    /// as subordinate to `primaryText`. Dark mode delegates to the system secondary label, which
-    /// already lands right against the deep background.
+    /// as subordinate to `primaryText`. Dark mode is opaque for the same reason rather than
+    /// delegating to the system secondary label: at ~55% white that label washes out against a
+    /// background this deep, so this is an explicit gray one step under `primaryText` — still
+    /// clearly subordinate, but exposed enough to read at a glance.
     static let softText = dynamic(
-        light: NSColor(srgbRed: 0.36, green: 0.36, blue: 0.40, alpha: 1),
-        dark: .secondaryLabelColor,
+        light: NSColor(srgbRed: 0.30, green: 0.30, blue: 0.34, alpha: 1),
+        dark: NSColor(srgbRed: 0.67, green: 0.68, blue: 0.71, alpha: 1),
         contrastLight: NSColor(srgbRed: 0.18, green: 0.18, blue: 0.21, alpha: 1),
         contrastDark: NSColor(srgbRed: 0.84, green: 0.85, blue: 0.87, alpha: 1))
     /// One step below ``softText`` for the least important marks beside it — the "·" separator
     /// between a row's project name and status, and the identity fingerprint trailing a
-    /// "Resolved by" line. Still darker in light mode than the system `.tertiary` it replaces.
+    /// "Resolved by" line. Still darker in light mode — and lighter in dark — than the system
+    /// `.tertiary` it replaces, which at ~25% white all but disappears on the sidebar panel.
     static let softTextDim = dynamic(
-        light: NSColor(srgbRed: 0.50, green: 0.50, blue: 0.54, alpha: 1),
-        dark: .tertiaryLabelColor,
+        light: NSColor(srgbRed: 0.44, green: 0.44, blue: 0.48, alpha: 1),
+        dark: NSColor(srgbRed: 0.53, green: 0.54, blue: 0.57, alpha: 1),
         contrastLight: NSColor(srgbRed: 0.30, green: 0.30, blue: 0.34, alpha: 1),
         contrastDark: NSColor(srgbRed: 0.72, green: 0.73, blue: 0.76, alpha: 1))
     /// Label color for the *selected* segment of the sidebar's mode switcher (Recents / Systems /
