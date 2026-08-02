@@ -19,6 +19,10 @@ struct SettingsView: View {
     /// the initializer would fight the sidebar's selection binding on first render.
     @State private var selection: SettingsPane?
 
+    /// Whether the Settings window is emphasized, which decides how AppKit paints the sidebar's
+    /// selected row (accent blue when it is, a pale gray when it isn't) — see `labelColor(for:)`.
+    @Environment(\.controlActiveState) private var controlActiveState
+
     /// Pins the sidebar open: sets `canCollapse = false` on the AppKit split-view item so the column
     /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
     /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
@@ -83,9 +87,22 @@ struct SettingsView: View {
     private func sidebarSection(_ group: SettingsGroup) -> some View {
         Section(group.title) {
             ForEach(group.panes) { pane in
-                Label(pane.title, systemImage: pane.symbol).tag(pane)
+                Label(pane.title, systemImage: pane.symbol)
+                    .foregroundStyle(labelColor(for: pane))
+                    .tag(pane)
             }
         }
+    }
+
+    /// Foreground for one sidebar row. The selected row sits on the system accent's saturated blue
+    /// capsule, where the window-wide `AppTheme.defaultText` (a near-black in light mode) barely
+    /// separates from it. AppKit would normally invert a selected source-list label to white on its
+    /// own, but that root `.foregroundStyle` overrides it — so state it explicitly here.
+    ///
+    /// Only while the window is emphasized: an unfocused window paints the selection as a pale gray
+    /// instead of accent blue, and white on *that* is the same illegibility in reverse.
+    private func labelColor(for pane: SettingsPane) -> Color {
+        pane == selection && controlActiveState != .inactive ? .white : AppTheme.defaultText
     }
 
     /// The content column for the current selection. Each case is an existing `Form`-based pane view.
