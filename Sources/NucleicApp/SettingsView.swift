@@ -1647,6 +1647,9 @@ private struct GitHubAccessSection: View {
     /// commit against the account whose signing key the managed key is).
     @AppStorage(GitHubCredentialSettings.managedCommitNameKey) private var commitName = ""
     @AppStorage(GitHubCredentialSettings.managedCommitEmailKey) private var commitEmail = ""
+    /// The GitHub OAuth App client id browser sign-in runs against, when the user supplies their own.
+    /// Public (the device flow has no secret), so it's an ordinary preference — see `GitHubOAuth`.
+    @AppStorage(GitHubOAuth.clientIDKey) private var oauthClientID = ""
 
     /// Draft input for the secret being entered; never pre-filled from the Keychain (we don't
     /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
@@ -1667,7 +1670,31 @@ private struct GitHubAccessSection: View {
     /// A failure from generating the managed key.
     @State private var managedError: String?
 
+    /// Where browser sign-in is: idle, asking GitHub for a code, or showing the code and polling.
+    @State private var signInPhase: SignInPhase = .idle
+    /// A failure from the sign-in flow, shown inline under the button.
+    @State private var signInError: String?
+    /// The in-flight sign-in, so Cancel can stop the poll loop.
+    @State private var signInTask: Task<Void, Never>?
+
+    private enum SignInPhase: Equatable {
+        case idle
+        /// Waiting on the device-code request (a single round-trip, so usually a blink).
+        case requesting
+        /// GitHub issued a code; showing it while polling for the user's approval.
+        case awaiting(GitHubOAuth.DeviceCode)
+    }
+
     private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
+
+    /// The OAuth App client id sign-in will use: the user's override, else whatever's baked into the
+    /// build, else `nil` (sign-in unconfigured). Resolved through `@AppStorage` rather than
+    /// `GitHubOAuth.clientID` so the UI updates live as they paste one in.
+    private var resolvedClientID: String? {
+        let override = oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !override.isEmpty { return override }
+        return GitHubOAuth.builtInClientID.isEmpty ? nil : GitHubOAuth.builtInClientID
+    }
 
     /// True when Nucleic Control is in use — either turned on for new projects, or there's already
     /// at least one Control project. Control sessions run in the shared container, which has no other
@@ -1689,7 +1716,7 @@ private struct GitHubAccessSection: View {
 
             switch mode {
             case .none:
-                EmptyView()
+                noCredentialSignIn
             case .token:
                 tokenControls
             case .ssh:
@@ -1720,6 +1747,123 @@ private struct GitHubAccessSection: View {
         }
     }
 
+    // MARK: Sign in with GitHub
+
+    /// What `.none` mode offers: the one-click path, so a user who just wants Nucleic to reach their
+    /// private repos never has to learn what a PAT is. Signing in from here also selects token mode
+    /// (see `finishSignIn`); the pickers above stay for anyone who'd rather supply their own secret.
+    @ViewBuilder private var noCredentialSignIn: some View {
+        gitHubSignIn
+        Text("Without a credential Nucleic reaches only public repositories. Signing in with GitHub "
+            + "sets up token authentication for you — or pick a mode above to supply a token or SSH "
+            + "key yourself.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    /// Browser sign-in via GitHub's device flow (``GitHubOAuth``): Nucleic shows the short user code,
+    /// opens GitHub's approval page, and polls until the user approves — then stores the issued token
+    /// in the same Keychain slot a pasted PAT uses, so nothing downstream can tell the difference.
+    @ViewBuilder private var gitHubSignIn: some View {
+        switch signInPhase {
+        case .idle:
+            Button { startSignIn() } label: {
+                Label("Sign in with GitHub", systemImage: "person.badge.key.fill")
+            }
+            .disabled(resolvedClientID == nil)
+        case .requesting:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Contacting GitHub…").foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel") { cancelSignIn() }
+            }
+        case .awaiting(let device):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Enter this code on GitHub to finish signing in:")
+                HStack(spacing: 8) {
+                    Text(device.userCode)
+                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .textSelection(.enabled)
+                    Button("Copy") { copyToPasteboard(device.userCode) }
+                    Button("Open GitHub") { openVerificationPage(device) }
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Button("Cancel") { cancelSignIn() }
+                }
+            }
+        }
+        if let signInError {
+            Label(signInError, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+        // Only in the way when sign-in has nothing to run against.
+        if resolvedClientID == nil { clientIDEntry }
+    }
+
+    /// GitHub publishes no shared client id the way Anthropic and OpenAI do for their CLIs, so
+    /// sign-in needs an OAuth App. A client id is public (the device flow carries no secret), which
+    /// is why this is a plain text field rather than a Keychain-backed one.
+    @ViewBuilder private var clientIDEntry: some View {
+        LabeledContent("OAuth App client ID") {
+            TextField("Ov23li…", text: $oauthClientID)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 220)
+        }
+        Text("Sign-in uses GitHub's device flow. Register an OAuth App at "
+            + "github.com/settings/developers with “Enable Device Flow” turned on, then paste its "
+            + "client ID here.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func startSignIn() {
+        guard let clientID = resolvedClientID else { return }
+        signInError = nil
+        signInPhase = .requesting
+        signInTask?.cancel()
+        signInTask = Task {
+            let oauth = GitHubOAuth(clientID: clientID)
+            do {
+                let device = try await oauth.requestDeviceCode()
+                signInPhase = .awaiting(device)
+                openVerificationPage(device)
+                finishSignIn(token: try await oauth.pollForToken(device))
+            } catch is CancellationError {
+                signInPhase = .idle
+            } catch {
+                signInPhase = .idle
+                let detail = (error as? GitHubOAuth.OAuthError)?.description
+                    ?? error.localizedDescription
+                signInError = "Sign-in failed: \(detail)"
+            }
+        }
+    }
+
+    /// Store the freshly issued token. A user who signed in from `.none` clearly wants Nucleic
+    /// talking to GitHub, so select token mode for them; a user already on an SSH or Nucleic-managed
+    /// key keeps that transport and just gains the API token `gh` wants (the same slot the SSH modes'
+    /// optional token field fills).
+    private func finishSignIn(token: String) {
+        GitHubCredentialStore.saveToken(token)
+        if mode == .none { modeRaw = GitHubAuthMode.token.rawValue }
+        signInPhase = .idle
+        signInError = nil
+        refreshStoredFlags()
+    }
+
+    private func cancelSignIn() {
+        signInTask?.cancel()
+        signInTask = nil
+        signInPhase = .idle
+    }
+
+    private func openVerificationPage(_ device: GitHubOAuth.DeviceCode) {
+        guard let url = device.verificationURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     // MARK: Token
 
     @ViewBuilder private var tokenControls: some View {
@@ -1727,7 +1871,8 @@ private struct GitHubAccessSection: View {
     }
 
     /// Save/clear UI for the stored PAT. Backed by the one Keychain token slot, so the same secret
-    /// serves token mode (git + gh) and SSH mode (gh API).
+    /// serves token mode (git + gh) and SSH mode (gh API) — and is where browser sign-in deposits
+    /// the token it obtains, which is why signing in is offered right alongside pasting one.
     @ViewBuilder private func tokenEntry() -> some View {
         if tokenStored {
             storedRow(label: "Token saved") {
@@ -1735,6 +1880,10 @@ private struct GitHubAccessSection: View {
                 refreshStoredFlags()
             }
         } else {
+            gitHubSignIn
+            Text("or paste a personal access token")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             SecureField("Personal access token", text: $tokenDraft)
             Button("Save token") {
                 GitHubCredentialStore.saveToken(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines))
