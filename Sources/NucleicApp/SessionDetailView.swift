@@ -2770,7 +2770,7 @@ struct SessionDetailView: View {
                             enabled: !isArchived,
                             orchestraAvailable: isControlProject,
                             animationsSettled: !transcriptSettling,
-                            stopsShimmerAfterRelease: true,
+                            composerText: draft,
                             onLevelPreviewChanged: { preview in
                                 if sliderIntelligenceLevelPreview != preview {
                                     sliderIntelligenceLevelPreview = preview

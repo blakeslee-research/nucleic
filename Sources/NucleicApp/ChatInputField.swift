@@ -177,8 +177,12 @@ struct ChatInputField: NSViewRepresentable {
         guard let textView = scroll.documentView as? ComposerTextView else { return }
         let textChanged = textView.string != text
         if textChanged {
-            textView.string = text
-            context.coordinator.publishComposerTextChange()
+            // `NSTextView.string =` always collapses its selection to the end, even when the
+            // replacement is only SwiftUI catching up with a native edit. Parent invalidations
+            // can land while a mouse click is moving the caret, so keep the active editor's
+            // selection stable across the model-to-view reconciliation.
+            let isActiveEditor = textView.window?.firstResponder === textView
+            textView.replaceString(text, preservingSelection: isActiveEditor)
         }
         apply(to: textView, coordinator: context.coordinator)
         // The composer re-renders with every parent update — every streamed transcript
@@ -227,19 +231,7 @@ struct ChatInputField: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             parent.text = textView.string
-            publishComposerTextChange()
             recomputeHeight()
-        }
-
-        /// Let the in-session Intelligence slider follow this AppKit-backed field without
-        /// coupling the representable to its SwiftUI host. Direct-bound new-chat sliders do
-        /// not consume this compatibility notification.
-        func publishComposerTextChange() {
-            guard let textView, let window = textView.window else { return }
-            NotificationCenter.default.post(
-                name: .composerTextDidChange,
-                object: window,
-                userInfo: [ComposerTextChangeNotification.textKey: textView.string])
         }
 
         /// Make the text view first responder once it has a window — the auto-focus path for a
@@ -351,6 +343,23 @@ final class ComposerTextView: NSTextView {
     var onAttach: (([ComposerAttachment]) -> Void)?
     /// Drag-hover state for the field's drop-zone highlight.
     var onDropTargetedChanged: ((Bool) -> Void)?
+
+    /// Replace externally-owned text without letting AppKit throw away a selection the user is
+    /// actively moving. `NSTextView.string =` unconditionally moves the insertion point to the
+    /// end; clamping also makes this safe when the replacement is shorter than the old draft.
+    func replaceString(_ replacement: String, preservingSelection: Bool) {
+        let ranges = selectedRanges
+        string = replacement
+        guard preservingSelection else { return }
+
+        let upperBound = (replacement as NSString).length
+        selectedRanges = ranges.map { value in
+            let range = value.rangeValue
+            let location = min(range.location, upperBound)
+            let length = min(range.length, upperBound - location)
+            return NSValue(range: NSRange(location: location, length: length))
+        }
+    }
 
     // MARK: Paste
 

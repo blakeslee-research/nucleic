@@ -6,16 +6,6 @@ private func intelligenceShimmerPeriod(fraction: Double) -> Double {
     3.0 - 2.1 * fraction
 }
 
-extension Notification.Name {
-    /// Emitted by `ChatInputField` for the in-session slider, whose large host view keeps its
-    /// existing construction API. The source object is the field's window.
-    static let composerTextDidChange = Notification.Name("nucleic.composerTextDidChange")
-}
-
-enum ComposerTextChangeNotification {
-    static let textKey = "text"
-}
-
 /// The subagent constellation just beyond Max. It selects the existing Orchestra backend mode
 /// while keeping the single-agent capability level at Max.
 enum IntelligenceOrchestraTier: Int, CaseIterable, Identifiable {
@@ -109,9 +99,6 @@ struct IntelligenceSlider: View {
     /// Draft text from the mounting composer. Its changes pause the shimmer while the user is
     /// typing; an empty draft or three seconds without another edit lets it run continuously.
     var composerText: String = ""
-    /// The in-session host's compatibility path: its `ChatInputField` publishes draft changes
-    /// from the active window rather than passing the draft through its currently locked view.
-    var stopsShimmerAfterRelease: Bool = false
     /// During a drag, reports the detent under the pointer before the binding commits on release.
     /// `nil` means the gesture ended and the committed binding is authoritative again.
     var onLevelPreviewChanged: ((IntelligenceLevel?) -> Void)? = nil
@@ -136,7 +123,6 @@ struct IntelligenceSlider: View {
     /// composer's three-second inactivity debounce completes.
     @State private var energyAnimating = true
     @State private var energyRestartGeneration = 0
-    @State private var observedComposerText = ""
     /// The stretch rumble is spaced by actual elastic progress, not pointer-update cadence,
     /// so holding still is silent and fast hardware cannot turn it into a buzz.
     @State private var orchestraRumbleAnchor: Double?
@@ -184,9 +170,6 @@ struct IntelligenceSlider: View {
     private var displayedName: String {
         displayedOrchestraTier?.displayName ?? displayedLevel.displayName
     }
-    private var effectiveComposerText: String {
-        stopsShimmerAfterRelease ? observedComposerText : composerText
-    }
     private var isInteractive: Bool { enabled }
     private var isBright: Bool { enabled || orchestraTier != nil }
 
@@ -233,18 +216,8 @@ struct IntelligenceSlider: View {
                 onLevelPreviewChanged?(nil)
                 onOrchestraPreviewChanged?(nil)
             }
-            .onReceive(NotificationCenter.default.publisher(for: .composerTextDidChange)) {
-                notification in
-                guard stopsShimmerAfterRelease,
-                      let sourceWindow = notification.object as? NSWindow,
-                      sourceWindow === NSApp.keyWindow,
-                      let text = notification.userInfo?[ComposerTextChangeNotification.textKey]
-                        as? String
-                else { return }
-                observedComposerText = text
-            }
-            .task(id: effectiveComposerText) {
-                guard !effectiveComposerText.isEmpty else {
+            .task(id: composerText) {
+                guard !composerText.isEmpty else {
                     energyAnimating = true
                     return
                 }
