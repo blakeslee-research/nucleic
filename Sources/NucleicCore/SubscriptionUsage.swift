@@ -17,7 +17,7 @@ public struct UsageWindow: Sendable, Equatable {
     }
 
     /// The utilization to show at `now`, correcting for stale snapshots across a reset.
-    /// Usage is polled coarsely (every ~2 min; see `AppStore.startQuotaPolling`), so once
+    /// Usage is polled hourly at minute 01 (see `AppStore.startQuotaPolling`), so once
     /// `resetsAt` has passed the cached snapshot still reports the pre-reset percentage
     /// until the next fetch lands. The window has already rolled over and freed its
     /// capacity by then, so a lapsed window reads as empty (0%) rather than showing the

@@ -7,6 +7,34 @@ import Testing
 /// The body below mirrors captures from before and after the July 2026 `limits[]` migration;
 /// re-capture and diff if the indicator ever reads wrong after a CLI/API change.
 struct SubscriptionUsageTests {
+    @Test func nextQuotaPollUsesMinuteOneOfTheCurrentHour() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 8, day: 2, hour: 12, minute: 0, second: 30)))
+
+        let next = AppStore.nextQuotaPollDate(after: now, calendar: calendar)
+
+        #expect(calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second], from: next
+        ) == DateComponents(
+            year: 2026, month: 8, day: 2, hour: 12, minute: 1, second: 0))
+    }
+
+    @Test func nextQuotaPollAdvancesWhenAlreadyAtMinuteOne() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 8, day: 2, hour: 12, minute: 1, second: 0)))
+
+        let next = AppStore.nextQuotaPollDate(after: now, calendar: calendar)
+
+        #expect(calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second], from: next
+        ) == DateComponents(
+            year: 2026, month: 8, day: 2, hour: 13, minute: 1, second: 0))
+    }
+
     private static let sample = Data("""
     {
       "five_hour": { "utilization": 37.0, "resets_at": "2026-06-15T04:29:59.851919+00:00" },
