@@ -168,7 +168,11 @@ struct NewChatComposer: View {
                 }
                 composerCore
             }
-            .padding(20)
+            // Bottom trimmed below the other three, as in the in-session composer: the card ends
+            // in the mode/model row's caption line, whose descender space already reads as
+            // padding, so a matching inset there left the card bottom-heavy.
+            .padding([.horizontal, .top], 20)
+            .padding(.bottom, 14)
             .frame(width: Self.floatingWidth)
             // The destination selector replaced the Cancel button on the project row, so carry
             // Cancel's Escape-to-dismiss here (clicking outside the panel also dismisses — see
@@ -1380,6 +1384,7 @@ extension PurposeVerdict {
 /// ordinary SwiftUI in the app window, so the card simply grows and shrinks with the text.
 struct NewChatComposerOverlay: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
     let request: NewChatComposerRequest
     @State private var draft = ""
 
@@ -1405,8 +1410,10 @@ struct NewChatComposerOverlay: View {
                     initialEphemeral: request.ephemeral,
                     maxEntryHeight: max(60, geo.size.height - Self.entryChromeReserve))
                     // The card keeps its own rounded chrome, backed by the system Liquid Glass
-                    // material so it samples and refracts the pane behind it.
-                    .glassEffect(.regular, in: .rect(cornerRadius: 16))
+                    // material so it samples and refracts the pane behind it — tinted with the
+                    // same ink as the in-session composer (`ComposerGlass`, which carries its own
+                    // light/dark weighting) so the two cards are one surface in two places.
+                    .glassEffect(.regular.tint(ComposerGlass.tint(colorScheme)), in: .rect(cornerRadius: 16))
                     // The glass is only a material — it renders but doesn't hit-test — so
                     // without a solid shape of its own, a click in the empty space *between*
                     // the card's controls would fall through to the veil and close the

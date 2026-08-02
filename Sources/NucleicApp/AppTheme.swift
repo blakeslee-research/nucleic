@@ -247,6 +247,20 @@ enum UltraGlass {
     static let washOpacity = 0.93
 }
 
+/// The ink both composers put in their Liquid Glass. The bare `.regular` material brightens
+/// whatever it samples, so over a dark background the card sits a shade lighter than the surface
+/// around it and reads as a pale slab laid on top rather than a pane of it. A black tint settles it
+/// back down without touching the refraction. Light mode takes much less — the same amount there
+/// would be a gray smudge over an already-pale background.
+///
+/// Shared so the in-session composer and the floating new-chat composer stay the same card: they
+/// are the same control in two places, and a tint that lives in only one of them drifts.
+enum ComposerGlass {
+    static func tint(_ colorScheme: ColorScheme) -> Color {
+        .black.opacity(colorScheme == .dark ? 0.16 : 0.06)
+    }
+}
+
 /// Safari's sidebar glass: the system `.sidebar` material blurring *behind-window* content only
 /// (the desktop — the host window is made non-opaque by `WindowTranslucencyConfigurator`). It
 /// deliberately never samples in-window content, the way `NavigationSplitView`'s built-in Liquid

@@ -2827,14 +2827,9 @@ struct SessionDetailView: View {
     /// Whether there is content and a usable routed destination.
     private var canSend: Bool { hasSendableContent && routedRouteAvailable }
 
-    /// A little ink in the composer's glass. The bare `.regular` material brightens whatever it
-    /// samples, so over a dark transcript the card sat a shade lighter than the pane around it and
-    /// read as a pale bar laid on the chat rather than a pane of it. A black tint settles it back
-    /// down without touching the refraction. Light mode takes much less — the same amount there
-    /// would be a gray smudge over an already-pale background.
-    private var composerGlassTint: Color {
-        .black.opacity(colorScheme == .dark ? 0.16 : 0.06)
-    }
+    /// A little ink in the composer's glass — see `ComposerGlass`, shared with the floating
+    /// new-chat composer so the two cards read as the same surface.
+    private var composerGlassTint: Color { ComposerGlass.tint(colorScheme) }
 
     /// Compensation for the glass's *inactive* appearance. When the window isn't key the system
     /// stops sampling and refracting and substitutes a flat, light material — brighter than the
