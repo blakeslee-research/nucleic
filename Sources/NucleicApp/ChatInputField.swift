@@ -105,6 +105,9 @@ struct ChatInputField: NSViewRepresentable {
     /// level be adjusted mid-sentence without leaving the field or reaching for the rail. `nil`
     /// for hosts with no rail (the quick-capture box), which leaves the chord untouched there.
     var onIntelligenceStep: ((Int) -> Void)?
+    /// A recognized `/override:<model>-<effort>` token. Its UTF-16 range is rendered as a muted,
+    /// monospaced chunk so the control syntax is visually distinct from the prompt it controls.
+    var modelOverride: ComposerModelOverride? = nil
     /// When true, the field grabs first-responder focus once it's on-screen — for sheets/panels
     /// (e.g. the quick-capture idea box) that should be ready to type into the moment they open.
     /// Off by default so an inline composer doesn't steal focus on appear.
@@ -242,6 +245,7 @@ struct ChatInputField: NSViewRepresentable {
         textView.onIntelligenceStep = onIntelligenceStep == nil ? nil : { [weak coordinator] delta in
             coordinator?.parent.onIntelligenceStep?(delta)
         }
+        textView.applyModelOverrideStyle(range: modelOverride?.range)
     }
 
     @MainActor
@@ -388,6 +392,38 @@ final class ComposerTextView: NSTextView {
     /// Intelligence-rail step for ⌘⌥-arrow (see `ChatInputField.onIntelligenceStep`). When set,
     /// it claims ⌘⌥↑/⌘⌥↓/⌘⌥←/⌘⌥→, a chord the field has no motion of its own bound to.
     var onIntelligenceStep: ((Int) -> Void)?
+
+    /// Repaint only the composer-control token while keeping the backing string plain text. The
+    /// token therefore remains freely editable and undoable, but reads as its own muted chunk.
+    func applyModelOverrideStyle(range: NSRange?) {
+        guard let storage = textStorage else { return }
+        let fullRange = NSRange(location: 0, length: storage.length)
+        storage.beginEditing()
+        if fullRange.length > 0 {
+            storage.addAttributes([
+                .foregroundColor: AppTheme.primaryTextNSColor,
+                .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                .backgroundColor: NSColor.clear,
+            ], range: fullRange)
+        }
+        if let range,
+           range.location != NSNotFound,
+           range.location >= 0,
+           NSMaxRange(range) <= storage.length
+        {
+            storage.addAttributes([
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: NSFont.monospacedSystemFont(
+                    ofSize: NSFont.systemFontSize - 0.5, weight: .medium),
+                .backgroundColor: NSColor.tertiaryLabelColor.withAlphaComponent(0.12),
+            ], range: range)
+        }
+        storage.endEditing()
+        typingAttributes = [
+            .foregroundColor: AppTheme.primaryTextNSColor,
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+        ]
+    }
 
     /// Escape reaches the text view as `cancelOperation` (via the standard key binding). With
     /// no host handler installed, defer to the superclass so inline composers keep the default

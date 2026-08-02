@@ -154,6 +154,10 @@ struct SessionDetailView: View {
     /// mutation crosses an actor or the mesh; the persisted session remains authoritative.
     @State private var sliderManualModel: String?
     @State private var sliderManualEffort: String?
+    /// Rail state displaced temporarily by typed `/override:` syntax. Deleting the token restores
+    /// it; sending consumes the saved state because the concrete pair becomes the chat's choice.
+    @State private var preComposerOverrideIntelligenceLevel: IntelligenceLevel?
+    @State private var preComposerOverrideOrchestraSelected: Bool?
     /// The corresponding optimistic pair for a rail-driven route. Kept distinct so quota,
     /// stashing, and the “automatic routing” menu state do not mistake latency for a manual pin.
     @State private var sliderRoutedModel: String?
@@ -352,6 +356,32 @@ struct SessionDetailView: View {
             sliderOrchestraPreview = nil
             clearSessionManualSelection()
             clearSessionRoutedSelection()
+            preComposerOverrideIntelligenceLevel = nil
+            preComposerOverrideOrchestraSelected = nil
+        }
+        .onChange(of: composerModelOverride?.selection) { old, selection in
+            sliderIntelligenceLevelPreview = nil
+            sliderOrchestraPreview = nil
+            if let selection {
+                if old == nil {
+                    preComposerOverrideIntelligenceLevel = sliderIntelligenceLevel
+                    preComposerOverrideOrchestraSelected = sliderOrchestraSelected
+                }
+                sliderOrchestraSelected = false
+                sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+                    toModel: selection.model,
+                    effort: selection.effort,
+                    purpose: routedPurpose)
+            } else if old != nil {
+                if let previous = preComposerOverrideIntelligenceLevel {
+                    sliderIntelligenceLevel = previous
+                }
+                if let previousOrchestra = preComposerOverrideOrchestraSelected {
+                    sliderOrchestraSelected = previousOrchestra
+                }
+                preComposerOverrideIntelligenceLevel = nil
+                preComposerOverrideOrchestraSelected = nil
+            }
         }
         // A non-nil routing purpose can arrive after a mirrored session's first paint. Adopt it
         // once, but deliberately ignore nil when a manual pick clears routing provenance so the
@@ -808,8 +838,17 @@ struct SessionDetailView: View {
 
     private var sessionIntelligenceLevelBinding: Binding<IntelligenceLevel> {
         Binding(
-            get: { sliderIntelligenceLevel },
+            get: {
+                guard let selection = composerModelOverride?.selection else {
+                    return sliderIntelligenceLevel
+                }
+                return closestSessionIntelligenceLevel(
+                    toModel: selection.model,
+                    effort: selection.effort,
+                    purpose: routedPurpose)
+            },
             set: { next in
+                guard composerModelOverride == nil else { return }
                 clearSessionManualSelection()
                 setOptimisticSessionRoute(for: next)
                 sliderIntelligenceLevel = next
@@ -819,8 +858,11 @@ struct SessionDetailView: View {
 
     private var sessionOrchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
         Binding(
-            get: { sliderOrchestraSelected ? .orchestra : nil },
+            get: {
+                composerModelOverride == nil && sliderOrchestraSelected ? .orchestra : nil
+            },
             set: { tier in
+                guard composerModelOverride == nil else { return }
                 clearSessionManualSelection()
                 clearSessionRoutedSelection()
                 sliderOrchestraSelected = tier != nil
@@ -834,7 +876,7 @@ struct SessionDetailView: View {
     /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
     /// Inert in an archived chat, matching the rail, which is disabled there.
     private func stepSessionIntelligence(_ delta: Int) {
-        guard session != nil, !isArchived else { return }
+        guard session != nil, !isArchived, composerModelOverride == nil else { return }
         guard let next = IntelligenceRailStep.stepped(
             from: sliderIntelligenceLevel,
             orchestraTier: sliderOrchestraSelected ? .orchestra : nil,
@@ -901,11 +943,29 @@ struct SessionDetailView: View {
         sliderRoutedModel != nil && sliderRoutedEffort != nil
     }
 
+    /// Existing chats cannot switch provider/backend, so only directives naming a model from the
+    /// chat's current backend are recognized. Invalid syntax remains ordinary prompt text.
+    private var composerModelOverride: ComposerModelOverride? {
+        guard let backend = session?.backend else { return nil }
+        return ComposerModelOverride.parse(
+            in: draft,
+            codexPro: store.isCodexPro,
+            allowedModels: ModelCatalog.models(for: backend))
+    }
+
+    private var composerOverrideLockReason: String? {
+        guard let selection = composerModelOverride?.selection else { return nil }
+        return "Locked by /override: \(ModelCatalog.displayName(selection.model)) · "
+            + ModelCatalog.effortDisplayName(selection.effort)
+    }
+
     /// A missing routing note means this existing chat's concrete pair is intentionally pinned.
     /// The optimistic state covers the short interval before that persisted change arrives.
     private var sessionManualSelectionActive: Bool {
         !hasOptimisticSessionRoutedSelection
-            && (hasOptimisticSessionManualSelection || session?.routedPurpose == nil)
+            && (composerModelOverride != nil
+                || hasOptimisticSessionManualSelection
+                || session?.routedPurpose == nil)
     }
 
     private var sessionPreviewResolution: IntelligenceRouter.Resolution? {
@@ -917,6 +977,11 @@ struct SessionDetailView: View {
     }
 
     private var sessionPreviewModel: String {
+        if sliderIntelligenceLevelPreview == nil,
+           let model = composerModelOverride?.selection.model
+        {
+            return model
+        }
         if sessionPreviewOrchestraActive {
             return routedResolution(for: .max)?.model ?? effectiveModel
         }
@@ -933,6 +998,11 @@ struct SessionDetailView: View {
     }
 
     private var sessionPreviewEffort: String {
+        if sliderIntelligenceLevelPreview == nil,
+           let effort = composerModelOverride?.selection.effort
+        {
+            return effort
+        }
         if sessionPreviewOrchestraActive { return ModelCatalog.orchestraEffort }
         if sliderIntelligenceLevelPreview != nil {
             return sessionPreviewResolution?.effort ?? effectiveEffort
@@ -961,7 +1031,7 @@ struct SessionDetailView: View {
         let effort = sessionPreviewEffort
         return IntelligenceRoutePreview(model: model, effort: effort, isPending: false)
             .overlay {
-                if !sessionPreviewOrchestraActive {
+                if !sessionPreviewOrchestraActive, composerModelOverride == nil {
                     Menu {
                         sessionRouteSelectionMenu(currentModel: model, currentEffort: effort)
                     } label: {
@@ -2805,13 +2875,16 @@ struct SessionDetailView: View {
     }
 
     private var hasSendableContent: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        return !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
     }
 
     /// Hold a fully automatic routed send when its current lane is quota-blocked. Orchestra
     /// and a concrete manual pair own their choices, matching the new-chat composer.
     private var routedRouteAvailable: Bool {
         !intelligenceRoutingActive
+            || composerModelOverride != nil
             || sessionManualSelectionActive
             || isOrchestra
             || !sessionQuotaBlocked
@@ -2978,7 +3051,9 @@ struct SessionDetailView: View {
                     // while the rail is actually on screen; otherwise the model/effort menus
                     // are the control and the chord is left alone.
                     onIntelligenceStep: intelligenceRoutingActive
-                        ? { stepSessionIntelligence($0) } : nil)
+                            && composerModelOverride == nil
+                        ? { stepSessionIntelligence($0) } : nil,
+                    modelOverride: composerModelOverride)
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
@@ -3046,14 +3121,15 @@ struct SessionDetailView: View {
                             IntelligenceSlider(
                                 level: sessionIntelligenceLevelBinding,
                                 orchestraTier: sessionOrchestraTierBinding,
-                                enabled: !isArchived,
+                                enabled: !isArchived && composerModelOverride == nil,
                                 orchestraAvailable: isControlProject,
                                 animationsSettled: !transcriptSettling,
                                 composerText: draft,
                                 routeDescription: sessionRouteAccessibilityDescription,
-                                unavailableReason: isArchived
-                                    ? "This chat is archived — its Intelligence level can't be changed."
-                                    : nil,
+                                unavailableReason: composerOverrideLockReason
+                                    ?? (isArchived
+                                        ? "This chat is archived — its Intelligence level can't be changed."
+                                        : nil),
                                 onLevelPreviewChanged: { preview in
                                     if sliderIntelligenceLevelPreview != preview {
                                         sliderIntelligenceLevelPreview = preview
@@ -3313,13 +3389,14 @@ struct SessionDetailView: View {
             branch: nvrsionActive ? nil : session?.branch,
             intelligence: intelligenceRoutingActive
                 && !sessionManualSelectionActive
+                && composerModelOverride == nil
                 && !isOrchestra ? sliderIntelligenceLevel : nil,
-            orchestra: isOrchestra ? true : nil,
-            model: sessionManualSelectionActive
-                ? sessionPreviewModel : (intelligenceRoutingActive ? nil : effectiveModel),
-            effort: sessionManualSelectionActive
+            orchestra: composerModelOverride == nil && isOrchestra ? true : nil,
+            model: composerModelOverride?.selection.model ?? (sessionManualSelectionActive
+                ? sessionPreviewModel : (intelligenceRoutingActive ? nil : effectiveModel)),
+            effort: composerModelOverride?.selection.effort ?? (sessionManualSelectionActive
                 ? sessionPreviewEffort
-                : (intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort),
+                : (intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort)),
             auto: autoOn,
             ship: session?.autoShip)
     }
@@ -3365,11 +3442,27 @@ struct SessionDetailView: View {
         // Locked while another device is typing here (mirrors the disabled field/button —
         // this guards the keyboard path against a lock landing mid-keystroke).
         guard remoteTyping == nil else { return }
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typedOverride = composerModelOverride
+        let trimmed = (typedOverride?.promptText(in: draft) ?? draft)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         // Allow an attachment-only message (no typed text), but never an empty send.
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         // Hand the staged attachments to the send Task and clear the composer immediately.
         let staged = attachments
+        if let selection = typedOverride?.selection {
+            // Consume the temporary restore point: after send this concrete pair intentionally
+            // becomes the chat's manual lane, just like choosing it from the routed subtext.
+            preComposerOverrideIntelligenceLevel = nil
+            preComposerOverrideOrchestraSelected = nil
+            sliderOrchestraSelected = false
+            clearSessionRoutedSelection()
+            sliderManualModel = selection.model
+            sliderManualEffort = selection.effort
+            sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+                toModel: selection.model,
+                effort: selection.effort,
+                purpose: routedPurpose)
+        }
         draft = ""
         attachments = []
         // While the agent is busy this queues the message (the controller holds it and sends
@@ -3381,6 +3474,11 @@ struct SessionDetailView: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+            if let selection = typedOverride?.selection {
+                await store.setOpenSessionRoutingNote(nil)
+                await store.setOpenSessionModel(selection.model)
+                await store.setOpenSessionEffort(selection.effort)
+            }
             // The slider resolves on release, not on send. The quota hold at the top of
             // `send()` already refused a limited lane before the draft was cleared.
             await store.sendToOpenSession(text, attachments: pending)
