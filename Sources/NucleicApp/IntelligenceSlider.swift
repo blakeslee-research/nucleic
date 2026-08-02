@@ -146,6 +146,12 @@ struct IntelligenceSlider: View {
     /// announced. Route changes the user didn't cause — the classifier re-running as they type —
     /// must stay silent, or VoiceOver would narrate the subtext throughout composition.
     @State private var announcesNextRoute = false
+    /// Whether the current focus arrived from the keyboard rather than a click. Only keyboard
+    /// focus pins the nub: tabbing here otherwise lands on a control with no visible indicator
+    /// at all, whereas a click already showed the nub through hover and pinning it afterward
+    /// would strand it on screen once the pointer moves away. Any arrow/Home/End command
+    /// promotes a clicked-into focus to this state, since that is keyboard use either way.
+    @State private var keyboardFocused = false
     @FocusState private var focused: Bool
 
     private let trackHeight: CGFloat = 8
@@ -284,13 +290,19 @@ struct IntelligenceSlider: View {
             .opacity(isBright ? 1 : 0.5)
             .focusable(isInteractive)
             // Keep arrow-key adjustment without macOS drawing its persistent blue focus
-            // rectangle around this custom-shaped control after a pointer click. The rail
-            // draws its own ring instead (see `track`) — suppressing the system one without
-            // replacing it would leave keyboard focus with no visible indicator at all.
+            // rectangle around this custom-shaped control after a pointer click. Keyboard focus
+            // shows itself by pinning the nub instead (see `keyboardFocused`) — suppressing the
+            // system ring with nothing in its place would leave no indicator at all.
             .focusEffectDisabled()
             .focused($focused)
+            .onChange(of: focused) { _, isFocused in
+                // A click focuses the rail too, and it necessarily happens over the track — so
+                // treat focus taken while the pointer is on the control as pointer-driven.
+                keyboardFocused = isFocused && !hoveringTrack && dragLane == nil
+            }
             .onMoveCommand { direction in
                 guard isInteractive else { return }
+                keyboardFocused = true
                 // Vertical arrows adjust a horizontal slider on macOS too, so honor all four.
                 switch direction {
                 case .left, .down: step(-1)
@@ -300,11 +312,13 @@ struct IntelligenceSlider: View {
             }
             .onKeyPress(.home) {
                 guard isInteractive else { return .ignored }
+                keyboardFocused = true
                 setLevel(.quick)
                 return .handled
             }
             .onKeyPress(.end) {
                 guard isInteractive else { return .ignored }
+                keyboardFocused = true
                 if orchestraAvailable {
                     setOrchestraTier(.orchestra)
                 } else {
@@ -394,12 +408,13 @@ struct IntelligenceSlider: View {
             let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
             let animationEligible = settled && animationsSettled && isInteractive
             let reversingFromOrchestra = dragStartedFromOrchestra && dragLane == .orchestra
-            // Keyboard focus has to show the nub: it is this control's only position indicator,
-            // and the system focus ring is suppressed above. High contrast pins it on for the
-            // same reason — the fill's end is otherwise the only cue to where the level sits.
-            let nubVisible = (dragLane != nil || hoveringTrack || focused || highContrast)
+            // Keyboard focus pins the nub on screen — it becomes this control's focus indicator,
+            // since the system ring is suppressed above and the nub is the only thing that marks
+            // position. High contrast pins it for the same reason: the fill's end is otherwise
+            // the only cue to where the level sits. Pointer focus deliberately does not pin it,
+            // so clicking the rail leaves the nub on its ordinary appear-on-hover behavior.
+            let nubVisible = (dragLane != nil || hoveringTrack || keyboardFocused || highContrast)
                 && (activeTier == nil || reversingFromOrchestra)
-            let ringWidth = orchestraAvailable ? orchestraGuideWidth : mainRailWidth
 
             ZStack(alignment: .topLeading) {
                 // A faint capsule underneath hints that the control continues past Max.
@@ -418,16 +433,6 @@ struct IntelligenceSlider: View {
                     .fill(Color.secondary.opacity(contrasted(0.18, 0.42)))
                     .frame(width: mainRailWidth, height: trackHeight)
                     .position(x: railLeading + mainRailWidth / 2, y: trackY)
-
-                // The keyboard focus indicator. Traces the rail's own capsule geometry rather
-                // than boxing the control, so focus reads as part of the rail's language.
-                if focused && isInteractive {
-                    Capsule()
-                        .strokeBorder(palette.accent.opacity(0.9), lineWidth: 2)
-                        .frame(width: ringWidth + 6, height: nubSize + 6)
-                        .position(x: railLeading + ringWidth / 2, y: trackY)
-                        .allowsHitTesting(false)
-                }
 
                 ForEach(IntelligenceLevel.allCases) { stop in
                     let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
@@ -485,7 +490,7 @@ struct IntelligenceSlider: View {
                         value: nubStretch)
                     .animation(PanelMotion.hover(reduceMotion), value: nubVisible)
                     .animation(PanelMotion.hover(reduceMotion), value: hoveringTrack)
-                    .animation(PanelMotion.hover(reduceMotion), value: focused)
+                    .animation(PanelMotion.hover(reduceMotion), value: keyboardFocused)
                     .animation(PanelMotion.hover(reduceMotion), value: orchestraTier)
                     .animation(
                         dragLane == nil && settled
@@ -593,6 +598,10 @@ struct IntelligenceSlider: View {
     private func dragGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
+                // Whatever focus the rail holds, this is now a pointer interaction — the nub
+                // goes back to following the pointer rather than staying pinned after it
+                // leaves. Set before the click-slop guard so a plain click counts too.
+                keyboardFocused = false
                 let distanceSquared = value.translation.width * value.translation.width
                     + value.translation.height * value.translation.height
                 guard dragHasMoved || distanceSquared >= clickSlop * clickSlop else {
