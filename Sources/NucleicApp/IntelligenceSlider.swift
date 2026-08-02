@@ -168,7 +168,7 @@ struct IntelligenceSlider: View {
     private var inset: CGFloat { nubSize / 2 }
     /// Fixed footprint in the composer row; geometry inside adapts.
     static let preferredWidth: CGFloat = 240
-    private let controlHeight: CGFloat = 28
+    static let preferredHeight: CGFloat = 28
 
     /// Preview the active lane immediately during a drag; bindings still commit on release.
     private var displayedOrchestraTier: IntelligenceOrchestraTier? {
@@ -280,7 +280,7 @@ struct IntelligenceSlider: View {
 
     var body: some View {
         track
-            .frame(width: Self.preferredWidth, height: controlHeight)
+            .frame(width: Self.preferredWidth, height: Self.preferredHeight)
             .opacity(isBright ? 1 : 0.5)
             .focusable(isInteractive)
             // Keep arrow-key adjustment without macOS drawing its persistent blue focus
@@ -725,7 +725,7 @@ struct IntelligenceSlider: View {
         }
         guard gap > 0,
               dx > 0,
-              abs(dy) <= max(controlHeight / 2, gap)
+              abs(dy) <= max(Self.preferredHeight / 2, gap)
         else { return nil }
 
         let raw = min(max(dx / gap, 0), 1)

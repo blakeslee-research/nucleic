@@ -526,14 +526,19 @@ public final class AppStore: ConflictArbiter {
                 }
             }
             // Reset synchronously so the (possibly shorter) newly-selected session's
-            // transcript can replace the previous one; the async reload then fills it.
+            // transcript can replace the previous one; the async reload then fills it. Keep the
+            // selected session's cheap persisted metadata available during that reload instead
+            // of exposing a transient `nil`: the header and composer derive their entire shape
+            // (backend controls, running/archived action, branch, Auto) from this value. Clearing
+            // it for a frame made those surfaces lay out as a no-session placeholder and then
+            // jump when the authoritative controller snapshot arrived.
             openTranscript = []
             openTranscriptSettledHistory = nil
             openTranscriptVersion &+= 1
             openTranscriptReadySessionID = nil
             openTranscriptPreviewSessionID = nil
             openApprovals = []
-            openSession = nil
+            openSession = openSessionID.flatMap { persistedSessionRecords[$0] }
             openSummary = ""
             clearToolGroupSummaries()  // the previous session's tool-group summaries don't apply
             historicalToolGroupSignatures = []  // recomputed for the newly-opened chat in reloadOpen
@@ -7587,6 +7592,10 @@ public final class AppStore: ConflictArbiter {
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
+        // Keep the synchronous metadata cache complete for sessions born in this process too.
+        // Restored sessions populate it during load; an idle new chat emits no event that would
+        // otherwise reach `ingestUI`, leaving a selection switch with no first-frame record.
+        persistedSessionRecords[sessionID] = session
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
         // Mesh dispatch: the active-session count changed — refresh the presence card.
         publishRunnerPresence()
