@@ -3147,7 +3147,9 @@ struct SessionDetailView: View {
                                 level: sessionIntelligenceLevelBinding,
                                 orchestraTier: sessionOrchestraTierBinding,
                                 enabled: !isArchived,
-                                orchestraAvailable: isControlProject,
+                                orchestraOffered: true,
+                                orchestraUnavailableReason: isControlProject
+                                    ? nil : ModelCatalog.orchestraRequiresControlHelp,
                                 animationsSettled: !transcriptSettling,
                                 composerText: draft,
                                 routeDescription: sessionRouteAccessibilityDescription,
