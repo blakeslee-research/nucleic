@@ -58,9 +58,6 @@ struct RootView: View {
     /// Current sidebar width, used to drop the second trailing swipe action (Delete)
     /// when the column is too narrow to fit both buttons without clipping.
     @State private var sidebarWidth: CGFloat = 0
-    /// Measured height of the detail pane, handed to the floating new-chat composer so its
-    /// sheet can size its fixed stage (see `NewChatComposerSheet`) to the window.
-    @State private var detailPaneHeight: CGFloat = 0
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
     @State private var sidebarColumn = SidebarColumnController()
@@ -276,14 +273,14 @@ struct RootView: View {
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
-            // The floating composer sizes its fixed stage from the pane it presents over.
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { detailPaneHeight = $0 }
-            .sheet(item: $store.newChatComposerRequest) { request in
-                NewChatComposerSheet(request: request, parentHeight: detailPaneHeight)
-            }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
         }
+        // The floating ⌘N/⌘⇧N composer — an in-window overlay, deliberately not a sheet (see
+        // `NewChatComposerOverlay` for why the sheet presentations kept failing). Attached to
+        // the split-view root so its veil dims the sidebar and detail pane together, the way
+        // the sheet presentation used to read.
+        .modifier(NewChatComposerPresenter())
         // Pin the unified toolbar's background so it never falls through to the clear
         // host window. Full Glass keeps the system toolbar material; with Full Glass off,
         // explicitly paint the opaque app surface to match the detail pane below it.

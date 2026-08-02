@@ -251,7 +251,11 @@ struct SessionDetailView: View {
             Divider()
             transcript
             if let approval = store.openApprovals.first {
-                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+                // No divider above the card. Both approval bars are self-contained cards that
+                // draw their own rounded border, so a full-width rule sitting flush against
+                // that border reads as a stray second edge across the top of the card (and the
+                // composer's divider does the same underneath). Vertical padding is what
+                // separates the card from the transcript above and the composer below.
                 Group {
                     if approval.toolName == AskUserQuestion.toolName,
                         let questions = AskUserQuestion.questions(from: approval.input)
@@ -261,6 +265,7 @@ struct SessionDetailView: View {
                         ApprovalBar(request: approval)
                     }
                 }
+                .padding(.vertical, 10)
                 .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
             }
             Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
@@ -803,6 +808,28 @@ struct SessionDetailView: View {
                 sliderIntelligenceLevel = .max
                 Task { await activateSessionOrchestra() }
             })
+    }
+
+    /// ⌘⌥↑/⌘⌥→ and ⌘⌥↓/⌘⌥← from the message field, moving the rail exactly as its own arrows do
+    /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
+    /// Inert in an archived chat, matching the rail, which is disabled there.
+    private func stepSessionIntelligence(_ delta: Int) {
+        guard session != nil, !isArchived else { return }
+        guard let next = IntelligenceRailStep.stepped(
+            from: sliderIntelligenceLevel,
+            orchestraTier: sliderOrchestraSelected ? .orchestra : nil,
+            delta: delta,
+            orchestraAvailable: isControlProject)
+        else { return }
+        if let tier = next.orchestraTier {
+            sessionOrchestraTierBinding.wrappedValue = tier
+        } else {
+            // Clearing the tier alone leaves the level untouched (its setter returns early on
+            // nil), so the step off Orchestra has to state the level it lands on.
+            sessionOrchestraTierBinding.wrappedValue = nil
+            sessionIntelligenceLevelBinding.wrappedValue = next.level
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     private func applySessionIntelligenceLevel(_ level: IntelligenceLevel) async {
@@ -2702,7 +2729,12 @@ struct SessionDetailView: View {
                     isEnabled: session != nil && !isArchived && remoteTyping == nil,
                     height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
-                    onDropTargetedChanged: { composerDropTargeted = $0 })
+                    onDropTargetedChanged: { composerDropTargeted = $0 },
+                    // ⌘⌥-arrow moves the Intelligence rail from inside the field. Only offered
+                    // while the rail is actually on screen; otherwise the model/effort menus
+                    // are the control and the chord is left alone.
+                    onIntelligenceStep: intelligenceRoutingActive
+                        ? { stepSessionIntelligence($0) } : nil)
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))

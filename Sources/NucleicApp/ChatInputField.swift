@@ -96,6 +96,15 @@ struct ChatInputField: NSViewRepresentable {
     /// Fires true while a file/image drag hovers the field and false when it leaves or drops, so
     /// the composer can light up the drop zone.
     var onDropTargetedChanged: (Bool) -> Void = { _ in }
+    /// Fires when Escape is pressed while the field is first responder. Set by hosts that close
+    /// on Escape (the floating new-chat overlay): an in-window overlay has no sheet cancel
+    /// action, and the text view would otherwise swallow Escape itself. `nil` leaves the text
+    /// view's default Escape behavior untouched.
+    var onEscape: (() -> Void)?
+    /// Moves the Intelligence rail one detent: ⌘⌥↑/⌘⌥→ pass `+1`, ⌘⌥↓/⌘⌥← pass `-1`. Lets the
+    /// level be adjusted mid-sentence without leaving the field or reaching for the rail. `nil`
+    /// for hosts with no rail (the quick-capture box), which leaves the chord untouched there.
+    var onIntelligenceStep: ((Int) -> Void)?
     /// When true, the field grabs first-responder focus once it's on-screen — for sheets/panels
     /// (e.g. the quick-capture idea box) that should be ready to type into the moment they open.
     /// Off by default so an inline composer doesn't steal focus on appear.
@@ -152,6 +161,12 @@ struct ChatInputField: NSViewRepresentable {
         scroll.autohidesScrollers = true
         // Overlay from the start; the override above keeps AppKit from switching it back.
         scroll.scrollerStyle = .overlay
+        // The field never scrolls horizontally (the container tracks the view's width), so a
+        // trackpad swipe must not rubber-band sideways either. Vertical elasticity is managed
+        // dynamically in `recomputeHeight()` — none until the text actually overflows, so a
+        // fitted field doesn't scroll or bounce at all.
+        scroll.horizontalScrollElasticity = .none
+        scroll.verticalScrollElasticity = .none
 
         context.coordinator.textView = textView
         context.coordinator.scrollView = scroll
@@ -215,6 +230,15 @@ struct ChatInputField: NSViewRepresentable {
         textView.onDropTargetedChanged = { [weak coordinator] targeted in
             coordinator?.parent.onDropTargetedChanged(targeted)
         }
+        // Nil-ness gates the text view's Escape interception (see `cancelOperation`), so only
+        // install a closure when the host actually handles Escape.
+        textView.onEscape = onEscape == nil ? nil : { [weak coordinator] in
+            coordinator?.parent.onEscape?()
+        }
+        // Same gating: nil leaves ⌘⌥-arrow unclaimed, so the field ignores it as it did before.
+        textView.onIntelligenceStep = onIntelligenceStep == nil ? nil : { [weak coordinator] delta in
+            coordinator?.parent.onIntelligenceStep?(delta)
+        }
     }
 
     @MainActor
@@ -256,18 +280,29 @@ struct ChatInputField: NSViewRepresentable {
             let content = layoutManager.usedRect(for: container).height + inset
             let minH = lineHeight + inset
             // No taller than half the window; fall back to ~6 lines before it's onscreen.
-            // In the floating (⌘N/⌘⇧N) presentation the field lives in a sheet, where
-            // measuring "half the window" against `textView.window` would be self-referential
-            // (the sheet's own size derives from this composer), so cap against the sheet's
-            // parent — the real app window — which is a stable reference; the inline home bar
-            // has no sheet parent and keeps using its own window. The floating panel now also
-            // applies its own stage-derived ceiling on top of this (see `NewChatComposerSheet`
-            // — its sheet window is a fixed-size stage precisely so it never live-resizes with
-            // the text), leaving this cap as the inline hosts' ceiling and a backstop there.
+            // For a field hosted in a sheet (e.g. the quick-capture to-do box), measuring
+            // "half the window" against `textView.window` would be self-referential — the
+            // sheet window's own size derives from this field — so cap against the sheet's
+            // parent, the real app window, a stable reference. Fields hosted in the app
+            // window itself (the inline composers, and the floating ⌘N panel, which is an
+            // in-window overlay — see `NewChatComposerOverlay` — precisely so no window ever
+            // resizes with the text) have no sheet parent and use their own window; the
+            // floating panel layers its own pane-derived ceiling on top via `maxEntryHeight`.
             let referenceWindow = textView.window?.sheetParent ?? textView.window
             let windowHalf = referenceWindow.map { $0.contentLayoutRect.height / 2 }
             let maxH = max(minH, windowHalf ?? (lineHeight * 6 + inset))
             let clamped = min(max(content, minH), maxH)
+            // Scrolling (and its rubber-band) becomes available only once the text overflows
+            // the field's visible frame; a fitted field must not scroll or bounce at all.
+            // Compare against the clip view's real laid-out height, not `clamped`: the caller
+            // can frame the field shorter than the fitted height (the floating panel's
+            // `maxEntryHeight`, the home hero's floor), and the clip bounds are the one
+            // ground truth for what is actually visible. Runs ahead of the height guard
+            // below — overflow can change while the fitted height stays pinned at its cap.
+            if let scrollView {
+                let overflows = content > scrollView.contentView.bounds.height + 0.5
+                scrollView.verticalScrollElasticity = overflows ? .automatic : .none
+            }
             guard abs(parent.height - clamped) > 0.5 else { return }
             // Defer the binding write: recompute can fire from inside a SwiftUI
             // update (updateNSView) or AppKit layout pass.
@@ -344,6 +379,23 @@ final class ComposerTextView: NSTextView {
     var onAttach: (([ComposerAttachment]) -> Void)?
     /// Drag-hover state for the field's drop-zone highlight.
     var onDropTargetedChanged: ((Bool) -> Void)?
+    /// Escape handler for hosts that close on Escape (the floating new-chat overlay). When set,
+    /// Escape runs it instead of the text view's default `cancelOperation` handling.
+    var onEscape: (() -> Void)?
+    /// Intelligence-rail step for ⌘⌥-arrow (see `ChatInputField.onIntelligenceStep`). When set,
+    /// it claims ⌘⌥↑/⌘⌥↓/⌘⌥←/⌘⌥→, a chord the field has no motion of its own bound to.
+    var onIntelligenceStep: ((Int) -> Void)?
+
+    /// Escape reaches the text view as `cancelOperation` (via the standard key binding). With
+    /// no host handler installed, defer to the superclass so inline composers keep the default
+    /// behavior (e.g. dismissing an in-progress completion).
+    override func cancelOperation(_ sender: Any?) {
+        if let onEscape {
+            onEscape()
+        } else {
+            super.cancelOperation(sender)
+        }
+    }
 
     /// Replace externally-owned text without letting AppKit throw away a selection the user is
     /// actively moving. `NSTextView.string =` unconditionally moves the insertion point to the
@@ -420,6 +472,29 @@ final class ComposerTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        // Escape closes the hosting overlay when a handler is installed. Never while an input
+        // method is composing — there Escape must keep cancelling the marked text.
+        if event.keyCode == 53, let onEscape, !hasMarkedText() {  // Escape
+            onEscape()
+            return
+        }
+        // ⌘⌥-arrow moves the Intelligence rail instead of the insertion point.
+        //
+        // The chord is ⌘⌥ because the obvious alternatives are all taken: bare ⌥-arrow is
+        // by-word/by-paragraph motion and ⌘-arrow is line/document motion (both of which the
+        // field must keep), while ⌃-arrow is Mission Control and ⌃⌥-arrow is window tiling —
+        // those two never even reach the app, since the WindowServer claims them first.
+        // Matched exactly, so every other combination keeps its standard meaning. Not while an
+        // input method is composing, where the arrows still pick a candidate.
+        if let onIntelligenceStep, !hasMarkedText(),
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .option]
+        {
+            switch event.keyCode {
+            case 126, 124: onIntelligenceStep(+1); return  // Up, Right
+            case 125, 123: onIntelligenceStep(-1); return  // Down, Left
+            default: break
+            }
+        }
         let isReturn = event.keyCode == 36 || event.keyCode == 76  // Return, numeric-keypad Enter
         // Don't hijack Return while an input method is composing (e.g. confirming
         // a Pinyin/Kana candidate), and never send from a disabled composer.

@@ -130,6 +130,7 @@ let darwinOnlyTargets: [Target] = [
         dependencies: [
             "NucleicCore",
             "NucleicPowerProtocol",
+            "NucleicExceptionGuard",
             .product(name: "SwiftTerm", package: "SwiftTerm"),
             // Auto-update for direct (non-App-Store) distribution. macOS-only.
             .product(name: "Sparkle", package: "Sparkle"),
@@ -157,6 +158,10 @@ let darwinOnlyTargets: [Target] = [
     .target(
         name: "NucleicPowerProtocol",
         swiftSettings: [.define(channelDefine)]),
+    // One-function ObjC shim: run a block under @try/@catch and hand any NSException back to
+    // Swift, which cannot catch them itself. Exists for GuardedPopover (NucleicApp), which
+    // survives a macOS 27 beta ViewBridge assertion by calling `-[NSPopover show…]` through it.
+    .target(name: "NucleicExceptionGuard"),
     .executableTarget(
         name: "NucleicPowerHelper",
         dependencies: ["NucleicPowerProtocol"],

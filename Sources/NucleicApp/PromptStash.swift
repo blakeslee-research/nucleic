@@ -384,8 +384,10 @@ struct PromptStashBox: View {
             ? "The stash is empty. Press ⬇︎ (⌘S) above to set the current prompt aside."
             : "\(stash.count) stashed prompt\(stash.count == 1 ? "" : "s") — click to pull one back into this composer.")
         // Opens upward off the box: the composer sits at the bottom of its window, so the
-        // viewer unfurls over the transcript rather than off the screen edge.
-        .popover(isPresented: $showingViewer, arrowEdge: .top) {
+        // viewer unfurls over the transcript rather than off the screen edge. Guarded, not
+        // SwiftUI's `.popover`: opening this popover is what crashed canary 968 when a stale
+        // autofill remote view was watching window-order notifications (see GuardedPopover).
+        .guardedPopover(isPresented: $showingViewer, arrowEdge: .top) {
             PromptStashViewer(accent: accent, acceptsAttachments: acceptsAttachments) { prompt in
                 showingViewer = false
                 onPull(prompt)

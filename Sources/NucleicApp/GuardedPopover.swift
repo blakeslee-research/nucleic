@@ -1,0 +1,155 @@
+import SwiftUI
+import AppKit
+import os
+import NucleicExceptionGuard
+
+/// A `.popover` stand-in that survives the macOS 27 beta's stale-autofill ViewBridge crash
+/// (canary build 968, `nucleic-canary-2026-08-01-230701.ips`).
+///
+/// The OS bug: the password-autofill completion list AppKit attaches to secure text fields
+/// (Settings has four) is a remote view served by `SafariPlatformSupport.Helper`, and on the
+/// 27 beta its window-order observer can outlive its panel — left observing every
+/// `windowWillOrderOnScreen` with a nil expected window. The next popover to open then trips
+/// ViewBridge's `NSRemoteView` assertion ("notified of <_NSPopoverWindow> but expected
+/// (null)"), an `NSInternalInconsistencyException`. SwiftUI's own `.popover` presents from
+/// inside the AppKit layout pass (`NSHostingView.layout` → `PopoverBridge` → `NSPopover.show`),
+/// where any exception is unconditionally fatal — `+[NSApplication _crashOnException:]`.
+///
+/// So this presenter changes two things, either of which alone is not enough:
+///   • it drives an `NSPopover` itself from a plain run-loop turn, never from layout, so a
+///     throw is survivable at all;
+///   • it makes the `show` call through the `NucleicExceptionGuard` ObjC shim (Swift cannot
+///     catch `NSException`), and retries once — the broken ViewBridge service terminates
+///     itself after the first throw (per the unified log), so the retry lands.
+///
+/// Presentation behavior matches the `.popover` it replaces: transient (clicking anywhere
+/// else closes it), anchored to the modified view, `arrowEdge` naming the anchor edge the
+/// popover opens off. Cousin of the isolation-check workaround in Package.swift (canary 889):
+/// dev builds keep SwiftUI's `.popover` nowhere — this is used unconditionally, since the
+/// stale observer can appear on any Mac running the beta.
+extension View {
+    func guardedPopover<Content: View>(
+        isPresented: Binding<Bool>, arrowEdge: Edge = .top,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        background(GuardedPopoverAnchor(isPresented: isPresented, arrowEdge: arrowEdge, content: content))
+    }
+}
+
+// File-scope because the coordinator that logs through it is nested in a generic type,
+// where a `static let` can't be stored.
+private let guardedPopoverLog = Logger(subsystem: "com.nucleic", category: "guarded-popover")
+
+/// The invisible AppKit view the popover anchors to, sized by `.background` to match the
+/// modified view — so `show(relativeTo: bounds)` points at the same rect `.popover` would.
+private struct GuardedPopoverAnchor<Content: View>: NSViewRepresentable {
+    @Binding var isPresented: Bool
+    var arrowEdge: Edge
+    @ViewBuilder var content: () -> Content
+
+    func makeNSView(context: Context) -> NSView { NSView(frame: .zero) }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.setPresented = { isPresented = $0 }
+        if isPresented {
+            coordinator.present(from: view, edge: nsEdge, content: content())
+        } else {
+            coordinator.dismiss()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.dismiss()
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// `NSRectEdge` is screen-oriented once AppKit converts the anchor rect (maxY is up), so
+    /// SwiftUI's `.top` — "open off the anchor's top edge" — is `.maxY`.
+    private var nsEdge: NSRectEdge {
+        switch arrowEdge {
+        case .top: .maxY
+        case .bottom: .minY
+        case .leading: .minX
+        case .trailing: .maxX
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSPopoverDelegate {
+        var setPresented: (Bool) -> Void = { _ in }
+
+        private var popover: NSPopover?
+        /// Guards the deferred first show: `present` is called from `updateNSView` (inside
+        /// SwiftUI's render), so the actual `show` hops to the next run-loop turn — this keeps
+        /// a second update in between from queueing a duplicate.
+        private var showPending = false
+
+        func present(from anchor: NSView, edge: NSRectEdge, content: Content) {
+            if let popover, popover.isShown {
+                // Already up — just flow the latest SwiftUI content through.
+                (popover.contentViewController as? NSHostingController<Content>)?.rootView = content
+                return
+            }
+            guard !showPending else { return }
+            showPending = true
+            DispatchQueue.main.async { [weak self, weak anchor] in
+                guard let self, let anchor else { return }
+                self.show(from: anchor, edge: edge, content: content, retriesLeft: 1)
+            }
+        }
+
+        private func show(from anchor: NSView, edge: NSRectEdge, content: Content, retriesLeft: Int) {
+            // The user may have clicked the popover closed (or the window away) during the hop.
+            guard showPending, anchor.window != nil else {
+                showPending = false
+                return
+            }
+            let popover = self.popover ?? {
+                let created = NSPopover()
+                created.behavior = .transient
+                created.delegate = self
+                self.popover = created
+                return created
+            }()
+            popover.contentViewController = NSHostingController(rootView: content)
+            let exception = NUCCatchException {
+                popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+            }
+            guard let exception else {
+                showPending = false
+                return
+            }
+            // The macOS 27 beta ViewBridge assertion (see the type comment). The throwing
+            // service tears itself down on the first throw, so one delayed retry recovers;
+            // a second failure means something else is wrong — give up and reset the binding
+            // so the button doesn't read as open.
+            guardedPopoverLog.fault(
+                "NSPopover.show raised \(exception.name.rawValue, privacy: .public): \(exception.reason ?? "no reason", privacy: .public) — \(retriesLeft > 0 ? "retrying" : "giving up", privacy: .public)")
+            self.popover = nil
+            guard retriesLeft > 0 else {
+                showPending = false
+                setPresented(false)
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak anchor] in
+                guard let self, let anchor else { return }
+                self.show(from: anchor, edge: edge, content: content, retriesLeft: retriesLeft - 1)
+            }
+        }
+
+        func dismiss() {
+            showPending = false
+            guard let popover, popover.isShown else { return }
+            popover.close()
+        }
+
+        nonisolated func popoverDidClose(_ notification: Notification) {
+            MainActor.assumeIsolated {
+                showPending = false
+                setPresented(false)
+            }
+        }
+    }
+}

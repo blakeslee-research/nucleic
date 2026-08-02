@@ -94,7 +94,10 @@ struct EphemeralChatWindowView: View {
             Divider()
             transcript
             if let approval = model.pendingApprovals.first {
-                Divider()
+                // No divider above, and the card is inset rather than edge-to-edge: both bars
+                // draw their own rounded border, so a full-width rule flush against it read as
+                // a stray second edge. Padding separates the card from the transcript above and
+                // the composer's divider below. Matches `SessionDetailView`.
                 Group {
                     if approval.toolName == AskUserQuestion.toolName,
                        let questions = AskUserQuestion.questions(from: approval.input) {
@@ -103,6 +106,8 @@ struct EphemeralChatWindowView: View {
                         ApprovalBar(request: approval, sessionID: sessionID)
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
             Divider()
             composer
