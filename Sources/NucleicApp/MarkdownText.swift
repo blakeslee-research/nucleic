@@ -163,20 +163,10 @@ struct MarkdownText: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary, lineWidth: 1))
     }
 
+    /// A fenced block is the agent's way of handing over something copy-verbatim
+    /// (a command, a snippet), so it carries copy/edit/undo affordances on hover.
     private func codeBlock(_ code: String) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Text(code)
-                // Same point size as body/inline code, just monospaced — so code
-                // doesn't shrink relative to the prose.
-                .font(.system(size: bodySize, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 6))
-        // A fenced block is the agent's way of handing over something copy-verbatim
-        // (a command, a snippet), so give it a one-click copy on hover.
-        .copyable(code, help: "Copy code")
+        EditableCodeBlock(code: code, bodySize: bodySize)
     }
 
     /// A run of prose lines rendered as a *single* `Text`, not one `Text` per line.
