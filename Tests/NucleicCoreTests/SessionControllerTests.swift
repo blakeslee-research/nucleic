@@ -553,6 +553,56 @@ struct SessionControllerTests {
         await controller.shutdown()
     }
 
+    @Test func restartAfterAutoshipSyncsDistinctSessionBranchBeforeAgentRuns() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = GitWorktreeManager(now: { fixedNow })
+        let project = repo.project()
+        let worktree = try await manager.create(
+            for: .generate(), in: project, base: "main", slug: "autoship-restart")
+        let worktreePath = worktree.path
+
+        let turnCount = LockedBox(0)
+        let parentChangeVisibleToAgent = LockedBox(false)
+        let backend = ScriptedBackend { e, _ in
+            let turn = turnCount.get() + 1
+            turnCount.set(turn)
+            if turn == 2 {
+                let parentFile = (worktreePath as NSString).appendingPathComponent("parent.txt")
+                parentChangeVisibleToAgent.set(
+                    (try? String(contentsOfFile: parentFile, encoding: .utf8)) == "from parent\n")
+            }
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be-conv", model: "m", cwd: worktreePath, toolNames: [])))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, worktreeManager: manager, project: project,
+            worktree: worktree, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "first turn"))
+        await waitForStatus(controller, .awaitingInput)
+
+        // The parent advances after this session's last run. A successful autoship note is the
+        // persisted signal that restarting the session must refresh its separate branch first.
+        try repo.write("parent.txt", "from parent\n")
+        try await repo.run(["add", "-A"])
+        try await repo.run(["commit", "-m", "parent advances after autoship"])
+        await controller.note(
+            "\(NoteEvent.autoshipPrefix) merged into main · abc1234",
+            icon: "checkmark.seal", autoshipShipped: true)
+
+        try await controller.sendInput(AgentInput(text: "second turn"))
+        await controller.join()
+
+        #expect(turnCount.get() == 2)
+        #expect(parentChangeVisibleToAgent.get())
+        #expect(repo.read("parent.txt", in: worktree.path) == "from parent\n")
+        await controller.shutdown()
+    }
+
     @Test func onlySuccessfulAutoshipLightsShippedMarker() async throws {
         // The sidebar's shipped-package marker must reflect the *most recent* autoship's
         // outcome. A failed/conflict autoship note shares the `Autoship:` prefix but is
