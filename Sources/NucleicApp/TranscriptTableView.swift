@@ -71,6 +71,12 @@ struct TranscriptTableView: NSViewRepresentable {
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         let coordinator = context.coordinator
         coordinator.isScrolledToBottom = $isScrolledToBottom
+        // Hosted cells do not inherit SwiftUI environment from this view's hierarchy; the
+        // representable context carries the full resolved `EnvironmentValues`, which the
+        // coordinator installs wholesale into every row it hosts. Without this, any row
+        // reading an `@Observable` environment object (`@Environment(AppStore.self)` in
+        // `TranscriptRow`) traps at first realization.
+        coordinator.environment = context.environment
         coordinator.apply(rows: rows, contentRevision: contentRevision)
         coordinator.handleJumpRequest(scrollToBottomRequest)
     }
@@ -124,6 +130,9 @@ struct TranscriptTableView: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var isScrolledToBottom: Binding<Bool>
+        /// The surrounding hierarchy's resolved environment, installed into every hosted
+        /// row (see `updateNSView`).
+        var environment = EnvironmentValues()
 
         private var rowIDs: [String] = []
         private var rowsByID: [String: TranscriptTableRow] = [:]
@@ -448,8 +457,14 @@ struct TranscriptTableView: NSViewRepresentable {
         private func rootView(forID id: String) -> AnyView {
             guard let row = rowsByID[id] else { return AnyView(EmptyView()) }
             let content = row.content()
+            let environment = environment
             return AnyView(
                 content
+                    // Replace the hosting view's default environment with the transcript
+                    // hierarchy's resolved one, so rows see every environment object and
+                    // key the surrounding SwiftUI tree provides. Row-local `.environment`
+                    // modifiers inside `content` still win — they apply further in.
+                    .transformEnvironment(\.self) { $0 = environment }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                         [weak self] height in
                         self?.noteMeasured(id: id, rawHeight: height)
