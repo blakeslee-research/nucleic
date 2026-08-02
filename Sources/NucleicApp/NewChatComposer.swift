@@ -722,10 +722,17 @@ struct NewChatComposer: View {
         routeResolution(for: intelligenceLevel)
     }
 
+    /// The rail's stop as the subtext should name it: the detent under the pointer during a drag,
+    /// otherwise the committed level — the same provisional-then-committed rule the routed
+    /// model/effort text follows, so the two never disagree about which stop they describe.
+    private var previewIntelligenceLevel: IntelligenceLevel {
+        intelligenceLevelPreview ?? intelligenceLevel
+    }
+
     /// The routed values beneath the rail follow its provisional detent during a drag, while
     /// send/availability continue to use the committed selection until release.
     private var routedPreviewResolution: IntelligenceRouter.Resolution {
-        routeResolution(for: intelligenceLevelPreview ?? intelligenceLevel)
+        routeResolution(for: previewIntelligenceLevel)
     }
 
     private func routeResolution(
@@ -819,7 +826,7 @@ struct NewChatComposer: View {
             model: model,
             effort: effort,
             isPending: routedPreviewPending,
-            showsAutomatic: draftIsBlank)
+            idleLevel: draftIsBlank ? previewIntelligenceLevel : nil)
             .overlay {
                 if let model, let effort,
                    !routedPreviewPending,
