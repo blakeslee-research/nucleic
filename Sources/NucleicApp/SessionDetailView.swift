@@ -251,7 +251,11 @@ struct SessionDetailView: View {
             Divider()
             transcript
             if let approval = store.openApprovals.first {
-                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+                // No divider above the card. Both approval bars are self-contained cards that
+                // draw their own rounded border, so a full-width rule sitting flush against
+                // that border reads as a stray second edge across the top of the card (and the
+                // composer's divider does the same underneath). Vertical padding is what
+                // separates the card from the transcript above and the composer below.
                 Group {
                     if approval.toolName == AskUserQuestion.toolName,
                         let questions = AskUserQuestion.questions(from: approval.input)
@@ -261,6 +265,7 @@ struct SessionDetailView: View {
                         ApprovalBar(request: approval)
                     }
                 }
+                .padding(.vertical, 10)
                 .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
             }
             Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
