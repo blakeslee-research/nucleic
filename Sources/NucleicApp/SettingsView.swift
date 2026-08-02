@@ -451,8 +451,6 @@ private struct GeneralSettingsTab: View {
 /// Sandbox containers: the app-wide container service and per-session sandbox containers (for
 /// non-control projects). Nucleic Control settings live in their own tab.
 private struct SandboxSettingsTab: View {
-    @Environment(AppStore.self) private var store
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
@@ -467,21 +465,15 @@ private struct SandboxSettingsTab: View {
     var body: some View {
         Form {
             Section("Sandbox containers") {
-                // A Nucleic Control project pins the service on — it can't run without it — so the
-                // toggle is forced on and locked while one exists (reconcileContainerService).
-                Toggle("Enable container service", isOn: $containerServiceEnabled)
-                    .disabled(store.containerServiceLockedOn)
-                LearnMoreLink("How agent sandboxing works", url: SupportURL.sandboxes)
-
-                if store.containerServiceLockedOn {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "lock.fill")
-                            .foregroundStyle(.secondary)
-                        Text("Required by your Nucleic Control projects. Remove or "
-                             + "convert every Control project to turn it off.")
-                            .font(.caption)
-                    }
+                // The container service has no off switch: Nucleic Control runs every project
+                // through it, and the sandbox image is fetched automatically on first launch.
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                    Text("The container service is always on — Nucleic Control runs every "
+                         + "project's sessions in Nucleic's managed sandbox.")
+                        .font(.caption)
                 }
+                LearnMoreLink("How agent sandboxing works", url: SupportURL.sandboxes)
 
                 if let unsupportedReason {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -496,7 +488,6 @@ private struct SandboxSettingsTab: View {
 
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
-                    .disabled(!containerServiceEnabled)
             }
 
             Section("Host access") {
@@ -513,7 +504,6 @@ private struct SandboxSettingsTab: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .disabled(!containerServiceEnabled)
             }
 
             // Per-session sandbox resource controls aren't wired up yet; show them disabled and
@@ -560,7 +550,6 @@ private struct MacVMSettingsTab: View {
     private var defaultComputerUseVMType = ComputerUseVMType.linux.rawValue
     @AppStorage(ContainerServiceSettings.agentContainersEnabledKey)
     private var agentContainersEnabled = true
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
     @State private var baseProgress: MacVMBaseProgress?
     /// Ordered list of build phases observed so far in the current build, so completed steps stay
@@ -1142,7 +1131,6 @@ private struct MacVMSettingsTab: View {
 
                 Toggle("Let agents create lightweight containers for simpler work",
                     isOn: $agentContainersEnabled)
-                    .disabled(!containerServiceEnabled)
 
                 Toggle("Automatically open VM monitors", isOn: $autoOpenVMMonitors)
                     .disabled(!anyServiceEnabled || !supported)
@@ -1669,14 +1657,11 @@ private struct GitHubAccessSection: View {
 
     private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
 
-    /// True when Nucleic Control is in use — either turned on for new projects, or there's already
-    /// at least one Control project. Control sessions run in the shared container, which has no other
-    /// way to reach GitHub, so the credential is always made available to them; the toggle is then
-    /// forced on and locked.
-    private var controlActive: Bool {
-        ContainerServiceSettings.controlByDefault
-            || store.projects.contains { $0.isNucleicControlled }
-    }
+    /// True wherever Nucleic Control runs — which is everywhere the container service exists, since
+    /// Control is on for every project. Control sessions run in the shared container, which has no
+    /// other way to reach GitHub, so the credential is always made available to them; the toggle is
+    /// then forced on and locked.
+    private var controlActive: Bool { ContainerServiceSettings.controlByDefault }
 
     var body: some View {
         Section("Managed Git") {
@@ -1952,8 +1937,6 @@ private struct GitHubAccessSection: View {
 private struct ControlSettingsTab: View {
     @Environment(AppStore.self) private var store
 
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
-    @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(ContainerServiceSettings.nvrsionByDefaultKey) private var nvrsionByDefault = false
@@ -2011,18 +1994,13 @@ private struct ControlSettingsTab: View {
     var body: some View {
         Form {
             Section("Nucleic Control") {
-                if !containerServiceEnabled {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Turn on the container service in Settings → Sandbox to use Nucleic "
-                             + "Control.")
-                            .font(.caption)
-                    }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "lock.shield").foregroundStyle(.secondary)
+                    Text("Nucleic Control is on for every project — new and cloned projects are "
+                         + "created under ~/.nucleic/control/ and run in Nucleic's managed sandbox.")
+                        .font(.caption)
                 }
 
-                Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
-                    .disabled(!containerServiceEnabled)
                 Toggle("Enable Autoship on new chats by default", isOn: $defaultAutoShip)
                     .onChange(of: defaultAutoShip) { _, enabled in
                         if enabled { defaultAuto = true }  // shipping implies autonomous
@@ -2033,17 +2011,7 @@ private struct ControlSettingsTab: View {
             }
 
             Section {
-                if !containerServiceEnabled {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Turn on the container service in Settings → Sandbox to use nvrsion.")
-                            .font(.caption)
-                    }
-                }
-
                 Toggle("Use nvrsion for new Control projects", isOn: $nvrsionByDefault)
-                    .disabled(!containerServiceEnabled)
             } header: {
                 HStack(spacing: 6) {
                     Text("nvrsion")
@@ -2059,18 +2027,15 @@ private struct ControlSettingsTab: View {
                     Text("Claude subscription (OAuth)").tag(ControlAuthMode.oauth.rawValue)
                     Text("Anthropic API key").tag(ControlAuthMode.apiKey.rawValue)
                 }
-                .disabled(!containerServiceEnabled)
 
                 if authMode == ControlAuthMode.apiKey.rawValue {
                     SecureField("sk-ant-…", text: $apiKeyDraft)
-                        .disabled(!containerServiceEnabled)
                     HStack(spacing: 10) {
                         Button("Save Key") {
                             if ControlAPIKeyStore.save(apiKeyDraft) { keySaved = ControlAPIKeyStore.hasKey }
                             apiKeyDraft = ""
                         }
-                        .disabled(!containerServiceEnabled
-                                  || apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if keySaved {
                             Button("Clear", role: .destructive) {
                                 ControlAPIKeyStore.clear()
@@ -2097,18 +2062,15 @@ private struct ControlSettingsTab: View {
                     Text("ChatGPT subscription (OAuth)").tag(ControlAuthMode.oauth.rawValue)
                     Text("OpenAI API key").tag(ControlAuthMode.apiKey.rawValue)
                 }
-                .disabled(!containerServiceEnabled)
 
                 if codexAuthMode == ControlAuthMode.apiKey.rawValue {
                     SecureField("sk-…", text: $codexAPIKeyDraft)
-                        .disabled(!containerServiceEnabled)
                     HStack(spacing: 10) {
                         Button("Save Key") {
                             if CodexControlAPIKeyStore.save(codexAPIKeyDraft) { codexKeySaved = CodexControlAPIKeyStore.hasKey }
                             codexAPIKeyDraft = ""
                         }
-                        .disabled(!containerServiceEnabled
-                                  || codexAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(codexAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if codexKeySaved {
                             Button("Clear", role: .destructive) {
                                 CodexControlAPIKeyStore.clear()
@@ -2129,7 +2091,7 @@ private struct ControlSettingsTab: View {
                         Button(store.codexLoginInProgress ? "Signing in\u{2026}" : "Sign in to Codex") {
                             Task { await store.loginCodex() }
                         }
-                        .disabled(!containerServiceEnabled || store.codexLoginInProgress)
+                        .disabled(store.codexLoginInProgress)
                         if store.codexLoginInProgress { ProgressView().controlSize(.small) }
                     }
                     Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
@@ -2171,16 +2133,12 @@ private struct ControlSettingsTab: View {
                         Text(level.label).tag(level.rawValue)
                     }
                 }
-                .disabled(!containerServiceEnabled)
 
                 Toggle("Agent Lifecycle Protection", isOn: $splitContainersByBackend)
-                    .disabled(!containerServiceEnabled)
 
                 Toggle("Trace shell commands", isOn: $commandTracing)
-                    .disabled(!containerServiceEnabled)
 
                 Toggle("Automatically update the sandbox image", isOn: $autoCheckImageUpdates)
-                    .disabled(!containerServiceEnabled)
                     .onChange(of: autoCheckImageUpdates) { store.startImageUpdateChecksIfNeeded() }
                     .help("Periodically check the registry for a newer sandbox base image (a small "
                         + "digest check, no download) and surface it in Maintenance. When on, the next "
@@ -2207,7 +2165,7 @@ private struct ControlSettingsTab: View {
                         Text(checkingUpdates ? "Checking…" : "Check for updates")
                     }
                 }
-                .disabled(!containerServiceEnabled || checkingUpdates)
+                .disabled(checkingUpdates)
                 .help("Check the registry for a newer sandbox base image and update the Codex and "
                     + "Claude Code CLIs in the running container to their latest versions — instant "
                     + "access to new models. Applying a base-image update uses Force re-creation.")
@@ -2226,7 +2184,7 @@ private struct ControlSettingsTab: View {
                         Text(reclaiming ? "Reclaiming…" : "Reclaim memory now")
                     }
                 }
-                .disabled(!containerServiceEnabled || reclaiming)
+                .disabled(reclaiming)
 
                 Button {
                     restarting = true
@@ -2240,7 +2198,7 @@ private struct ControlSettingsTab: View {
                         Text(restarting ? "Restarting…" : "Restart container")
                     }
                 }
-                .disabled(!containerServiceEnabled || restarting || recreating)
+                .disabled(restarting || recreating)
 
                 Button(role: .destructive) {
                     recreating = true
@@ -2254,7 +2212,7 @@ private struct ControlSettingsTab: View {
                         Text(recreating ? "Re-creating…" : "Force re-creation")
                     }
                 }
-                .disabled(!containerServiceEnabled || recreating || restarting)
+                .disabled(recreating || restarting)
             }
         }
         .formStyle(.grouped)

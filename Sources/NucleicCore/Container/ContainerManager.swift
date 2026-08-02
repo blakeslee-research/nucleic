@@ -740,6 +740,14 @@ public actor ContainerManager {
         await engine.checkDefaultImageUpdate()
     }
 
+    /// Download the sandbox base image now if it isn't cached yet — the app's on-launch
+    /// first-install fetch, so a new install is ready to run Nucleic Control sessions instead of
+    /// making the first chat wait out a multi-GB pull. A no-op once the image is on disk; progress
+    /// surfaces through ``controlDownloadProgress``.
+    public func prefetchImage() async {
+        await engine.prefetchDefaultImage()
+    }
+
     /// Force an immediate memory-reclaim (balloon) pass across all live containers instead of
     /// waiting for the autoballoon loop's next tick. A no-op for any container whose policy is disabled.
     public func reclaimMemoryNow() async {

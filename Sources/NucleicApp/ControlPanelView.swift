@@ -227,7 +227,8 @@ struct SidebarControlPanel: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 } else {
-                    Text("Nucleic Control needs the container service. Enable it in Settings → Sandbox.")
+                    Text("The container service isn't available on this machine, so Nucleic "
+                        + "Control sessions can't run here.")
                         .font(.caption2).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

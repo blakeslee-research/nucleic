@@ -462,6 +462,8 @@ follow-up: clear the arrived-from marker once the user sends their first message
 Headless `swift test` could deadlock: `AppStore` first-launch set the global
 `nucleic.container.serviceEnabled`, flipping parallel `SessionController` tests into the sandboxed
 path → a real Keychain read → an invisible ACL prompt → hang holding `ClaudeLoginKeychain.lock`. A
-proper fix (task-local container settings + Keychain guard) has since landed on `dev`. If a run still
-hangs, pre-seed the `swiftpm-testing-helper` defaults domain (`serviceEnabled=0`,
-`firstLaunchCompleted=1`).
+proper fix (task-local container settings + Keychain guard) has since landed on `dev`. The container
+service no longer has a user-facing off switch — it is always on — so the test bundle instead pins
+`nucleic.container.serviceDisabledForTesting=1` in each suite's isolated task-local defaults
+(`.isolatedContainerSettings`). If a run still hangs, pre-seed that key in the
+`swiftpm-testing-helper` defaults domain.
