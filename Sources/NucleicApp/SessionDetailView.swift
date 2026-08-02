@@ -114,9 +114,12 @@ struct SessionDetailView: View {
     /// One observable edge for the opportunistic length-sidecar load. The actual lookup table lives
     /// in the unobserved projection cache so recording each row does not invalidate the whole List.
     @State private var transcriptLengthCacheReadySessionID: SessionID?
-    /// Exact long-history range table whose top-level Markdown has completed the continuous
-    /// off-main warm pass. Individual visible rows become ready in local row state, avoiding a
-    /// full transcript invalidation for every two-row chunk.
+    /// The most recent hydration token whose top-level Markdown completed the continuous
+    /// off-main warm pass. Consulted through `covers(_:)`, not equality: completed warmth
+    /// keeps rows on the synchronous-mount fast path across streaming appends and segment
+    /// boundary shifts, and is invalidated only by a session switch, a revert, or paged-in
+    /// older history. Individual visible rows still become ready in local row state, avoiding
+    /// a full transcript invalidation for every two-row chunk.
     @State private var transcriptMarkdownReadyHydrationToken: TranscriptSegmentHydrationToken?
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
@@ -1766,6 +1769,17 @@ struct SessionDetailView: View {
         let revertEpoch: UInt64
         let segmentCount: Int
         let firstEventSeq: UInt64?
+
+        /// Whether a warm pass completed for this token still covers `other`'s history. The
+        /// segment count is deliberately ignored: streaming appends and boundary re-splits
+        /// change it many times per turn, but they never un-warm Markdown that has already
+        /// been parsed — only a different session, a revert, or paged-in older history
+        /// (a changed `firstEventSeq`) invalidates completed warmth.
+        func covers(_ other: TranscriptSegmentHydrationToken) -> Bool {
+            session == other.session
+                && revertEpoch == other.revertEpoch
+                && firstEventSeq == other.firstEventSeq
+        }
     }
 
     private struct TranscriptInitialBottomPinToken: Hashable {
@@ -2075,6 +2089,20 @@ struct SessionDetailView: View {
                 if jumpingToTranscriptBottom, region == .atBottom {
                     jumpingToTranscriptBottom = false
                 }
+                // Enforce the follow invariant against pure layout motion. While following is
+                // engaged, hydration can still move the document under a parked viewport: the
+                // one-shot open pin and the per-revision follow scroll both land before chunk
+                // heights finish correcting (most visibly the bulk placeholder→content swap
+                // when the warm pass completes), and the native `.defaultScrollAnchor(.bottom)`
+                // does not hold the virtualized list through row-height invalidation. When
+                // geometry drifts out of the bottom region with no gesture, momentum, or
+                // programmatic scroll animation in flight, snap back to the sentinel. A user
+                // scroll never fights this: it arrives through `.interacting`/`.decelerating`,
+                // where the policy above disengages following before this branch can run.
+                if next, region != .atBottom,
+                   !isUserScrollingTranscript, transcriptScrollPhase == .idle {
+                    scrollToEnd(proxy, animated: false)
+                }
             }
             // Reveal the freshly opened transcript only once its content height has come to
             // rest. On open the initial layout — and the async tool-group summary lines seeded
@@ -2246,7 +2274,14 @@ struct SessionDetailView: View {
         // Once the continuous warm pass has parsed the whole history, every row can mount its
         // real content synchronously: the row then realizes at its final height and there is no
         // later placeholder→content swap to shift the document under an in-flight scroll.
-        let markdownFullyWarm = transcriptMarkdownReadyHydrationToken == hydrationToken
+        // Coverage is monotonic (`covers`, not equality): a streaming turn appends segments and
+        // re-splits boundaries constantly, and requiring an exact token match made this flag
+        // flicker off on every one of those revisions. Each flicker demoted rows whose segment
+        // identity had shifted back to placeholders at cold estimated heights, then swapped
+        // them to content again when the pass caught up milliseconds later — the transcript
+        // visibly breathing/jumping under a reader parked in history while the agent worked.
+        let markdownFullyWarm =
+            transcriptMarkdownReadyHydrationToken?.covers(hydrationToken) == true
         return List {
             if reserveCardSpace {
                 virtualizedTranscriptRow(top: 14) {
@@ -2337,7 +2372,11 @@ struct SessionDetailView: View {
         token: TranscriptSegmentHydrationToken
     ) async {
         guard let sessionID = store.openSessionID, !segments.isEmpty else { return }
-        if transcriptMarkdownReadyHydrationToken != token {
+        // Drop completed warmth only when it no longer covers this history (session switch,
+        // revert, paged-in older events). A mere segment-count change must not reset it: the
+        // already-parsed Markdown is still warm, and clearing the token here would flicker
+        // every row's synchronous-mount fast path off for the duration of each catch-up pass.
+        if transcriptMarkdownReadyHydrationToken?.covers(token) != true {
             transcriptMarkdownReadyHydrationToken = nil
         }
         let collection = Task.detached(priority: .utility) {
