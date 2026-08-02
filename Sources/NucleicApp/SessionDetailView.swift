@@ -76,19 +76,41 @@ struct SessionDetailView: View {
     /// bucket crossing never invalidates the view graph; it is read only inside event
     /// handlers. Programmatic re-pins (the layout-drift snap, the per-revision follow scroll)
     /// stand down while this is fresh, so they can never fight a phase-less scroll whose
-    /// attribution is at most one bucket behind the viewport.
-    @State private var transcriptUserMotionClock = UserMotionClock()
+    /// attribution is at most one bucket behind the viewport. 600ms comfortably spans
+    /// wheel-tick and scrollbar-drag sample gaps without noticeably delaying legitimate
+    /// follow re-pins once the user truly stops.
+    @State private var transcriptUserMotionClock = MotionClock(freshInterval: 0.6)
+    /// Unobserved timestamp of the most recent programmatic `scrollToEnd`. An unanimated
+    /// snap lands as an offset-bucket change with heights constant — the exact signature of
+    /// a phase-less user scroll — so without this exclusion every snap marked the *user*
+    /// clock, which then suppressed all follow re-pins for its freshness window: growth
+    /// drifted the viewport off the bottom until the clock expired, snapped, and re-poisoned
+    /// it, a visible once-per-window jump cycle while parked at the tail. The short window
+    /// covers an unanimated snap's landing sample; animated jumps are already excluded via
+    /// the `jumpingToTranscriptBottom` latch.
+    @State private var transcriptProgrammaticScrollClock = MotionClock(freshInterval: 0.25)
 
-    /// See `transcriptUserMotionClock`.
+    /// See `transcriptUserMotionClock` / `transcriptProgrammaticScrollClock`.
     @MainActor
-    private final class UserMotionClock {
+    private final class MotionClock {
+        private let freshInterval: TimeInterval
         private(set) var lastMotion: Date = .distantPast
+
+        init(freshInterval: TimeInterval) {
+            self.freshInterval = freshInterval
+        }
+
         func mark() { lastMotion = Date() }
-        /// Fresh enough that a programmatic scroll must assume the user is still moving.
-        /// 600ms comfortably spans wheel-tick gaps and scrollbar-drag sample gaps without
-        /// noticeably delaying legitimate follow re-pins once the user truly stops.
-        var isFresh: Bool { Date().timeIntervalSince(lastMotion) < 0.6 }
+        var isFresh: Bool { Date().timeIntervalSince(lastMotion) < freshInterval }
     }
+    /// True while the user is actively scrolling away from the bottom with follow still
+    /// engaged — from the first user-attributed sample outside the bottom region until they
+    /// either return to it or cross far enough to disengage follow. Observable on purpose:
+    /// this is what suspends `.defaultScrollAnchor(.bottom)` during an escape, and the
+    /// anchor is body state, which an unobserved clock could never refresh. Layout-driven
+    /// departures deliberately do NOT set it, so streamed growth keeps the native anchor's
+    /// frame-perfect in-pass re-pin instead of degrading to after-the-fact snap corrections.
+    @State private var transcriptUserEscapingBottom = false
     /// Memoizes the last transcript projection across body re-evaluations (see
     /// `projectedTranscript`); a reference box so it survives the value-type view's re-inits.
     @State private var projectionCache = ProjectionCache()
@@ -330,6 +352,7 @@ struct SessionDetailView: View {
             transcriptScrollPhase = .idle
             transcriptBottomRegion = .atBottom
             jumpingToTranscriptBottom = false
+            transcriptUserEscapingBottom = false
             markdownReadySessionID = nil
             markdownReadyProjectionVersion = nil
             transcriptProjectionReadyToken = nil
@@ -2116,23 +2139,22 @@ struct SessionDetailView: View {
             // they're back at the end. `isScrolledToBottom` defaults true, so an opened
             // chat still lands on the true bottom in one pass.
             //
-            // The anchor is also suspended whenever the viewport is not actually resting in
-            // the bottom region, or a live gesture / momentum is in flight. Disengaging
+            // The anchor is also suspended while the user is escaping the bottom. Disengaging
             // follow requires crossing the 64pt unfollow threshold *while* scrolling — but
             // with the anchor active, every streamed growth re-pinned the viewport to the
             // bottom mid-escape. Whenever those re-pins outpaced the scroll's progress
             // through the hysteresis band, the user could never accumulate the 64pt needed
             // to disengage: scrolling up in a busy chat just jittered against the bottom.
-            // The phase gate lifts the anchor for gesture scrolls; the region gate covers
-            // scrolls the phases never report (wheel ticks, scrollbar drags) — once the
-            // viewport has left the bottom region by any means, growth must not drag it
-            // back; the geometry handler's drift snap re-pins layout-driven departures
-            // instead. Parked truly at the bottom, the region is `.atBottom` and the anchor
-            // provides its normal stickiness (and the initial bottom landing, since the
-            // region state starts `.atBottom`).
+            // The phase gate lifts the anchor for gesture scrolls; the escape flag covers
+            // scrolls the phases never report (wheel ticks, scrollbar drags), which the
+            // geometry handler attributes from offset-bucket motion. Only *user* departures
+            // suspend the anchor — a layout departure (growth, hydration) keeps it armed, so
+            // routine following stays a frame-perfect in-pass re-pin rather than an
+            // after-the-fact snap, with the geometry handler's drift snap as the backup for
+            // the row-height invalidations the native anchor fails to hold through.
             .defaultScrollAnchor(
                 isScrolledToBottom && !isUserScrollingTranscript
-                    && transcriptBottomRegion == .atBottom ? .bottom : nil)
+                    && !transcriptUserEscapingBottom ? .bottom : nil)
             .scrollContentBackground(.hidden)
             .onScrollPhaseChange { oldPhase, newPhase in
                 if transcriptScrollPhase != newPhase { transcriptScrollPhase = newPhase }
@@ -2187,11 +2209,15 @@ struct SessionDetailView: View {
                 // into `.away` on its own, and reading that as the user leaving would
                 // disengage following under someone who never moved. If growth coincides with
                 // a genuine crossing, the phase-edge handler below still applies the held
-                // region when the gesture ends.
+                // region when the gesture ends. A bucket crossing counts as the user only
+                // when no programmatic scroll is in flight: an explicit jump raises the
+                // latch, and an unanimated snap — whose landing sample is otherwise
+                // indistinguishable from a wheel tick — marks the programmatic clock.
                 let userMoved = !layoutMoved
                     && (isUserScrollingTranscript
                         || (sample.offsetBucket != previous.offsetBucket
-                            && !jumpingToTranscriptBottom))
+                            && !jumpingToTranscriptBottom
+                            && !transcriptProgrammaticScrollClock.isFresh))
                 if userMoved { transcriptUserMotionClock.mark() }
                 let next = TranscriptScrollFollowPolicy.following(
                     current: isScrolledToBottom,
@@ -2202,6 +2228,16 @@ struct SessionDetailView: View {
                 // A same-value @State write still dirties the surrounding view graph on some
                 // SwiftUI releases. Only meaningful threshold crossings may invalidate it.
                 if next != isScrolledToBottom { isScrolledToBottom = next }
+                // Track a live user escape from the bottom. This — not the raw region — is
+                // what suspends the native anchor: only a user departure may detach it, so
+                // layout departures keep the anchor's in-pass re-pin (smooth following) while
+                // an escaping user is never re-pinned mid-flight. The escape resolves by
+                // returning to the bottom region or by disengaging follow altogether.
+                if userMoved, region != .atBottom, next {
+                    if !transcriptUserEscapingBottom { transcriptUserEscapingBottom = true }
+                } else if region == .atBottom || !next {
+                    if transcriptUserEscapingBottom { transcriptUserEscapingBottom = false }
+                }
                 if jumpingToTranscriptBottom {
                     if region == .atBottom {
                         // Arrived: the jump is complete.
@@ -2256,7 +2292,7 @@ struct SessionDetailView: View {
                 // can race this debounce onto the task queue; do not perform a stale delayed
                 // scroll after the tail is already visible.
                 guard !Task.isCancelled, !transcriptRevealed else { return }
-                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                scrollToEnd(proxy, animated: false)
                 // The user can take control as soon as the text becomes visible. Leaving the
                 // settling guard raised for the rest of its fallback timer made an immediate
                 // trackpad gesture look ignored even though the document had already landed.
@@ -2717,6 +2753,10 @@ struct SessionDetailView: View {
     private static let bottomAnchorID = "nucleic.transcript-bottom"
 
     private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        // The scroll this issues lands as offset motion with heights constant — the same
+        // geometry signature as a phase-less user scroll. Stamp it so motion attribution
+        // never mistakes a snap's landing sample for the user (see the geometry handler).
+        transcriptProgrammaticScrollClock.mark()
         // Always scroll to the trailing spacer, so the resting position shows the
         // final transcript entry of any kind with the full bottom padding beneath it.
         if animated {
