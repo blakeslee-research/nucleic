@@ -2048,14 +2048,16 @@ struct SessionDetailView: View {
                 if next != isScrolledToBottom { isScrolledToBottom = next }
             }
             // Track the live scroll position straight from the scroll view's geometry:
-            // how much content still sits below the viewport bottom. Re-engagement uses the
-            // tight threshold; disengagement requires BOTH the wider hysteresis threshold and
-            // a user-driven phase. A programmatic change (streamed text growing the last row,
-            // anchor correction, approval-bar resize) may therefore re-engage following but can
-            // never disengage it, structurally breaking the geometry→state→layout cycle that
-            // caused scroll lag and jitter during rapid Codex deltas. Reduce the continuously
-            // changing distance to the three policy regions in the transform: SwiftUI therefore
-            // invokes the main-actor action only at a threshold crossing, not once per pixel.
+            // how much content still sits below the viewport bottom. Both directions demand a
+            // user-driven phase: re-engagement uses the tight threshold, disengagement the wider
+            // hysteresis threshold. A programmatic change (streamed text growing the last row,
+            // anchor correction, approval-bar resize, chunk hydration revising row heights) can
+            // therefore neither disengage following nor re-engage it — the latter mattered once
+            // the virtualized list existed, whose collapsing placeholder estimates could shrink
+            // the content until a reader parked deep in history measured "at bottom" and was
+            // yanked to the end by the next delta. Reduce the continuously changing distance to
+            // the three policy regions in the transform: SwiftUI therefore invokes the
+            // main-actor action only at a threshold crossing, not once per pixel.
             .onScrollGeometryChange(for: TranscriptScrollFollowPolicy.Region.self) { geo in
                 TranscriptScrollFollowPolicy.region(distanceToBottom:
                     geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y)

@@ -46,12 +46,43 @@ struct TranscriptScrollFollowPolicyTests {
             isJumpingToBottom: false))
     }
 
-    @Test func reachingBottomAlwaysReengagesFollowing() {
+    @Test func userScrollReachingBottomReengagesFollowing() {
         #expect(TranscriptScrollFollowPolicy.following(
             current: false,
             distanceToBottom: 24,
             isSettling: false,
             isUserScrolling: true,
+            isJumpingToBottom: false))
+    }
+
+    @Test func explicitJumpReachingBottomReengagesFollowing() {
+        #expect(TranscriptScrollFollowPolicy.following(
+            current: false,
+            distanceToBottom: 0,
+            isSettling: false,
+            isUserScrolling: false,
+            isJumpingToBottom: true))
+    }
+
+    /// Chunk hydration collapsing over-estimated placeholders shrinks the content under a
+    /// reader parked in history; the measured distance to the bottom can then cross the
+    /// follow threshold with no user input. That layout churn must not re-arm following —
+    /// otherwise the next streamed delta yanks the reader to the end of the transcript.
+    @Test func contentShrinkingToBottomWithoutUserScrollCannotReengageFollowing() {
+        #expect(!TranscriptScrollFollowPolicy.following(
+            current: false,
+            distanceToBottom: 10,
+            isSettling: false,
+            isUserScrolling: false,
+            isJumpingToBottom: false))
+    }
+
+    @Test func followingHeldAtBottomSurvivesGeometryNoise() {
+        #expect(TranscriptScrollFollowPolicy.following(
+            current: true,
+            distanceToBottom: 0,
+            isSettling: false,
+            isUserScrolling: false,
             isJumpingToBottom: false))
     }
 
