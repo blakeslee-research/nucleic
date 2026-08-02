@@ -631,8 +631,8 @@ struct SessionDetailView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.composerStroke, lineWidth: 1))
         .fixedSize()
         .help("Model for the next turn")
     }
@@ -700,9 +700,9 @@ struct SessionDetailView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(
-            isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(.quaternary),
+            isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(AppTheme.composerStroke),
             lineWidth: 1))
         .fixedSize()
         .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the next turn")
@@ -1145,8 +1145,8 @@ struct SessionDetailView: View {
         }
         .buttonStyle(.plain)
         .disabled(locked)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.composerStroke, lineWidth: 1))
         .fixedSize()
         .help(locked
             ? lockedHelp
@@ -1216,8 +1216,8 @@ struct SessionDetailView: View {
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
         }
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.composerStroke, lineWidth: 1))
         .fixedSize()
     }
 
@@ -2802,7 +2802,7 @@ struct SessionDetailView: View {
                         ? { stepSessionIntelligence($0) } : nil)
                     .frame(height: composerHeight)
                     .padding(8)
-                    .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
                     // Light up the field's border while a file/image drag hovers it.
                     .overlay {
                         if composerDropTargeted {
@@ -3029,7 +3029,7 @@ struct SessionDetailView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 12))
         .help("Someone is composing a message for this chat on another device. The composer unlocks when they send or stop.")
     }
 
@@ -3072,7 +3072,7 @@ struct SessionDetailView: View {
         .font(.callout)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 12))
         .help("This message will send automatically when the agent finishes its current turn.")
     }
 

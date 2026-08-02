@@ -129,8 +129,11 @@ struct ChatInputField: NSViewRepresentable {
         textView.isRichText = false
         textView.allowsUndo = true
         textView.font = .systemFont(ofSize: NSFont.systemFontSize)
-        textView.textColor = .labelColor
-        textView.insertionPointColor = .labelColor
+        // Match the transcript's prose exactly rather than using `.labelColor`, which is a
+        // full-strength black in light mode — noticeably darker than the messages above, so a
+        // draft read heavier than the conversation it was about to join.
+        textView.textColor = AppTheme.primaryTextNSColor
+        textView.insertionPointColor = AppTheme.primaryTextNSColor
         textView.drawsBackground = false
         textView.backgroundColor = .clear
         textView.textContainerInset = NSSize(width: 0, height: 2)

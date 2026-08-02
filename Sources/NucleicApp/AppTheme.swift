@@ -50,7 +50,12 @@ enum AppTheme {
     /// Primary prose color for chat text. Deliberately *not* pure black/white:
     /// a soft off-white on the deep dark background reads calmly at night instead
     /// of glowing, and a near-black (not 0) keeps light mode from feeling harsh.
-    static let primaryText = dynamic(
+    static let primaryText = Color(nsColor: primaryTextNSColor)
+    /// The `NSColor` behind ``primaryText``, for AppKit-hosted text that has to match
+    /// SwiftUI-rendered prose exactly — the composer's `NSTextView`, whose default `.labelColor`
+    /// is a full-strength black in light mode and so typed noticeably darker than the transcript
+    /// it sits under.
+    static let primaryTextNSColor = dynamicNSColor(
         light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 1),
         dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1),
         contrastLight: NSColor(srgbRed: 0.06, green: 0.06, blue: 0.08, alpha: 1),
@@ -92,6 +97,25 @@ enum AppTheme {
         dark: .labelColor,
         contrastLight: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.13, alpha: 1),
         contrastDark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    /// Fill behind the in-session composer's chrome: the text field's well, the small bordered
+    /// controls around it (Model / Effort / Auto / Merge), and the queued-message and
+    /// remote-typing pills. Replaces the `.quaternary.opacity(0.5)` these each used to spell out
+    /// — a hierarchical style derived from the window-wide `defaultText`, which in light mode
+    /// resolved to roughly a 10%-alpha near-black and left the whole cluster barely detached from
+    /// the pale detail background. A little more ink gives each control a visible edge without
+    /// making the composer a gray slab. Dark keeps the value it already resolved to.
+    static let composerFill = dynamic(
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.145),
+        dark: NSColor(white: 1, alpha: 0.10),
+        contrastLight: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.26),
+        contrastDark: NSColor(white: 1, alpha: 0.20))
+    /// The 1pt border drawn around those same composer controls — the bare `.quaternary` beside
+    /// ``composerFill``. Darkened in step with it so the outline keeps leading the fill.
+    static let composerStroke = dynamic(
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.28),
+        dark: NSColor(white: 1, alpha: 0.20),
+        contrastLight: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.48),
+        contrastDark: NSColor(white: 1, alpha: 0.40))
     /// The signature orchestra gold — the orchestration mode's accent for the effort pill,
     /// the composer's animated glow, and the multi-agent transcript cards. A rich amber-gold
     /// in light mode (dark enough to read on white); a bright, warm gold in dark so it glows
@@ -112,13 +136,25 @@ enum AppTheme {
         contrastLight: NSColor? = nil,
         contrastDark: NSColor? = nil
     ) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+        Color(nsColor: dynamicNSColor(
+            light: light, dark: dark, contrastLight: contrastLight, contrastDark: contrastDark))
+    }
+
+    /// ``dynamic`` before the SwiftUI wrapper — for the AppKit views that need the `NSColor`
+    /// itself (see ``primaryTextNSColor``).
+    fileprivate static func dynamicNSColor(
+        light: NSColor,
+        dark: NSColor,
+        contrastLight: NSColor? = nil,
+        contrastDark: NSColor? = nil
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
             let isDark = AppearanceClassifier.isDark(appearance)
             if HighContrast.isEnabled, let boosted = isDark ? contrastDark : contrastLight {
                 return boosted
             }
             return isDark ? dark : light
-        })
+        }
     }
 }
 
