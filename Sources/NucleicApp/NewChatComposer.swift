@@ -742,6 +742,13 @@ struct NewChatComposer: View {
             fallback: (defaultModel, defaultEffort))
     }
 
+    /// Whether the user has yet typed anything the router could classify. Trimmed, so a stray
+    /// space doesn't count as a prompt — it matches `PromptPurposeService`, which normalizes the
+    /// same draft to empty and leaves its preview state idle.
+    private var draftIsBlank: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var routedPreviewPending: Bool {
         !orchestraSelected
             && !hasRoutedManualSelection
@@ -811,7 +818,8 @@ struct NewChatComposer: View {
         return IntelligenceRoutePreview(
             model: model,
             effort: effort,
-            isPending: routedPreviewPending)
+            isPending: routedPreviewPending,
+            showsAutomatic: draftIsBlank)
             .overlay {
                 if let model, let effort,
                    !routedPreviewPending,

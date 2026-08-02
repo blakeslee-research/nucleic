@@ -875,6 +875,12 @@ struct IntelligenceRoutePreview: View {
     var model: String?
     var effort: String?
     var isPending: Bool
+    /// Stands in for the route while there is no prompt to route yet. An untouched composer has
+    /// nothing to classify, so the row says the choice will be made automatically instead of
+    /// sitting blank until the first keystroke — and the skeleton, then the real model and
+    /// effort, take over from there. Ranks below both, so a manual or Orchestra selection that
+    /// already exists on an empty draft still shows itself.
+    var showsAutomatic: Bool = false
 
     /// The row's height tracks its own text style: at accessibility text sizes a fixed 12pt
     /// frame clips the model name it exists to show.
@@ -902,12 +908,18 @@ struct IntelligenceRoutePreview: View {
                         "Model \(ModelCatalog.displayName(model)), "
                             + "\(ModelCatalog.effortNoun(for: model)) "
                             + ModelCatalog.effortDisplayName(effort))
+            } else if showsAutomatic {
+                Text("Auto")
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+                    .accessibilityLabel("Model and effort chosen automatically")
             }
         }
         .font(.caption2.weight(.medium))
         .padding(.trailing, 16)
         .frame(width: IntelligenceSlider.preferredWidth, height: rowHeight, alignment: .trailing)
         .animation(.easeInOut(duration: 0.18), value: isPending)
+        .animation(.easeInOut(duration: 0.18), value: showsAutomatic)
     }
 }
 
