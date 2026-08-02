@@ -22,6 +22,12 @@ struct SessionDetailView: View {
     /// True while a file/image drag hovers the composer, to light up the drop zone.
     @State private var composerDropTargeted = false
     @State private var composerHeight = ChatInputField.restingHeight
+    /// Measured height of the floating bottom cluster — the pending approval card, when there is
+    /// one, plus the composer — which hovers over the transcript on Liquid Glass rather than
+    /// sitting in the layout beneath it. The transcript reserves this much scroll content below
+    /// its last message (see `transcriptTailInset`) and anchors its bottom fade to it, so both
+    /// track the cluster as it grows with a taller draft, queued messages, or an approval.
+    @State private var floatingComposerHeight: CGFloat = 0
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
@@ -164,6 +170,18 @@ struct SessionDetailView: View {
     /// Room beneath the last response, before the composer / approval bar. Rendered
     /// as a trailing spacer (see `transcript`) so it's part of the scrollable content.
     private let transcriptBottomPadding: CGFloat = 36
+    /// Depth of the gradient that dissolves the transcript as it slides under the floating
+    /// composer, and how far past the card's top edge the prose is already gone. Together they
+    /// place the fade: fully drawn above the card, invisible a short way inside it.
+    private let transcriptFadeDepth: CGFloat = 60
+    private let transcriptFadeOverlap: CGFloat = 22
+
+    /// Scroll-content room beneath the last response: the base breathing room plus the measured
+    /// height of the glass cluster the transcript now scrolls under, so the tail of a conversation
+    /// comes to rest clear above the composer instead of behind it.
+    private var transcriptTailInset: CGFloat {
+        transcriptBottomPadding + floatingComposerHeight
+    }
 
     /// Caps the transcript to a word-processor-style measure, centered in the
     /// viewport, so prose lines stay a comfortable length on wide windows instead of
@@ -252,29 +270,17 @@ struct SessionDetailView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            transcript
-            if let approval = store.openApprovals.first {
-                // No divider above the card. Both approval bars are self-contained cards that
-                // draw their own rounded border, so a full-width rule sitting flush against
-                // that border reads as a stray second edge across the top of the card (and the
-                // composer's divider does the same underneath). Vertical padding is what
-                // separates the card from the transcript above and the composer below.
-                Group {
-                    if approval.toolName == AskUserQuestion.toolName,
-                        let questions = AskUserQuestion.questions(from: approval.input)
-                    {
-                        AskUserQuestionBar(request: approval, questions: questions)
-                    } else {
-                        ApprovalBar(request: approval)
-                    }
-                }
-                .padding(.vertical, 10)
-                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+            // The transcript owns the whole pane below the header; the approval card and the
+            // composer float over its bottom edge on Liquid Glass, so the conversation reads
+            // *through* them instead of stopping at an opaque strip ruled off by a divider.
+            // Nothing is hidden by the arrangement: the scroll content reserves the cluster's
+            // measured height (`transcriptTailInset`), so the tail still rests above the glass,
+            // and everything that scrolls under it dissolves into the pane (`transcriptBottomFade`)
+            // rather than sliding under the card's edge as a sharp half-legible line.
+            ZStack(alignment: .bottom) {
+                transcript
+                floatingBottomCluster
             }
-            // No divider above the composer: it's a self-contained Liquid Glass card now, and a
-            // full-width rule flush against its top edge reads as a stray second border (the
-            // same reason the approval cards above go without one). The gap does the separating.
-            composer
         }
         // Mirror the column's live width so the composer/divider/approval column (which live
         // outside the transcript's GeometryReader) can ease their width in lockstep with the
@@ -1934,7 +1940,10 @@ struct SessionDetailView: View {
                         fontSize: transcriptFontSize)
                         .frame(maxWidth: contentMaxWidth, alignment: .leading)
                         .padding(.horizontal, transcriptInset)
-                        .padding(.bottom, transcriptBottomPadding)
+                        // Rest above the floating composer, exactly like the real tail it stands in
+                        // for — otherwise the placeholder's last rows load behind the glass and the
+                        // transcript appears to jump up as they're replaced.
+                        .padding(.bottom, transcriptTailInset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
             }
@@ -2199,6 +2208,12 @@ struct SessionDetailView: View {
                 jumpingToTranscriptBottom = true
                 scrollToEnd(proxy)
             }
+            // Dissolve the scrolling content into the pane where it passes under the floating
+            // composer. Masking the scroll surface itself — not the whole transcript layer —
+            // keeps the chevron below (and the summary card above) out of the gradient, and a
+            // mask is the only treatment that works on both pane backgrounds: a solid-color
+            // scrim would be a visible slab over the Ultra Glass window material.
+            .mask(alignment: .bottom) { transcriptBottomFade }
             // Floating chevron above the chat bar, shown only while scrolled up; tap
             // to jump back to the latest output. The fade in/out is animated on
             // `isScrolledToBottom`, but the animation is scoped to *this overlay* only.
@@ -2219,7 +2234,9 @@ struct SessionDetailView: View {
                             jumpingToTranscriptBottom = true
                             scrollToEnd(proxy)
                         }
-                            .padding(.bottom, 12)
+                            // Ride above the floating cluster rather than the pane's bottom edge,
+                            // which the composer now occupies.
+                            .padding(.bottom, floatingComposerHeight + 12)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -2344,7 +2361,7 @@ struct SessionDetailView: View {
                 && projection.segments.isEmpty
                 && !hasTranscriptTrailingRows
             virtualizedTranscriptRow(top: anchorNeedsTopInset ? 14 : 3, bottom: 0) {
-                Color.clear.frame(height: transcriptBottomPadding)
+                Color.clear.frame(height: transcriptTailInset)
             }
             .id(Self.bottomAnchorID)
         }
@@ -2569,7 +2586,7 @@ struct SessionDetailView: View {
     /// target is unambiguously below messages, notes/log lines, status rows, and bottom padding.
     private var transcriptBottomAnchor: some View {
         Color.clear
-            .frame(height: transcriptBottomPadding)
+            .frame(height: transcriptTailInset)
             .id(Self.bottomAnchorID)
     }
 
@@ -2735,6 +2752,54 @@ struct SessionDetailView: View {
 
     /// Whether there is content and a usable routed destination.
     private var canSend: Bool { hasSendableContent && routedRouteAvailable }
+
+    /// The pane's floating bottom furniture: a pending approval card (when there is one) above the
+    /// composer, both hovering over the transcript on glass. Measured as one block — the height the
+    /// transcript reserves beneath its last message and anchors its fade to — so the two stay in
+    /// step however the cluster grows.
+    private var floatingBottomCluster: some View {
+        VStack(spacing: 8) {
+            if let approval = store.openApprovals.first {
+                Group {
+                    if approval.toolName == AskUserQuestion.toolName,
+                        let questions = AskUserQuestion.questions(from: approval.input)
+                    {
+                        AskUserQuestionBar(request: approval, questions: questions)
+                    } else {
+                        ApprovalBar(request: approval)
+                    }
+                }
+                // Both bars are lightly tinted cards — legible over the pane, but not over live
+                // prose — so floating them puts them on the same glass as the composer below,
+                // with their own tint and border riding on top of it.
+                .padding(8)
+                .glassEffect(.regular, in: .rect(cornerRadius: 16))
+                .contentShape(.rect(cornerRadius: 16))
+                .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+            }
+            composer
+        }
+        .padding(.bottom, 12)
+        // The one measurement both the transcript's tail spacer and its fade are placed from.
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { floatingComposerHeight = $0 }
+    }
+
+    /// The transcript's bottom dissolve. Fully drawn until just above the floating cluster, then a
+    /// gradient that takes the prose to nothing a short way inside the glass, and nothing at all
+    /// below that — so a line scrolling under the composer fades away instead of being sliced by
+    /// the card's edge or showing through it half-legibly. Anchored to the measured cluster height,
+    /// so it rides up and down with the card.
+    private var transcriptBottomFade: some View {
+        VStack(spacing: 0) {
+            Color.black
+            LinearGradient(
+                colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom)
+                .frame(height: transcriptFadeDepth)
+            Color.clear
+                .frame(height: max(0, floatingComposerHeight - transcriptFadeOverlap))
+        }
+    }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2922,22 +2987,19 @@ struct SessionDetailView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         // Backed by the system Liquid Glass material, exactly like the floating new-chat
-        // composer: the input area reads as one card sitting over the pane, sampling and
-        // refracting what's behind it instead of being a flat slab ruled off by a divider.
+        // composer: the input area is a card hovering over the conversation, sampling and
+        // refracting the transcript that scrolls behind it — no opaque backing, no divider.
         .glassEffect(.regular, in: .rect(cornerRadius: 16))
-        // The glass renders but doesn't hit-test, so give the card a solid hit shape — clicks
-        // in the empty space between its controls belong to the composer, not to whatever sits
-        // underneath (and the shape also focuses the field-adjacent gaps predictably).
+        // The glass renders but doesn't hit-test, so give the card a solid hit shape. It now
+        // floats over live transcript, so this is load-bearing: without it a click in the gap
+        // between two controls would land on the message underneath.
         .contentShape(.rect(cornerRadius: 16))
-        // A soft drop shadow lifts the card off the transcript, matching the floating panel's
-        // treatment at a calmer weight — this one is always on screen.
-        .shadow(color: .black.opacity(0.18), radius: 10, x: 0, y: 3)
+        // A soft drop shadow lifts the card off the prose behind it, matching the floating
+        // panel's treatment at a calmer weight — this one is always on screen.
+        .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
         // Match the transcript's centered column so the input area and its
         // accessories never extend wider than the chat text above them.
         .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
-        // Float the card off the transcript above and the pane's bottom edge below.
-        .padding(.top, 10)
-        .padding(.bottom, 12)
         // Stream this composer's draft to the mesh (throttled in the store) so every other
         // device viewing this chat sees it live and locks its own composer; an emptied field —
         // including the clear in `send()` — ends the typing and unlocks them.
