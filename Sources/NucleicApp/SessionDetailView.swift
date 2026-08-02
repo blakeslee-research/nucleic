@@ -171,10 +171,15 @@ struct SessionDetailView: View {
     /// as a trailing spacer (see `transcript`) so it's part of the scrollable content.
     private let transcriptBottomPadding: CGFloat = 36
     /// Depth of the gradient that dissolves the transcript as it slides under the floating
-    /// composer, and how far past the card's top edge the prose is already gone. Together they
-    /// place the fade: fully drawn above the card, invisible a short way inside it.
-    private let transcriptFadeDepth: CGFloat = 60
-    private let transcriptFadeOverlap: CGFloat = 22
+    /// composer, and how far past the card's top edge the prose is fully gone. Together they
+    /// place the fade: fully drawn just above the card, dissolving well into it.
+    ///
+    /// The overlap carries most of the weight. Taking the prose to nothing right at the card's
+    /// top edge left a blank band under the glass — with nothing behind it to refract, the card
+    /// read as an opaque slab rather than a window. Letting the dissolve run deep into the card
+    /// keeps something there to see through, so the glass looks like glass.
+    private let transcriptFadeDepth: CGFloat = 64
+    private let transcriptFadeOverlap: CGFloat = 52
 
     /// Scroll-content room beneath the last response: the base breathing room plus the measured
     /// height of the glass cluster the transcript now scrolls under, so the tail of a conversation
@@ -3037,13 +3042,11 @@ struct SessionDetailView: View {
         // as padding, so matching the top's inset there left the card bottom-heavy.
         .padding(.horizontal, 14)
         .padding(.top, 10)
-        .padding(.bottom, 7)
+        .padding(.bottom, 4)
         // Backed by the system Liquid Glass material, exactly like the floating new-chat
         // composer: the input area is a card hovering over the conversation, sampling and
         // refracting the transcript that scrolls behind it — no opaque backing, no divider.
-        // `.clear` rather than `.regular` so it stays a window onto the conversation: the
-        // regular material's frost is nearly opaque over a dark transcript.
-        .glassEffect(.clear, in: .rect(cornerRadius: 16))
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
         // The glass renders but doesn't hit-test, so give the card a solid hit shape. It now
         // floats over live transcript, so this is load-bearing: without it a click in the gap
         // between two controls would land on the message underneath.
