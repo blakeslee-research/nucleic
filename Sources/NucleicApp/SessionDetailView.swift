@@ -74,37 +74,6 @@ struct SessionDetailView: View {
     /// latch, a stale deceleration reading can land after the jump and immediately disengage
     /// following again.
     @State private var jumpingToTranscriptBottom = false
-    /// True while the user is physically scrolling the transcript surface, from AppKit
-    /// ground truth (`TranscriptScrollActivityMonitor`): wheel/trackpad `scrollWheel` events
-    /// and scroller-drag live-scroll notifications, which cover the devices SwiftUI's scroll
-    /// phases never report. Programmatic scrolls produce neither signal, so this can never
-    /// mistake the app's own pinning for the user. Observable on purpose — it gates the
-    /// native bottom anchor, which is body state.
-    @State private var transcriptUserScrollActive = false
-    /// Unobserved timestamp of the most recent user scroll activity. Programmatic re-pins
-    /// (the drift snap, the per-revision follow scroll, the busy/approval pins) stand down
-    /// while this is fresh, so none of them can fight a scroll that just ended. 600ms of
-    /// grace after the last input lets the surface settle before follow resumes pulling.
-    @State private var transcriptUserMotionClock = MotionClock(freshInterval: 0.6)
-    /// Unobserved timestamp of the most recent programmatic `scrollToEnd` — the drift
-    /// snap's cooldown. A snap's knock-on row measurements land as further layout samples,
-    /// and answering those instantly rang the scroll into rapid opposing corrections; one
-    /// correction per window converges on settled geometry instead.
-    @State private var transcriptProgrammaticScrollClock = MotionClock(freshInterval: 0.25)
-
-    /// See `transcriptUserMotionClock` / `transcriptProgrammaticScrollClock`.
-    @MainActor
-    private final class MotionClock {
-        private let freshInterval: TimeInterval
-        private(set) var lastMotion: Date = .distantPast
-
-        init(freshInterval: TimeInterval) {
-            self.freshInterval = freshInterval
-        }
-
-        func mark() { lastMotion = Date() }
-        var isFresh: Bool { Date().timeIntervalSince(lastMotion) < freshInterval }
-    }
     /// Memoizes the last transcript projection across body re-evaluations (see
     /// `projectedTranscript`); a reference box so it survives the value-type view's re-inits.
     @State private var projectionCache = ProjectionCache()
@@ -346,7 +315,6 @@ struct SessionDetailView: View {
             transcriptScrollPhase = .idle
             transcriptBottomRegion = .atBottom
             jumpingToTranscriptBottom = false
-            transcriptUserScrollActive = false
             markdownReadySessionID = nil
             markdownReadyProjectionVersion = nil
             transcriptProjectionReadyToken = nil
@@ -2125,26 +2093,14 @@ struct SessionDetailView: View {
             // they're back at the end. `isScrolledToBottom` defaults true, so an opened
             // chat still lands on the true bottom in one pass.
             //
-            // The anchor is also suspended while the user is physically scrolling.
-            // Disengaging follow requires crossing the 64pt unfollow threshold *while*
-            // scrolling — but with the anchor active, every streamed growth re-pinned the
-            // viewport to the bottom mid-escape. Whenever those re-pins outpaced the
-            // scroll's progress through the hysteresis band, the user could never accumulate
-            // the 64pt needed to disengage: scrolling up in a busy chat just jittered
-            // against the bottom. The phase gate covers trackpad gestures; the activity flag
-            // is AppKit ground truth for the rest (wheel ticks, scrollbar drags). Idle at
-            // the bottom, both are false and the anchor provides its normal frame-perfect
-            // in-pass stickiness, with the geometry handler's drift snap as the backup for
-            // the row-height invalidations the native anchor fails to hold through.
-            .defaultScrollAnchor(
-                isScrolledToBottom && !isUserScrollingTranscript
-                    && !transcriptUserScrollActive ? .bottom : nil)
+            // This anchor now only governs the eager (short-transcript) path: the
+            // virtualized path is an AppKit table (`TranscriptTableView`) that owns its own
+            // scrolling and follow behavior, so none of these SwiftUI scroll modifiers
+            // reach it.
+            .defaultScrollAnchor(isScrolledToBottom ? .bottom : nil)
             .scrollContentBackground(.hidden)
             .onScrollPhaseChange { oldPhase, newPhase in
                 if transcriptScrollPhase != newPhase { transcriptScrollPhase = newPhase }
-                if newPhase == .interacting || newPhase == .decelerating {
-                    transcriptUserMotionClock.mark()
-                }
                 // A genuine new drag takes control from an in-flight programmatic jump.
                 if newPhase == .interacting, jumpingToTranscriptBottom {
                     jumpingToTranscriptBottom = false
@@ -2166,39 +2122,8 @@ struct SessionDetailView: View {
                     isJumpingToBottom: jumpingToTranscriptBottom)
                 if next != isScrolledToBottom { isScrolledToBottom = next }
             }
-            // AppKit ground truth for "is the user physically scrolling": wheel/trackpad
-            // scrollWheel events over this surface, plus scroller-drag live-scroll
-            // notifications — the inputs SwiftUI's scroll phases miss. Programmatic scrolls
-            // generate neither, so no inference from geometry deltas is needed anywhere:
-            // this flag and the phase are together the complete user signal.
-            .background {
-                TranscriptScrollActivityMonitor { active in
-                    if transcriptUserScrollActive != active {
-                        transcriptUserScrollActive = active
-                    }
-                    transcriptUserMotionClock.mark()
-                    if active {
-                        // A genuine new scroll takes control from an in-flight jump,
-                        // exactly like a `.interacting` phase edge.
-                        if jumpingToTranscriptBottom { jumpingToTranscriptBottom = false }
-                    } else {
-                        // Apply the scroll's final resting region as it ends, mirroring the
-                        // phase-edge handler: the crossing may have happened between region
-                        // samples, and follow must settle on where the user actually stopped.
-                        let next = TranscriptScrollFollowPolicy.following(
-                            current: isScrolledToBottom,
-                            region: transcriptBottomRegion,
-                            isSettling: transcriptSettling,
-                            isUserScrolling: true,
-                            isJumpingToBottom: jumpingToTranscriptBottom)
-                        if next != isScrolledToBottom { isScrolledToBottom = next }
-                    }
-                }
-            }
-            // Track the live scroll position straight from the scroll view's geometry:
-            // how much content still sits below the viewport bottom. Follow may change
-            // state — in either direction — only while the user is scrolling (phase or
-            // AppKit activity); layout motion under a parked viewport changes nothing.
+            // Track the live scroll position straight from the scroll view's geometry
+            // (eager path only): how much content still sits below the viewport bottom.
             // Reduce the continuously changing distance to the three policy regions in the
             // transform: SwiftUI invokes the main-actor action only at a threshold crossing,
             // not once per pixel.
@@ -2207,31 +2132,17 @@ struct SessionDetailView: View {
                     geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y)
             } action: { _, region in
                 if transcriptBottomRegion != region { transcriptBottomRegion = region }
-                let userScrolling = isUserScrollingTranscript || transcriptUserScrollActive
                 let next = TranscriptScrollFollowPolicy.following(
                     current: isScrolledToBottom,
                     region: region,
                     isSettling: transcriptSettling,
-                    isUserScrolling: userScrolling,
+                    isUserScrolling: isUserScrollingTranscript,
                     isJumpingToBottom: jumpingToTranscriptBottom)
                 // A same-value @State write still dirties the surrounding view graph on some
                 // SwiftUI releases. Only meaningful threshold crossings may invalidate it.
                 if next != isScrolledToBottom { isScrolledToBottom = next }
                 if jumpingToTranscriptBottom, region == .atBottom {
                     jumpingToTranscriptBottom = false
-                }
-                // The drift snap: the single backup for layout moving the document out of
-                // the bottom region under a parked viewport (the native anchor fails to hold
-                // the virtualized list through row-height invalidation). It may fire only
-                // when the user is verifiably idle — no phase, no AppKit activity, a settled
-                // motion clock — and once per cooldown, because a snap's knock-on row
-                // measurements land as further region samples and answering those instantly
-                // rang the scroll into rapid opposing corrections.
-                if next, region != .atBottom, !userScrolling,
-                   transcriptScrollPhase == .idle,
-                   !transcriptUserMotionClock.isFresh,
-                   !transcriptProgrammaticScrollClock.isFresh {
-                    scrollToEnd(proxy, animated: false)
                 }
             }
             // Reveal the freshly opened transcript only once its content height has come to
@@ -2280,13 +2191,9 @@ struct SessionDetailView: View {
                 // Yield once so the anchor has the exact position produced by this revision,
                 // rather than resolving against the previous layout in the update transaction.
                 await Task.yield()
-                // The activity flag and motion clock cover scrolls the phases never report
-                // (wheel, scrollbar): while one is in progress or just ended, follow may not
-                // have disengaged yet, and this per-revision pin must not fight it delta by
-                // delta.
-                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript,
-                      !transcriptUserScrollActive, !transcriptUserMotionClock.isFresh
-                else { return }
+                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
+                    return
+                }
                 scrollToEnd(proxy, animated: false)
             }
             // The tail Markdown is warm before the List exists, so its local row state begins with
@@ -2309,8 +2216,7 @@ struct SessionDetailView: View {
                 transcriptInitialBottomPinnedSessionID = sessionID
             }
             .onChange(of: isBusy) { _, busy in
-                if busy, isScrolledToBottom, !isUserScrollingTranscript,
-                   !transcriptUserScrollActive, !transcriptUserMotionClock.isFresh {
+                if busy, isScrolledToBottom, !isUserScrollingTranscript {
                     scrollToEnd(proxy, animated: false)
                 }
             }
@@ -2321,8 +2227,7 @@ struct SessionDetailView: View {
             // scrolling up to read history isn't yanked back down. The motion clock extends
             // that courtesy to scrolls the phases never report (wheel, scrollbar).
             .onChange(of: store.openApprovals.first?.id) { _, id in
-                if id != nil, isScrolledToBottom, !isUserScrollingTranscript,
-                   !transcriptUserScrollActive, !transcriptUserMotionClock.isFresh {
+                if id != nil, isScrolledToBottom, !isUserScrollingTranscript {
                     scrollToEnd(proxy, animated: false)
                 }
             }
@@ -2356,9 +2261,10 @@ struct SessionDetailView: View {
                 ZStack {
                     if !isScrolledToBottom {
                         JumpToBottomButton {
-                            isScrolledToBottom = true
-                            jumpingToTranscriptBottom = true
-                            scrollToEnd(proxy)
+                            // One jump channel for both transcript paths: the request
+                            // counter's onChange drives the eager ScrollView's proxy jump,
+                            // and the AppKit table observes the counter directly.
+                            scrollToBottomRequest += 1
                         }
                             // Ride above the floating cluster rather than the pane's bottom edge,
                             // which the composer now occupies.
@@ -2425,78 +2331,81 @@ struct SessionDetailView: View {
         // identity had shifted back to placeholders at cold estimated heights, then swapped
         // them to content again when the pass caught up milliseconds later — the transcript
         // visibly breathing/jumping under a reader parked in history while the agent worked.
-        let markdownFullyWarm =
-            transcriptMarkdownReadyHydrationToken?.covers(hydrationToken) == true
-        return List {
-            if reserveCardSpace {
-                virtualizedTranscriptRow(top: 14) {
+        _ = tailSegmentID
+        var rows: [TranscriptTableRow] = []
+        if reserveCardSpace {
+            rows.append(TranscriptTableRow(
+                id: "preamble", reservedHeight: 120
+            ) { [self] in
+                tableRowContent(top: 14, projection: projection) {
                     transcriptPreamble(reserveCardSpace: true)
                 }
-            }
-
-            ForEach(projection.segments) { segment in
-                let isFirst = segment.id == projection.segments.first?.id
-                let identity = transcriptSegmentIdentity(segment, in: projection.items)
-                let reservedHeight = transcriptSegmentReservedHeight(
-                    segment, identity: identity,
-                    estimate: projection.segmentEstimates[segment.id],
-                    context: lengthContext)
-                virtualizedTranscriptRow(
-                    top: isFirst && !reserveCardSpace ? 14 : 3
-                ) {
-                    TranscriptRenderSegmentSlot(
-                        seed: segment.id,
-                        identity: identity,
-                        length: segment.length,
-                        fontSize: transcriptFontSize,
-                        reservedHeight: reservedHeight,
-                        mountsReady: segment.id == tailSegmentID
-                            || markdownFullyWarm
-                            || projectionCache.isSegmentReady(identity),
-                        onMeasured: { height in
-                            recordTranscriptSegmentHeight(
-                                height, identity: identity, context: lengthContext,
-                                sessionID: renderedSessionID)
-                        },
-                        onReady: {
-                            projectionCache.markSegmentReady(identity)
-                        },
-                        onPriorityMount: {
-                            await prepareVisibleTranscriptSegment(
-                                segment, items: projection.items,
-                                cardPresentations: projection.cardPresentations)
-                        }) {
-                            transcriptRows(
-                                projection.items[segment.range],
-                                cardPresentations: projection.cardPresentations)
-                        }
+            })
+        }
+        for segment in projection.segments {
+            let isFirst = segment.id == projection.segments.first?.id
+            let identity = transcriptSegmentIdentity(segment, in: projection.items)
+            let reservedHeight = transcriptSegmentReservedHeight(
+                segment, identity: identity,
+                estimate: projection.segmentEstimates[segment.id],
+                context: lengthContext)
+            let top: CGFloat = isFirst && !reserveCardSpace ? 14 : 3
+            rows.append(TranscriptTableRow(
+                id: "seg-\(identity.lowerBound)-\(identity.rowCount)-"
+                    + "\(identity.firstItemID)-\(identity.lastItemID)",
+                reservedHeight: reservedHeight + top + 3,
+                onMeasured: { [self] height in
+                    // Store the content's own height (minus the row chrome), matching what
+                    // reservation lookups expect on the next open.
+                    recordTranscriptSegmentHeight(
+                        max(1, height - top - 3), identity: identity,
+                        context: lengthContext, sessionID: renderedSessionID)
                 }
-            }
-
-            if hasTranscriptTrailingRows {
-                virtualizedTranscriptRow(
-                    top: projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
-                ) {
+            ) { [self] in
+                tableRowContent(top: top, projection: projection) {
+                    transcriptRows(
+                        projection.items[segment.range],
+                        cardPresentations: projection.cardPresentations)
+                }
+            })
+        }
+        if hasTranscriptTrailingRows {
+            let top: CGFloat = projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
+            rows.append(TranscriptTableRow(
+                id: "trailing", reservedHeight: 44
+            ) { [self] in
+                tableRowContent(top: top, projection: projection) {
                     VStack(alignment: .leading, spacing: 6) {
                         transcriptTrailingRows
                     }
                 }
-            }
-
-            let anchorNeedsTopInset = !reserveCardSpace
-                && projection.segments.isEmpty
-                && !hasTranscriptTrailingRows
-            virtualizedTranscriptRow(top: anchorNeedsTopInset ? 14 : 3, bottom: 0) {
+            })
+        }
+        let anchorNeedsTopInset = !reserveCardSpace
+            && projection.segments.isEmpty
+            && !hasTranscriptTrailingRows
+        let tailTop: CGFloat = anchorNeedsTopInset ? 14 : 3
+        rows.append(TranscriptTableRow(
+            id: "tail-inset", reservedHeight: transcriptTailInset + tailTop
+        ) { [self] in
+            tableRowContent(top: tailTop, bottom: 0, projection: projection) {
                 Color.clear.frame(height: transcriptTailInset)
             }
-            .id(Self.bottomAnchorID)
-        }
-        .listStyle(.plain)
-        .contentMargins(.all, 0, for: .scrollContent)
-        .font(.system(size: transcriptFontSize))
-        .environment(\.lockLinesByToolCall, projection.lockLines)
-        .environment(\.transcriptCardPresentations, projection.cardPresentations)
-        .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
+        })
+
+        return TranscriptTableView(
+            rows: rows,
+            contentRevision: AnyHashable(TranscriptTableRevisionToken(
+                session: renderedSessionID,
+                transcriptVersion: projection.revision.transcriptVersion,
+                fontSize: transcriptFontSize,
+                width: Int(containerWidth.rounded()),
+                showDebugLines: showDebugLines,
+                showLockEvents: showLockEvents,
+                busy: isBusy,
+                colorSchemeIsDark: colorScheme == .dark)),
+            scrollToBottomRequest: scrollToBottomRequest,
+            isScrolledToBottom: $isScrolledToBottom)
         .task(id: hydrationToken, priority: .utility)
         {
             await hydrateTranscriptSegments(
@@ -2565,6 +2474,45 @@ struct SessionDetailView: View {
         return !Task.isCancelled
             && !preparation.isCancelled
             && store.openSessionID == sessionID
+    }
+
+    /// Composite refresh token for the AppKit transcript table. Visible row content can only
+    /// change when one of these inputs changes, so equal tokens let the table skip all cell
+    /// refresh work on unrelated body re-evaluations.
+    private struct TranscriptTableRevisionToken: Hashable {
+        let session: SessionID?
+        let transcriptVersion: Int
+        let fontSize: CGFloat
+        let width: Int
+        let showDebugLines: Bool
+        let showLockEvents: Bool
+        let busy: Bool
+        let colorSchemeIsDark: Bool
+    }
+
+    /// One AppKit table row's SwiftUI content, carrying the reading-column layout and the
+    /// environment the rows relied on the `List` container to provide. An `NSHostingView`
+    /// does not inherit this view's environment, so everything the transcript rows read —
+    /// palette, panel layout, lock lines, card presentations, the base font — is injected
+    /// explicitly here.
+    private func tableRowContent<Content: View>(
+        top: CGFloat,
+        bottom: CGFloat = 3,
+        projection: TranscriptViewProjection,
+        @ViewBuilder content: () -> Content
+    ) -> AnyView {
+        AnyView(
+            content()
+                .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                .padding(.horizontal, transcriptInset)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, top)
+                .padding(.bottom, bottom)
+                .font(.system(size: transcriptFontSize))
+                .environment(\.appPalette, palette)
+                .environment(panels)
+                .environment(\.lockLinesByToolCall, projection.lockLines)
+                .environment(\.transcriptCardPresentations, projection.cardPresentations))
     }
 
     private func transcriptLengthContext(containerWidth: CGFloat) -> TranscriptRenderLengthContext {
@@ -2720,10 +2668,6 @@ struct SessionDetailView: View {
     private static let bottomAnchorID = "nucleic.transcript-bottom"
 
     private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool = true) {
-        // The scroll this issues lands as offset motion with heights constant — the same
-        // geometry signature as a phase-less user scroll. Stamp it so motion attribution
-        // never mistakes a snap's landing sample for the user (see the geometry handler).
-        transcriptProgrammaticScrollClock.mark()
         // Always scroll to the trailing spacer, so the resting position shows the
         // final transcript entry of any kind with the full bottom padding beneath it.
         if animated {

@@ -1,0 +1,525 @@
+import AppKit
+import SwiftUI
+
+/// One row of the AppKit-backed transcript table.
+///
+/// `id` is the row's stable identity for diffing and the height store (for a render segment,
+/// its `TranscriptRenderSegmentIdentity`). `reservedHeight` is the row's height until its
+/// SwiftUI content first reports a measurement — a persisted measurement when one exists, a
+/// content estimate otherwise — and `onMeasured` receives settled measurements so the caller
+/// can persist them for future opens. `content` is built lazily, only when the row is
+/// actually realized on screen.
+struct TranscriptTableRow {
+    let id: String
+    let reservedHeight: CGFloat
+    let onMeasured: (CGFloat) -> Void
+    let content: () -> AnyView
+
+    init(
+        id: String,
+        reservedHeight: CGFloat,
+        onMeasured: @escaping (CGFloat) -> Void = { _ in },
+        content: @escaping () -> AnyView
+    ) {
+        self.id = id
+        self.reservedHeight = reservedHeight
+        self.onMeasured = onMeasured
+        self.content = content
+    }
+}
+
+/// The virtualized transcript's scroll container: a plain `NSScrollView`/`NSTableView` this
+/// app fully owns, replacing SwiftUI `List` for long histories.
+///
+/// `List` left every load-bearing behavior to inference: its `NSTableView` estimated
+/// unrealized row heights opaquely (the scrollbar detached from reality while hydration
+/// churned), `ScrollViewReader.scrollTo` landed against those estimates (programmatic jumps
+/// overshot, then corrected), `defaultScrollAnchor(.bottom)` failed to hold through
+/// row-height invalidation, and SwiftUI's scroll phases missed wheel and scrollbar input, so
+/// "is the user scrolling?" had to be guessed from geometry. Owning the table removes every
+/// guess:
+///
+///  - Row heights are served synchronously from this view's height store (persisted
+///    measurements → estimates), so the document height — and the scrollbar — always reflect
+///    the same numbers the rows will actually occupy.
+///  - When a realized row's content measures differently than reserved, the correction is
+///    applied with *scroll anchoring*: if the row sits above the viewport, the scroll origin
+///    shifts by exactly the delta, so the visible content never moves.
+///  - Bottom-follow is decided by the tested `TranscriptScrollFollowPolicy`, fed by native
+///    input truth: `scrollWheel` events (wheel/trackpad, including momentum) and this scroll
+///    view's own live-scroll notifications (scroller-knob drags). Programmatic scrolls
+///    produce neither.
+///  - Jumps to the bottom compute their target from real geometry, so they land exactly.
+struct TranscriptTableView: NSViewRepresentable {
+    let rows: [TranscriptTableRow]
+    /// Changes whenever visible row content may have changed (streaming text, presentation
+    /// revisions, font size, width, theme). Equal revisions skip all cell refresh work.
+    let contentRevision: AnyHashable
+    /// Bumped by callers to request an animated jump to the bottom (chevron, send).
+    let scrollToBottomRequest: Int
+    /// Follow state, shared with SwiftUI chrome (the jump-to-bottom chevron).
+    @Binding var isScrolledToBottom: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isScrolledToBottom: $isScrolledToBottom)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        context.coordinator.makeScrollView()
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.isScrolledToBottom = $isScrolledToBottom
+        coordinator.apply(rows: rows, contentRevision: contentRevision)
+        coordinator.handleJumpRequest(scrollToBottomRequest)
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.uninstall()
+    }
+
+    // MARK: - Pure geometry/diff helpers (unit-tested)
+
+    /// Index ranges to remove from the old row list and insert into the new one, computed as
+    /// the longest common prefix and suffix. Any interior change collapses into one
+    /// contiguous remove+insert block — coarse but always correct, and exact for the
+    /// dominant transcript shapes (append at the tail, re-split near the tail).
+    struct RowDiff: Equatable {
+        let removals: Range<Int>
+        let insertions: Range<Int>
+        var isEmpty: Bool { removals.isEmpty && insertions.isEmpty }
+    }
+
+    static func rowDiff(from old: [String], to new: [String]) -> RowDiff {
+        var prefix = 0
+        while prefix < old.count, prefix < new.count, old[prefix] == new[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < old.count - prefix, suffix < new.count - prefix,
+              old[old.count - 1 - suffix] == new[new.count - 1 - suffix]
+        {
+            suffix += 1
+        }
+        return RowDiff(
+            removals: prefix..<(old.count - suffix),
+            insertions: prefix..<(new.count - suffix))
+    }
+
+    /// Scroll-anchoring compensation for a row-height correction. A height change in a row
+    /// wholly above the viewport top shifts the entire visible document by its delta; moving
+    /// the origin by the same delta keeps what the user is reading exactly still. Changes in
+    /// or below the viewport need no compensation — content below the reading position may
+    /// reflow freely.
+    static func originCompensation(
+        rowTop: CGFloat, oldHeight: CGFloat, newHeight: CGFloat, visibleTop: CGFloat
+    ) -> CGFloat {
+        guard rowTop + oldHeight <= visibleTop + 0.5 else { return 0 }
+        return newHeight - oldHeight
+    }
+
+    // MARK: - Coordinator
+
+    @MainActor
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        var isScrolledToBottom: Binding<Bool>
+
+        private var rowIDs: [String] = []
+        private var rowsByID: [String: TranscriptTableRow] = [:]
+        private var heights: [String: CGFloat] = [:]
+        private var appliedRevision: AnyHashable?
+        private var appliedJumpRequest: Int?
+        private var hasPerformedInitialPin = false
+
+        private var scrollView: NSScrollView!
+        private var tableView: NSTableView!
+        private var observers: [NSObjectProtocol] = []
+
+        /// Native user-input truth. `scrollerDragActive` spans a scroller-knob grab;
+        /// `wheelActiveUntil` extends past the last wheel/trackpad event far enough to
+        /// bridge discrete wheel ticks and momentum event gaps.
+        private var scrollerDragActive = false
+        private var wheelActiveUntil: Date = .distantPast
+        private var isUserScrolling: Bool {
+            scrollerDragActive || Date() < wheelActiveUntil
+        }
+        /// True while following the live tail. Mirrors out through `isScrolledToBottom`.
+        private var following = true
+        /// An animated jump is in flight; geometry confirms arrival at the bottom.
+        private var jumping = false
+
+        init(isScrolledToBottom: Binding<Bool>) {
+            self.isScrolledToBottom = isScrolledToBottom
+        }
+
+        /// Called from `dismantleNSView`; a nonisolated deinit cannot touch the observer
+        /// tokens under strict concurrency.
+        func uninstall() {
+            for observer in observers { NotificationCenter.default.removeObserver(observer) }
+            observers = []
+        }
+
+        // MARK: View construction
+
+        func makeScrollView() -> NSScrollView {
+            let table = NSTableView()
+            table.headerView = nil
+            table.usesAutomaticRowHeights = false
+            table.intercellSpacing = .zero
+            table.backgroundColor = .clear
+            table.selectionHighlightStyle = .none
+            table.allowsEmptySelection = true
+            table.style = .plain
+            let column = NSTableColumn(identifier: Self.columnID)
+            column.resizingMask = .autoresizingMask
+            table.addTableColumn(column)
+            table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+            table.dataSource = self
+            table.delegate = self
+
+            let scroll = WheelSensingScrollView()
+            scroll.onUserWheel = { [weak self] in self?.noteUserWheel() }
+            scroll.documentView = table
+            scroll.hasVerticalScroller = true
+            scroll.hasHorizontalScroller = false
+            scroll.drawsBackground = false
+            scroll.automaticallyAdjustsContentInsets = false
+            scroll.contentInsets = NSEdgeInsets()
+            scroll.contentView.postsBoundsChangedNotifications = true
+
+            self.scrollView = scroll
+            self.tableView = table
+
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scroll.contentView, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.boundsChanged() }
+            })
+            observers.append(center.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: scroll, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // Live-scroll tracking also begins for gesture scrolls; either way it
+                    // is user input, which takes control from any in-flight jump.
+                    self.scrollerDragActive = true
+                    self.jumping = false
+                }
+            })
+            observers.append(center.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: scroll, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.scrollerDragActive = false
+                    // Settle follow on where the scroll actually ended.
+                    self.updateFollowing(userScrolling: true)
+                }
+            })
+            return scroll
+        }
+
+        private static let columnID = NSUserInterfaceItemIdentifier("transcript")
+        private static let cellID = NSUserInterfaceItemIdentifier("transcript-row")
+
+        // MARK: Data application
+
+        func apply(rows: [TranscriptTableRow], contentRevision: AnyHashable) {
+            let newIDs = rows.map(\.id)
+            let idsChanged = newIDs != rowIDs
+            let revisionChanged = appliedRevision != contentRevision
+            guard idsChanged || revisionChanged else { return }
+            appliedRevision = contentRevision
+
+            var newRowsByID: [String: TranscriptTableRow] = [:]
+            newRowsByID.reserveCapacity(rows.count)
+            for row in rows { newRowsByID[row.id] = row }
+            rowsByID = newRowsByID
+            // Prune heights for rows that no longer exist; live rows keep their settled
+            // measurements across every revision.
+            if idsChanged {
+                heights = heights.filter { newRowsByID[$0.key] != nil }
+            }
+
+            if idsChanged {
+                let diff = TranscriptTableView.rowDiff(from: rowIDs, to: newIDs)
+                let anchor = following ? nil : captureAnchor()
+                rowIDs = newIDs
+                if tableView.numberOfRows == 0 || diff.removals.count > 512
+                    || diff.insertions.count > 512
+                {
+                    tableView.reloadData()
+                } else {
+                    tableView.beginUpdates()
+                    tableView.removeRows(at: IndexSet(integersIn: diff.removals))
+                    tableView.insertRows(at: IndexSet(integersIn: diff.insertions))
+                    tableView.endUpdates()
+                }
+                if let anchor { restoreAnchor(anchor) }
+            }
+
+            refreshVisibleCells()
+
+            if !hasPerformedInitialPin, !rowIDs.isEmpty {
+                // First content: land parked at the true bottom, like opening any chat.
+                hasPerformedInitialPin = true
+                setFollowing(true)
+                scrollToBottom(animated: false)
+            } else if following, !isUserScrolling {
+                scrollToBottom(animated: false)
+            }
+        }
+
+        func handleJumpRequest(_ request: Int) {
+            if appliedJumpRequest == nil {
+                appliedJumpRequest = request
+                return
+            }
+            guard appliedJumpRequest != request else { return }
+            appliedJumpRequest = request
+            jumping = true
+            setFollowing(true)
+            scrollToBottom(animated: true)
+        }
+
+        // MARK: Heights + anchoring
+
+        private func height(forID id: String) -> CGFloat {
+            heights[id] ?? rowsByID[id]?.reservedHeight ?? 24
+        }
+
+        private func noteMeasured(id: String, rawHeight: CGFloat) {
+            guard rawHeight.isFinite, rawHeight > 0 else { return }
+            let measured = (rawHeight * 2).rounded() / 2
+            let current = height(forID: id)
+            guard abs(current - measured) >= 0.5 else { return }
+            guard let index = rowIndex(ofID: id) else {
+                heights[id] = measured
+                return
+            }
+
+            let rowTop = tableView.rect(ofRow: index).minY
+            let visibleTop = scrollView.documentVisibleRect.minY
+            heights[id] = measured
+            rowsByID[id]?.onMeasured(measured)
+
+            NSAnimationContext.runAndWait { context in
+                context.duration = 0
+                context.allowsImplicitAnimation = false
+                tableView.noteHeightOfRows(withIndexesChanged: IndexSet(integer: index))
+            }
+
+            if following, !isUserScrolling {
+                // Parked at the tail: any correction anywhere keeps the bottom pinned.
+                scrollToBottom(animated: false)
+            } else {
+                let delta = TranscriptTableView.originCompensation(
+                    rowTop: rowTop, oldHeight: current, newHeight: measured,
+                    visibleTop: visibleTop)
+                if delta != 0 {
+                    shiftOrigin(by: delta)
+                }
+            }
+        }
+
+        /// The reading position, expressed structurally: the first row intersecting the
+        /// viewport top and how far into it the viewport starts. Survives arbitrary
+        /// insertions/removals above it.
+        private struct Anchor {
+            let rowID: String
+            let offsetIntoRow: CGFloat
+        }
+
+        private func captureAnchor() -> Anchor? {
+            let visibleTop = scrollView.documentVisibleRect.minY
+            let index = tableView.row(at: NSPoint(x: 0, y: visibleTop + 1))
+            guard index >= 0, index < rowIDs.count else { return nil }
+            let rowTop = tableView.rect(ofRow: index).minY
+            return Anchor(rowID: rowIDs[index], offsetIntoRow: visibleTop - rowTop)
+        }
+
+        private func restoreAnchor(_ anchor: Anchor) {
+            guard let index = rowIndex(ofID: anchor.rowID) else { return }
+            let rowTop = tableView.rect(ofRow: index).minY
+            setOrigin(rowTop + anchor.offsetIntoRow)
+        }
+
+        private func rowIndex(ofID id: String) -> Int? {
+            // Row lookups run on measurement callbacks and anchor restores — a linear scan
+            // over a few thousand strings is fine there, but keep the common case (tail
+            // rows) fast by searching from the end.
+            rowIDs.lastIndex(of: id)
+        }
+
+        // MARK: Scrolling
+
+        private var distanceToBottom: CGFloat {
+            let visible = scrollView.documentVisibleRect
+            let documentHeight = tableView.bounds.height
+            return documentHeight - visible.maxY
+        }
+
+        private func scrollToBottom(animated: Bool) {
+            let clipHeight = scrollView.contentView.bounds.height
+            let target = max(0, tableView.bounds.height - clipHeight)
+            if animated {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.2
+                    context.allowsImplicitAnimation = true
+                    scrollView.contentView.animator()
+                        .setBoundsOrigin(NSPoint(x: 0, y: target))
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            } else {
+                setOrigin(target)
+            }
+        }
+
+        private func setOrigin(_ y: CGFloat) {
+            let clipHeight = scrollView.contentView.bounds.height
+            let clamped = min(max(0, y), max(0, tableView.bounds.height - clipHeight))
+            scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: clamped))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
+        private func shiftOrigin(by delta: CGFloat) {
+            setOrigin(scrollView.contentView.bounds.origin.y + delta)
+        }
+
+        // MARK: Follow state
+
+        private func noteUserWheel() {
+            wheelActiveUntil = Date().addingTimeInterval(0.2)
+            jumping = false
+            updateFollowing(userScrolling: true)
+        }
+
+        private func boundsChanged() {
+            updateFollowing(userScrolling: isUserScrolling)
+        }
+
+        private func updateFollowing(userScrolling: Bool) {
+            let region = TranscriptScrollFollowPolicy.region(
+                distanceToBottom: distanceToBottom)
+            if jumping, region == .atBottom { jumping = false }
+            let next = TranscriptScrollFollowPolicy.following(
+                current: following,
+                region: region,
+                isSettling: false,
+                isUserScrolling: userScrolling,
+                isJumpingToBottom: jumping)
+            setFollowing(next)
+        }
+
+        private func setFollowing(_ value: Bool) {
+            if following != value { following = value }
+            if isScrolledToBottom.wrappedValue != value {
+                isScrolledToBottom.wrappedValue = value
+            }
+        }
+
+        // MARK: NSTableViewDataSource / Delegate
+
+        func numberOfRows(in tableView: NSTableView) -> Int { rowIDs.count }
+
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            guard row >= 0, row < rowIDs.count else { return 24 }
+            return max(1, height(forID: rowIDs[row]))
+        }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+
+        func tableView(
+            _ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int
+        ) -> NSView? {
+            guard row >= 0, row < rowIDs.count else { return nil }
+            let id = rowIDs[row]
+            let cell = tableView.makeView(withIdentifier: Self.cellID, owner: nil)
+                as? HostingCell ?? HostingCell(identifier: Self.cellID)
+            cell.present(rootView(forID: id))
+            return cell
+        }
+
+        private func rootView(forID id: String) -> AnyView {
+            guard let row = rowsByID[id] else { return AnyView(EmptyView()) }
+            let content = row.content()
+            return AnyView(
+                content
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                        [weak self] height in
+                        self?.noteMeasured(id: id, rawHeight: height)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
+        }
+
+        private func refreshVisibleCells() {
+            let visible = tableView.rows(in: scrollView.documentVisibleRect)
+            guard visible.length > 0 else { return }
+            for row in visible.lowerBound..<visible.upperBound {
+                guard row >= 0, row < rowIDs.count,
+                      let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
+                        as? HostingCell
+                else { continue }
+                cell.present(rootView(forID: rowIDs[row]))
+            }
+        }
+    }
+
+    // MARK: - AppKit leaf views
+
+    /// Reports wheel/trackpad scroll input (the events SwiftUI's phases miss for wheels,
+    /// and the ground truth for everything else) before normal scrolling proceeds.
+    private final class WheelSensingScrollView: NSScrollView {
+        var onUserWheel: (() -> Void)?
+        override func scrollWheel(with event: NSEvent) {
+            onUserWheel?()
+            super.scrollWheel(with: event)
+        }
+    }
+
+    /// A reusable table cell hosting one SwiftUI transcript row.
+    private final class HostingCell: NSTableCellView {
+        private var hosting: NSHostingView<AnyView>?
+
+        convenience init(identifier: NSUserInterfaceItemIdentifier) {
+            self.init(frame: .zero)
+            self.identifier = identifier
+        }
+
+        func present(_ rootView: AnyView) {
+            if let hosting {
+                hosting.rootView = rootView
+                return
+            }
+            let view = NSHostingView(rootView: rootView)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            // The cell's frame is authoritative (heights come from the coordinator's
+            // store); the hosting view just fills it and reports its content's real size
+            // through the SwiftUI geometry reader wrapped around every row.
+            view.sizingOptions = []
+            addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: trailingAnchor),
+                view.topAnchor.constraint(equalTo: topAnchor),
+                view.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+            hosting = view
+        }
+    }
+}
+
+extension NSAnimationContext {
+    /// `runAnimationGroup` with zero duration, named for what call sites mean by it.
+    @MainActor
+    static func runAndWait(_ body: (NSAnimationContext) -> Void) {
+        NSAnimationContext.runAnimationGroup { context in
+            body(context)
+        }
+    }
+}
