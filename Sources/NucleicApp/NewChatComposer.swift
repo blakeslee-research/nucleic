@@ -402,8 +402,7 @@ struct NewChatComposer: View {
                             level: intelligenceLevelBinding,
                             orchestraTier: orchestraTierBinding,
                             enabled: routedRouteAvailable,
-                            orchestraOffered: true,
-                            orchestraUnavailableReason: orchestraUnavailableReason,
+                            orchestraAvailable: isControlProject,
                             animationsSettled: layoutAnimationsEnabled,
                             composerText: draft,
                             routeDescription: routedAccessibilityDescription,
@@ -595,17 +594,6 @@ struct NewChatComposer: View {
     /// on a peer Mac themes and gates identically to a local one (its owner applies the same
     /// control gate when the chat actually starts).
     private var isControlProject: Bool { !ephemeralMode && selectedSummary?.isNucleicControlled == true }
-
-    /// Why the rail's Orchestra stage is inert, or `nil` when it can be chosen. The stage stays
-    /// on the rail either way — mirroring `orchestraMenuItem`, which shows Orchestra disabled with
-    /// its requirement rather than hiding it. Hiding it made the mode vanish silently whenever the
-    /// project picker moved to a non-Control project, with nothing on screen to say why.
-    private var orchestraUnavailableReason: String? {
-        if ephemeralMode {
-            return "Orchestra needs a project under Nucleic Control; a scratch chat has none."
-        }
-        return isControlProject ? nil : ModelCatalog.orchestraRequiresControlHelp
-    }
 
     /// Whether the selected project is governed by nvrsion (shared trunk). When it is, the new
     /// chat lands on the shared trunk and merges by project-level promotion, so a per-chat Merge

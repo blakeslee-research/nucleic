@@ -29,10 +29,6 @@ private enum IntelligenceSliderLane {
 enum IntelligenceRailStep {
     /// The stop one detent away in `delta`'s direction, or `nil` when the rail is already at
     /// that end. A non-nil `orchestraTier` in the result means the step lands on Orchestra.
-    ///
-    /// `orchestraAvailable` means *selectable*, not merely drawn: a rail can show the Orchestra
-    /// stage while refusing it (`IntelligenceSlider.orchestraUnavailableReason`), and stepping
-    /// must stop at Max there.
     static func stepped(
         from level: IntelligenceLevel,
         orchestraTier: IntelligenceOrchestraTier?,
@@ -125,17 +121,8 @@ struct IntelligenceSlider: View {
     @Binding var level: IntelligenceLevel
     @Binding var orchestraTier: IntelligenceOrchestraTier?
     var enabled: Bool = true
-    /// Whether this rail carries an Orchestra stage at all — it drives the geometry (the
-    /// half-step past Max) and draws the constellation. Independent of whether that stage can be
-    /// *chosen*; see `orchestraUnavailableReason`.
-    var orchestraOffered: Bool = false
-    /// Why Orchestra can't be chosen here, when it can't (it is a Nucleic Control capability).
-    /// `nil` means it is selectable. Non-nil keeps the constellation on the rail — quieter, and
-    /// inert to every selection path — and carries the reason into the tooltip and the
-    /// accessibility hint. The effort menu this rail replaced deliberately shows Orchestra
-    /// *disabled with the note* rather than hiding it (`orchestraMenuItem`): a capability that
-    /// silently disappears when the composer's project changes can't be discovered at all.
-    var orchestraUnavailableReason: String? = nil
+    /// The constellation remains visible only where subagent routing can actually run.
+    var orchestraAvailable: Bool = false
     /// Off until the mounting composer has settled its first layout
     /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
     var animationsSettled: Bool = true
@@ -243,21 +230,6 @@ struct IntelligenceSlider: View {
     private var isInteractive: Bool { enabled }
     private var isBright: Bool { enabled || orchestraTier != nil }
 
-    /// Whether the Orchestra stage can actually be chosen — the single gate every selection path
-    /// (drag, click, arrows, End, the accessibility range) reads, so a shown-but-disabled
-    /// constellation can't be reached by one route after being refused by another.
-    private var orchestraSelectable: Bool {
-        orchestraOffered && orchestraUnavailableReason == nil
-    }
-
-    /// The constellation reads as unavailable by sitting quieter than its own resting weight —
-    /// the rail's other furniture is already faint, so dimming is the only register left that
-    /// doesn't turn the stage into a second kind of button. The reason itself travels in the
-    /// tooltip and the accessibility hint, where it can actually be read.
-    private var orchestraRestingOpacity: Double {
-        orchestraSelectable ? 1 : 0.55
-    }
-
     /// At rest the rail's structure — track, unreached detents, the dormant constellation — is
     /// deliberately faint decoration that sits well under the 3:1 non-text contrast floor. Either
     /// contrast accommodation raises all of it to a legible weight and pins the nub on screen, so
@@ -287,7 +259,7 @@ struct IntelligenceSlider: View {
     /// dragging is the only other way to reach it — so an assistive-tech user has to be able to
     /// increment onto it, or the mode is simply unreachable for them.
     private var accessibilityStopCount: Int {
-        IntelligenceLevel.allCases.count + (orchestraSelectable ? 1 : 0)
+        IntelligenceLevel.allCases.count + (orchestraAvailable ? 1 : 0)
     }
 
     private var orchestraAccessibilityStop: Double {
@@ -295,13 +267,13 @@ struct IntelligenceSlider: View {
     }
 
     private var accessibilitySliderValue: Double {
-        if orchestraSelectable, orchestraTier != nil { return orchestraAccessibilityStop }
+        if orchestraAvailable, orchestraTier != nil { return orchestraAccessibilityStop }
         return Double(level.rawValue)
     }
 
     private func commitAccessibilityStop(_ raw: Double) {
         let stop = Int(raw.rounded())
-        if orchestraSelectable, stop == IntelligenceLevel.allCases.count + 1 {
+        if orchestraAvailable, stop == IntelligenceLevel.allCases.count + 1 {
             setOrchestraTier(.orchestra)
             return
         }
@@ -332,14 +304,8 @@ struct IntelligenceSlider: View {
         var hint = "Sets how much model capability this chat gets. "
             + "Higher levels give more thorough results and cost more. "
             + "Command Option with an arrow key adjusts this from the message field."
-        if orchestraSelectable {
+        if orchestraAvailable {
             hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
-        } else if let orchestraUnavailableReason {
-            // Spoken even though the stop isn't on the represented range: the constellation is
-            // still on screen, so assistive tech has to be able to learn what it is and why it
-            // can't be reached — otherwise it's an unexplained gap at the end of the rail.
-            hint += " Orchestra, past Max, fans work out to parallel subagents. "
-                + orchestraUnavailableReason
         }
         return hint
     }
@@ -354,10 +320,8 @@ struct IntelligenceSlider: View {
         var text = "Intelligence: \(displayedName) — higher levels route to more capable models "
             + "and cost more. Drag the rail, use the arrow keys, or press ⌘⌥↑/⌘⌥↓ "
             + "(⌘⌥→/⌘⌥←) while typing."
-        if orchestraSelectable {
+        if orchestraAvailable {
             text += " The node past Max is Orchestra: parallel subagents."
-        } else if let orchestraUnavailableReason {
-            text += " The node past Max is Orchestra (parallel subagents) — \(orchestraUnavailableReason)"
         }
         return text
     }
@@ -397,7 +361,7 @@ struct IntelligenceSlider: View {
             .onKeyPress(.end) {
                 guard isInteractive else { return .ignored }
                 keyboardFocused = true
-                if orchestraSelectable {
+                if orchestraAvailable {
                     setOrchestraTier(.orchestra)
                 } else {
                     setLevel(.max)
@@ -461,7 +425,7 @@ struct IntelligenceSlider: View {
             let trackY = geo.size.height / 2
             let maxX = maxNodeX(width: width)
             let orchestraX = orchestraNodeX(width: width)
-            let orchestraGap = orchestraOffered ? max(orchestraX - maxX, 0) : 0
+            let orchestraGap = orchestraAvailable ? max(orchestraX - maxX, 0) : 0
             let railLeading = inset - trackHeight / 2
             let mainRailWidth = maxX + trackHeight / 2 - railLeading
             let orchestraGuideWidth = orchestraX + trackHeight / 2 - railLeading
@@ -498,14 +462,13 @@ struct IntelligenceSlider: View {
                 // A faint capsule underneath hints that the control continues past Max.
                 // The ordinary rail is layered above it and keeps its own rounded Max cap,
                 // so Orchestra reads as an extension rather than a sixth point on the rail.
-                if orchestraOffered {
+                if orchestraAvailable {
                     Capsule()
                         .fill(Color.secondary.opacity(railOpacity(0.15, 0.34)))
                         .frame(width: orchestraGuideWidth, height: trackHeight)
                         .position(
                             x: railLeading + orchestraGuideWidth / 2,
                             y: trackY)
-                        .opacity(orchestraRestingOpacity)
                 }
 
                 Capsule()
@@ -514,7 +477,7 @@ struct IntelligenceSlider: View {
                     .position(x: railLeading + mainRailWidth / 2, y: trackY)
 
                 ForEach(IntelligenceLevel.allCases) { stop in
-                    let dotSize: CGFloat = stop == .max && orchestraOffered ? 4 : 2
+                    let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
                     Circle()
                         .fill(Color.secondary.opacity(
                             stop.fraction <= standardFraction ? 0 : contrasted(0.4, 0.85)))
@@ -580,7 +543,7 @@ struct IntelligenceSlider: View {
                             ? PanelMotion.indicator(reduceMotion) : nil,
                         value: orchestraTier)
 
-                if orchestraOffered {
+                if orchestraAvailable {
                     ForEach(IntelligenceOrchestraTier.allCases, id: \.id) { tier in
                         let selected = activeTier == tier
                         let orbitRadius: CGFloat = selected ? 11 : 7
@@ -631,7 +594,6 @@ struct IntelligenceSlider: View {
                                     height: selected ? 5.5 : 2)
                         }
                         .frame(width: 28, height: 28)
-                        .opacity(orchestraRestingOpacity)
                         .position(x: orchestraX, y: trackY)
                         .shadow(
                             color: selected
@@ -661,7 +623,7 @@ struct IntelligenceSlider: View {
     }
 
     private func maxNodeX(width: CGFloat) -> CGFloat {
-        guard orchestraOffered else { return width - inset }
+        guard orchestraAvailable else { return width - inset }
         let orchestraX = orchestraNodeX(width: width)
         // With four ordinary intervals, putting Orchestra half an interval beyond Max means
         // Max occupies 8/9 of the usable Quick → Orchestra span.
@@ -780,9 +742,7 @@ struct IntelligenceSlider: View {
     ) {
         let maxX = maxNodeX(width: width)
 
-        // A stage that's shown but not selectable never claims a pointer: the lane below stays
-        // ordinary rail all the way to Max, so the dim constellation can't swallow a Max click.
-        if orchestraSelectable,
+        if orchestraAvailable,
            let orchestra = orchestraDragSelection(
                at: point,
                maxX: maxX,
@@ -833,7 +793,7 @@ struct IntelligenceSlider: View {
     private func step(_ delta: Int) {
         guard let next = IntelligenceRailStep.stepped(
             from: level, orchestraTier: orchestraTier,
-            delta: delta, orchestraAvailable: orchestraSelectable)
+            delta: delta, orchestraAvailable: orchestraAvailable)
         else { return }
         if let tier = next.orchestraTier {
             setOrchestraTier(tier)
