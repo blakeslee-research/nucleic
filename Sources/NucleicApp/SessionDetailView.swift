@@ -70,6 +70,25 @@ struct SessionDetailView: View {
     /// latch, a stale deceleration reading can land after the jump and immediately disengage
     /// following again.
     @State private var jumpingToTranscriptBottom = false
+    /// Unobserved timestamp of the most recent user-attributed scroll motion — a live phase
+    /// edge or an offset-bucket crossing (the latter is how wheel ticks and scrollbar drags,
+    /// which never report a phase, are seen at all). A reference box so marking it on every
+    /// bucket crossing never invalidates the view graph; it is read only inside event
+    /// handlers. Programmatic re-pins (the layout-drift snap, the per-revision follow scroll)
+    /// stand down while this is fresh, so they can never fight a phase-less scroll whose
+    /// attribution is at most one bucket behind the viewport.
+    @State private var transcriptUserMotionClock = UserMotionClock()
+
+    /// See `transcriptUserMotionClock`.
+    @MainActor
+    private final class UserMotionClock {
+        private(set) var lastMotion: Date = .distantPast
+        func mark() { lastMotion = Date() }
+        /// Fresh enough that a programmatic scroll must assume the user is still moving.
+        /// 600ms comfortably spans wheel-tick gaps and scrollbar-drag sample gaps without
+        /// noticeably delaying legitimate follow re-pins once the user truly stops.
+        var isFresh: Bool { Date().timeIntervalSince(lastMotion) < 0.6 }
+    }
     /// Memoizes the last transcript projection across body re-evaluations (see
     /// `projectedTranscript`); a reference box so it survives the value-type view's re-inits.
     @State private var projectionCache = ProjectionCache()
@@ -1795,14 +1814,39 @@ struct SessionDetailView: View {
         }
     }
 
-    /// One reduced scroll-geometry sample for the bottom-follow gate. The region is the follow
-    /// policy's input and changes only at threshold crossings; the rounded content height is
-    /// what separates layout-driven drift (content changed size under a parked viewport) from
-    /// user-driven motion (the offset moved under constant content). Only the former may be
-    /// answered with a programmatic snap back to the bottom.
+    /// One reduced scroll-geometry sample for the bottom-follow gate.
+    ///
+    /// The region is the follow policy's input and changes only at threshold crossings. The
+    /// rounded content and container heights identify *layout* motion — streamed growth, chunk
+    /// hydration revising row heights, a window or approval-bar resize. The coarse offset
+    /// bucket identifies *user* motion the scroll phases never report: wheel ticks and
+    /// scrollbar-knob drags move the offset without any `.interacting` phase, so an
+    /// offset-bucket change with both heights constant (and no programmatic jump in flight)
+    /// is a real scroll even when the phase claims `.idle`. Bucketing at the 24pt follow
+    /// threshold keeps the action's callback rate bounded (roughly once per wheel tick of
+    /// travel, not once per pixel) while keeping attribution at most one bucket — well under
+    /// one tick — behind the viewport.
     private struct TranscriptBottomGeometrySample: Equatable {
         let region: TranscriptScrollFollowPolicy.Region
         let contentHeight: CGFloat
+        let containerHeight: CGFloat
+        let offsetBucket: CGFloat
+
+        init(geometry: ScrollGeometry) {
+            region = TranscriptScrollFollowPolicy.region(
+                distanceToBottom: geometry.contentSize.height
+                    - geometry.containerSize.height - geometry.contentOffset.y)
+            contentHeight = geometry.contentSize.height.rounded()
+            containerHeight = geometry.containerSize.height.rounded()
+            offsetBucket = (geometry.contentOffset.y
+                / TranscriptScrollFollowPolicy.followThreshold).rounded()
+        }
+
+        /// Layout changed size somewhere: growth, hydration, or a viewport resize.
+        func layoutMoved(since previous: Self) -> Bool {
+            contentHeight != previous.contentHeight
+                || containerHeight != previous.containerHeight
+        }
     }
 
     private struct TranscriptInitialBottomPinToken: Hashable {
@@ -2025,9 +2069,13 @@ struct SessionDetailView: View {
         }
     }
 
-    /// A real scroll gesture or its momentum. `.tracking` deliberately does not count: merely
-    /// touching a trackpad/mouse can stop deceleration and emit one last stale geometry sample,
-    /// but every actual displacement passes through `.interacting`.
+    /// A phase-reported scroll gesture or its momentum. `.tracking` deliberately does not
+    /// count: merely touching a trackpad/mouse can stop deceleration and emit one last stale
+    /// geometry sample. This is NOT a complete user-scrolling signal — wheel ticks and
+    /// scrollbar-knob drags move the viewport without ever reporting `.interacting` — so
+    /// follow-state decisions must combine it with the geometry-based motion attribution in
+    /// the scroll-geometry handler (`TranscriptBottomGeometrySample`), and may use it alone
+    /// only as a veto (an active gesture is definitely the user).
     private var isUserScrollingTranscript: Bool {
         transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating
     }
@@ -2068,20 +2116,29 @@ struct SessionDetailView: View {
             // they're back at the end. `isScrolledToBottom` defaults true, so an opened
             // chat still lands on the true bottom in one pass.
             //
-            // The anchor is also suspended for the duration of a live gesture or its
-            // momentum. Disengaging follow requires crossing the 64pt unfollow threshold
-            // *while* user-scrolling — but with the anchor active, every streamed growth
-            // re-pinned the viewport to the bottom mid-gesture. Whenever those re-pins
-            // outpaced the gesture's progress through the hysteresis band, the user could
-            // never accumulate the 64pt needed to disengage: scrolling up in a busy chat
-            // just jittered against the bottom. With the anchor lifted while a gesture is
-            // in flight, the user always wins that race; follow then either disengages
-            // (they left) or resumes untouched when the scroll goes idle at the bottom.
+            // The anchor is also suspended whenever the viewport is not actually resting in
+            // the bottom region, or a live gesture / momentum is in flight. Disengaging
+            // follow requires crossing the 64pt unfollow threshold *while* scrolling — but
+            // with the anchor active, every streamed growth re-pinned the viewport to the
+            // bottom mid-escape. Whenever those re-pins outpaced the scroll's progress
+            // through the hysteresis band, the user could never accumulate the 64pt needed
+            // to disengage: scrolling up in a busy chat just jittered against the bottom.
+            // The phase gate lifts the anchor for gesture scrolls; the region gate covers
+            // scrolls the phases never report (wheel ticks, scrollbar drags) — once the
+            // viewport has left the bottom region by any means, growth must not drag it
+            // back; the geometry handler's drift snap re-pins layout-driven departures
+            // instead. Parked truly at the bottom, the region is `.atBottom` and the anchor
+            // provides its normal stickiness (and the initial bottom landing, since the
+            // region state starts `.atBottom`).
             .defaultScrollAnchor(
-                isScrolledToBottom && !isUserScrollingTranscript ? .bottom : nil)
+                isScrolledToBottom && !isUserScrollingTranscript
+                    && transcriptBottomRegion == .atBottom ? .bottom : nil)
             .scrollContentBackground(.hidden)
             .onScrollPhaseChange { oldPhase, newPhase in
                 if transcriptScrollPhase != newPhase { transcriptScrollPhase = newPhase }
+                if newPhase == .interacting || newPhase == .decelerating {
+                    transcriptUserMotionClock.mark()
+                }
                 // A genuine new drag takes control from an in-flight programmatic jump.
                 if newPhase == .interacting, jumpingToTranscriptBottom {
                     jumpingToTranscriptBottom = false
@@ -2104,65 +2161,74 @@ struct SessionDetailView: View {
                 if next != isScrolledToBottom { isScrolledToBottom = next }
             }
             // Track the live scroll position straight from the scroll view's geometry:
-            // how much content still sits below the viewport bottom. Both directions demand a
-            // user-driven phase: re-engagement uses the tight threshold, disengagement the wider
-            // hysteresis threshold. A programmatic change (streamed text growing the last row,
-            // anchor correction, approval-bar resize, chunk hydration revising row heights) can
-            // therefore neither disengage following nor re-engage it — the latter mattered once
-            // the virtualized list existed, whose collapsing placeholder estimates could shrink
-            // the content until a reader parked deep in history measured "at bottom" and was
-            // yanked to the end by the next delta. The sample pairs the follow region with the
-            // rounded content height: the region invokes the action only at threshold
-            // crossings, and the height distinguishes layout-driven drift (the content changed
-            // size) from user-driven motion (the offset moved under constant content).
+            // how much content still sits below the viewport bottom. Follow may change state —
+            // in either direction — only on *user* motion, and the sample itself is what
+            // attributes motion. Scroll phases cannot be the sole user signal: wheel ticks and
+            // scrollbar-knob drags never report `.interacting`, so a phase-gated policy read
+            // their scrolling as layout drift — follow could then neither disengage for them
+            // nor stop the follow machinery (anchor, per-revision scroll, drift snap) from
+            // yanking their every attempt to leave straight back to the bottom.
+            //
+            // Attribution rules, in precedence order:
+            //   layout moved  — a height (content or container) changed in this sample:
+            //                   streamed growth, hydration revising rows, a viewport resize.
+            //                   Never a state change; may be answered with a re-pin below.
+            //   user moved    — offset crossed a bucket with heights constant and no
+            //                   programmatic jump in flight, or a live user phase is active.
+            //                   The only input that may engage or disengage follow.
             .onScrollGeometryChange(for: TranscriptBottomGeometrySample.self) { geo in
-                TranscriptBottomGeometrySample(
-                    region: TranscriptScrollFollowPolicy.region(distanceToBottom:
-                        geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y),
-                    contentHeight: geo.contentSize.height.rounded())
+                TranscriptBottomGeometrySample(geometry: geo)
             } action: { previous, sample in
                 let region = sample.region
                 if transcriptBottomRegion != region { transcriptBottomRegion = region }
-                // A sample whose content height changed is layout motion even when a user
-                // phase is active: with the anchor suspended mid-gesture, streamed growth
-                // during momentum at the bottom crosses into `.away` on its own, and reading
-                // that as the user leaving would disengage following under someone who never
-                // moved. A crossing the user really scrolled has constant content. If growth
-                // happens to coincide with the crossing sample, the phase-edge handler below
-                // still applies the held region when the gesture ends.
-                let offsetDriven = sample.contentHeight == previous.contentHeight
+                let layoutMoved = sample.layoutMoved(since: previous)
+                // A height change trumps a user phase for this sample: with the anchor
+                // suspended mid-gesture, streamed growth during momentum at the bottom crosses
+                // into `.away` on its own, and reading that as the user leaving would
+                // disengage following under someone who never moved. If growth coincides with
+                // a genuine crossing, the phase-edge handler below still applies the held
+                // region when the gesture ends.
+                let userMoved = !layoutMoved
+                    && (isUserScrollingTranscript
+                        || (sample.offsetBucket != previous.offsetBucket
+                            && !jumpingToTranscriptBottom))
+                if userMoved { transcriptUserMotionClock.mark() }
                 let next = TranscriptScrollFollowPolicy.following(
                     current: isScrolledToBottom,
                     region: region,
                     isSettling: transcriptSettling,
-                    isUserScrolling: isUserScrollingTranscript && offsetDriven,
+                    isUserScrolling: userMoved,
                     isJumpingToBottom: jumpingToTranscriptBottom)
                 // A same-value @State write still dirties the surrounding view graph on some
                 // SwiftUI releases. Only meaningful threshold crossings may invalidate it.
                 if next != isScrolledToBottom { isScrolledToBottom = next }
-                if jumpingToTranscriptBottom, region == .atBottom {
-                    jumpingToTranscriptBottom = false
+                if jumpingToTranscriptBottom {
+                    if region == .atBottom {
+                        // Arrived: the jump is complete.
+                        jumpingToTranscriptBottom = false
+                    } else if userMoved || (region == .away && previous.region == .hysteresis) {
+                        // A phase-less counter-scroll (wheel, scrollbar) during an animated
+                        // jump: the viewport is moving *away* while the jump latch claims a
+                        // flight toward the bottom. Release the latch — otherwise it would
+                        // outlive the killed animation, permanently exclude this user's motion
+                        // from attribution, and hold follow true against them forever.
+                        jumpingToTranscriptBottom = false
+                    }
                 }
                 // Enforce the follow invariant against pure layout motion. While following is
-                // engaged, hydration can still move the document under a parked viewport: the
-                // one-shot open pin and the per-revision follow scroll both land before chunk
-                // heights finish correcting (most visibly the bulk placeholder→content swap
-                // when the warm pass completes), and the native `.defaultScrollAnchor(.bottom)`
-                // does not hold the virtualized list through row-height invalidation. When
-                // layout moves the document out of the bottom region, snap back to the sentinel.
-                //
-                // "Layout moved it" is decided by the content height having changed in this
-                // very sample — a user scroll changes only the offset, so an offset-only
-                // crossing can never trigger the snap, no matter how the independently
-                // scheduled phase callback is ordered. (Relying on the phase alone made the
-                // start of an upward scroll — geometry samples land before the phase flips to
-                // `.interacting` — read as drift: each attempt to leave was snapped straight
-                // back, and the bottom of a long hydrating transcript jittered in place.) The
-                // phase guards remain as a second line against fighting an active gesture or
-                // a programmatic scroll animation when growth and a scroll coincide.
-                if next, region != .atBottom,
-                   sample.contentHeight != previous.contentHeight,
-                   !isUserScrollingTranscript, transcriptScrollPhase == .idle {
+                // engaged, hydration or a resize can still move the document under a parked
+                // viewport: the one-shot open pin and the per-revision follow scroll land
+                // before chunk heights finish correcting, and the native
+                // `.defaultScrollAnchor(.bottom)` does not hold the virtualized list through
+                // row-height invalidation. When layout — and only layout — moves the document
+                // out of the bottom region, snap back to the sentinel. A user scroll can never
+                // trigger this directly — it is offset-only, so `layoutMoved` is false — and
+                // the motion clock keeps growth samples that *interleave* with a phase-less
+                // scroll (wheel, scrollbar; the phases read `.idle` throughout) from snapping
+                // while the user is demonstrably still moving.
+                if next, region != .atBottom, layoutMoved,
+                   !isUserScrollingTranscript, transcriptScrollPhase == .idle,
+                   !transcriptUserMotionClock.isFresh {
                     scrollToEnd(proxy, animated: false)
                 }
             }
@@ -2212,9 +2278,12 @@ struct SessionDetailView: View {
                 // Yield once so the anchor has the exact position produced by this revision,
                 // rather than resolving against the previous layout in the update transaction.
                 await Task.yield()
-                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
-                    return
-                }
+                // The motion clock covers scrolls the phases never report (wheel, scrollbar):
+                // while one is in progress, follow may not have disengaged yet, and this
+                // per-revision pin must not fight it delta by delta.
+                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript,
+                      !transcriptUserMotionClock.isFresh
+                else { return }
                 scrollToEnd(proxy, animated: false)
             }
             // The tail Markdown is warm before the List exists, so its local row state begins with
@@ -2237,7 +2306,8 @@ struct SessionDetailView: View {
                 transcriptInitialBottomPinnedSessionID = sessionID
             }
             .onChange(of: isBusy) { _, busy in
-                if busy, isScrolledToBottom, !isUserScrollingTranscript {
+                if busy, isScrolledToBottom, !isUserScrollingTranscript,
+                   !transcriptUserMotionClock.isFresh {
                     scrollToEnd(proxy, animated: false)
                 }
             }
@@ -2245,9 +2315,11 @@ struct SessionDetailView: View {
             // viewport from the bottom; without this the last messages stay scrolled up
             // behind the pane. Re-follow the bottom so the content that prompted the gate
             // is visible above it — but only when the user is already parked there, so
-            // scrolling up to read history isn't yanked back down.
+            // scrolling up to read history isn't yanked back down. The motion clock extends
+            // that courtesy to scrolls the phases never report (wheel, scrollbar).
             .onChange(of: store.openApprovals.first?.id) { _, id in
-                if id != nil, isScrolledToBottom, !isUserScrollingTranscript {
+                if id != nil, isScrolledToBottom, !isUserScrollingTranscript,
+                   !transcriptUserMotionClock.isFresh {
                     scrollToEnd(proxy, animated: false)
                 }
             }
