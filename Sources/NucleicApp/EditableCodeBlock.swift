@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// A fenced code block in the transcript, with a hover cluster of affordances:
@@ -20,8 +21,9 @@ struct EditableCodeBlock: View {
     @State private var draft: String
     @State private var editing = false
     @State private var hovering = false
-    /// Laid-out height of the draft text, measured by `editorHeightProbe`. 0 until measured.
-    @State private var measuredTextHeight: CGFloat = 0
+    /// Height the draft text needs, reported by the editor's own layout manager and already
+    /// rounded up to a whole point. 0 until the editor has laid out once.
+    @State private var fittedTextHeight: CGFloat = 0
 
     init(code: String, bodySize: CGFloat = 15) {
         self.code = code
@@ -57,17 +59,14 @@ struct EditableCodeBlock: View {
 
     @ViewBuilder private var content: some View {
         if editing {
-            TextEditor(text: $draft)
-                .font(.system(size: bodySize, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                // Only a genuinely overflowing editor scrolls. Below the cap the frame
-                // grows to the text, so the block never steals the transcript's scroll
-                // out from under the pointer.
-                .scrollDisabled(!overflows)
-                // The probe sits behind the framed editor so it measures at exactly the
-                // editor's width; the outer padding goes outside both.
+            CodeBlockEditor(
+                text: $draft,
+                fontSize: bodySize,
+                fittedHeight: $fittedTextHeight,
+                maximumHeight: maximumEditorHeight)
                 .frame(height: editorHeight)
-                .background(alignment: .topLeading) { editorHeightProbe }
+                // Together with the editor's own text-container inset this matches the
+                // read-only padding, so committing an edit doesn't shift the code.
                 .padding(4)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -108,52 +107,24 @@ struct EditableCodeBlock: View {
 
     // MARK: - editor sizing
 
-    /// Rendering insets of the text view behind `TextEditor`. The probe mirrors them so it
-    /// wraps at the same width and its measured height is the height the editor will need.
-    private static let editorTextInset = CGSize(width: 5, height: 4)
     /// Past this the editor stops growing and starts scrolling, so one long snippet can't
     /// push the rest of the transcript off-screen.
     private static let maximumEditorLines = 24
 
     private var maximumEditorHeight: CGFloat {
-        CGFloat(Self.maximumEditorLines) * bodySize * 1.4 + Self.editorTextInset.height * 2
-    }
-
-    /// The height the text actually wants, insets included.
-    private var naturalEditorHeight: CGFloat {
-        measuredTextHeight + Self.editorTextInset.height * 2
-    }
-
-    /// True only when the text genuinely runs past the bottom — the one case where the
-    /// editor should own the scroll wheel.
-    private var overflows: Bool {
-        measuredTextHeight > 0 && naturalEditorHeight > maximumEditorHeight
+        CodeBlockEditor.height(forLines: Self.maximumEditorLines, fontSize: bodySize)
     }
 
     /// Sized to the text so short snippets don't open a tall empty editor and long ones
     /// don't push the rest of the transcript off-screen — past that, the editor scrolls.
     private var editorHeight: CGFloat {
-        guard measuredTextHeight > 0 else {
-            // First frame, before the probe reports: estimate from the line count so the
-            // editor opens at roughly its final height rather than snapping.
+        guard fittedTextHeight > 0 else {
+            // First frame, before the editor has laid out: the same font metrics it will
+            // use, so an unwrapped snippet opens at exactly its final height.
             let lines = draft.components(separatedBy: "\n").count
-            let estimate = CGFloat(max(lines, 1)) * bodySize * 1.4 + Self.editorTextInset.height * 2
-            return min(estimate, maximumEditorHeight)
+            return min(CodeBlockEditor.height(forLines: lines, fontSize: bodySize), maximumEditorHeight)
         }
-        return min(naturalEditorHeight, maximumEditorHeight)
-    }
-
-    /// A hidden copy of the text, laid out at the editor's width, whose height tells us
-    /// whether the editor needs to scroll. `fixedSize` keeps it reporting its full ideal
-    /// height instead of adopting the frame we're deriving from it.
-    private var editorHeightProbe: some View {
-        Text(draft.isEmpty ? " " : draft)
-            .font(.system(size: bodySize, design: .monospaced))
-            .padding(.horizontal, Self.editorTextInset.width)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .hidden()
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredTextHeight = $0 }
+        return min(fittedTextHeight, maximumEditorHeight)
     }
 
     private func toggleEditing() {
@@ -169,5 +140,173 @@ struct EditableCodeBlock: View {
     private func undo() {
         draft = code
         saved = code
+    }
+}
+
+/// The text view behind an editing `EditableCodeBlock`.
+///
+/// An `NSTextView` rather than SwiftUI's `TextEditor`, for the two things the transcript
+/// makes visible (the same reason the composer drops to AppKit — see `ChatInputField`):
+///
+/// * **Scrolling.** `TextEditor` is an `NSScrollView` that claims the wheel whether or not
+///   its text overflows, so hovering a code block stranded the transcript behind it. Here
+///   the wheel is handed back up unless the code genuinely runs past the bottom.
+/// * **Height.** `TextEditor`'s height can only be guessed at from outside, and a guess
+///   drifts a fraction of a point per line — enough that a tall block was fractionally
+///   taller than its frame (hence scrollable while looking like it fit) and enough to land
+///   the block, and every row below it, off the pixel grid, which is what made text look
+///   soft. Measuring with the layout manager that actually draws the text is exact, and
+///   the result is rounded up to a whole point.
+private struct CodeBlockEditor: NSViewRepresentable {
+    @Binding var text: String
+    let fontSize: CGFloat
+    /// Height the text needs, insets included, rounded up to a whole point.
+    @Binding var fittedHeight: CGFloat
+    /// The block's ceiling. Only text taller than this may scroll.
+    let maximumHeight: CGFloat
+
+    /// Paired with the caller's 4pt padding this reproduces the read-only block's 8pt
+    /// inset, so the code sits in the same place in both states.
+    private static let textInset = NSSize(width: 4, height: 4)
+
+    static func font(_ size: CGFloat) -> NSFont {
+        .monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    /// The height `lines` unwrapped lines occupy, from the same metrics the text view uses.
+    static func height(forLines lines: Int, fontSize: CGFloat) -> CGFloat {
+        let lineHeight = NSLayoutManager().defaultLineHeight(for: font(fontSize))
+        return ceil(CGFloat(max(lines, 1)) * lineHeight + textInset.height * 2)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> CodeBlockScrollView {
+        let textView = NSTextView()
+        textView.delegate = context.coordinator
+        textView.isRichText = false
+        textView.allowsUndo = true
+        // It's code — none of AppKit's prose conveniences belong here.
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.smartInsertDeleteEnabled = false
+        textView.font = Self.font(fontSize)
+        textView.textColor = NSColor(AppTheme.primaryText)
+        textView.insertionPointColor = NSColor(AppTheme.primaryText)
+        textView.drawsBackground = false
+        textView.textContainerInset = Self.textInset
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        // Wrap at the block's width instead of scrolling sideways, and let the inset above
+        // be the whole of the leading gap so the text lines up with the rendered block.
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.string = text
+
+        let scroll = CodeBlockScrollView()
+        scroll.documentView = textView
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        // Starts fitted; `scrollsVertically` turns these on if the text outgrows the block.
+        scroll.hasVerticalScroller = false
+        scroll.verticalScrollElasticity = .none
+        scroll.horizontalScrollElasticity = .none
+
+        context.coordinator.textView = textView
+        context.coordinator.scrollView = scroll
+        scroll.onLayout = { [weak coordinator = context.coordinator] in
+            coordinator?.recomputeHeight()
+        }
+        context.coordinator.recomputeHeight()
+        return scroll
+    }
+
+    func updateNSView(_ scroll: CodeBlockScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scroll.documentView as? NSTextView else { return }
+        if textView.font != Self.font(fontSize) { textView.font = Self.font(fontSize) }
+        // The binding changed from outside — an undo, or a save-then-reopen. Keep the caret
+        // in range rather than letting AppKit fling it to the end of a shorter buffer.
+        if textView.string != text {
+            let caret = textView.selectedRange()
+            textView.string = text
+            let length = (text as NSString).length
+            textView.setSelectedRange(NSRange(location: min(caret.location, length), length: 0))
+            context.coordinator.recomputeHeight()
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: CodeBlockEditor
+        weak var textView: NSTextView?
+        weak var scrollView: CodeBlockScrollView?
+
+        init(_ parent: CodeBlockEditor) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView else { return }
+            parent.text = textView.string
+            recomputeHeight()
+        }
+
+        /// Report the height the text actually occupies, and tell the scroll view whether
+        /// there is anything to scroll.
+        func recomputeHeight() {
+            guard let textView,
+                  let layoutManager = textView.layoutManager,
+                  let container = textView.textContainer else { return }
+            layoutManager.ensureLayout(for: container)
+            let used = layoutManager.usedRect(for: container).height
+            // Whole points only: this height flows into the transcript's layout, and a
+            // fractional one puts this row and everything under it off the pixel grid.
+            let fitted = ceil(used + textView.textContainerInset.height * 2)
+            scrollView?.scrollsVertically = fitted > parent.maximumHeight + 0.5
+            guard abs(parent.fittedHeight - fitted) > 0.5 else { return }
+            // Defer the binding write: this can fire from inside a SwiftUI update or an
+            // AppKit layout pass.
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.fittedHeight = fitted
+            }
+        }
+    }
+}
+
+/// Scroll view for the code editor. It reports relayout (a window resize rewraps the text,
+/// changing the fitted height) and, crucially, only takes the scroll wheel when the code
+/// really overflows — otherwise the wheel goes back to the transcript, so hovering a code
+/// block on the way past doesn't swallow the scroll.
+final class CodeBlockScrollView: NSScrollView {
+    var onLayout: (() -> Void)?
+
+    /// Set from the height pass: true only when the text is taller than the block's ceiling
+    /// and there is somewhere to scroll to.
+    var scrollsVertically = false {
+        didSet {
+            guard scrollsVertically != oldValue else { return }
+            hasVerticalScroller = scrollsVertically
+            verticalScrollElasticity = scrollsVertically ? .automatic : .none
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard scrollsVertically else {
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
     }
 }
