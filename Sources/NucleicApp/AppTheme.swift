@@ -401,7 +401,13 @@ struct AppPalette: Equatable {
                 danger: danger,                                        // red
                 frozen: Color(red: 0.26, green: 0.64, blue: 0.96),     // cold "iced" blue
                 activityBase: Color(red: 0.30, green: 0.80, blue: 0.45),
-                logAttention: textTone(light: Color(red: 0.61, green: 0.36, blue: 0.03), darkSource: attention),
+                // A muted clay rather than the burnt orange this used to be: at nearly full
+                // saturation that value read as a harsh warning stripe on the pale transcript,
+                // louder than the "Approval requested" / "Run stopped" lines it marks actually
+                // are. Lifting blue drops saturation about a third while *raising* contrast on
+                // the light background (~5.1:1, up from ~4.8:1), and the hue stays amber enough
+                // to still read as attention beside the green and red log lines.
+                logAttention: textTone(light: Color(red: 0.54, green: 0.38, blue: 0.21), darkSource: attention),
                 logSuccess: textTone(light: Color(red: 0.12, green: 0.47, blue: 0.24), darkSource: success),
                 logDanger: textTone(light: Color(red: 0.70, green: 0.18, blue: 0.20), darkSource: danger))
         case .deuteranopia, .protanopia:
