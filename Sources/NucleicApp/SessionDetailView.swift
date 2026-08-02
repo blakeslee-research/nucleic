@@ -2995,9 +2995,11 @@ struct SessionDetailView: View {
     private var composerActionColumnFootprint: some View {
         VStack(spacing: 6) {
             Image(systemName: "stop.circle.fill").font(.title2)
+            // Mirrors PromptStashDropButton's glyph metrics exactly (13pt / 15pt tall) so this
+            // invariant footprint keeps the real column's height.
             Image(systemName: "arrow.down")
-                .font(.system(size: 12, weight: .semibold))
-                .frame(height: 14)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(height: 15)
         }
         .frame(width: sendButtonWidth)
         .hidden()

@@ -317,11 +317,17 @@ struct PromptStashDropButton: View {
     var body: some View {
         Button(action: drop) {
             Image(systemName: "arrow.down")
-                .font(.system(size: 12, weight: .semibold))
+                // 13pt, paired with the box's 12pt tray: an SF Symbol's layout box is a
+                // fractional width, so centering it in the 28pt column can land its origin on a
+                // half point, which a 1x backing store then snaps to whole pixels. At 12/13 the
+                // arrow snapped a half point left and the tray a half point right — a visible
+                // pixel of drift between them. 13/12 puts both boxes on the same grid, so the
+                // glyphs render dead-centered (measured identical at 1x, 1.5x and 2x).
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.secondary)
                 // Bounces downward as the prompt drops into the box below.
                 .symbolEffect(.bounce.down, value: stash.count)
-                .frame(height: 14)
+                .frame(height: 15)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -357,8 +363,11 @@ struct PromptStashBox: View {
             // an inline count would push the glyph off-center whenever the stash is non-empty
             // (or, pinned to an edge, leave it off-center when the stash is empty).
             VStack(spacing: 0) {
+                // 12pt, paired with the ⬇︎'s 13pt above — see PromptStashDropButton: the two
+                // sizes put both symbol boxes on the same pixel grid inside the 28pt column, so
+                // the tray sits exactly under the arrow instead of a pixel to its right.
                 Image(systemName: stash.isEmpty ? "tray" : "tray.full.fill")
-                    .font(.system(size: 13))
+                    .font(.system(size: 12))
                     .contentTransition(.symbolEffect(.replace.downUp))
                     .symbolEffect(.bounce, value: stash.count)
                     .foregroundStyle(stash.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(accent))
