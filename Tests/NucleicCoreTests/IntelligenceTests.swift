@@ -22,6 +22,30 @@ struct IntelligenceTests {
         // Small-model token looping and leaked few-shot scaffolding are gibberish, not titles.
         #expect(!HeuristicTitle.looksLikeTitle("Login Login Button Button"))
         #expect(!HeuristicTitle.looksLikeTitle("Title: Fix Login Button"))
+        // Tool-calling narration the seed answers a naming prompt with. A chat name is the one
+        // place a stray line lands verbatim in the UI, so it is rejected here too.
+        #expect(!HeuristicTitle.looksLikeTitle("Tool call: Explore Repository"))
+        #expect(!HeuristicTitle.looksLikeTitle("Tool Results: Sidebar Flicker"))
+    }
+
+    @Test func sanitizeModelTitleRestoresCasingAndSpacesSlugs() {
+        // Captured shapes: the on-device model grounds a title's words in the request reliably
+        // but honours "Title Case" only about half the time. A mis-cased title is still a real
+        // title — recase it rather than discard it.
+        #expect(HeuristicTitle.sanitizeModelTitle("EXPORT ENDPOINT RATE LIMITER")
+            == "Export Endpoint Rate Limiter")
+        #expect(HeuristicTitle.sanitizeModelTitle("sidebar flicker project group collapse")
+            == "Sidebar Flicker Project Group Collapse")
+        // A slug is spaced out first, then recased.
+        #expect(HeuristicTitle.sanitizeModelTitle("EXPORT_RATE_LIMITER") == "Export Rate Limiter")
+        #expect(HeuristicTitle.sanitizeModelTitle("SIDEBAR-Flicker-Project") == "SIDEBAR Flicker Project")
+        // Anything carrying real casing is left exactly as the model wrote it: a symbol, a
+        // version, an acronym — recasing those would damage them.
+        #expect(HeuristicTitle.sanitizeModelTitle("SyncHostTests Failure") == "SyncHostTests Failure")
+        #expect(HeuristicTitle.sanitizeModelTitle("v2.3 Release Notes") == "v2.3 Release Notes")
+        #expect(HeuristicTitle.sanitizeModelTitle("Fix API Timeout") == "Fix API Timeout")
+        // A legitimately hyphenated title has spaces, so the slug rule never touches it.
+        #expect(HeuristicTitle.sanitizeModelTitle("Fix Non-Blocking Read") == "Fix Non-Blocking Read")
     }
 
     @Test func foldTrunkSummaryAccumulatesDedupedClauses() {

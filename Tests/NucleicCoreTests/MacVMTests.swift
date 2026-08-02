@@ -2223,12 +2223,22 @@ import UniformTypeIdentifiers
         #expect(prompt.failures == 0)
         #expect(prompt.successes == 0)
 
-        // The confirmation shape other builds print first.
+        // The confirmation shape other builds print first (the exact live-run text).
         let confirm = MacVMEngine.scanRecoveryTerminal(
             "Turning off System Integrity Protection requires modifying system security. "
-                + "Allow booting unsigned operating systems? [y/n]:")
-        #expect(confirm.confirmPrompts == 1)
+                + "Allow booting unsigned operating systems and any kernel extensions for OS "
+                + "\"Macintosh HD\"? [y/n]:")
+        #expect(confirm.confirmPrompts >= 1)
         #expect(confirm.passwordPrompts == 0)
+        #expect(confirm.failures == 0)
+
+        // The confirmation must be detected from its sentence even when Vision mangles the
+        // `[y/n]:` punctuation cluster into letters (a live run read it unanswerable that way).
+        let mangled = MacVMEngine.scanRecoveryTerminal(
+            "Turning off System Integrity Protection requires modifying system security. "
+                + "Allow booting unsigned operating systems and any kernel extensions for OS "
+                + "\"Macintosh HD\"? Ly/nl:")
+        #expect(mangled.confirmPrompts >= 1)
 
         // The failure the wrong-prompt answer produced on a live run.
         let failed = MacVMEngine.scanRecoveryTerminal(

@@ -21,6 +21,36 @@ private enum IntelligenceSliderLane {
     case orchestra
 }
 
+/// One detent of movement along the rail, as a pure function of where it currently sits.
+///
+/// Shared by the slider's own arrow keys and the composer's ⌘⌥-arrow shortcut so the two can't
+/// drift — in particular over the Max ⇄ Orchestra half-step, which is not an ordinary detent
+/// and is easy to get subtly wrong in a second implementation.
+enum IntelligenceRailStep {
+    /// The stop one detent away in `delta`'s direction, or `nil` when the rail is already at
+    /// that end. A non-nil `orchestraTier` in the result means the step lands on Orchestra.
+    static func stepped(
+        from level: IntelligenceLevel,
+        orchestraTier: IntelligenceOrchestraTier?,
+        delta: Int,
+        orchestraAvailable: Bool
+    ) -> (level: IntelligenceLevel, orchestraTier: IntelligenceOrchestraTier?)? {
+        guard delta != 0 else { return nil }
+        // Orchestra is the far end: the only way off it is back down to Max.
+        if orchestraTier != nil {
+            return delta < 0 ? (.max, nil) : nil
+        }
+        if let next = IntelligenceLevel(rawValue: level.rawValue + delta) {
+            return (next, nil)
+        }
+        // Past Max, the constellation is the next stop where it's offered at all.
+        if delta > 0, orchestraAvailable, level == .max {
+            return (.max, .orchestra)
+        }
+        return nil
+    }
+}
+
 private enum IntelligenceOrchestraDirection: Int, CaseIterable, Identifiable {
     case top
     case upperOuter
@@ -120,6 +150,7 @@ struct IntelligenceSlider: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
     /// Non-nil while the nub is being dragged — the displayed position, magnetized toward
     /// detents. The binding only commits on release.
     @State private var dragFraction: Double?
@@ -146,6 +177,12 @@ struct IntelligenceSlider: View {
     /// announced. Route changes the user didn't cause — the classifier re-running as they type —
     /// must stay silent, or VoiceOver would narrate the subtext throughout composition.
     @State private var announcesNextRoute = false
+    /// Whether the current focus arrived from the keyboard rather than a click. Only keyboard
+    /// focus pins the nub: tabbing here otherwise lands on a control with no visible indicator
+    /// at all, whereas a click already showed the nub through hover and pinning it afterward
+    /// would strand it on screen once the pointer moves away. Any arrow/Home/End command
+    /// promotes a clicked-into focus to this state, since that is keyboard use either way.
+    @State private var keyboardFocused = false
     @FocusState private var focused: Bool
 
     private let trackHeight: CGFloat = 8
@@ -206,6 +243,15 @@ struct IntelligenceSlider: View {
         highContrast ? raised : base
     }
 
+    /// `Color.secondary` resolves to a dark gray in light mode, so the unfilled rail lands close
+    /// in weight to the accent fill running over it and the two read as one bar. Over a dark
+    /// background the same opacity already sits well under the fill, so only light mode lightens.
+    /// High contrast keeps its raised values in both schemes.
+    private func railOpacity(_ base: Double, _ raised: Double) -> Double {
+        if highContrast { return raised }
+        return colorScheme == .light ? base * 0.55 : base
+    }
+
     // MARK: - Accessibility
 
     /// Orchestra occupies one stop past Max on the represented slider. It is a distinct backend
@@ -256,7 +302,8 @@ struct IntelligenceSlider: View {
             return unavailableReason ?? "No route is available for this level right now."
         }
         var hint = "Sets how much model capability this chat gets. "
-            + "Higher levels give more thorough results and cost more."
+            + "Higher levels give more thorough results and cost more. "
+            + "Command Option with an arrow key adjusts this from the message field."
         if orchestraAvailable {
             hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
         }
@@ -271,7 +318,8 @@ struct IntelligenceSlider: View {
             return "Intelligence: \(displayedName) — \(reason)"
         }
         var text = "Intelligence: \(displayedName) — higher levels route to more capable models "
-            + "and cost more. Use the arrow keys, or drag the rail."
+            + "and cost more. Drag the rail, use the arrow keys, or press ⌘⌥↑/⌘⌥↓ "
+            + "(⌘⌥→/⌘⌥←) while typing."
         if orchestraAvailable {
             text += " The node past Max is Orchestra: parallel subagents."
         }
@@ -284,13 +332,19 @@ struct IntelligenceSlider: View {
             .opacity(isBright ? 1 : 0.5)
             .focusable(isInteractive)
             // Keep arrow-key adjustment without macOS drawing its persistent blue focus
-            // rectangle around this custom-shaped control after a pointer click. The rail
-            // draws its own ring instead (see `track`) — suppressing the system one without
-            // replacing it would leave keyboard focus with no visible indicator at all.
+            // rectangle around this custom-shaped control after a pointer click. Keyboard focus
+            // shows itself by pinning the nub instead (see `keyboardFocused`) — suppressing the
+            // system ring with nothing in its place would leave no indicator at all.
             .focusEffectDisabled()
             .focused($focused)
+            .onChange(of: focused) { _, isFocused in
+                // A click focuses the rail too, and it necessarily happens over the track — so
+                // treat focus taken while the pointer is on the control as pointer-driven.
+                keyboardFocused = isFocused && !hoveringTrack && dragLane == nil
+            }
             .onMoveCommand { direction in
                 guard isInteractive else { return }
+                keyboardFocused = true
                 // Vertical arrows adjust a horizontal slider on macOS too, so honor all four.
                 switch direction {
                 case .left, .down: step(-1)
@@ -300,11 +354,13 @@ struct IntelligenceSlider: View {
             }
             .onKeyPress(.home) {
                 guard isInteractive else { return .ignored }
+                keyboardFocused = true
                 setLevel(.quick)
                 return .handled
             }
             .onKeyPress(.end) {
                 guard isInteractive else { return .ignored }
+                keyboardFocused = true
                 if orchestraAvailable {
                     setOrchestraTier(.orchestra)
                 } else {
@@ -394,12 +450,13 @@ struct IntelligenceSlider: View {
             let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
             let animationEligible = settled && animationsSettled && isInteractive
             let reversingFromOrchestra = dragStartedFromOrchestra && dragLane == .orchestra
-            // Keyboard focus has to show the nub: it is this control's only position indicator,
-            // and the system focus ring is suppressed above. High contrast pins it on for the
-            // same reason — the fill's end is otherwise the only cue to where the level sits.
-            let nubVisible = (dragLane != nil || hoveringTrack || focused || highContrast)
+            // Keyboard focus pins the nub on screen — it becomes this control's focus indicator,
+            // since the system ring is suppressed above and the nub is the only thing that marks
+            // position. High contrast pins it for the same reason: the fill's end is otherwise
+            // the only cue to where the level sits. Pointer focus deliberately does not pin it,
+            // so clicking the rail leaves the nub on its ordinary appear-on-hover behavior.
+            let nubVisible = (dragLane != nil || hoveringTrack || keyboardFocused || highContrast)
                 && (activeTier == nil || reversingFromOrchestra)
-            let ringWidth = orchestraAvailable ? orchestraGuideWidth : mainRailWidth
 
             ZStack(alignment: .topLeading) {
                 // A faint capsule underneath hints that the control continues past Max.
@@ -407,7 +464,7 @@ struct IntelligenceSlider: View {
                 // so Orchestra reads as an extension rather than a sixth point on the rail.
                 if orchestraAvailable {
                     Capsule()
-                        .fill(Color.secondary.opacity(contrasted(0.15, 0.34)))
+                        .fill(Color.secondary.opacity(railOpacity(0.15, 0.34)))
                         .frame(width: orchestraGuideWidth, height: trackHeight)
                         .position(
                             x: railLeading + orchestraGuideWidth / 2,
@@ -415,19 +472,9 @@ struct IntelligenceSlider: View {
                 }
 
                 Capsule()
-                    .fill(Color.secondary.opacity(contrasted(0.18, 0.42)))
+                    .fill(Color.secondary.opacity(railOpacity(0.18, 0.42)))
                     .frame(width: mainRailWidth, height: trackHeight)
                     .position(x: railLeading + mainRailWidth / 2, y: trackY)
-
-                // The keyboard focus indicator. Traces the rail's own capsule geometry rather
-                // than boxing the control, so focus reads as part of the rail's language.
-                if focused && isInteractive {
-                    Capsule()
-                        .strokeBorder(palette.accent.opacity(0.9), lineWidth: 2)
-                        .frame(width: ringWidth + 6, height: nubSize + 6)
-                        .position(x: railLeading + ringWidth / 2, y: trackY)
-                        .allowsHitTesting(false)
-                }
 
                 ForEach(IntelligenceLevel.allCases) { stop in
                     let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
@@ -485,7 +532,7 @@ struct IntelligenceSlider: View {
                         value: nubStretch)
                     .animation(PanelMotion.hover(reduceMotion), value: nubVisible)
                     .animation(PanelMotion.hover(reduceMotion), value: hoveringTrack)
-                    .animation(PanelMotion.hover(reduceMotion), value: focused)
+                    .animation(PanelMotion.hover(reduceMotion), value: keyboardFocused)
                     .animation(PanelMotion.hover(reduceMotion), value: orchestraTier)
                     .animation(
                         dragLane == nil && settled
@@ -593,6 +640,10 @@ struct IntelligenceSlider: View {
     private func dragGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
+                // Whatever focus the rail holds, this is now a pointer interaction — the nub
+                // goes back to following the pointer rather than staying pinned after it
+                // leaves. Set before the click-slop guard so a plain click counts too.
+                keyboardFocused = false
                 let distanceSquared = value.translation.width * value.translation.width
                     + value.translation.height * value.translation.height
                 guard dragHasMoved || distanceSquared >= clickSlop * clickSlop else {
@@ -740,17 +791,15 @@ struct IntelligenceSlider: View {
     }
 
     private func step(_ delta: Int) {
-        if orchestraTier != nil {
-            if delta < 0 { setLevel(.max) }
-            return
+        guard let next = IntelligenceRailStep.stepped(
+            from: level, orchestraTier: orchestraTier,
+            delta: delta, orchestraAvailable: orchestraAvailable)
+        else { return }
+        if let tier = next.orchestraTier {
+            setOrchestraTier(tier)
+        } else {
+            setLevel(next.level)
         }
-        guard let next = IntelligenceLevel(rawValue: level.rawValue + delta) else {
-            if delta > 0, orchestraAvailable, level == .max {
-                setOrchestraTier(.orchestra)
-            }
-            return
-        }
-        setLevel(next)
     }
 
     private func setLevel(_ next: IntelligenceLevel) {
@@ -826,6 +875,13 @@ struct IntelligenceRoutePreview: View {
     var model: String?
     var effort: String?
     var isPending: Bool
+    /// Stands in for the route while there is no prompt to route yet. An untouched composer has
+    /// nothing to classify, so the row names the rail's current stop — "Quick", "Deep" — rather
+    /// than sitting blank until the first keystroke or saying "Auto", which repeated the rail's
+    /// mode without telling the user where it is set. The skeleton, then the real model and
+    /// effort, take over from there. Ranks below both, so a manual or Orchestra selection that
+    /// already exists on an empty draft still shows itself.
+    var idleLevel: IntelligenceLevel?
 
     /// The row's height tracks its own text style: at accessibility text sizes a fixed 12pt
     /// frame clips the model name it exists to show.
@@ -853,12 +909,20 @@ struct IntelligenceRoutePreview: View {
                         "Model \(ModelCatalog.displayName(model)), "
                             + "\(ModelCatalog.effortNoun(for: model)) "
                             + ModelCatalog.effortDisplayName(effort))
+            } else if let idleLevel {
+                Text(idleLevel.displayName)
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+                    .accessibilityLabel(
+                        "\(idleLevel.displayName) intelligence, "
+                            + "model and effort chosen automatically once you type")
             }
         }
         .font(.caption2.weight(.medium))
         .padding(.trailing, 16)
         .frame(width: IntelligenceSlider.preferredWidth, height: rowHeight, alignment: .trailing)
         .animation(.easeInOut(duration: 0.18), value: isPending)
+        .animation(.easeInOut(duration: 0.18), value: idleLevel)
     }
 }
 

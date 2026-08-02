@@ -50,10 +50,15 @@ struct HostExecCard: View {
     /// Host execution always carries the attention accent: it's never the calm default path.
     private var accent: Color { tint ?? palette.attention }
 
-    /// Past this height the command block scrolls instead of growing, so a long command can't
-    /// push the Allow/Deny buttons off-screen. Mirrors `ApprovalDetailBox`.
-    private let maxHeight: CGFloat = 220
+    /// Past this height the command block collapses behind a "Show more" control instead of
+    /// growing unbounded. Deliberately NOT a nested vertical scroller: this card renders
+    /// inside the transcript's scroll surface, and an inner vertical scroll view swallows
+    /// the wheel the moment the pointer crosses it, freezing transcript scrolling.
+    private let collapsedHeight: CGFloat = 220
     @State private var contentHeight: CGFloat = 0
+    @State private var commandExpanded = false
+
+    private var commandOverflows: Bool { contentHeight > collapsedHeight + 0.5 }
 
     /// The deterministic, command-derived breakdown (program, actions, flags, inferred purpose),
     /// parsed from the command string alone — never from anything the agent claimed it would do.
@@ -109,11 +114,13 @@ struct HostExecCard: View {
         }
     }
 
-    /// The command itself, pretty-printed in a bounded monospaced block. The text wraps and the
-    /// box sizes to its content — a short command sits in a snug block — and only begins
-    /// scrolling once the content exceeds `maxHeight`.
+    /// The command itself, pretty-printed in a bounded monospaced block. The text wraps and
+    /// the box sizes to its content — a short command sits in a snug block. A long command
+    /// collapses to `collapsedHeight` behind "Show more", expanding in place rather than
+    /// scrolling: the transcript row simply grows, and wheel events always belong to the
+    /// transcript.
     private var commandBlock: some View {
-        ScrollView(.vertical) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("$")
                     .font(.system(.callout, design: .monospaced))
@@ -129,13 +136,40 @@ struct HostExecCard: View {
             .background(GeometryReader { geo in
                 Color.clear.preference(key: HostExecHeightKey.self, value: geo.size.height)
             })
+            // Until the first measurement lands, show the content at full height so it never
+            // flashes as a zero-height sliver.
+            .frame(
+                height: commandExpanded || contentHeight == 0
+                    ? nil : min(contentHeight, collapsedHeight),
+                alignment: .top)
+            .clipped()
+            if commandOverflows {
+                overflowToggle
+            }
         }
-        // Until the first measurement lands, show the content at full height so it never
-        // flashes as a zero-height sliver.
-        .frame(height: contentHeight == 0 ? nil : min(contentHeight, maxHeight))
         .onPreferenceChange(HostExecHeightKey.self) { contentHeight = $0 }
         .background(accent.opacity(0.05), in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(accent.opacity(0.12), lineWidth: 1))
+    }
+
+    private var overflowToggle: some View {
+        Button {
+            commandExpanded.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: commandExpanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                Text(commandExpanded ? "Show less" : "Show more")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(accent)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(accent.opacity(0.07))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(commandExpanded ? "Show less of the command" : "Show the full command")
     }
 
     /// The agent's stated reason for needing the host, with an on-device trust badge that

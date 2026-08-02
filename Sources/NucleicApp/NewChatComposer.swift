@@ -5,11 +5,10 @@ import IOKit.ps
 /// The "start a new chat" composer: pick a project (with its model, effort, auto/ship,
 /// and base branch/worktree), type the first message, and start a chat. Shared by two
 /// hosts — pinned inline at the bottom of the home dashboard, and floated over the
-/// window as the ⌘N / ⌘⇧N quick-launch panel (`NewChatComposerSheet`). Both drive the same
+/// window as the ⌘N / ⌘⇧N quick-launch panel (`NewChatComposerOverlay`). Both drive the same
 /// state and `start()`, so the two presentations can't drift.
 struct NewChatComposer: View {
     @Environment(AppStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
     /// Persisted so the composer reopens on the last project you picked — shared by the
     /// home bar and the floating panel so they agree on the selection.
     @AppStorage("nucleic.home.lastProjectID") private var lastProjectID = ""
@@ -42,7 +41,7 @@ struct NewChatComposer: View {
     /// still grows past this with the text.
     var minEntryHeight: CGFloat = 0
     /// Ceiling on the text entry's height, set by the floating panel so the whole card always
-    /// fits its fixed-size stage (see `NewChatComposerSheet`); past it the field scrolls
+    /// fits the pane it overlays (see `NewChatComposerOverlay`); past it the field scrolls
     /// internally. `nil` (inline hosts) leaves the coordinator's half-window cap as the only
     /// ceiling.
     var maxEntryHeight: CGFloat?
@@ -97,8 +96,7 @@ struct NewChatComposer: View {
     /// inset to line up with the text field's trailing edge.
     private let sendButtonWidth: CGFloat = 28
 
-    /// The floating panel's card width — shared with `NewChatComposerSheet`, whose fixed
-    /// stage must match it exactly.
+    /// The floating panel's card width.
     static let floatingWidth: CGFloat = 720
 
     /// The text entry's laid-out height: the fitted height (floored for the home hero
@@ -170,12 +168,16 @@ struct NewChatComposer: View {
                 }
                 composerCore
             }
-            .padding(20)
+            // Bottom trimmed below the other three, as in the in-session composer: the card ends
+            // in the mode/model row's caption line, whose descender space already reads as
+            // padding, so a matching inset there left the card bottom-heavy.
+            .padding([.horizontal, .top], 20)
+            .padding(.bottom, 14)
             .frame(width: Self.floatingWidth)
             // The destination selector replaced the Cancel button on the project row, so carry
             // Cancel's Escape-to-dismiss here (clicking outside the panel also dismisses — see
-            // NewChatComposerSheet).
-            .onExitCommand { dismiss() }
+            // NewChatComposerOverlay).
+            .onExitCommand { closeFloatingPanel() }
         } else {
             composerCore.padding(12)
         }
@@ -331,7 +333,17 @@ struct NewChatComposer: View {
                     // Paste/drag can't stage files for a remote or ephemeral chat — they don't ride
                     // the mesh start verb / have no worktree (the attach button is already disabled).
                     onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
-                    onDropTargetedChanged: { composerDropTargeted = $0 })
+                    onDropTargetedChanged: { composerDropTargeted = $0 },
+                    // Overlay affordances for the floating panel: Escape closes it even while the
+                    // text view is first responder (an in-window overlay has no sheet cancel
+                    // action), and focus lands in the field the moment the panel opens (a sheet
+                    // window used to grant that by becoming key; the overlay must ask).
+                    onEscape: floating ? { closeFloatingPanel() } : nil,
+                    // ⌘⌥-arrow moves the Intelligence rail from inside the field. Only offered
+                    // while the rail is actually on screen; otherwise the model/effort menus
+                    // are the control and the chord is left alone.
+                    onIntelligenceStep: intelligenceRoutingActive ? { stepIntelligence($0) } : nil,
+                    autoFocus: floating)
                     .frame(height: entryFrameHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
@@ -714,10 +726,17 @@ struct NewChatComposer: View {
         routeResolution(for: intelligenceLevel)
     }
 
+    /// The rail's stop as the subtext should name it: the detent under the pointer during a drag,
+    /// otherwise the committed level — the same provisional-then-committed rule the routed
+    /// model/effort text follows, so the two never disagree about which stop they describe.
+    private var previewIntelligenceLevel: IntelligenceLevel {
+        intelligenceLevelPreview ?? intelligenceLevel
+    }
+
     /// The routed values beneath the rail follow its provisional detent during a drag, while
     /// send/availability continue to use the committed selection until release.
     private var routedPreviewResolution: IntelligenceRouter.Resolution {
-        routeResolution(for: intelligenceLevelPreview ?? intelligenceLevel)
+        routeResolution(for: previewIntelligenceLevel)
     }
 
     private func routeResolution(
@@ -732,6 +751,13 @@ struct NewChatComposer: View {
             limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
             fallback: (defaultModel, defaultEffort))
+    }
+
+    /// Whether the user has yet typed anything the router could classify. Trimmed, so a stray
+    /// space doesn't count as a prompt — it matches `PromptPurposeService`, which normalizes the
+    /// same draft to empty and leaves its preview state idle.
+    private var draftIsBlank: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var routedPreviewPending: Bool {
@@ -764,6 +790,26 @@ struct NewChatComposer: View {
         return routedPreviewResolution.effort
     }
 
+    /// ⌘⌥↑/⌘⌥→ and ⌘⌥↓/⌘⌥← from the text field, moving the rail exactly as its own arrows do
+    /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
+    /// Inert when the rail is disabled, matching the slider, which ignores its own keys there.
+    private func stepIntelligence(_ delta: Int) {
+        guard routedRouteAvailable else { return }
+        guard let next = IntelligenceRailStep.stepped(
+            from: intelligenceLevel,
+            orchestraTier: orchestraSelected ? .orchestra : nil,
+            delta: delta,
+            orchestraAvailable: isControlProject)
+        else { return }
+        if let tier = next.orchestraTier {
+            orchestraTierBinding.wrappedValue = tier
+        } else {
+            orchestraTierBinding.wrappedValue = nil
+            intelligenceLevelBinding.wrappedValue = next.level
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
     /// The resolved route spoken as part of the rail's own accessibility value. The subtext below
     /// the rail already states this for sighted users; carrying it on the control means assistive
     /// tech learns what a level will run without having to navigate to a separate element.
@@ -783,7 +829,8 @@ struct NewChatComposer: View {
         return IntelligenceRoutePreview(
             model: model,
             effort: effort,
-            isPending: routedPreviewPending)
+            isPending: routedPreviewPending,
+            idleLevel: draftIsBlank ? previewIntelligenceLevel : nil)
             .overlay {
                 if let model, let effort,
                    !routedPreviewPending,
@@ -1198,6 +1245,15 @@ struct NewChatComposer: View {
         if let mesh = settings.runOnMesh { runOnMesh = mesh }
     }
 
+    /// Close the floating (⌘N/⌘⇧N) panel by retiring its presentation request. The floating
+    /// composer is an in-window overlay driven by `store.newChatComposerRequest` (see
+    /// `NewChatComposerOverlay`), not a presentation, so the environment `dismiss` action
+    /// would be a no-op here — the request is the single source of presentation truth.
+    /// Harmless when this composer is the inline home bar (the request is already nil).
+    private func closeFloatingPanel() {
+        store.newChatComposerRequest = nil
+    }
+
     /// Start the chat. `background` (⌘⇧Return, or the ⌘N button default) fires it off without
     /// navigating; the default (⌘Return) follows into the new session.
     private func start(background: Bool) {
@@ -1223,7 +1279,7 @@ struct NewChatComposer: View {
                     EphemeralChatWindowController.shared.open(sessionID: id, store: store)
                 }
             }
-            if floating { dismiss() }
+            if floating { closeFloatingPanel() }
             return
         }
         // A project on a peer Mac (mesh session sync): start the chat on its owner over the
@@ -1250,7 +1306,7 @@ struct NewChatComposer: View {
                     in: summary, message: text, model: picked.model, effort: picked.effort,
                     auto: auto)
             }
-            if floating { dismiss() }
+            if floating { closeFloatingPanel() }
             return
         }
         // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts and
@@ -1272,7 +1328,7 @@ struct NewChatComposer: View {
                     project: project, message: text, model: picked.model,
                     effort: picked.effort, auto: auto)
             }
-            if floating { dismiss() }
+            if floating { closeFloatingPanel() }
             return
         }
         guard let project = selectedProject, !trimmed.isEmpty || !attachments.isEmpty else { return }
@@ -1300,7 +1356,7 @@ struct NewChatComposer: View {
         }
         // Close the floating panel once started. In reveal mode startChat opens the new chat so
         // it's revealed underneath; in background mode it stays on the current view.
-        if floating { dismiss() }
+        if floating { closeFloatingPanel() }
     }
 }
 
@@ -1315,71 +1371,146 @@ extension PurposeVerdict {
 /// quick-launch message never bleeds into the home bar's persisted draft) and hands
 /// `NewChatComposer` the `floating` flag that adds its titled header and self-dismiss.
 ///
-/// The card is presented on a fixed-size, transparent *stage*: the sheet window is sized once
-/// (to the stage) and never live-resizes; the glass card grows and shrinks centered inside it
-/// in pure SwiftUI layout, and the text entry is capped so the card can never outgrow the
-/// stage (past the cap it scrolls internally). This shape is deliberate. Sizing the sheet
-/// window to the card — the obvious approach — makes the window resize on every line typed,
-/// and that live-resize path has wedged repeatedly (macOS 26/27): past a few lines the sheet
-/// window's size freezes while its centered *position* keeps tracking the growing ideal
-/// height, so the panel slides down the screen with its content vertically squashed to fit
-/// the stale window (measured: a frozen 720×252 window with line spacing compressed by
-/// exactly stale/ideal). Two earlier fixes tuned feedback loops around that resize (scroller
-/// oscillation, the half-window cap circularity); taking the window resize out of the loop
-/// entirely is the one that can't regress.
-struct NewChatComposerSheet: View {
-    @Environment(\.dismiss) private var dismiss
+/// Deliberately NOT a sheet. The panel started life as `.sheet` presentation, and every shape
+/// of that fought the AppKit sheet window: sizing the window to the card made it live-resize
+/// on every typed line, a path that wedges on macOS 26/27 (the window's size freezes while its
+/// centered position keeps tracking the growing ideal height — the panel slid down the screen
+/// with its content squashed to fit the stale window); oversizing the window on a fixed stage
+/// exposed the sheet window's built-in chrome (an NSVisualEffectView slab
+/// `presentationBackground(.clear)` doesn't remove); and stripping that chrome at the AppKit
+/// level flashed it for a frame and left stale window-shadow trails on screen. An in-window
+/// overlay has none of those parts: no second window to size, no sheet chrome to hide, no
+/// window shadow to invalidate — the veil, the card, its growth, and its shadow are all
+/// ordinary SwiftUI in the app window, so the card simply grows and shrinks with the text.
+struct NewChatComposerOverlay: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.colorScheme) private var colorScheme
     let request: NewChatComposerRequest
-    /// Height of the detail pane hosting this sheet (measured by `RootView`), from which the
-    /// stage takes its fixed height. Changes only when the app window itself resizes — the one
-    /// remaining (and unproblematic) cause of a sheet-window resize.
-    var parentHeight: CGFloat = 0
     @State private var draft = ""
 
     /// Vertical chrome around the text entry at its tallest — paddings, header, project row,
-    /// a staged-attachments bar, and the mode/model row — reserved out of the stage so the
-    /// card never outgrows it.
-    private static let entryChromeReserve: CGFloat = 220
-
-    /// The stage's fixed height: generous enough for the entry to grow to roughly half the
-    /// window (parity with the coordinator's cap in `ChatInputField`), while always leaving
-    /// the sheet comfortable margins inside its parent. Falls back to a sane constant before
-    /// the first geometry pass lands.
-    private var stageHeight: CGFloat {
-        guard parentHeight > 0 else { return 560 }
-        return max(300, min(parentHeight - 80, parentHeight / 2 + Self.entryChromeReserve))
-    }
+    /// a staged-attachments bar, and the mode/model row — reserved out of the pane height so
+    /// the card always fits on screen; past the resulting cap the entry scrolls internally.
+    private static let entryChromeReserve: CGFloat = 240
 
     var body: some View {
-        NewChatComposer(
-            draft: $draft, floating: true,
-            background: request.background,
-            initialEphemeral: request.ephemeral,
-            maxEntryHeight: max(60, stageHeight - Self.entryChromeReserve))
-            // The panel keeps its own rounded card chrome; the sheet shrink-wraps it into a
-            // compact popover bar (it is not meant to fill the window). The card is backed by
-            // the system Liquid Glass material so it samples and refracts the window behind it.
-            .glassEffect(.regular, in: .rect(cornerRadius: 16))
-            // The glass is only a material — it renders but doesn't hit-test — so without a
-            // solid shape of its own, a click in the empty space *between* the panel's controls
-            // would fall through to the dismiss backdrop below and close the composer. Give the
-            // panel a hit shape over its whole rounded rect so those interior clicks are absorbed;
-            // only the surrounding space (outside this shape) still reaches the backdrop.
-            .contentShape(.rect(cornerRadius: 16))
-            // The fixed stage (see the type comment): the card floats centered in it, and the
-            // sheet window takes this constant size instead of tracking the card.
-            .frame(width: NewChatComposer.floatingWidth, height: stageHeight)
-            // A click in the empty space around the panel dismisses it — the click-outside-to-close
-            // feel of a popover. The panel's hit shape above intercepts clicks within its bounds,
-            // so only the stage space around it dismisses.
-            .background {
-                Rectangle().fill(.black.opacity(0.001))
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismiss() }
+        GeometryReader { geo in
+            ZStack {
+                // The dimming veil the sheet presentation used to provide, and the
+                // click-outside-to-close surface: a click anywhere off the card dismisses.
+                // The veil is deliberately scroll-transparent — a wheel or trackpad scroll
+                // with the cursor off the card keeps scrolling whatever sits beneath it
+                // (transcript, dashboard), Spotlight-style; only clicks are claimed. The
+                // color itself never hit-tests: `ScrollPassthroughVeil` owns all routing.
+                ScrollPassthroughVeil(onClick: close)
+                    .background { Color.black.opacity(0.22).allowsHitTesting(false) }
+                NewChatComposer(
+                    draft: $draft, floating: true,
+                    background: request.background,
+                    initialEphemeral: request.ephemeral,
+                    maxEntryHeight: max(60, geo.size.height - Self.entryChromeReserve))
+                    // The card keeps its own rounded chrome, backed by the system Liquid Glass
+                    // material so it samples and refracts the pane behind it — tinted with the
+                    // same ink as the in-session composer (`ComposerGlass`, which carries its own
+                    // light/dark weighting) so the two cards are one surface in two places.
+                    .glassEffect(.regular.tint(ComposerGlass.tint(colorScheme)), in: .rect(cornerRadius: 16))
+                    // The glass is only a material — it renders but doesn't hit-test — so
+                    // without a solid shape of its own, a click in the empty space *between*
+                    // the card's controls would fall through to the veil and close the
+                    // composer. A hit shape over the whole rounded rect absorbs them.
+                    .contentShape(.rect(cornerRadius: 16))
+                    // The card's drop shadow — drawn by SwiftUI, sized to read like the sheet
+                    // window shadow the overlay replaces.
+                    .shadow(color: .black.opacity(0.35), radius: 28, x: 0, y: 12)
+                    // Center the card in the pane; it grows and shrinks in place around center.
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            // Drop the sheet's opaque material so the backdrop (and the window behind it) shows
-            // around the floating panel instead of a full-window sheet fill.
-            .presentationBackground(.clear)
+        }
+        .ignoresSafeArea()
+        // Escape closes the panel from anywhere — the standard cancel action a sheet used to
+        // supply. (While the entry is first responder, ChatInputField's `onEscape` handles it;
+        // this hidden button covers focus resting on the panel's other controls.)
+        .background {
+            Button("") { close() }
+                .keyboardShortcut(.cancelAction)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// Retire the presentation request — the single source of truth for the panel being open.
+    private func close() {
+        store.newChatComposerRequest = nil
+    }
+}
+
+/// The overlay veil's event surface: claims clicks (close the panel) while letting scroll
+/// events fall through to the content beneath the veil, so the background stays scrollable
+/// while the composer floats over it. Scroll-wheel events are re-dispatched by hit-testing
+/// the window with this view opted out (see `hitTest`), which finds the scroll view (or any
+/// scrollable ancestor chain) under the cursor exactly as if the veil weren't there. Pure
+/// SwiftUI can't express this split — a hit-testable view swallows scrolls, a non-hit-testable
+/// one gives up clicks too — hence the AppKit escape hatch.
+private struct ScrollPassthroughVeil: NSViewRepresentable {
+    var onClick: () -> Void
+
+    func makeNSView(context: Context) -> VeilView {
+        let view = VeilView()
+        view.onClick = onClick
+        return view
+    }
+
+    func updateNSView(_ nsView: VeilView, context: Context) {
+        nsView.onClick = onClick
+    }
+
+    final class VeilView: NSView {
+        var onClick: (() -> Void)?
+        /// True while a scroll event is being re-dispatched, so the window hit-test that
+        /// finds the forwarding target skips this view (and can't loop back into it).
+        private var routingScroll = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            routingScroll ? nil : super.hitTest(point)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            onClick?()
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            guard !routingScroll,
+                  let contentView = window?.contentView,
+                  let frameView = contentView.superview else { return }
+            routingScroll = true
+            defer { routingScroll = false }
+            // `hitTest` expects the point in the receiver's superview's coordinates.
+            let point = frameView.convert(event.locationInWindow, from: nil)
+            guard let target = contentView.hitTest(point),
+                  target !== self, !target.isDescendant(of: self) else { return }
+            target.scrollWheel(with: event)
+        }
+    }
+}
+
+/// Installs the floating composer over its host view whenever a request is live. One modifier
+/// (rather than `.overlay` + `.animation` inline at the call site) so `RootView`'s already
+/// enormous body expression grows by a single call — it sits right at the type-checker's
+/// budget. Keyed by request id so each ⌘N starts with a fresh draft, exactly as a
+/// re-presented sheet did.
+struct NewChatComposerPresenter: ViewModifier {
+    @Environment(AppStore.self) private var store
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if let request = store.newChatComposerRequest {
+                    NewChatComposerOverlay(request: request)
+                        .id(request.id)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.15), value: store.newChatComposerRequest?.id)
     }
 }
 

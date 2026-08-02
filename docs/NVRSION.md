@@ -413,7 +413,8 @@ carry across a crash is the **trunk's working tree** — hence:
   (with an explanatory caption) when `perSessionContainers` is on. Optional `keepWarmIdle` /
   `prelandHook` fields and a **Promote trunk** button. Plus an app-wide **`nvrsionByDefault`** toggle
   in **Settings → Control** ([SettingsView.swift](../Sources/NucleicApp/SettingsView.swift)) that seeds
-  new Control projects with nvrsion on (mirrors `controlByDefault`/`sandboxByDefault`).
+  new Control projects with nvrsion on (mirrors `sandboxByDefault`). Nucleic Control itself has
+  no toggle — it is on for every project.
 - **No flip guard needed.** Because a session's mode is fixed at creation (`isNvrsionSession`, §7),
   toggling nvrsion only affects *new* chats — existing chats keep their mode and never mix — so
   `updateProject` flips it freely, mid-flight or not. (An earlier draft blocked the flip while any

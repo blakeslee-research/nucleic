@@ -125,8 +125,11 @@ public enum ModelOutput {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return false }
         let lowered = trimmed.lowercased()
-        // `tool_call: {…}` / `Tool call: {…}` / `function_call = {…}`.
-        if lowered.range(of: "^(tool|function)[ _]?calls?\\s*[:=]", options: .regularExpression) != nil { return true }
+        // `tool_call: {…}` / `Tool call: {…}` / `function_call = {…}`, and the barer labels the
+        // seed also announces a call with — `Tool: Explore Repository Contents`, `Tool Results:`.
+        // The call/results words are optional, but the colon isn't, so "Toolbar polish" is safe.
+        if lowered.range(of: "^(tool|function)s?[ _]?(calls?|results?)?\\s*[:=]",
+                         options: .regularExpression) != nil { return true }
         // The tagged variant, where the call is narrated after a bracketed label rather than in a
         // literal — `[Tool call] Retrieve search results for: "login"`, `[Tool Call 2] …`. The whole
         // line is the harness describing a call it never made, so none of it is the answer.

@@ -9,6 +9,10 @@ struct SessionDetailView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    /// Whether this window is key. The composer's glass drops to a flat, bright material when it
+    /// isn't, which `inactiveGlassScrim` compensates for.
+    @Environment(\.controlActiveState) private var controlActiveState
     /// Panel layout for the session's side panels.
     @Environment(PanelLayoutStore.self) private var panels
     @State private var integrating = false
@@ -22,6 +26,12 @@ struct SessionDetailView: View {
     /// True while a file/image drag hovers the composer, to light up the drop zone.
     @State private var composerDropTargeted = false
     @State private var composerHeight = ChatInputField.restingHeight
+    /// Measured height of the floating bottom cluster — the pending approval card, when there is
+    /// one, plus the composer — which hovers over the transcript on Liquid Glass rather than
+    /// sitting in the layout beneath it. The transcript reserves this much scroll content below
+    /// its last message (see `transcriptTailInset`) and anchors its bottom fade to it, so both
+    /// track the cluster as it grows with a taller draft, queued messages, or an approval.
+    @State private var floatingComposerHeight: CGFloat = 0
     @State private var renaming = false
     @State private var renameDraft = ""
     @State private var summaryExpanded = false
@@ -114,9 +124,12 @@ struct SessionDetailView: View {
     /// One observable edge for the opportunistic length-sidecar load. The actual lookup table lives
     /// in the unobserved projection cache so recording each row does not invalidate the whole List.
     @State private var transcriptLengthCacheReadySessionID: SessionID?
-    /// Exact long-history range table whose top-level Markdown has completed the continuous
-    /// off-main warm pass. Individual visible rows become ready in local row state, avoiding a
-    /// full transcript invalidation for every two-row chunk.
+    /// The most recent hydration token whose top-level Markdown completed the continuous
+    /// off-main warm pass. Consulted through `covers(_:)`, not equality: completed warmth
+    /// keeps rows on the synchronous-mount fast path across streaming appends and segment
+    /// boundary shifts, and is invalidated only by a session switch, a revert, or paged-in
+    /// older history. Individual visible rows still become ready in local row state, avoiding
+    /// a full transcript invalidation for every two-row chunk.
     @State private var transcriptMarkdownReadyHydrationToken: TranscriptSegmentHydrationToken?
     @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
@@ -161,6 +174,23 @@ struct SessionDetailView: View {
     /// Room beneath the last response, before the composer / approval bar. Rendered
     /// as a trailing spacer (see `transcript`) so it's part of the scrollable content.
     private let transcriptBottomPadding: CGFloat = 36
+    /// Depth of the gradient that dissolves the transcript as it slides under the floating
+    /// composer, and how far past the card's top edge the prose is fully gone. Together they
+    /// place the fade: fully drawn just above the card, dissolving well into it.
+    ///
+    /// The overlap carries most of the weight. Taking the prose to nothing right at the card's
+    /// top edge left a blank band under the glass — with nothing behind it to refract, the card
+    /// read as an opaque slab rather than a window. Letting the dissolve run deep into the card
+    /// keeps something there to see through, so the glass looks like glass.
+    private let transcriptFadeDepth: CGFloat = 64
+    private let transcriptFadeOverlap: CGFloat = 52
+
+    /// Scroll-content room beneath the last response: the base breathing room plus the measured
+    /// height of the glass cluster the transcript now scrolls under, so the tail of a conversation
+    /// comes to rest clear above the composer instead of behind it.
+    private var transcriptTailInset: CGFloat {
+        transcriptBottomPadding + floatingComposerHeight
+    }
 
     /// Caps the transcript to a word-processor-style measure, centered in the
     /// viewport, so prose lines stay a comfortable length on wide windows instead of
@@ -249,22 +279,17 @@ struct SessionDetailView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            transcript
-            if let approval = store.openApprovals.first {
-                Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
-                Group {
-                    if approval.toolName == AskUserQuestion.toolName,
-                        let questions = AskUserQuestion.questions(from: approval.input)
-                    {
-                        AskUserQuestionBar(request: approval, questions: questions)
-                    } else {
-                        ApprovalBar(request: approval)
-                    }
-                }
-                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+            // The transcript owns the whole pane below the header; the approval card and the
+            // composer float over its bottom edge on Liquid Glass, so the conversation reads
+            // *through* them instead of stopping at an opaque strip ruled off by a divider.
+            // Nothing is hidden by the arrangement: the scroll content reserves the cluster's
+            // measured height (`transcriptTailInset`), so the tail still rests above the glass,
+            // and everything that scrolls under it dissolves into the pane (`transcriptBottomFade`)
+            // rather than sliding under the card's edge as a sharp half-legible line.
+            ZStack(alignment: .bottom) {
+                transcript
+                floatingBottomCluster
             }
-            Divider().chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
-            composer
         }
         // Mirror the column's live width so the composer/divider/approval column (which live
         // outside the transcript's GeometryReader) can ease their width in lockstep with the
@@ -623,8 +648,8 @@ struct SessionDetailView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.composerStroke, lineWidth: 1))
         .fixedSize()
         .help("Model for the next turn")
     }
@@ -692,9 +717,9 @@ struct SessionDetailView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(
-            isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(.quaternary),
+            isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(AppTheme.composerStroke),
             lineWidth: 1))
         .fixedSize()
         .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the next turn")
@@ -803,6 +828,28 @@ struct SessionDetailView: View {
                 sliderIntelligenceLevel = .max
                 Task { await activateSessionOrchestra() }
             })
+    }
+
+    /// ⌘⌥↑/⌘⌥→ and ⌘⌥↓/⌘⌥← from the message field, moving the rail exactly as its own arrows do
+    /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
+    /// Inert in an archived chat, matching the rail, which is disabled there.
+    private func stepSessionIntelligence(_ delta: Int) {
+        guard session != nil, !isArchived else { return }
+        guard let next = IntelligenceRailStep.stepped(
+            from: sliderIntelligenceLevel,
+            orchestraTier: sliderOrchestraSelected ? .orchestra : nil,
+            delta: delta,
+            orchestraAvailable: isControlProject)
+        else { return }
+        if let tier = next.orchestraTier {
+            sessionOrchestraTierBinding.wrappedValue = tier
+        } else {
+            // Clearing the tier alone leaves the level untouched (its setter returns early on
+            // nil), so the step off Orchestra has to state the level it lands on.
+            sessionOrchestraTierBinding.wrappedValue = nil
+            sessionIntelligenceLevelBinding.wrappedValue = next.level
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     private func applySessionIntelligenceLevel(_ level: IntelligenceLevel) async {
@@ -1098,6 +1145,29 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Optical trim on the Intelligence stack. The rail's 28pt frame carries dead space above the
+    /// track as well as below it, so a small negative top inset closes the gap to the text field —
+    /// small, because taking all of that space made the rail crowd the field — while the caption
+    /// is handed a little room beneath, where it would otherwise sit nearly on the card's bottom
+    /// edge. Two values because the ends want different amounts; both are applied to the reserved
+    /// footprint as well, so its invariant height stays exact.
+    private static let intelligenceStackLift: CGFloat = 1
+    private static let intelligenceCaptionBottomInset: CGFloat = 3
+
+    /// Gap between the Intelligence rail and the model·effort caption it resolves to. Negative on
+    /// purpose: the rail is drawn centered in a 28pt frame sized for its 20pt nub, so it carries
+    /// ~10pt of its own empty space below the track. Pulling the caption up through that dead
+    /// space sets the two a few points apart optically, which is what the eye reads as spacing —
+    /// a positive gap here left the pair looking detached. Shared with the reserved footprint
+    /// below so the invariant height stays exact.
+    private static let intelligenceCaptionSpacing: CGFloat = -5
+
+    /// Type size for the composer's flat mode controls (Auto, Ship, its branch menu). A step down
+    /// from the row's `.callout`: with the borders and fills gone these read as quiet labels
+    /// rather than buttons, and the smaller size is what lets the row lose height without the
+    /// words crowding each other.
+    private static let composerControlFont: Font = .subheadline
+
     private var autoToggle: some View {
         // Nucleic Control chats always run autonomously, so Auto is forced on and the toggle
         // is locked there (nvrsion can't function without it). Off-control it's a normal toggle.
@@ -1109,14 +1179,16 @@ struct SessionDetailView: View {
         } label: {
             Label("Auto", systemImage: on ? "bolt.fill" : "bolt.slash")
                 .foregroundStyle(on ? composerAccent : Color.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                // Flat and tight (see `composerControlFont`): no fill, no border, and barely any
+                // vertical padding — the glyph and the accent carry the state, and the hit area
+                // still clears the pointer target with the horizontal inset alone.
+                .font(Self.composerControlFont)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(locked)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
         .help(locked
             ? lockedHelp
@@ -1156,8 +1228,9 @@ struct SessionDetailView: View {
             } label: {
                 Label("Ship", systemImage: on ? "shippingbox.fill" : "shippingbox")
                     .foregroundStyle(on ? composerAccent : Color.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .font(Self.composerControlFont)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1181,13 +1254,13 @@ struct SessionDetailView: View {
             // nvrsion there is a single shared trunk promoted at the project level, so there's no
             // per-session destination to choose — show just the Merge toggle, no branch picker.
             if on && !nvrsionActive {
-                Divider().frame(height: 16)
+                // With the shared border gone, this hairline is the only thing binding Ship to
+                // the branch it ships into — so it stays, trimmed to the shorter row.
+                Divider().frame(height: 11)
                 shipDestinationMenu(inherited: inherited, override: override, current: current)
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
         }
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
         .fixedSize()
     }
 
@@ -1221,8 +1294,9 @@ struct SessionDetailView: View {
                 Text(current)
                 Image(systemName: "chevron.down").font(.caption2)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .font(Self.composerControlFont)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
             .contentShape(Rectangle())
         }
         .menuStyle(.button)
@@ -1557,6 +1631,12 @@ struct SessionDetailView: View {
         /// approached quadratic work while scrolling through a long transcript.
         private var segmentHeights:
             [TranscriptRenderLengthContext: [TranscriptRenderSegmentIdentity: Double]] = [:]
+        /// Segments whose Markdown finished a warm pass and mounted real content at least once.
+        /// Row readiness used to live only in each recycled row's `@State`; when the table
+        /// released a scrolled-away row, that state vanished and scrolling back re-showed the
+        /// placeholder, replaying the placeholder→content height change as a visible jump.
+        /// Unobserved on purpose — rows consult it while they mount, never through the List body.
+        private var readySegments: Set<TranscriptRenderSegmentIdentity> = []
         private var lengthUpdatedAt: [TranscriptRenderLengthContext: Date] = [:]
         /// Per-session debounce: a streaming tail can report several intermediate heights per
         /// second. Persist only the last settled measurement, and never perform sidecar I/O on the
@@ -1609,6 +1689,15 @@ struct SessionDetailView: View {
             lengthSaveTasks = [:]
             segmentHeights = [:]
             lengthUpdatedAt = [:]
+            readySegments = []
+        }
+
+        func isSegmentReady(_ segment: TranscriptRenderSegmentIdentity) -> Bool {
+            readySegments.contains(segment)
+        }
+
+        func markSegmentReady(_ segment: TranscriptRenderSegmentIdentity) {
+            readySegments.insert(segment)
         }
 
         func installLengthLookup(_ lookup: TranscriptRenderLengthLookup) {
@@ -1724,7 +1813,19 @@ struct SessionDetailView: View {
         let revertEpoch: UInt64
         let segmentCount: Int
         let firstEventSeq: UInt64?
+
+        /// Whether a warm pass completed for this token still covers `other`'s history. The
+        /// segment count is deliberately ignored: streaming appends and boundary re-splits
+        /// change it many times per turn, but they never un-warm Markdown that has already
+        /// been parsed — only a different session, a revert, or paged-in older history
+        /// (a changed `firstEventSeq`) invalidates completed warmth.
+        func covers(_ other: TranscriptSegmentHydrationToken) -> Bool {
+            session == other.session
+                && revertEpoch == other.revertEpoch
+                && firstEventSeq == other.firstEventSeq
+        }
     }
+
 
     private struct TranscriptInitialBottomPinToken: Hashable {
         let session: SessionID?
@@ -1876,7 +1977,10 @@ struct SessionDetailView: View {
                         fontSize: transcriptFontSize)
                         .frame(maxWidth: contentMaxWidth, alignment: .leading)
                         .padding(.horizontal, transcriptInset)
-                        .padding(.bottom, transcriptBottomPadding)
+                        // Rest above the floating composer, exactly like the real tail it stands in
+                        // for — otherwise the placeholder's last rows load behind the glass and the
+                        // transcript appears to jump up as they're replaced.
+                        .padding(.bottom, transcriptTailInset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
             }
@@ -1943,9 +2047,12 @@ struct SessionDetailView: View {
         }
     }
 
-    /// A real scroll gesture or its momentum. `.tracking` deliberately does not count: merely
-    /// touching a trackpad/mouse can stop deceleration and emit one last stale geometry sample,
-    /// but every actual displacement passes through `.interacting`.
+    /// A phase-reported scroll gesture or its momentum. `.tracking` deliberately does not
+    /// count: merely touching a trackpad/mouse can stop deceleration and emit one last stale
+    /// geometry sample. This is NOT a complete user-scrolling signal — wheel ticks and
+    /// scrollbar-knob drags never report `.interacting` — so follow-state decisions combine
+    /// it with `transcriptUserScrollActive`, the AppKit-level ground truth from
+    /// `TranscriptScrollActivityMonitor`.
     private var isUserScrollingTranscript: Bool {
         transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating
     }
@@ -1985,9 +2092,14 @@ struct SessionDetailView: View {
             // of dragging the viewport. It returns to `.bottom` (following resumes) once
             // they're back at the end. `isScrolledToBottom` defaults true, so an opened
             // chat still lands on the true bottom in one pass.
+            //
+            // This anchor now only governs the eager (short-transcript) path: the
+            // virtualized path is an AppKit table (`TranscriptTableView`) that owns its own
+            // scrolling and follow behavior, so none of these SwiftUI scroll modifiers
+            // reach it.
             .defaultScrollAnchor(isScrolledToBottom ? .bottom : nil)
             .scrollContentBackground(.hidden)
-            .onScrollPhaseChange { _, newPhase in
+            .onScrollPhaseChange { oldPhase, newPhase in
                 if transcriptScrollPhase != newPhase { transcriptScrollPhase = newPhase }
                 // A genuine new drag takes control from an in-flight programmatic jump.
                 if newPhase == .interacting, jumpingToTranscriptBottom {
@@ -1996,7 +2108,12 @@ struct SessionDetailView: View {
                 // Geometry can enter `.away` because content grew while no gesture was active;
                 // its Equatable region then stays unchanged as a later drag begins. Apply the
                 // held region on the phase edge too, so that drag can still disengage following.
+                // The phase being *left* counts as well: a drag or its momentum can end on the
+                // very sample in which streamed growth changed the content height — the
+                // geometry handler discounts that sample as layout motion — so the gesture's
+                // final position is applied here, at its `.idle` edge, instead of being lost.
                 let phaseIsUserScrolling = newPhase == .interacting || newPhase == .decelerating
+                    || oldPhase == .interacting || oldPhase == .decelerating
                 let next = TranscriptScrollFollowPolicy.following(
                     current: isScrolledToBottom,
                     region: transcriptBottomRegion,
@@ -2005,15 +2122,11 @@ struct SessionDetailView: View {
                     isJumpingToBottom: jumpingToTranscriptBottom)
                 if next != isScrolledToBottom { isScrolledToBottom = next }
             }
-            // Track the live scroll position straight from the scroll view's geometry:
-            // how much content still sits below the viewport bottom. Re-engagement uses the
-            // tight threshold; disengagement requires BOTH the wider hysteresis threshold and
-            // a user-driven phase. A programmatic change (streamed text growing the last row,
-            // anchor correction, approval-bar resize) may therefore re-engage following but can
-            // never disengage it, structurally breaking the geometry→state→layout cycle that
-            // caused scroll lag and jitter during rapid Codex deltas. Reduce the continuously
-            // changing distance to the three policy regions in the transform: SwiftUI therefore
-            // invokes the main-actor action only at a threshold crossing, not once per pixel.
+            // Track the live scroll position straight from the scroll view's geometry
+            // (eager path only): how much content still sits below the viewport bottom.
+            // Reduce the continuously changing distance to the three policy regions in the
+            // transform: SwiftUI invokes the main-actor action only at a threshold crossing,
+            // not once per pixel.
             .onScrollGeometryChange(for: TranscriptScrollFollowPolicy.Region.self) { geo in
                 TranscriptScrollFollowPolicy.region(distanceToBottom:
                     geo.contentSize.height - geo.containerSize.height - geo.contentOffset.y)
@@ -2056,7 +2169,7 @@ struct SessionDetailView: View {
                 // can race this debounce onto the task queue; do not perform a stale delayed
                 // scroll after the tail is already visible.
                 guard !Task.isCancelled, !transcriptRevealed else { return }
-                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                scrollToEnd(proxy, animated: false)
                 // The user can take control as soon as the text becomes visible. Leaving the
                 // settling guard raised for the rest of its fallback timer made an immediate
                 // trackpad gesture look ignored even though the document had already landed.
@@ -2111,7 +2224,8 @@ struct SessionDetailView: View {
             // viewport from the bottom; without this the last messages stay scrolled up
             // behind the pane. Re-follow the bottom so the content that prompted the gate
             // is visible above it — but only when the user is already parked there, so
-            // scrolling up to read history isn't yanked back down.
+            // scrolling up to read history isn't yanked back down. The motion clock extends
+            // that courtesy to scrolls the phases never report (wheel, scrollbar).
             .onChange(of: store.openApprovals.first?.id) { _, id in
                 if id != nil, isScrolledToBottom, !isUserScrollingTranscript {
                     scrollToEnd(proxy, animated: false)
@@ -2125,6 +2239,12 @@ struct SessionDetailView: View {
                 jumpingToTranscriptBottom = true
                 scrollToEnd(proxy)
             }
+            // Dissolve the scrolling content into the pane where it passes under the floating
+            // composer. Masking the scroll surface itself — not the whole transcript layer —
+            // keeps the chevron below (and the summary card above) out of the gradient, and a
+            // mask is the only treatment that works on both pane backgrounds: a solid-color
+            // scrim would be a visible slab over the Ultra Glass window material.
+            .mask(alignment: .bottom) { transcriptBottomFade }
             // Floating chevron above the chat bar, shown only while scrolled up; tap
             // to jump back to the latest output. The fade in/out is animated on
             // `isScrolledToBottom`, but the animation is scoped to *this overlay* only.
@@ -2141,11 +2261,14 @@ struct SessionDetailView: View {
                 ZStack {
                     if !isScrolledToBottom {
                         JumpToBottomButton {
-                            isScrolledToBottom = true
-                            jumpingToTranscriptBottom = true
-                            scrollToEnd(proxy)
+                            // One jump channel for both transcript paths: the request
+                            // counter's onChange drives the eager ScrollView's proxy jump,
+                            // and the AppKit table observes the counter directly.
+                            scrollToBottomRequest += 1
                         }
-                            .padding(.bottom, 12)
+                            // Ride above the floating cluster rather than the pane's bottom edge,
+                            // which the composer now occupies.
+                            .padding(.bottom, floatingComposerHeight + 12)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -2199,71 +2322,90 @@ struct SessionDetailView: View {
         let renderedSessionID = projection.revision.session
         let hydrationToken = transcriptSegmentHydrationToken(for: projection)
         let tailSegmentID = projection.segments.last?.id
-        return List {
-            if reserveCardSpace {
-                virtualizedTranscriptRow(top: 14) {
+        // Once the continuous warm pass has parsed the whole history, every row can mount its
+        // real content synchronously: the row then realizes at its final height and there is no
+        // later placeholder→content swap to shift the document under an in-flight scroll.
+        // Coverage is monotonic (`covers`, not equality): a streaming turn appends segments and
+        // re-splits boundaries constantly, and requiring an exact token match made this flag
+        // flicker off on every one of those revisions. Each flicker demoted rows whose segment
+        // identity had shifted back to placeholders at cold estimated heights, then swapped
+        // them to content again when the pass caught up milliseconds later — the transcript
+        // visibly breathing/jumping under a reader parked in history while the agent worked.
+        _ = tailSegmentID
+        var rows: [TranscriptTableRow] = []
+        if reserveCardSpace {
+            rows.append(TranscriptTableRow(
+                id: "preamble", reservedHeight: 120
+            ) { [self] in
+                tableRowContent(top: 14, projection: projection) {
                     transcriptPreamble(reserveCardSpace: true)
                 }
-            }
-
-            ForEach(projection.segments) { segment in
-                let isFirst = segment.id == projection.segments.first?.id
-                let identity = transcriptSegmentIdentity(segment, in: projection.items)
-                let reservedHeight = transcriptSegmentReservedHeight(
-                    segment, identity: identity,
-                    estimate: projection.segmentEstimates[segment.id],
-                    context: lengthContext)
-                virtualizedTranscriptRow(
-                    top: isFirst && !reserveCardSpace ? 14 : 3
-                ) {
-                    TranscriptRenderSegmentSlot(
-                        seed: segment.id,
-                        identity: identity,
-                        length: segment.length,
-                        fontSize: transcriptFontSize,
-                        reservedHeight: reservedHeight,
-                        initiallyReady: segment.id == tailSegmentID,
-                        onMeasured: { height in
-                            recordTranscriptSegmentHeight(
-                                height, identity: identity, context: lengthContext,
-                                sessionID: renderedSessionID)
-                        },
-                        onPriorityMount: {
-                            await prepareVisibleTranscriptSegment(
-                                segment, items: projection.items,
-                                cardPresentations: projection.cardPresentations)
-                        }) {
-                            transcriptRows(
-                                projection.items[segment.range],
-                                cardPresentations: projection.cardPresentations)
-                        }
+            })
+        }
+        for segment in projection.segments {
+            let isFirst = segment.id == projection.segments.first?.id
+            let identity = transcriptSegmentIdentity(segment, in: projection.items)
+            let reservedHeight = transcriptSegmentReservedHeight(
+                segment, identity: identity,
+                estimate: projection.segmentEstimates[segment.id],
+                context: lengthContext)
+            let top: CGFloat = isFirst && !reserveCardSpace ? 14 : 3
+            rows.append(TranscriptTableRow(
+                id: "seg-\(identity.lowerBound)-\(identity.rowCount)-"
+                    + "\(identity.firstItemID)-\(identity.lastItemID)",
+                reservedHeight: reservedHeight + top + 3,
+                onMeasured: { [self] height in
+                    // Store the content's own height (minus the row chrome), matching what
+                    // reservation lookups expect on the next open.
+                    recordTranscriptSegmentHeight(
+                        max(1, height - top - 3), identity: identity,
+                        context: lengthContext, sessionID: renderedSessionID)
                 }
-            }
-
-            if hasTranscriptTrailingRows {
-                virtualizedTranscriptRow(
-                    top: projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
-                ) {
+            ) { [self] in
+                tableRowContent(top: top, projection: projection) {
+                    transcriptRows(
+                        projection.items[segment.range],
+                        cardPresentations: projection.cardPresentations)
+                }
+            })
+        }
+        if hasTranscriptTrailingRows {
+            let top: CGFloat = projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
+            rows.append(TranscriptTableRow(
+                id: "trailing", reservedHeight: 44
+            ) { [self] in
+                tableRowContent(top: top, projection: projection) {
                     VStack(alignment: .leading, spacing: 6) {
                         transcriptTrailingRows
                     }
                 }
-            }
-
-            let anchorNeedsTopInset = !reserveCardSpace
-                && projection.segments.isEmpty
-                && !hasTranscriptTrailingRows
-            virtualizedTranscriptRow(top: anchorNeedsTopInset ? 14 : 3, bottom: 0) {
-                Color.clear.frame(height: transcriptBottomPadding)
-            }
-            .id(Self.bottomAnchorID)
+            })
         }
-        .listStyle(.plain)
-        .contentMargins(.all, 0, for: .scrollContent)
-        .font(.system(size: transcriptFontSize))
-        .environment(\.lockLinesByToolCall, projection.lockLines)
-        .environment(\.transcriptCardPresentations, projection.cardPresentations)
-        .animation(transcriptSettling ? nil : .easeOut(duration: 0.2), value: containerWidth)
+        let anchorNeedsTopInset = !reserveCardSpace
+            && projection.segments.isEmpty
+            && !hasTranscriptTrailingRows
+        let tailTop: CGFloat = anchorNeedsTopInset ? 14 : 3
+        rows.append(TranscriptTableRow(
+            id: "tail-inset", reservedHeight: transcriptTailInset + tailTop
+        ) { [self] in
+            tableRowContent(top: tailTop, bottom: 0, projection: projection) {
+                Color.clear.frame(height: transcriptTailInset)
+            }
+        })
+
+        return TranscriptTableView(
+            rows: rows,
+            contentRevision: AnyHashable(TranscriptTableRevisionToken(
+                session: renderedSessionID,
+                transcriptVersion: projection.revision.transcriptVersion,
+                fontSize: transcriptFontSize,
+                width: Int(containerWidth.rounded()),
+                showDebugLines: showDebugLines,
+                showLockEvents: showLockEvents,
+                busy: isBusy,
+                colorSchemeIsDark: colorScheme == .dark)),
+            scrollToBottomRequest: scrollToBottomRequest,
+            isScrolledToBottom: $isScrolledToBottom)
         .task(id: hydrationToken, priority: .utility)
         {
             await hydrateTranscriptSegments(
@@ -2284,7 +2426,11 @@ struct SessionDetailView: View {
         token: TranscriptSegmentHydrationToken
     ) async {
         guard let sessionID = store.openSessionID, !segments.isEmpty else { return }
-        if transcriptMarkdownReadyHydrationToken != token {
+        // Drop completed warmth only when it no longer covers this history (session switch,
+        // revert, paged-in older events). A mere segment-count change must not reset it: the
+        // already-parsed Markdown is still warm, and clearing the token here would flicker
+        // every row's synchronous-mount fast path off for the duration of each catch-up pass.
+        if transcriptMarkdownReadyHydrationToken?.covers(token) != true {
             transcriptMarkdownReadyHydrationToken = nil
         }
         let collection = Task.detached(priority: .utility) {
@@ -2328,6 +2474,45 @@ struct SessionDetailView: View {
         return !Task.isCancelled
             && !preparation.isCancelled
             && store.openSessionID == sessionID
+    }
+
+    /// Composite refresh token for the AppKit transcript table. Visible row content can only
+    /// change when one of these inputs changes, so equal tokens let the table skip all cell
+    /// refresh work on unrelated body re-evaluations.
+    private struct TranscriptTableRevisionToken: Hashable {
+        let session: SessionID?
+        let transcriptVersion: Int
+        let fontSize: CGFloat
+        let width: Int
+        let showDebugLines: Bool
+        let showLockEvents: Bool
+        let busy: Bool
+        let colorSchemeIsDark: Bool
+    }
+
+    /// One AppKit table row's SwiftUI content, carrying the reading-column layout and the
+    /// environment the rows relied on the `List` container to provide. An `NSHostingView`
+    /// does not inherit this view's environment, so everything the transcript rows read —
+    /// palette, panel layout, lock lines, card presentations, the base font — is injected
+    /// explicitly here.
+    private func tableRowContent<Content: View>(
+        top: CGFloat,
+        bottom: CGFloat = 3,
+        projection: TranscriptViewProjection,
+        @ViewBuilder content: () -> Content
+    ) -> AnyView {
+        AnyView(
+            content()
+                .frame(maxWidth: contentMaxWidth, alignment: .leading)
+                .padding(.horizontal, transcriptInset)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, top)
+                .padding(.bottom, bottom)
+                .font(.system(size: transcriptFontSize))
+                .environment(\.appPalette, palette)
+                .environment(panels)
+                .environment(\.lockLinesByToolCall, projection.lockLines)
+                .environment(\.transcriptCardPresentations, projection.cardPresentations))
     }
 
     private func transcriptLengthContext(containerWidth: CGFloat) -> TranscriptRenderLengthContext {
@@ -2475,7 +2660,7 @@ struct SessionDetailView: View {
     /// target is unambiguously below messages, notes/log lines, status rows, and bottom padding.
     private var transcriptBottomAnchor: some View {
         Color.clear
-            .frame(height: transcriptBottomPadding)
+            .frame(height: transcriptTailInset)
             .id(Self.bottomAnchorID)
     }
 
@@ -2642,8 +2827,76 @@ struct SessionDetailView: View {
     /// Whether there is content and a usable routed destination.
     private var canSend: Bool { hasSendableContent && routedRouteAvailable }
 
+    /// A little ink in the composer's glass — see `ComposerGlass`, shared with the floating
+    /// new-chat composer so the two cards read as the same surface.
+    private var composerGlassTint: Color { ComposerGlass.tint(colorScheme) }
+
+    /// Compensation for the glass's *inactive* appearance. When the window isn't key the system
+    /// stops sampling and refracting and substitutes a flat, light material — brighter than the
+    /// pane it sits on in dark mode, so a background window's composer glares as an opaque gray
+    /// bar. The material itself isn't ours to restyle, but a scrim slipped between it and the
+    /// card's contents is: `.background` sits above the glass and below the controls, so this
+    /// darkens the slab without washing out the text on it. Clear while the window is key —
+    /// the real glass needs no help — and clear in light mode, where the fallback is already
+    /// close to the surrounding pane.
+    private var inactiveGlassScrim: Color {
+        guard controlActiveState != .key, colorScheme == .dark else { return .clear }
+        return .black.opacity(0.42)
+    }
+
+    /// The pane's floating bottom furniture: a pending approval card (when there is one) above the
+    /// composer, both hovering over the transcript on glass. Measured as one block — the height the
+    /// transcript reserves beneath its last message and anchors its fade to — so the two stay in
+    /// step however the cluster grows.
+    private var floatingBottomCluster: some View {
+        VStack(spacing: 8) {
+            if let approval = store.openApprovals.first {
+                Group {
+                    if approval.toolName == AskUserQuestion.toolName,
+                        let questions = AskUserQuestion.questions(from: approval.input)
+                    {
+                        AskUserQuestionBar(request: approval, questions: questions)
+                    } else {
+                        ApprovalBar(request: approval)
+                    }
+                }
+                // Both bars are lightly tinted cards — legible over the pane, but not over live
+                // prose — so floating them puts them on the same glass as the composer below,
+                // with their own tint and border riding on top of it.
+                .padding(8)
+                .glassEffect(.regular, in: .rect(cornerRadius: 16))
+                .contentShape(.rect(cornerRadius: 16))
+                .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+            }
+            composer
+        }
+        .padding(.bottom, 12)
+        // The one measurement both the transcript's tail spacer and its fade are placed from.
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { floatingComposerHeight = $0 }
+    }
+
+    /// The transcript's bottom dissolve. Fully drawn until just above the floating cluster, then a
+    /// gradient that takes the prose to nothing a short way inside the glass, and nothing at all
+    /// below that — so a line scrolling under the composer fades away instead of being sliced by
+    /// the card's edge or showing through it half-legibly. Anchored to the measured cluster height,
+    /// so it rides up and down with the card.
+    private var transcriptBottomFade: some View {
+        VStack(spacing: 0) {
+            Color.black
+            LinearGradient(
+                colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom)
+                .frame(height: transcriptFadeDepth)
+            Color.clear
+                .frame(height: max(0, floatingComposerHeight - transcriptFadeOverlap))
+        }
+    }
+
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // Tighter than the 8pt used between controls *within* a row: the things stacked here are
+        // small pills, a rail and its caption, and a full 8pt gap around each left the card's
+        // lower half reading much taller than the field it belongs to.
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 // A per-session branch name only makes sense on the classic worktree path. nvrsion
                 // sessions share one workspace, so instead of leaking that internal name we show a
@@ -2702,10 +2955,15 @@ struct SessionDetailView: View {
                     isEnabled: session != nil && !isArchived && remoteTyping == nil,
                     height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
-                    onDropTargetedChanged: { composerDropTargeted = $0 })
+                    onDropTargetedChanged: { composerDropTargeted = $0 },
+                    // ⌘⌥-arrow moves the Intelligence rail from inside the field. Only offered
+                    // while the rail is actually on screen; otherwise the model/effort menus
+                    // are the control and the chord is left alone.
+                    onIntelligenceStep: intelligenceRoutingActive
+                        ? { stepSessionIntelligence($0) } : nil)
                     .frame(height: composerHeight)
                     .padding(8)
-                    .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
                     // Light up the field's border while a file/image drag hovers it.
                     .overlay {
                         if composerDropTargeted {
@@ -2766,7 +3024,7 @@ struct SessionDetailView: View {
                 ZStack(alignment: .trailing) {
                     composerIntelligenceControlsFootprint
                     if intelligenceRoutingActive {
-                        VStack(alignment: .leading, spacing: 1) {
+                        VStack(alignment: .leading, spacing: Self.intelligenceCaptionSpacing) {
                             IntelligenceSlider(
                                 level: sessionIntelligenceLevelBinding,
                                 orchestraTier: sessionOrchestraTierBinding,
@@ -2786,6 +3044,8 @@ struct SessionDetailView: View {
                                 onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
                             sessionRouteSelectionPreview
                         }
+                        .padding(.top, -Self.intelligenceStackLift)
+                        .padding(.bottom, Self.intelligenceCaptionBottomInset)
                     } else {
                         HStack(spacing: 8) {
                             modelMenu
@@ -2818,8 +3078,29 @@ struct SessionDetailView: View {
             // archived chat — only Unarchive stays live.
             .disabled(isArchived)
         }
-        .padding(.top, 22)
-        .padding(.bottom, 12)
+        // Card padding — the chrome inside the glass, in place of the bare top/bottom insets the
+        // divider-ruled strip used to carry. The bottom is trimmed below the top: the controls
+        // row ends in a caption line ("GPT-5.6 Sol · Extra") whose descender space already reads
+        // as padding, so matching the top's inset there left the card bottom-heavy.
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+        // Backed by the system Liquid Glass material, exactly like the floating new-chat
+        // composer: the input area is a card hovering over the conversation, sampling and
+        // refracting the transcript that scrolls behind it — no opaque backing, no divider.
+        // Tinted a little darker than the bare material (see `composerGlassTint`), with a scrim
+        // between the material and these contents for the window's unfocused state, where the
+        // system swaps the glass for a flat bright slab (see `inactiveGlassScrim`).
+        .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
+        .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
+        .animation(.easeInOut(duration: 0.15), value: controlActiveState)
+        // The glass renders but doesn't hit-test, so give the card a solid hit shape. It now
+        // floats over live transcript, so this is load-bearing: without it a click in the gap
+        // between two controls would land on the message underneath.
+        .contentShape(.rect(cornerRadius: 16))
+        // A soft drop shadow lifts the card off the prose behind it, matching the floating
+        // panel's treatment at a calmer weight — this one is always on screen.
+        .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
         // Match the transcript's centered column so the input area and its
         // accessories never extend wider than the chat text above them.
         .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
@@ -2880,9 +3161,11 @@ struct SessionDetailView: View {
     private var composerActionColumnFootprint: some View {
         VStack(spacing: 6) {
             Image(systemName: "stop.circle.fill").font(.title2)
+            // Mirrors PromptStashDropButton's glyph metrics exactly (13pt / 15pt tall) so this
+            // invariant footprint keeps the real column's height.
             Image(systemName: "arrow.down")
-                .font(.system(size: 12, weight: .semibold))
-                .frame(height: 14)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(height: 15)
         }
         .frame(width: sendButtonWidth)
         .hidden()
@@ -2893,12 +3176,14 @@ struct SessionDetailView: View {
     /// Dynamic-Type-aware maximum footprint of the lower control row. Reusing the real route
     /// preview keeps this exactly in step with its scaled caption height without a magic constant.
     private var composerIntelligenceControlsFootprint: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: Self.intelligenceCaptionSpacing) {
             Color.clear.frame(
                 width: IntelligenceSlider.preferredWidth,
                 height: IntelligenceSlider.preferredHeight)
             IntelligenceRoutePreview(model: nil, effort: nil, isPending: false)
         }
+        .padding(.top, -Self.intelligenceStackLift)
+        .padding(.bottom, Self.intelligenceCaptionBottomInset)
         .hidden()
         .accessibilityHidden(true)
         .allowsHitTesting(false)
@@ -2932,7 +3217,7 @@ struct SessionDetailView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 12))
         .help("Someone is composing a message for this chat on another device. The composer unlocks when they send or stop.")
     }
 
@@ -2975,7 +3260,7 @@ struct SessionDetailView: View {
         .font(.callout)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 12))
         .help("This message will send automatically when the agent finishes its current turn.")
     }
 
@@ -3485,13 +3770,22 @@ private struct TranscriptChunkPlaceholder: View {
 
 /// A stable native-list slot whose readiness belongs to the recycled row, not the transcript root.
 /// The placeholder and real content are mutually exclusive branches and swap without animation.
+///
+/// `mountsReady` is the caller's synchronous verdict (tail segment, completed warm pass, or a
+/// segment that already mounted once, remembered in the unobserved `ProjectionCache`). A ready
+/// mount realizes the row at its final height in one pass; the async placeholder→content swap —
+/// each one a height correction that shifts the document under an in-flight scroll — remains only
+/// for genuinely cold segments. Local `@State` still carries readiness earned by this row's own
+/// prewarm across re-renders, because `mountsReady` was captured before that prewarm finished.
 private struct TranscriptRenderSegmentSlot<Content: View>: View {
     let seed: Int
     let identity: TranscriptRenderSegmentIdentity
     let length: Int
     let fontSize: CGFloat
     let reservedHeight: CGFloat
+    let mountsReady: Bool
     let onMeasured: (CGFloat) -> Void
+    let onReady: () -> Void
     let onPriorityMount: () async -> Bool
     let content: Content
 
@@ -3503,8 +3797,9 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
         length: Int,
         fontSize: CGFloat,
         reservedHeight: CGFloat,
-        initiallyReady: Bool,
+        mountsReady: Bool,
         onMeasured: @escaping (CGFloat) -> Void,
+        onReady: @escaping () -> Void,
         onPriorityMount: @escaping () async -> Bool,
         @ViewBuilder content: () -> Content
     ) {
@@ -3513,15 +3808,19 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
         self.length = length
         self.fontSize = fontSize
         self.reservedHeight = reservedHeight
+        self.mountsReady = mountsReady
         self.onMeasured = onMeasured
+        self.onReady = onReady
         self.onPriorityMount = onPriorityMount
         self.content = content()
-        _readyIdentity = State(initialValue: initiallyReady ? identity : nil)
+        _readyIdentity = State(initialValue: mountsReady ? identity : nil)
     }
+
+    private var isReady: Bool { mountsReady || readyIdentity == identity }
 
     var body: some View {
         Group {
-            if readyIdentity == identity {
+            if isReady {
                 content
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                         onMeasured(height)
@@ -3532,11 +3831,15 @@ private struct TranscriptRenderSegmentSlot<Content: View>: View {
             }
         }
         .task(id: identity) {
-            guard readyIdentity != identity else { return }
+            if isReady {
+                onReady()
+                return
+            }
             guard await onPriorityMount(), !Task.isCancelled else { return }
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) { readyIdentity = identity }
+            onReady()
         }
     }
 }

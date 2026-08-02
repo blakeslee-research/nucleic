@@ -306,12 +306,13 @@ public enum HeuristicTitle {
         return hard.trimmingCharacters(in: .whitespaces)
     }
 
-    /// Clean up a small model's raw title output. It frequently continues an inline few-shot,
-    /// so we keep only the first line and strip the "Title:"/"Request:" scaffolding, surrounding
-    /// quotes, and ragged whitespace it echoes back — while preserving interior apostrophes
-    /// ("Don't", "User's") and truncating on a word boundary. Returns nil if nothing usable
-    /// remains. Shared by the AFM provider and the delegated (mesh/agent) providers, whose
-    /// executors run the same title templates.
+    /// Clean up a small model's raw title output: keep only the first line, strip the
+    /// "Title:"/"Request:" scaffolding it echoes back (a mixed-version mesh peer may still be
+    /// prompted with a few-shot it continues), strip surrounding quotes and ragged whitespace,
+    /// space out a slug, and restore Title Case when the model shouted or whispered — while
+    /// preserving interior apostrophes ("Don't", "User's") and truncating on a word boundary.
+    /// Returns nil if nothing usable remains. Shared by the AFM provider and the delegated
+    /// (mesh/agent) providers, whose executors run the same title templates.
     public static func sanitizeModelTitle(_ raw: String) -> String? {
         // First non-empty line only — the model's title sits on one line; anything after
         // a newline is the few-shot pattern continuing.
@@ -331,8 +332,35 @@ public enum HeuristicTitle {
         name = name.trimmingCharacters(in: CharacterSet(charactersIn: " '"))
         // Collapse any internal whitespace runs the stripping left behind.
         name = name.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
+        name = unslug(name)
+        name = normalizeCase(name)
         name = clip(name)
         return name.isEmpty ? nil : name
+    }
+
+    /// Words a small model ran together into a slug — "EXPORT_RATE_LIMITER",
+    /// "SIDEBAR-Flicker-Project-Group" — spaced back out. Only fires when the title has no
+    /// spaces at all, so a legitimately hyphenated one ("Fix Non-Blocking Read") is untouched.
+    private static func unslug(_ name: String) -> String {
+        guard !name.contains(" "), name.contains(where: { $0 == "_" || $0 == "-" }) else { return name }
+        return name.split(whereSeparator: { $0 == "_" || $0 == "-" }).joined(separator: " ")
+    }
+
+    /// Title Case restored when the model shouted or whispered. The on-device model grounds a
+    /// title's WORDS in the request reliably but honours "Title Case" only about half the time,
+    /// answering "EXPORT ENDPOINT RATE LIMITER" or "sidebar flicker project group" — a real
+    /// title either way, just mis-cased, so recasing it beats discarding it for the heuristic.
+    /// Applied ONLY when the title is uniformly upper or lower case, which leaves anything
+    /// carrying real casing exactly as written: an acronym ("Fix API Timeout"), a symbol
+    /// ("SyncHostTests Failure"), a version ("v2.3 Release Notes").
+    private static func normalizeCase(_ name: String) -> String {
+        let letters = name.filter(\.isLetter)
+        guard !letters.isEmpty else { return name }
+        let uniform = !letters.contains(where: \.isLowercase) || !letters.contains(where: \.isUppercase)
+        guard uniform else { return name }
+        return name.split(separator: " ")
+            .map { $0.prefix(1).uppercased() + $0.dropFirst().lowercased() }
+            .joined(separator: " ")
     }
 
     /// The first non-empty line of a model reply, stripped of leading list/bullet markers —
@@ -362,6 +390,9 @@ public enum HeuristicTitle {
             "not applicable", "cannot", "can't", "i'm sorry", "sorry", "as an ai",
             "i can", "unable", "n/a", "gpt", "language model", "apple",
             "title:", "request:",
+            // Tool-calling scaffolding the seed narrates instead of answering — a last net
+            // under `ModelOutput`, since a name is the one place it lands verbatim in the UI.
+            "tool call", "tool_call", "tool results", "function call", "function_call",
         ]
         return !badMarkers.contains { lowered.contains($0) }
     }

@@ -196,6 +196,13 @@ struct NucleicApp: App {
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.
             store.setSyncModelCatalog(ModelCatalog.wireCatalog(codexPro: store.isCodexPro))
+            // The File ▸ New chords (⌘N/⌘⇧N/⌘⌥N/⌘T) are dispatched by this AppKit-level
+            // monitor, not by the menu-bar key equivalents: SwiftUI's key-equivalent bridge
+            // occasionally swallowed ⌘N while a composer text view held first responder,
+            // leaving the shortcut dead until the next hierarchy change re-armed it (see
+            // NewItemShortcutMonitor). The commands below keep their shortcuts for the menu's
+            // display and as a fallback; a matched keystroke is consumed here first.
+            NewItemShortcutMonitor.install(store: store)
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")
@@ -340,6 +347,10 @@ struct NucleicApp: App {
         .commands {
             // "Check for Updates…" lives in Settings ▸ General now (see GeneralSettingsTab), not
             // the app menu — background updates surface as an unobtrusive sidebar banner instead.
+            // The keystrokes for this group are actually handled by NewItemShortcutMonitor
+            // (installed in `init`), which consumes them before AppKit's key-equivalent
+            // routing — the shortcuts here render the menu's key-equivalent column and cover
+            // the click path. Keep the two in lockstep when adding or changing a chord.
             CommandGroup(replacing: .newItem) {
                 // Cmd-N floats the quick-launch composer and, on start, leaves you on your
                 // current view — the new chat runs in the background.

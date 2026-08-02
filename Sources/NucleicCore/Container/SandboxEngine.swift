@@ -90,6 +90,11 @@ public protocol SandboxEngine: Sendable {
     /// Delete the cached default sandbox image/rootfs so the next start rebuilds it fresh.
     func removeDefaultRootfs() async
 
+    /// Fetch the default sandbox image if it isn't cached yet — the on-launch first-install
+    /// download, so a new install's first Control session doesn't wait out the pull. A no-op
+    /// once the image is on disk.
+    func prefetchDefaultImage() async
+
     /// Whether the registry serves a newer sandbox base image than the cached one.
     func checkDefaultImageUpdate() async -> ImageUpdateStatus
 

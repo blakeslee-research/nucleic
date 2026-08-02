@@ -66,11 +66,10 @@ public enum GitHubCredentialSettings {
     /// in `UserDefaults` for the UI to display/export; the matching private key is in the Keychain
     /// (`GitHubCredentialStore.managedPrivateKey`). Empty/absent → no managed key has been generated.
     public static let managedPublicKeyKey = "nucleic.github.managedPublicKey"
-    /// Whether the Managed Git credential is also provisioned into sandboxes. The credential is
-    /// always used for Nucleic's own host-side git (cloning, pushing, PRs); this governs whether it's
-    /// *also* injected into a sandboxed session's `git`/`gh`. Nucleic Control sessions always get it
-    /// (their shared container has no other way to reach GitHub), so this only affects per-session
-    /// sandboxes. Absent → `true`, preserving the prior always-provision behavior.
+    /// Legacy key for "provision the Managed Git credential into sandboxes too". No longer a user
+    /// choice — see ``availableInSandbox``, which is now unconditionally `true`. Kept so a device
+    /// carrying the old preference (possibly set to `false`) still round-trips through
+    /// ``GitCredentialBundle`` without a decode break; nothing reads it back for behavior.
     public static let availableInSandboxKey = "nucleic.github.availableInSandbox"
     /// Extra OpenSSH config applied to Managed Git's SSH connections to GitHub (host and sandbox
     /// alike). Managed Git ignores the user's real `~/.ssh/config` to stay off their keys and agent,
@@ -100,11 +99,12 @@ public enum GitHubCredentialSettings {
     public static var ghForceSSH: Bool { UserDefaults.standard.bool(forKey: ghForceSSHKey) }
     public static var gitForceSSH: Bool { UserDefaults.standard.bool(forKey: gitForceSSHKey) }
 
-    /// Whether to provision the Managed Git credential into a (per-session) sandbox. Defaults to
-    /// `true` when unset — a fresh install behaves as before, injecting the credential into sandboxes.
-    public static var availableInSandbox: Bool {
-        UserDefaults.standard.object(forKey: availableInSandboxKey) as? Bool ?? true
-    }
+    /// Whether to provision the Managed Git credential into a (per-session) sandbox. Always `true`:
+    /// a session that can't reach GitHub can't do the work, and the credential is Nucleic's own
+    /// Managed Git identity rather than the user's personal keys, so there was nothing the toggle
+    /// meaningfully protected. Deliberately ignores ``availableInSandboxKey`` so a device that had it
+    /// turned off is brought back on rather than stranded with no UI to fix it.
+    public static var availableInSandbox: Bool { true }
 
     /// The user's extra OpenSSH config for Managed Git, or `nil` when none is set.
     public static var sshConfig: String? {

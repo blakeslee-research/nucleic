@@ -55,7 +55,8 @@ extension MacVMEngine {
         // The `csrutil` conversation inside Terminal (`scanRecoveryTerminal`'s phrases).
         "csrutil", "disable", "enable", "enter", "turning", "allow", "booting", "system",
         "integrity", "protection", "successfully", "failed", "failure", "authenticate",
-        "credential", "incorrect", "sorry",
+        "credential", "incorrect", "sorry", "kernel", "extensions", "unsigned", "operating",
+        "systems", "security", "modifying", "requires", "restrict",
     ]
 
     /// One OCR poll of the recovery Terminal, reduced to occurrence counts of the phrases a `csrutil`
@@ -94,10 +95,24 @@ extension MacVMEngine {
     }
 
     /// Reduce one OCR'd recovery-Terminal frame to the `csrutil` phrase counts above.
+    ///
+    /// The confirmation is detected by its SENTENCE ("Allow booting unsigned operating systems and
+    /// any kernel extensions…? [y/n]:"), through several of its plain-word phrases, and only lastly
+    /// by "y n" itself: Vision reliably reads ordinary words off the 2× terminal but routinely
+    /// mangles the `[y/n]:` punctuation cluster (brackets and slash merge into letters, e.g.
+    /// "Ly/nl:"), so a detector keyed on the bracket text alone sat through a live confirmation
+    /// without answering it. Several phrases from the same sentence also mean one OCR slip on one
+    /// word cannot hide the prompt.
     static func scanRecoveryTerminal(_ screenText: String) -> RecoveryTerminalScan {
         var scan = RecoveryTerminalScan()
         scan.passwordPrompts = ocrOccurrences(of: "enter password", in: screenText)
-        scan.confirmPrompts = ocrOccurrences(of: "y n", in: screenText)
+        for phrase in [
+            "allow booting", "unsigned operating systems", "kernel extensions",
+            "modifying system security", "restrict booting", "turning off", "turning on",
+            "y n",
+        ] {
+            scan.confirmPrompts += ocrOccurrences(of: phrase, in: screenText)
+        }
         for phrase in ["failed", "failure", "try again", "incorrect", "not authorized", "sorry"] {
             scan.failures += ocrOccurrences(of: phrase, in: screenText)
         }
@@ -424,6 +439,21 @@ extension MacVMEngine {
         // Recovery presents its first screen a beat after boot; let it settle before the first OCR.
         await pause(12)
 
+        // Record what resolution recognition is ACTUALLY fed, once per pass. The whole recovery leg
+        // rides on the capture carrying the guest's native 3840×2400 (sharp 2× glyphs); if this reads
+        // 1920×1200 — the recognition path silently falling back to the normalized lossy screenshot —
+        // or some window-derived size, low-resolution/blurred OCR input is confirmed as the culprit
+        // rather than guessed at.
+        if let probe = await surface.captureForRecognition(name: Self.baseRecoverySurfaceName),
+           let size = Self.imageSize(ofCapture: probe)
+        {
+            hostLog(
+                "recovery(\(label)) recognition capture is "
+                    + "\(Int(size.width))×\(Int(size.height)) px")
+        } else {
+            hostLog("recovery(\(label)) recognition capture unavailable on first probe")
+        }
+
         while Date() < deadline {
             let recognized = await lines()
             let joined = recognized.map(\.text).joined(separator: " ")
@@ -534,11 +564,19 @@ extension MacVMEngine {
 
     /// Save one non-empty framebuffer grab of the recovery boot into `dir`. A real actor method (not a
     /// nested closure) so the actor owns its `FileManager` use across the capture suspension.
+    ///
+    /// Saves the RECOGNITION capture at its full resolution (re-encoded as a bounded-quality JPEG so
+    /// a pass's frames stay affordable), not the normalized 1920×1200 screenshot: the frames exist to
+    /// diagnose a stuck OCR run, so they must show the evidence Vision worked from — whether the text
+    /// arrived as sharp 2× glyphs or as an upsampled blur is exactly the question a saved frame has
+    /// to answer.
     private func saveRecoveryFrame(
         surface: any MacVMSurfaceHost, into dir: URL, index: Int
     ) async -> Bool {
-        guard let jpeg = await surface.capture(name: Self.baseRecoverySurfaceName), !jpeg.isEmpty
+        guard let capture = await surface.captureForRecognition(name: Self.baseRecoverySurfaceName),
+              !capture.isEmpty
         else { return false }
+        let jpeg = Self.evidenceJPEG(from: capture, maxPixelSize: 3840, quality: 0.8) ?? capture
         let url = dir.appendingPathComponent(String(format: "recovery-%03d.jpg", index))
         guard (try? jpeg.write(to: url)) != nil else { return false }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
@@ -570,6 +608,15 @@ extension MacVMEngine {
         // Focus the Terminal window (center) — recoveryOS opens it foreground, but a click makes sure.
         await surface.send(name: name, .click(x: 960, y: 600, button: .left, count: 1))
         await pause(0.6)
+        // Enlarge Terminal's text (⌘+ a few times) before anything is typed. Glyph size is the
+        // dominant OCR factor: the default ~12pt Menlo is marginal for Vision even at the panel's 2×,
+        // and any softness in the capture path finishes it off — while the same text a few points
+        // larger reads reliably. Kept modest so the ~100-column csrutil confirmation line doesn't
+        // wrap much (a wrap can split a word the prompt scanner counts).
+        for _ in 1...3 {
+            await surface.send(name: name, .key(chord: "cmd+="))
+            await pause(0.3)
+        }
 
         // Run csrutil up to twice: a wrong/dropped `getpass` answer prints "failed to set credential" /
         // "Sorry, try again" and returns to the shell, where re-running the command is safe.
@@ -587,10 +634,22 @@ extension MacVMEngine {
 
             var answeredConfirm = false
             var answeredPassword = false
+            var lastLoggedScan: RecoveryTerminalScan?
             let deadline = Date().addingTimeInterval(60)
             while Date() < deadline {
                 await pause(1.5)
                 let scan = Self.scanRecoveryTerminal(await screenText())
+                // Trace what the scanner sees versus the baseline whenever it changes — the one
+                // signal that shows WHY a visible prompt wasn't answered on a stuck run.
+                if scan != lastLoggedScan {
+                    lastLoggedScan = scan
+                    hostLog(
+                        "recovery csrutil attempt \(attempt) scan: "
+                            + "pw=\(scan.passwordPrompts)/\(baseline.passwordPrompts) "
+                            + "confirm=\(scan.confirmPrompts)/\(baseline.confirmPrompts) "
+                            + "fail=\(scan.failures)/\(baseline.failures) "
+                            + "ok=\(scan.successes)/\(baseline.successes)")
+                }
                 if scan.successes > baseline.successes {
                     hostLog("recovery csrutil attempt \(attempt): success line visible ✓")
                     break attempts
@@ -617,10 +676,14 @@ extension MacVMEngine {
                     answeredPassword = true
                     continue
                 }
-                // The `[y/n]` confirmation, on the builds that print one (always before the password).
+                // The `[y/n]` confirmation, on the builds that print one (always before the
+                // password). Same leading-Backspace guard: the prompt reads a line in canonical
+                // mode, and a dropped `y` would submit an empty answer.
                 if !answeredConfirm, !answeredPassword,
                    scan.confirmPrompts > baseline.confirmPrompts
                 {
+                    await surface.send(name: name, .key(chord: "delete"))
+                    await pause(0.3)
                     await surface.send(name: name, .text("y"))
                     await surface.send(name: name, .key(chord: "return"))
                     answeredConfirm = true
@@ -632,6 +695,10 @@ extension MacVMEngine {
             break
         }
         await pause(1.0)
+        // Clear any prompt still pending (an unanswered `[y/n]`/getpass would swallow the shutdown
+        // command as its answer); at a clean shell prompt this is a harmless ^C.
+        await surface.send(name: name, .key(chord: "ctrl+c"))
+        await pause(0.5)
         // Halt recoveryOS so the host owns the next (normal) boot; the toggle persists in NVRAM.
         await surface.send(name: name, .text(" shutdown -h now"))
         await surface.send(name: name, .key(chord: "return"))

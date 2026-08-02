@@ -19,6 +19,10 @@ struct SettingsView: View {
     /// the initializer would fight the sidebar's selection binding on first render.
     @State private var selection: SettingsPane?
 
+    /// Whether the Settings window is emphasized, which decides how AppKit paints the sidebar's
+    /// selected row (accent blue when it is, a pale gray when it isn't) — see `labelColor(for:)`.
+    @Environment(\.controlActiveState) private var controlActiveState
+
     /// Pins the sidebar open: sets `canCollapse = false` on the AppKit split-view item so the column
     /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
     /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
@@ -83,9 +87,22 @@ struct SettingsView: View {
     private func sidebarSection(_ group: SettingsGroup) -> some View {
         Section(group.title) {
             ForEach(group.panes) { pane in
-                Label(pane.title, systemImage: pane.symbol).tag(pane)
+                Label(pane.title, systemImage: pane.symbol)
+                    .foregroundStyle(labelColor(for: pane))
+                    .tag(pane)
             }
         }
+    }
+
+    /// Foreground for one sidebar row. The selected row sits on the system accent's saturated blue
+    /// capsule, where the window-wide `AppTheme.defaultText` (a near-black in light mode) barely
+    /// separates from it. AppKit would normally invert a selected source-list label to white on its
+    /// own, but that root `.foregroundStyle` overrides it — so state it explicitly here.
+    ///
+    /// Only while the window is emphasized: an unfocused window paints the selection as a pale gray
+    /// instead of accent blue, and white on *that* is the same illegibility in reverse.
+    private func labelColor(for pane: SettingsPane) -> Color {
+        pane == selection && controlActiveState != .inactive ? .white : AppTheme.defaultText
     }
 
     /// The content column for the current selection. Each case is an existing `Form`-based pane view.
@@ -451,8 +468,6 @@ private struct GeneralSettingsTab: View {
 /// Sandbox containers: the app-wide container service and per-session sandbox containers (for
 /// non-control projects). Nucleic Control settings live in their own tab.
 private struct SandboxSettingsTab: View {
-    @Environment(AppStore.self) private var store
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
@@ -467,21 +482,15 @@ private struct SandboxSettingsTab: View {
     var body: some View {
         Form {
             Section("Sandbox containers") {
-                // A Nucleic Control project pins the service on — it can't run without it — so the
-                // toggle is forced on and locked while one exists (reconcileContainerService).
-                Toggle("Enable container service", isOn: $containerServiceEnabled)
-                    .disabled(store.containerServiceLockedOn)
-                LearnMoreLink("How agent sandboxing works", url: SupportURL.sandboxes)
-
-                if store.containerServiceLockedOn {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "lock.fill")
-                            .foregroundStyle(.secondary)
-                        Text("Required by your Nucleic Control projects. Remove or "
-                             + "convert every Control project to turn it off.")
-                            .font(.caption)
-                    }
+                // The container service has no off switch: Nucleic Control runs every project
+                // through it, and the sandbox image is fetched automatically on first launch.
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                    Text("The container service is always on — Nucleic Control runs every "
+                         + "project's sessions in Nucleic's managed sandbox.")
+                        .font(.caption)
                 }
+                LearnMoreLink("How agent sandboxing works", url: SupportURL.sandboxes)
 
                 if let unsupportedReason {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -496,7 +505,6 @@ private struct SandboxSettingsTab: View {
 
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
-                    .disabled(!containerServiceEnabled)
             }
 
             Section("Host access") {
@@ -513,7 +521,6 @@ private struct SandboxSettingsTab: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .disabled(!containerServiceEnabled)
             }
 
             // Per-session sandbox resource controls aren't wired up yet; show them disabled and
@@ -560,7 +567,6 @@ private struct MacVMSettingsTab: View {
     private var defaultComputerUseVMType = ComputerUseVMType.linux.rawValue
     @AppStorage(ContainerServiceSettings.agentContainersEnabledKey)
     private var agentContainersEnabled = true
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
 
     @State private var baseProgress: MacVMBaseProgress?
     /// Ordered list of build phases observed so far in the current build, so completed steps stay
@@ -1142,7 +1148,6 @@ private struct MacVMSettingsTab: View {
 
                 Toggle("Let agents create lightweight containers for simpler work",
                     isOn: $agentContainersEnabled)
-                    .disabled(!containerServiceEnabled)
 
                 Toggle("Automatically open VM monitors", isOn: $autoOpenVMMonitors)
                     .disabled(!anyServiceEnabled || !supported)
@@ -1594,17 +1599,212 @@ private struct MacVMSettingsTab: View {
     }
 }
 
-/// The Git tab: Nucleic's Managed Git credential and where it's used. The credential is always
-/// used for Nucleic's own host-side git (cloning a project, pushing a branch, opening a PR) and is
-/// optionally made available to sandboxed sessions. The SSH config section re-supplies any
-/// connectivity Managed Git's hermetic ssh would otherwise miss.
+/// The Git tab: the Managed Git credential and how git reaches GitHub with it, then connecting a
+/// GitHub account (one button, no secrets to mint), then the SSH config that re-supplies any
+/// connectivity Managed Git's hermetic ssh would otherwise miss. The credential is always used for
+/// Nucleic's own host-side git (cloning a project, pushing a branch, opening a PR) and is always
+/// provisioned into sandboxed sessions, which can't reach GitHub without it.
 private struct GitSettingsTab: View {
     var body: some View {
         Form {
             GitHubAccessSection()
+            GitHubSignInSection()
             ManagedGitSSHConfigSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// Put a value on the general pasteboard. Shared by the Git sections — the sign-in code in one, the
+/// Nucleic-managed public key in the other.
+private func copyToPasteboard(_ value: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(value, forType: .string)
+}
+
+/// Connecting a GitHub account, as its own concern: one button, a browser round-trip, done. It
+/// exists so the common case never has to understand Managed Git's modes or hand-craft a personal
+/// access token. What it produces *is* an ordinary Managed Git token (same Keychain slot, same
+/// provisioning), so signing in here simply configures the section above.
+///
+/// Kept separate from `GitHubAccessSection` because the two answer different questions: this one is
+/// "which GitHub account is Nucleic acting as", that one is "which credential and transport does git
+/// use". A user who signs in should never need to open the second.
+private struct GitHubSignInSection: View {
+    @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
+    /// The GitHub OAuth App client id browser sign-in runs against, when the user supplies their own.
+    /// Public (the device flow has no secret), so it's an ordinary preference — see `GitHubOAuth`.
+    @AppStorage(GitHubOAuth.clientIDKey) private var oauthClientID = ""
+
+    /// Where browser sign-in is: idle, asking GitHub for a code, or showing the code and polling.
+    @State private var phase: Phase = .idle
+    /// A failure from the sign-in flow, shown inline under the button.
+    @State private var error: String?
+    /// The in-flight sign-in, so Cancel can stop the poll loop.
+    @State private var task: Task<Void, Never>?
+    /// Whether the token Nucleic holds came from a sign-in here (rather than a pasted PAT). Backed by
+    /// defaults rather than local state so `GitHubAccessSection` above — which renders the same
+    /// Keychain slot — stays in step the instant this changes.
+    @AppStorage(GitHubOAuth.signedInKey) private var signedIn = false
+
+    private enum Phase: Equatable {
+        case idle
+        /// Waiting on the device-code request (a single round-trip, so usually a blink).
+        case requesting
+        /// GitHub issued a code; showing it while polling for the user's approval.
+        case awaiting(GitHubOAuth.DeviceCode)
+    }
+
+    /// The OAuth App client id sign-in will use: the user's override, else whatever's baked into the
+    /// build, else `nil` (sign-in unconfigured). Resolved through `@AppStorage` rather than
+    /// `GitHubOAuth.clientID` so the UI updates live as they paste one in.
+    private var resolvedClientID: String? {
+        let override = oauthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !override.isEmpty { return override }
+        return GitHubOAuth.builtInClientID.isEmpty ? nil : GitHubOAuth.builtInClientID
+    }
+
+    var body: some View {
+        Section("GitHub") {
+            if signedIn {
+                signedInRow
+            } else {
+                signInControls
+            }
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            // Only in the way when sign-in has nothing to run against.
+            if resolvedClientID == nil { clientIDEntry }
+        }
+        // Reconcile the flag against the store: a token cleared from under it (an applied credential
+        // bundle, a Keychain reset) must not leave this claiming an account that isn't there.
+        .onAppear { signedIn = GitHubOAuth.isSignedIn }
+    }
+
+    @ViewBuilder private var signedInRow: some View {
+        HStack {
+            Label("Signed in to GitHub", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Spacer()
+            Button("Sign out", role: .destructive) { signOut() }
+        }
+        Text("Nucleic holds the token GitHub issued. It authenticates `git` over HTTPS while "
+            + "Authentication above is set to Token, and `gh`'s API calls in every mode. Signing out "
+            + "discards it.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    /// Browser sign-in via GitHub's device flow (``GitHubOAuth``): Nucleic shows the short user code,
+    /// opens GitHub's approval page with it pre-filled, and polls until the user approves — then
+    /// stores the issued token in the same Keychain slot a pasted PAT uses.
+    @ViewBuilder private var signInControls: some View {
+        switch phase {
+        case .idle:
+            Button { startSignIn() } label: {
+                Label("Sign in with GitHub", systemImage: "person.badge.key.fill")
+            }
+            .disabled(resolvedClientID == nil)
+        case .requesting:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Contacting GitHub…").foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel") { cancelSignIn() }
+            }
+        case .awaiting(let device):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Approve the sign-in in your browser. Nucleic opened GitHub with this code "
+                    + "filled in, and copied it to your clipboard in case you need to paste it:")
+                HStack(spacing: 8) {
+                    Text(device.userCode)
+                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .textSelection(.enabled)
+                    Button("Copy") { copyToPasteboard(device.userCode) }
+                    Button("Open GitHub") { openVerificationPage(device) }
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Button("Cancel") { cancelSignIn() }
+                }
+            }
+        }
+    }
+
+    /// GitHub publishes no shared client id the way Anthropic and OpenAI do for their CLIs, so
+    /// sign-in needs an OAuth App. A client id is public (the device flow carries no secret), which
+    /// is why this is a plain text field rather than a Keychain-backed one.
+    @ViewBuilder private var clientIDEntry: some View {
+        LabeledContent("OAuth App client ID") {
+            TextField("Ov23li…", text: $oauthClientID)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 220)
+        }
+        Text("Sign-in uses GitHub's device flow. Register an OAuth App at "
+            + "github.com/settings/developers with “Enable Device Flow” turned on, then paste its "
+            + "client ID here.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func startSignIn() {
+        guard let clientID = resolvedClientID else { return }
+        error = nil
+        phase = .requesting
+        task?.cancel()
+        task = Task {
+            let oauth = GitHubOAuth(clientID: clientID)
+            do {
+                let device = try await oauth.requestDeviceCode()
+                phase = .awaiting(device)
+                // Put the code on the clipboard before opening the page: GitHub pre-fills it from the
+                // link, but if anything drops the parameter the user's next instinct — paste — works
+                // without them having to reach back to this window first.
+                copyToPasteboard(device.userCode)
+                openVerificationPage(device)
+                finishSignIn(token: try await oauth.pollForToken(device))
+            } catch is CancellationError {
+                phase = .idle
+            } catch {
+                phase = .idle
+                let detail = (error as? GitHubOAuth.OAuthError)?.description
+                    ?? error.localizedDescription
+                self.error = "Sign-in failed: \(detail)"
+            }
+        }
+    }
+
+    /// Store the freshly issued token. A user who signed in while no credential was configured
+    /// clearly wants Nucleic talking to GitHub, so select token mode for them; a user already on an
+    /// SSH or Nucleic-managed key keeps that transport and just gains the API token `gh` wants.
+    private func finishSignIn(token: String) {
+        GitHubCredentialStore.saveToken(token)
+        if GitHubAuthMode(rawValue: modeRaw) ?? .none == .none {
+            modeRaw = GitHubAuthMode.token.rawValue
+        }
+        phase = .idle
+        error = nil
+        signedIn = true
+    }
+
+    private func signOut() {
+        cancelSignIn()
+        GitHubCredentialStore.deleteToken()
+        signedIn = false
+        error = nil
+    }
+
+    private func cancelSignIn() {
+        task?.cancel()
+        task = nil
+        phase = .idle
+    }
+
+    private func openVerificationPage(_ device: GitHubOAuth.DeviceCode) {
+        guard let url = device.verificationURL else { return }
+        NSWorkspace.shared.open(url)
     }
 }
 
@@ -1629,24 +1829,25 @@ private struct ManagedGitSSHConfigSection: View {
 
 /// The app-level Managed Git credential. It's always used for Nucleic's own host-side `git`
 /// (cloning a project, pushing a branch, opening a PR) — pinned via SSH `IdentitiesOnly` so the
-/// host never falls back to the user's personal `~/.ssh` keys — and is optionally injected into
-/// sandboxed sessions ("Make available in sandbox"; Control sessions always get it). The secret
-/// lives in Nucleic’s secret store (via `GitHubCredentialStore`), never in UserDefaults; only the mode
-/// and flags are plain preferences. The Nucleic-managed key never surfaces its private half — only
-/// its public key can be copied or exported.
+/// host never falls back to the user's personal `~/.ssh` keys — and is always injected into
+/// sandboxed sessions, which can't do the work without it. The secret lives in Nucleic’s secret
+/// store (via `GitHubCredentialStore`), never in UserDefaults; only the mode and flags are plain
+/// preferences. The Nucleic-managed key never surfaces its private half — only its public key can
+/// be copied or exported.
 private struct GitHubAccessSection: View {
-    @Environment(AppStore.self) private var store
-
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
     @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
     @AppStorage(GitHubCredentialSettings.gitForceSSHKey) private var gitForceSSH = false
-    @AppStorage(GitHubCredentialSettings.availableInSandboxKey) private var availableInSandbox = true
     /// Optional overrides for the git identity a Nucleic-managed key commits as. Empty name → the
     /// default "Nucleic"; empty email → keep the repo's own `user.email` (so GitHub can verify the
     /// commit against the account whose signing key the managed key is).
     @AppStorage(GitHubCredentialSettings.managedCommitNameKey) private var commitName = ""
     @AppStorage(GitHubCredentialSettings.managedCommitEmailKey) private var commitEmail = ""
+    /// Whether the stored token came from the GitHub section's sign-in. Shared with that section
+    /// through defaults, so this one shows "Signed in to GitHub" instead of offering to clear a
+    /// credential the user never pasted.
+    @AppStorage(GitHubOAuth.signedInKey) private var signedIn = false
 
     /// Draft input for the secret being entered; never pre-filled from the Keychain (we don't
     /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
@@ -1669,15 +1870,6 @@ private struct GitHubAccessSection: View {
 
     private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
 
-    /// True when Nucleic Control is in use — either turned on for new projects, or there's already
-    /// at least one Control project. Control sessions run in the shared container, which has no other
-    /// way to reach GitHub, so the credential is always made available to them; the toggle is then
-    /// forced on and locked.
-    private var controlActive: Bool {
-        ContainerServiceSettings.controlByDefault
-            || store.projects.contains { $0.isNucleicControlled }
-    }
-
     var body: some View {
         Section("Managed Git") {
             Picker("Authentication", selection: $modeRaw) {
@@ -1689,7 +1881,11 @@ private struct GitHubAccessSection: View {
 
             switch mode {
             case .none:
-                EmptyView()
+                // Nothing to configure — the GitHub section below is where a user without a
+                // credential is meant to start.
+                Text("Nucleic reaches only public repositories until a credential is configured.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             case .token:
                 tokenControls
             case .ssh:
@@ -1700,23 +1896,10 @@ private struct GitHubAccessSection: View {
                 commitIdentityEntry
                 sshOptions
             }
-
-            // Whether sandboxed sessions also get this credential. Control sessions always do (their
-            // shared container can't reach GitHub otherwise), so it's forced on and locked then.
-            if controlActive {
-                Toggle("Make available in sandbox", isOn: .constant(true))
-                    .disabled(true)
-            } else {
-                Toggle("Make available in sandbox", isOn: $availableInSandbox)
-                    .disabled(mode == .none)
-            }
         }
         .onAppear {
             refreshStoredFlags()
             managedPublicKey = ManagedSSHKey.publicKey
-            // Keep the stored value consistent with the locked-on display, so per-session sandboxes
-            // also see it as available while Control is in use.
-            if controlActive { availableInSandbox = true }
         }
     }
 
@@ -1727,9 +1910,17 @@ private struct GitHubAccessSection: View {
     }
 
     /// Save/clear UI for the stored PAT. Backed by the one Keychain token slot, so the same secret
-    /// serves token mode (git + gh) and SSH mode (gh API).
+    /// serves token mode (git + gh) and SSH mode (gh API) — and it's the slot the GitHub section's
+    /// sign-in fills, so this reads "Signed in to GitHub" when that's where the token came from
+    /// rather than offering to clear a credential the user never pasted.
     @ViewBuilder private func tokenEntry() -> some View {
-        if tokenStored {
+        if signedIn {
+            Label("Signed in to GitHub", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Text("Using the token from the GitHub section below. Sign out there to replace it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if tokenStored {
             storedRow(label: "Token saved") {
                 GitHubCredentialStore.deleteToken()
                 refreshStoredFlags()
@@ -1738,6 +1929,9 @@ private struct GitHubAccessSection: View {
             SecureField("Personal access token", text: $tokenDraft)
             Button("Save token") {
                 GitHubCredentialStore.saveToken(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                // A hand-pasted token supersedes whatever sign-in left behind, so the GitHub section
+                // must stop claiming an account connection for it.
+                signedIn = false
                 tokenDraft = ""
                 refreshStoredFlags()
             }
@@ -1909,11 +2103,6 @@ private struct GitHubAccessSection: View {
         }
     }
 
-    private func copyToPasteboard(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-    }
-
     // MARK: Shared SSH options (apply to both .ssh and .managed)
 
     @ViewBuilder private var sshOptions: some View {
@@ -1952,8 +2141,6 @@ private struct GitHubAccessSection: View {
 private struct ControlSettingsTab: View {
     @Environment(AppStore.self) private var store
 
-    @AppStorage(ContainerServiceSettings.serviceEnabledKey) private var containerServiceEnabled = false
-    @AppStorage(ContainerServiceSettings.controlByDefaultKey) private var controlByDefault = false
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.defaultAutoShipKey) private var defaultAutoShip = false
     @AppStorage(ContainerServiceSettings.nvrsionByDefaultKey) private var nvrsionByDefault = false
@@ -2011,18 +2198,13 @@ private struct ControlSettingsTab: View {
     var body: some View {
         Form {
             Section("Nucleic Control") {
-                if !containerServiceEnabled {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Turn on the container service in Settings → Sandbox to use Nucleic "
-                             + "Control.")
-                            .font(.caption)
-                    }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "lock.shield").foregroundStyle(.secondary)
+                    Text("Nucleic Control is on for every project — new and cloned projects are "
+                         + "created under ~/.nucleic/control/ and run in Nucleic's managed sandbox.")
+                        .font(.caption)
                 }
 
-                Toggle("Enable Nucleic Control on all projects", isOn: $controlByDefault)
-                    .disabled(!containerServiceEnabled)
                 Toggle("Enable Autoship on new chats by default", isOn: $defaultAutoShip)
                     .onChange(of: defaultAutoShip) { _, enabled in
                         if enabled { defaultAuto = true }  // shipping implies autonomous
@@ -2033,17 +2215,7 @@ private struct ControlSettingsTab: View {
             }
 
             Section {
-                if !containerServiceEnabled {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Turn on the container service in Settings → Sandbox to use nvrsion.")
-                            .font(.caption)
-                    }
-                }
-
                 Toggle("Use nvrsion for new Control projects", isOn: $nvrsionByDefault)
-                    .disabled(!containerServiceEnabled)
             } header: {
                 HStack(spacing: 6) {
                     Text("nvrsion")
@@ -2059,18 +2231,15 @@ private struct ControlSettingsTab: View {
                     Text("Claude subscription (OAuth)").tag(ControlAuthMode.oauth.rawValue)
                     Text("Anthropic API key").tag(ControlAuthMode.apiKey.rawValue)
                 }
-                .disabled(!containerServiceEnabled)
 
                 if authMode == ControlAuthMode.apiKey.rawValue {
                     SecureField("sk-ant-…", text: $apiKeyDraft)
-                        .disabled(!containerServiceEnabled)
                     HStack(spacing: 10) {
                         Button("Save Key") {
                             if ControlAPIKeyStore.save(apiKeyDraft) { keySaved = ControlAPIKeyStore.hasKey }
                             apiKeyDraft = ""
                         }
-                        .disabled(!containerServiceEnabled
-                                  || apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if keySaved {
                             Button("Clear", role: .destructive) {
                                 ControlAPIKeyStore.clear()
@@ -2097,18 +2266,15 @@ private struct ControlSettingsTab: View {
                     Text("ChatGPT subscription (OAuth)").tag(ControlAuthMode.oauth.rawValue)
                     Text("OpenAI API key").tag(ControlAuthMode.apiKey.rawValue)
                 }
-                .disabled(!containerServiceEnabled)
 
                 if codexAuthMode == ControlAuthMode.apiKey.rawValue {
                     SecureField("sk-…", text: $codexAPIKeyDraft)
-                        .disabled(!containerServiceEnabled)
                     HStack(spacing: 10) {
                         Button("Save Key") {
                             if CodexControlAPIKeyStore.save(codexAPIKeyDraft) { codexKeySaved = CodexControlAPIKeyStore.hasKey }
                             codexAPIKeyDraft = ""
                         }
-                        .disabled(!containerServiceEnabled
-                                  || codexAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(codexAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         if codexKeySaved {
                             Button("Clear", role: .destructive) {
                                 CodexControlAPIKeyStore.clear()
@@ -2129,7 +2295,7 @@ private struct ControlSettingsTab: View {
                         Button(store.codexLoginInProgress ? "Signing in\u{2026}" : "Sign in to Codex") {
                             Task { await store.loginCodex() }
                         }
-                        .disabled(!containerServiceEnabled || store.codexLoginInProgress)
+                        .disabled(store.codexLoginInProgress)
                         if store.codexLoginInProgress { ProgressView().controlSize(.small) }
                     }
                     Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
@@ -2171,16 +2337,12 @@ private struct ControlSettingsTab: View {
                         Text(level.label).tag(level.rawValue)
                     }
                 }
-                .disabled(!containerServiceEnabled)
 
                 Toggle("Agent Lifecycle Protection", isOn: $splitContainersByBackend)
-                    .disabled(!containerServiceEnabled)
 
                 Toggle("Trace shell commands", isOn: $commandTracing)
-                    .disabled(!containerServiceEnabled)
 
                 Toggle("Automatically update the sandbox image", isOn: $autoCheckImageUpdates)
-                    .disabled(!containerServiceEnabled)
                     .onChange(of: autoCheckImageUpdates) { store.startImageUpdateChecksIfNeeded() }
                     .help("Periodically check the registry for a newer sandbox base image (a small "
                         + "digest check, no download) and surface it in Maintenance. When on, the next "
@@ -2207,7 +2369,7 @@ private struct ControlSettingsTab: View {
                         Text(checkingUpdates ? "Checking…" : "Check for updates")
                     }
                 }
-                .disabled(!containerServiceEnabled || checkingUpdates)
+                .disabled(checkingUpdates)
                 .help("Check the registry for a newer sandbox base image and update the Codex and "
                     + "Claude Code CLIs in the running container to their latest versions — instant "
                     + "access to new models. Applying a base-image update uses Force re-creation.")
@@ -2226,7 +2388,7 @@ private struct ControlSettingsTab: View {
                         Text(reclaiming ? "Reclaiming…" : "Reclaim memory now")
                     }
                 }
-                .disabled(!containerServiceEnabled || reclaiming)
+                .disabled(reclaiming)
 
                 Button {
                     restarting = true
@@ -2240,7 +2402,7 @@ private struct ControlSettingsTab: View {
                         Text(restarting ? "Restarting…" : "Restart container")
                     }
                 }
-                .disabled(!containerServiceEnabled || restarting || recreating)
+                .disabled(restarting || recreating)
 
                 Button(role: .destructive) {
                     recreating = true
@@ -2254,7 +2416,7 @@ private struct ControlSettingsTab: View {
                         Text(recreating ? "Re-creating…" : "Force re-creation")
                     }
                 }
-                .disabled(!containerServiceEnabled || recreating || restarting)
+                .disabled(recreating || restarting)
             }
         }
         .formStyle(.grouped)

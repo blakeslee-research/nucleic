@@ -24,6 +24,16 @@ struct ModelOutputTests {
         #expect(ModelOutput.usableText(#"Tool call: {tool: "Explore Repository Contents", args: {}}"#) == nil)
     }
 
+    @Test func dropsBareToolLabelAnnouncingACall() {
+        // Captured: chat-name run under the same seed, which announced its call behind a bare
+        // label rather than a `tool_call:` literal — `Tool: Explore Repository Contents` and a
+        // lone `Tool Results:`. Both would otherwise become the chat's name verbatim.
+        #expect(ModelOutput.usableText("Tool: Explore Repository Contents") == nil)
+        #expect(ModelOutput.usableText("Tool Results:") == nil)
+        // The colon is what marks it as a label — a real summary starting "Toolbar…" survives.
+        #expect(ModelOutput.unwrap("Toolbar styling polished") == "Toolbar styling polished")
+    }
+
     @Test func rejectsSnakeCaseSlotNamesAsTitles() {
         // Captured: chat-name #3 — every value is a machine slug, not prose. Better to yield
         // nothing than a title reading "Login_button_response".

@@ -906,15 +906,13 @@ public actor SessionController {
 
         // App-level Managed Git credentials: write the configured token / SSH key into this session's
         // bind-mounted claude-home and point the container's git/ssh at it (the files live in
-        // `writableHost`, visible inside the container at `writablePath`). No-op when unset. A Control
-        // session's shared container always gets it (it has no other way to reach GitHub); a
-        // per-session sandbox gets it only when "Make available in sandbox" is on.
-        if shared || GitHubCredentialSettings.availableInSandbox {
-            env.merge(
-                GitHubCredentialProvisioner.provision(
-                    .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
-            ) { _, new in new }
-        }
+        // `writableHost`, visible inside the container at `writablePath`). No-op when unset. Every
+        // sandbox gets it — a Control session's shared container has no other way to reach GitHub,
+        // and a per-session sandbox that can't reach GitHub can't do the work either.
+        env.merge(
+            GitHubCredentialProvisioner.provision(
+                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+        ) { _, new in new }
 
         // Control plane: EVERY containerized run rides the vsock-relayed unix socket (no IP
         // listener → no macOS local-network prompts). The vsock control plane is mandatory — the
@@ -1111,14 +1109,37 @@ public actor SessionController {
         ClaudeLoginKeychain.read()
     }
 
+    /// A successful autoship can leave a long-lived session branch behind its parent: the ship
+    /// integration refreshes from the ship destination, which may be different from the branch the
+    /// session originally forked from, and that best-effort refresh may also lose a race with a
+    /// later parent advance. Before the next agent process starts, merge the current local parent
+    /// tip into a distinct session branch so the agent begins the new turn on current files.
+    ///
+    /// This deliberately uses only `parentTarget`, not the broader update-on-grant source list: the
+    /// autoship integration already refreshed the ship destination, while this restart seam closes
+    /// the separate parent-branch freshness gap. Like the post-ship refresh, it is best-effort; a
+    /// failed/conflicting merge is aborted by `updateFromParent` and must not prevent the user from
+    /// resuming the chat.
+    private func syncParentBeforeRestart(ifLastTurnAutoshipped autoshipped: Bool) async {
+        guard autoshipped,
+              let worktreeManager, let worktree, let project
+        else { return }
+        let parent = parentTarget(project)
+        guard worktree.branch != parent.value else { return }
+        _ = try? await worktreeManager.updateFromParent(
+            worktree, parentRef: parent, requestedFiles: [])
+    }
+
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
     public func start(prompt: AgentInput) async {
         guard runTask == nil, !preparingTurn else { return }
+        let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
         if prompt.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
+        await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
@@ -1157,10 +1178,12 @@ public actor SessionController {
     public func resume() async {
         guard runTask == nil, !preparingTurn,
               let backendSessionID = session.backendSessionID else { return }
+        let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
+        await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
@@ -1228,6 +1251,9 @@ public actor SessionController {
     public func sendInput(
         _ input: AgentInput, display: QueuedMessage? = nil, echoToTranscript: Bool = true
     ) async throws {
+        // `ingest(.userText)` clears the latest-autoship marker, so snapshot it before echoing the
+        // follow-up. The next run uses this to refresh a distinct session branch from its parent.
+        let restartingAfterAutoship = session.lastEventWasAutoship
         session.lastTurnDisposition = nil  // a new user turn invalidates the prior disposition
         if echoToTranscript, input.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
 
@@ -1252,7 +1278,8 @@ public actor SessionController {
             if echoToTranscript, let text = input.plainText, !text.isEmpty {
                 await ingest(synthetic(.userText(makeUserChunk(text))))
             }
-            await startConversationalTurn(input)
+            await startConversationalTurn(
+                input, restartingAfterAutoship: restartingAfterAutoship)
             return
         }
 
@@ -1324,10 +1351,13 @@ public actor SessionController {
     /// if one exists (so context is retained), else start a fresh run. The user's text is
     /// already in the transcript (injected by the caller), so the stream is consumed with
     /// no re-injection.
-    private func startConversationalTurn(_ input: AgentInput) async {
+    private func startConversationalTurn(
+        _ input: AgentInput, restartingAfterAutoship: Bool
+    ) async {
         preparingTurn = true
         session.status = .running
         session.updatedAt = now()
+        await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
@@ -2145,6 +2175,7 @@ public actor SessionController {
             // queue coalesces into one combined turn: the discrete items exist for the
             // composer's per-message display; the agent still sees a single follow-up.
             if !pendingQueue.isEmpty, !session.status.isTerminal {
+                let restartingAfterAutoship = session.lastEventWasAutoship
                 let combined = AgentInput(parts: pendingQueue.flatMap { $0.input.parts })
                 // Silent (machine-injected) items steer the backend but are never echoed, so the
                 // transcript reflects only what the user actually sent.
@@ -2161,7 +2192,8 @@ public actor SessionController {
                 if !visibleText.isEmpty {
                     await ingest(synthetic(.userText(makeUserChunk(visibleText))))
                 }
-                await startConversationalTurn(combined)
+                await startConversationalTurn(
+                    combined, restartingAfterAutoship: restartingAfterAutoship)
                 return
             }
             pendingQueue.removeAll()

@@ -50,7 +50,12 @@ enum AppTheme {
     /// Primary prose color for chat text. Deliberately *not* pure black/white:
     /// a soft off-white on the deep dark background reads calmly at night instead
     /// of glowing, and a near-black (not 0) keeps light mode from feeling harsh.
-    static let primaryText = dynamic(
+    static let primaryText = Color(nsColor: primaryTextNSColor)
+    /// The `NSColor` behind ``primaryText``, for AppKit-hosted text that has to match
+    /// SwiftUI-rendered prose exactly — the composer's `NSTextView`, whose default `.labelColor`
+    /// is a full-strength black in light mode and so typed noticeably darker than the transcript
+    /// it sits under.
+    static let primaryTextNSColor = dynamicNSColor(
         light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 1),
         dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1),
         contrastLight: NSColor(srgbRed: 0.06, green: 0.06, blue: 0.08, alpha: 1),
@@ -68,19 +73,22 @@ enum AppTheme {
     /// the "Resolved by …" line in a transcript. AppKit's `.secondary` is a 50%-alpha black in
     /// light mode, which sits noticeably paler on the sidebar's tinted panel than it does on
     /// white; this is an opaque gray picked to stay clearly readable there while still reading
-    /// as subordinate to `primaryText`. Dark mode delegates to the system secondary label, which
-    /// already lands right against the deep background.
+    /// as subordinate to `primaryText`. Dark mode is opaque for the same reason rather than
+    /// delegating to the system secondary label: at ~55% white that label washes out against a
+    /// background this deep, so this is an explicit gray one step under `primaryText` — still
+    /// clearly subordinate, but exposed enough to read at a glance.
     static let softText = dynamic(
-        light: NSColor(srgbRed: 0.36, green: 0.36, blue: 0.40, alpha: 1),
-        dark: .secondaryLabelColor,
+        light: NSColor(srgbRed: 0.30, green: 0.30, blue: 0.34, alpha: 1),
+        dark: NSColor(srgbRed: 0.67, green: 0.68, blue: 0.71, alpha: 1),
         contrastLight: NSColor(srgbRed: 0.18, green: 0.18, blue: 0.21, alpha: 1),
         contrastDark: NSColor(srgbRed: 0.84, green: 0.85, blue: 0.87, alpha: 1))
     /// One step below ``softText`` for the least important marks beside it — the "·" separator
     /// between a row's project name and status, and the identity fingerprint trailing a
-    /// "Resolved by" line. Still darker in light mode than the system `.tertiary` it replaces.
+    /// "Resolved by" line. Still darker in light mode — and lighter in dark — than the system
+    /// `.tertiary` it replaces, which at ~25% white all but disappears on the sidebar panel.
     static let softTextDim = dynamic(
-        light: NSColor(srgbRed: 0.50, green: 0.50, blue: 0.54, alpha: 1),
-        dark: .tertiaryLabelColor,
+        light: NSColor(srgbRed: 0.44, green: 0.44, blue: 0.48, alpha: 1),
+        dark: NSColor(srgbRed: 0.53, green: 0.54, blue: 0.57, alpha: 1),
         contrastLight: NSColor(srgbRed: 0.30, green: 0.30, blue: 0.34, alpha: 1),
         contrastDark: NSColor(srgbRed: 0.72, green: 0.73, blue: 0.76, alpha: 1))
     /// Label color for the *selected* segment of the sidebar's mode switcher (Recents / Systems /
@@ -92,6 +100,25 @@ enum AppTheme {
         dark: .labelColor,
         contrastLight: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.13, alpha: 1),
         contrastDark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    /// Fill behind the in-session composer's chrome: the text field's well, the small bordered
+    /// controls around it (Model / Effort / Auto / Merge), and the queued-message and
+    /// remote-typing pills. Replaces the `.quaternary.opacity(0.5)` these each used to spell out
+    /// — a hierarchical style derived from the window-wide `defaultText`, which in light mode
+    /// resolved to roughly a 10%-alpha near-black and left the whole cluster barely detached from
+    /// the pale detail background. A little more ink gives each control a visible edge without
+    /// making the composer a gray slab. Dark keeps the value it already resolved to.
+    static let composerFill = dynamic(
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.145),
+        dark: NSColor(white: 1, alpha: 0.10),
+        contrastLight: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.26),
+        contrastDark: NSColor(white: 1, alpha: 0.20))
+    /// The 1pt border drawn around those same composer controls — the bare `.quaternary` beside
+    /// ``composerFill``. Darkened in step with it so the outline keeps leading the fill.
+    static let composerStroke = dynamic(
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.28),
+        dark: NSColor(white: 1, alpha: 0.20),
+        contrastLight: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.48),
+        contrastDark: NSColor(white: 1, alpha: 0.40))
     /// The signature orchestra gold — the orchestration mode's accent for the effort pill,
     /// the composer's animated glow, and the multi-agent transcript cards. A rich amber-gold
     /// in light mode (dark enough to read on white); a bright, warm gold in dark so it glows
@@ -112,13 +139,25 @@ enum AppTheme {
         contrastLight: NSColor? = nil,
         contrastDark: NSColor? = nil
     ) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+        Color(nsColor: dynamicNSColor(
+            light: light, dark: dark, contrastLight: contrastLight, contrastDark: contrastDark))
+    }
+
+    /// ``dynamic`` before the SwiftUI wrapper — for the AppKit views that need the `NSColor`
+    /// itself (see ``primaryTextNSColor``).
+    fileprivate static func dynamicNSColor(
+        light: NSColor,
+        dark: NSColor,
+        contrastLight: NSColor? = nil,
+        contrastDark: NSColor? = nil
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
             let isDark = AppearanceClassifier.isDark(appearance)
             if HighContrast.isEnabled, let boosted = isDark ? contrastDark : contrastLight {
                 return boosted
             }
             return isDark ? dark : light
-        })
+        }
     }
 }
 
@@ -206,6 +245,20 @@ enum UltraGlass {
     /// desktop's contrast into every line of it. At this density the desktop reads only as a
     /// slow shift of tone when the window moves — fluidity, not transparency.
     static let washOpacity = 0.93
+}
+
+/// The ink both composers put in their Liquid Glass. The bare `.regular` material brightens
+/// whatever it samples, so over a dark background the card sits a shade lighter than the surface
+/// around it and reads as a pale slab laid on top rather than a pane of it. A black tint settles it
+/// back down without touching the refraction. Light mode takes much less — the same amount there
+/// would be a gray smudge over an already-pale background.
+///
+/// Shared so the in-session composer and the floating new-chat composer stay the same card: they
+/// are the same control in two places, and a tint that lives in only one of them drifts.
+enum ComposerGlass {
+    static func tint(_ colorScheme: ColorScheme) -> Color {
+        .black.opacity(colorScheme == .dark ? 0.16 : 0.06)
+    }
 }
 
 /// Safari's sidebar glass: the system `.sidebar` material blurring *behind-window* content only
@@ -401,7 +454,13 @@ struct AppPalette: Equatable {
                 danger: danger,                                        // red
                 frozen: Color(red: 0.26, green: 0.64, blue: 0.96),     // cold "iced" blue
                 activityBase: Color(red: 0.30, green: 0.80, blue: 0.45),
-                logAttention: textTone(light: Color(red: 0.61, green: 0.36, blue: 0.03), darkSource: attention),
+                // A muted clay rather than the burnt orange this used to be: at nearly full
+                // saturation that value read as a harsh warning stripe on the pale transcript,
+                // louder than the "Approval requested" / "Run stopped" lines it marks actually
+                // are. Lifting blue drops saturation about a third while *raising* contrast on
+                // the light background (~5.1:1, up from ~4.8:1), and the hue stays amber enough
+                // to still read as attention beside the green and red log lines.
+                logAttention: textTone(light: Color(red: 0.54, green: 0.38, blue: 0.21), darkSource: attention),
                 logSuccess: textTone(light: Color(red: 0.12, green: 0.47, blue: 0.24), darkSource: success),
                 logDanger: textTone(light: Color(red: 0.70, green: 0.18, blue: 0.20), darkSource: danger))
         case .deuteranopia, .protanopia:
