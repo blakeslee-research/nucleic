@@ -99,6 +99,16 @@ struct IntelligenceSlider: View {
     /// Draft text from the mounting composer. Its changes pause the shimmer while the user is
     /// typing; an empty draft or three seconds without another edit lets it run continuously.
     var composerText: String = ""
+    /// The route this level currently resolves to ("Sonnet 4.6, reasoning high"), spoken as part
+    /// of the accessibility value. Sighted users read it in the subtext below the rail; folding it
+    /// in here means assistive tech doesn't have to go find a separate element to learn what a
+    /// level will actually run. `nil` while no prompt-specific decision exists yet.
+    var routeDescription: String? = nil
+    /// Whether that route is still being classified — spoken in place of a stale choice.
+    var routePending: Bool = false
+    /// Why the rail can't be used, when `enabled` is false (no connected route, usage limits).
+    /// Dimming alone conveys this to sighted users; this carries the same fact to everyone else.
+    var unavailableReason: String? = nil
     /// During a drag, reports the detent under the pointer before the binding commits on release.
     /// `nil` means the gesture ended and the committed binding is authoritative again.
     var onLevelPreviewChanged: ((IntelligenceLevel?) -> Void)? = nil
@@ -108,6 +118,8 @@ struct IntelligenceSlider: View {
 
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     /// Non-nil while the nub is being dragged — the displayed position, magnetized toward
     /// detents. The binding only commits on release.
     @State private var dragFraction: Double?
@@ -130,6 +142,10 @@ struct IntelligenceSlider: View {
     /// shimmer's first phase and any level animation can sweep up the control's initial
     /// layout and visibly slide it into place on window restore.
     @State private var settled = false
+    /// Set when the user themselves moves the rail, so the route that lands a moment later is
+    /// announced. Route changes the user didn't cause — the classifier re-running as they type —
+    /// must stay silent, or VoiceOver would narrate the subtext throughout composition.
+    @State private var announcesNextRoute = false
     @FocusState private var focused: Bool
 
     private let trackHeight: CGFloat = 8
@@ -142,6 +158,10 @@ struct IntelligenceSlider: View {
     /// Orchestra activates only near its dot, protecting Max despite the intentionally compact gap.
     private let orchestraActivationProgress = 0.90
     private let orchestraRumbleSpacing = 0.16
+    /// Click radius around the Orchestra node — sized to the midpoint of the Max → Orchestra gap
+    /// rather than to the 2pt resting dot, so imprecise pointing still lands it without taking a
+    /// single pixel that would otherwise have gone to Max.
+    private let orchestraClickRadius: CGFloat = 12
     private let clickSlop: CGFloat = 3
     /// The nub center's travel inset from the track ends (half the nub, so it never
     /// overhangs the capsule).
@@ -173,44 +193,155 @@ struct IntelligenceSlider: View {
     private var isInteractive: Bool { enabled }
     private var isBright: Bool { enabled || orchestraTier != nil }
 
+    /// At rest the rail's structure — track, unreached detents, the dormant constellation — is
+    /// deliberately faint decoration that sits well under the 3:1 non-text contrast floor. Either
+    /// contrast accommodation raises all of it to a legible weight and pins the nub on screen, so
+    /// the level stays readable without hunting for the fill's end.
+    private var highContrast: Bool {
+        reduceTransparency || colorSchemeContrast == .increased
+    }
+
+    /// Picks between the resting opacity and its high-contrast counterpart.
+    private func contrasted(_ base: Double, _ raised: Double) -> Double {
+        highContrast ? raised : base
+    }
+
+    // MARK: - Accessibility
+
+    /// Orchestra occupies one stop past Max on the represented slider. It is a distinct backend
+    /// mode rather than a sixth capability level, but the rail is a single focusable control and
+    /// dragging is the only other way to reach it — so an assistive-tech user has to be able to
+    /// increment onto it, or the mode is simply unreachable for them.
+    private var accessibilityStopCount: Int {
+        IntelligenceLevel.allCases.count + (orchestraAvailable ? 1 : 0)
+    }
+
+    private var orchestraAccessibilityStop: Double {
+        Double(IntelligenceLevel.allCases.count + 1)
+    }
+
+    private var accessibilitySliderValue: Double {
+        if orchestraAvailable, orchestraTier != nil { return orchestraAccessibilityStop }
+        return Double(level.rawValue)
+    }
+
+    private func commitAccessibilityStop(_ raw: Double) {
+        let stop = Int(raw.rounded())
+        if orchestraAvailable, stop == IntelligenceLevel.allCases.count + 1 {
+            setOrchestraTier(.orchestra)
+            return
+        }
+        guard let next = IntelligenceLevel(rawValue: stop) else { return }
+        setLevel(next)
+    }
+
+    /// Everything the rail's dimming and subtext convey visually, spoken: the stop, whether it
+    /// carries orchestration, and what it will actually run. Carried on the *value* rather than
+    /// the hint so it survives the disabled state, where hints commonly go unread.
+    private var accessibilityValueText: String {
+        var parts = [displayedName]
+        if displayedOrchestraTier != nil { parts.append("multi-agent orchestration") }
+        if !isInteractive {
+            parts.append(unavailableReason ?? "no route available")
+        } else if routePending {
+            parts.append("choosing model and effort")
+        } else if let routeDescription {
+            parts.append("routing to \(routeDescription)")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private var accessibilityHintText: String {
+        guard isInteractive else {
+            return unavailableReason ?? "No route is available for this level right now."
+        }
+        var hint = "Sets how much model capability this chat gets. "
+            + "Higher levels give more thorough results and cost more."
+        if orchestraAvailable {
+            hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
+        }
+        return hint
+    }
+
+    /// Phrased for every input method rather than for the pointer — the same tooltip reaches
+    /// keyboard users through the control's accessibility help.
+    private var helpText: String {
+        guard isInteractive else {
+            let reason = unavailableReason ?? "no route is available right now"
+            return "Intelligence: \(displayedName) — \(reason)"
+        }
+        var text = "Intelligence: \(displayedName) — higher levels route to more capable models "
+            + "and cost more. Use the arrow keys, or drag the rail."
+        if orchestraAvailable {
+            text += " The node past Max is Orchestra: parallel subagents."
+        }
+        return text
+    }
+
     var body: some View {
         track
             .frame(width: Self.preferredWidth, height: controlHeight)
             .opacity(isBright ? 1 : 0.5)
             .focusable(isInteractive)
             // Keep arrow-key adjustment without macOS drawing its persistent blue focus
-            // rectangle around this custom-shaped control after a pointer click.
+            // rectangle around this custom-shaped control after a pointer click. The rail
+            // draws its own ring instead (see `track`) — suppressing the system one without
+            // replacing it would leave keyboard focus with no visible indicator at all.
             .focusEffectDisabled()
             .focused($focused)
             .onMoveCommand { direction in
                 guard isInteractive else { return }
+                // Vertical arrows adjust a horizontal slider on macOS too, so honor all four.
                 switch direction {
-                case .left: step(-1)
-                case .right: step(+1)
+                case .left, .down: step(-1)
+                case .right, .up: step(+1)
                 default: break
                 }
             }
+            .onKeyPress(.home) {
+                guard isInteractive else { return .ignored }
+                setLevel(.quick)
+                return .handled
+            }
+            .onKeyPress(.end) {
+                guard isInteractive else { return .ignored }
+                if orchestraAvailable {
+                    setOrchestraTier(.orchestra)
+                } else {
+                    setLevel(.max)
+                }
+                return .handled
+            }
             .accessibilityRepresentation {
+                // The value, hint, and identifier are attached inside the representation so they
+                // land on the substituted element itself; applied outside they describe a view
+                // the accessibility tree has already replaced.
                 Slider(
                     value: Binding(
-                        get: { Double(level.rawValue) },
-                        set: {
-                            guard let next = IntelligenceLevel(rawValue: Int($0.rounded())) else {
-                                return
-                            }
-                            setLevel(next)
-                        }
+                        get: { accessibilitySliderValue },
+                        set: { commitAccessibilityStop($0) }
                     ),
-                    in: 1...Double(IntelligenceLevel.allCases.count), step: 1
+                    in: 1...Double(accessibilityStopCount), step: 1
                 ) {
                     Text("Intelligence")
                 }
                 .disabled(!isInteractive)
+                .accessibilityValue(Text(accessibilityValueText))
+                .accessibilityHint(Text(accessibilityHintText))
+                .accessibilityIdentifier("intelligence-slider")
             }
-            .accessibilityValue(Text(displayedName))
-            .help(
-                "Intelligence: \(displayedName) — drag the main rail for Quick through Max, "
-                    + "then pull across the short gap to the Orchestra constellation.")
+            .help(helpText)
+            .onChange(of: IntelligenceRouteAnnouncement(
+                description: routeDescription, pending: routePending)
+            ) { _, route in
+                // The route resolves a beat after the level does. Announce the one the user just
+                // caused; consume the flag either way once the classifier settles, so a stale
+                // request can't attach itself to a later, unrelated route change.
+                guard announcesNextRoute, !route.pending else { return }
+                announcesNextRoute = false
+                guard let description = route.description else { return }
+                AccessibilityNotification.Announcement("Routing to \(description)").post()
+            }
             .onAppear { DispatchQueue.main.async { settled = true } }
             .onDisappear {
                 onLevelPreviewChanged?(nil)
@@ -263,8 +394,12 @@ struct IntelligenceSlider: View {
             let deepGlowStrength = deepGlowProgress * (1.25 - 0.25 * deepGlowProgress)
             let animationEligible = settled && animationsSettled && isInteractive
             let reversingFromOrchestra = dragStartedFromOrchestra && dragLane == .orchestra
-            let nubVisible = (dragLane != nil || hoveringTrack)
+            // Keyboard focus has to show the nub: it is this control's only position indicator,
+            // and the system focus ring is suppressed above. High contrast pins it on for the
+            // same reason — the fill's end is otherwise the only cue to where the level sits.
+            let nubVisible = (dragLane != nil || hoveringTrack || focused || highContrast)
                 && (activeTier == nil || reversingFromOrchestra)
+            let ringWidth = orchestraAvailable ? orchestraGuideWidth : mainRailWidth
 
             ZStack(alignment: .topLeading) {
                 // A faint capsule underneath hints that the control continues past Max.
@@ -272,7 +407,7 @@ struct IntelligenceSlider: View {
                 // so Orchestra reads as an extension rather than a sixth point on the rail.
                 if orchestraAvailable {
                     Capsule()
-                        .fill(Color.secondary.opacity(0.15))
+                        .fill(Color.secondary.opacity(contrasted(0.15, 0.34)))
                         .frame(width: orchestraGuideWidth, height: trackHeight)
                         .position(
                             x: railLeading + orchestraGuideWidth / 2,
@@ -280,15 +415,25 @@ struct IntelligenceSlider: View {
                 }
 
                 Capsule()
-                    .fill(Color.secondary.opacity(0.18))
+                    .fill(Color.secondary.opacity(contrasted(0.18, 0.42)))
                     .frame(width: mainRailWidth, height: trackHeight)
                     .position(x: railLeading + mainRailWidth / 2, y: trackY)
+
+                // The keyboard focus indicator. Traces the rail's own capsule geometry rather
+                // than boxing the control, so focus reads as part of the rail's language.
+                if focused && isInteractive {
+                    Capsule()
+                        .strokeBorder(palette.accent.opacity(0.9), lineWidth: 2)
+                        .frame(width: ringWidth + 6, height: nubSize + 6)
+                        .position(x: railLeading + ringWidth / 2, y: trackY)
+                        .allowsHitTesting(false)
+                }
 
                 ForEach(IntelligenceLevel.allCases) { stop in
                     let dotSize: CGFloat = stop == .max && orchestraAvailable ? 4 : 2
                     Circle()
                         .fill(Color.secondary.opacity(
-                            stop.fraction <= standardFraction ? 0 : 0.4))
+                            stop.fraction <= standardFraction ? 0 : contrasted(0.4, 0.85)))
                         .frame(width: dotSize, height: dotSize)
                         .position(
                             x: inset + (maxX - inset) * stop.fraction,
@@ -340,6 +485,7 @@ struct IntelligenceSlider: View {
                         value: nubStretch)
                     .animation(PanelMotion.hover(reduceMotion), value: nubVisible)
                     .animation(PanelMotion.hover(reduceMotion), value: hoveringTrack)
+                    .animation(PanelMotion.hover(reduceMotion), value: focused)
                     .animation(PanelMotion.hover(reduceMotion), value: orchestraTier)
                     .animation(
                         dragLane == nil && settled
@@ -361,7 +507,7 @@ struct IntelligenceSlider: View {
                                 .stroke(
                                     selected
                                         ? AppTheme.orchestra.opacity(0.34)
-                                        : Color.secondary.opacity(0.10),
+                                        : Color.secondary.opacity(contrasted(0.10, 0.45)),
                                     style: StrokeStyle(
                                         lineWidth: selected ? 1 : 0.75,
                                         lineCap: .round))
@@ -376,7 +522,8 @@ struct IntelligenceSlider: View {
                                 Circle()
                                     .fill(selected
                                         ? AnyShapeStyle(AppTheme.orchestra)
-                                        : AnyShapeStyle(Color.secondary.opacity(0.30)))
+                                        : AnyShapeStyle(Color.secondary
+                                            .opacity(contrasted(0.30, 0.70))))
                                     .frame(
                                         width: satelliteSize,
                                         height: satelliteSize)
@@ -390,9 +537,10 @@ struct IntelligenceSlider: View {
                             Circle()
                                 .fill(selected
                                     ? AnyShapeStyle(AppTheme.orchestra)
-                                    : AnyShapeStyle(Color.secondary.opacity(0.52)))
+                                    : AnyShapeStyle(Color.secondary
+                                        .opacity(contrasted(0.52, 0.90))))
                                 .overlay(Circle().strokeBorder(
-                                    .white.opacity(selected ? 0.75 : 0.18),
+                                    .white.opacity(selected ? 0.75 : contrasted(0.18, 0.45)),
                                     lineWidth: 0.5))
                                 .frame(
                                     width: selected ? 5.5 : 2,
@@ -510,11 +658,13 @@ struct IntelligenceSlider: View {
                    selection.fraction >= orchestraActivationProgress
                 {
                     let tier = IntelligenceOrchestraTier.orchestra
+                    if orchestraTier != tier { announcesNextRoute = true }
                     orchestraTier = tier
                 } else {
                     let landed = selection.lane == .orchestra
                         ? IntelligenceLevel.max
                         : IntelligenceSliderMath.nearestLevel(fraction: selection.fraction)
+                    if orchestraTier != nil || level != landed { announcesNextRoute = true }
                     orchestraTier = nil
                     level = landed
                 }
@@ -570,7 +720,7 @@ struct IntelligenceSlider: View {
         let dy = point.y - trackY
         let gap = orchestraX - maxX
         let dotDX = point.x - orchestraX
-        if isClick, dotDX * dotDX + dy * dy <= 64 {
+        if isClick, dotDX * dotDX + dy * dy <= orchestraClickRadius * orchestraClickRadius {
             return 1
         }
         guard gap > 0,
@@ -607,12 +757,14 @@ struct IntelligenceSlider: View {
         guard next != level || orchestraTier != nil else { return }
         orchestraTier = nil
         level = next
+        announcesNextRoute = true
         performLevelHaptic()
     }
 
     private func setOrchestraTier(_ next: IntelligenceOrchestraTier) {
         guard orchestraTier != next else { return }
         orchestraTier = next
+        announcesNextRoute = true
         performLevelHaptic()
     }
 
@@ -660,6 +812,13 @@ struct IntelligenceSlider: View {
     }
 }
 
+/// The two facts the rail's route announcement depends on, folded into one `onChange` identity
+/// so a resolution and the pending flag that precedes it can't race as separate observations.
+private struct IntelligenceRouteAnnouncement: Equatable {
+    var description: String?
+    var pending: Bool
+}
+
 /// The route chosen for the current prompt, tucked directly below the Intelligence rail. The
 /// fixed footprint keeps model-name changes from shifting the surrounding composer controls.
 /// While the classifier is waiting/running, a quiet horizontal sweep replaces the stale choice.
@@ -668,12 +827,20 @@ struct IntelligenceRoutePreview: View {
     var effort: String?
     var isPending: Bool
 
+    /// The row's height tracks its own text style: at accessibility text sizes a fixed 12pt
+    /// frame clips the model name it exists to show.
+    @ScaledMetric(relativeTo: .caption2) private var rowHeight: CGFloat = 12
+
     var body: some View {
         ZStack(alignment: .trailing) {
             if isPending {
                 IntelligenceRoutePlaceholder()
                     .transition(.opacity)
+                    // The stripes are pure skeleton — collapse them into one element that says
+                    // what they stand for, rather than leaving bare shapes in the tree.
+                    .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Choosing model and effort")
+                    .accessibilityAddTraits(.updatesFrequently)
             } else if let model, let effort {
                 Text(
                     "\(ModelCatalog.displayName(model))  ·  "
@@ -690,7 +857,7 @@ struct IntelligenceRoutePreview: View {
         }
         .font(.caption2.weight(.medium))
         .padding(.trailing, 16)
-        .frame(width: IntelligenceSlider.preferredWidth, height: 12, alignment: .trailing)
+        .frame(width: IntelligenceSlider.preferredWidth, height: rowHeight, alignment: .trailing)
         .animation(.easeInOut(duration: 0.18), value: isPending)
     }
 }
@@ -708,16 +875,26 @@ private struct IntelligenceRoutePlaceholder: View {
 /// text arrives. Each stripe owns its own clipped sweep so light never bridges the gap.
 private struct IntelligenceRoutePlaceholderStripe: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var sweep = false
 
     var width: CGFloat
 
+    /// Tracks the row it stands in for, so the skeleton keeps the text's proportions at
+    /// accessibility text sizes instead of shrinking away from it.
+    @ScaledMetric(relativeTo: .caption2) private var stripeHeight: CGFloat = 7
+
     private var highlightWidth: CGFloat { min(42, width * 0.44) }
+
+    private var fillOpacity: Double {
+        reduceTransparency || colorSchemeContrast == .increased ? 0.30 : 0.12
+    }
 
     var body: some View {
         Capsule()
-            .fill(Color.secondary.opacity(0.12))
-            .frame(width: width, height: 7)
+            .fill(Color.secondary.opacity(fillOpacity))
+            .frame(width: width, height: stripeHeight)
             .overlay(alignment: .leading) {
                 if !reduceMotion {
                     Capsule()
@@ -729,7 +906,7 @@ private struct IntelligenceRoutePlaceholderStripe: View {
                             ],
                             startPoint: .leading,
                             endPoint: .trailing))
-                        .frame(width: highlightWidth, height: 7)
+                        .frame(width: highlightWidth, height: stripeHeight)
                         .offset(x: sweep ? width : -highlightWidth)
                 }
             }

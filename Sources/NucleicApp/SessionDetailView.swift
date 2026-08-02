@@ -891,6 +891,14 @@ struct SessionDetailView: View {
         return effectiveEffort
     }
 
+    /// The resolved route spoken as part of the rail's accessibility value — the same fact the
+    /// subtext below it renders, carried on the control so assistive tech needn't go find it.
+    private var sessionRouteAccessibilityDescription: String {
+        "\(ModelCatalog.displayName(sessionPreviewModel)), "
+            + "\(ModelCatalog.effortNoun(for: sessionPreviewModel)) "
+            + ModelCatalog.effortDisplayName(sessionPreviewEffort)
+    }
+
     /// The same fixed-footprint subtext as the new-chat composer, with a transparent Menu over
     /// the resolved words so becoming interactive adds no chrome, indicator, or spacing change.
     private var sessionRouteSelectionPreview: some View {
@@ -2771,6 +2779,10 @@ struct SessionDetailView: View {
                             orchestraAvailable: isControlProject,
                             animationsSettled: !transcriptSettling,
                             composerText: draft,
+                            routeDescription: sessionRouteAccessibilityDescription,
+                            unavailableReason: isArchived
+                                ? "This chat is archived — its Intelligence level can't be changed."
+                                : nil,
                             onLevelPreviewChanged: { preview in
                                 if sliderIntelligenceLevelPreview != preview {
                                     sliderIntelligenceLevelPreview = preview

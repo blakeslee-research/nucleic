@@ -379,6 +379,10 @@ struct NewChatComposer: View {
                             orchestraAvailable: isControlProject,
                             animationsSettled: layoutAnimationsEnabled,
                             composerText: draft,
+                            routeDescription: routedAccessibilityDescription,
+                            routePending: routedPreviewPending,
+                            unavailableReason: routedRouteAvailable
+                                ? nil : routedResolution.reason,
                             onLevelPreviewChanged: { preview in
                                 if intelligenceLevelPreview != preview {
                                     intelligenceLevelPreview = preview
@@ -740,6 +744,16 @@ struct NewChatComposer: View {
         }
         guard routedPreviewModel != nil else { return nil }
         return routedPreviewResolution.effort
+    }
+
+    /// The resolved route spoken as part of the rail's own accessibility value. The subtext below
+    /// the rail already states this for sighted users; carrying it on the control means assistive
+    /// tech learns what a level will run without having to navigate to a separate element.
+    private var routedAccessibilityDescription: String? {
+        guard let model = routedPreviewModel, let effort = routedPreviewEffort else { return nil }
+        return "\(ModelCatalog.displayName(model)), "
+            + "\(ModelCatalog.effortNoun(for: model)) "
+            + ModelCatalog.effortDisplayName(effort)
     }
 
     /// Preserve the routed subtext's exact rendering and place a transparent menu hit target
