@@ -47,6 +47,23 @@ public struct GitHubOAuth: Sendable {
         return resolved.isEmpty ? nil : resolved
     }
 
+    /// Whether the token in ``GitHubCredentialStore`` came from a browser sign-in rather than being
+    /// pasted in by hand. Both land in the same Keychain slot and behave identically — this only
+    /// lets Settings say "Signed in to GitHub" honestly instead of claiming an account connection
+    /// for a PAT the user minted themselves. Deliberately *not* part of ``GitCredentialBundle``: a
+    /// runner never signs in interactively, so forwarding it would only churn the mesh payload.
+    public static let signedInKey = "nucleic.github.signedInViaOAuth"
+
+    /// True when a browser sign-in issued the token Nucleic currently holds. The flag alone isn't
+    /// trusted — this re-checks the store, so a token cleared out from under it (an applied
+    /// credential bundle, a Keychain reset) reads as signed out rather than leaving Settings
+    /// asserting an account connection that no longer exists. Settings reconciles the stored flag
+    /// against this on appear.
+    public static var isSignedIn: Bool {
+        UserDefaults.standard.bool(forKey: signedInKey)
+            && !(GitHubCredentialStore.loadToken() ?? "").isEmpty
+    }
+
     /// Where Nucleic requests the device/user code pair.
     public static let deviceCodeEndpoint = "https://github.com/login/device/code"
     /// Where Nucleic polls for the access token once the user has approved.
@@ -141,8 +158,22 @@ public struct GitHubOAuth: Sendable {
             self.interval = interval
         }
 
-        /// The verification page as a `URL`, for opening in the browser.
-        public var verificationURL: URL? { URL(string: verificationURI) }
+        /// The verification page to open, with the user code appended as a `user_code` query
+        /// parameter so GitHub can pre-fill it and the user doesn't have to retype it.
+        ///
+        /// GitHub does **not** return RFC 8628's `verification_uri_complete` (verified against the
+        /// live endpoint: the response carries only the five fields above), so Nucleic composes the
+        /// link itself. GitHub carries the parameter through its own sign-in redirect — a logged-out
+        /// user gets bounced to `/login?return_to=…user_code%3D…` and lands back here with it intact —
+        /// so it survives the worst case of the user not being signed in yet. Should GitHub ever
+        /// ignore the parameter, the page just renders its empty code box: exactly what the user
+        /// would have seen without it, with the code still on screen and on their clipboard.
+        public var verificationURL: URL? {
+            guard var components = URLComponents(string: verificationURI) else { return nil }
+            components.queryItems = (components.queryItems ?? [])
+                + [URLQueryItem(name: "user_code", value: userCode)]
+            return components.url
+        }
     }
 
     /// Step 1: ask GitHub for a device/user code pair. The caller then shows `userCode` and opens

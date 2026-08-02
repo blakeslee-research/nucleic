@@ -57,7 +57,27 @@ struct GitHubOAuthTests {
         #expect(device.verificationURI == "https://github.com/login/device")
         #expect(device.expiresIn == 899)
         #expect(device.interval == 5)
-        #expect(device.verificationURL?.absoluteString == "https://github.com/login/device")
+    }
+
+    /// GitHub returns no `verification_uri_complete`, so Nucleic appends the user code itself — the
+    /// difference between the user retyping `WDJB-MJHT` and the page arriving with it filled in.
+    @Test func verificationURLCarriesTheUserCode() throws {
+        let device = try #require(GitHubOAuth.deviceCode(from: Data(Self.deviceCodeBody.utf8)))
+        #expect(
+            device.verificationURL?.absoluteString
+                == "https://github.com/login/device?user_code=WDJB-MJHT")
+    }
+
+    /// A `verification_uri` that already has a query keeps it — the code is appended, not swapped in.
+    @Test func verificationURLPreservesAnExistingQuery() throws {
+        let body = """
+            {"device_code":"dc","user_code":"AAAA-BBBB",\
+            "verification_uri":"https://github.example.com/login/device?flow=x"}
+            """
+        let device = try #require(GitHubOAuth.deviceCode(from: Data(body.utf8)))
+        #expect(
+            device.verificationURL?.absoluteString
+                == "https://github.example.com/login/device?flow=x&user_code=AAAA-BBBB")
     }
 
     @Test func deviceCodeDefaultsIntervalAndVerificationURI() throws {
