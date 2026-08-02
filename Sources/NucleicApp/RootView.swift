@@ -58,6 +58,9 @@ struct RootView: View {
     /// Current sidebar width, used to drop the second trailing swipe action (Delete)
     /// when the column is too narrow to fit both buttons without clipping.
     @State private var sidebarWidth: CGFloat = 0
+    /// Measured height of the detail pane, handed to the floating new-chat composer so its
+    /// sheet can size its fixed stage (see `NewChatComposerSheet`) to the window.
+    @State private var detailPaneHeight: CGFloat = 0
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
     @State private var sidebarColumn = SidebarColumnController()
@@ -273,8 +276,10 @@ struct RootView: View {
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
+            // The floating composer sizes its fixed stage from the pane it presents over.
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { detailPaneHeight = $0 }
             .sheet(item: $store.newChatComposerRequest) { request in
-                NewChatComposerSheet(request: request)
+                NewChatComposerSheet(request: request, parentHeight: detailPaneHeight)
             }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }

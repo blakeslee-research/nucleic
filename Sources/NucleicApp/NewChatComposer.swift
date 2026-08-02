@@ -41,6 +41,11 @@ struct NewChatComposer: View {
     /// carry an input bar; everywhere else leaves it at `ChatInputField.restingHeight`. The field
     /// still grows past this with the text.
     var minEntryHeight: CGFloat = 0
+    /// Ceiling on the text entry's height, set by the floating panel so the whole card always
+    /// fits its fixed-size stage (see `NewChatComposerSheet`); past it the field scrolls
+    /// internally. `nil` (inline hosts) leaves the coordinator's half-window cap as the only
+    /// ceiling.
+    var maxEntryHeight: CGFloat?
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
@@ -91,6 +96,19 @@ struct NewChatComposer: View {
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
     private let sendButtonWidth: CGFloat = 28
+
+    /// The floating panel's card width — shared with `NewChatComposerSheet`, whose fixed
+    /// stage must match it exactly.
+    static let floatingWidth: CGFloat = 720
+
+    /// The text entry's laid-out height: the fitted height (floored for the home hero
+    /// presentation), clamped to the floating stage's ceiling when one is set — the field
+    /// scrolls internally past it.
+    private var entryFrameHeight: CGFloat {
+        let fitted = max(composerHeight, minEntryHeight)
+        guard let maxEntryHeight else { return fitted }
+        return min(fitted, maxEntryHeight)
+    }
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -153,7 +171,7 @@ struct NewChatComposer: View {
                 composerCore
             }
             .padding(20)
-            .frame(width: 720)
+            .frame(width: Self.floatingWidth)
             // The destination selector replaced the Cancel button on the project row, so carry
             // Cancel's Escape-to-dismiss here (clicking outside the panel also dismisses — see
             // NewChatComposerSheet).
@@ -314,7 +332,7 @@ struct NewChatComposer: View {
                     // the mesh start verb / have no worktree (the attach button is already disabled).
                     onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
                     onDropTargetedChanged: { composerDropTargeted = $0 })
-                    .frame(height: max(composerHeight, minEntryHeight))
+                    .frame(height: entryFrameHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     // A persistent lavender ring cues a Nucleic Control project. When Orchestra
@@ -1296,16 +1314,48 @@ extension PurposeVerdict {
 /// Floating ⌘N / ⌘⇧N presentation of the new-chat composer. Owns a transient draft (so a
 /// quick-launch message never bleeds into the home bar's persisted draft) and hands
 /// `NewChatComposer` the `floating` flag that adds its titled header and self-dismiss.
+///
+/// The card is presented on a fixed-size, transparent *stage*: the sheet window is sized once
+/// (to the stage) and never live-resizes; the glass card grows and shrinks centered inside it
+/// in pure SwiftUI layout, and the text entry is capped so the card can never outgrow the
+/// stage (past the cap it scrolls internally). This shape is deliberate. Sizing the sheet
+/// window to the card — the obvious approach — makes the window resize on every line typed,
+/// and that live-resize path has wedged repeatedly (macOS 26/27): past a few lines the sheet
+/// window's size freezes while its centered *position* keeps tracking the growing ideal
+/// height, so the panel slides down the screen with its content vertically squashed to fit
+/// the stale window (measured: a frozen 720×252 window with line spacing compressed by
+/// exactly stale/ideal). Two earlier fixes tuned feedback loops around that resize (scroller
+/// oscillation, the half-window cap circularity); taking the window resize out of the loop
+/// entirely is the one that can't regress.
 struct NewChatComposerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let request: NewChatComposerRequest
+    /// Height of the detail pane hosting this sheet (measured by `RootView`), from which the
+    /// stage takes its fixed height. Changes only when the app window itself resizes — the one
+    /// remaining (and unproblematic) cause of a sheet-window resize.
+    var parentHeight: CGFloat = 0
     @State private var draft = ""
+
+    /// Vertical chrome around the text entry at its tallest — paddings, header, project row,
+    /// a staged-attachments bar, and the mode/model row — reserved out of the stage so the
+    /// card never outgrows it.
+    private static let entryChromeReserve: CGFloat = 220
+
+    /// The stage's fixed height: generous enough for the entry to grow to roughly half the
+    /// window (parity with the coordinator's cap in `ChatInputField`), while always leaving
+    /// the sheet comfortable margins inside its parent. Falls back to a sane constant before
+    /// the first geometry pass lands.
+    private var stageHeight: CGFloat {
+        guard parentHeight > 0 else { return 560 }
+        return max(300, min(parentHeight - 80, parentHeight / 2 + Self.entryChromeReserve))
+    }
 
     var body: some View {
         NewChatComposer(
             draft: $draft, floating: true,
             background: request.background,
-            initialEphemeral: request.ephemeral)
+            initialEphemeral: request.ephemeral,
+            maxEntryHeight: max(60, stageHeight - Self.entryChromeReserve))
             // The panel keeps its own rounded card chrome; the sheet shrink-wraps it into a
             // compact popover bar (it is not meant to fill the window). The card is backed by
             // the system Liquid Glass material so it samples and refracts the window behind it.
@@ -1316,9 +1366,12 @@ struct NewChatComposerSheet: View {
             // panel a hit shape over its whole rounded rect so those interior clicks are absorbed;
             // only the surrounding space (outside this shape) still reaches the backdrop.
             .contentShape(.rect(cornerRadius: 16))
+            // The fixed stage (see the type comment): the card floats centered in it, and the
+            // sheet window takes this constant size instead of tracking the card.
+            .frame(width: NewChatComposer.floatingWidth, height: stageHeight)
             // A click in the empty space around the panel dismisses it — the click-outside-to-close
             // feel of a popover. The panel's hit shape above intercepts clicks within its bounds,
-            // so only the surrounding space dismisses.
+            // so only the stage space around it dismisses.
             .background {
                 Rectangle().fill(.black.opacity(0.001))
                     .contentShape(Rectangle())
