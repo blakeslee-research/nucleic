@@ -77,10 +77,10 @@ struct EditableCodeBlock: View {
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    // This block scrolls sideways only; vertical wheel events belong to
+                    // the transcript behind it.
+                    .background(CrossAxisScrollPassthrough())
             }
-            // Same rule on the read-only side: a block whose code fits doesn't rubber-band
-            // or claim the wheel, it just lets the transcript scroll.
-            .scrollBounceBehavior(.basedOnSize)
         }
     }
 
@@ -304,9 +304,49 @@ final class CodeBlockScrollView: NSScrollView {
 
     override func scrollWheel(with event: NSEvent) {
         guard scrollsVertically else {
-            nextResponder?.scrollWheel(with: event)
+            // Hand the event to the transcript's scroll view directly. Walking the responder
+            // chain instead can dead-end on a SwiftUI host view that neither scrolls nor
+            // forwards, which reads to the user as scrolling being dead over a code block.
+            if let transcript = enclosingScrollView {
+                transcript.scrollWheel(with: event)
+            } else {
+                nextResponder?.scrollWheel(with: event)
+            }
             return
         }
         super.scrollWheel(with: event)
+    }
+}
+
+/// Stops a horizontally-scrolling block from swallowing vertical scrolls.
+///
+/// A SwiftUI `ScrollView(.horizontal)` is an `NSScrollView` that, left alone, keeps elastic
+/// bounce on *both* axes — so it accepts a vertical wheel event, rubber-bands a few points,
+/// and the transcript underneath never moves. Turning off vertical elasticity leaves it with
+/// nothing to do on that axis, and AppKit passes the event up to the enclosing scroll view.
+/// Sideways scrolling through a long line is untouched.
+///
+/// Reaches its scroll view the way `SidebarScrollElasticityConfigurator` does: an invisible
+/// host inside the content walks up to the nearest enclosing `NSScrollView`.
+private struct CrossAxisScrollPassthrough: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        // Not in the view tree yet during makeNSView; the MainActor hop lets it resolve first.
+        Task { @MainActor in configure(from: view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        // Reassert in case SwiftUI rebuilt the scroll view under us.
+        Task { @MainActor in configure(from: nsView) }
+    }
+
+    @MainActor
+    private func configure(from view: NSView) {
+        guard let scrollView = view.enclosingScrollView else { return }
+        if scrollView.verticalScrollElasticity != .none {
+            scrollView.verticalScrollElasticity = .none
+        }
+        if scrollView.hasVerticalScroller { scrollView.hasVerticalScroller = false }
     }
 }
