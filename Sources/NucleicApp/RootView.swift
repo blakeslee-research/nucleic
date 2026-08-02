@@ -58,6 +58,9 @@ struct RootView: View {
     /// Current sidebar width, used to drop the second trailing swipe action (Delete)
     /// when the column is too narrow to fit both buttons without clipping.
     @State private var sidebarWidth: CGFloat = 0
+    /// Measured height of the detail pane, handed to the floating new-chat composer so its
+    /// sheet can size its fixed stage (see `NewChatComposerSheet`) to the window.
+    @State private var detailPaneHeight: CGFloat = 0
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
     @State private var sidebarColumn = SidebarColumnController()
@@ -76,6 +79,7 @@ struct RootView: View {
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
+    @AppStorage(HighContrast.enabledKey) private var highContrast = false
 
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
@@ -97,6 +101,20 @@ struct RootView: View {
     private func palette(for project: ProjectSummary) -> AppPalette {
         AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
                         controlled: project.isNucleicControlled)
+    }
+
+    /// Runs a state change that opens an alert/sheet/dialog *after* the context menu that asked
+    /// for it has finished tearing down.
+    ///
+    /// Flipping the presentation state straight from a `contextMenu` button lands while AppKit is
+    /// still dismissing the NSMenu, and a window-modal presentation begun against that window is
+    /// silently dropped. The binding stays true, so nothing appears until some *other*
+    /// presentation churns this window's presentation machinery and flushes the pending one:
+    /// right-click → "Rename" does nothing, then the chat header's "Rename" opens its own alert,
+    /// and dismissing that finally surfaces the sidebar's. One main-loop hop puts the mutation
+    /// after the menu is gone, so the popup shows on the first ask.
+    private func afterContextMenuDismissal(_ mutate: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async { MainActor.assumeIsolated(mutate) }
     }
 
     var body: some View {
@@ -258,8 +276,10 @@ struct RootView: View {
             // the traffic lights. Hosting from the detail pane confines it there.
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
+            // The floating composer sizes its fixed stage from the pane it presents over.
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { detailPaneHeight = $0 }
             .sheet(item: $store.newChatComposerRequest) { request in
-                NewChatComposerSheet(request: request)
+                NewChatComposerSheet(request: request, parentHeight: detailPaneHeight)
             }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
@@ -315,7 +335,17 @@ struct RootView: View {
         // that smears in the adjacent BuildBanner color. The Settings window has no such
         // opaque fill, which is why its identical sidebar material reads as clear glass.
         .background { WindowTranslucencyConfigurator() }
+        // A bannered (non-release) build tints the whole unified toolbar, so recolor the AppKit
+        // title that sits in it — the toolbar buttons handle themselves via `.channelBannerHeader()`.
+        .background { WindowTitleTint(title: windowTitle) }
         .preferredColorScheme(appearance.colorScheme)
+        // High Contrast swaps values *inside* the theme's `NSColor` providers, which AppKit only
+        // re-resolves on an appearance change — so re-key the tree on the setting to force every
+        // one of them to run again. Only ever costs a rebuild when the user flips the toggle.
+        .id(highContrast)
+        // Soften the default near-black used by unstyled labels and sidebar titles in light mode.
+        // Explicit semantic/categorical foreground styles below still take precedence.
+        .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
         .environment(panels)
@@ -497,7 +527,7 @@ struct RootView: View {
             // read far too tall. The first project header's top inset carries the separation.
             topModeSection
             if store.sidebarProjects.isEmpty {
-                Text("Add a project to begin").foregroundStyle(.secondary)
+                Text("Add a project to begin").foregroundStyle(AppTheme.softText)
             }
             // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
             // list style indents everything nested inside a Section (to reserve room
@@ -537,7 +567,7 @@ struct RootView: View {
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                     if sessions.isEmpty && !searching {
-                        Text("No chats yet").font(.caption).foregroundStyle(.secondary)
+                        Text("No chats yet").font(.caption).foregroundStyle(AppTheme.softText)
                     }
                     // Collapsed projects show only their top few chats; the footer below toggles
                     // it. A search overrides the collapse so every match is visible.
@@ -860,7 +890,7 @@ struct RootView: View {
                         if project.isRemote {
                             Image(systemName: "globe")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppTheme.softText)
                                 .help("\(project.name) is on \(project.hostLabel ?? "another Mac")"
                                     + " — mirrored live over the mesh")
                         }
@@ -870,7 +900,7 @@ struct RootView: View {
                         if move == nil {
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(AppTheme.softTextDim)
                         } else {
                             Text("Moving, this may take a while…")
                                 .font(.caption.weight(.semibold))
@@ -890,14 +920,16 @@ struct RootView: View {
                     // still carry the full menu).
                     if let localProject {
                         Button("Rename…") {
-                            renameProjectDraft = localProject.name
-                            renamingProject = localProject
+                            afterContextMenuDismissal {
+                                renameProjectDraft = localProject.name
+                                renamingProject = localProject
+                            }
                         }
                         // A controlled repo is already under ~/.nucleic/control/ and can't be moved
                         // or released, so offer the conversion only for non-controlled projects.
                         if !localProject.isNucleicControlled {
                             Button("Convert to Nucleic Control…") {
-                                convertingProject = localProject
+                                afterContextMenuDismissal { convertingProject = localProject }
                             }
                         }
                         Divider()
@@ -905,7 +937,7 @@ struct RootView: View {
                             Task { await store.setProjectArchived(localProject.id, true) }
                         }
                         Button("Delete Project…", role: .destructive) {
-                            deletingProject = localProject
+                            afterContextMenuDismissal { deletingProject = localProject }
                         }
                     }
                 }
@@ -957,7 +989,7 @@ struct RootView: View {
                         } else {
                             Image(systemName: "checkmark.circle")
                                 .font(.title3)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppTheme.softText)
                         }
                     }
                     .buttonStyle(.plain)
@@ -996,7 +1028,7 @@ struct RootView: View {
                                 ProgressView().controlSize(.mini)  // spinning ⇒ actively working
                             }
                             Text(move.phase)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppTheme.softText)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             Button("Cancel") { store.cancelMove(project.id) }
@@ -1031,12 +1063,12 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .frame(width: 8, alignment: .leading)
                 Text("Archived (\(count))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -1060,12 +1092,12 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(collapsed ? 0 : 90))
                     .frame(width: 8, alignment: .leading)
                 Text(collapsed ? "Show \(total - collapsedSessionLimit) more" : "Show less")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -1084,12 +1116,12 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(archivedProjectsExpanded ? 90 : 0))
                     .frame(width: 8, alignment: .leading)
                 Text("Archived Projects (\(count))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)
             }
             .contentShape(Rectangle())
@@ -1105,7 +1137,7 @@ struct RootView: View {
         HStack(spacing: 4) {
             Text(project.name)
                 .font(.callout.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.softText)
                 .textCase(nil)
             if project.isNucleicControlled {
                 Image(systemName: "atom")
@@ -1123,7 +1155,7 @@ struct RootView: View {
             }
             Divider()
             Button("Delete Project…", role: .destructive) {
-                deletingProject = project
+                afterContextMenuDismissal { deletingProject = project }
             }
         }
     }
@@ -1136,10 +1168,10 @@ struct RootView: View {
         HStack(spacing: 6) {
             Image(systemName: "checklist")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.softText)
             Text("To-dos (\(count))")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppTheme.softText)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 4)
@@ -1159,7 +1191,7 @@ struct RootView: View {
             HStack(spacing: 6) {
                 Image(systemName: "circle")
                     .font(.system(size: 7))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(AppTheme.softTextDim)
                     .frame(width: 8, alignment: .leading)
                 Text(display)
                     .font(.callout)
@@ -1285,8 +1317,10 @@ struct RootView: View {
                         Divider()
                     }
                     Button("Rename…", systemImage: "pencil") {
-                        renameSessionDraft = summary.title
-                        renamingSession = summary
+                        afterContextMenuDismissal {
+                            renameSessionDraft = summary.title
+                            renamingSession = summary
+                        }
                     }
                     Button(summary.favorite ? "Unfavorite" : "Favorite",
                            systemImage: summary.favorite ? "star.slash" : "star") {
@@ -1367,10 +1401,10 @@ struct RootView: View {
                 HStack(spacing: 4) {
                     Text(pending.titleLine).lineLimit(1)
                     Image(systemName: "globe")
-                        .font(.system(size: 8)).foregroundStyle(.secondary)
+                        .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                 }
                 Text(store.pendingCovalenceStatus(pending))
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
             }
             Spacer()
         }
@@ -1399,6 +1433,7 @@ private extension SessionSummary {
 
 struct SessionRow: View {
     @Environment(\.appPalette) private var palette
+    @Environment(\.colorScheme) private var colorScheme
     let summary: SessionSummary
     var isSelected: Bool = false
     /// Blocked in the `LockManager` queue — the status dot becomes an hourglass so the
@@ -1427,6 +1462,16 @@ struct SessionRow: View {
     /// Nil under a remote project header (the header's globe already says it) and for local rows.
     var remoteHostName: String? = nil
 
+    /// The dark selection still needs light glyphs. The much softer light selection lets each
+    /// glyph keep its normal semantic color instead of turning into a low-contrast white mark.
+    private var selectionNeutral: Color {
+        isSelected && colorScheme == .dark ? .white : AppTheme.softText
+    }
+
+    private var selectionAccent: Color {
+        isSelected && colorScheme == .dark ? .white : palette.accent
+    }
+
     var body: some View {
         HStack(spacing: 6) {
             if isWaitingForLock {
@@ -1452,49 +1497,47 @@ struct SessionRow: View {
                     // marker; the source name rides its tooltip so it doesn't crowd the row.
                     if let arrivedFromName {
                         Image(systemName: "arrow.down.forward")
-                            .font(.system(size: 8)).foregroundStyle(.secondary)
+                            .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                             .help("Arrived from \(arrivedFromName)")
                     }
                 }
                 HStack(spacing: 4) {
                     if let projectName {
                         Text(projectName)
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
                         // A chat on a peer Mac carries the same globe its project header
                         // shows, so a Recents row (which has no header above it) still reads
                         // its origin at a glance.
                         if let remoteHostName {
                             Image(systemName: "globe")
-                                .font(.system(size: 8)).foregroundStyle(.secondary)
+                                .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                                 .help("On \(remoteHostName) — mirrored live over the mesh")
                         }
-                        Text("·").font(.caption2).foregroundStyle(.tertiary)
+                        Text("·").font(.caption2).foregroundStyle(AppTheme.softTextDim)
                     }
                     if let movedToName {
                         Image(systemName: "arrow.up.forward")
-                            .font(.system(size: 8)).foregroundStyle(.secondary)
+                            .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                         Text("Moved to \(movedToName)")
-                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
                     } else {
                         Text(summary.statusLabel)
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .font(.caption2).foregroundStyle(AppTheme.softText)
                     }
                     if movedToName == nil, let foldedHost = summary.foldedHostLabel {
                         // A chat running on another device — a peer Mac or a Covalence Cloud runner
                         // — folded under this Mac's section for the same project (every device holds
                         // the same projects, so the header is shared and the row says where it runs).
-                        // White on the selection highlight so it stays legible.
                         Image(systemName: "globe").font(.system(size: 8))
-                            .foregroundStyle(isSelected ? Color.white : .secondary)
+                            .foregroundStyle(selectionNeutral)
                             .help("Runs on \(foldedHost) — mirrored live over the mesh")
                             .accessibilityLabel("On \(foldedHost)")
                     }
                     if movedToName == nil, summary.auto {
-                        // Against the mid-gray selection highlight the saturated teal
-                        // accent nearly disappears; switch to high-contrast white when
-                        // the row is selected so the bolt stays legible.
+                        // The deep dark-mode selection needs white; the subtle light-mode
+                        // selection leaves the semantic accent legible as-is.
                         Image(systemName: "bolt.fill").font(.system(size: 8))
-                            .foregroundStyle(isSelected ? Color.white : palette.accent)
+                            .foregroundStyle(selectionAccent)
                     }
                     if movedToName == nil, isOrchestraActive {
                         // Orchestration mode marker, sat beside the Auto bolt. Always the
@@ -1511,11 +1554,11 @@ struct SessionRow: View {
                         // and nothing's happened since — a glanceable marker, sat directly
                         // beside the Auto bolt. Cleared once a new turn lands, or by a
                         // later failed/conflict autoship (which never lights this). White
-                        // on the selection highlight so it stays legible. Suppressed when
+                        // on the dark selection highlight so it stays legible. Suppressed when
                         // autoship failed or a conflict is pending (the warning below takes
                         // precedence).
                         Image(systemName: "shippingbox.fill").font(.system(size: 8))
-                            .foregroundStyle(isSelected ? Color.white : palette.accent)
+                            .foregroundStyle(selectionAccent)
                             .accessibilityLabel("Autoship ran")
                     }
                 }
@@ -1540,14 +1583,15 @@ struct SessionRow: View {
             }
             if let diff = summary.diffStat, diff.filesChanged > 0 {
                 Text("+\(diff.added) −\(diff.removed)")
-                    .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    .font(.caption2.monospaced()).foregroundStyle(AppTheme.softText)
             }
             if movedToName == nil, summary.unseenCompletion {
                 // Unread dot: the chat finished its work and the user hasn't opened it
-                // yet. Cleared the moment they do. White on the selection highlight so
-                // it stays legible (the row can't be both selected and unread for long,
-                // but selection can land before the open-driven clear).
-                Circle().fill(isSelected ? Color.white : palette.accent)
+                // yet. Cleared the moment they do. It keeps the semantic accent on the soft
+                // light selection and switches to white on the deeper dark selection (the row
+                // can't be both selected and unread for long, but selection can land before the
+                // open-driven clear).
+                Circle().fill(selectionAccent)
                     .frame(width: 7, height: 7)
                     .accessibilityLabel("Unread — completed")
             }

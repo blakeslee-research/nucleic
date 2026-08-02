@@ -9,25 +9,35 @@ enum AppTheme {
     /// Background for the main (detail) surface.
     static let background = dynamic(
         light: NSColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 1),
-        dark: NSColor(srgbRed: 0.04, green: 0.045, blue: 0.055, alpha: 1))
+        dark: NSColor(srgbRed: 0.04, green: 0.045, blue: 0.055, alpha: 1),
+        contrastLight: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
     /// A distinctly different panel for the sidebar so it reads as a separate column.
     static let sidebar = dynamic(
         light: NSColor(srgbRed: 0.92, green: 0.925, blue: 0.94, alpha: 1),
-        dark: NSColor(srgbRed: 0.06, green: 0.065, blue: 0.075, alpha: 1))
+        dark: NSColor(srgbRed: 0.06, green: 0.065, blue: 0.075, alpha: 1),
+        contrastLight: NSColor(srgbRed: 0.87, green: 0.875, blue: 0.89, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0.02, green: 0.02, blue: 0.03, alpha: 1))
     /// A lifted surface for cards/rows so they separate cleanly from the background.
     static let surface = dynamic(
         light: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
-        dark: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.15, alpha: 1))
+        dark: NSColor(srgbRed: 0.12, green: 0.13, blue: 0.15, alpha: 1),
+        contrastLight: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0.17, green: 0.18, blue: 0.21, alpha: 1))
     /// Neutral gray for the sidebar's selected-row highlight. A saturated accent
     /// capsule drowns out the status dot and icons in the row; a gray lets that
     /// per-row iconography read through while still marking the active chat.
     static let selection = dynamic(
-        light: NSColor(srgbRed: 155.0 / 255.0, green: 158.0 / 255.0, blue: 165.0 / 255.0, alpha: 1),
-        dark: NSColor(srgbRed: 0.34, green: 0.35, blue: 0.38, alpha: 1))
+        light: NSColor(srgbRed: 0.815, green: 0.82, blue: 0.838, alpha: 1),
+        dark: NSColor(srgbRed: 0.34, green: 0.35, blue: 0.38, alpha: 1),
+        contrastLight: NSColor(srgbRed: 0.70, green: 0.71, blue: 0.74, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0.46, green: 0.47, blue: 0.51, alpha: 1))
     /// Subtle hairline for borders/dividers.
     static let hairline = dynamic(
         light: NSColor(white: 0, alpha: 0.10),
-        dark: NSColor(white: 1, alpha: 0.12))
+        dark: NSColor(white: 1, alpha: 0.12),
+        contrastLight: NSColor(white: 0, alpha: 0.34),
+        contrastDark: NSColor(white: 1, alpha: 0.40))
     /// Tint for the home dashboard's usage-card progress bars and percentages at
     /// normal utilization. Deliberately softer than the saturated `palette.accent`:
     /// on the white card the accent reads as a harsh dark stripe in light mode, and
@@ -41,8 +51,47 @@ enum AppTheme {
     /// a soft off-white on the deep dark background reads calmly at night instead
     /// of glowing, and a near-black (not 0) keeps light mode from feeling harsh.
     static let primaryText = dynamic(
-        light: NSColor(srgbRed: 0.24, green: 0.24, blue: 0.27, alpha: 1),
-        dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1))
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 1),
+        dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1),
+        contrastLight: NSColor(srgbRed: 0.06, green: 0.06, blue: 0.08, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 1))
+    /// Default label color for views that do not choose a semantic foreground explicitly.
+    /// Light mode uses the same softened near-black as prose; dark mode delegates to AppKit's
+    /// label color so applying this at the window root does not alter the existing dark theme.
+    static let defaultText = dynamic(
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 1),
+        dark: .labelColor,
+        contrastLight: NSColor(srgbRed: 0.06, green: 0.06, blue: 0.08, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 1))
+    /// The soft, secondary label used by the sidebar's supporting text — the "Archived (3)" /
+    /// "Show less" disclosures, a row's project name and status word ("Done", "Running"), and
+    /// the "Resolved by …" line in a transcript. AppKit's `.secondary` is a 50%-alpha black in
+    /// light mode, which sits noticeably paler on the sidebar's tinted panel than it does on
+    /// white; this is an opaque gray picked to stay clearly readable there while still reading
+    /// as subordinate to `primaryText`. Dark mode delegates to the system secondary label, which
+    /// already lands right against the deep background.
+    static let softText = dynamic(
+        light: NSColor(srgbRed: 0.36, green: 0.36, blue: 0.40, alpha: 1),
+        dark: .secondaryLabelColor,
+        contrastLight: NSColor(srgbRed: 0.18, green: 0.18, blue: 0.21, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0.84, green: 0.85, blue: 0.87, alpha: 1))
+    /// One step below ``softText`` for the least important marks beside it — the "·" separator
+    /// between a row's project name and status, and the identity fingerprint trailing a
+    /// "Resolved by" line. Still darker in light mode than the system `.tertiary` it replaces.
+    static let softTextDim = dynamic(
+        light: NSColor(srgbRed: 0.50, green: 0.50, blue: 0.54, alpha: 1),
+        dark: .tertiaryLabelColor,
+        contrastLight: NSColor(srgbRed: 0.30, green: 0.30, blue: 0.34, alpha: 1),
+        contrastDark: NSColor(srgbRed: 0.72, green: 0.73, blue: 0.76, alpha: 1))
+    /// Label color for the *selected* segment of the sidebar's mode switcher (Recents / Systems /
+    /// Control). Deliberately not `.primary`: against the switcher's pale pill in light mode a
+    /// full-strength black label reads heavier than the row titles beneath it, so this lifts it
+    /// to a softer near-black. Dark mode keeps the system label color.
+    static let switcherSelectedText = dynamic(
+        light: NSColor(srgbRed: 0.40, green: 0.40, blue: 0.44, alpha: 1),
+        dark: .labelColor,
+        contrastLight: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.13, alpha: 1),
+        contrastDark: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
     /// The signature orchestra gold — the orchestration mode's accent for the effort pill,
     /// the composer's animated glow, and the multi-agent transcript cards. A rich amber-gold
     /// in light mode (dark enough to read on white); a bright, warm gold in dark so it glows
@@ -53,11 +102,47 @@ enum AppTheme {
         dark: NSColor(srgbRed: 1.0, green: 0.82, blue: 0.34, alpha: 1))
 
     /// A `Color` that resolves to `light`/`dark` against the view's effective
-    /// appearance (driven by `.preferredColorScheme`).
-    private static func dynamic(light: NSColor, dark: NSColor) -> Color {
+    /// appearance (driven by `.preferredColorScheme`). When High Contrast is on
+    /// (Settings → Appearance → Vision) the `contrast*` variants are used instead; pass them
+    /// wherever a color carries real meaning, and omit them for decorative fills that are
+    /// already fine as-is.
+    private static func dynamic(
+        light: NSColor,
+        dark: NSColor,
+        contrastLight: NSColor? = nil,
+        contrastDark: NSColor? = nil
+    ) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
-            AppearanceClassifier.isDark(appearance) ? dark : light
+            let isDark = AppearanceClassifier.isDark(appearance)
+            if HighContrast.isEnabled, let boosted = isDark ? contrastDark : contrastLight {
+                return boosted
+            }
+            return isDark ? dark : light
         })
+    }
+}
+
+/// High Contrast (Settings → Appearance → Vision). Widens the theme's separation for low
+/// vision: pure white/black window backgrounds, near-full-strength label colors, a much darker
+/// (or lighter) sidebar selection, and hairlines heavy enough to actually delimit a card.
+/// Independent of ``ColorVisionMode`` — that one remaps *hues* for color-vision deficiency,
+/// this one raises *luminance* separation — so the two can be on together.
+enum HighContrast {
+    static let enabledKey = "nucleic.appearance.highContrast"
+
+    /// Cached mirror of the stored flag. The dynamic-color providers above run en masse on the
+    /// main thread during render (see ``AppearanceClassifier`` for why that path is kept cheap),
+    /// so they read this rather than hitting `UserDefaults` on every single resolve.
+    /// Main-thread-only: written from the settings toggle, read from the render pass.
+    nonisolated(unsafe) private(set) static var isEnabled =
+        UserDefaults.standard.bool(forKey: enabledKey)
+
+    /// Re-read the stored flag. An `NSColor` dynamic provider only re-resolves on an *appearance*
+    /// change, so flipping this alone would leave the already-resolved colors on screen — the
+    /// window root is `.id`-keyed on the same stored value, which rebuilds the tree and forces
+    /// every provider to run again against the new setting.
+    static func refresh() {
+        isEnabled = UserDefaults.standard.bool(forKey: enabledKey)
     }
 }
 
@@ -259,6 +344,13 @@ struct AppPalette: Equatable {
     /// the AI sidebar segment's snowflake/glow.
     var frozen: Color
     var activityBase: Color
+    /// Higher-contrast text variants for the small categorical log lines in a transcript.
+    /// Fill/status colors can stay vivid in light mode, but those same bright values wash out
+    /// against the transcript background when used as text (amber is the clearest offender).
+    /// Their dark-mode side deliberately matches the existing night-softened palette.
+    var logAttention: Color
+    var logSuccess: Color
+    var logDanger: Color
 
     static func make(_ mode: ColorVisionMode, controlled: Bool = false) -> AppPalette {
         // Cached so the resolved (dark-softened) colors keep a stable identity
@@ -296,40 +388,58 @@ struct AppPalette: Equatable {
     private static func base(_ mode: ColorVisionMode) -> AppPalette {
         switch mode {
         case .standard:
-            AppPalette(
+            let attention = Color(red: 1.00, green: 0.65, blue: 0.15)
+            let success = Color(red: 0.30, green: 0.80, blue: 0.45)
+            let danger = Color(red: 0.92, green: 0.34, blue: 0.34)
+            return AppPalette(
                 accent: Color(red: 0.04, green: 0.52, blue: 0.50),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
                 active: Color(red: 0.20, green: 0.55, blue: 0.95),      // blue
-                attention: Color(red: 1.00, green: 0.65, blue: 0.15),  // amber
-                success: Color(red: 0.30, green: 0.80, blue: 0.45),    // green
+                attention: attention,                                  // amber
+                success: success,                                      // green
                 paused: Color(red: 0.62, green: 0.49, blue: 0.93),     // purple
-                danger: Color(red: 0.92, green: 0.34, blue: 0.34),     // red
+                danger: danger,                                        // red
                 frozen: Color(red: 0.26, green: 0.64, blue: 0.96),     // cold "iced" blue
-                activityBase: Color(red: 0.30, green: 0.80, blue: 0.45))
+                activityBase: Color(red: 0.30, green: 0.80, blue: 0.45),
+                logAttention: textTone(light: Color(red: 0.61, green: 0.36, blue: 0.03), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.12, green: 0.47, blue: 0.24), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.70, green: 0.18, blue: 0.20), darkSource: danger))
         case .deuteranopia, .protanopia:
             // Okabe–Ito-derived: avoids relying on red↔green separation.
-            AppPalette(
+            let attention = Color(red: 0.90, green: 0.62, blue: 0.00)
+            let success = Color(red: 0.34, green: 0.71, blue: 0.91)
+            let danger = Color(red: 0.84, green: 0.37, blue: 0.00)
+            return AppPalette(
                 accent: Color(red: 0.00, green: 0.50, blue: 0.58),     // deep teal — 4.5:1 on white text
                 neutral: .gray,
                 active: Color(red: 0.00, green: 0.45, blue: 0.70),     // blue
-                attention: Color(red: 0.90, green: 0.62, blue: 0.00),  // orange
-                success: Color(red: 0.34, green: 0.71, blue: 0.91),    // sky blue
+                attention: attention,                                  // orange
+                success: success,                                      // sky blue
                 paused: Color(red: 0.80, green: 0.47, blue: 0.65),     // reddish purple
-                danger: Color(red: 0.84, green: 0.37, blue: 0.00),     // vermillion
+                danger: danger,                                        // vermillion
                 frozen: Color(red: 0.20, green: 0.58, blue: 0.86),     // cool sky blue
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70),
+                logAttention: textTone(light: Color(red: 0.56, green: 0.35, blue: 0.00), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.02, green: 0.39, blue: 0.59), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.64, green: 0.25, blue: 0.00), darkSource: danger))
         case .tritanopia:
             // Blue↔yellow weak; red↔green is intact, so lean on those plus magenta.
-            AppPalette(
+            let attention = Color(red: 0.85, green: 0.20, blue: 0.46)
+            let success = Color(red: 0.00, green: 0.45, blue: 0.70)
+            let danger = Color(red: 0.79, green: 0.10, blue: 0.15)
+            return AppPalette(
                 accent: Color(red: 0.46, green: 0.33, blue: 0.78),     // indigo-violet
                 neutral: .gray,
                 active: Color(red: 0.00, green: 0.62, blue: 0.45),     // green-teal
-                attention: Color(red: 0.85, green: 0.20, blue: 0.46),  // magenta
-                success: Color(red: 0.00, green: 0.45, blue: 0.70),    // blue
+                attention: attention,                                  // magenta
+                success: success,                                      // blue
                 paused: Color(red: 0.67, green: 0.36, blue: 0.66),     // purple
-                danger: Color(red: 0.79, green: 0.10, blue: 0.15),     // red
+                danger: danger,                                        // red
                 frozen: Color(red: 0.30, green: 0.72, blue: 0.85),     // light cyan (kept bright to stay legible)
-                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70))
+                activityBase: Color(red: 0.00, green: 0.45, blue: 0.70),
+                logAttention: textTone(light: Color(red: 0.63, green: 0.12, blue: 0.33), darkSource: attention),
+                logSuccess: textTone(light: Color(red: 0.00, green: 0.38, blue: 0.59), darkSource: success),
+                logDanger: textTone(light: Color(red: 0.66, green: 0.07, blue: 0.12), darkSource: danger))
         }
     }
 
@@ -347,7 +457,10 @@ struct AppPalette: Equatable {
             paused: AppPalette.nightSoft(paused),
             danger: AppPalette.nightSoft(danger),
             frozen: AppPalette.nightSoft(frozen),
-            activityBase: AppPalette.nightSoft(activityBase))
+            activityBase: AppPalette.nightSoft(activityBase),
+            logAttention: logAttention,
+            logSuccess: logSuccess,
+            logDanger: logDanger)
     }
 
     /// Light mode keeps `base`; dark mode gets a desaturated, dimmed variant.
@@ -361,6 +474,23 @@ struct AppPalette: Equatable {
                            alpha: a)
         return Color(nsColor: NSColor(name: nil) { appearance in
             AppearanceClassifier.isDark(appearance) ? dark : ns
+        })
+    }
+
+    /// A text color that is deliberately darker in light mode while retaining the categorical
+    /// palette's existing softened color in dark mode.
+    private static func textTone(light: Color, darkSource: Color) -> Color {
+        guard let lightNS = NSColor(light).usingColorSpace(.sRGB),
+              let sourceNS = NSColor(darkSource).usingColorSpace(.sRGB)
+        else { return light }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        sourceNS.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        let dark = NSColor(hue: h,
+                           saturation: s * 0.68,
+                           brightness: min(b, 0.80) * 0.82,
+                           alpha: a)
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            AppearanceClassifier.isDark(appearance) ? dark : lightNS
         })
     }
 

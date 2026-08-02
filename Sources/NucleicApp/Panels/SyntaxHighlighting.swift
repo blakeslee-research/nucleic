@@ -323,7 +323,7 @@ enum SyntaxTheme {
 
     /// Shared across every mode — neutral, already-safe roles.
     private static let plain = dynamic(
-        light: NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 1),
+        light: NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 1),
         dark: NSColor(srgbRed: 0.80, green: 0.81, blue: 0.83, alpha: 1))
     private static let comment = dynamic(
         light: NSColor(srgbRed: 0.42, green: 0.48, blue: 0.52, alpha: 1),

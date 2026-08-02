@@ -72,6 +72,7 @@ struct SettingsView: View {
         // flexible.
         .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
+        .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
         .onAppear { if selection == nil { selection = SettingsPane(rawValue: storedPane) ?? .general } }
@@ -227,6 +228,7 @@ private struct AppearanceSettingsTab: View {
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
     @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
+    @AppStorage(HighContrast.enabledKey) private var highContrast = false
 
     var body: some View {
         Form {
@@ -241,6 +243,25 @@ private struct AppearanceSettingsTab: View {
                 Picker("Color vision", selection: $colorVisionRaw) {
                     ForEach(ColorVisionMode.allCases) { Text($0.label).tag($0.rawValue) }
                 }
+            }
+
+            Section("Vision") {
+                Toggle("High Contrast", isOn: $highContrast)
+                    .onChange(of: highContrast) { _, _ in HighContrast.refresh() }
+                Text("Widens the separation between text, panels, and borders for low vision: "
+                     + "pure white or black window backgrounds, near-full-strength label colors, "
+                     + "a stronger sidebar highlight, and heavier dividers. Independent of Color "
+                     + "vision above — that one remaps hues, this one raises contrast, and both "
+                     + "can be on at once.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if highContrast && ultraGlass {
+                    Text("Full Glass is on below. Its translucent surfaces lower contrast by "
+                         + "design; turn it off for the strongest result.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Pair with macOS System Settings → Accessibility → Display for system-wide "
+                     + "contrast, reduced transparency, and larger cursors.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("Materials") {
@@ -2697,6 +2718,8 @@ private struct IntelligenceSettingsTab: View {
     @Environment(AppStore.self) private var store
 
     @AppStorage(IntelligenceChoice.storageKey) private var choiceRaw = IntelligenceChoice.onDevice.rawValue
+    @AppStorage(TranscriptDisplay.showPurposeDiagnosticsKey)
+    private var showPurposeDiagnostics = false
     @AppStorage(TranscriptDisplay.summarizeToolCallsKey) private var summarizeToolCalls = true
     @AppStorage(TranscriptDisplay.toolSummaryScopeKey) private var toolSummaryScopeRaw = ToolSummaryScope.bashOnly.rawValue
 
@@ -2726,6 +2749,14 @@ private struct IntelligenceSettingsTab: View {
                         Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
                     }
                 }
+            }
+
+            Section("Diagnostics") {
+                Toggle("Show purpose diagnostics in transcripts", isOn: $showPurposeDiagnostics)
+                Text(
+                    "Shows the inferred purpose and routing rationale beneath routed messages."
+                )
+                .settingsCaption()
             }
 
             Section("Status") {

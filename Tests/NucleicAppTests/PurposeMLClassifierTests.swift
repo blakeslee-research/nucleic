@@ -42,6 +42,24 @@ struct PurposeMLClassifierTests {
         func classifyPromptPurpose(prompt: String) async -> PurposeVerdict { verdict }
     }
 
+    @Test func routingDescriptionNamesPurposeClassifierWithoutCustomSource() {
+        let verdict = PurposeVerdict(
+            purpose: .planning, confidence: .high, source: .custom,
+            reason: "purpose-lite-v1-w8a8 score 0.912 (p=0.946)")
+
+        #expect(verdict.routingClassificationDescription
+            == "Classified by: purpose-lite-v1-w8a8 score 0.912 (p=0.946)")
+    }
+
+    @Test func routingDescriptionRetainsOtherClassifierSources() {
+        let verdict = PurposeVerdict(
+            purpose: .planning, confidence: .high, source: .afm,
+            reason: "planning request")
+
+        #expect(verdict.routingClassificationDescription
+            == "Classified by afm: planning request")
+    }
+
     @Test func tokenizerMatchesExportGoldensExactly() throws {
         let vocabularyURL = try #require(PurposeClassifierResources.url(
             named: "vocab", extensions: ["txt"]))

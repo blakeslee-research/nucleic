@@ -526,14 +526,19 @@ public final class AppStore: ConflictArbiter {
                 }
             }
             // Reset synchronously so the (possibly shorter) newly-selected session's
-            // transcript can replace the previous one; the async reload then fills it.
+            // transcript can replace the previous one; the async reload then fills it. Keep the
+            // selected session's cheap persisted metadata available during that reload instead
+            // of exposing a transient `nil`: the header and composer derive their entire shape
+            // (backend controls, running/archived action, branch, Auto) from this value. Clearing
+            // it for a frame made those surfaces lay out as a no-session placeholder and then
+            // jump when the authoritative controller snapshot arrived.
             openTranscript = []
             openTranscriptSettledHistory = nil
             openTranscriptVersion &+= 1
             openTranscriptReadySessionID = nil
             openTranscriptPreviewSessionID = nil
             openApprovals = []
-            openSession = nil
+            openSession = openSessionID.flatMap { persistedSessionRecords[$0] }
             openSummary = ""
             clearToolGroupSummaries()  // the previous session's tool-group summaries don't apply
             historicalToolGroupSignatures = []  // recomputed for the newly-opened chat in reloadOpen
@@ -1143,7 +1148,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Quantitative Pro/Max subscription usage (rolling 5-hour + weekly windows, as
     /// percentages) from the OAuth usage endpoint — the primary source for the quota
-    /// indicator. Refreshed by `startQuotaPolling()` on a timer and at turn boundaries;
+    /// indicator. Refreshed by `startQuotaPolling()` every hour at minute 01;
     /// nil until the first successful fetch (and stays at the last good value if a
     /// later fetch fails, so a transient error doesn't blank the indicator).
     public private(set) var subscriptionUsage: SubscriptionUsage?
@@ -1164,9 +1169,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     private var quotaPollTask: Task<Void, Never>?
-    /// When the last usage fetch was attempted, to coalesce bursts (every session's
-    /// turn end triggers a refresh — without this, parallel sessions stampede the
-    /// endpoint and get 429'd).
+    /// When the last usage fetch was attempted, used to throttle explicit refreshes.
     private var lastUsageFetchAt: Date?
     /// Set after a 429 so we stop hammering the rate-limited endpoint until it clears.
     private var usageBackoffUntil: Date?
@@ -7589,6 +7592,10 @@ public final class AppStore: ConflictArbiter {
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
         try? await database.saveSession(session)
+        // Keep the synchronous metadata cache complete for sessions born in this process too.
+        // Restored sessions populate it during load; an idle new chat emits no event that would
+        // otherwise reach `ingestUI`, leaving a selection switch with no first-frame record.
+        persistedSessionRecords[sessionID] = session
         upsertSummary(SessionSummary(session, pendingApprovalCount: 0))
         // Mesh dispatch: the active-session count changed — refresh the presence card.
         publishRunnerPresence()
@@ -8691,18 +8698,40 @@ public final class AppStore: ConflictArbiter {
     // MARK: - Subscription quota
 
     /// Begin polling the Pro/Max subscription usage endpoint into `subscriptionUsage`
-    /// (idempotent — the app calls it once at launch). Fetches immediately, then every
-    /// 2 minutes; turn completions also trigger a (throttled) out-of-band refresh (see
-    /// `ingestUI`). The window only moves slowly, so a gentle cadence is plenty and
-    /// avoids rate-limiting the endpoint.
+    /// (idempotent — the app calls it once at launch). Queries once per wall-clock hour
+    /// at minute 01. Recomputing the next boundary on every pass keeps the schedule aligned
+    /// after a delayed fetch or system sleep instead of drifting by one hour from wake time.
     public func startQuotaPolling() {
         guard quotaPollTask == nil else { return }
         quotaPollTask = Task { [weak self] in
             while !Task.isCancelled {
+                let now = Date()
+                let scheduledDate = Self.nextQuotaPollDate(after: now)
+                let delay = scheduledDate.timeIntervalSince(now)
+                do { try await Task.sleep(for: .seconds(max(0, delay))) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                // A sleeping Mac can resume well after a missed boundary. Skip that stale
+                // occurrence so every actual request still lands during a minute-01 window.
+                let wokeAt = Date()
+                guard wokeAt >= scheduledDate,
+                      wokeAt < scheduledDate.addingTimeInterval(60) else { continue }
                 await self?.refreshSubscriptionUsage()
-                try? await Task.sleep(for: .seconds(120))
             }
         }
+    }
+
+    /// The first minute-01 boundary strictly after `date` in the current calendar.
+    /// Internal for deterministic boundary and daylight-saving tests.
+    nonisolated static func nextQuotaPollDate(
+        after date: Date, calendar: Calendar = .autoupdatingCurrent
+    ) -> Date {
+        calendar.nextDate(
+            after: date,
+            matching: DateComponents(minute: 1, second: 0),
+            matchingPolicy: .nextTime,
+            direction: .forward
+        ) ?? date.addingTimeInterval(3600)
     }
 
     // MARK: - Service status feeds
@@ -8956,7 +8985,7 @@ public final class AppStore: ConflictArbiter {
             }
             usageBackoffUntil = nil
             // Paired phones mirror these gauges off the dashboard; re-push on change only,
-            // so the steady-state poll doesn't re-send an identical snapshot every 2 min.
+            // so the steady-state poll doesn't re-send an identical hourly snapshot.
             if subscriptionUsage != before { broadcast(.dashboard(await dashboardSnapshot())) }
         } catch {
             if case SubscriptionUsageError.http(429) = error {
@@ -9020,11 +9049,6 @@ public final class AppStore: ConflictArbiter {
             if case .runFinished = event.kind,
                (event.backend == .codex || event.backend == .codexExec) {
                 refreshCodexSubscriptionPlan()
-            }
-            // A finished turn just consumed quota; refresh the precise subscription usage
-            // so the indicator reflects it promptly rather than waiting for the next poll.
-            if case .runFinished = event.kind, quotaPollTask != nil {
-                Task { await refreshSubscriptionUsage() }
             }
             // Recompute the live diff at turn boundaries so the summary's diffstat is fresh — for an
             // nvrsion session (no worktree) this measures its per-session trunk contribution instead.
@@ -13588,6 +13612,7 @@ extension AppStore: SyncHostBridge {
         }
         return WireSubscriptionUsage(
             fiveHour: window(usage.fiveHour), sevenDay: window(usage.sevenDay),
+            sevenDayFable: window(usage.sevenDayFable),
             sevenDayOpus: window(usage.sevenDayOpus), sevenDaySonnet: window(usage.sevenDaySonnet))
     }
 

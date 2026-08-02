@@ -15,6 +15,10 @@ enum TranscriptDisplay {
     /// When `true` (default), file-lock lifecycle notes (waiting/acquired/released) show in
     /// the transcript; when `false`, they're hidden to keep the chat focused on the agent's work.
     static let showLockEventsKey = "nucleic.showLockEvents"
+    /// When `true`, routed user messages show the inferred purpose, selected Intelligence
+    /// level/model/effort, and routing rationale beneath the message bubble. Off by default:
+    /// this is diagnostic provenance rather than part of the conversation.
+    static let showPurposeDiagnosticsKey = "nucleic.showPurposeDiagnostics"
 
     /// Which tool-call families the AI rewrites when summarization is on (Bash only, or
     /// every non-Read family). Read is always a plain deterministic merge.
@@ -712,7 +716,10 @@ struct TranscriptRow: View, Equatable {
             // the rest, since the user turn is also non-response text.)
             UserMessageBubble(
                 text: chunk.text,
-                routing: chunk.routing,
+                // Older builds copied the chat-creation decision onto every follow-up event.
+                // Canonical opening prompts are sequence 1, so suppress those stale duplicates
+                // when replaying an existing transcript as well as preventing new ones at write time.
+                routing: event.seq == 1 ? chunk.routing : nil,
                 worktreeRoot: store.openSession?.worktreePath,
                 onRevert: onRevert.map { revert in { revert(event.seq) } })
                 .padding(.vertical, 4)
@@ -737,7 +744,7 @@ struct TranscriptRow: View, Equatable {
                 finished: true,
                 worktreeRoot: store.openSession?.worktreePath)
         case .approvalRequested(let request):
-            label("pause.circle", "Approval requested: \(request.title)", palette.attention)
+            label("pause.circle", "Approval requested: \(request.title)", palette.logAttention)
         case .approvalResolved(let resolved):
             resolvedByLabel(resolved.decidedBy)
         case .usage(let usage):
@@ -761,13 +768,13 @@ struct TranscriptRow: View, Equatable {
                 switch finished.outcome {
                 case .interrupted:
                     // A deliberate manual stop, not a failure: stop-sign octagon in amber.
-                    label("octagon", "Run stopped", palette.attention)
+                    label("octagon", "Run stopped", palette.logAttention)
                 case .errored:
-                    label("exclamationmark.triangle", "Run errored", palette.danger)
+                    label("exclamationmark.triangle", "Run errored", palette.logDanger)
                 case .completed:
-                    label("flag.checkered", "Run completed", palette.success)
+                    label("flag.checkered", "Run completed", palette.logSuccess)
                 case .maxTurns:
-                    label("flag.checkered", "Run maxTurns", palette.success)
+                    label("flag.checkered", "Run maxTurns", palette.logSuccess)
                 }
             }
         case .error(let error):
@@ -777,7 +784,7 @@ struct TranscriptRow: View, Equatable {
             if Self.isAuthError(error.message) {
                 AuthErrorRow(rawMessage: error.message, onLogin: onLogin)
             } else {
-                label("exclamationmark.triangle", error.message, palette.danger)
+                label("exclamationmark.triangle", error.message, palette.logDanger)
             }
         case .note(let note) where note.vmMonitor:
             // A "VM opened" note reads as a one-click prompt to surface the monitor panel for this
@@ -813,14 +820,15 @@ struct TranscriptRow: View, Equatable {
     /// secondary. A bare sentinel responder ("always-rule", "system") renders name-only.
     private func resolvedByLabel(_ decidedBy: String) -> some View {
         let parts = ResponderLabel.split(decidedBy)
-        var text = Text("Resolved by \(parts.name)").foregroundStyle(.secondary)
+        var text = Text("Resolved by \(parts.name)").foregroundStyle(AppTheme.softText)
         if let fingerprint = parts.fingerprint {
-            let fp = Text(fingerprint).font(.callout.monospaced()).foregroundStyle(.tertiary)
+            let fp = Text(fingerprint).font(.callout.monospaced())
+                .foregroundStyle(AppTheme.softTextDim)
             text = Text("\(text)  \(fp)")
         }
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "arrow.right.circle").font(.caption)
-                .foregroundStyle(Color.secondary).frame(width: 16)
+                .foregroundStyle(AppTheme.softText).frame(width: 16)
             text.font(.callout).lineLimit(2).textSelection(.enabled)
         }
     }
@@ -1048,6 +1056,8 @@ private struct ProcessStallRow: View {
 /// `AppStore.revertOpenSession`). The arrow is absent (`onRevert == nil`) while a turn runs.
 private struct UserMessageBubble: View {
     @Environment(\.appPalette) private var palette
+    @AppStorage(TranscriptDisplay.showPurposeDiagnosticsKey)
+    private var showPurposeDiagnostics = false
     /// The user's own text, with any attachment reference block split back out (see
     /// `AttachmentMaterializer.split`) so it renders as previews rather than a raw path list.
     let text: String
@@ -1140,7 +1150,7 @@ private struct UserMessageBubble: View {
                         .frame(alignment: .trailing)
                 }
             }
-            if let routing {
+            if showPurposeDiagnostics, let routing {
                 promptRoutingNote(routing)
             }
             if isTruncated {

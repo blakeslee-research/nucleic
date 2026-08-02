@@ -117,6 +117,9 @@ public actor SessionController {
         self.monitorEventSink = monitorEventSink
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
+        self.userTurnCount = initialHistory.reduce(into: 0) { count, event in
+            if case .userText = event.kind { count += 1 }
+        }
         self.pendingApprovals = Dictionary(
             uniqueKeysWithValues: initialPendingApprovals.map { ($0.id, $0) })
         self.now = now
@@ -1377,15 +1380,20 @@ public actor SessionController {
     }
 
     private func makeUserChunk(_ text: String) -> TextChunk {
+        // Purpose classification and automatic model selection happen only when the chat is
+        // created. The routed fields remain on the session so its fixed backend can be explained,
+        // but copying them onto follow-up events would falsely imply that those prompts were
+        // classified too.
+        let routing = userTurnCount == 0 ? currentPromptRoutingDecision() : nil
         userTurnCount += 1
         return TextChunk(
             messageID: "user-\(userTurnCount)", text: text, isPartial: false,
-            routing: currentPromptRoutingDecision())
+            routing: routing)
     }
 
-    /// Build the immutable per-turn snapshot rendered under a user bubble. A manual model pick
-    /// clears the session's routing fields, which deliberately makes this nil: in that case no
-    /// classifier/router chose the model, so the transcript must not imply that one did.
+    /// Build the immutable opening-prompt snapshot rendered under its user bubble. A manual model
+    /// pick clears the session's routing fields, which deliberately makes this nil: in that case
+    /// no classifier/router chose the model, so the transcript must not imply that one did.
     private func currentPromptRoutingDecision() -> PromptRoutingDecision? {
         guard let purpose = session.routedPurpose,
               let level = session.routedLevel,

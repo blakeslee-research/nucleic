@@ -4,9 +4,37 @@ import Testing
 @testable import NucleicCore
 
 /// Locks the parse of Anthropic's `/api/oauth/usage` response (subscription quota).
-/// The body below is a real capture from the endpoint (2026-06-14, plan account);
+/// The body below mirrors captures from before and after the July 2026 `limits[]` migration;
 /// re-capture and diff if the indicator ever reads wrong after a CLI/API change.
 struct SubscriptionUsageTests {
+    @Test func nextQuotaPollUsesMinuteOneOfTheCurrentHour() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 8, day: 2, hour: 12, minute: 0, second: 30)))
+
+        let next = AppStore.nextQuotaPollDate(after: now, calendar: calendar)
+
+        #expect(calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second], from: next
+        ) == DateComponents(
+            year: 2026, month: 8, day: 2, hour: 12, minute: 1, second: 0))
+    }
+
+    @Test func nextQuotaPollAdvancesWhenAlreadyAtMinuteOne() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 8, day: 2, hour: 12, minute: 1, second: 0)))
+
+        let next = AppStore.nextQuotaPollDate(after: now, calendar: calendar)
+
+        #expect(calendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second], from: next
+        ) == DateComponents(
+            year: 2026, month: 8, day: 2, hour: 13, minute: 1, second: 0))
+    }
+
     private static let sample = Data("""
     {
       "five_hour": { "utilization": 37.0, "resets_at": "2026-06-15T04:29:59.851919+00:00" },
@@ -14,6 +42,14 @@ struct SubscriptionUsageTests {
       "seven_day_oauth_apps": null,
       "seven_day_opus": null,
       "seven_day_sonnet": { "utilization": 0.0, "resets_at": null },
+      "limits": [
+        { "kind": "session", "percent": 38, "resets_at": "2026-06-15T04:29:59.851919+00:00", "is_active": false },
+        { "kind": "weekly_all", "percent": 15, "resets_at": "2026-06-21T01:59:59.851939+00:00", "is_active": false },
+        { "kind": "weekly_scoped", "percent": 68, "resets_at": "2026-06-21T01:59:59.851939+00:00",
+          "scope": { "model": { "id": null, "display_name": "Fable" } }, "is_active": true },
+        { "kind": "weekly_scoped", "percent": 12, "resets_at": null,
+          "scope": { "model": { "display_name": "Sonnet" } }, "is_active": false }
+      ],
       "extra_usage": { "is_enabled": false, "monthly_limit": null }
     }
     """.utf8)
@@ -21,16 +57,18 @@ struct SubscriptionUsageTests {
     @Test func parsesWindowsAndPeak() throws {
         let usage = try SubscriptionUsageFetcher.parse(Self.sample)
 
-        #expect(usage.fiveHour?.utilization == 37.0)
+        // Generic limits[] is authoritative over legacy flat buckets.
+        #expect(usage.fiveHour?.utilization == 38.0)
         #expect(usage.fiveHour?.resetsAt != nil)
-        #expect(usage.sevenDay?.utilization == 14.0)
+        #expect(usage.sevenDay?.utilization == 15.0)
+        #expect(usage.sevenDayFable?.utilization == 68.0)
         // A null per-model window is absent, not zero.
         #expect(usage.sevenDayOpus == nil)
         // A present window with a null reset keeps the utilization but no date.
-        #expect(usage.sevenDaySonnet?.utilization == 0.0)
+        #expect(usage.sevenDaySonnet?.utilization == 12.0)
         #expect(usage.sevenDaySonnet?.resetsAt == nil)
         // The headline tracks the most-constrained window.
-        #expect(usage.peakUtilization == 37.0)
+        #expect(usage.peakUtilization == 68.0)
     }
 
     @Test func microsecondResetTimestampParses() throws {
@@ -44,6 +82,37 @@ struct SubscriptionUsageTests {
         #expect(components.day == 15)
         #expect(components.hour == 4)
         #expect(components.minute == 29)
+    }
+
+    @Test func legacyFlatWindowsRemainSupported() throws {
+        let usage = try SubscriptionUsageFetcher.parse(Data("""
+        {
+          "five_hour": { "utilization": 37.0, "resets_at": null },
+          "seven_day": { "utilization": 14.0, "resets_at": null },
+          "seven_day_opus": { "utilization": 9.0, "resets_at": null }
+        }
+        """.utf8))
+
+        #expect(usage.fiveHour?.utilization == 37)
+        #expect(usage.sevenDay?.utilization == 14)
+        #expect(usage.sevenDayFable == nil)
+        #expect(usage.sevenDayOpus?.utilization == 9)
+    }
+
+    @Test func malformedGenericEntriesAreIgnored() throws {
+        let usage = try SubscriptionUsageFetcher.parse(Data("""
+        {
+          "five_hour": { "utilization": 8.0, "resets_at": null },
+          "limits": [
+            { "kind": "weekly_scoped", "percent": null,
+              "scope": { "model": { "display_name": "Fable" } } },
+            { "kind": "weekly_scoped", "percent": 45, "scope": null }
+          ]
+        }
+        """.utf8))
+
+        #expect(usage.fiveHour?.utilization == 8)
+        #expect(usage.sevenDayFable == nil)
     }
 
     @Test func lapsedWindowReadsAsEmptyUntilRefetched() {

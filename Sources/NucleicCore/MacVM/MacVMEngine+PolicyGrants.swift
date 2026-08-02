@@ -52,7 +52,58 @@ extension MacVMEngine {
         "administrator", "admin", "agent", "next", "unlock",
         // The Apple-silicon startup picker `startUpFromMacOSRecovery` lands on.
         "macintosh", "hd", "shut", "down", "restart", "startup",
+        // The `csrutil` conversation inside Terminal (`scanRecoveryTerminal`'s phrases).
+        "csrutil", "disable", "enable", "enter", "turning", "allow", "booting", "system",
+        "integrity", "protection", "successfully", "failed", "failure", "authenticate",
+        "credential", "incorrect", "sorry",
     ]
+
+    /// One OCR poll of the recovery Terminal, reduced to occurrence counts of the phrases a `csrutil`
+    /// run can print. Counts, not booleans: the recovery Terminal keeps its scrollback, so after a
+    /// failed first attempt "failure" and "Enter password" are still on screen — a FRESH prompt is
+    /// only whatever rises ABOVE the baseline scanned just before the command was typed.
+    struct RecoveryTerminalScan: Sendable, Equatable {
+        /// `Enter password for user agent:` — csrutil's command-line `getpass` prompt.
+        var passwordPrompts = 0
+        /// The `[y/n]` confirmation some macOS builds print before applying the toggle (folds to
+        /// the words "y n").
+        var confirmPrompts = 0
+        /// Any authentication / try-again failure line.
+        var failures = 0
+        /// `Successfully disabled/enabled System Integrity Protection.`
+        var successes = 0
+    }
+
+    /// Count whole-word occurrences of `needle` in `haystack`, both OCR-folded. Word-anchored on both
+    /// ends so `"y n"` (the fold of `[y/n]`) can't match inside e.g. "many nights".
+    static func ocrOccurrences(of needle: String, in haystack: String) -> Int {
+        let n = ocrFold(needle), h = ocrFold(haystack)
+        guard !n.isEmpty, !h.isEmpty else { return 0 }
+        // Folding leaves a single space as the only separator, so padding makes every word boundary
+        // (including the ends) an explicit space.
+        let padded = " " + h + " "
+        let target = " " + n + " "
+        var count = 0
+        var from = padded.startIndex
+        while let found = padded.range(of: target, range: from..<padded.endIndex) {
+            count += 1
+            // Step back onto the matched trailing space so back-to-back occurrences all count.
+            from = padded.index(before: found.upperBound)
+        }
+        return count
+    }
+
+    /// Reduce one OCR'd recovery-Terminal frame to the `csrutil` phrase counts above.
+    static func scanRecoveryTerminal(_ screenText: String) -> RecoveryTerminalScan {
+        var scan = RecoveryTerminalScan()
+        scan.passwordPrompts = ocrOccurrences(of: "enter password", in: screenText)
+        scan.confirmPrompts = ocrOccurrences(of: "y n", in: screenText)
+        for phrase in ["failed", "failure", "try again", "incorrect", "not authorized", "sorry"] {
+            scan.failures += ocrOccurrences(of: phrase, in: screenText)
+        }
+        scan.successes = ocrOccurrences(of: "successfully", in: screenText)
+        return scan
+    }
 
     /// The bundled `scripts/macvm-policy-grants.sh` (packaged under `Resources/macvm/`), or, for a
     /// dev/SwiftPM run, the copy in the source tree. Mirrors ``resolveProvisionScript()``.
@@ -494,9 +545,14 @@ extension MacVMEngine {
         return true
     }
 
-    /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer its `[y/n]`
-    /// confirmation and its command-line `getpass` admin-password prompt, then halt. Kept separate so
-    /// the typing sequence is one readable unit.
+    /// With Terminal focused in recoveryOS, type the fixed `csrutil` command, answer the prompts it
+    /// ACTUALLY shows (read off the screen), then halt. csrutil's interactive shape varies by build:
+    /// some print a `[y/n]` confirmation and then the `getpass` password prompt; macOS 27 recoveryOS
+    /// goes STRAIGHT to `Enter password for user agent:`. A fixed-timing answer sequence that blindly
+    /// typed `y⏎` first therefore submitted "y" AS the password on the no-confirmation builds
+    /// ("Authentication failure"), and the real password then landed at the bash prompt as a bogus
+    /// command. Prompt-driven typing is safe here because OCR is already proven working — it's how
+    /// this Terminal was reached.
     @available(macOS 13.0, *)
     private func runInRecoveryTerminal(
         surface: any MacVMSurfaceHost, command: String, agentPassword: String?
@@ -515,10 +571,12 @@ extension MacVMEngine {
         await surface.send(name: name, .click(x: 960, y: 600, button: .left, count: 1))
         await pause(0.6)
 
-        // Run csrutil up to twice: a mistyped `getpass` answer prints "failed to set credential" /
-        // "Sorry, try again" and returns to the shell, where re-running the command is safe. A dropped
-        // keystroke into getpass is the likely cause of a wrong password, and the retry types clean.
-        for _ in 1...2 {
+        // Run csrutil up to twice: a wrong/dropped `getpass` answer prints "failed to set credential" /
+        // "Sorry, try again" and returns to the shell, where re-running the command is safe.
+        attempts: for attempt in 1...2 {
+            // Scrollback baseline: prompt/failure lines from an earlier attempt stay on screen, so a
+            // FRESH prompt is only a count rising above this (see `scanRecoveryTerminal`).
+            let baseline = Self.scanRecoveryTerminal(await screenText())
             // A dropped-first-keystroke guard (as in `typeBootstrapLaunch`): a throwaway space absorbs a
             // dropped key, and the real command leads with a space so a still-dropped key costs the
             // space, not the `c` of `csrutil`.
@@ -526,28 +584,52 @@ extension MacVMEngine {
             await pause(0.4)
             await surface.send(name: name, .text(" \(command)"))
             await surface.send(name: name, .key(chord: "return"))
-            await pause(3.0)
-            // `csrutil` prints a confirmation line and waits for "y" before applying the change.
-            await surface.send(name: name, .text("y"))
-            await surface.send(name: name, .key(chord: "return"))
-            await pause(3.0)
-            // It then prompts (getpass, at the command line) for an admin/volume-owner password. Answer
-            // it. getpass reads with NO echo but in canonical mode, so a leading Backspace is a harmless
-            // no-op on the empty buffer that ABSORBS a dropped first keystroke — without it, a dropped
-            // key silently shortens the password, which reads back as a wrong password ("failed to set
-            // credential"). Typed even absent a detected prompt: recoveryOS csrutil always asks, and a
-            // stray line is just an unknown command.
-            if let password = agentPassword {
-                await surface.send(name: name, .key(chord: "delete"))
-                await pause(0.3)
-                await surface.send(name: name, .text(password))
-                await surface.send(name: name, .key(chord: "return"))
-                await pause(3.0)
+
+            var answeredConfirm = false
+            var answeredPassword = false
+            let deadline = Date().addingTimeInterval(60)
+            while Date() < deadline {
+                await pause(1.5)
+                let scan = Self.scanRecoveryTerminal(await screenText())
+                if scan.successes > baseline.successes {
+                    hostLog("recovery csrutil attempt \(attempt): success line visible ✓")
+                    break attempts
+                }
+                if scan.failures > baseline.failures {
+                    hostLog(
+                        "recovery csrutil attempt \(attempt): failure line visible"
+                            + (attempt == 1 ? "; retrying" : ""))
+                    continue attempts
+                }
+                // csrutil's `getpass` admin-password prompt. getpass reads with NO echo but in
+                // canonical mode, so the leading Backspace is a harmless no-op on the empty buffer
+                // that ABSORBS a dropped first keystroke — without it, a dropped key silently shortens
+                // the password, which reads back as a wrong password ("failed to set credential").
+                if !answeredPassword, scan.passwordPrompts > baseline.passwordPrompts {
+                    guard let password = agentPassword else {
+                        hostLog("recovery csrutil: password prompt visible but no agent password")
+                        break attempts  // nothing useful to type; the next boot's read-back fails closed
+                    }
+                    await surface.send(name: name, .key(chord: "delete"))
+                    await pause(0.3)
+                    await surface.send(name: name, .text(password))
+                    await surface.send(name: name, .key(chord: "return"))
+                    answeredPassword = true
+                    continue
+                }
+                // The `[y/n]` confirmation, on the builds that print one (always before the password).
+                if !answeredConfirm, !answeredPassword,
+                   scan.confirmPrompts > baseline.confirmPrompts
+                {
+                    await surface.send(name: name, .text("y"))
+                    await surface.send(name: name, .key(chord: "return"))
+                    answeredConfirm = true
+                    continue
+                }
             }
-            let screen = await screenText()
-            let failed = ["failed", "failure", "try again", "incorrect", "not authorized"]
-                .contains { Self.fuzzyContains(screen, $0) }
-            if !failed { break }  // no visible failure → assume it took (the next boot's read-back confirms)
+            // Deadline with no visible success or failure (e.g. SIP was already in the requested
+            // state) → stop typing; the next boot's `SIP=` read-back is the real gate (fail-closed).
+            break
         }
         await pause(1.0)
         // Halt recoveryOS so the host owns the next (normal) boot; the toggle persists in NVRAM.

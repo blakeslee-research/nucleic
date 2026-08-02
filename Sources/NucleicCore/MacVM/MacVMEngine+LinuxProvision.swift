@@ -342,6 +342,10 @@ extension MacVMEngine {
         // a narOS OCI artifact, not the Ubuntu cloud tarball this used to derive the manifest from).
         let manifest = MacVMSettings.linuxModulesManifestURL
         let script = linuxAsset("scripts/fetch-kernel-modules.sh")
+        guard FileManager.default.fileExists(atPath: script.path) else {
+            throw MacVMError.provisionFailed(
+                "the Linux kernel-modules fetcher is missing from the app (expected \(script.path))")
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [script.path, manifest, dir.path]
@@ -382,8 +386,9 @@ extension MacVMEngine {
     }
 
     /// Build (once per `/init` revision, cached) the bootstrap initramfs via
-    /// `scripts/build-linux-bootstrap.sh` — portable (busybox download + `ar`/`tar`/`gzip`/`python3`,
-    /// all present on macOS). The cache is **content-keyed on the `/init` script**
+    /// `scripts/build-linux-bootstrap.sh` — portable (busybox download + macOS base utilities; no
+    /// Python, cpio, Xcode command-line tools, or Homebrew). The cache is **content-keyed on the
+    /// `/init` script**
     /// (``bootstrapCacheName(initScript:)``): a name-keyed cache once kept serving an old init after
     /// the repo's changed, so freshly staged payload files were never installed into the rootfs and
     /// the baked units pointed at missing scripts — surfacing minutes later as an unreachable-agent
@@ -401,17 +406,30 @@ extension MacVMEngine {
             }
         }
         let script = linuxAsset("scripts/build-linux-bootstrap.sh")
+        guard fm.fileExists(atPath: script.path) else {
+            throw MacVMError.installFailed(
+                "the Linux bootstrap builder is missing from the app (expected \(script.path))")
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [script.path]
         var env = ProcessInfo.processInfo.environment
         env["OUT"] = out.path
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         proc.environment = env
+        let diagnostics = Pipe()
+        proc.standardOutput = diagnostics
+        proc.standardError = diagnostics
         try proc.run()
+        let diagnosticData = diagnostics.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         guard proc.terminationStatus == 0, fm.fileExists(atPath: out.path) else {
+            let detail = String(decoding: diagnosticData, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             throw MacVMError.installFailed(
-                "could not build the Linux bootstrap initramfs (scripts/build-linux-bootstrap.sh exited \(proc.terminationStatus))")
+                "could not build the Linux bootstrap initramfs "
+                    + "(scripts/build-linux-bootstrap.sh exited \(proc.terminationStatus))"
+                    + (detail.isEmpty ? "" : ":\n\(detail)"))
         }
         return out
     }

@@ -9,6 +9,8 @@ enum SubmitKeyMode: String, CaseIterable, Identifiable {
     case returnSends
     /// Return and Shift+Return both insert a newline; only ⌘Return sends.
     case modifierSends
+    /// Shift+Return sends the message; Return inserts a newline. (⌘⇧Return also sends.)
+    case shiftReturnSends
 
     var id: String { rawValue }
     static let storageKey = "nucleic.composer.submitKey"
@@ -17,6 +19,7 @@ enum SubmitKeyMode: String, CaseIterable, Identifiable {
         switch self {
         case .returnSends: "Return"
         case .modifierSends: "⌘ + Return"
+        case .shiftReturnSends: "⇧ + Return"
         }
     }
 
@@ -24,12 +27,26 @@ enum SubmitKeyMode: String, CaseIterable, Identifiable {
         switch self {
         case .returnSends: "Press Return to send. Shift+Return adds a new line."
         case .modifierSends: "Press ⌘Return to send. Return and Shift+Return add a new line."
+        case .shiftReturnSends: "Press Shift+Return to send. Return adds a new line."
+        }
+    }
+
+    /// Whether a Return key event with these modifiers should send the message. Kept here,
+    /// separately from the text view, so every composer shares the same shortcut contract.
+    func sends(command: Bool, shift: Bool) -> Bool {
+        switch self {
+        case .returnSends:
+            command || !shift
+        case .modifierSends:
+            command
+        case .shiftReturnSends:
+            shift
         }
     }
 }
 
-/// Small glyph mirroring the keystroke that sends the message — the Return symbol on
-/// its own, or ⌘ + Return — so the send button shows exactly which key fires it.
+/// Small glyph mirroring the keystroke that sends the message, so the send button shows
+/// exactly which key fires it.
 struct SubmitKeyIcon: View {
     let mode: SubmitKeyMode
 
@@ -41,6 +58,12 @@ struct SubmitKeyIcon: View {
         case .modifierSends:
             HStack(spacing: 1) {
                 Image(systemName: "command")
+                Image(systemName: "return")
+            }
+            .font(.system(size: 12, weight: .semibold))
+        case .shiftReturnSends:
+            HStack(spacing: 1) {
+                Image(systemName: "shift")
                 Image(systemName: "return")
             }
             .font(.system(size: 12, weight: .semibold))
@@ -63,9 +86,9 @@ struct ChatInputField: NSViewRepresentable {
     /// view scrolls inside that frame. A binding rather than `intrinsicContentSize`
     /// because SwiftUI lets an unconstrained `NSScrollView` grow to fill its parent.
     @Binding var height: CGFloat
-    /// Fires when the send keystroke is pressed. The `background` flag carries whether Shift
-    /// was held (⌘⇧Return), so the host can choose to fire off in the background vs. follow
-    /// into the result; hosts that don't distinguish simply ignore it.
+    /// Fires when the send keystroke is pressed. The `background` flag carries whether both
+    /// Command and Shift were held (⌘⇧Return), so the host can choose to fire off in the
+    /// background vs. follow into the result; hosts that don't distinguish simply ignore it.
     var onSend: (_ background: Bool) -> Void
     /// Files/images pasted into or dropped onto the field, handed up so the composer can stage
     /// them as attachment chips. Defaulted so callers that don't accept attachments are unaffected.
@@ -154,8 +177,12 @@ struct ChatInputField: NSViewRepresentable {
         guard let textView = scroll.documentView as? ComposerTextView else { return }
         let textChanged = textView.string != text
         if textChanged {
-            textView.string = text
-            context.coordinator.publishComposerTextChange()
+            // `NSTextView.string =` always collapses its selection to the end, even when the
+            // replacement is only SwiftUI catching up with a native edit. Parent invalidations
+            // can land while a mouse click is moving the caret, so keep the active editor's
+            // selection stable across the model-to-view reconciliation.
+            let isActiveEditor = textView.window?.firstResponder === textView
+            textView.replaceString(text, preservingSelection: isActiveEditor)
         }
         apply(to: textView, coordinator: context.coordinator)
         // The composer re-renders with every parent update — every streamed transcript
@@ -204,19 +231,7 @@ struct ChatInputField: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             parent.text = textView.string
-            publishComposerTextChange()
             recomputeHeight()
-        }
-
-        /// Let the in-session Intelligence slider follow this AppKit-backed field without
-        /// coupling the representable to its SwiftUI host. Direct-bound new-chat sliders do
-        /// not consume this compatibility notification.
-        func publishComposerTextChange() {
-            guard let textView, let window = textView.window else { return }
-            NotificationCenter.default.post(
-                name: .composerTextDidChange,
-                object: window,
-                userInfo: [ComposerTextChangeNotification.textKey: textView.string])
         }
 
         /// Make the text view first responder once it has a window — the auto-focus path for a
@@ -241,13 +256,14 @@ struct ChatInputField: NSViewRepresentable {
             let content = layoutManager.usedRect(for: container).height + inset
             let minH = lineHeight + inset
             // No taller than half the window; fall back to ~6 lines before it's onscreen.
-            // In the floating (⌘N/⌘⇧N) presentation the field lives in a sheet whose window
-            // auto-sizes to this composer's content — so measuring "half the window" against
-            // `textView.window` there is circular: the field grows → the sheet grows → the
-            // window grows → the cap grows → the field grows again, a feedback settle that
-            // reads as the popup distorting and creeping downward on every keystroke. Cap
-            // against the sheet's parent (the real app window) instead, which is a stable
-            // reference; the inline home bar has no sheet parent and keeps using its own window.
+            // In the floating (⌘N/⌘⇧N) presentation the field lives in a sheet, where
+            // measuring "half the window" against `textView.window` would be self-referential
+            // (the sheet's own size derives from this composer), so cap against the sheet's
+            // parent — the real app window — which is a stable reference; the inline home bar
+            // has no sheet parent and keeps using its own window. The floating panel now also
+            // applies its own stage-derived ceiling on top of this (see `NewChatComposerSheet`
+            // — its sheet window is a fixed-size stage precisely so it never live-resizes with
+            // the text), leaving this cap as the inline hosts' ceiling and a backstop there.
             let referenceWindow = textView.window?.sheetParent ?? textView.window
             let windowHalf = referenceWindow.map { $0.contentLayoutRect.height / 2 }
             let maxH = max(minH, windowHalf ?? (lineHeight * 6 + inset))
@@ -322,12 +338,29 @@ final class HeightTrackingScrollView: NSScrollView {
 final class ComposerTextView: NSTextView {
     var placeholderString: String = "" { didSet { needsDisplay = true } }
     var submitMode: SubmitKeyMode = .modifierSends
-    /// Send callback; the flag is true when Shift was held with the send keystroke (⌘⇧Return).
+    /// Send callback; the flag is true when Command and Shift were held (⌘⇧Return).
     var onSend: ((_ background: Bool) -> Void)?
     /// Files/images pasted or dropped onto the field. Set by `ChatInputField`.
     var onAttach: (([ComposerAttachment]) -> Void)?
     /// Drag-hover state for the field's drop-zone highlight.
     var onDropTargetedChanged: ((Bool) -> Void)?
+
+    /// Replace externally-owned text without letting AppKit throw away a selection the user is
+    /// actively moving. `NSTextView.string =` unconditionally moves the insertion point to the
+    /// end; clamping also makes this safe when the replacement is shorter than the old draft.
+    func replaceString(_ replacement: String, preservingSelection: Bool) {
+        let ranges = selectedRanges
+        string = replacement
+        guard preservingSelection else { return }
+
+        let upperBound = (replacement as NSString).length
+        selectedRanges = ranges.map { value in
+            let range = value.rangeValue
+            let location = min(range.location, upperBound)
+            let length = min(range.length, upperBound - location)
+            return NSValue(range: NSRange(location: location, length: length))
+        }
+    }
 
     // MARK: Paste
 
@@ -394,17 +427,10 @@ final class ComposerTextView: NSTextView {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let shift = flags.contains(.shift)
             let command = flags.contains(.command)
-            let send: Bool
-            switch submitMode {
-            case .returnSends: send = command || !shift   // Return / ⌘Return send; Shift+Return = newline
-            case .modifierSends: send = command           // only ⌘Return sends
-            }
-            if send {
-                // Shift held with the send keystroke (⌘⇧Return) asks the host to fire off in the
-                // background rather than follow into the result. Whenever a send carries Shift,
-                // Command is also held (Shift-only Return inserts a newline in both modes), so the
-                // flag cleanly distinguishes ⌘Return from ⌘⇧Return.
-                onSend?(shift)
+            if submitMode.sends(command: command, shift: shift) {
+                // ⌘⇧Return asks the host to fire off in the background rather than follow into
+                // the result. In Shift+Return mode, Shift alone is the normal foreground send.
+                onSend?(command && shift)
                 return
             }
             // Otherwise fall through so AppKit inserts the newline.

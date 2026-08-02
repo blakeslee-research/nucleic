@@ -3621,6 +3621,33 @@ struct AppStoreTests {
         #expect(store.openSession?.auto == true)
     }
 
+    @Test func switchingChatsPublishesTargetMetadataBeforeTranscriptReload() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main")!
+        let first = try await store.createSession(in: project, title: "first")
+        let second = try await store.createSession(in: project, title: "second")
+
+        store.openSessionID = first
+        await waitFor { store.openTranscriptReadySessionID == first }
+        #expect(store.openTranscriptReadySessionID == first)
+        #expect(store.openSession?.id == first)
+
+        // Selection resets transcript readiness synchronously, but the composer's cheap session
+        // metadata must switch directly from first → second with no intervening nil placeholder.
+        // The reload task cannot run until this main-actor test yields, so these assertions cover
+        // the exact first-frame state SwiftUI observes.
+        store.openSessionID = second
+        #expect(store.openTranscriptReadySessionID == nil)
+        #expect(store.openSession?.id == second)
+        #expect(store.openSession?.title == "second")
+
+        await waitFor { store.openTranscriptReadySessionID == second }
+        #expect(store.openTranscriptReadySessionID == second)
+    }
+
     @Test func worktreelessSessionRunsInRepoRootAndDeletesCleanly() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

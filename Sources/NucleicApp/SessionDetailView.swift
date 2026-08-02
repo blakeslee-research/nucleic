@@ -476,6 +476,11 @@ struct SessionDetailView: View {
             _ = await MarkdownText.prewarm(bodies, sessionID: sessionID)
         }
         .toolbar {
+            // Every item in this group sits on the trailing end of the unified toolbar, directly
+            // over the channel banner's tint on a non-release build — `.channelBannerHeader()`
+            // turns each white so it stays legible there, and is a no-op on a shipping release
+            // (where the header carries no banner color). It replaces the Git menu's old
+            // unconditional `.tint(.white)`, which was wrong on exactly that release build.
             ToolbarItemGroup {
                 // No Stop item here: the composer's own stop-circle already interrupts the
                 // running turn, and status refreshes itself, so the toolbar stays uncluttered.
@@ -484,6 +489,7 @@ struct SessionDetailView: View {
                         project: project,
                         workingDirectory: session.worktreePath,
                         compact: true)
+                    .channelBannerHeader()
                 }
                 Menu {
                     if nvrsionActive {
@@ -537,16 +543,18 @@ struct SessionDetailView: View {
                 } label: {
                     Label("Git", systemImage: "arrow.triangle.branch")
                 }
-                .tint(.white)
                 .disabled(integrating)
                 .help("Merge, or open this chat's worktree for any git command")
+                .channelBannerHeader()
                 Button { Task { await exportSession() } } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
                 .help("Export the full chat (with backend/debug info) to a file")
+                .channelBannerHeader()
                 Button(role: .destructive) { Task { await store.discardOpenSession() } } label: {
                     Label("Discard", systemImage: "trash")
                 }
+                .channelBannerHeader()
             }
         }
         .alert("Rename chat", isPresented: $renaming) {
@@ -889,6 +897,14 @@ struct SessionDetailView: View {
             return sliderRoutedEffort
         }
         return effectiveEffort
+    }
+
+    /// The resolved route spoken as part of the rail's accessibility value — the same fact the
+    /// subtext below it renders, carried on the control so assistive tech needn't go find it.
+    private var sessionRouteAccessibilityDescription: String {
+        "\(ModelCatalog.displayName(sessionPreviewModel)), "
+            + "\(ModelCatalog.effortNoun(for: sessionPreviewModel)) "
+            + ModelCatalog.effortDisplayName(sessionPreviewEffort)
     }
 
     /// The same fixed-footprint subtext as the new-chat composer, with a transparent Menu over
@@ -2703,45 +2719,26 @@ struct SessionDetailView: View {
                     // `showsOrchestraGlow`). Cap the pulse below the home screen's full swell so the
                     // glow stays a calm presence while you're reading a conversation.
                     .orchestraGlow(active: showsOrchestraGlow, peakBrightness: 0.6)
-                if isArchived {
-                    // Read-only chat: the send/cmd-return control is replaced by Unarchive,
-                    // the only way to make the composer and messages interactive again. No
-                    // stash button either — there's nothing to type, so nothing to set aside.
-                    Button(action: unarchive) {
-                        Text("Unarchive")
-                            .font(.callout.weight(.medium))
-                            .fixedSize()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .help("Unarchive this chat to send messages and interact with it")
-                } else {
-                    // Whichever trailing control is showing (send, or Stop while a turn runs
-                    // with an empty box), then the ⬇︎ that drops the prompt into the stash box
-                    // a row below (on the model/effort line, same column).
-                    VStack(spacing: 6) {
-                        if isBusy && !canSend {
-                            Button { Task { await store.interruptOpenSession() } } label: {
-                                Image(systemName: "stop.circle.fill").font(.title2)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Interrupt the running turn")
-                        } else {
-                            Button(action: send) {
-                                SubmitKeyIcon(mode: submitMode)
-                            }
-                            .buttonStyle(.plain)
-                            .help(routedRouteAvailable
-                                ? (isBusy
-                                    ? "Queue this message — it sends when the agent finishes its turn"
-                                    : submitMode.detail)
-                                : quotaHoldNote)
-                            // Locked while another device is typing here — the mesh-wide "one typer
-                            // per session" contract, matching the disabled field beside it.
-                            .disabled(!canSend || remoteTyping != nil)
+                // The largest action stack (Stop + stash) is always present as a hidden layout
+                // footprint. Session selection briefly used to render the smaller Send stack —
+                // or only Unarchive — before metadata loaded, changing this row's height and
+                // pulling the entire bottom-anchored composer upward a frame later.
+                ZStack(alignment: .bottom) {
+                    composerActionColumnFootprint
+                    if isArchived {
+                        // Read-only chat: the send/cmd-return control is replaced by Unarchive,
+                        // the only way to make the composer and messages interactive again. No
+                        // stash button either — there's nothing to type, so nothing to set aside.
+                        Button(action: unarchive) {
+                            Text("Unarchive")
+                                .font(.callout.weight(.medium))
+                                .fixedSize()
                         }
-                        PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
+                        .buttonStyle(.borderedProminent)
+                        .help("Unarchive this chat to send messages and interact with it")
+                    } else {
+                        composerActionColumn
                     }
-                    .frame(width: sendButtonWidth)
                 }
             }
             HStack(spacing: 8) {
@@ -2762,26 +2759,39 @@ struct SessionDetailView: View {
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
-                if intelligenceRoutingActive {
-                    VStack(alignment: .leading, spacing: 1) {
-                        IntelligenceSlider(
-                            level: sessionIntelligenceLevelBinding,
-                            orchestraTier: sessionOrchestraTierBinding,
-                            enabled: !isArchived,
-                            orchestraAvailable: isControlProject,
-                            animationsSettled: !transcriptSettling,
-                            stopsShimmerAfterRelease: true,
-                            onLevelPreviewChanged: { preview in
-                                if sliderIntelligenceLevelPreview != preview {
-                                    sliderIntelligenceLevelPreview = preview
-                                }
-                            },
-                            onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
-                        sessionRouteSelectionPreview
+                // Reserve the rail + route-preview stack even while the selected session's
+                // backend metadata is unavailable. The fallback Model/Effort menus are shorter;
+                // without this invariant footprint the composer begins one caption-line lower
+                // and pops up as soon as a routable session finishes loading.
+                ZStack(alignment: .trailing) {
+                    composerIntelligenceControlsFootprint
+                    if intelligenceRoutingActive {
+                        VStack(alignment: .leading, spacing: 1) {
+                            IntelligenceSlider(
+                                level: sessionIntelligenceLevelBinding,
+                                orchestraTier: sessionOrchestraTierBinding,
+                                enabled: !isArchived,
+                                orchestraAvailable: isControlProject,
+                                animationsSettled: !transcriptSettling,
+                                composerText: draft,
+                                routeDescription: sessionRouteAccessibilityDescription,
+                                unavailableReason: isArchived
+                                    ? "This chat is archived — its Intelligence level can't be changed."
+                                    : nil,
+                                onLevelPreviewChanged: { preview in
+                                    if sliderIntelligenceLevelPreview != preview {
+                                        sliderIntelligenceLevelPreview = preview
+                                    }
+                                },
+                                onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
+                            sessionRouteSelectionPreview
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            modelMenu
+                            effortMenu
+                        }
                     }
-                } else {
-                    modelMenu
-                    effortMenu
                 }
                 // The stash box, in the send button's column so the ⬇︎ above drops straight
                 // into it. It takes the place of this row's trailing inset rather than adding
@@ -2827,6 +2837,71 @@ struct SessionDetailView: View {
         .onDisappear {
             if let id = session?.id { store.composerDraftEnded(id) }
         }
+    }
+
+    /// Fixed trailing-column contents for the message row. The hidden title-sized Stop symbol
+    /// makes Send and Stop occupy the same vertical slot; the stash arrow therefore stays on the
+    /// same baseline through both live status changes and the first frame of a session switch.
+    private var composerActionColumn: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                Image(systemName: "stop.circle.fill")
+                    .font(.title2)
+                    .hidden()
+                    .accessibilityHidden(true)
+                if isBusy && !canSend {
+                    Button { Task { await store.interruptOpenSession() } } label: {
+                        Image(systemName: "stop.circle.fill").font(.title2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Interrupt the running turn")
+                } else {
+                    Button(action: send) {
+                        SubmitKeyIcon(mode: submitMode)
+                    }
+                    .buttonStyle(.plain)
+                    .help(routedRouteAvailable
+                        ? (isBusy
+                            ? "Queue this message — it sends when the agent finishes its turn"
+                            : submitMode.detail)
+                        : quotaHoldNote)
+                    // Locked while another device is typing here — the mesh-wide "one typer
+                    // per session" contract, matching the disabled field beside it.
+                    .disabled(!canSend || remoteTyping != nil)
+                }
+            }
+            PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
+        }
+        .frame(width: sendButtonWidth)
+    }
+
+    /// The action column's maximum natural height, retained even when an archived session swaps
+    /// the column for its shorter Unarchive button.
+    private var composerActionColumnFootprint: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "stop.circle.fill").font(.title2)
+            Image(systemName: "arrow.down")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(height: 14)
+        }
+        .frame(width: sendButtonWidth)
+        .hidden()
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+
+    /// Dynamic-Type-aware maximum footprint of the lower control row. Reusing the real route
+    /// preview keeps this exactly in step with its scaled caption height without a magic constant.
+    private var composerIntelligenceControlsFootprint: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Color.clear.frame(
+                width: IntelligenceSlider.preferredWidth,
+                height: IntelligenceSlider.preferredHeight)
+            IntelligenceRoutePreview(model: nil, effort: nil, isPending: false)
+        }
+        .hidden()
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
     }
 
     /// The friendly label for a remote typer, never blank.

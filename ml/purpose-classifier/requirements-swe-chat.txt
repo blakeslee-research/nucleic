@@ -1,0 +1,2 @@
+# Gated SWE-chat Parquet import only; install in addition to requirements.txt.
+pyarrow==22.0.0

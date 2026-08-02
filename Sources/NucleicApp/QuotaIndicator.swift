@@ -154,7 +154,8 @@ private struct UsageWindowRow: View {
 /// Shows, left to right: the session **context-window** usage (document icon) and then the
 /// account windows of **the provider this chat actually runs on** — each as a `%` colored
 /// calm → amber → red. A Claude chat shows the 5-hour (clock) and weekly (calendar) windows
-/// from `AppStore.subscriptionUsage` (real Pro/Max utilization via the OAuth usage endpoint),
+/// plus Fable's separate weekly cap when present, from `AppStore.subscriptionUsage`
+/// (real Pro/Max utilization via the OAuth usage endpoint),
 /// falling back to the coarse `rate_limit_event` status; a Codex chat shows the ChatGPT weekly
 /// window from `AppStore.codexUsage` instead, so the pill never reports Claude's quota next to
 /// a GPT model. Providers that report no quota at all (Grok, the ACP wrappers) show only the
@@ -252,6 +253,9 @@ struct QuotaIndicator: View {
                 if let w = usage.sevenDay {
                     append("weekly", QuotaFormat.weeklyIcon, w.utilization(at: now))
                 }
+                if let fable = usage.sevenDayFable {
+                    append("fableWeekly", "sparkles", fable.utilization(at: now))
+                }
             } else if let rl = store.latestRateLimit {
                 // The coarse `rate_limit_event` fallback is Claude stream telemetry, so it only
                 // stands in for Claude's windows.
@@ -293,6 +297,7 @@ struct QuotaIndicator: View {
                 }
                 claudeLine("5-hour", usage.fiveHour)
                 claudeLine("Weekly", usage.sevenDay)
+                claudeLine("Weekly · Fable", usage.sevenDayFable)
                 claudeLine("Weekly · Opus", usage.sevenDayOpus)
                 claudeLine("Weekly · Sonnet", usage.sevenDaySonnet)
             } else if let rl = store.latestRateLimit {
@@ -318,8 +323,8 @@ struct QuotaIndicator: View {
 // MARK: - Dashboard card
 
 /// The home-dashboard form of the quota indicator: a card (matching the stat cards)
-/// with labeled progress bars for the 5-hour (clock) and weekly (calendar) windows and
-/// reset countdowns. `matchHeight` lets the home view size it to the neighboring stats grid so
+/// with labeled progress bars and reset countdowns for the 5-hour (clock), weekly (calendar),
+/// and optional Fable-weekly windows. `matchHeight` lets the home view size it to the neighboring stats grid so
 /// the two columns line up; it falls back to the `rate_limit_event` status, then a
 /// "checking…" placeholder, so it always shows something in the dashboard.
 struct QuotaCard: View {
@@ -355,6 +360,7 @@ struct QuotaCard: View {
             VStack(alignment: .leading, spacing: 14) {
                 windowRow("5-hour limit", icon: QuotaFormat.fiveHourIcon, usage.fiveHour, now: now)
                 windowRow("Weekly limit", icon: QuotaFormat.weeklyIcon, usage.sevenDay, now: now)
+                windowRow("Weekly · Fable", icon: "sparkles", usage.sevenDayFable, now: now)
             }
         } else if let rl = store.latestRateLimit {
             HStack(spacing: 6) {

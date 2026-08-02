@@ -10,6 +10,32 @@ enum Clipboard {
     }
 }
 
+/// The shared chrome for the small floating glyph buttons that hover over transcript
+/// content — one place for the material pill, border, and tap-target sizing so the
+/// copy/edit/undo cluster on a code block stays visually of a piece.
+struct GlyphButton: View {
+    let systemName: String
+    var help: String = ""
+    var tint: Color = .secondary
+    /// Point size of the glyph; the tap target scales around it.
+    var size: CGFloat = 11
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: size, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: size + 11, height: size + 11)
+                .background(.ultraThinMaterial, in: .rect(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
 /// A compact clipboard button that copies `text` and briefly flips to a checkmark to
 /// confirm. Reused on assistant responses and on fenced code blocks — both surface it
 /// on hover (see `CopyAffordance`).
@@ -23,17 +49,12 @@ struct CopyButton: View {
     @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
-        Button(action: perform) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: size, weight: .medium))
-                .foregroundStyle(copied ? Color.green : Color.secondary)
-                .frame(width: size + 11, height: size + 11)
-                .background(.ultraThinMaterial, in: .rect(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary, lineWidth: 1))
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .help(copied ? "Copied" : help)
+        GlyphButton(
+            systemName: copied ? "checkmark" : "doc.on.doc",
+            help: copied ? "Copied" : help,
+            tint: copied ? Color.green : Color.secondary,
+            size: size,
+            action: perform)
         .onDisappear { resetTask?.cancel() }
     }
 

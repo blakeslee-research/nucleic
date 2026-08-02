@@ -1097,14 +1097,59 @@ Screens (parity targets from `Sources/NucleicApp` and `ios/.../Views`):
 | Home | `HomeView.swift`, activity grid, streaks, idea inbox (`TodoView.swift`) | Pure projections — data comes from host. |
 | Project view / Control panel | `ProjectView.swift`, `ControlPanelView.swift` | Container status/usage cards use `controlContainerStatus/Usage` wire data. |
 | Session detail + transcript | `SessionDetailView.swift` (2,407), `TranscriptRow.swift` (2,343), `HostExecCard.swift` | `ItemsRepeater` with incremental virtualization driven by `np_projection_apply` diffs; tool rows color-coded by risk; collapsible thinking. |
-| Composer | `NewChatComposer.swift`, `ChatInputField.swift`, `ComposerAttachments.swift` | Model/effort/Orchestra picker (SKU-routed backends), attachments. |
+| Composer | `NewChatComposer.swift`, `ChatInputField.swift`, `ComposerAttachments.swift`, `IntelligenceSlider.swift` | Model/effort/Orchestra picker (SKU-routed backends), attachments. The Intelligence rail is custom-drawn — its accessibility contract must be ported explicitly (§7.1). |
 | Approvals | approval cards in session view; `ApprovalCardView` (iOS) | Allow / deny / modify-and-allow / always-allow-in-session; first-responder-wins collapse on `approvalResolved`. |
 | Terminal panel | `Panels/TerminalPanel.swift` (SwiftTerm) | **In-container shell** (D2): hostd intent → broker `proc.exec(tty:true)` of `agentShellArgv` (nash) in the session container; bytes ride a per-terminal loopback side-channel vended by hostd; rendered in the Windows Terminal control; `proc.resize` on layout. No host ConPTY needed. |
 | Editor / diff | `Panels/EditorPanel.swift`, `SyntaxHighlighting.swift`, diff tab | Monaco in WebView2 (read-only diff-first); native later if desired. |
 | Build & Run | `BuildRunPanel.swift` | Host process spawn via hostd intent (ChildProcess + Job Objects). |
 | Settings | `SettingsView.swift` (2,995), `RemoteAccessView.swift`, `ModelCatalog.swift`, `QuotaIndicator.swift` | Sections that apply: agents/accounts (OAuth via loopback listener), sandbox (CPU/memory, restart-shared), remote access (QR pairing display, transports), updates (channel display; App Installer drives updates). |
 | Attention | `DockBounce.swift`, sound hooks (`AppStore.swift:668-681`) | `AppNotificationManager` toasts + `FlashWindowEx` + optional sound, wired to the same AppStore hook events over the wire. |
-| Accessibility/theming | 4 color-vision palettes + 5 text sizes (app-wide) | Resource dictionaries keyed off host-synced settings (`SyncedSettings.swift`); honor Windows high-contrast. |
+| Accessibility/theming | 4 color-vision palettes + 5 text sizes (app-wide) | Resource dictionaries keyed off host-synced settings (`SyncedSettings.swift`); honor Windows high-contrast. **Custom-drawn controls need more than this — see §7.1.** |
+
+---
+
+### 7.1 Custom-drawn controls need an explicit UI Automation contract
+
+Most rows in the table above are ordinary controls, and WinUI hands those a UI Automation
+peer for free. The composer's **Intelligence rail**
+(`Sources/NucleicApp/IntelligenceSlider.swift`) is not one of those: it is a hand-drawn
+capsule, detent dots, and Orchestra constellation driven by a `DragGesture`. On macOS it
+therefore carries an *explicit* accessibility contract, and a naive port to a
+`Canvas`/`Path` composition would silently drop every part of it — the control would reach
+UIA as an unnamed image with no value, no keyboard path, and no way to select Orchestra.
+Port the contract, not just the pixels.
+
+| Guarantee | macOS | WinUI 3 |
+|---|---|---|
+| Reads as a slider, not a drawing | `accessibilityRepresentation { Slider(…) }` | A `FrameworkElementAutomationPeer` subclass exposing `IRangeValueProvider`, with `GetAutomationControlTypeCore` → `Slider` |
+| **Orchestra is reachable without a pointer** | represented range is `1...6` when available; stop 6 is Orchestra | Same — `Maximum` is 6, not 5 (see below) |
+| Spoken value is the level name + resolved route, never a bare number | `.accessibilityValue("Balanced, routing to Sonnet 4.6, reasoning high")` | `IRangeValueProvider.Value` for the position **plus** the peer's `GetNameCore` for the words |
+| Purpose and cost are explained | `.accessibilityHint` | `AutomationProperties.HelpText` |
+| The disabled *reason* is spoken, not just dimmed | reason folded into the **value** — hints commonly go unread on disabled controls | Same: put it in the name/value, not only `HelpText`. `IsEnabled = false` on its own says nothing about why |
+| Async route resolution is announced | `AccessibilityNotification.Announcement`, gated to user-caused changes only | `AutomationPeer.RaiseNotificationEvent(…)`, same user-caused-only gate — the classifier re-runs as the user types, and narrating that would be intolerable |
+| Addressable by tests and inspectors | `.accessibilityIdentifier("intelligence-slider")` | `AutomationProperties.AutomationId` |
+| ←/→/↑/↓ step, Home/End jump to the ends | `onMoveCommand` + `onKeyPress(.home/.end)` | `OnKeyDown` — a custom peer's range provider does not supply key handling |
+| Keyboard focus is **visible** | custom ring, because the system ring is suppressed on this shape | Do not clear `UseSystemFocusVisuals` without drawing a replacement |
+| Reduce Motion stops the shimmer | `accessibilityReduceMotion` | `UISettings.AnimationsEnabled` |
+| High contrast raises the faint rail furniture | `accessibilityReduceTransparency` / `colorSchemeContrast` | `AccessibilitySettings.HighContrast` plus a `HighContrast` theme dictionary; `UISettings.AdvancedEffectsEnabled` for the transparency leg |
+| The route subtext scales with text size | `@ScaledMetric(relativeTo: .caption2)` | `UISettings.TextScaleFactor` — do not hard-code the row height |
+
+Two of these are load-bearing enough to state plainly:
+
+- **Orchestra must sit on the slider's automation range.** It is a distinct backend mode
+  rather than a sixth capability level, and it is deliberately drawn *off* the rail across an
+  elastic gap — but the rail is a single focusable control, and dragging that gap is the only
+  other way to select it. An automation range that stops at Max makes Orchestra unreachable
+  for every screen-reader and keyboard-only user. That is a functional gap, not a cosmetic one.
+- **The level is never conveyed by hue alone.** Fill length, detent dots, and the spoken
+  value each carry it independently, because the app ships 4 color-vision palettes — the gold
+  crest at Max is decoration, never the signal. Keep all three channels in the port.
+
+Apply the same review to every other hand-drawn surface the renderer inherits —
+`QuotaIndicator.swift`, `StreakBadge`/the activity grid (`HomeView.swift`,
+`ActivityFeedView.swift`), and `OrchestraStyle.swift`'s glow. If a surface is drawn rather
+than composed from controls, it needs a peer, a name, a keyboard path, and a high-contrast
+story before it ships.
 
 ---
 
@@ -1294,7 +1339,11 @@ and safe to start immediately on macOS hardware.
     Trusted Signing.
 15. **naros multi-arch** — extend `os/` + `.github/workflows/naros.yml` to push an
     amd64+arm64 manifest list to GHCR (D10).
-16. **Phi Silica provider** (§9.2), accessibility/theming parity, polish.
+16. **Phi Silica provider** (§9.2), accessibility/theming parity, polish. Accessibility
+    parity is not only the palettes and text sizes: every custom-drawn control needs its own
+    UI Automation peer, keyboard path, focus visual, and high-contrast treatment (§7.1).
+    Screens (item 12) should land these as they go rather than deferring them here — the
+    Intelligence rail in the Composer is the worked example.
 
 Packaging details (item 14): MSIX Identities `BLAKESLEE.Nucleic[.Dev/.Canary/.Beta/.RC]`
 mirroring the bundle-ID scheme (`Package.swift:27-35`); `runFullTrust`; payload = three

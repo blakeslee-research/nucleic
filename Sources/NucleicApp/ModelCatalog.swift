@@ -118,14 +118,23 @@ enum ModelCatalog {
     /// Whether `effort` selects orchestra.
     static func isOrchestra(_ effort: String?) -> Bool { OrchestrationMode.isOrchestra(effort) }
 
-    /// A pretty, human label for an effort level — orchestra reads "Orchestra"; Grok's single
-    /// reasoning mode reads "Auto" (a named mode, like Orchestra, not a generic level); the plain
-    /// API levels keep their lowercase word (matching how they're shown in the menu today).
+    /// A pretty, human label for an effort level. Wire values are SKU-shaped ("xhigh", "ultra")
+    /// rather than words a user would recognize, so every one of them is spelled out here — never
+    /// title-cased from the raw string — and the mapping is the single source both this app and
+    /// the synced phone catalog (`wireCatalog`) read from, so a level reads the same word no
+    /// matter which provider's model produced it.
     static func effortDisplayName(_ effort: String) -> String {
         if isOrchestra(effort) { return "Orchestra" }
-        if effort == "auto" { return "Auto" }
-        if effort == proEffort { return "Pro" }
-        return effort
+        switch effort {
+        case "auto": return "Auto"
+        case proEffort: return "Pro"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "Extra"
+        case "max": return "Max"
+        default: return effort.localizedCapitalized
+        }
     }
 
     /// One-line description of what orchestra does, for the menu item's help tooltip.
@@ -433,8 +442,8 @@ enum ModelCatalog {
                     effortNoun: effortNoun(for: sku))
             }
         }
-        // Pretty labels only for the non-identity effort levels (e.g. "auto" → "Auto") plus the
-        // orchestra sentinel; the phone shows the raw level for everything else.
+        // Pretty labels for every effort level (e.g. "xhigh" → "Extra") plus the orchestra
+        // sentinel, so the phone never falls back to showing a raw wire value.
         var effortNames: [String: String] = [:]
         for sku in models {
             for level in efforts(for: sku, codexPro: codexPro)
