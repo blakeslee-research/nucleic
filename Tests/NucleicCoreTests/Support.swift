@@ -12,14 +12,13 @@ enum TestProcessGuards {
     private static let installed: Void = {
         // No unit test may ever reach the user's real Claude login-Keychain item: headless the
         // ACL prompt can't be shown and `SecItemCopyMatching` blocks forever while holding
-        // `ClaudeLoginKeychain.lock`, hanging the whole suite. `serviceEnabled == false` already
-        // keeps tests off the sandbox-provisioning path that leads there — this is the backstop.
+        // `ClaudeLoginKeychain.lock`, hanging the whole suite. The trait's
+        // `serviceDisabledForTesting` override already keeps tests off the sandbox-provisioning
+        // path that leads there — this is the backstop.
         ClaudeLoginKeychain.disabled = true
         // Scrub `nucleic.*` keys that a killed run of the old global-mutating tests stranded in
         // this process's standard domain (`swiftpm-testing-helper`). Tests only ever write
-        // task-local isolated suites now, so anything nucleic-prefixed here is pollution — and a
-        // leaked `serviceEnabled = true` would make every SessionController test believe it is
-        // sandboxed.
+        // task-local isolated suites now, so anything nucleic-prefixed here is pollution.
         let defaults = UserDefaults.standard
         for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("nucleic.") {
             defaults.removeObject(forKey: key)
@@ -83,7 +82,12 @@ struct IsolatedContainerSettingsTrait: TestTrait, SuiteTrait, TestScoping {
         performing function: @Sendable () async throws -> Void
     ) async throws {
         TestProcessGuards.install()
-        try await ContainerServiceSettings.withDefaults(EphemeralDefaults()) {
+        let store = EphemeralDefaults()
+        // The container service has no user-facing off switch (Nucleic Control is always on), so
+        // the suite pins the test-only override instead — keeping controlled-project tests on the
+        // host-run path. A test that wants the real service removes this key from its own suite.
+        store.set(true, forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
+        try await ContainerServiceSettings.withDefaults(store) {
             try await function()
         }
     }

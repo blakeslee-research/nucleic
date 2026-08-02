@@ -367,6 +367,12 @@ public actor WslcContainerEngine: SandboxEngine {
             "image.delete", .object(["ref": .string(ProjectSandbox.defaultImage)]))
     }
 
+    /// On-launch first-install fetch of the sandbox image, so a new install's first Control session
+    /// doesn't wait out the pull. `ensureImage` already no-ops when the session has the image.
+    public func prefetchDefaultImage() async {
+        try? await ensureImage(ProjectSandbox.defaultImage)
+    }
+
     public func checkDefaultImageUpdate() async -> ImageUpdateStatus {
         // M2: manifest-digest HEAD against the registry, compared to the session's stored
         // digest (`image.inspect`) — the macOS `checkDefaultImageUpdate` logic relocated

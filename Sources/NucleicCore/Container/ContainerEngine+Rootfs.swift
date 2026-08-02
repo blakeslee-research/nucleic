@@ -157,6 +157,23 @@ extension ContainerEngine {
         return try await task.value
     }
 
+    /// Download + unpack the default sandbox image ahead of any session, so a fresh install has the
+    /// Nucleic Control sandbox ready instead of making the user's first chat wait out a multi-GB
+    /// pull. Called once per launch (``AppStore/prefetchSandboxImage()``).
+    ///
+    /// Strictly a *first*-install fetch: an already-cached rootfs returns immediately without so
+    /// much as a digest check, so launch never spends bandwidth re-pulling — refreshing a superseded
+    /// image stays the auto-update check's job (``checkDefaultImageUpdate``). Coalesced with a
+    /// concurrent session-driven pull of the same ref, and reports through the same
+    /// ``currentDownloadProgress`` the Control panel renders.
+    public func prefetchDefaultImage() async {
+        let imageRef = ProjectSandbox.defaultImage
+        guard !FileManager.default.fileExists(atPath: rootfsCacheURL(for: imageRef).path) else {
+            return
+        }
+        _ = try? await ensureCachedRootfs(imageRef: imageRef)
+    }
+
     private func pullAndUnpackRootfs(imageRef: String) async throws -> URL {
         let cacheURL = rootfsCacheURL(for: imageRef)
         if FileManager.default.fileExists(atPath: cacheURL.path) {

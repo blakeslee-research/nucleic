@@ -361,15 +361,6 @@ public struct TodoGroup: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Holds a block-based NotificationCenter observer token and removes it when released — a
-/// `@MainActor` class can't remove the token from its nonisolated `deinit` (the token type
-/// isn't Sendable), so ownership of the removal lives here instead.
-private final class NotificationObserverToken: @unchecked Sendable {
-    private let token: any NSObjectProtocol
-    init(_ token: any NSObjectProtocol) { self.token = token }
-    deinit { NotificationCenter.default.removeObserver(token) }
-}
-
 /// The top-level UI state and object-graph root (RUNTIME §1). `@MainActor` +
 /// `@Observable`: it owns the projects/session list and spawns/owns a
 /// `SessionController` per live session, observing each one's canonical event
@@ -385,13 +376,6 @@ public final class AppStore: ConflictArbiter {
     public private(set) var projects: [Project] = []
     /// Archived projects (hidden from the active list), most-recently-archived first.
     public private(set) var archivedProjects: [Project] = []
-    /// Whether a Nucleic Control project exists, which *pins* the container-service master
-    /// switch on (Control can't function without it). While true, Settings forces the
-    /// "Enable container service" toggle on and disables it so the user can't strand a
-    /// control project by turning the service off underneath it. Maintained by
-    /// `reconcileContainerService()`; read by the Sandbox/Control settings tabs.
-    public private(set) var containerServiceLockedOn: Bool = false
-
     /// Latest result of the sandbox base-image asset auto-update check (registry manifest-digest
     /// compare). Drives the Settings ▸ Control maintenance surface: `.updateAvailable` invites the
     /// user to apply it via Force re-creation. Updated by `checkForImageUpdate()` (launch + periodic
@@ -1650,17 +1634,6 @@ public final class AppStore: ConflictArbiter {
     /// Observed by the Control panel (which renders a progress bar) and by a busy chat (which names
     /// it as the cause of a slow first response). Refreshed by `refreshContainerDownload()`.
     public private(set) var containerDownload: ContainerDownloadProgress?
-    /// Cached `ContainerServiceSettings.serviceEnabled` for `refreshContainerDownload`, which a
-    /// busy chat polls once a second on the main actor — the `UserDefaults` `bool(forKey:)`
-    /// behind the live accessor showed up 24 samples deep in a Jul 22 main-thread hang sample.
-    /// `nil` means "read it on next use" (so the read still resolves the task-local defaults
-    /// tests bind); any defaults change invalidates it via the observer installed in `init`.
-    @ObservationIgnored private var containerServiceEnabledCache: Bool?
-    /// Token for the `UserDefaults.didChangeNotification` observer that invalidates
-    /// `containerServiceEnabledCache` (both the Settings toggle and `enableService()` write
-    /// through UserDefaults, so every flip posts it). Boxed so the observer is removed when
-    /// the store is released without needing an isolated `deinit`.
-    @ObservationIgnored private var defaultsChangeObserver: NotificationObserverToken?
     /// True while Nucleic is driving a Claude browser sign-in.
     public private(set) var claudeLoginInProgress = false
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
@@ -1732,11 +1705,6 @@ public final class AppStore: ConflictArbiter {
                 await self?.observeAppScopedShellEvents(origin: origin, calls: calls)
             }
         }
-        defaultsChangeObserver = NotificationObserverToken(NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.containerServiceEnabledCache = nil }
-        })
     }
 
     // MARK: - Claude authentication
@@ -1824,42 +1792,7 @@ public final class AppStore: ConflictArbiter {
         projectDescriptorCache = projectDescriptorCache.filter { projectsByID[$0.key] != nil }
         // Mesh dispatch: the held-projects set changed — refresh the presence card (debounced).
         publishRunnerPresence()
-        // Keep the service lock current after every reload (create/convert/delete all reload
-        // here), and run the one-shot first-install remnant adopt on the first launch pass.
-        reconcileContainerService()
-    }
-
-    /// Reconcile the container-service master switch against the presence of Nucleic Control
-    /// projects — the switch is subordinate to Control (Control's whole point is the shared
-    /// sandbox + git interceptor, so it can't run with the service off). Two rules, both here so
-    /// the launch path has one call:
-    ///   • **First-install remnant adopt** (one-shot, gated on `didCompleteFirstLaunchKey`): on a
-    ///     genuinely fresh install, if `~/.nucleic/control/` still holds leftover controlled repos
-    ///     from a prior install (whose metadata DB is gone), auto-enable the service so those repos
-    ///     work again once re-added instead of looking broken.
-    ///   • **Lock-on:** if any registered project is Nucleic-controlled, force the service on and
-    ///     publish `containerServiceLockedOn = true` so Settings pins the toggle on and disables it.
-    ///
-    /// Called at the end of `loadProjects()`, so it re-runs after every project create/convert/
-    /// delete (all of which reload). Idempotent — safe to run repeatedly.
-    public func reconcileContainerService() {
-        let defaults = ContainerServiceSettings.defaults
-        // First-install remnant scan runs exactly once, before the marker is set.
-        if !defaults.bool(forKey: ContainerServiceSettings.didCompleteFirstLaunchKey) {
-            if !ProjectCloner.controlledRemnants().isEmpty {
-                ContainerServiceSettings.enableService()
-            }
-            defaults.set(true, forKey: ContainerServiceSettings.didCompleteFirstLaunchKey)
-        }
-        // A controlled project (active or archived — its repo is still Nucleic's to manage) pins
-        // the service on for as long as it exists.
-        let hasControlProject = projectsByID.values.contains(where: \.isNucleicControlled)
-        if hasControlProject {
-            ContainerServiceSettings.enableService()
-        }
-        containerServiceLockedOn = hasControlProject
-        // Start/stop the background image-update checker to match the (possibly just-changed)
-        // service state. Idempotent; a disabled service tears the loop down.
+        // Keep the background image-update checker running across reloads (idempotent).
         startImageUpdateChecksIfNeeded()
     }
 
@@ -2090,6 +2023,9 @@ public final class AppStore: ConflictArbiter {
         // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
         // service + preference). Launch is the first check; the loop then re-checks periodically.
         startImageUpdateChecksIfNeeded()
+        // A fresh install has no sandbox image yet — fetch it now (in the background) rather than
+        // making the user's first Control chat wait out the pull.
+        prefetchSandboxImageIfNeeded()
     }
 
     // MARK: - Launch split: lock gate + deferred maintenance (plan item 6)
@@ -2697,10 +2633,10 @@ public final class AppStore: ConflictArbiter {
         guard !trimmedName.isEmpty else { lastError = "Enter a name for the project."; return nil }
         let folder = Slug.sanitize(trimmedName, fallback: "project")
 
-        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        // Nucleic Control rides on the container service, which exists only where the
+        // Apple-containerization runtime does (macOS) — never on a Linux runner.
         if nucleicControl, !ContainerServiceSettings.serviceEnabled {
-            lastError = "Nucleic Control needs the container service — enable it in "
-                + "Settings → Sandbox first."
+            lastError = "Nucleic Control isn't available on this platform."
             return nil
         }
 
@@ -2937,6 +2873,26 @@ public final class AppStore: ConflictArbiter {
             }
         }
     }
+
+    /// Download the Nucleic Control sandbox image on launch when this install doesn't have it yet.
+    /// Nucleic Control is on for every project, so the image is a launch-time prerequisite rather
+    /// than something to fetch lazily when the user's first chat happens to need it — a fresh
+    /// install would otherwise stall that first turn behind a multi-GB pull.
+    ///
+    /// Fire-and-forget on its own task: the pull runs for minutes and must never hold up startup
+    /// maintenance. A no-op once the image is cached (no digest check, no re-pull — keeping the
+    /// image current is the auto-update check's job), and the download reports through
+    /// `containerDownload`, so the Control panel and a waiting chat both show its progress. Exactly
+    /// once per process.
+    public func prefetchSandboxImageIfNeeded() {
+        guard sandboxImagePrefetch == nil, ContainerServiceSettings.serviceEnabled,
+            let containerManager
+        else { return }
+        sandboxImagePrefetch = Task { await containerManager.prefetchImage() }
+    }
+
+    /// The on-launch sandbox-image fetch, retained so it runs exactly once per process.
+    @ObservationIgnored private var sandboxImagePrefetch: Task<Void, Never>?
 
     // MARK: - macOS VMs (Virtual Machines panel)
 
@@ -3501,10 +3457,9 @@ public final class AppStore: ConflictArbiter {
             lastError = "“\(project.name)” is already a Nucleic Control repo."
             return
         }
-        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        // Nucleic Control rides on the container service, which exists only on macOS.
         guard ContainerServiceSettings.serviceEnabled else {
-            lastError = "Nucleic Control needs the container service — enable it in "
-                + "Settings → Sandbox first."
+            lastError = "Nucleic Control isn't available on this platform."
             return
         }
         try? FileManager.default.createDirectory(
@@ -3532,10 +3487,9 @@ public final class AppStore: ConflictArbiter {
             lastError = "“\(project.name)” is already a Nucleic Control repo."
             return nil
         }
-        // Nucleic Control requires the container service (the shared sandbox + git interceptor).
+        // Nucleic Control rides on the container service, which exists only on macOS.
         guard ContainerServiceSettings.serviceEnabled else {
-            lastError = "Nucleic Control needs the container service — enable it in "
-                + "Settings → Sandbox first."
+            lastError = "Nucleic Control isn't available on this platform."
             return nil
         }
 
@@ -6835,16 +6789,9 @@ public final class AppStore: ConflictArbiter {
     /// Refresh `containerDownload` from the engine. Cheap — a single actor hop reading an in-memory
     /// value, with no I/O — so it's safe to poll on a short cadence (the Control panel while it's
     /// open, and a busy chat while its turn waits on the container). Clears the value when the
-    /// container service is off or no manager is wired.
+    /// container service is unavailable or no manager is wired.
     public func refreshContainerDownload() async {
-        let serviceEnabled: Bool
-        if let cached = containerServiceEnabledCache {
-            serviceEnabled = cached
-        } else {
-            serviceEnabled = ContainerServiceSettings.serviceEnabled
-            containerServiceEnabledCache = serviceEnabled
-        }
-        guard serviceEnabled, let containerManager else {
+        guard ContainerServiceSettings.serviceEnabled, let containerManager else {
             if containerDownload != nil { containerDownload = nil }
             return
         }
