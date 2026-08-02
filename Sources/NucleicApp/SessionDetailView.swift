@@ -1184,6 +1184,13 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Optical trim on the Intelligence stack as a whole. The rail's 28pt frame carries dead space
+    /// above the track as well as below it, so the stack is lifted by this much (a negative top
+    /// inset) to close the gap to the text field, and handed the same amount back under the
+    /// caption — which otherwise sits nearly on the card's bottom edge. Net height is unchanged,
+    /// so the reserved footprint beside it still matches exactly.
+    private static let intelligenceStackLift: CGFloat = 3
+
     /// Gap between the Intelligence rail and the model·effort caption it resolves to. Negative on
     /// purpose: the rail is drawn centered in a 28pt frame sized for its 20pt nub, so it carries
     /// ~10pt of its own empty space below the track. Pulling the caption up through that dead
@@ -2941,7 +2948,7 @@ struct SessionDetailView: View {
     /// down without touching the refraction. Light mode takes much less — the same amount there
     /// would be a gray smudge over an already-pale background.
     private var composerGlassTint: Color {
-        .black.opacity(colorScheme == .dark ? 0.3 : 0.08)
+        .black.opacity(colorScheme == .dark ? 0.16 : 0.06)
     }
 
     /// The pane's floating bottom furniture: a pending approval card (when there is one) above the
@@ -3144,6 +3151,8 @@ struct SessionDetailView: View {
                                 onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
                             sessionRouteSelectionPreview
                         }
+                        .padding(.top, -Self.intelligenceStackLift)
+                        .padding(.bottom, Self.intelligenceStackLift)
                     } else {
                         HStack(spacing: 8) {
                             modelMenu
@@ -3276,6 +3285,8 @@ struct SessionDetailView: View {
                 height: IntelligenceSlider.preferredHeight)
             IntelligenceRoutePreview(model: nil, effort: nil, isPending: false)
         }
+        .padding(.top, -Self.intelligenceStackLift)
+        .padding(.bottom, Self.intelligenceStackLift)
         .hidden()
         .accessibilityHidden(true)
         .allowsHitTesting(false)
