@@ -23,7 +23,7 @@ private enum IntelligenceSliderLane {
 
 /// One detent of movement along the rail, as a pure function of where it currently sits.
 ///
-/// Shared by the slider's own arrow keys and the composer's ⌥-arrow shortcut so the two can't
+/// Shared by the slider's own arrow keys and the composer's ⌘⌥-arrow shortcut so the two can't
 /// drift — in particular over the Max ⇄ Orchestra half-step, which is not an ordinary detent
 /// and is easy to get subtly wrong in a second implementation.
 enum IntelligenceRailStep {
@@ -303,7 +303,7 @@ struct IntelligenceSlider: View {
         }
         var hint = "Sets how much model capability this chat gets. "
             + "Higher levels give more thorough results and cost more. "
-            + "Option with an arrow key adjusts this from the message field."
+            + "Command Option with an arrow key adjusts this from the message field."
         if orchestraAvailable {
             hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
         }
@@ -318,8 +318,8 @@ struct IntelligenceSlider: View {
             return "Intelligence: \(displayedName) — \(reason)"
         }
         var text = "Intelligence: \(displayedName) — higher levels route to more capable models "
-            + "and cost more. Drag the rail, use the arrow keys, or press ⌥↑/⌥↓ "
-            + "(⌥→/⌥←) while typing."
+            + "and cost more. Drag the rail, use the arrow keys, or press ⌘⌥↑/⌘⌥↓ "
+            + "(⌘⌥→/⌘⌥←) while typing."
         if orchestraAvailable {
             text += " The node past Max is Orchestra: parallel subagents."
         }

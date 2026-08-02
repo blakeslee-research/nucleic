@@ -335,9 +335,9 @@ struct NewChatComposer: View {
                     // action), and focus lands in the field the moment the panel opens (a sheet
                     // window used to grant that by becoming key; the overlay must ask).
                     onEscape: floating ? { closeFloatingPanel() } : nil,
-                    // ⌥-arrow moves the Intelligence rail from inside the field. Only offered
+                    // ⌘⌥-arrow moves the Intelligence rail from inside the field. Only offered
                     // while the rail is actually on screen; otherwise the model/effort menus
-                    // are the control and ⌥-arrow stays ordinary text navigation.
+                    // are the control and the chord is left alone.
                     onIntelligenceStep: intelligenceRoutingActive ? { stepIntelligence($0) } : nil,
                     autoFocus: floating)
                     .frame(height: entryFrameHeight)
@@ -772,7 +772,7 @@ struct NewChatComposer: View {
         return routedPreviewResolution.effort
     }
 
-    /// ⌥↑/⌥→ and ⌥↓/⌥← from the text field, moving the rail exactly as its own arrow keys do
+    /// ⌘⌥↑/⌘⌥→ and ⌘⌥↓/⌘⌥← from the text field, moving the rail exactly as its own arrows do
     /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
     /// Inert when the rail is disabled, matching the slider, which ignores its own keys there.
     private func stepIntelligence(_ delta: Int) {

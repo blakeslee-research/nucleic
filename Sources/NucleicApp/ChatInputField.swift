@@ -101,10 +101,9 @@ struct ChatInputField: NSViewRepresentable {
     /// action, and the text view would otherwise swallow Escape itself. `nil` leaves the text
     /// view's default Escape behavior untouched.
     var onEscape: (() -> Void)?
-    /// Moves the Intelligence rail one detent: ⌥↑/⌥→ pass `+1`, ⌥↓/⌥← pass `-1`. Lets the level
-    /// be adjusted mid-sentence without leaving the field or reaching for the rail. `nil` for
-    /// hosts with no rail (the quick-capture box), which keeps ⌥-arrow as ordinary text
-    /// navigation there.
+    /// Moves the Intelligence rail one detent: ⌘⌥↑/⌘⌥→ pass `+1`, ⌘⌥↓/⌘⌥← pass `-1`. Lets the
+    /// level be adjusted mid-sentence without leaving the field or reaching for the rail. `nil`
+    /// for hosts with no rail (the quick-capture box), which leaves the chord untouched there.
     var onIntelligenceStep: ((Int) -> Void)?
     /// When true, the field grabs first-responder focus once it's on-screen — for sheets/panels
     /// (e.g. the quick-capture idea box) that should be ready to type into the moment they open.
@@ -230,7 +229,7 @@ struct ChatInputField: NSViewRepresentable {
         textView.onEscape = onEscape == nil ? nil : { [weak coordinator] in
             coordinator?.parent.onEscape?()
         }
-        // Same gating: nil leaves ⌥-arrow as the field's ordinary by-word/by-paragraph motion.
+        // Same gating: nil leaves ⌘⌥-arrow unclaimed, so the field ignores it as it did before.
         textView.onIntelligenceStep = onIntelligenceStep == nil ? nil : { [weak coordinator] delta in
             coordinator?.parent.onIntelligenceStep?(delta)
         }
@@ -366,8 +365,8 @@ final class ComposerTextView: NSTextView {
     /// Escape handler for hosts that close on Escape (the floating new-chat overlay). When set,
     /// Escape runs it instead of the text view's default `cancelOperation` handling.
     var onEscape: (() -> Void)?
-    /// Intelligence-rail step for ⌥-arrow (see `ChatInputField.onIntelligenceStep`). When set,
-    /// it takes ⌥↑/⌥↓/⌥←/⌥→ ahead of the field's by-word/by-paragraph motion.
+    /// Intelligence-rail step for ⌘⌥-arrow (see `ChatInputField.onIntelligenceStep`). When set,
+    /// it claims ⌘⌥↑/⌘⌥↓/⌘⌥←/⌘⌥→, a chord the field has no motion of its own bound to.
     var onIntelligenceStep: ((Int) -> Void)?
 
     /// Escape reaches the text view as `cancelOperation` (via the standard key binding). With
@@ -462,12 +461,16 @@ final class ComposerTextView: NSTextView {
             onEscape()
             return
         }
-        // ⌥-arrow moves the Intelligence rail instead of the insertion point. Matched on ⌥
-        // *alone* so the selection-extending ⌥⇧-arrow — and every other modifier combination —
-        // keeps its standard by-word/by-paragraph meaning; only the bare chord is taken. Not
-        // while an input method is composing, where the arrows still pick a candidate.
+        // ⌘⌥-arrow moves the Intelligence rail instead of the insertion point.
+        //
+        // The chord is ⌘⌥ because the obvious alternatives are all taken: bare ⌥-arrow is
+        // by-word/by-paragraph motion and ⌘-arrow is line/document motion (both of which the
+        // field must keep), while ⌃-arrow is Mission Control and ⌃⌥-arrow is window tiling —
+        // those two never even reach the app, since the WindowServer claims them first.
+        // Matched exactly, so every other combination keeps its standard meaning. Not while an
+        // input method is composing, where the arrows still pick a candidate.
         if let onIntelligenceStep, !hasMarkedText(),
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .option
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .option]
         {
             switch event.keyCode {
             case 126, 124: onIntelligenceStep(+1); return  // Up, Right
