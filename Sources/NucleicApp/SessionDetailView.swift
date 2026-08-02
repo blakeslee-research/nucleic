@@ -10,6 +10,9 @@ struct SessionDetailView: View {
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    /// Whether this window is key. The composer's glass drops to a flat, bright material when it
+    /// isn't, which `inactiveGlassScrim` compensates for.
+    @Environment(\.controlActiveState) private var controlActiveState
     /// Panel layout for the session's side panels.
     @Environment(PanelLayoutStore.self) private var panels
     @State private var integrating = false
@@ -2962,6 +2965,19 @@ struct SessionDetailView: View {
         .black.opacity(colorScheme == .dark ? 0.16 : 0.06)
     }
 
+    /// Compensation for the glass's *inactive* appearance. When the window isn't key the system
+    /// stops sampling and refracting and substitutes a flat, light material — brighter than the
+    /// pane it sits on in dark mode, so a background window's composer glares as an opaque gray
+    /// bar. The material itself isn't ours to restyle, but a scrim slipped between it and the
+    /// card's contents is: `.background` sits above the glass and below the controls, so this
+    /// darkens the slab without washing out the text on it. Clear while the window is key —
+    /// the real glass needs no help — and clear in light mode, where the fallback is already
+    /// close to the surrounding pane.
+    private var inactiveGlassScrim: Color {
+        guard controlActiveState != .key, colorScheme == .dark else { return .clear }
+        return .black.opacity(0.42)
+    }
+
     /// The pane's floating bottom furniture: a pending approval card (when there is one) above the
     /// composer, both hovering over the transcript on glass. Measured as one block — the height the
     /// transcript reserves beneath its last message and anchors its fade to — so the two stay in
@@ -3208,8 +3224,12 @@ struct SessionDetailView: View {
         // Backed by the system Liquid Glass material, exactly like the floating new-chat
         // composer: the input area is a card hovering over the conversation, sampling and
         // refracting the transcript that scrolls behind it — no opaque backing, no divider.
-        // Tinted a little darker than the bare material (see `composerGlassTint`).
+        // Tinted a little darker than the bare material (see `composerGlassTint`), with a scrim
+        // between the material and these contents for the window's unfocused state, where the
+        // system swaps the glass for a flat bright slab (see `inactiveGlassScrim`).
+        .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
         .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
+        .animation(.easeInOut(duration: 0.15), value: controlActiveState)
         // The glass renders but doesn't hit-test, so give the card a solid hit shape. It now
         // floats over live transcript, so this is load-bearing: without it a click in the gap
         // between two controls would land on the message underneath.
