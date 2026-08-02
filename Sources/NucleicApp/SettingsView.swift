@@ -1599,20 +1599,16 @@ private struct MacVMSettingsTab: View {
     }
 }
 
-/// The Git tab, in the order a user meets it: connect a GitHub account (one button, no secrets to
-/// mint), then the Managed Git credential and where it's used, then the SSH config that re-supplies
-/// any connectivity Managed Git's hermetic ssh would otherwise miss. The credential is always used
-/// for Nucleic's own host-side git (cloning a project, pushing a branch, opening a PR) and is
-/// optionally made available to sandboxed sessions.
-///
-/// GitHub leads deliberately: signing in is the answer for most people, and it configures Managed
-/// Git for them. Managed Git stays its own section for everyone who'd rather supply the exact
-/// credential themselves — a PAT, their own SSH key, or a Nucleic-minted one.
+/// The Git tab: the Managed Git credential and how git reaches GitHub with it, then connecting a
+/// GitHub account (one button, no secrets to mint), then the SSH config that re-supplies any
+/// connectivity Managed Git's hermetic ssh would otherwise miss. The credential is always used for
+/// Nucleic's own host-side git (cloning a project, pushing a branch, opening a PR) and is always
+/// provisioned into sandboxed sessions, which can't reach GitHub without it.
 private struct GitSettingsTab: View {
     var body: some View {
         Form {
-            GitHubSignInSection()
             GitHubAccessSection()
+            GitHubSignInSection()
             ManagedGitSSHConfigSection()
         }
         .formStyle(.grouped)
@@ -1626,10 +1622,10 @@ private func copyToPasteboard(_ value: String) {
     NSPasteboard.general.setString(value, forType: .string)
 }
 
-/// Connecting a GitHub account, as its own concern: one button, a browser round-trip, done. This is
-/// the front door — it exists so the common case never has to understand Managed Git's modes or hand-
-/// craft a personal access token. What it produces *is* an ordinary Managed Git token (same Keychain
-/// slot, same provisioning), so signing in here simply configures the section below.
+/// Connecting a GitHub account, as its own concern: one button, a browser round-trip, done. It
+/// exists so the common case never has to understand Managed Git's modes or hand-craft a personal
+/// access token. What it produces *is* an ordinary Managed Git token (same Keychain slot, same
+/// provisioning), so signing in here simply configures the section above.
 ///
 /// Kept separate from `GitHubAccessSection` because the two answer different questions: this one is
 /// "which GitHub account is Nucleic acting as", that one is "which credential and transport does git
@@ -1647,7 +1643,7 @@ private struct GitHubSignInSection: View {
     /// The in-flight sign-in, so Cancel can stop the poll loop.
     @State private var task: Task<Void, Never>?
     /// Whether the token Nucleic holds came from a sign-in here (rather than a pasted PAT). Backed by
-    /// defaults rather than local state so `GitHubAccessSection` below — which renders the same
+    /// defaults rather than local state so `GitHubAccessSection` above — which renders the same
     /// Keychain slot — stays in step the instant this changes.
     @AppStorage(GitHubOAuth.signedInKey) private var signedIn = false
 
@@ -1696,7 +1692,7 @@ private struct GitHubSignInSection: View {
             Button("Sign out", role: .destructive) { signOut() }
         }
         Text("Nucleic holds the token GitHub issued. It authenticates `git` over HTTPS while "
-            + "Authentication below is set to Token, and `gh`'s API calls in every mode. Signing out "
+            + "Authentication above is set to Token, and `gh`'s API calls in every mode. Signing out "
             + "discards it.")
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -1712,11 +1708,6 @@ private struct GitHubSignInSection: View {
                 Label("Sign in with GitHub", systemImage: "person.badge.key.fill")
             }
             .disabled(resolvedClientID == nil)
-            Text("Opens your browser to approve Nucleic, then stores the token GitHub issues — no "
-                + "personal access token to create by hand. Prefer to supply your own credential? "
-                + "Use Managed Git below.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         case .requesting:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -1838,19 +1829,16 @@ private struct ManagedGitSSHConfigSection: View {
 
 /// The app-level Managed Git credential. It's always used for Nucleic's own host-side `git`
 /// (cloning a project, pushing a branch, opening a PR) — pinned via SSH `IdentitiesOnly` so the
-/// host never falls back to the user's personal `~/.ssh` keys — and is optionally injected into
-/// sandboxed sessions ("Make available in sandbox"; Control sessions always get it). The secret
-/// lives in Nucleic’s secret store (via `GitHubCredentialStore`), never in UserDefaults; only the mode
-/// and flags are plain preferences. The Nucleic-managed key never surfaces its private half — only
-/// its public key can be copied or exported.
+/// host never falls back to the user's personal `~/.ssh` keys — and is always injected into
+/// sandboxed sessions, which can't do the work without it. The secret lives in Nucleic’s secret
+/// store (via `GitHubCredentialStore`), never in UserDefaults; only the mode and flags are plain
+/// preferences. The Nucleic-managed key never surfaces its private half — only its public key can
+/// be copied or exported.
 private struct GitHubAccessSection: View {
-    @Environment(AppStore.self) private var store
-
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
     @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
     @AppStorage(GitHubCredentialSettings.gitForceSSHKey) private var gitForceSSH = false
-    @AppStorage(GitHubCredentialSettings.availableInSandboxKey) private var availableInSandbox = true
     /// Optional overrides for the git identity a Nucleic-managed key commits as. Empty name → the
     /// default "Nucleic"; empty email → keep the repo's own `user.email` (so GitHub can verify the
     /// commit against the account whose signing key the managed key is).
@@ -1882,12 +1870,6 @@ private struct GitHubAccessSection: View {
 
     private var mode: GitHubAuthMode { GitHubAuthMode(rawValue: modeRaw) ?? .none }
 
-    /// True wherever Nucleic Control runs — which is everywhere the container service exists, since
-    /// Control is on for every project. Control sessions run in the shared container, which has no
-    /// other way to reach GitHub, so the credential is always made available to them; the toggle is
-    /// then forced on and locked.
-    private var controlActive: Bool { ContainerServiceSettings.controlByDefault }
-
     var body: some View {
         Section("Managed Git") {
             Picker("Authentication", selection: $modeRaw) {
@@ -1899,7 +1881,7 @@ private struct GitHubAccessSection: View {
 
             switch mode {
             case .none:
-                // Nothing to configure — the GitHub section above is where a user without a
+                // Nothing to configure — the GitHub section below is where a user without a
                 // credential is meant to start.
                 Text("Nucleic reaches only public repositories until a credential is configured.")
                     .font(.caption)
@@ -1914,23 +1896,10 @@ private struct GitHubAccessSection: View {
                 commitIdentityEntry
                 sshOptions
             }
-
-            // Whether sandboxed sessions also get this credential. Control sessions always do (their
-            // shared container can't reach GitHub otherwise), so it's forced on and locked then.
-            if controlActive {
-                Toggle("Make available in sandbox", isOn: .constant(true))
-                    .disabled(true)
-            } else {
-                Toggle("Make available in sandbox", isOn: $availableInSandbox)
-                    .disabled(mode == .none)
-            }
         }
         .onAppear {
             refreshStoredFlags()
             managedPublicKey = ManagedSSHKey.publicKey
-            // Keep the stored value consistent with the locked-on display, so per-session sandboxes
-            // also see it as available while Control is in use.
-            if controlActive { availableInSandbox = true }
         }
     }
 
@@ -1948,7 +1917,7 @@ private struct GitHubAccessSection: View {
         if signedIn {
             Label("Signed in to GitHub", systemImage: "checkmark.seal.fill")
                 .foregroundStyle(.green)
-            Text("Using the token from the GitHub section above. Sign out there to replace it.")
+            Text("Using the token from the GitHub section below. Sign out there to replace it.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } else if tokenStored {

@@ -906,15 +906,13 @@ public actor SessionController {
 
         // App-level Managed Git credentials: write the configured token / SSH key into this session's
         // bind-mounted claude-home and point the container's git/ssh at it (the files live in
-        // `writableHost`, visible inside the container at `writablePath`). No-op when unset. A Control
-        // session's shared container always gets it (it has no other way to reach GitHub); a
-        // per-session sandbox gets it only when "Make available in sandbox" is on.
-        if shared || GitHubCredentialSettings.availableInSandbox {
-            env.merge(
-                GitHubCredentialProvisioner.provision(
-                    .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
-            ) { _, new in new }
-        }
+        // `writableHost`, visible inside the container at `writablePath`). No-op when unset. Every
+        // sandbox gets it — a Control session's shared container has no other way to reach GitHub,
+        // and a per-session sandbox that can't reach GitHub can't do the work either.
+        env.merge(
+            GitHubCredentialProvisioner.provision(
+                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+        ) { _, new in new }
 
         // Control plane: EVERY containerized run rides the vsock-relayed unix socket (no IP
         // listener → no macOS local-network prompts). The vsock control plane is mandatory — the
