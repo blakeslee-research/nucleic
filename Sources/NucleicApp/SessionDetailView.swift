@@ -2774,11 +2774,7 @@ struct SessionDetailView: View {
             .listRowSeparator(.hidden)
     }
 
-    private var hasTranscriptTrailingRows: Bool {
-        if isBusy { return true }
-        guard let id = session?.id, store.openHostID == nil else { return false }
-        return store.lockWaits[id] != nil
-    }
+    private var hasTranscriptTrailingRows: Bool { isBusy }
 
     @ViewBuilder
     private func transcriptPreamble(reserveCardSpace: Bool) -> some View {
@@ -2825,16 +2821,19 @@ struct SessionDetailView: View {
         if isBusy {
             WorkingIndicator(text: progressText).id(Self.workingID)
         }
-        // A chat parked in the file-lock queue (or caught in a lock deadlock) must explain itself
-        // here, where the user is watching it "hang". Local only: peer lock state is not mirrored.
-        if let id = session?.id, store.openHostID == nil, let wait = store.lockWaits[id] {
-            LockContentionBanner(
-                wait: wait,
-                deadlocked: store.deadlockedSessions.contains(id),
-                onReleaseHolder: { holder in
-                    Task { await store.forceReleaseLocks(holder.sessionID) }
-                })
-        }
+    }
+
+    /// What the open chat is blocked on in the file-lock queue, when it is — drives the
+    /// contention card in the composer's glass. Local only: peer lock state is not mirrored.
+    private var openLockWait: AppStore.LockWaitInfo? {
+        guard let id = session?.id, store.openHostID == nil else { return nil }
+        return store.lockWaits[id]
+    }
+
+    /// Whether the composer's reveal slot has anything to show — a permission/question request,
+    /// a lock-contention card, or both.
+    private var hasComposerRevealContent: Bool {
+        store.openApprovals.first != nil || openLockWait != nil
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3028,34 +3027,52 @@ struct SessionDetailView: View {
         return .black.opacity(0.42)
     }
 
-    /// The pane's floating bottom furniture. A pending permission/question is rendered inside the
-    /// composer's glass shell, so it reads as the composer growing an input section rather than a
-    /// separate card appearing above it. The whole shell is measured as one block — the height the
-    /// transcript reserves beneath its last message and anchors its fade to — so the transcript
-    /// stays in step throughout the grow/collapse animation.
+    /// The pane's floating bottom furniture. A pending permission/question — and a chat parked in
+    /// the file-lock queue — is rendered inside the composer's glass shell, so it reads as the
+    /// composer growing an input section rather than a separate card appearing above it. The whole
+    /// shell is measured as one block — the height the transcript reserves beneath its last message
+    /// and anchors its fade to — so the transcript stays in step throughout the grow/collapse
+    /// animation.
     private var floatingBottomCluster: some View {
         VStack(spacing: 0) {
             // This slot remains mounted while its child transitions, so the fade mask stays fixed
             // at the composer's top edge instead of travelling with the request contents.
             ZStack(alignment: .bottom) {
-                if let approval = store.openApprovals.first {
-                    Group {
-                        if approval.toolName == AskUserQuestion.toolName,
-                            let questions = AskUserQuestion.questions(from: approval.input)
-                        {
-                            AskUserQuestionBar(request: approval, questions: questions)
-                        } else {
-                            ApprovalBar(request: approval)
-                        }
+                // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
+                // permission request grows the same glass instead of opening a second surface.
+                VStack(spacing: 8) {
+                    // A chat parked in the file-lock queue (or caught in a lock deadlock) must
+                    // explain itself where the user is about to type into what looks like a
+                    // frozen chat — beside the send button, not buried at the transcript's tail.
+                    if let wait = openLockWait, let id = session?.id {
+                        LockContentionBanner(
+                            wait: wait,
+                            deadlocked: store.deadlockedSessions.contains(id),
+                            onReleaseHolder: { holder in
+                                Task { await store.forceReleaseLocks(holder.sessionID) }
+                            })
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
-                    // The bottom inset is both breathing room and a clear reveal runway. At rest
-                    // the card ends before the gradient; in motion its contents pass through it.
-                    .padding(.horizontal, 8)
-                    .padding(.top, 8)
-                    .padding(.bottom, 8)
-                    .id(approval.id)
-                    .transition(ComposerMotion.inputTransition(reduceMotion))
+                    if let approval = store.openApprovals.first {
+                        Group {
+                            if approval.toolName == AskUserQuestion.toolName,
+                                let questions = AskUserQuestion.questions(from: approval.input)
+                            {
+                                AskUserQuestionBar(request: approval, questions: questions)
+                            } else {
+                                ApprovalBar(request: approval)
+                            }
+                        }
+                        .id(approval.id)
+                        .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                 }
+                // The bottom inset is both breathing room and a clear reveal runway. At rest
+                // the card ends before the gradient; in motion its contents pass through it.
+                // Dropped to zero when the slot is empty, so an idle composer's glass is exactly
+                // the composer — the insets belong to the cards, not to the slot.
+                .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
+                .padding(.vertical, hasComposerRevealContent ? 8 : 0)
             }
             // Keep the reveal slot at the composer's full width even when it has no child. Only
             // its height can now change, so the outer glass grows straight upward instead of the
@@ -3086,6 +3103,10 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: store.openApprovals.first?.id)
+        // The lock card grows and collapses the same glass, so it rides the same spring.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: openLockWait != nil)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
@@ -4241,13 +4262,18 @@ private struct JumpToBottomButton: View {
     }
 }
 
-/// A live "the agent is working" row shown at the foot of the transcript while a
-/// turn is in flight, so a sent message visibly has somewhere to land.
-/// In-transcript banner for a chat parked in the file-lock queue (LOCKING §4): names the
-/// contended files and the chat(s) holding them, escalates to the attention style for a genuine
-/// deadlock, and offers the manual escape hatch — releasing a holder's locks — right where the
-/// user is watching the chat "hang". The queued wait resolves itself when the holder's work
-/// lands; this exists so that wait is never mistaken for a frozen app.
+/// Composer card for a chat parked in the file-lock queue (LOCKING §4): names the contended files
+/// and the chat(s) holding them, escalates to the attention style for a genuine deadlock, and
+/// offers the manual escape hatch — releasing the holders' locks. It rides in the composer's glass
+/// shell alongside permission prompts rather than at the transcript's tail, so the explanation sits
+/// where the user is about to type into what otherwise looks like a frozen chat — and stays put
+/// instead of scrolling away. The queued wait resolves itself when the holder's work lands; this
+/// exists so that wait is never mistaken for a frozen app.
+///
+/// Everything here is derived from `wait`, which the store re-derives from the live lock table on
+/// every reconcile pass — so when the current holder releases and the next chat in the queue is
+/// granted the files, the named holder below follows it rather than freezing on whoever was
+/// holding them at the moment this chat parked.
 struct LockContentionBanner: View {
     @Environment(\.appPalette) private var palette
     let wait: AppStore.LockWaitInfo
@@ -4282,29 +4308,33 @@ struct LockContentionBanner: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if !wait.holders.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(wait.holders) { holder in
-                        Button("Release “\(holder.title)”’s locks") { onReleaseHolder(holder) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("Force-release every file lock that chat holds so this one can proceed. Its unmerged work stays intact; the lock re-arms if it keeps editing.")
-                    }
-                }
+                // One button for the whole escape hatch. The holder is named in the sentence
+                // above — and can change under this card as the queue advances — so baking a
+                // name into the label only risked it disagreeing with the text beside it.
+                Button("Release locks") { wait.holders.forEach(onReleaseHolder) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(
+                        "Force-release every file lock \(holderList) holds so this one can "
+                            + "proceed. Its unmerged work stays intact; the lock re-arms if it "
+                            + "keeps editing.")
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(deadlocked ? palette.attention.opacity(0.08) : Color.primary.opacity(0.04)))
+            deadlocked ? palette.attention.opacity(0.08) : AppTheme.composerFill,
+            in: .rect(cornerRadius: 10))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(
-                    deadlocked ? palette.attention.opacity(0.35) : Color.primary.opacity(0.08)))
-        .transition(.opacity)
+                    deadlocked ? palette.attention.opacity(0.35) : AppTheme.composerStroke,
+                    lineWidth: 1))
     }
 }
 
+/// A live "the agent is working" row shown at the foot of the transcript while a
+/// turn is in flight, so a sent message visibly has somewhere to land.
 struct WorkingIndicator: View {
     let text: String
 

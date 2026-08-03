@@ -6104,8 +6104,65 @@ public final class AppStore: ConflictArbiter {
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
         // Keep the banner truthful: drop wait-info for anything no longer actually queued (its
-        // arbitrate resolved on another path), so a stale banner can't outlive its wait.
-        lockWaits = lockWaits.filter { sessionsWaitingForAccess.contains($0.key) }
+        // arbitrate resolved on another path), and re-derive the rest from the live table.
+        refreshLockWaits(raw)
+    }
+
+    /// Re-derive every parked chat's `LockWaitInfo` from the live lock table, dropping the ones
+    /// no longer queued.
+    ///
+    /// The holders captured when `arbitrate` parked are only true for the head of the queue.
+    /// Contention is routinely a *line*: A holds the file, B and C queue behind it. When A
+    /// releases, B is granted and becomes C's blocker — but C's park-time snapshot still names A,
+    /// so its banner keeps pointing at a chat that moved on (and its "Release locks" button aims
+    /// at locks nobody holds). Recomputing here — the pass that already reads `rawState` — walks
+    /// the name down the queue with the lock, and refreshes holder titles that were renamed
+    /// mid-wait for free.
+    private func refreshLockWaits(
+        _ raw: (holds: [CarbonLockManager.RawHold], waits: [CarbonLockManager.RawWait])
+    ) {
+        guard !lockWaits.isEmpty else { return }
+        var domainOfWaiter: [SessionID: LockDomain] = [:]
+        for wait in raw.waits { domainOfWaiter[wait.session] = wait.domain }
+        var refreshed: [SessionID: LockWaitInfo] = [:]
+        for (session, wait) in lockWaits {
+            // No longer in any queue: its arbitrate resolved on another path (granted, cancelled,
+            // reaped), so the banner has nothing left to describe.
+            guard let domain = domainOfWaiter[session] else { continue }
+            let holders = holders(
+                in: raw.holds, domain: domain, overlapping: wait.files, excluding: session)
+            // `since` is the wait's own clock, not the holder's — a new blocker taking over does
+            // not restart how long this chat has been queued.
+            refreshed[session] = holders == wait.holders
+                ? wait
+                : LockWaitInfo(files: wait.files, holders: holders, since: wait.since)
+        }
+        lockWaits = refreshed
+    }
+
+    /// The sessions in `holds` (a `rawState` snapshot) whose held paths overlap `files` in
+    /// `domain` — the same contention test as `contendedHolders`, but off an already-taken
+    /// snapshot so a reconcile pass needn't hop back into the lock actor per waiter.
+    private func holders(
+        in holds: [CarbonLockManager.RawHold], domain: LockDomain, overlapping files: [String],
+        excluding: SessionID
+    ) -> [LockWaitInfo.Holder] {
+        var pathsBySession: [SessionID: [String]] = [:]
+        for hold in holds where hold.domain == domain && hold.session != excluding {
+            pathsBySession[hold.session, default: []].append(hold.path)
+        }
+        return pathsBySession
+            .filter { _, held in
+                held.contains { path in files.contains { ConflictDetector.pathsOverlap(path, $0) } }
+            }
+            .map { session, _ in
+                let title = summaries.first { $0.id == session }?.title ?? ""
+                return LockWaitInfo.Holder(
+                    sessionID: session, title: title.isEmpty ? "another chat" : title)
+            }
+            // Stable order, matching `contendedHolders` — a dictionary walk alone would let the
+            // banner reshuffle its holder names between otherwise identical passes.
+            .sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
     }
 
     /// `ConflictArbiter` (LOCKING §4.4): a git op the in-container interceptor shim observed for

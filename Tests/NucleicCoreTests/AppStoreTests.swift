@@ -667,6 +667,51 @@ struct AppStoreTests {
         #expect(store.lockWaits[b] == nil)
     }
 
+    /// Contention is a LINE, not a pair: with two chats queued behind a holder, the first releases
+    /// to the front of the queue — and the chat still waiting is now blocked by that *new* holder.
+    /// Its banner state must follow the lock down the queue rather than freezing on whoever held
+    /// the file when it parked (a name that is, by then, simply wrong — and a "Release locks"
+    /// button aimed at locks nobody holds).
+    @Test func aQueuedChatsBannerNamesTheCurrentHolderNotTheOneItParkedBehind() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        store.lockReconcileInterval = .milliseconds(20)  // the pass that re-derives the holders
+        let created = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+
+        let a = try await store.createSession(in: project, title: "alpha", prompt: "")
+        let b = try await store.createSession(in: project, title: "bravo", prompt: "")
+        let c = try await store.createSession(in: project, title: "charlie", prompt: "")
+
+        // alpha holds shared.txt; bravo and charlie both queue behind it.
+        #expect(await store.arbitrate(sessionID: a, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        let bravo = Task { await store.arbitrate(sessionID: b, task: "edit", files: ["shared.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(b) }
+        let charlie = Task { await store.arbitrate(sessionID: c, task: "edit", files: ["shared.txt"]) }
+        await waitFor { store.sessionsWaitingForAccess.contains(c) }
+        #expect(store.lockWaits[c]?.holders.map(\.title) == ["alpha"])
+        let parkedAt = try #require(store.lockWaits[c]?.since)
+
+        // alpha releases: bravo (the queue's head) is granted, and charlie keeps waiting — now on
+        // bravo. The banner must say "bravo", and the release hatch must aim at bravo's locks.
+        await store.forceReleaseLocks(a)
+        let bravoGranted = await withTimeout { await bravo.value }
+        #expect(bravoGranted?.resolution == .proceed)
+        await waitFor { store.lockWaits[c]?.holders.map(\.title) == ["bravo"] }
+        #expect(store.lockWaits[c]?.holders.map(\.sessionID) == [b])
+        #expect(store.lockWaits[c]?.files == ["shared.txt"])
+        // The wait's own clock is charlie's, not the holder's — a new blocker taking over does
+        // not restart how long charlie has been queued.
+        #expect(store.lockWaits[c]?.since == parkedAt)
+
+        // And releasing the *current* holder is what finally grants charlie.
+        await store.forceReleaseLocks(b)
+        let charlieGranted = await withTimeout { await charlie.value }
+        #expect(charlieGranted?.resolution == .proceed)
+        #expect(store.lockWaits[c] == nil)
+    }
+
     // MARK: - Host-command concurrency (HOST_EXEC §concurrency) — own-worktree exemption
 
     @Test func hostCommandGateExemptsSessionsInTheirOwnWorktree() async throws {
