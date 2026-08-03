@@ -17,6 +17,16 @@ import Foundation
 /// per-backend server (loopback for host, the per-session container gateway otherwise).
 public actor ApprovalServerRegistry {
     private var servers: [String: MCPApprovalServer] = [:]
+    #if canImport(Network)
+    /// A container has one relayed token-proxy socket, just as it has one relayed approval socket.
+    /// Backends sharing that container lease this one listener instead of unlinking/rebinding each
+    /// other's socket. The provider closures all reach the same app-level credential broker.
+    private struct TokenProxyEntry {
+        let proxy: ClaudeTokenProxy
+        var references: Int
+    }
+    private var tokenProxies: [String: TokenProxyEntry] = [:]
+    #endif
 
     public init() {}
 
@@ -30,17 +40,86 @@ public actor ApprovalServerRegistry {
         return server
     }
 
-    /// Stop and drop the server for a container (best-effort; e.g. the container was deleted).
-    public func teardown(containerName: String) async {
-        guard let server = servers.removeValue(forKey: containerName) else { return }
-        await server.stop()
+    /// Lease the one token proxy attached to `containerName`'s relayed socket. Idempotence belongs
+    /// to the backend: it calls this once, then keeps the lease across that session's turns.
+    public func acquireTokenProxy(
+        for containerName: String,
+        socketPath: String,
+        tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
+    ) async -> Bool {
+        #if canImport(Network)
+        if var existing = tokenProxies[containerName] {
+            existing.references += 1
+            tokenProxies[containerName] = existing
+            return true
+        }
+        let proxy = ClaudeTokenProxy(tokenProvider: tokenProvider)
+        do {
+            try await proxy.start(unixSocketPath: socketPath)
+            tokenProxies[containerName] = TokenProxyEntry(proxy: proxy, references: 1)
+            return true
+        } catch {
+            claudeAuthLog.error(
+                "Claude token proxy (container) failed to start: \(String(describing: error), privacy: .public)")
+            return false
+        }
+        #else
+        _ = (containerName, socketPath, tokenProvider)
+        return false
+        #endif
     }
 
-    /// Stop every server (app shutdown).
+    /// Release one backend's proxy lease. The listener remains until the final session using that
+    /// container releases it, so ending chat A can never interrupt chat B.
+    public func releaseTokenProxy(for containerName: String) async {
+        #if canImport(Network)
+        guard var existing = tokenProxies[containerName] else { return }
+        existing.references -= 1
+        guard existing.references <= 0 else {
+            tokenProxies[containerName] = existing
+            return
+        }
+        tokenProxies.removeValue(forKey: containerName)
+        await existing.proxy.stop()
+        #else
+        _ = containerName
+        #endif
+    }
+
+    /// Whether this container still owns a live proxy entry. A backend keeps its lease across turns,
+    /// but a container deletion tears registry services down; checking before reuse lets the next
+    /// turn reacquire the listener instead of trusting stale backend-local lease state.
+    public func tokenProxyIsActive(for containerName: String) -> Bool {
+        #if canImport(Network)
+        return tokenProxies[containerName] != nil
+        #else
+        _ = containerName
+        return false
+        #endif
+    }
+
+    /// Stop and drop the services for a container (best-effort; e.g. the container was deleted).
+    public func teardown(containerName: String) async {
+        if let server = servers.removeValue(forKey: containerName) {
+            await server.stop()
+        }
+        #if canImport(Network)
+        if let proxy = tokenProxies.removeValue(forKey: containerName)?.proxy {
+            await proxy.stop()
+        }
+        #endif
+    }
+
+    /// Stop every shared service (app shutdown).
     public func stopAll() async {
         let all = Array(servers.values)
         servers.removeAll()
         for server in all { await server.stop() }
+        #if canImport(Network)
+        let allProxies = tokenProxies.values.map(\.proxy)
+        tokenProxies.removeAll()
+        for proxy in allProxies { await proxy.stop() }
+        #endif
     }
 
     /// The container-stable **host** path for a control container's approval socket, relayed into the
@@ -57,7 +136,7 @@ public actor ApprovalServerRegistry {
         "\(NucleicPaths.runDirectory.path)/\(containerName).sock"
     }
 
-    /// The **host** path for a container's Claude token-proxy socket (opt-in), a sibling of
+    /// The **host** path for a container's Claude token-proxy socket, a sibling of
     /// ``controlSocketPath(for:)`` in the same short, reaper-safe `Nucleic/run` dir so it stays under
     /// the AF_UNIX `sun_path` cap. Relayed into the guest at ``ContainerSpec/proxySocketGuestPath``.
     public nonisolated static func proxySocketPath(for containerName: String) -> String {

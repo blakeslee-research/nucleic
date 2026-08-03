@@ -124,13 +124,14 @@ public struct ContainerSpec: Sendable, Equatable {
     /// the default in `containers/nucleic-sandbox/control-bridge.js`.
     public static let controlBridgePort: UInt16 = 9099
 
-    /// Host path of the per-container **Claude token proxy** socket (opt-in, see
-    /// ``ContainerServiceSettings/claudeTokenProxyEnabled``). When set, ``ContainerEngine`` relays it
+    /// Host path of the per-container **Claude token proxy** socket (default on, with
+    /// ``ContainerServiceSettings/claudeTokenProxyEnabled`` as a rollback lever). When set,
+    /// ``ContainerEngine`` relays it
     /// into the guest at ``proxySocketGuestPath`` (a second `UnixSocketConfiguration(.into)`) and the
     /// in-guest bridge forwards ``proxyBridgePort`` to it, so `claude` — pointed at
     /// `http://127.0.0.1:<proxyBridgePort>` via `ANTHROPIC_BASE_URL` — reaches the host proxy, which
-    /// rewrites `Authorization` with a broker-fresh token per request (``ClaudeTokenProxy``). `nil`
-    /// (default) leaves the session on the static token alone. Same short-path constraint as
+    /// rewrites `Authorization` with a broker-fresh token per request (``ClaudeTokenProxy``). A `nil`
+    /// field leaves that container spec without a proxy relay. Same short-path constraint as
     /// ``controlSocketHostPath`` (AF_UNIX `sun_path` cap).
     public let proxySocketHostPath: String?
 

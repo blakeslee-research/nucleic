@@ -71,6 +71,20 @@ public enum NucleicHeadless {
         #endif
         let macVMManager = MacVMManager()
         let conflictCoordinator = ConflictCoordinator()
+        // One broker owns the rotating Claude refresh-token lineage for the whole host. The same
+        // instance prepares turns and supplies every backend's per-request token proxy; constructing
+        // it inline below used to leave headless Claude backends with no provider, so concurrent CLI
+        // processes refreshed the same rotating token independently and revoked one another.
+        let claudeCredentialBroker = ClaudeCredentialBroker(containerManager: containerManager)
+        #if os(Windows)
+        // Windows has no host-side token-proxy listener yet; keep Claude's native credential
+        // refresh rather than replacing it with a static bearer.
+        let claudeOAuthTokenProvider: (@Sendable () async -> String?)? = nil
+        #else
+        let claudeOAuthTokenProvider: (@Sendable () async -> String?)? = {
+            await claudeCredentialBroker.freshAccessToken()
+        }
+        #endif
         return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
             containerManager: containerManager,
@@ -79,7 +93,7 @@ public enum NucleicHeadless {
             // consent URL and captures the redirect, so no `openURL`/`promptForCode` is injected.
             // This is what lets a phone credential a fresh runner before any Mac holds a login;
             // the landed files then ride the existing per-turn seeding + mirror-back sweep.
-            claudeCredentialBroker: ClaudeCredentialBroker(containerManager: containerManager),
+            claudeCredentialBroker: claudeCredentialBroker,
             codexCredentialBroker: CodexCredentialBroker(),
             macVMManager: macVMManager,
             conflictCoordinator: conflictCoordinator
@@ -103,7 +117,8 @@ public enum NucleicHeadless {
                     containerManager: containerManager,
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
-                    approvalServerRegistry: approvalServerRegistry)
+                    approvalServerRegistry: approvalServerRegistry,
+                    oauthTokenProvider: claudeOAuthTokenProvider)
             case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                 let agent = ACPAgent.forBackend(session.backend) ?? .grok
                 return ACPBackend(

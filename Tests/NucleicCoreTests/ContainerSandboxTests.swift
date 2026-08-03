@@ -68,8 +68,8 @@ struct ContainerSandboxTests {
         #expect(authenticated.runAsUID == wired.runAsUID)
     }
 
-    /// The opt-in Claude token-proxy socket relays like the control socket: default nil, and both
-    /// copy helpers (`renamed`, `mergingEnvironment`) must carry it through — a dropped path would
+    /// The Claude token-proxy socket relays like the control socket: the field-level default is nil,
+    /// and both copy helpers (`renamed`, `mergingEnvironment`) must carry it through — a dropped path would
     /// silently disable the relay and point `claude` at a dead `ANTHROPIC_BASE_URL`.
     @Test func tokenProxyRelayPlumbing() {
         let base = ContainerSpec(
@@ -309,6 +309,23 @@ struct ContainerSandboxTests {
 
         defaults.set("nonsense", forKey: key)
         #expect(ContainerServiceSettings.memoryManagement == .conservative)
+    }
+
+    /// Dynamic bearer injection is the safe default now that every shipping image carries the
+    /// relay bridge. An explicit false remains a rollback lever.
+    @Test func claudeTokenProxyDefaultsOnAndCanBeDisabled() {
+        let key = ContainerServiceSettings.claudeTokenProxyEnabledKey
+        let defaults = ContainerServiceSettings.defaults
+        defaults.removeObject(forKey: key)
+
+        #if os(Windows)
+        #expect(!ContainerServiceSettings.claudeTokenProxyEnabled)
+        #else
+        #expect(ContainerServiceSettings.claudeTokenProxyEnabled)
+        #endif
+
+        defaults.set(false, forKey: key)
+        #expect(!ContainerServiceSettings.claudeTokenProxyEnabled)
     }
 
     // MARK: - sandbox config persistence
