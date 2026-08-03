@@ -3143,7 +3143,13 @@ struct SessionDetailView: View {
                     .padding(.trailing, sendButtonWidth + 8)
             }
             HStack(
-                alignment: composerHeight + 16 < composerActionColumnHeight ? .top : .bottom,
+                // Archived chats only ever show the shorter Unarchive button, not the
+                // full action column, so the top/bottom heuristic below (which exists to
+                // keep a live Send/Stop pinned to the top of a tall growing field) doesn't
+                // apply — always pin Unarchive to the field's bottom instead.
+                alignment: isArchived
+                    ? .bottom
+                    : composerHeight + 16 < composerActionColumnHeight ? .top : .bottom,
                 spacing: 8
             ) {
                 // Conversational sessions can always be resumed by sending — even
