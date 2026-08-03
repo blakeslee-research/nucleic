@@ -350,17 +350,30 @@ struct KeyboardDismissable: ViewModifier {
 /// hairline edge on earlier systems so the bar still reads as a translucent layer.
 struct GlassSurface: ViewModifier {
     var cornerRadius: CGFloat = 24
+    /// An optional semantic wash (the auth banner's warning orange). Carried *by* the glass — a
+    /// tinted `glassEffect` on iOS 26, a thin veil above the material on the fallback — so a
+    /// surface that needs to read as a warning stays glass instead of a flat colored fill.
+    var tint: Color?
+
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius, style: .continuous))
+            content.glassEffect(glass, in: .rect(cornerRadius: cornerRadius, style: .continuous))
         } else {
             content
-                .background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                .background((tint ?? .clear).opacity(0.14), in: shape)
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
         }
+    }
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+
+    @available(iOS 26.0, *)
+    private var glass: Glass {
+        guard let tint else { return .regular }
+        return .regular.tint(tint)
     }
 }
 
@@ -395,9 +408,10 @@ struct CardBackground: ViewModifier {
 
 extension View {
     func card(padding: CGFloat = 14) -> some View { modifier(CardBackground(padding: padding)) }
-    /// Float content on Liquid Glass (material fallback pre-iOS 26). See `GlassSurface`.
-    func glassSurface(cornerRadius: CGFloat = 24) -> some View {
-        modifier(GlassSurface(cornerRadius: cornerRadius))
+    /// Float content on Liquid Glass (material fallback pre-iOS 26), optionally washed with a
+    /// semantic `tint` for a surface that carries a warning. See `GlassSurface`.
+    func glassSurface(cornerRadius: CGFloat = 24, tint: Color? = nil) -> some View {
+        modifier(GlassSurface(cornerRadius: cornerRadius, tint: tint))
     }
     /// Back a circular control (the floating New-chat FAB) with interactive Liquid Glass — the
     /// round analogue of `glassSurface`, falling back to an ultra-thin material disc pre-iOS 26.

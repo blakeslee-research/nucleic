@@ -694,10 +694,13 @@ final class RemoteStore: ObservableObject {
     private var agentLoginListener: OAuthRedirectListener?
 
     /// Per-session high-water seq below which a tail auth failure is considered resolved by a
-    /// completed sign-in. Set to the open transcript's newest seq the moment an agent sign-in
-    /// succeeds (`agentLoginResultReceived`), so the in-chat "Sign in" banner clears immediately —
-    /// without waiting for a fresh run to push a non-error event onto the tail. A genuinely newer
-    /// auth failure (a token that lapses again) carries a higher seq, so it re-arms the banner.
+    /// completed sign-in. Anchored at the transcript's tip by `resolveAuthBanners` the moment a
+    /// sign-in for that session's provider completes — this phone's own attempt
+    /// (`agentLoginResultReceived`) or one observed landing on a host, which is how a login the
+    /// user finished on *another* device reaches this banner — so the in-chat "Sign in" banner
+    /// clears immediately, without waiting for a fresh run to push a non-error event onto the
+    /// tail. A genuinely newer auth failure (a token that lapses again) carries a higher seq, so
+    /// it re-arms the banner.
     /// Keyed by session because seqs are per-session; this is the *observable* dismissal signal,
     /// deliberately not tied to credential *presence* (an expired-but-present login still reads as
     /// "authenticated", so presence can't tell a stale token from a fresh sign-in).
@@ -1652,6 +1655,14 @@ final class RemoteStore: ObservableObject {
             guard let self, hostID == self.agentLoginHostID else { return }
             self.agentLoginResultReceived(result)
         }
+        cb.agentAuthRefreshed = { [weak self] providers in
+            // A sign-in landed on that host without this phone driving it — the user finished the
+            // login on their Mac, or on another device that shares the mesh credential. Resolve
+            // the in-chat banner the same way this phone's own sign-in does; from any host,
+            // because a landed credential syncs to every member (and if some host somehow misses
+            // it, that host's next run fails again and re-arms the banner at a newer seq).
+            self?.resolveAuthBanners(for: providers)
+        }
         return cb
     }
 
@@ -2456,17 +2467,33 @@ final class RemoteStore: ObservableObject {
         agentLoginListener?.stop()
         agentLoginListener = nil
         agentLoginRequestID = nil
-        // A successful sign-in resolves any auth failure already in the open transcript's tail:
-        // anchor the dismissal at the newest seq so the in-chat banner clears now, and only a
-        // *newer* failure re-arms it. Scoped to the open session whose provider we just signed in
-        // — the in-chat "Sign in" CTA is always the open session's, and a provider mismatch (a
-        // Settings-initiated login for a different provider) must not dismiss an unrelated banner.
-        if result.succeeded, let sid = openSessionID,
-           let backend = sessions.first(where: { $0.sessionID == sid })?.backend,
-           AgentLoginProvider.forBackend(backend) == agentLoginProvider {
-            authResolvedSeqBySession[sid] = openEvents.map(\.seq).max() ?? 0
+        if result.succeeded, let provider = agentLoginProvider {
+            resolveAuthBanners(for: [provider])
         }
         agentLogin = .done(success: result.succeeded, message: result.error)
+    }
+
+    /// A sign-in for `providers` completed — here, or on any other device in the mesh. Resolve
+    /// every session those providers back: anchor its dismissal at the transcript's current tip so
+    /// an auth failure already sitting in the tail stops showing the in-chat banner immediately —
+    /// no waiting for a fresh run to rewrite the tail — while a genuinely newer failure (a token
+    /// that lapses again) carries a higher seq and re-arms it. Provider-matched, so a login for
+    /// one provider never dismisses another's banner, and `max` so an older signal can't lower an
+    /// anchor already set.
+    private func resolveAuthBanners(for providers: [AgentLoginProvider]) {
+        guard !providers.isEmpty else { return }
+        // The open session's on-screen tail can lead its summary's `lastSeq` (the events that
+        // arrived since the last summary push) — anchor past those too, or the very failure being
+        // resolved could sit above the anchor.
+        let openTip = openEvents.map(\.seq).max() ?? 0
+        for session in sessions {
+            guard let provider = AgentLoginProvider.forBackend(session.backend),
+                  providers.contains(provider) else { continue }
+            let tip = session.sessionID == openSessionID
+                ? max(session.lastSeq, openTip) : session.lastSeq
+            authResolvedSeqBySession[session.sessionID] = max(
+                authResolvedSeqBySession[session.sessionID] ?? 0, tip)
+        }
     }
 
     /// Whether `hostID` can take an API key from this phone right now (REMOTE_AGENT_LOGIN §8):
