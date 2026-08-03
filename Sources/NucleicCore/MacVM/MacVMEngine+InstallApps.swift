@@ -50,6 +50,67 @@ extension MacVMEngine {
         return out
     }
 
+    /// The file name a `.app` bundle is staged under in the provisioning share's `user-apps/` —
+    /// `Xcode-beta.app` → `Xcode-beta.app.tar`. The provisioner keys on the `.app.tar` suffix and
+    /// strips it back off to get the install name (`provision-macos-guest.sh` §7½).
+    static func stagedArchiveName(forBundleAt source: URL) -> String {
+        "\(source.lastPathComponent).tar"
+    }
+
+    /// **`tar` the `.app` bundle at `source` into `<directory>/<Name>.app.tar`** — how every bundle is
+    /// handed to the base provisioner.
+    ///
+    /// The share is virtiofs, and a bundle copied out of it **file by file** does not survive: a
+    /// symlink's own metadata can only be read by opening the *link* (`copyfile(3)` with
+    /// `COPYFILE_NOFOLLOW`), a virtiofs vnode can't be opened that way, and the kernel answers `ELOOP`
+    /// — *"Too many levels of symbolic links"*. `ditto` fails outright; `cp -Rp` fails on every one of
+    /// Xcode's 11160 symlinks; `tar` reading the share warns once per symlink, exits 0 anyway, and
+    /// lands a **bit-damaged** Xcode whose `xcodebuild` is SIGKILLed by the kernel's code-signing check
+    /// (and which Finder calls *"damaged and can't be opened"*).
+    ///
+    /// Archiving here inverts the problem. Every per-file read happens on the host's APFS, where
+    /// symlinks, xattrs and Xcode's ~32000 hardlinks are all faithful; the guest then makes ONE
+    /// sequential read of ONE file off the share and re-creates the tree locally on APFS. Same disk
+    /// cost as the tree copy this replaces, and the whole ELOOP class is gone.
+    ///
+    /// Throws ``MacVMError/provisionFailed(_:)`` when `tar` can't be started or exits nonzero; a
+    /// partial archive is removed rather than left to be staged as if it were whole.
+    @discardableResult
+    static func stageAppArchive(at source: URL, into directory: URL) throws -> URL {
+        let destination = directory.appendingPathComponent(stagedArchiveName(forBundleAt: source))
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        // `-C <parent> <leaf>` roots the archive at the bundle itself, so the guest unpacks it straight
+        // into /Applications with no path surgery. Uncompressed: the share is local disk, and gzipping
+        // several GB of Xcode would cost minutes of CPU to save nothing that matters here.
+        tar.arguments = [
+            "-c", "-f", destination.path,
+            "-C", source.deletingLastPathComponent().path, source.lastPathComponent,
+        ]
+        tar.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        tar.standardError = errors
+        do {
+            try tar.run()
+        } catch {
+            throw MacVMError.provisionFailed(
+                "could not archive \(source.lastPathComponent) for the provisioning share: \(error)")
+        }
+        // Read stderr to EOF BEFORE waiting: a bundle that warns thousands of times would otherwise
+        // fill the pipe and park `tar` forever.
+        let stderrData = errors.fileHandleForReading.readDataToEndOfFile()
+        tar.waitUntilExit()
+        guard tar.terminationStatus == 0 else {
+            try? FileManager.default.removeItem(at: destination)
+            let detail = String(decoding: stderrData.suffix(2000), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw MacVMError.provisionFailed(
+                "tar exited \(tar.terminationStatus) archiving \(source.lastPathComponent)"
+                    + (detail.isEmpty ? "" : ": \(detail)"))
+        }
+        return destination
+    }
+
     /// Where a FULL Xcode can live on the host. Order is only a tiebreak — which one gets baked in is
     /// decided by VERSION (``preferredHostXcode(_:exists:version:)``), not by this list.
     static let hostXcodeSearchPaths = ["/Applications/Xcode.app", "/Applications/Xcode-beta.app"]

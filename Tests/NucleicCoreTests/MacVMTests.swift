@@ -427,6 +427,58 @@ import UniformTypeIdentifiers
                 == ["/one/Foo.app", "/three/Bar.app"])
     }
 
+    /// A bundle is handed to the base provisioner as ONE archive, because the provisioning share is
+    /// virtiofs and a per-file copy out of it cannot preserve a bundle: a symlink's own metadata is
+    /// only readable by opening the *link*, which a virtiofs vnode refuses with `ELOOP`. `ditto` fails
+    /// outright, `cp -Rp` fails on all 11160 of Xcode's symlinks, and `tar` reading the share warns
+    /// once per symlink, exits 0 anyway, and lands an Xcode whose `xcodebuild` is SIGKILLed by the
+    /// kernel's code-signing check. Archiving host-side keeps every per-file read on APFS.
+    @Test func stageAppArchiveWritesOneTarThatPreservesTheBundle() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(
+            "nucleic-stage-archive-\(UUID().uuidString)", isDirectory: true)
+        let source = root.appendingPathComponent("Probe.app/Contents/MacOS", isDirectory: true)
+        let share = root.appendingPathComponent("user-apps", isDirectory: true)
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: share, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let binary = source.appendingPathComponent("Probe")
+        try "#!/bin/sh\nexit 0\n".write(to: binary, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        // The link that ELOOPs when it lives on the share — the whole reason this path exists.
+        try fm.createSymbolicLink(
+            at: source.appendingPathComponent("alias"), withDestinationURL: binary)
+
+        let bundle = root.appendingPathComponent("Probe.app")
+        #expect(MacVMEngine.stagedArchiveName(forBundleAt: bundle) == "Probe.app.tar")
+        let archive = try MacVMEngine.stageAppArchive(at: bundle, into: share)
+        #expect(archive.lastPathComponent == "Probe.app.tar")
+        #expect(((try? fm.attributesOfItem(atPath: archive.path))?[.size] as? UInt64 ?? 0) > 0)
+
+        // Unpack it the way the provisioner does, and check the bundle came back whole: the archive is
+        // rooted at the bundle itself (so it lands straight in /Applications), the executable bit
+        // survives, and the symlink is still a symlink rather than a flattened copy.
+        let unpacked = root.appendingPathComponent("unpacked", isDirectory: true)
+        try fm.createDirectory(at: unpacked, withIntermediateDirectories: true)
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-xpf", archive.path, "-C", unpacked.path]
+        try tar.run()
+        tar.waitUntilExit()
+        #expect(tar.terminationStatus == 0)
+        let restored = unpacked.appendingPathComponent("Probe.app/Contents/MacOS")
+        #expect(fm.isExecutableFile(atPath: restored.appendingPathComponent("Probe").path))
+        let linkType = try fm.attributesOfItem(
+            atPath: restored.appendingPathComponent("alias").path)[.type] as? FileAttributeType
+        #expect(linkType == .typeSymbolicLink)
+
+        // A source that isn't there fails loudly instead of staging an empty archive.
+        #expect(throws: MacVMError.self) {
+            try MacVMEngine.stageAppArchive(at: root.appendingPathComponent("Absent.app"), into: share)
+        }
+        #expect(!fm.fileExists(atPath: share.appendingPathComponent("Absent.app.tar").path))
+    }
+
     @Test func preferredHostXcodePicksTheNewestAndNeedsXcodebuild() {
         // A full Xcode is identified by the `xcodebuild` the Command Line Tools don't ship — that
         // binary is the only supported Metal-toolchain installer, so a candidate without it is useless.
@@ -1615,6 +1667,59 @@ import UniformTypeIdentifiers
         // fails much later, so a link-less required bundle is fatal — as is no agent bundle at all.
         #expect(script.contains("has no symlinks — the copy did not preserve them; aborting"))
         #expect(script.contains("could not install $AGENT_APP_DEST"))
+    }
+
+    /// Neither `cp -Rp` nor `tar` actually SOLVED the ELOOP above — they only failed differently, and
+    /// tar failed silently: 11160 "Could not pack extended attributes" warnings, exit 0, and a
+    /// bit-damaged Xcode whose `xcodebuild` the kernel SIGKILLs on exec. So bundles now arrive as
+    /// host-made `<Name>.app.tar` archives that the guest unpacks locally, and the tree copiers are
+    /// only the fallback for a hand-staged bundle directory.
+    @Test func macOSGuestProvisionerUnpacksStagedAppArchives() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        #expect(script.contains("install_app_archive()"))
+        #expect(script.contains(#"sudo /usr/bin/tar -xpf "$archive" -C "$(dirname "$dest")""#))
+        // Phase 7½ takes archives AND (for a hands-on run) bundle directories, archive first so a
+        // leftover staged tree can't shadow the archive of the same name.
+        #expect(script.contains(#"for staged in "$USER_APPS_DIR"/*.app.tar "$USER_APPS_DIR"/*.app"#))
+        #expect(script.contains(#"install_app_archive "$staged" "$dest""#))
+        #expect(script.contains(#"install_app_bundle "$app" "$dest""#))
+        // The surviving tree fallback stops reading symlink xattrs off the share, which is what
+        // produced one warning per symlink (and no failure) on the create side.
+        #expect(script.contains(#"sudo /usr/bin/tar $TAR_NO_METADATA -cf - "$leaf""#))
+        #expect(script.contains(#"/usr/bin/tar --no-mac-metadata --version"#))
+    }
+
+    /// "Structurally complete" is not "intact": a bundle damaged in transit keeps every path in place
+    /// but its binaries are SIGKILLed by the kernel's code-signing check the instant they exec (bash
+    /// prints "Killed: 9"; Finder says "damaged and can't be opened"). Phase 7⅞ met exactly that and
+    /// reported it as an unaccepted Xcode LICENSE — sending the operator to run `-license accept`
+    /// against a bundle that cannot run at all. A signal death must be diagnosed as damage, at the
+    /// copy, and a plain nonzero exit must still be treated as the license being outstanding.
+    @Test func macOSGuestProvisionerDiagnosesADamagedXcodeRatherThanBlamingTheLicense() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        // The copy itself is gated on the installed Xcode actually running.
+        let installed = try #require(script.range(of: "installed $name is DAMAGED"))
+        #expect(script.contains(#"|| xcodebuild_rc=$?"#))
+        #expect(script.contains(#"if [ "$xcodebuild_rc" -ge 128 ]"#))
+        // …and the later license pass separates a signal from a nonzero exit before it accuses the
+        // license, which it must still go on to accept for the ordinary (exit 1) case.
+        let licenseCheck = try #require(script.range(of: "xcode_run_status()"))
+        let damaged = try #require(script.range(of: "is DAMAGED: xcodebuild is killed by signal"))
+        let licenseAccepted = try #require(script.range(of: "-license accept", options: .backwards))
+        #expect(installed.upperBound < licenseCheck.lowerBound)
+        #expect(damaged.upperBound < licenseAccepted.lowerBound)
+        #expect(script.contains("This is NOT a license problem"))
+        #expect(script.contains(#"xcode_license_ok() { [ "$(xcode_run_status)" -eq 0 ]; }"#))
     }
 
     /// A copied-in Xcode is unusable until its license is accepted by root, and an agent exec has no
@@ -2857,7 +2962,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 14)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 15)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale

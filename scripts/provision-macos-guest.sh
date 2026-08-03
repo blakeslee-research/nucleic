@@ -150,6 +150,25 @@ clt_present() { /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --fin
 # call can't stall the whole build. `alarm` survives the exec, so the wrapped process is killed on time.
 run_timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 
+# ── Installing .app bundles staged as ARCHIVES (the normal path) ──────────────────────────────────
+# Nucleic stages each bundle into the share as a single `<Name>.app.tar`, tarred HOST-side off APFS
+# (MacVMEngine+InstallApps.swift → `stageAppArchive`). That is deliberate: a bundle copied out of the
+# share file-by-file cannot be preserved (see the ELOOP note below), and the copy that "succeeds"
+# anyway lands a bit-damaged Xcode. Unpacking an archive touches the share exactly once, sequentially,
+# for one file — every symlink, hardlink and xattr is then re-created locally on APFS.
+install_app_archive() {  # $1 = staged <Name>.app.tar, $2 = destination bundle path
+  local archive="$1" dest="$2" leaf
+  leaf="$(basename "$dest")"
+  sudo /bin/rm -rf "$dest" || return 1
+  sudo /bin/mkdir -p "$(dirname "$dest")" || return 1
+  # `-p` restores modes/owners; extraction is into /Applications, so the archive's top-level name must
+  # match the destination leaf (it does — the host roots each archive at the bundle itself).
+  sudo /usr/bin/tar -xpf "$archive" -C "$(dirname "$dest")" || return 1
+  [ -d "$dest" ] || { echo "    ✗ $leaf: archive did not contain $leaf" >&2; return 1; }
+  sudo /usr/bin/xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+  return 0
+}
+
 # ── Copying .app bundles OFF the virtiofs provisioning share ──────────────────────────────────────
 # `ditto` CANNOT copy a symlink that lives on the share. copyfile(3) carries a link's own metadata by
 # opening the LINK (open(2) with O_SYMLINK), and a virtiofs vnode doesn't support being opened as a
@@ -158,6 +177,22 @@ run_timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 # copied fine), including same-directory links like Contents/Developer/usr/bin/g++ → clang++ that
 # cannot loop. `ditto` then exits 1 and Phase 7½ aborts the whole base build on the required Xcode.
 # `cp -R` is immune: it re-creates a link with readlink(2)+symlink(2) and never opens it.
+#
+# NEITHER `cp -Rp` NOR `tar` FIXES THIS — they only fail differently. `cp -Rp` re-creates the link but
+# still reads its xattrs through copyfile(3), so it errors on all 11160 of Xcode's symlinks; bsdtar
+# reading the share warns once per symlink ("Could not pack extended attributes"), EXITS 0 REGARDLESS,
+# and produced an Xcode whose `xcodebuild` was SIGKILLed by the kernel's code-signing check the moment
+# it ran — the "Xcode-beta is damaged and can't be opened" copy. That is why the engine now stages an
+# ARCHIVE (`install_app_archive` above) and this helper is only the fallback for a HAND-STAGED bundle
+# directory: nothing routinely reads a bundle tree off the share any more.
+#
+# bsdtar packs each file's xattrs through copyfile(3) — the very call that answers ELOOP on a share
+# symlink — so the tar fallback below turns that off. Probed rather than assumed: an older bsdtar
+# without the flag would abort on an unknown option, which is worse than the warnings it suppresses.
+TAR_NO_METADATA=""
+if /usr/bin/tar --no-mac-metadata --version >/dev/null 2>&1; then
+  TAR_NO_METADATA="--no-mac-metadata"
+fi
 #
 # So probe the source filesystem — write a throwaway directory holding one symlink and try to `ditto`
 # it — and pick the copier that actually works there. ditto keeps its bundle fidelity everywhere it
@@ -195,7 +230,10 @@ install_app_bundle() {  # $1 = source bundle, $2 = destination
       # installer streams (MacVMEngine+InstallApps.swift), so it is a proven shape for a bundle.
       echo "    ⚠ cp -Rp failed for $leaf — retrying with tar …" >&2
       sudo /bin/rm -rf "$dest"
-      ( cd "$(dirname "$src")" && sudo /usr/bin/tar -cf - "$leaf" ) \
+      # `$TAR_NO_METADATA` on the CREATE side only: reading a share symlink's xattrs is what fails, and
+      # without it bsdtar emits one warning per symlink (11160 of them for Xcode) and still exits 0.
+      # Extraction keeps `-p`, since writing metadata onto local APFS works fine.
+      ( cd "$(dirname "$src")" && sudo /usr/bin/tar $TAR_NO_METADATA -cf - "$leaf" ) \
         | ( cd "$(dirname "$dest")" && sudo /usr/bin/tar -xpf - ) || return 1
       [ "$leaf" = "$(basename "$dest")" ] \
         || sudo /bin/mv "$(dirname "$dest")/$leaf" "$dest" || return 1
@@ -728,23 +766,37 @@ echo "  ────────────────────────
 # ── Phase 7½: user-provided apps → /Applications ────────────────────────────────────────────────────
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 # Nucleic stages any .app bundles the operator picked in Settings ("Base image" → "Included apps")
-# into a `user-apps/` subdir of the provisioning share; bake each into the base's /Applications so
-# every session clone has them. Optional apps remain best effort, but Xcode is a required base
-# invariant: a failed or incomplete Xcode copy aborts provisioning. `install_app_bundle` picks a
-# copier that survives the share's virtiofs symlink limitation (see its definition — a plain `ditto`
-# here failed on every one of Xcode's 11152 symlinks) while preserving symlinks, executable bits and
-# signatures. Quarantine is stripped so copied apps launch without Gatekeeper prompting inside the
-# (disposable, NAT-isolated) guest.
+# into a `user-apps/` subdir of the provisioning share — each as a single `<Name>.app.tar` — and bakes
+# them into the base's /Applications so every session clone has them. Optional apps remain best
+# effort, but Xcode is a required base invariant: a failed or incomplete Xcode install aborts
+# provisioning. Archives are unpacked with `install_app_archive`; a bundle DIRECTORY (a hands-on run
+# that staged one by hand) still goes through `install_app_bundle`, which picks the least-bad copier
+# for the share's virtiofs symlink limitation. Quarantine is stripped so copied apps launch without
+# Gatekeeper prompting inside the (disposable, NAT-isolated) guest.
 USER_APPS_DIR="$PROVISION_SHARE/user-apps"
 if [ -d "$USER_APPS_DIR" ]; then
   echo "▸ Installing user-provided apps into /Applications …"
   shopt -s nullglob
-  for app in "$USER_APPS_DIR"/*.app; do
-    name="$(basename "$app")"
+  for staged in "$USER_APPS_DIR"/*.app.tar "$USER_APPS_DIR"/*.app; do
+    app=""
+    case "$staged" in
+      *.app.tar) name="$(basename "${staged%.tar}")" ;;
+      *)         name="$(basename "$staged")"; app="$staged" ;;
+    esac
+    # An archive wins over a same-named directory, so a leftover hand-staged tree can't shadow it.
+    if [ -n "$app" ] && [ -f "$USER_APPS_DIR/$name.tar" ]; then
+      continue
+    fi
     dest="/Applications/$name"
     required=0
     case "$name" in Xcode*.app) required=1 ;; esac
-    if install_app_bundle "$app" "$dest"; then
+    installed=0
+    if [ -n "$app" ]; then
+      if install_app_bundle "$app" "$dest"; then installed=1; fi
+    else
+      if install_app_archive "$staged" "$dest"; then installed=1; fi
+    fi
+    if [ "$installed" -eq 1 ]; then
       if [ "$required" -eq 1 ] && [ ! -x "$dest/Contents/Developer/usr/bin/xcodebuild" ]; then
         echo "  ✗ installed $name is incomplete (xcodebuild is missing) — aborting." >&2
         exit 1
@@ -755,6 +807,23 @@ if [ -d "$USER_APPS_DIR" ]; then
       if [ "$required" -eq 1 ] && [ -z "$(/usr/bin/find "$dest" -type l -print -quit 2>/dev/null)" ]; then
         echo "  ✗ installed $name has no symlinks — the copy did not preserve them; aborting." >&2
         exit 1
+      fi
+      # STRUCTURALLY complete is not the same as INTACT. A bundle whose bytes were altered in transit
+      # still has every path in place, but the kernel's code-signing check SIGKILLs its binaries the
+      # instant they exec (bash reports "Killed: 9"), and Finder calls the app "damaged and can't be
+      # opened". So make the required Xcode actually RUN here, where the failure is attributable to the
+      # copy — Phase 7⅞ used to meet the same SIGKILL and blame the Xcode license for it. Only a
+      # signal death is fatal: a plain nonzero exit is the licence still being outstanding, which is
+      # exactly what 7⅞ goes on to accept.
+      if [ "$required" -eq 1 ]; then
+        xcodebuild_rc=0
+        "$dest/Contents/Developer/usr/bin/xcodebuild" -version >/dev/null 2>&1 || xcodebuild_rc=$?
+        if [ "$xcodebuild_rc" -ge 128 ]; then
+          echo "  ✗ installed $name is DAMAGED — xcodebuild was killed by signal $((xcodebuild_rc - 128))" >&2
+          echo "    on launch, i.e. its code signature no longer validates, so the bundle did not" >&2
+          echo "    survive the copy out of the provisioning share. Aborting." >&2
+          exit 1
+        fi
       fi
       echo "  ✓ installed $dest"
     else
@@ -959,7 +1028,27 @@ else
   # The proof is functional, not an exit code: `xcodebuild -version` run as the agent (NOT root) is
   # exactly what a build hits, and it fails while the license is outstanding. Probe with it after
   # every attempt — `-license accept` can exit 0 having recorded nothing.
-  xcode_license_ok() { "$XCODE_DEVDIR/usr/bin/xcodebuild" -version >/dev/null 2>&1; }
+  #
+  # But separate the TWO ways that probe can fail. An outstanding license is a nonzero EXIT; a bundle
+  # whose bytes didn't survive being copied here is a SIGNAL — the kernel's code-signing check kills
+  # xcodebuild on exec ("Killed: 9"), and no amount of `-license accept` will ever change that. Reading
+  # the second as the first is what made a damaged Xcode report itself as an unaccepted license, and
+  # sent the operator to run `xcodebuild -license accept` against a bundle that cannot run at all.
+  xcode_run_status() {
+    local rc=0
+    "$XCODE_DEVDIR/usr/bin/xcodebuild" -version >/dev/null 2>&1 || rc=$?
+    printf '%s' "$rc"
+  }
+  xcode_license_ok() { [ "$(xcode_run_status)" -eq 0 ]; }
+
+  XCODE_RUN_RC="$(xcode_run_status)"
+  if [ "$XCODE_RUN_RC" -ge 128 ]; then
+    echo "    ✗ $XCODE_APP is DAMAGED: xcodebuild is killed by signal $((XCODE_RUN_RC - 128)) on" >&2
+    echo "      launch, so its code signature no longer validates — the bundle did not survive being" >&2
+    echo "      copied into this guest. (Finder reports the same bundle as \"damaged and can't be" >&2
+    echo "      opened\".) This is NOT a license problem; re-stage Xcode and rebuild the base." >&2
+    exit 1
+  fi
 
   if xcode_license_ok; then
     echo "    ✓ Xcode license already accepted."

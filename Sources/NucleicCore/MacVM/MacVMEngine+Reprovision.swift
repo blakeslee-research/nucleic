@@ -88,7 +88,16 @@ extension MacVMEngine {
     //      Xcode that can't build against a beta macOS's SDK (the very reason the operator installed
     //      Xcode-beta) — and the inverse, a stale leftover beta, was already possible whenever the
     //      stable Xcode was absent. Re-derive the choice on every base.
-    public static let macOSProvisioningRecipe = 14
+    // v15: `.app` bundles are staged into the provisioning share as `<Name>.app.tar` archives, tarred
+    //      host-side off APFS, and unpacked in the guest — instead of being copied out of the share
+    //      file by file. The share is virtiofs, where a symlink's own metadata can't be read at all
+    //      (`copyfile(3)` opens the LINK; the vnode answers ELOOP), and every copier failed there:
+    //      `ditto` outright, `cp -Rp` on all 11160 of Xcode's symlinks, and `tar` SILENTLY — one
+    //      warning per symlink, exit 0, and a bit-damaged Xcode whose `xcodebuild` the kernel SIGKILLs
+    //      on exec ("damaged and can't be opened"). Phase 7⅞ then blamed the Xcode license for that
+    //      SIGKILL and failed the build. §7½ now also proves a required Xcode RUNS before accepting it.
+    //      A v14 base was either never published or holds a damaged Xcode, so force them all.
+    public static let macOSProvisioningRecipe = 15
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
