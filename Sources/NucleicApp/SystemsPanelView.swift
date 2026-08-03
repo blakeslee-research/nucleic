@@ -67,30 +67,28 @@ struct SidebarSystemsPanel: View {
 
     // MARK: - Body
 
-    @ViewBuilder
     private var content: some View {
-        if let control, let carbon {
-            let q = SearchQuery(query)
-            let vms = q.isEmpty ? control.vms : control.vms.filter {
+        let q = SearchQuery(query)
+        let vms: [ControlVMEntry] = {
+            guard let control else { return [] }
+            return q.isEmpty ? control.vms : control.vms.filter {
                 guard let sessionID = $0.sessionID else { return q.matches($0.title) }
                 return store.sessionMatches(sessionID, q) || q.matches($0.title)
             }
-            VStack(alignment: .leading, spacing: 16) {
-                section("Core") {
-                    carbonRow(carbon)
-                    covalenceRow
-                }
-                containerSection(control.container)
-                vmSection(
-                    vms,
-                    emptyTitle: q.isEmpty || control.vms.isEmpty
-                        ? "No VMs running" : "No VMs match this search")
+        }()
+        return VStack(alignment: .leading, spacing: 16) {
+            section("Core") {
+                carbonRow(carbon)
+                covalenceRow
             }
-            .padding(.bottom, 12)
-            .padding(.horizontal, 8)
-        } else {
-            SidebarPanePlaceholder { ProgressView() }
+            containerSection(control?.container)
+            vmSection(
+                vms, loaded: control != nil,
+                emptyTitle: q.isEmpty || (control?.vms.isEmpty ?? true)
+                    ? "No VMs running" : "No VMs match this search")
         }
+        .padding(.bottom, 12)
+        .padding(.horizontal, 8)
     }
 
     private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
@@ -104,7 +102,12 @@ struct SidebarSystemsPanel: View {
 
     // MARK: - Carbon + Covalence
 
-    private func carbonRow(_ snapshot: CarbonStoreSnapshot) -> some View {
+    private func carbonRow(_ snapshot: CarbonStoreSnapshot?) -> some View {
+        guard let snapshot else {
+            return SystemStatusRow(
+                symbol: "atom", tint: .secondary, title: "Carbon",
+                detail: "Initializing…", status: "")
+        }
         let missingKeys = snapshot.projects.filter(\.keyMissing).count
         let status: (text: String, detail: String, tint: Color) = {
             if !snapshot.blocked.isEmpty {
@@ -164,9 +167,11 @@ struct SidebarSystemsPanel: View {
 
     // MARK: - VMs
 
-    private func vmSection(_ vms: [ControlVMEntry], emptyTitle: String) -> some View {
+    private func vmSection(_ vms: [ControlVMEntry], loaded: Bool, emptyTitle: String) -> some View {
         section("Virtual Machines") {
-            if vms.isEmpty {
+            if !loaded {
+                emptyRow(symbol: "desktopcomputer", title: "Initializing…")
+            } else if vms.isEmpty {
                 emptyRow(symbol: "desktopcomputer", title: emptyTitle)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
@@ -194,31 +199,40 @@ struct SidebarSystemsPanel: View {
 
     // MARK: - Containers
 
-    private func containerSection(_ info: ControlContainerInfo) -> some View {
+    private func containerSection(_ info: ControlContainerInfo?) -> some View {
         section("Containers") {
-            if info.entries.isEmpty {
-                emptyRow(
-                    symbol: "shippingbox",
-                    title: info.serviceEnabled ? "No containers running" : "Container service off")
-            } else {
-                ForEach(info.entries) { entry in
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(entry.running ? palette.success : palette.attention)
-                            .frame(width: 8, height: 8)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(entry.typeLabel).font(.callout).lineLimit(1)
-                            Text(entry.name)
-                                .font(.caption2).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle)
-                        }
-                        Spacer(minLength: 8)
-                        Text(entry.running ? "Running" : "Stopped")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 5)
+            if let info {
+                if info.entries.isEmpty {
+                    emptyRow(
+                        symbol: "shippingbox",
+                        title: info.serviceEnabled
+                            ? "No containers running" : "Container service off")
+                } else {
+                    containerRows(info.entries)
                 }
+            } else {
+                emptyRow(symbol: "shippingbox", title: "Initializing…")
             }
+        }
+    }
+
+    private func containerRows(_ entries: [ControlContainerEntry]) -> some View {
+        ForEach(entries) { entry in
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(entry.running ? palette.success : palette.attention)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.typeLabel).font(.callout).lineLimit(1)
+                    Text(entry.name)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Text(entry.running ? "Running" : "Stopped")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 5)
         }
     }
 
