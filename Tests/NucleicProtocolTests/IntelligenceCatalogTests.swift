@@ -118,6 +118,38 @@ import Testing
         #expect(level == 5)
     }
 
+    /// The router's *decision* — the stop and the purpose — has to ride the summary, not just its
+    /// result. Without the level a remote guessed its rail position by matching the pair back
+    /// through the table (several stops share a model, so it guessed wrong); without the purpose it
+    /// predicted routes from its own composer draft while the host routed on what the chat was
+    /// for, and the two devices named different models for one stop.
+    @Test func sessionSummaryCarriesTheRoutersDecision() throws {
+        let summary = SessionSummary(
+            sessionID: SessionID(rawValue: "s"), projectID: "p", projectName: "P",
+            backend: .claudeCode, status: .running, title: "T", branch: "b", lastSeq: 1,
+            diffStat: nil, model: "claude-opus-5", effort: "high",
+            routedLevel: 4, routedPurpose: "debugging", updatedAt: Date())
+        let decoded = try JSONDecoder().decode(
+            SessionSummary.self, from: JSONEncoder().encode(summary))
+        #expect(decoded.routedLevel == 4)
+        #expect(decoded.routedPurpose == "debugging")
+    }
+
+    /// A chat that was never routed — started before routing, or with a model pinned by hand —
+    /// carries neither, and a summary from a host that predates the fields must decode the same
+    /// way rather than failing the whole session list.
+    @Test func anUnroutedSummaryDecodesWithoutADecision() throws {
+        let legacy = Data("""
+            {"sessionID":"s","projectID":"p","projectName":"P","backend":"claudeCode",
+             "status":"running","title":"T","branch":"b","lastSeq":1,
+             "updatedAt":0,"model":"claude-opus-5","effort":"high"}
+            """.utf8)
+        let decoded = try JSONDecoder().decode(SessionSummary.self, from: legacy)
+        #expect(decoded.routedLevel == nil)
+        #expect(decoded.routedPurpose == nil)
+        #expect(decoded.model == "claude-opus-5")
+    }
+
     @Test func intelligenceCatalogPushRoundTripsThroughTheEnvelope() throws {
         let catalog = Self.catalog(routes: [Self.route(.planning, 1, "gpt-5.6-terra")])
         let decoded = try JSONDecoder().decode(

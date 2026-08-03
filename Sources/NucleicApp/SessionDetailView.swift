@@ -413,6 +413,24 @@ struct SessionDetailView: View {
             lockedRoutedPurpose = purpose
             reconcileSessionSelections()
         }
+        // The rail can be moved from ANOTHER device — a phone's `setSessionIntelligence` re-routes
+        // here and rewrites this session's `routedLevel`. Without this the bar only ever seeded
+        // itself on `openSessionID` change, so a level set from the phone updated the chat's model
+        // while this rail stayed visibly parked on the old stop.
+        //
+        // Deliberately skipped while a pointer is on the rail (`…LevelPreview != nil`): the user's
+        // own gesture outranks a concurrent remote edit, and the release commits over it anyway. A
+        // local move needs no special case — it writes the level first and the host echoes the same
+        // value back, so this re-seed is a no-op for it.
+        .onChange(of: session?.routedLevel) { _, raw in
+            guard sliderIntelligenceLevelPreview == nil,
+                  let raw, let recorded = IntelligenceLevel(rawValue: raw),
+                  recorded != sliderIntelligenceLevel
+            else { return }
+            sliderIntelligenceLevel = recorded
+            clearSessionManualSelection()
+            clearSessionRoutedSelection()
+        }
         .onChange(of: session?.model) { _, _ in reconcileSessionSelections() }
         .onChange(of: session?.effort) { _, _ in reconcileSessionSelections() }
         .onChange(of: isOrchestra) { _, selected in

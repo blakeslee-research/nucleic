@@ -608,6 +608,19 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// selected and mutate via `setSessionModel` / `setSessionEffort`. `nil` = host/app default.
     public let model: String?
     public let effort: String?
+    /// The Intelligence rail's stop this chat was last routed at (`IntelligenceLevel.rawValue`),
+    /// and the purpose it was routed *for* — the two halves of the router's decision that
+    /// `model`/`effort` are merely the *result* of.
+    ///
+    /// Both are load-bearing for a remote rail, and their absence was a real bug: without the
+    /// level, a remote had to guess its rail position by matching the pair back through the route
+    /// table (many stops share a model, so it guessed wrong); without the purpose, it re-classified
+    /// the composer draft to predict a route, while the host routes on what the *chat* is for — so
+    /// the two devices confidently named different models for the same stop. `nil` for a chat that
+    /// was never routed (started before routing, or with a model pinned by hand), where the rail
+    /// falls back to the nearest match.
+    public let routedLevel: Int?
+    public let routedPurpose: String?
     /// Auto-approval and autoship state (mirrors the Mac header toggles). Default `false` so
     /// summaries from a host that predates these fields decode cleanly.
     public let auto: Bool
@@ -642,7 +655,9 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         firstApprovalID: ApprovalID? = nil, firstApprovalIsHighRisk: Bool? = nil,
         favorite: Bool = false, archived: Bool = false, queuedMessage: String? = nil,
         queuedMessages: [QueuedMessage] = [],
-        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
+        model: String? = nil, effort: String? = nil,
+        routedLevel: Int? = nil, routedPurpose: String? = nil,
+        auto: Bool = false, autoShip: Bool = false,
         shipBranch: String? = nil, contextInputTokens: Int? = nil,
         updatedAt: Date, lastUserMessageAt: Date? = nil,
         movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
@@ -668,6 +683,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.queuedMessages = queuedMessages
         self.model = model
         self.effort = effort
+        self.routedLevel = routedLevel
+        self.routedPurpose = routedPurpose
         self.auto = auto
         self.autoShip = autoShip
         self.shipBranch = shipBranch
@@ -684,6 +701,7 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         case firstApprovalID, firstApprovalIsHighRisk, favorite, archived, queuedMessage
         case queuedMessages
         case model, effort, auto, autoShip, shipBranch, contextInputTokens, updatedAt
+        case routedLevel, routedPurpose
         case lastUserMessageAt
         case movedTo, arrivedFrom
     }
@@ -712,6 +730,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         // New fields — tolerate summaries from a host that predates them.
         self.model = try c.decodeIfPresent(String.self, forKey: .model)
         self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        self.routedLevel = try c.decodeIfPresent(Int.self, forKey: .routedLevel)
+        self.routedPurpose = try c.decodeIfPresent(String.self, forKey: .routedPurpose)
         self.auto = try c.decodeIfPresent(Bool.self, forKey: .auto) ?? false
         self.autoShip = try c.decodeIfPresent(Bool.self, forKey: .autoShip) ?? false
         self.shipBranch = try c.decodeIfPresent(String.self, forKey: .shipBranch)

@@ -12413,6 +12413,11 @@ public final class AppStore: ConflictArbiter {
             queuedMessages: session.queuedMessages,
             model: session.model,
             effort: session.effort,
+            // The router's decision, not just its result — a remote rail reads its stop from this
+            // rather than guessing it back out of the pair, and previews with the same purpose the
+            // host routes on, so the two devices can't name different models for one stop.
+            routedLevel: session.routedLevel,
+            routedPurpose: session.routedPurpose,
             auto: session.auto,
             autoShip: session.autoShip,
             shipBranch: session.shipBranch,

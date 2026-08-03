@@ -406,7 +406,8 @@ struct SessionDetailView: View {
                         set: { on in if on { store.setSessionOrchestra(sessionID) } }),
                     catalog: store.intelligenceCatalog,
                     enabled: store.connectivity.isLive && !summary.archived,
-                    orchestraAvailable: controlled,
+                    // Always offered — no Nucleic Control gate. See the new-chat composer.
+                    orchestraAvailable: store.intelligenceCatalog.orchestraAvailable,
                     composerText: draft,
                     routeDescription: sessionRouteDescription,
                     unavailableReason: summary.archived
@@ -417,32 +418,28 @@ struct SessionDetailView: View {
                     level: level,
                     orchestra: sessionOrchestra,
                     catalog: store.intelligenceCatalog,
-                    route: store.intelligenceRoute(for: draft, level: level),
-                    orchestraAvailable: controlled,
-                    enabled: store.connectivity.isLive && !summary.archived,
-                    onSelect: { next, wantsOrchestra in
-                        if wantsOrchestra {
-                            store.setSessionOrchestra(sessionID)
-                        } else {
-                            pendingIntelligence = next
-                            store.setSessionIntelligence(sessionID, level: next)
-                        }
-                    },
-                    // An existing chat's backend is fixed at creation, so a manual pin here goes
-                    // through the ordinary per-session model/effort verbs — which already refuse a
-                    // cross-backend model — rather than the rail's routing path.
-                    onSelectRoute: { model, effort in
-                        pendingIntelligence = nil
-                        store.setSessionModel(sessionID, model)
-                        store.setSessionEffort(sessionID, effort)
-                    },
-                    modelCatalog: sessionModelCatalog(summary))
+                    model: sessionPreviewPair(summary, level: level)?.model,
+                    effort: sessionPreviewPair(summary, level: level)?.effort,
+                    modelCatalog: store.modelCatalog)
             }
-            // The host's answer is authoritative: once the summary reflects a model/effort, drop
-            // the optimistic stop so the rail reads back what actually happened — including when
-            // the host *refused* the move (a quota-blocked stop), where the rail springs back.
+            // The host's answer is authoritative: drop the optimistic stop as soon as one lands,
+            // so the rail reads back what actually happened.
+            //
+            // Keyed on the recorded *level* as well as the pair: adjacent stops legitimately
+            // resolve to the same model and effort (Deep and Max share a cell on several purpose
+            // rows), so watching the pair alone would leave the optimistic value latched on
+            // exactly the moves that changed nothing visible — where it would then shadow the
+            // next change made from another device.
+            .onChange(of: summary.routedLevel) { _, _ in pendingIntelligence = nil }
             .onChange(of: summary.model) { _, _ in pendingIntelligence = nil }
             .onChange(of: summary.effort) { _, _ in pendingIntelligence = nil }
+            // A refused move — every candidate for that stop is inside a reached quota window —
+            // changes nothing at all; the host answers with an error instead. Without this the
+            // rail would stay parked on a stop the chat never reached, so it springs back here
+            // and the error banner says why.
+            .onChange(of: store.lastError) { _, error in
+                if error?.sessionID == sessionID { pendingIntelligence = nil }
+            }
         }
     }
 
@@ -455,18 +452,26 @@ struct SessionDetailView: View {
             + store.modelCatalog.effortDisplayName(effort)
     }
 
-    /// The model catalog narrowed to this chat's backend, so the route line's manual picker can't
-    /// offer a provider the session can never switch to.
-    private func sessionModelCatalog(_ summary: WireSessionSummary) -> WireModelCatalog {
-        let models = store.modelCatalog.models(for: summary.backend)
-        guard !models.isEmpty else { return store.modelCatalog }
-        return WireModelCatalog(
-            groups: [models],
-            effortDisplayNames: store.modelCatalog.effortDisplayNames,
-            orchestraSentinel: store.modelCatalog.orchestraSentinel,
-            orchestraRequiresControlNote: store.modelCatalog.orchestraRequiresControlNote,
-            fallbackModel: summary.model ?? models[0].sku,
-            fallbackEffort: store.modelCatalog.fallbackEffort)
+    /// The pair the route line names for an open chat.
+    ///
+    /// At rest that is the session's **actual** model and effort as the host broadcast them — a
+    /// fact, not a prediction, and the same fact the Mac's own composer shows. Re-predicting it
+    /// here was the mismatch: this device classified the follow-up *draft* while the host routes
+    /// on what the chat is *for*, so the two named different models for the same stop.
+    ///
+    /// Only mid-drag does it predict, and then through the session's recorded purpose
+    /// (`sessionIntelligenceRoute`) — so the number that appears under the thumb is the one the
+    /// host will actually resolve on release.
+    private func sessionPreviewPair(
+        _ summary: WireSessionSummary, level: Int
+    ) -> (model: String, effort: String)? {
+        if intelligencePreview != nil || pendingIntelligence != nil {
+            if let route = store.sessionIntelligenceRoute(summary, level: level) {
+                return (route.model, route.effort)
+            }
+        }
+        guard let model = summary.model, let effort = summary.effort else { return nil }
+        return (model, effort)
     }
 
     /// "View changes" with the live +/− counts when the host projects them, so the menu hints
