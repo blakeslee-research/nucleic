@@ -33,4 +33,15 @@ struct ComposerModelOverrideTests {
         #expect(ComposerModelOverride.parse(in: text, codexPro: false) == nil)
         #expect(ComposerModelOverride.parse(in: text, codexPro: true)?.selection.effort == "ultra")
     }
+
+    @Test @MainActor func cacheInvalidatesForTextCatalogAndEntitlementChanges() {
+        let cache = ComposerModelOverrideCache()
+        let ordinary = "/override:gpt-5.6-sol-high hello"
+        let pro = "/override:gpt-5.6-sol-pro hello"
+
+        #expect(cache.value(in: ordinary)?.selection.model == "gpt-5.6-sol")
+        #expect(cache.value(in: ordinary, allowedModels: ["claude-sonnet-4-6"]) == nil)
+        #expect(cache.value(in: pro, codexPro: false) == nil)
+        #expect(cache.value(in: pro, codexPro: true)?.selection.effort == "ultra")
+    }
 }

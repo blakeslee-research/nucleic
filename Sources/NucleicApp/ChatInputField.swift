@@ -181,7 +181,7 @@ struct ChatInputField: NSViewRepresentable {
             coordinator?.recomputeHeight()
             coordinator?.focusIfNeeded()
         }
-        apply(to: textView, coordinator: context.coordinator)
+        apply(to: textView, coordinator: context.coordinator, forceStyle: true)
         context.coordinator.recomputeHeight()
         // The window isn't attached yet in makeNSView; try once on the next runloop (and again
         // from onLayout above) so focus lands as soon as the field is on-screen.
@@ -205,7 +205,7 @@ struct ChatInputField: NSViewRepresentable {
             let isActiveEditor = textView.window?.firstResponder === textView
             textView.replaceString(text, preservingSelection: isActiveEditor)
         }
-        apply(to: textView, coordinator: context.coordinator)
+        apply(to: textView, coordinator: context.coordinator, forceStyle: textChanged)
         // The composer re-renders with every parent update — every streamed transcript
         // event — so the height pass (a full `ensureLayout`) runs only when this update
         // actually replaced the text. Typing recomputes via `textDidChange`, and window
@@ -217,7 +217,11 @@ struct ChatInputField: NSViewRepresentable {
     /// both make/update so the two paths can't drift. Each display-affecting property
     /// is written only on change — an unconditional set (notably `placeholderString`,
     /// whose didSet marks the view dirty) forced a redraw on every SwiftUI re-render.
-    private func apply(to textView: ComposerTextView, coordinator: Coordinator) {
+    private func apply(
+        to textView: ComposerTextView,
+        coordinator: Coordinator,
+        forceStyle: Bool
+    ) {
         if textView.placeholderString != placeholder { textView.placeholderString = placeholder }
         if textView.isEditable != isEnabled {
             textView.isEditable = isEnabled
@@ -245,7 +249,14 @@ struct ChatInputField: NSViewRepresentable {
         textView.onIntelligenceStep = onIntelligenceStep == nil ? nil : { [weak coordinator] delta in
             coordinator?.parent.onIntelligenceStep?(delta)
         }
-        textView.applyModelOverrideStyle(range: modelOverride?.range)
+        let overrideRange = modelOverride?.range
+        if forceStyle || !coordinator.hasAppliedModelOverrideStyle
+            || coordinator.appliedModelOverrideRange != overrideRange
+        {
+            textView.applyModelOverrideStyle(range: overrideRange)
+            coordinator.appliedModelOverrideRange = overrideRange
+            coordinator.hasAppliedModelOverrideStyle = true
+        }
     }
 
     @MainActor
@@ -256,13 +267,31 @@ struct ChatInputField: NSViewRepresentable {
         /// Set when `autoFocus` is on; cleared once focus actually lands (the field needs a
         /// window first, which it lacks in `makeNSView`), so it fires exactly once.
         var pendingAutoFocus = false
+        /// Full attributed-storage styling is needed only when the directive range changes (or an
+        /// external replacement resets the storage). Parent transcript updates must not restyle
+        /// the entire draft at streaming cadence.
+        var hasAppliedModelOverrideStyle = false
+        var appliedModelOverrideRange: NSRange?
+        /// Coalesces TextKit fitting to the next run-loop turn. Native text insertion completes
+        /// immediately; a burst of key events pays at most one `ensureLayout` pass per turn.
+        private var heightRecomputeScheduled = false
 
         init(_ parent: ChatInputField) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             parent.text = textView.string
-            recomputeHeight()
+            scheduleHeightRecompute()
+        }
+
+        private func scheduleHeightRecompute() {
+            guard !heightRecomputeScheduled else { return }
+            heightRecomputeScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.heightRecomputeScheduled = false
+                self.recomputeHeight()
+            }
         }
 
         /// Make the text view first responder once it has a window — the auto-focus path for a

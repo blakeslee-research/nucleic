@@ -11,17 +11,23 @@ import SwiftUI
 /// actually realized on screen.
 struct TranscriptTableRow {
     let id: String
+    /// Changes only when this row's rendered content/environment changes. The table itself still
+    /// receives a global revision so it can apply structural diffs, but settled hosting cells use
+    /// this token to avoid needless root-view replacement.
+    let contentRevision: AnyHashable
     let reservedHeight: CGFloat
     let onMeasured: (CGFloat) -> Void
     let content: () -> AnyView
 
     init(
         id: String,
+        contentRevision: AnyHashable = AnyHashable(0),
         reservedHeight: CGFloat,
         onMeasured: @escaping (CGFloat) -> Void = { _ in },
         content: @escaping () -> AnyView
     ) {
         self.id = id
+        self.contentRevision = contentRevision
         self.reservedHeight = reservedHeight
         self.onMeasured = onMeasured
         self.content = content
@@ -450,7 +456,10 @@ struct TranscriptTableView: NSViewRepresentable {
             let id = rowIDs[row]
             let cell = tableView.makeView(withIdentifier: Self.cellID, owner: nil)
                 as? HostingCell ?? HostingCell(identifier: Self.cellID)
-            cell.present(rootView(forID: id))
+            guard let model = rowsByID[id] else { return cell }
+            cell.present(rowID: id, contentRevision: model.contentRevision) {
+                rootView(forID: id)
+            }
             return cell
         }
 
@@ -480,7 +489,11 @@ struct TranscriptTableView: NSViewRepresentable {
                       let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
                         as? HostingCell
                 else { continue }
-                cell.present(rootView(forID: rowIDs[row]))
+                let id = rowIDs[row]
+                guard let model = rowsByID[id] else { continue }
+                cell.present(rowID: id, contentRevision: model.contentRevision) {
+                    rootView(forID: id)
+                }
             }
         }
     }
@@ -500,13 +513,25 @@ struct TranscriptTableView: NSViewRepresentable {
     /// A reusable table cell hosting one SwiftUI transcript row.
     private final class HostingCell: NSTableCellView {
         private var hosting: NSHostingView<AnyView>?
+        private var presentedRowID: String?
+        private var presentedContentRevision: AnyHashable?
 
         convenience init(identifier: NSUserInterfaceItemIdentifier) {
             self.init(frame: .zero)
             self.identifier = identifier
         }
 
-        func present(_ rootView: AnyView) {
+        func present(
+            rowID: String,
+            contentRevision: AnyHashable,
+            makeRootView: () -> AnyView
+        ) {
+            guard presentedRowID != rowID || presentedContentRevision != contentRevision else {
+                return
+            }
+            let rootView = makeRootView()
+            presentedRowID = rowID
+            presentedContentRevision = contentRevision
             if let hosting {
                 hosting.rootView = rootView
                 return

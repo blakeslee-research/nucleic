@@ -94,6 +94,9 @@ struct NewChatComposer: View {
     /// Classifies the draft's purpose as the user types (debounced), so routing is already
     /// resolved by send time. Created on appear — it captures the store's provider.
     @State private var purposeService: PromptPurposeService?
+    /// One regex pass per distinct draft, shared by every derived routing/styling accessor in a
+    /// body evaluation. The reference box is unobserved; its mutation is only memoization.
+    @State private var modelOverrideCache = ComposerModelOverrideCache()
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -710,7 +713,7 @@ struct NewChatComposer: View {
     /// A valid typed directive controls the same concrete pair as a routed-label manual pick, but
     /// remains separate so deleting the token restores whatever rail/manual state preceded it.
     private var composerModelOverride: ComposerModelOverride? {
-        ComposerModelOverride.parse(in: draft, codexPro: store.isCodexPro)
+        modelOverrideCache.value(in: draft, codexPro: store.isCodexPro)
     }
 
     private var composerOverrideLockReason: String? {
@@ -1580,13 +1583,18 @@ struct NewChatComposerPresenter: ViewModifier {
     func body(content: Content) -> some View {
         content
             .overlay {
-                if let request = store.newChatComposerRequest {
-                    NewChatComposerOverlay(request: request)
-                        .id(request.id)
-                        .transition(.opacity)
+                ZStack {
+                    if let request = store.newChatComposerRequest {
+                        NewChatComposerOverlay(request: request)
+                            .id(request.id)
+                            .transition(.opacity)
+                    }
                 }
+                // Scope the presentation animation to the overlay subtree. Attaching this to
+                // `content.overlay` implicitly animated the enormous split-view/transcript tree
+                // in the same transaction whenever the composer opened or closed.
+                .animation(.easeOut(duration: 0.15), value: store.newChatComposerRequest?.id)
             }
-            .animation(.easeOut(duration: 0.15), value: store.newChatComposerRequest?.id)
     }
 }
 

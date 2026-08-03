@@ -20,6 +20,9 @@ struct SessionDetailView: View {
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
     @State private var draft = ""
+    /// Avoid repeating the full-draft override regex across the composer's many derived
+    /// properties on every keystroke. Reference-backed and deliberately unobserved.
+    @State private var modelOverrideCache = ComposerModelOverrideCache()
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
     /// next message; materialized into the worktree on send (see `send()`).
     @State private var attachments: [ComposerAttachment] = []
@@ -947,7 +950,7 @@ struct SessionDetailView: View {
     /// chat's current backend are recognized. Invalid syntax remains ordinary prompt text.
     private var composerModelOverride: ComposerModelOverride? {
         guard let backend = session?.backend else { return nil }
-        return ComposerModelOverride.parse(
+        return modelOverrideCache.value(
             in: draft,
             codexPro: store.isCodexPro,
             allowedModels: ModelCatalog.models(for: backend))
@@ -1622,6 +1625,7 @@ struct SessionDetailView: View {
         let viewResult = TranscriptViewProjection(
             items: result.items,
             segments: result.segments,
+            segmentContentRevisions: result.segmentContentRevisions,
             segmentEstimates: result.segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: result.cardPresentations,
@@ -1661,6 +1665,7 @@ struct SessionDetailView: View {
     private struct TranscriptViewProjection {
         var items: [TranscriptItem]
         var segments: [TranscriptRenderSegment]
+        var segmentContentRevisions: [Int: UInt64]
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         var lockLines: [String: [NoteLock]]
         var cardPresentations: TranscriptCardPresentations
@@ -1679,7 +1684,8 @@ struct SessionDetailView: View {
     private final class ProjectionCache {
         var token: ProjectionToken?
         var value = TranscriptViewProjection(
-            items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+            items: [], segments: [], segmentContentRevisions: [:], segmentEstimates: [:],
+            lockLines: [:],
             cardPresentations: .empty, renderCost: .empty, usesVirtualizedLayout: false,
             metadata: .empty,
             benchmarkStatistics: nil,
@@ -1745,7 +1751,8 @@ struct SessionDetailView: View {
         func resetProjection() {
             token = nil
             value = TranscriptViewProjection(
-                items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+                items: [], segments: [], segmentContentRevisions: [:], segmentEstimates: [:],
+                lockLines: [:],
                 cardPresentations: .empty, renderCost: .empty,
                 usesVirtualizedLayout: false, metadata: .empty,
                 benchmarkStatistics: nil,
@@ -2392,6 +2399,19 @@ struct SessionDetailView: View {
         let renderedSessionID = projection.revision.session
         let hydrationToken = transcriptSegmentHydrationToken(for: projection)
         let tailSegmentID = projection.segments.last?.id
+        let globalContentRevision = UInt64(
+            bitPattern: Int64(projection.revision.transcriptVersion))
+        func cellRevision(_ content: UInt64) -> AnyHashable {
+            AnyHashable(TranscriptTableCellRevisionToken(
+                session: renderedSessionID,
+                content: content,
+                fontSize: transcriptFontSize,
+                width: Int(containerWidth.rounded()),
+                showDebugLines: showDebugLines,
+                showLockEvents: showLockEvents,
+                busy: isBusy,
+                colorSchemeIsDark: colorScheme == .dark))
+        }
         // Once the continuous warm pass has parsed the whole history, every row can mount its
         // real content synchronously: the row then realizes at its final height and there is no
         // later placeholder→content swap to shift the document under an in-flight scroll.
@@ -2405,7 +2425,9 @@ struct SessionDetailView: View {
         var rows: [TranscriptTableRow] = []
         if reserveCardSpace {
             rows.append(TranscriptTableRow(
-                id: "preamble", reservedHeight: 120
+                id: "preamble",
+                contentRevision: cellRevision(globalContentRevision),
+                reservedHeight: 120
             ) { [self] in
                 tableRowContent(top: 14, projection: projection) {
                     transcriptPreamble(reserveCardSpace: true)
@@ -2423,6 +2445,8 @@ struct SessionDetailView: View {
             rows.append(TranscriptTableRow(
                 id: "seg-\(identity.lowerBound)-\(identity.rowCount)-"
                     + "\(identity.firstItemID)-\(identity.lastItemID)",
+                contentRevision: cellRevision(
+                    projection.segmentContentRevisions[segment.id] ?? globalContentRevision),
                 reservedHeight: reservedHeight + top + 3,
                 onMeasured: { [self] height in
                     // Store the content's own height (minus the row chrome), matching what
@@ -2442,7 +2466,9 @@ struct SessionDetailView: View {
         if hasTranscriptTrailingRows {
             let top: CGFloat = projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
             rows.append(TranscriptTableRow(
-                id: "trailing", reservedHeight: 44
+                id: "trailing",
+                contentRevision: cellRevision(globalContentRevision),
+                reservedHeight: 44
             ) { [self] in
                 tableRowContent(top: top, projection: projection) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -2455,8 +2481,15 @@ struct SessionDetailView: View {
             && projection.segments.isEmpty
             && !hasTranscriptTrailingRows
         let tailTop: CGFloat = anchorNeedsTopInset ? 14 : 3
+        var tailRevisionHasher = Hasher()
+        tailRevisionHasher.combine(globalContentRevision)
+        tailRevisionHasher.combine(transcriptTailInset)
+        tailRevisionHasher.combine(tailTop)
         rows.append(TranscriptTableRow(
-            id: "tail-inset", reservedHeight: transcriptTailInset + tailTop
+            id: "tail-inset",
+            contentRevision: cellRevision(UInt64(
+                bitPattern: Int64(tailRevisionHasher.finalize()))),
+            reservedHeight: transcriptTailInset + tailTop
         ) { [self] in
             tableRowContent(top: tailTop, bottom: 0, projection: projection) {
                 Color.clear.frame(height: transcriptTailInset)
@@ -2473,6 +2506,7 @@ struct SessionDetailView: View {
                 showDebugLines: showDebugLines,
                 showLockEvents: showLockEvents,
                 busy: isBusy,
+                tailInset: Int((transcriptTailInset * 2).rounded()),
                 colorSchemeIsDark: colorScheme == .dark)),
             scrollToBottomRequest: scrollToBottomRequest,
             isScrolledToBottom: $isScrolledToBottom)
@@ -2552,6 +2586,21 @@ struct SessionDetailView: View {
     private struct TranscriptTableRevisionToken: Hashable {
         let session: SessionID?
         let transcriptVersion: Int
+        let fontSize: CGFloat
+        let width: Int
+        let showDebugLines: Bool
+        let showLockEvents: Bool
+        let busy: Bool
+        let tailInset: Int
+        let colorSchemeIsDark: Bool
+    }
+
+    /// Row-local counterpart to ``TranscriptTableRevisionToken``. The context fields affect every
+    /// row; `content` comes from the projection worker's per-segment revision so an unrelated live
+    /// tail does not replace a settled visible hosting tree.
+    private struct TranscriptTableCellRevisionToken: Hashable {
+        let session: SessionID?
+        let content: UInt64
         let fontSize: CGFloat
         let width: Int
         let showDebugLines: Bool
@@ -3624,6 +3673,7 @@ actor TranscriptProjectionWorker {
     struct Output: Sendable {
         let items: [TranscriptItem]
         let segments: [TranscriptRenderSegment]
+        let segmentContentRevisions: [Int: UInt64]
         let segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         let lockLines: [String: [NoteLock]]
         let cardPresentations: TranscriptCardPresentations
@@ -3709,6 +3759,11 @@ actor TranscriptProjectionWorker {
         if renderCost.shouldVirtualize { hasVirtualized = true }
         let usesVirtualizedLayout = hasVirtualized
         let segments = segmenter.update(rowWeights: renderCost.rowWeights)
+        let segmentContentRevisions = TranscriptRenderSegmentContentRevision.make(
+            segments: segments,
+            items: result.items,
+            cardPresentations: cardPresentations,
+            lockLines: result.lockLines)
         var liveEstimateIdentities = Set<TranscriptRenderSegmentIdentity>()
         let tailID = segments.last?.id
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate] = [:]
@@ -3761,6 +3816,7 @@ actor TranscriptProjectionWorker {
         return Output(
             items: result.items,
             segments: segments,
+            segmentContentRevisions: segmentContentRevisions,
             segmentEstimates: segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: cardPresentations,

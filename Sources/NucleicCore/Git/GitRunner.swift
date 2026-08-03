@@ -41,7 +41,8 @@ public struct GitRunner: Sendable {
     /// (2) Being serial, it *is* the process-wide serialization of the pipe-create → fork/exec
     ///     window — the fd-inheritance race documented at `run(_:in:env:)` — which an `NSLock`
     ///     previously provided (by blocking whoever contended on it).
-    private static let spawnQueue = DispatchQueue(label: "nucleic.gitrunner.spawn")
+    private static let spawnQueue = DispatchQueue(
+        label: "nucleic.gitrunner.spawn", qos: .utility)
 
     public init(executable: String = "git") {
         self.executable = executable
@@ -84,6 +85,9 @@ public struct GitRunner: Sendable {
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
         let process = Process()
+        #if canImport(Darwin)
+        process.qualityOfService = .utility
+        #endif
         try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
@@ -208,6 +212,9 @@ public struct GitRunner: Sendable {
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
         let process = Process()
+        #if canImport(Darwin)
+        process.qualityOfService = .utility
+        #endif
         try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
@@ -356,7 +363,7 @@ public struct GitRunner: Sendable {
     }
 
     /// Handler queue for the `DispatchIO` pipe drains — short chunk-append callbacks only.
-    private static let ioQueue = DispatchQueue(label: "nucleic.gitrunner.io")
+    private static let ioQueue = DispatchQueue(label: "nucleic.gitrunner.io", qos: .utility)
 
     /// Drain `handle` to EOF without pinning a thread. The previous implementation parked a
     /// libdispatch *global-pool* worker in a blocking `read()` per pipe for the whole life of the
