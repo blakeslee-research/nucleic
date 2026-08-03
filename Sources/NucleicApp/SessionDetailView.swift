@@ -2279,16 +2279,20 @@ struct SessionDetailView: View {
             // projection revision accompanies it, and the passive bottom anchor alone does not
             // reliably re-pin once the user has ever scrolled — so a reader parked at the bottom
             // watched the composer climb over the last messages instead of pushing them up. Re-pin
-            // explicitly on each measured change (the id tracks the grow animation frame by frame),
-            // gated exactly like the revision follow so history reading is never yanked down. The
-            // virtualized table needs no counterpart: its coordinator applies the tail spacer's
-            // declared height synchronously in `apply` and re-pins the bottom itself.
+            // explicitly, gated exactly like the revision follow so history reading is never
+            // yanked down — and with the composer's own spring, since the spacer growth this
+            // closes up is itself animated (see the cluster's measurement) and an instant pin
+            // would jump the conversation ahead of the gliding glass. The virtualized table
+            // needs no counterpart: its coordinator applies the tail spacer's declared height
+            // synchronously in `apply` and glides to the bottom itself.
             .task(id: transcriptTailInset) {
                 await Task.yield()
                 guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
                     return
                 }
-                scrollToEnd(proxy, animated: false)
+                withAnimation(ComposerMotion.layout(reduceMotion)) {
+                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                }
             }
             // The tail Markdown is warm before the List exists, so its local row state begins with
             // real content. Yield one native layout turn, then pin to the sentinel below every
@@ -3034,7 +3038,22 @@ struct SessionDetailView: View {
             value: composerHeight)
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { floatingComposerHeight = $0 }
+        // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
+        // lands as one final value — geometry reports the layout endpoint, not the animation's
+        // frames — so an un-animated write would snap everything placed from it (the tail
+        // spacer, the fade, the chevron) while the glass is still gliding. Re-animating the
+        // write with the same spring keeps them all in step with the composer. While a freshly
+        // opened chat settles, the write stays instant: its first measurement must place the
+        // transcript, not slide it.
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if transcriptSettling {
+                floatingComposerHeight = height
+            } else {
+                withAnimation(ComposerMotion.layout(reduceMotion)) {
+                    floatingComposerHeight = height
+                }
+            }
+        }
     }
 
     /// The transcript's bottom dissolve. Fully drawn until just above the floating cluster, then a

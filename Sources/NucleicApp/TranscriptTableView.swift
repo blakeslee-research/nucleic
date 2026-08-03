@@ -90,6 +90,7 @@ struct TranscriptTableView: NSViewRepresentable {
         // reading an `@Observable` environment object (`@Environment(AppStore.self)` in
         // `TranscriptRow`) traps at first realization.
         coordinator.environment = context.environment
+        coordinator.reduceMotion = context.environment.accessibilityReduceMotion
         coordinator.apply(rows: rows, contentRevision: contentRevision)
         coordinator.handleJumpRequest(scrollToBottomRequest)
     }
@@ -146,6 +147,9 @@ struct TranscriptTableView: NSViewRepresentable {
         /// The surrounding hierarchy's resolved environment, installed into every hosted
         /// row (see `updateNSView`).
         var environment = EnvironmentValues()
+        /// Mirrors the accessibility setting so the tail glide (see `glideToBottom`) can
+        /// shorten to match `ComposerMotion.layout`'s reduced-motion timing.
+        var reduceMotion = false
 
         private var rowIDs: [String] = []
         private var rowsByID: [String: TranscriptTableRow] = [:]
@@ -327,7 +331,18 @@ struct TranscriptTableView: NSViewRepresentable {
                 setFollowing(true)
                 scrollToBottom(animated: false)
             } else if following, !isUserScrolling {
-                scrollToBottom(animated: false)
+                // A tail-spacer change means the composer grew or shrank — an animated spring in
+                // the SwiftUI layer whose measured height lands here as one final value. Glide to
+                // the new bottom so the conversation is pushed up in step with the glass rather
+                // than jumping ahead of it. Everything else (streamed content) keeps the instant
+                // pin: those arrive many times a second and overlapping glides would fight.
+                // Headless (no window: unit tests, teardown races), animations cannot run a
+                // display cycle — pin instantly there too.
+                if !fixedChanges.isEmpty, scrollView.window != nil {
+                    glideToBottom()
+                } else {
+                    scrollToBottom(animated: false)
+                }
             }
         }
 
@@ -436,6 +451,24 @@ struct TranscriptTableView: NSViewRepresentable {
                 }
             } else {
                 setOrigin(target)
+            }
+        }
+
+        /// Animated counterpart to `scrollToBottom` for tail-spacer changes. The composer's
+        /// growth runs `ComposerMotion.layout` — a spring of ~0.36s response — but AppKit
+        /// animators cannot run SwiftUI springs, so approximate with an ease-out of similar
+        /// period; behind the composer's dissolve gradient the two read as one motion. The
+        /// reduced-motion timing mirrors `ComposerMotion.layout`'s shortened ease.
+        private func glideToBottom() {
+            let clipHeight = scrollView.contentView.bounds.height
+            let target = max(0, tableView.bounds.height - clipHeight)
+            NSAnimationContext.runAnimationGroup { [self] context in
+                context.duration = reduceMotion ? 0.14 : 0.3
+                context.timingFunction = CAMediaTimingFunction(
+                    name: reduceMotion ? .easeInEaseOut : .easeOut)
+                context.allowsImplicitAnimation = true
+                scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: target))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
             }
         }
 

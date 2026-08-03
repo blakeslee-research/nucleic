@@ -88,6 +88,32 @@ struct TranscriptTableViewTests {
         #expect(abs(scroll.documentVisibleRect.maxY - after) < 1)
     }
 
+    /// In a real window the tail change glides (animated origin, matching the composer's
+    /// spring) instead of snapping — verify the glide still ends exactly pinned at the
+    /// new bottom once the animation runs its course.
+    @Test func tailSpacerGrowthGlideLandsPinned() {
+        var following = true
+        let (coordinator, scroll) = makeCoordinator(
+            following: { following }, setFollowing: { following = $0 })
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 500),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = scroll
+        scroll.layoutSubtreeIfNeeded()
+        coordinator.apply(rows: makeRows(tailInset: 116), contentRevision: AnyHashable("r1"))
+
+        coordinator.apply(rows: makeRows(tailInset: 216), contentRevision: AnyHashable("r2"))
+
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if abs(scroll.documentVisibleRect.maxY - documentHeight(scroll)) < 1 { break }
+        }
+        #expect(abs(scroll.documentVisibleRect.maxY - documentHeight(scroll)) < 1)
+        window.close()
+    }
+
     /// A reader who deliberately scrolled up into history must not be yanked when the
     /// composer grows: the spacer is below the viewport, so their origin stays put.
     @Test func tailSpacerGrowthLeavesHistoryReaderStill() {
