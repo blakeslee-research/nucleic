@@ -3025,6 +3025,10 @@ struct SessionDetailView: View {
                     .transition(ComposerMotion.inputTransition(reduceMotion))
                 }
             }
+            // Keep the reveal slot at the composer's full width even when it has no child. Only
+            // its height can now change, so the outer glass grows straight upward instead of the
+            // request resolving from an intrinsic point into its final horizontal footprint.
+            .frame(maxWidth: .infinity, alignment: .bottom)
             .mask(alignment: .bottom) {
                 VStack(spacing: 0) {
                     Color.black
