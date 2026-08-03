@@ -3013,6 +3013,7 @@ struct SessionDetailView: View {
                 // question wizard cleanly when one pending request is replaced by another.
                 .padding(.horizontal, 8)
                 .padding(.top, 8)
+                .padding(.bottom, 4)
                 .id(approval.id)
                 .transition(ComposerMotion.inputTransition(reduceMotion))
             }
