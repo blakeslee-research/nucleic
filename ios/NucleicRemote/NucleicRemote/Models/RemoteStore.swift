@@ -345,9 +345,13 @@ final class RemoteStore: ObservableObject {
     /// itself as the Covalence origin, so the landed session is Covalence-managed (its owner keeps it
     /// on the optimal host between turns); the phone can't own sessions, so the origin exclusion
     /// is naturally satisfied by every candidate.
+    /// `intelligence` rides along exactly as it does for a direct start — and matters more here:
+    /// the accepting host resolves the stop against *its own* providers and quota, which are the
+    /// ones the chat will actually run on, so shipping a stop rather than a pair is what lets a
+    /// dispatch land well on a host the phone knows nothing about.
     func dispatchChatToMesh(
         projectID: ProjectID, message: String, model: String? = nil,
-        effort: String? = nil, auto: Bool? = nil
+        effort: String? = nil, auto: Bool? = nil, intelligence: Int? = nil
     ) {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let (descriptor, candidates) =
@@ -375,7 +379,8 @@ final class RemoteStore: ObservableObject {
                 let request = StartChatRequest(
                     projectID: targetProjectID, message: text, model: model, effort: effort,
                     auto: auto, requestID: requestID,
-                    covalenceOriginDeviceID: IdentityStore.deviceID())
+                    covalenceOriginDeviceID: IdentityStore.deviceID(),
+                    intelligence: intelligence)
                 var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
                 if outcome == nil {
                     outcome = await sendDispatch(request, on: conn, timeout: .seconds(5))
@@ -556,6 +561,11 @@ final class RemoteStore: ObservableObject {
     /// The host's model/effort catalog (SYNC §5.2), driving the composer + session-header pickers.
     /// `.empty` until `Welcome` arrives; the pickers fall back to the built-in effort list.
     @Published private(set) var modelCatalog: WireModelCatalog = .empty
+    /// The context host's Intelligence ladder + resolved routes (SYNC §5.2), driving the
+    /// composers' rail and its route line. `.empty` until a routing host welcomes us — the
+    /// composers then fall back to the manual model/effort pickers, exactly as the Mac does with
+    /// the slider switched off.
+    @Published private(set) var intelligenceCatalog: WireIntelligenceCatalog = .empty
 
     /// Home / Projects / To-Dos state — the dashboard projection.
     @Published private(set) var dashboard = DashboardSnapshot.empty
@@ -1263,7 +1273,7 @@ final class RemoteStore: ObservableObject {
         grantedScope = .control
         capabilities = WireCapabilities(
             canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName], canFetchDiff: true,
-            canMarkSessionDone: true)
+            canMarkSessionDone: true, canRouteIntelligence: true)
         modelCatalog = WireModelCatalog(
             groups: [
                 [WireModelCatalog.Model(sku: "claude-opus-4-8[1m]", displayName: "Opus 4.8", backend: .claudeCode,
@@ -1282,6 +1292,7 @@ final class RemoteStore: ObservableObject {
             effortDisplayNames: ["auto": "Auto", "orchestra": "Orchestra"],
             orchestraSentinel: "orchestra", orchestraRequiresControlNote: "Requires Nucleic Control",
             fallbackModel: "claude-opus-4-8[1m]", fallbackEffort: "high")
+        intelligenceCatalog = Self.demoIntelligenceCatalog
         let p1 = ProjectID(rawValue: "p1"), p2 = ProjectID(rawValue: "p2")
         func sum(_ id: String, _ project: ProjectID, _ name: String, _ title: String,
                  _ status: SessionStatus, _ disp: TurnDisposition? = nil, approvals: Int = 0,
@@ -1687,6 +1698,7 @@ final class RemoteStore: ObservableObject {
         setIfChanged(\.capabilities, ctx?.capabilities
             ?? WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: []))
         setIfChanged(\.modelCatalog, ctx?.modelCatalog ?? .empty)
+        setIfChanged(\.intelligenceCatalog, ctx?.intelligenceCatalog ?? .empty)
 
         var targetConnectivity: Connectivity
         var targetScope: DeviceScope
@@ -2668,17 +2680,22 @@ final class RemoteStore: ObservableObject {
 
     // MARK: - Control intents (control scope; the same actions the Mac can take)
 
+    /// Start a chat on the owning Mac. `intelligence` is the rail's stop: pass it and leave
+    /// `model` nil to have the host classify the opening message and route it (the composer's
+    /// normal path); pass a concrete `model`/`effort` instead when the user pinned one. Sending
+    /// both leaves the explicit pair in charge — see `AppStore.remoteStartSelection`.
     func startChat(in projectID: ProjectID, message: String, model: String? = nil,
                    effort: String? = nil, baseBranch: String? = nil,
                    useWorktree: Bool = true, auto: Bool? = nil,
-                   attachments: [WireAttachment] = []) {
+                   attachments: [WireAttachment] = [], intelligence: Int? = nil) {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         // An attachment-only opening message is allowed — the host materializes the files into the
         // new working tree and uses their references as the first prompt.
         guard !text.isEmpty || !attachments.isEmpty else { return }
         send(.startChat(StartChatRequest(
             projectID: projectID, message: text, model: model, effort: effort,
-            baseBranch: baseBranch, useWorktree: useWorktree, auto: auto, attachments: attachments)))
+            baseBranch: baseBranch, useWorktree: useWorktree, auto: auto, attachments: attachments,
+            intelligence: intelligence)))
     }
 
     func captureTodo(_ text: String, projectID: ProjectID?) {
@@ -2741,6 +2758,16 @@ final class RemoteStore: ObservableObject {
     // `nil` model/effort resets the session to the host/app default.
     func setSessionModel(_ id: SessionID, _ model: String?) { send(.setSessionModel(id, model)) }
     func setSessionEffort(_ id: SessionID, _ effort: String?) { send(.setSessionEffort(id, effort)) }
+    /// Move an open chat's Intelligence rail. The phone names the *stop*; the host re-routes
+    /// inside the chat's fixed backend lane, applies the resulting model + effort, and broadcasts
+    /// the refreshed summary. Deliberately no optimistic local write of a model: only the host
+    /// knows what a stop resolves to, and guessing would show a pair that then changed under the
+    /// user a moment later. Gated on the capability — an older host *throws* on the unknown tag,
+    /// which would surface as a connection error for a control they just touched.
+    func setSessionIntelligence(_ id: SessionID, level: Int) {
+        guard capabilities.canRouteIntelligence else { return }
+        send(.setSessionIntelligence(id, level))
+    }
     func setSessionAuto(_ id: SessionID, _ auto: Bool) { send(.setSessionAuto(id, auto)) }
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) { send(.setSessionAutoShip(id, autoShip)) }
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) { send(.setSessionShipBranch(id, branch)) }
@@ -2869,6 +2896,7 @@ final class RemoteStore: ObservableObject {
              .integrate(let id, _), .renameSession(let id, _), .setFavorite(let id, _),
              .setArchived(let id, _), .markSessionDone(let id),
              .setSessionModel(let id, _), .setSessionEffort(let id, _),
+             .setSessionIntelligence(let id, _),
              .setSessionAuto(let id, _), .setSessionAutoShip(let id, _), .setSessionShipBranch(let id, _),
              .sendInput(let id, _), .cancelQueuedMessage(let id, _), .fetchDiff(let id),
              .resolveProcessStall(let id, _, _),
@@ -3109,6 +3137,14 @@ final class RemoteStore: ObservableObject {
             demoUpdateSession(id) { $0.demoCopy(model: .some(model)) }
         case .setSessionEffort(let id, let effort):
             demoUpdateSession(id) { $0.demoCopy(effort: .some(effort)) }
+        case .setSessionIntelligence(let id, let level):
+            // No host to route, so stand in for it: resolve the stop through the demo catalog the
+            // same way the real host would and apply the pair, so the rail's round trip — move,
+            // wait, read the answer back — behaves as it does against a live Mac.
+            let route = intelligenceCatalog.route(purpose: .general, level: level)
+            demoUpdateSession(id) {
+                $0.demoCopy(model: .some(route?.model), effort: .some(route?.effort))
+            }
         case .setSessionAuto(let id, let auto):
             demoUpdateSession(id) { $0.demoCopy(auto: auto) }
         case .setSessionAutoShip(let id, let autoShip):

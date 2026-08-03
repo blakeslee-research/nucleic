@@ -188,6 +188,29 @@ import Testing
     private static let tombstone = CredentialTombstone(
         kind: .claudeOAuth, deletedAt: date, originDeviceID: "device-1")
 
+    /// A two-stop slice of the Intelligence rail with one resolved cell and one quota-blocked one,
+    /// so the vector pins both shapes the remote actually branches on.
+    private static let intelligenceCatalog = WireIntelligenceCatalog(
+        levels: [
+            WireIntelligenceCatalog.Level(
+                rawValue: 3, displayName: "Balanced", blurb: "The everyday default."),
+            WireIntelligenceCatalog.Level(
+                rawValue: 5, displayName: "Max", blurb: "The most capable model."),
+        ],
+        routes: [
+            WireIntelligenceCatalog.Route(
+                purpose: "debugging", level: 3, model: "claude-opus-5", effort: "high",
+                reason: "Debugging · Balanced — near-flagship quality", isAvailable: true),
+            WireIntelligenceCatalog.Route(
+                purpose: "debugging", level: 5, model: "claude-opus-5", effort: "max",
+                reason: "Debugging · Max — every compatible model is at its usage limit",
+                isAvailable: false),
+        ],
+        defaultLevel: 3,
+        orchestraDisplayName: "Orchestra",
+        orchestraBlurb: "Max, plus managed subagents.",
+        orchestraAvailable: true)
+
     private static let clientMessages: [ClientMsg] = [
         .hello(Hello(
             deviceID: "device-1", deviceLabel: "Windows PC", scopeClaim: .control,
@@ -268,6 +291,7 @@ import Testing
             cursors: [CastCursor(originHostID: "host-1", channel: "composer.typing", afterSeq: 2)])),
         .composerTyping(WireComposerTyping(sessionID: sid, text: "draft", active: true)),
         .updateSettings(SyncedSettings(resolveApprovalsViaCloud: true)),
+        .setSessionIntelligence(sid, 4),
         .directOffer(directOffer),
         .directSelect(DirectSelect(ip: "127.0.0.1", port: 51900)),
         .agentLoginBegin(WireAgentLoginBegin(
@@ -351,6 +375,7 @@ import Testing
             originHostID: "host-1", channel: "composer.typing", mode: .state,
             batchIndex: 0, casts: [], complete: true, tipSeq: 2, reset: true)),
         .settings(SyncedSettings(resolveApprovalsViaCloud: true)),
+        .intelligenceCatalog(intelligenceCatalog),
         .directAnswer(directOffer),
         .directGo,
         .directDecline("symmetric NAT"),

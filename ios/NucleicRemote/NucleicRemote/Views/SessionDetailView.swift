@@ -35,6 +35,12 @@ struct SessionDetailView: View {
     // already-open chat); the token lets `closeOpen` ignore the covered copy's teardown instead
     // of wiping the transcript the visible copy is showing.
     @State private var openToken = 0
+    // The Intelligence rail's stop while a gesture is in flight. The committed value is read back
+    // from the session summary (the host owns it — it re-routes and applies the pair), so this is
+    // the only local level state: an optimistic stop shown until the host's answer lands, plus the
+    // live preview under the finger.
+    @State private var pendingIntelligence: Int?
+    @State private var intelligencePreview: Int?
 
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
@@ -273,21 +279,128 @@ struct SessionDetailView: View {
         }
     }
 
-    /// The model and effort selectors for the next turn, relocated from the composer's control row
-    /// into the ⋯ menu so the glass chat bar stays compact — each opens as a submenu of levels.
-    /// `ModelMenu` / `EffortMenu` are themselves menus, so they nest cleanly here.
+    /// The model and effort selectors for the next turn. With routing on they are no longer the
+    /// control — the rail below the field is — so they drop out of the ⋯ menu entirely rather than
+    /// sitting there as a second, contradictory way to set the same thing; the route line under
+    /// the rail carries the manual pick instead. Without routing they stay exactly where they were.
     @ViewBuilder
     private func modelEffortMenu(_ summary: WireSessionSummary) -> some View {
-        // A session's backend is fixed at creation, so only same-backend models are offered.
-        ModelMenu(model: modelBinding, catalog: store.modelCatalog, backend: summary.backend)
-        EffortMenu(effort: effortBinding, catalog: store.modelCatalog,
-                   // No explicit model yet → use the session backend's default, so the menu
-                   // shows that backend's effort range rather than collapsing to one level.
-                   modelSKU: summary.model ?? store.modelCatalog.models(for: summary.backend).first?.sku,
-                   controlled: controlled,
-                   // Orchestra is a one-way latch for an existing chat — the host won't turn it
-                   // off, so disable the other levels here to match.
-                   lockWhenOrchestra: true)
+        if !store.routesIntelligence {
+            // A session's backend is fixed at creation, so only same-backend models are offered.
+            ModelMenu(model: modelBinding, catalog: store.modelCatalog, backend: summary.backend)
+            EffortMenu(effort: effortBinding, catalog: store.modelCatalog,
+                       // No explicit model yet → use the session backend's default, so the menu
+                       // shows that backend's effort range rather than collapsing to one level.
+                       modelSKU: summary.model ?? store.modelCatalog.models(for: summary.backend).first?.sku,
+                       controlled: controlled,
+                       // Orchestra is a one-way latch for an existing chat — the host won't turn it
+                       // off, so disable the other levels here to match.
+                       lockWhenOrchestra: true)
+        }
+    }
+
+    // MARK: - The in-session Intelligence rail
+
+    /// The stop this chat's rail sits at. The host owns it — moving the rail sends the stop and
+    /// the host re-routes within the chat's fixed backend lane, then broadcasts the resulting
+    /// model/effort — so the committed value is *derived* from the summary rather than held here.
+    /// `pendingIntelligence` covers only the round trip, and `intelligencePreview` the drag.
+    private var sessionIntelligence: Int {
+        guard let summary else { return store.defaultIntelligenceLevel }
+        return pendingIntelligence ?? store.sessionIntelligenceLevel(summary)
+    }
+
+    private var sessionOrchestra: Bool {
+        store.modelCatalog.isOrchestra(summary?.effort)
+    }
+
+    /// The rail and route line for the open chat, sitting below the field where the thumb is.
+    /// Only where there's something to route: an archived or view-only chat, or a host that
+    /// doesn't route, keeps the composer as it was.
+    @ViewBuilder
+    private func intelligenceRow(_ summary: WireSessionSummary) -> some View {
+        if store.routesIntelligence, store.canControl {
+            let level = intelligencePreview ?? sessionIntelligence
+            VStack(alignment: .leading, spacing: 2) {
+                IntelligenceRail(
+                    level: Binding(
+                        get: { sessionIntelligence },
+                        set: { next in
+                            // Show the new stop at once and let the host answer with the pair it
+                            // resolves to; `pendingIntelligence` clears when that summary lands.
+                            pendingIntelligence = next
+                            store.setSessionIntelligence(sessionID, level: next)
+                        }),
+                    orchestra: Binding(
+                        get: { sessionOrchestra },
+                        // Orchestra is a one-way latch for an existing chat — the host refuses to
+                        // turn it off (`SessionController.setEffort`), so the rail only ever sends
+                        // the engage, and a pull back toward Max is simply not acted on rather
+                        // than being sent and silently ignored.
+                        set: { on in if on { store.setSessionOrchestra(sessionID) } }),
+                    catalog: store.intelligenceCatalog,
+                    enabled: store.connectivity.isLive && !summary.archived,
+                    orchestraAvailable: controlled,
+                    composerText: draft,
+                    routeDescription: sessionRouteDescription,
+                    unavailableReason: summary.archived
+                        ? "This chat is archived."
+                        : (store.connectivity.isLive ? nil : "The Mac that owns this chat is offline."),
+                    onPreviewChanged: { intelligencePreview = $0 })
+                IntelligenceRouteLine(
+                    level: level,
+                    orchestra: sessionOrchestra,
+                    catalog: store.intelligenceCatalog,
+                    route: store.intelligenceRoute(for: draft, level: level),
+                    orchestraAvailable: controlled,
+                    enabled: store.connectivity.isLive && !summary.archived,
+                    onSelect: { next, wantsOrchestra in
+                        if wantsOrchestra {
+                            store.setSessionOrchestra(sessionID)
+                        } else {
+                            pendingIntelligence = next
+                            store.setSessionIntelligence(sessionID, level: next)
+                        }
+                    },
+                    // An existing chat's backend is fixed at creation, so a manual pin here goes
+                    // through the ordinary per-session model/effort verbs — which already refuse a
+                    // cross-backend model — rather than the rail's routing path.
+                    onSelectRoute: { model, effort in
+                        pendingIntelligence = nil
+                        store.setSessionModel(sessionID, model)
+                        store.setSessionEffort(sessionID, effort)
+                    },
+                    modelCatalog: sessionModelCatalog(summary))
+            }
+            // The host's answer is authoritative: once the summary reflects a model/effort, drop
+            // the optimistic stop so the rail reads back what actually happened — including when
+            // the host *refused* the move (a quota-blocked stop), where the rail springs back.
+            .onChange(of: summary.model) { _, _ in pendingIntelligence = nil }
+            .onChange(of: summary.effort) { _, _ in pendingIntelligence = nil }
+        }
+    }
+
+    /// The route description spoken to VoiceOver — the concrete pair this chat is on now, since
+    /// for an existing chat that's a fact rather than a prediction.
+    private var sessionRouteDescription: String? {
+        guard let summary, let model = summary.model, let effort = summary.effort else { return nil }
+        return "\(store.modelCatalog.displayName(model)), "
+            + "\(store.modelCatalog.effortNoun(forModel: model).lowercased()) "
+            + store.modelCatalog.effortDisplayName(effort)
+    }
+
+    /// The model catalog narrowed to this chat's backend, so the route line's manual picker can't
+    /// offer a provider the session can never switch to.
+    private func sessionModelCatalog(_ summary: WireSessionSummary) -> WireModelCatalog {
+        let models = store.modelCatalog.models(for: summary.backend)
+        guard !models.isEmpty else { return store.modelCatalog }
+        return WireModelCatalog(
+            groups: [models],
+            effortDisplayNames: store.modelCatalog.effortDisplayNames,
+            orchestraSentinel: store.modelCatalog.orchestraSentinel,
+            orchestraRequiresControlNote: store.modelCatalog.orchestraRequiresControlNote,
+            fallbackModel: summary.model ?? models[0].sku,
+            fallbackEffort: store.modelCatalog.fallbackEffort)
     }
 
     /// "View changes" with the live +/− counts when the host projects them, so the menu hints
@@ -557,11 +670,18 @@ struct SessionDetailView: View {
                                 // Mac — plain Return stays newline in the multiline field.
                                 .keyboardShortcut(.return, modifiers: .command)
                             }
+                            // How much intelligence the next turn gets, directly under the field
+                            // and closest to the thumb — the same placement (and the same
+                            // rail-replaces-the-menus rule) as the new-chat composer, so the two
+                            // entry points read identically.
+                            if let summary { intelligenceRow(summary) }
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                     .glassSurface(cornerRadius: 26)
+                    // Orchestra's signature gold ring, as on the Mac's composer.
+                    .orchestraGlow(active: sessionOrchestra && controlled, cornerRadius: 26)
                 }
             }
         }

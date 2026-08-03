@@ -2811,6 +2811,12 @@ private struct AgentsSettingsTab: View {
         .onChange(of: defaultOrchestraWorkerModel) { _, _ in pushDefaults() }
         .onChange(of: defaultOrchestraMaxWorkers) { _, _ in pushDefaults() }
         .onChange(of: defaultAuto) { _, _ in pushDefaults() }
+        // Routing policy reaches paired devices through the store (a phone's rail is projected
+        // from it), so these two have to push as well as persist — turning the slider off here
+        // must retire the phone's rail too, not just this Mac's.
+        .onChange(of: intelligenceSliderEnabled) { _, _ in pushDefaults() }
+        .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
+        .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
     }
 
     @ViewBuilder
@@ -2890,7 +2896,14 @@ private struct AgentsSettingsTab: View {
         store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
         store.defaultIntelligenceLevel =
             IntelligenceLevel(rawValue: defaultIntelligenceLevel) ?? .fallback
+        store.intelligenceRoutingEnabled = intelligenceSliderEnabled
+        store.intelligencePinnedProvider =
+            intelligencePinnedProvider.isEmpty
+                ? nil : BackendID(rawValue: intelligencePinnedProvider)
         store.defaultAuto = defaultAuto
+        // The rail a paired phone renders is projected from exactly the values just pushed, so
+        // re-resolve and fan it out now rather than waiting for the next provider/quota poll.
+        store.refreshRemoteIntelligenceCatalogAfterSettingsChange()
     }
 
     /// Toggle binding for one provider's status monitoring: reads/writes the live store set

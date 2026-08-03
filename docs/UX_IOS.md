@@ -101,6 +101,50 @@ area.
 
 ---
 
+## 4.1 The composer and the Intelligence rail
+
+Both composers — the in-session one above and the new-chat bar (`StartChatComposer`) — are
+three rows, in reach order: **context → what → how much.**
+
+```
+┌──────────────────────────────────────────┐
+│ 📁 auth-refactor              ⚡Auto   ⋯  │  context (project, Auto, rare settings)
+│ 📎 │ Send a follow-up…             ⏹  ⬆︎ │  the field
+│ ●━━━━━━━━━━━━━━◗· ·          ⁘           │  the Intelligence rail
+│ Balanced · Sonnet 5 · High            ⌄   │  the route line (also the menu)
+└──────────────────────────────────────────┘
+```
+
+The rail sits **last** deliberately: it's the control most likely to be adjusted in the moment
+before sending, and the bottom of the composer is the easiest place on a phone to reach. It
+**replaces** the model + effort menus wherever the host routes (`WireCapabilities
+.canRouteIntelligence`), exactly as the slider does on the Mac; where the host doesn't, the old
+pair of menus comes back so nothing is unreachable.
+
+**Touch, not pointer.** The Mac's `IntelligenceSlider` reveals its nub on hover and explains
+itself in tooltips — neither exists here. The port therefore changes five things, and only these:
+
+| Mac | Phone | Why |
+| --- | --- | --- |
+| Nub appears on hover | Nub always drawn | A finger has no hover; an invisible nub is an invisible control |
+| 8pt track, 20pt nub, pointer-precise | 10/26pt, **44pt touch band** | HIG minimum, borrowed from the composer's padding so it costs no layout height |
+| Level in a tooltip | Level in a **bubble above the nub** during a drag | The thumb covers the rail; a blind drag is the single worst failure of a naive port |
+| ⌘⌥-arrow from the field | **Route line menu** + VoiceOver adjustable action | Every gesture needs a non-gesture twin on a device with no modifier keys |
+| Two-pulse `NSHapticFeedbackManager` | Selection / soft / rigid generators | Orchestra should *feel* categorically different from the five ordinary stops |
+
+Orchestra keeps its resisted overrun past Max — a rubber-band stretch is the one part of the Mac
+control that translates *better* to touch than to a pointer — with a firmer activation threshold
+(a thumb overshoots) and a generous tap radius, so the mode is reachable without a precise drag.
+
+**Who routes.** The phone sends the rail's **stop**, never a concrete pair
+(`StartChatRequest.intelligence`, `ClientMsg.setSessionIntelligence`); the host classifies the
+real prompt and picks the model. The phone previews locally by running the shared
+`HeuristicPurposeClassifier` over the draft and looking the answer up in the host's projected
+`WireIntelligenceCatalog` — no round trip per keystroke, and no second copy of the routing
+matrix on-device. See SYNC_PROTOCOL §5.2 and `Sources/NucleicCore/Sync/RemoteIntelligence.swift`.
+
+---
+
 ## 5. The approval interaction (the defining feature)
 
 Three entry paths, one resolution model (first-responder-wins, SYNC §5.4 — "Approved on Mac"

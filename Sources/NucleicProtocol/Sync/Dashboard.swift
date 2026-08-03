@@ -211,12 +211,21 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// the mesh but here". Optional/additive: an older host ignores it and simply runs the chat
     /// unmanaged.
     public let covalenceOriginDeviceID: String?
+    /// The Intelligence rail's stop (`IntelligenceLevel.rawValue`) the remote composer was set to.
+    /// Non-nil means "route this for me": the host classifies the opening message with its own
+    /// full classifier stack and picks the (model, effort) — so `model`/`effort` are left nil and
+    /// the phone never pins a concrete pair it lacks the matrix to choose well. A manual pick made
+    /// on the phone sends `model`/`effort` instead and leaves this nil; sending both is resolved in
+    /// the host's favor of the explicit pair. Orchestra rides the existing `effort` sentinel (with
+    /// `intelligence` at Max), so it needs no field of its own. Optional/additive: a host that
+    /// predates the field ignores it and starts the chat on its defaults.
+    public let intelligence: Int?
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
         baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         attachments: [WireAttachment] = [], requestID: String? = nil,
-        covalenceOriginDeviceID: String? = nil
+        covalenceOriginDeviceID: String? = nil, intelligence: Int? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -228,11 +237,12 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.attachments = attachments
         self.requestID = requestID
         self.covalenceOriginDeviceID = covalenceOriginDeviceID
+        self.intelligence = intelligence
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
-        case requestID, covalenceOriginDeviceID
+        case requestID, covalenceOriginDeviceID, intelligence
         // Legacy wire key from before the Carbon→Covalence network rename. Decoded as a
         // fallback and dual-emitted during the transition so a mixed-version mesh interops.
         case legacyCovalenceOriginDeviceID = "carbonOriginDeviceID"
@@ -252,6 +262,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
         covalenceOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .covalenceOriginDeviceID)
             ?? c.decodeIfPresent(String.self, forKey: .legacyCovalenceOriginDeviceID)
+        intelligence = try c.decodeIfPresent(Int.self, forKey: .intelligence)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -268,6 +279,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
         try c.encodeIfPresent(requestID, forKey: .requestID)
         try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .covalenceOriginDeviceID)
+        try c.encodeIfPresent(intelligence, forKey: .intelligence)
         // Dual-emit the legacy key so pre-rename peers still read the origin marker.
         try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .legacyCovalenceOriginDeviceID)
     }

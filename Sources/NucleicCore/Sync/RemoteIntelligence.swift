@@ -1,0 +1,206 @@
+import Foundation
+import NucleicProtocol
+
+// The Intelligence rail as a *remote* surface sees it (SYNC_PROTOCOL §5.2).
+//
+// The Mac's own composers route in the view layer: `NewChatComposer` classifies its draft with
+// the full `PromptPurposeService` stack, calls `IntelligenceRouter.route`, and hands the concrete
+// (model, effort) to `startChat`. A phone can't do that — the matrix, the connected-provider set,
+// the Settings pin, the live quota windows and the provider incidents all live here — and it
+// shouldn't: two implementations of one routing policy drift, which is the exact failure
+// `WireModelCatalog` was introduced to avoid for the model pickers.
+//
+// So the split is: the phone names a **stop**, this file resolves it.
+//
+//   • `wireIntelligenceCatalog` projects the ladder plus every (purpose × level) cell resolved
+//     against the current posture — enough for the phone to render the rail and preview a route
+//     as the user types, with no per-keystroke round trip.
+//   • `routedRemoteSelection` is the authoritative resolve at send time. It classifies the real
+//     prompt here (`HeuristicPurposeClassifier` — deterministic and sub-millisecond, the same
+//     synchronous path `orchestraWorkerSelection` already routes fan-out workers through) and
+//     runs the router with this host's live inputs.
+//   • `setSessionIntelligence` is the in-session rail: re-route inside the chat's fixed backend
+//     lane and apply the result, mirroring the Mac's `applySessionIntelligenceLevel`.
+extension AppStore {
+
+    // MARK: - Inputs
+
+    /// Backends with an unresolved provider incident right now. The router demotes these (never
+    /// drops them), so a lane with a wobble loses a close call but still runs when it's the only
+    /// thing connected. Mirrors the identically-shaped accessor in the Mac's own composers.
+    var degradedRoutingProviders: Set<BackendID> {
+        var degraded = Set<BackendID>()
+        for feed in statusFeeds where feed.hasActiveIncident {
+            switch feed.provider {
+            case .claude: degraded.insert(.claudeCode)
+            case .openai: degraded.insert(.codex)
+            case .xai: degraded.insert(.grok)
+            }
+        }
+        return degraded
+    }
+
+    /// The app default a route falls back to when no matrix candidate is reachable. The app layer
+    /// pushes `defaultModel`/`defaultEffort` from Settings at launch; a headless/test store that
+    /// never got them falls back to the same mid-tier SKU routed Orchestra workers do, so the
+    /// fallback is never a surprise bill.
+    private var routingFallback: (model: String, effort: String) {
+        (defaultModel ?? OrchestrationMode.intelligentWorkerFallbackModel,
+         defaultEffort ?? EffortLadder.fallbackEffort)
+    }
+
+    /// Route one cell with this host's live posture. The single place every remote routing
+    /// decision — preview projection and authoritative send alike — goes through, so the
+    /// catalog the phone previews from and the choice its send actually gets can't disagree
+    /// about anything except the classifier that named the purpose.
+    func routeRemote(
+        purpose: PromptPurpose, level: IntelligenceLevel, backendLock: BackendID? = nil
+    ) -> IntelligenceRouter.Resolution {
+        IntelligenceRouter.route(
+            purpose: purpose,
+            level: level,
+            connected: connectedProviders,
+            pinned: intelligencePinnedProvider,
+            backendLock: backendLock,
+            degraded: degradedRoutingProviders,
+            limits: intelligenceRoutingLimits,
+            codexPro: isCodexPro,
+            fallback: routingFallback)
+    }
+
+    // MARK: - Catalog projection
+
+    /// The rail, projected for a paired device: the ladder with its captions, and every
+    /// (purpose × level) cell resolved right now. 45 small rows — cheap enough to rebuild
+    /// whenever the posture moves, which is what keeps a phone that has been connected for hours
+    /// from previewing a model this Mac can no longer reach.
+    ///
+    /// `.empty` when the user has turned routing off in Settings: an empty ladder is what tells a
+    /// remote to keep its manual model/effort pickers, matching what the Mac shows itself.
+    public var wireIntelligenceCatalog: WireIntelligenceCatalog {
+        guard intelligenceRoutingEnabled else { return .empty }
+        let levels = IntelligenceLevel.allCases.map {
+            WireIntelligenceCatalog.Level(
+                rawValue: $0.rawValue, displayName: $0.displayName, blurb: Self.blurb(for: $0))
+        }
+        var routes: [WireIntelligenceCatalog.Route] = []
+        routes.reserveCapacity(PromptPurpose.allCases.count * IntelligenceLevel.allCases.count)
+        for purpose in PromptPurpose.allCases {
+            for level in IntelligenceLevel.allCases {
+                let resolution = routeRemote(purpose: purpose, level: level)
+                routes.append(WireIntelligenceCatalog.Route(
+                    purpose: purpose.rawValue,
+                    level: level.rawValue,
+                    model: resolution.model,
+                    effort: resolution.effort,
+                    reason: resolution.reason,
+                    isAvailable: resolution.isAvailable))
+            }
+        }
+        return WireIntelligenceCatalog(
+            levels: levels,
+            routes: routes,
+            defaultLevel: defaultIntelligenceLevel.rawValue,
+            orchestraDisplayName: "Orchestra",
+            orchestraBlurb:
+                "Max, plus managed subagents: the work fans out to parallel workers and one "
+                + "supervisor pulls the results together. Nucleic Control projects only.",
+            // The per-project half of the gate (`WireProject.isNucleicControlled`) is checked on
+            // the device; this is the host-wide half — whether the constellation exists here at
+            // all. It always does on an AppStore-backed host, so the phone's rail shows it
+            // wherever the project allows it, exactly as the Mac's does.
+            orchestraAvailable: true)
+    }
+
+    /// One sentence per stop, in the user's terms rather than the router's. The Mac explains the
+    /// ladder through hover help; a phone has no hover, so this text is the only place the rail
+    /// gets to say what a stop means — it rides the wire so the two devices word it identically.
+    private static func blurb(for level: IntelligenceLevel) -> String {
+        switch level {
+        case .quick: "Cheapest and fastest. Good for typos, renames, and one-line changes."
+        case .light: "A small step up. Scoped edits you could describe in a sentence."
+        case .balanced: "The everyday default — a mid-tier model at moderate effort."
+        case .deep: "More capable models and more thinking. Worth it for real features."
+        case .max: "The most capable model this task can use, at its best effort. Costs the most."
+        }
+    }
+
+    /// Recompute the projected rail and, if anything actually moved, push it to every routing
+    /// client. Change-gated on purpose: the posture hooks below fire on a poll cadence, and a
+    /// steady state must not re-send an identical 45-row catalog over a metered relay.
+    func refreshRemoteIntelligenceCatalog() {
+        let next = wireIntelligenceCatalog
+        guard next != lastBroadcastIntelligenceCatalog else { return }
+        lastBroadcastIntelligenceCatalog = next
+        broadcastIntelligenceCatalog(next)
+    }
+
+    /// The app layer's entry point after it pushes routing settings into the store: re-resolve
+    /// and fan out now, rather than leaving a paired phone on the old policy until the next
+    /// provider/quota poll happens to fire. Change-gated like every other posture hook, so the
+    /// Settings pane's `onAppear` push is silent when nothing actually moved.
+    public func refreshRemoteIntelligenceCatalogAfterSettingsChange() {
+        refreshRemoteIntelligenceCatalog()
+    }
+
+    // MARK: - Authoritative routing
+
+    /// The (model, effort) a remote-originated prompt should run at, plus the provenance note.
+    /// Returns nil when `level` isn't a stop we know or routing is off — the caller then leaves
+    /// the request's own model/effort (or the host defaults) in place rather than inventing a pair.
+    ///
+    /// Classification is the deterministic heuristic rather than the model-backed stack the Mac's
+    /// composer awaits: this runs on the connection's own turn, with a phone waiting on the other
+    /// end of a possibly-cellular link, and the heuristic answers in well under a millisecond.
+    /// It's the same trade `orchestraWorkerSelection` makes for fan-out workers.
+    func routedRemoteSelection(
+        prompt: String, level rawLevel: Int, backendLock: BackendID? = nil
+    ) -> (model: String, effort: String, routing: RoutingNote)? {
+        guard intelligenceRoutingEnabled, let level = IntelligenceLevel(rawValue: rawLevel) else {
+            return nil
+        }
+        let verdict = HeuristicPurposeClassifier.classify(prompt)
+        let resolution = routeRemote(
+            purpose: verdict.purpose, level: level, backendLock: backendLock)
+        return (
+            resolution.model, resolution.effort,
+            RoutingNote(
+                purpose: resolution.purpose, level: resolution.level,
+                reason: "\(resolution.reason). Classified by "
+                    + "\(verdict.source.rawValue): \(verdict.reason)"))
+    }
+
+    /// Move an existing chat's rail (`ClientMsg.setSessionIntelligence`). Re-routes inside the
+    /// chat's own backend lane — a session's provider is fixed at creation, so the rail may change
+    /// the model *within* that lane and the effort, never the provider — then applies the pair and
+    /// records the provenance, which is exactly what the Mac's in-session rail does.
+    ///
+    /// A stop whose every candidate is quota-blocked is refused rather than applied: the phone's
+    /// rail springs back and shows the router's reason, instead of silently parking the chat on a
+    /// model that will reject its next turn.
+    public func setSessionIntelligence(_ id: SessionID, level rawLevel: Int) async throws {
+        guard let controller = await remoteController(for: id) else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        let snapshot = await controller.snapshot.session
+        guard let level = IntelligenceLevel(rawValue: rawLevel) else {
+            throw WireError(
+                code: .unsupported, message: "no such Intelligence level", sessionID: id)
+        }
+        // Reuse the purpose the chat was routed under, exactly as the Mac's in-session rail does:
+        // moving the rail changes the *budget*, not what the chat is for, so re-classifying here
+        // could quietly swap lanes mid-conversation. A chat with no recorded purpose (started
+        // before routing, or pinned by hand) gets one from its title.
+        let purpose = snapshot.routedPurpose.flatMap(PromptPurpose.init(rawValue:))
+            ?? HeuristicPurposeClassifier.classify(snapshot.title).purpose
+        let resolution = routeRemote(
+            purpose: purpose, level: level, backendLock: snapshot.backend)
+        guard resolution.isAvailable else {
+            throw WireError(code: .unsupported, message: resolution.reason, sessionID: id)
+        }
+        await controller.setModel(resolution.model)
+        await controller.setEffort(resolution.effort)
+        await controller.setRoutingNote(RoutingNote(resolution))
+        await pushRemoteSessionSummary(for: controller, id: id)
+    }
+}

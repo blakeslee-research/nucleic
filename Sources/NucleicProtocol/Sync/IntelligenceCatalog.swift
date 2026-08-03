@@ -1,0 +1,135 @@
+import Foundation
+
+/// The Intelligence rail, projected over the wire so the phone can render the *same* control the
+/// Mac does — and preview the *same* route — without carrying the routing matrix, the provider
+/// roster, or the live quota posture on-device (SYNC_PROTOCOL §5.2, the sibling of
+/// `WireModelCatalog`).
+///
+/// Division of labor, and why it is drawn here:
+///
+/// - **The host owns routing.** `IntelligenceRouter`'s matrix, the connected-provider set, the
+///   Settings provider pin, live quota windows and provider incidents all live on the Mac and
+///   change without the phone's knowledge. Re-deriving any of that on-device would mean two
+///   implementations of the same policy drifting apart — exactly what `WireModelCatalog` exists
+///   to prevent for the model pickers. So the host resolves **every** (purpose × level) cell
+///   under its current posture and ships the answers: 9 purposes × 5 levels = 45 small rows,
+///   recomputed and re-pushed whenever that posture moves.
+/// - **The phone owns classification for the preview only.** It runs the shared, deterministic
+///   `HeuristicPurposeClassifier` over the draft (sub-millisecond, no model, no round trip) and
+///   looks the answer up in `routes`. That is enough to name the route under the rail as the
+///   user types, with no per-keystroke traffic.
+/// - **The host re-classifies at send.** The phone sends the *level*, never a concrete pair
+///   (`StartChatRequest.intelligence`, `ClientMsg.setSessionIntelligence`). The host then runs
+///   its own full classifier stack and routes authoritatively, so the phone's cheap preview can
+///   never pin a worse model than the Mac would have chosen. A preview that turns out to differ
+///   is a preview, and the transcript's routing note records what actually ran.
+public struct WireIntelligenceCatalog: Sendable, Codable, Equatable {
+
+    /// One stop on the rail. `rawValue` is `IntelligenceLevel.rawValue` — the number the phone
+    /// sends back — carried as an Int rather than a string so a future stop inserted in the
+    /// middle of the ladder can't be mistaken for an existing one by name.
+    public struct Level: Sendable, Codable, Equatable, Identifiable {
+        public let rawValue: Int
+        /// "Quick", "Balanced", "Max" — the rail's caption and the phone's accessibility value.
+        public let displayName: String
+        /// One short sentence for the level menu: what choosing this stop means, in the user's
+        /// terms rather than the router's. The phone has no tooltips, so this is the only place
+        /// the ladder can explain itself.
+        public let blurb: String
+
+        public var id: Int { rawValue }
+
+        public init(rawValue: Int, displayName: String, blurb: String) {
+            self.rawValue = rawValue
+            self.displayName = displayName
+            self.blurb = blurb
+        }
+    }
+
+    /// What the host's router resolves one (purpose, level) cell to *right now*. Precomputed
+    /// against the live provider/quota/incident posture, so an unavailable cell is honest about
+    /// it before the user commits a send rather than after.
+    public struct Route: Sendable, Codable, Equatable {
+        /// `PromptPurpose.rawValue`. Raw-string so a purpose this build doesn't know decodes as
+        /// an unmatched row (ignored) rather than failing the whole catalog.
+        public let purpose: String
+        /// `IntelligenceLevel.rawValue`.
+        public let level: Int
+        public let model: String
+        public let effort: String
+        /// The router's own sentence ("Debugging · Max — …"), shown when the user asks why.
+        public let reason: String
+        /// False when quota has closed every candidate for this cell. The rail dims and the send
+        /// button holds, mirroring the Mac's quota hold.
+        public let isAvailable: Bool
+
+        public init(
+            purpose: String, level: Int, model: String, effort: String,
+            reason: String, isAvailable: Bool
+        ) {
+            self.purpose = purpose
+            self.level = level
+            self.model = model
+            self.effort = effort
+            self.reason = reason
+            self.isAvailable = isAvailable
+        }
+    }
+
+    /// The ladder, lowest → highest. Empty ⇒ the host doesn't route (the phone keeps its
+    /// model/effort menus).
+    public let levels: [Level]
+    /// Every resolved cell. Looked up by (purpose, level); a missing cell falls back to the
+    /// `general` row, and a missing `general` row leaves the preview blank rather than guessing.
+    public let routes: [Route]
+    /// Where a fresh composer's rail starts (`ModelCatalog.storedDefaultIntelligenceLevel` on the
+    /// host, so the phone opens on the same stop the Mac would).
+    public let defaultLevel: Int
+    /// The label for the constellation past Max, so the phone doesn't hardcode "Orchestra".
+    public let orchestraDisplayName: String
+    /// One sentence describing what the constellation does, for the level menu.
+    public let orchestraBlurb: String
+    /// Whether the host offers Orchestra at all right now (it is a Nucleic Control capability —
+    /// the *per-project* gate is `WireProject.isNucleicControlled`, checked on the phone).
+    public let orchestraAvailable: Bool
+
+    public init(
+        levels: [Level], routes: [Route], defaultLevel: Int,
+        orchestraDisplayName: String, orchestraBlurb: String, orchestraAvailable: Bool
+    ) {
+        self.levels = levels
+        self.routes = routes
+        self.defaultLevel = defaultLevel
+        self.orchestraDisplayName = orchestraDisplayName
+        self.orchestraBlurb = orchestraBlurb
+        self.orchestraAvailable = orchestraAvailable
+    }
+
+    /// The catalog a host that doesn't route projects, and what a client decodes from a host that
+    /// predates the field: no ladder, so the phone keeps its manual model/effort pickers.
+    public static let empty = WireIntelligenceCatalog(
+        levels: [], routes: [], defaultLevel: IntelligenceLevel.fallback.rawValue,
+        orchestraDisplayName: "Orchestra", orchestraBlurb: "", orchestraAvailable: false)
+
+    /// Whether this catalog can drive a rail at all.
+    public var isRoutable: Bool { !levels.isEmpty }
+
+    // MARK: - Lookups (client-side, pure reads)
+
+    public func level(_ rawValue: Int) -> Level? {
+        levels.first { $0.rawValue == rawValue }
+    }
+
+    public func displayName(forLevel rawValue: Int) -> String {
+        level(rawValue)?.displayName ?? ""
+    }
+
+    /// The resolved route for a classified purpose at a level, falling back to the conservative
+    /// `general` row when the host didn't send this purpose (a classifier label newer than the
+    /// host, or a trimmed catalog). Mirrors the router's own "we couldn't tell" behavior rather
+    /// than showing nothing.
+    public func route(purpose: PromptPurpose, level rawValue: Int) -> Route? {
+        routes.first { $0.purpose == purpose.rawValue && $0.level == rawValue }
+            ?? routes.first { $0.purpose == PromptPurpose.general.rawValue && $0.level == rawValue }
+    }
+}

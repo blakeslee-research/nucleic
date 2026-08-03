@@ -367,9 +367,9 @@ public enum HeuristicTitle {
     /// the single glanceable line the collapsed summaries want. Shared by the AFM provider and
     /// the delegated (mesh/agent) providers so the marker set can't drift between them.
     public static func firstModelLine(of raw: String) -> String {
-        raw.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
-            .first { !$0.isEmpty } ?? ""
+        // Defined in NucleicProtocol so the phone's own model-line parsing (the Intelligence
+        // rail's purpose classifier) can't drift from the host's.
+        ModelOutput.firstLine(of: raw)
     }
 
     /// Whether a model-produced string is plausibly a title (vs. a refusal/answer/gibberish).

@@ -16,6 +16,11 @@ public protocol SyncHostBridge: Sendable {
     var hostKind: PeerKind { get async }
     /// The model/effort catalog the phone's pickers mirror (SYNC §5.2), sent in `Welcome`.
     var modelCatalog: WireModelCatalog { get async }
+    /// The Intelligence rail's ladder plus every (purpose × level) route resolved against this
+    /// host's *current* provider/quota/incident posture (SYNC §5.2), sent in `Welcome` and
+    /// re-pushed as `HostMsg.intelligenceCatalog` when that posture moves. `.empty` (the default)
+    /// means this host doesn't route, and a remote keeps its manual model/effort pickers.
+    var intelligenceCatalog: WireIntelligenceCatalog { get async }
     /// This host's build channel. `ConnectionHandler` rejects a `hello` whose channel is
     /// incompatible with it (`ReleaseChannel.isCompatible`) and echoes it in `Welcome`.
     /// `nil` disables the gate — the default for minimal/test hosts that don't declare one.
@@ -71,6 +76,10 @@ public protocol SyncHostBridge: Sendable {
     // Mid-session model / reasoning / automation changes (the Mac header's affordances).
     func setSessionModel(_ id: SessionID, _ model: String?) async throws
     func setSessionEffort(_ id: SessionID, _ effort: String?) async throws
+    /// Move an existing chat's Intelligence rail (`ClientMsg.setSessionIntelligence`). The host
+    /// re-routes within the chat's fixed backend lane and applies the resulting model + effort +
+    /// routing note — the remote names the stop, never the pair.
+    func setSessionIntelligence(_ id: SessionID, level: Int) async throws
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws
@@ -330,6 +339,10 @@ public protocol SyncHostBridge: Sendable {
 extension SyncHostBridge {
     /// Default host kind: a Mac. A runner host overrides this to `.cloud`.
     public var hostKind: PeerKind { get async { .mac } }
+    /// Default: this host doesn't route Intelligence, so it advertises no ladder and a remote
+    /// falls back to picking a model and effort by hand.
+    public var intelligenceCatalog: WireIntelligenceCatalog { get async { .empty } }
+    public func setSessionIntelligence(_ id: SessionID, level: Int) async throws {}
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     public func markSessionDoneRemote(_ id: SessionID) async throws {}
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
@@ -468,6 +481,12 @@ public enum HostBroadcast: Sendable {
     /// connected device as `HostMsg.settings` so the mesh converges on one truth (the value
     /// also rides `Welcome.settings` at connect time).
     case settings(SyncedSettings)
+    /// The Intelligence routes were re-resolved — a provider connected or signed out, a quota
+    /// window filled or reset, an incident opened or cleared. Fanned out as
+    /// `HostMsg.intelligenceCatalog` to every routing-capable client so a rail that has been on
+    /// screen for hours still previews the model the host would actually pick (the connect-time
+    /// value rides `Welcome.intelligence`).
+    case intelligenceCatalog(WireIntelligenceCatalog)
     /// This host produced a new Carbon manifest (CARBON_SHARDING §8.2 step 1) — fanned out as
     /// `HostMsg.carbonHeadAdvanced` to clients that advertised `canMirrorCarbon` (Macs and
     /// runners; never phones, D13). Mirrors pull-fetch what they lack; a missed push is healed
