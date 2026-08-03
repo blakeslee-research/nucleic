@@ -80,11 +80,11 @@ struct SidebarSystemsPanel: View {
                     carbonRow(carbon)
                     covalenceRow
                 }
+                containerSection(control.container)
                 vmSection(
                     vms,
                     emptyTitle: q.isEmpty || control.vms.isEmpty
                         ? "No VMs running" : "No VMs match this search")
-                containerSection(control.container)
             }
             .padding(.bottom, 12)
             .padding(.horizontal, 8)
