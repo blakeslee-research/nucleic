@@ -218,21 +218,76 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
 
 /// Pins the Settings window's chrome that SwiftUI's `Settings` scene otherwise
 /// manages on its own: a constant "Nucleic Settings" title (the default would
-/// track the selected tab), float-above-everything level so the main window can't
-/// cover it, and a vertically resizable frame.
+/// track the selected tab), a vertically resizable frame, and a window level that
+/// keeps the panel above the app's other windows while you're using it.
+///
+/// That level is deliberately *not* pinned to `.floating`. It used to be, so the
+/// main window could never cover Settings — but a permanently floating panel
+/// decouples looking frontmost from being focused. Click the main window and key
+/// status moves there while Settings stays painted on top of it, so ⌘W (and every
+/// other keystroke) goes to the window underneath: the panel appears to refuse to
+/// close, and the main window silently closes behind it instead. Floating only
+/// while Settings is the key window preserves the original intent — nothing covers
+/// the panel while it has focus — and guarantees the window on top is always the
+/// window receiving the keys.
 private struct SettingsWindowConfigurator: NSViewRepresentable {
     /// Re-runs `updateNSView` whenever the selected tab changes so we can restore
     /// the title after the tab switch overwrites it.
     var reapplyToken: Int?
 
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        // The view has no window on the first pass, and SwiftUI overwrites the title during a tab
+        // switch, so re-apply a run-loop turn later — once its own update has settled.
         DispatchQueue.main.async {
             guard let window = nsView.window else { return }
+            context.coordinator.adopt(window)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stopTrackingFocus()
+    }
+
+    /// Applies the chrome and keeps the window level in step with focus for as long as the
+    /// Settings scene's view tree is alive.
+    @MainActor final class Coordinator {
+        private weak var window: NSWindow?
+        private var focusObservers: [NSObjectProtocol] = []
+
+        func adopt(_ window: NSWindow) {
             window.title = "Nucleic Settings"
-            window.level = .floating
             window.styleMask.insert(.resizable)
+            // SwiftUI reuses one window across close/reopen, so only wire the observers once.
+            if self.window !== window {
+                stopTrackingFocus()
+                self.window = window
+                for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+                    focusObservers.append(NotificationCenter.default.addObserver(
+                        forName: name, object: window, queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.applyLevel() }
+                    })
+                }
+            }
+            applyLevel()
+        }
+
+        /// Float above the app's other windows while Settings holds focus, and sit at the normal
+        /// level the moment it doesn't — so stacking order and key status can never disagree.
+        private func applyLevel() {
+            guard let window else { return }
+            let level: NSWindow.Level = window.isKeyWindow ? .floating : .normal
+            if window.level != level { window.level = level }
+        }
+
+        func stopTrackingFocus() {
+            focusObservers.forEach(NotificationCenter.default.removeObserver)
+            focusObservers.removeAll()
+            window = nil
         }
     }
 }
