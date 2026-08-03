@@ -2273,6 +2273,23 @@ struct SessionDetailView: View {
                 }
                 scrollToEnd(proxy, animated: false)
             }
+            // Follow the floating cluster's measured height the same way. A growing composer — a
+            // draft wrapping onto more lines, queued-message pills, an attachment row — raises the
+            // glass over the transcript's tail. The tail spacer grows in the same update, but no
+            // projection revision accompanies it, and the passive bottom anchor alone does not
+            // reliably re-pin once the user has ever scrolled — so a reader parked at the bottom
+            // watched the composer climb over the last messages instead of pushing them up. Re-pin
+            // explicitly on each measured change (the id tracks the grow animation frame by frame),
+            // gated exactly like the revision follow so history reading is never yanked down. The
+            // virtualized table needs no counterpart: its tail-inset row carries the inset in its
+            // revision and re-pins itself on the resulting height correction.
+            .task(id: transcriptTailInset) {
+                await Task.yield()
+                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
+                    return
+                }
+                scrollToEnd(proxy, animated: false)
+            }
             // The tail Markdown is warm before the List exists, so its local row state begins with
             // real content. Yield one native layout turn, then pin to the sentinel below every
             // trailing row and the bottom padding.
