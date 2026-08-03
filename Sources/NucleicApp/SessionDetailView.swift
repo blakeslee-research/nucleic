@@ -4486,13 +4486,13 @@ struct ApprovalBar: View {
                 }
             }
             HStack(spacing: 8) {
-                Spacer()
                 if isExitPlanMode {
                     if revisingPlan {
                         Button("Cancel") {
                             planRevision = ""
                             revisingPlan = false
                         }
+                        Spacer()
                         Button("Send Revision") { submitPlanRevision() }
                             .keyboardShortcut(.defaultAction)
                             .buttonStyle(.borderedProminent)
@@ -4501,6 +4501,7 @@ struct ApprovalBar: View {
                         Button("Deny") {
                             respond(.deny(reason: ExitPlanMode.rejectionReason))
                         }
+                        Spacer()
                         Button("Revise") { revisingPlan = true }
                         Button("Accept") { respond(.allow()) }
                             .keyboardShortcut(.defaultAction)
@@ -4512,6 +4513,7 @@ struct ApprovalBar: View {
                     // twin and auto-run once it's clear), or "Run anyway" (it's a false positive).
                     // Never a remembered allow (HOST_EXEC §concurrency).
                     Button("Cancel") { respond(.deny(reason: "Skipped to avoid a concurrent host command")) }
+                    Spacer()
                     // "Wait" is a non-deny allow, tagged so the host-exec gate queues it (FIFO) instead
                     // of overriding — see HostCommandConflictSignal.waitInputKey.
                     Button("Wait") {
@@ -4528,6 +4530,7 @@ struct ApprovalBar: View {
                     // this button — resolves the approval (with {completed, note}) once the user is done,
                     // so opening the viewer leaves the request pending on purpose.
                     Button("Decline") { respond(.deny(reason: "The user declined to help operate the VM.")) }
+                    Spacer()
                     Button("Open viewer & help") {
                         MacVMOperatorAssistController.shared.begin(request: request, store: store)
                     }
@@ -4535,6 +4538,7 @@ struct ApprovalBar: View {
                     .buttonStyle(.borderedProminent)
                 } else {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
+                    Spacer()
                     if request.risk == .hostExec {
                         // Host execution escapes the sandbox: the only "remember" option is a
                         // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).

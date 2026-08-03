@@ -34,6 +34,12 @@ actor ConnectionHandler {
     /// Whether this client mirrors Carbon shards (`WireClientCapabilities.canMirrorCarbon`) —
     /// gates the `carbonHeadAdvanced` push (CARBON_SHARDING §8.2; phones never set it, D13).
     private var clientMirrorsCarbon = false
+    /// Whether this connection's `Welcome` actually carried an Intelligence ladder — i.e. we
+    /// advertised `canRouteIntelligence` when it handshook. Gates the `intelligenceCatalog` push:
+    /// a client that never received a ladder has no rail to refresh, and the frame would be
+    /// metered relay bytes for nothing. Recorded at hello rather than re-read per broadcast so a
+    /// client can't start receiving refreshes for a rail its welcome never gave it.
+    private var clientRoutesIntelligence = false
     /// Whether both ends of this connection can run the direct-path upgrade (Covalence direct,
     /// SYNC §3.3): the peer advertised `canDirectConnect`, we advertise it, and the connection
     /// arrived on the relay wrapped in a `MultipathFrameChannel`. Set (and the mux armed) at
@@ -344,11 +350,16 @@ actor ConnectionHandler {
         }
 
         let capabilities = await bridge.capabilities
+        self.clientRoutesIntelligence = capabilities.canRouteIntelligence
         let welcome = Welcome(
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
             capabilities: capabilities,
             modelCatalog: await bridge.modelCatalog,
+            // Only when we actually route: an empty catalog is what tells a remote to keep its
+            // manual pickers, so projecting one we don't honor would show it a dead rail.
+            intelligence: capabilities.canRouteIntelligence
+                ? await bridge.intelligenceCatalog : .empty,
             channel: hostChannel,
             addresses: await bridge.localAddresses,
             hostKind: (await bridge.hostKind).rawValue,
@@ -607,6 +618,13 @@ actor ConnectionHandler {
         case .setSessionEffort(let id, let effort):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.setSessionEffort(id, effort) }
+        case .setSessionIntelligence(let id, let level):
+            // Same authority as setting the model/effort by hand — this *is* setting them, with
+            // the host choosing the pair from the stop the remote named.
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) {
+                try await self.bridge.setSessionIntelligence(id, level: level)
+            }
         case .setSessionAuto(let id, let flag):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.setSessionAuto(id, flag) }
@@ -1014,6 +1032,11 @@ actor ConnectionHandler {
             // Account-level; every device converges on the host's truth regardless of scope or
             // subscriptions. An older client ignores the unknown `settings` tag.
             send(.settings(settings))
+        case .intelligenceCatalog(let catalog):
+            // Only where we advertised routing — a client that never got a ladder in its welcome
+            // has no rail to refresh, and the frame would be metered relay bytes for nothing.
+            guard clientRoutesIntelligence else { return }
+            send(.intelligenceCatalog(catalog))
         case .carbonHeadAdvanced(let head):
             // Carbon replication push (CARBON_SHARDING §8.2 step 1): only mirror-capable
             // clients (Macs/runners that advertised `canMirrorCarbon`) — a phone holds no

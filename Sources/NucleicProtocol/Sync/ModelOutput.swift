@@ -42,6 +42,17 @@ public enum ModelOutput {
         return text.isEmpty ? nil : text
     }
 
+    /// The reply's first usable line: the first non-empty one, with the bullet/dash decoration a
+    /// small model likes to prefix stripped. Every line-oriented parser downstream starts here —
+    /// `HeuristicTitle.firstModelLine` (host) and `PurposeVerdict.fromModelLine` (both surfaces)
+    /// are the same function, defined once so the host and the phone read a model answer
+    /// identically.
+    public static func firstLine(of raw: String) -> String {
+        raw.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
+            .first { !$0.isEmpty } ?? ""
+    }
+
     /// The model's actual answer with any harness scaffolding removed. Returns "" when the reply
     /// was scaffolding all the way down. Plain replies pass through untouched (only trimmed), so
     /// this is safe to run unconditionally on every free-form generation.

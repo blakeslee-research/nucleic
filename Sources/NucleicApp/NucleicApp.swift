@@ -186,6 +186,10 @@ struct NucleicApp: App {
             store.defaultOrchestraWorkerModel = ModelCatalog.storedDefaultOrchestraWorkerModel
             store.defaultOrchestraMaxConcurrentWorkers = ModelCatalog.storedDefaultOrchestraMaxWorkers
             store.defaultIntelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
+            // The same two settings the Mac's own composers read, handed to the store so a paired
+            // phone's rail routes under the identical policy (SYNC §5.2 — see RemoteIntelligence).
+            store.intelligenceRoutingEnabled = ModelCatalog.storedIntelligenceSliderEnabled
+            store.intelligencePinnedProvider = ModelCatalog.storedIntelligencePinnedProvider
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls

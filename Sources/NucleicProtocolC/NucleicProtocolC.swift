@@ -712,6 +712,7 @@ private final class NPClientHandle: @unchecked Sendable {
         case .casts(let value): .casts(value)
         case .castCatchUp(let value): .castCatchUp(value)
         case .settings(let value): .settings(value)
+        case .intelligenceCatalog(let value): .intelligenceCatalog(value)
         case .agentLoginChallenge(let value): .agentLoginChallenge(value)
         case .agentLoginResult(let value): .agentLoginResult(value)
         case .agentAuthStatus(let value): .agentAuthStatus(value)

@@ -2,8 +2,26 @@ import SwiftUI
 import NucleicProtocol
 
 /// Start a new chat, revealed as a floating bar when the "+" is tapped (see `NewChatAffordance`).
-/// Styled as the same Liquid Glass composer bar the open session carries, for consistency: picks a
-/// project (or is scoped to one), types a prompt, optionally toggles Auto.
+/// Styled as the same Liquid Glass composer bar the open session carries, for consistency.
+///
+/// **Three rows, in reach order.** This composer used to stack up to six: project + Auto, a mesh
+/// destination picker, model + effort + an overflow chevron, a disclosed base-branch/worktree
+/// block, attachments, and the field. On a Mac that's one wide strip; on a phone it was a wall
+/// that pushed the field — the only row anyone actually came for — up under the navigation bar,
+/// with the keyboard eating the rest. So it now reads top to bottom as *context → what → how
+/// much*:
+///
+/// 1. **Context** — the project, Auto, and a `⋯` holding everything rare (run destination, base
+///    branch, worktree). None of those change per chat; they don't deserve permanent rows.
+/// 2. **The field**, with attach and send.
+/// 3. **The Intelligence rail** and its route line — closest to the thumb, because it's the one
+///    control you're most likely to adjust right before sending, and the bottom of the composer
+///    is the easiest place on a phone to reach.
+///
+/// The model and effort menus are *gone* as standing controls: the rail replaces them exactly as
+/// it does on the Mac, and the route line beneath it still opens both for a deliberate pin. When
+/// the host doesn't route (older Mac, or the Settings toggle off), row 3 falls back to the old
+/// pair of menus so nothing becomes unreachable.
 struct StartChatComposer: View {
     @EnvironmentObject var store: RemoteStore
     /// The prompt text, owned by `NewChatAffordance` so it can coordinate auto-focus and the
@@ -26,7 +44,20 @@ struct StartChatComposer: View {
     @State private var autoOverride: Bool?
     @State private var model: String?
     @State private var effort = MobileEfforts.fallback
-    // Advanced options (the Mac new-session sheet's base branch + worktree fields).
+    /// The Intelligence rail's stop for the chat about to start. Seeded from the remembered
+    /// per-project choice (falling back to the host's default) once a project resolves.
+    @State private var intelligence = IntelligenceLevel.fallback.rawValue
+    /// Orchestra — the constellation past Max. Mirrored into `effort` as the wire sentinel on
+    /// change, so the existing start path carries it unchanged.
+    @State private var orchestra = false
+    /// The stop under the finger mid-drag, so the route line follows it before the binding
+    /// commits on release. `nil` between gestures.
+    @State private var intelligencePreview: Int?
+    /// A concrete pair pinned from the route line, which suspends routing for this chat only.
+    @State private var pinnedModel: String?
+    @State private var pinnedEffort: String?
+    // Advanced options (the Mac new-session sheet's base branch + worktree fields). Now reached
+    // from the `⋯` menu rather than a disclosed row — they're set once per project, not per chat.
     @State private var showOptions = false
     @State private var baseBranch = ""
     @State private var useWorktree = true
@@ -57,87 +88,7 @@ struct StartChatComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                if lockedProject == nil {
-                    Menu {
-                        Button("No project") { projectID = nil }
-                        if !projects.isEmpty { Divider() }
-                        ForEach(projects) { project in
-                            Button(project.name) { projectID = project.id }
-                        }
-                    } label: {
-                        // The model also selects the backend, so the picker offers every project.
-                        // Defaults to "No project" until one is chosen.
-                        Label(selected?.name ?? "No project", systemImage: "folder")
-                            .font(.subheadline)
-                    }
-                } else {
-                    // Scoped to this project's page — show it as context, not a picker.
-                    Label(selected?.name ?? "", systemImage: "folder")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Toggle(isOn: Binding(get: { effectiveAuto }, set: { autoOverride = $0 })) {
-                    Label("Auto", systemImage: effectiveAuto ? "bolt.fill" : "bolt.slash")
-                }
-                .toggleStyle(.button)
-                .tint(Palette.accent)
-                .font(.caption)
-                // Locked on for a Nucleic Control project — those chats always run autonomously.
-                .disabled(controlled)
-                .help(controlled
-                    ? "Auto-approve is always on for Nucleic Control chats — they run autonomously."
-                    : "Auto-approve safe actions; destructive ones still ask.")
-            }
-            // Covalence (mesh work queue): when an eligible peer holds this repo, offer "Covalence" so
-            // the chat routes to whichever host fits — and moves between hosts as availability
-            // changes — rather than always running on its own owner.
-            if meshAvailable {
-                Menu {
-                    Picker("Run on", selection: $runOnMesh) {
-                        Text("This Mac").tag(false)
-                        Text("Covalence").tag(true)
-                    }
-                    .pickerStyle(.inline)
-                } label: {
-                    Label(
-                        runOnMesh ? "Covalence" : "This Mac",
-                        systemImage: runOnMesh ? "antenna.radiowaves.left.and.right" : "desktopcomputer")
-                        .font(.caption)
-                        .foregroundStyle(Palette.accent)
-                }
-            }
-            HStack {
-                ModelMenu(model: $model, catalog: store.modelCatalog, backend: nil)
-                Spacer()
-                EffortMenu(effort: $effort, catalog: store.modelCatalog, modelSKU: model, controlled: controlled)
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { showOptions.toggle() }
-                } label: {
-                    Image(systemName: showOptions ? "chevron.up.circle" : "ellipsis.circle")
-                        .font(.caption)
-                        .foregroundStyle(Palette.accent)
-                }
-                .buttonStyle(.plain)
-            }
-            if showOptions {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
-                        TextField(selected?.defaultBranch ?? "Base branch", text: $baseBranch)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                    }
-                    Toggle(isOn: $useWorktree) {
-                        Label("Run in a worktree", systemImage: "square.stack.3d.up")
-                            .font(.caption)
-                    }
-                    .tint(Palette.accent)
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
+            contextRow
             // Staged attachments ride above the field, matching the in-session composer.
             if !attachments.isEmpty {
                 StagedAttachmentBar(attachments: $attachments)
@@ -147,44 +98,8 @@ struct StartChatComposer: View {
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                // Attach photos/files to the opening message.
-                AttachMenuButton(attachments: $attachments, overflowed: $attachmentsOverflowed)
-                // Plain, borderless field — matching the open session's chat bar rather than a
-                // boxed form control.
-                TextField("Describe a task…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...5)
-                    .padding(.vertical, 3)
-                    .focused(focus)
-                Button {
-                    if let project = selected {
-                        if runOnMesh && meshAvailable {
-                            // Mesh dispatch: route to the best eligible host (attachments can't
-                            // ride a dispatch, same as a remote start).
-                            store.dispatchChatToMesh(
-                                projectID: project.id, message: draft, model: model,
-                                effort: effort, auto: effectiveAuto)
-                        } else {
-                            let branch = baseBranch.trimmingCharacters(in: .whitespaces)
-                            store.startChat(
-                                in: project.id, message: draft, model: model, effort: effort,
-                                baseBranch: branch.isEmpty ? nil : branch,
-                                useWorktree: useWorktree, auto: effectiveAuto,
-                                attachments: attachments.wireAttachments)
-                        }
-                        draft = ""
-                        attachments = []
-                        attachmentsOverflowed = false
-                        onStart?()
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.title)
-                }
-                // An attachment-only opening message is allowed (a project must still be chosen).
-                .disabled(selected == nil || (draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty) || !store.canControl)
-                .keyboardShortcut(.return, modifiers: .command)
-            }
+            fieldRow
+            intelligenceRow
             if !store.canControl {
                 Text("This device is view-only.").font(.caption2).foregroundStyle(.secondary)
             }
@@ -194,11 +109,23 @@ struct StartChatComposer: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .glassSurface(cornerRadius: 26)
-        .orchestraGlow(active: MobileEfforts.isOrchestra(effort) && controlled, cornerRadius: 26)
+        .orchestraGlow(active: orchestraActive, cornerRadius: 26)
         // Prefill the base branch with the project's default so it actually appears (mirroring the
         // Mac composer's `effectiveBranch`), rather than sitting as an empty placeholder.
         .onAppear(perform: syncToProject)
         .onChange(of: projectID) { _, _ in syncToProject() }
+        // Orchestra is a rail position on screen but the effort sentinel on the wire; keep the two
+        // in step here so the start path below needs no special case.
+        .onChange(of: orchestra) { _, on in
+            effort = on
+                ? store.modelCatalog.orchestraSentinelOrFallback
+                : (store.modelCatalog.offeredEfforts(forModel: model).last ?? MobileEfforts.fallback)
+        }
+        // Remember the stop per project scope, exactly as the draft text is remembered: coming
+        // back to the same repo shouldn't silently reset a level the user chose deliberately.
+        .onChange(of: intelligence) { _, level in
+            store.setNewChatIntelligenceLevel(lockedProject?.id ?? projectID, level)
+        }
         // Switching to a model with a lower effort cap can't leave an unsupported level selected.
         .onChange(of: model) { _, newModel in
             let levels = store.modelCatalog.offeredEfforts(forModel: newModel)
@@ -209,11 +136,256 @@ struct StartChatComposer: View {
         }
     }
 
-    /// Sync the composer to the freshly-selected project: show its default branch as the base, and
-    /// resolve a carried-over Orchestra selection down to a real level when the new project isn't
-    /// under Nucleic Control (Orchestra can't run there — mirrors the Mac's `effectiveEffort`).
+    // MARK: - Row 1: context
+
+    /// Project, Auto, and a `⋯` for the rare per-project settings. Everything here is chosen once
+    /// and then left alone, which is why it's one compact strip rather than the three rows it was.
+    private var contextRow: some View {
+        HStack(spacing: 8) {
+            if lockedProject == nil {
+                Menu {
+                    Button("No project") { projectID = nil }
+                    if !projects.isEmpty { Divider() }
+                    ForEach(projects) { project in
+                        Button(project.name) { projectID = project.id }
+                    }
+                } label: {
+                    // The model also selects the backend, so the picker offers every project.
+                    // Defaults to "No project" until one is chosen.
+                    Label(selected?.name ?? "No project", systemImage: "folder")
+                        .font(.subheadline)
+                        .lineLimit(1)
+                }
+            } else {
+                // Scoped to this project's page — show it as context, not a picker.
+                Label(selected?.name ?? "", systemImage: "folder")
+                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+            // Covalence (mesh work queue): shown inline only when the chat is actually going
+            // somewhere other than its owner, so the common single-Mac case says nothing at all.
+            if runOnMesh && meshAvailable {
+                Label("Covalence", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Palette.accent)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Toggle(isOn: Binding(get: { effectiveAuto }, set: { autoOverride = $0 })) {
+                Label("Auto", systemImage: effectiveAuto ? "bolt.fill" : "bolt.slash")
+            }
+            .toggleStyle(.button)
+            .tint(Palette.accent)
+            .font(.caption)
+            // Locked on for a Nucleic Control project — those chats always run autonomously.
+            .disabled(controlled)
+            .accessibilityHint(controlled
+                ? "Auto-approve is always on for Nucleic Control chats — they run autonomously."
+                : "Auto-approve safe actions; destructive ones still ask.")
+            optionsMenu
+        }
+    }
+
+    /// Run destination, base branch, and worktree — the settings a chat inherits from its project
+    /// and almost never overrides. They were three standing rows; as a menu they cost one glyph.
+    private var optionsMenu: some View {
+        Menu {
+            if meshAvailable {
+                Picker("Run on", selection: $runOnMesh) {
+                    Label("This Mac", systemImage: "desktopcomputer").tag(false)
+                    Label("Covalence", systemImage: "antenna.radiowaves.left.and.right").tag(true)
+                }
+                .pickerStyle(.inline)
+            }
+            // Neither applies to a mesh dispatch: the accepting host uses its own defaults, so
+            // offering them here would promise a base branch the chat never gets.
+            if !runOnMesh {
+                Section {
+                    Toggle(isOn: $useWorktree) {
+                        Label("Run in a worktree", systemImage: "square.stack.3d.up")
+                    }
+                    Button {
+                        showOptions = true
+                    } label: {
+                        Label(
+                            baseBranch.isEmpty
+                                ? "Base branch…"
+                                : "Base branch: \(baseBranch)",
+                            systemImage: "arrow.triangle.branch")
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.body)
+                .foregroundStyle(Palette.accent)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Chat options")
+        // A text field can't live inside a menu, so the one option that needs typing gets a small
+        // alert rather than reinstating a permanent row for it.
+        .alert("Base branch", isPresented: $showOptions) {
+            TextField(selected?.defaultBranch ?? "main", text: $baseBranch)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Use Default") { baseBranch = selected?.defaultBranch ?? "" }
+            Button("Done", role: .cancel) {}
+        } message: {
+            Text("The branch this chat's work starts from.")
+        }
+    }
+
+    // MARK: - Row 2: the field
+
+    private var fieldRow: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            // Attach photos/files to the opening message.
+            AttachMenuButton(attachments: $attachments, overflowed: $attachmentsOverflowed)
+            // Plain, borderless field — matching the open session's chat bar rather than a
+            // boxed form control.
+            TextField("Describe a task…", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...5)
+                .padding(.vertical, 3)
+                .focused(focus)
+            Button(action: start) {
+                Image(systemName: "arrow.up.circle.fill").font(.title)
+            }
+            // An attachment-only opening message is allowed (a project must still be chosen).
+            .disabled(!canStart)
+            .keyboardShortcut(.return, modifiers: .command)
+            .accessibilityLabel("Start chat")
+        }
+    }
+
+    // MARK: - Row 3: how much intelligence
+
+    /// The rail and its route line — or, on a host that doesn't route, the model and effort menus
+    /// it replaces. Placed last so it sits closest to the thumb: it's the control most likely to
+    /// be adjusted in the moment before sending.
+    @ViewBuilder
+    private var intelligenceRow: some View {
+        if store.routesIntelligence {
+            VStack(alignment: .leading, spacing: 2) {
+                IntelligenceRail(
+                    level: $intelligence,
+                    orchestra: $orchestra,
+                    catalog: store.intelligenceCatalog,
+                    enabled: store.canControl && pinnedModel == nil,
+                    orchestraAvailable: controlled,
+                    composerText: draft,
+                    routeDescription: store.intelligenceRouteDescription(
+                        for: draft, level: previewLevel),
+                    unavailableReason: railUnavailableReason,
+                    onPreviewChanged: { intelligencePreview = $0 })
+                IntelligenceRouteLine(
+                    level: previewLevel,
+                    orchestra: orchestra,
+                    catalog: store.intelligenceCatalog,
+                    route: previewRoute,
+                    orchestraAvailable: controlled,
+                    enabled: store.canControl,
+                    onSelect: { level, wantsOrchestra in
+                        pinnedModel = nil
+                        pinnedEffort = nil
+                        intelligence = level
+                        orchestra = wantsOrchestra
+                    },
+                    onSelectRoute: { model, effort in
+                        // A deliberate pin suspends routing for this chat only — the rail stays on
+                        // screen at the stop it was, dimmed, and the route line says it's pinned.
+                        pinnedModel = model
+                        pinnedEffort = effort
+                        orchestra = false
+                    },
+                    modelCatalog: store.modelCatalog,
+                    manualSelection: pinnedModel.flatMap { model in
+                        pinnedEffort.map { (model: model, effort: $0) }
+                    },
+                    onResumeRouting: {
+                        pinnedModel = nil
+                        pinnedEffort = nil
+                    })
+            }
+        } else {
+            // No routing on this host (older Mac, or the Settings toggle off) — the pair of menus
+            // the rail replaces, exactly as before.
+            HStack {
+                ModelMenu(model: $model, catalog: store.modelCatalog, backend: nil)
+                Spacer()
+                EffortMenu(
+                    effort: $effort, catalog: store.modelCatalog, modelSKU: model,
+                    controlled: controlled)
+            }
+        }
+    }
+
+    /// The stop the route line describes: under the finger during a drag, else the committed one.
+    private var previewLevel: Int { intelligencePreview ?? intelligence }
+
+    private var previewRoute: WireIntelligenceCatalog.Route? {
+        store.intelligenceRoute(for: draft, level: previewLevel)
+    }
+
+    private var orchestraActive: Bool { controlled && (orchestra || MobileEfforts.isOrchestra(effort)) }
+
+    /// Why the rail is inert, when it is. Dimming alone says "unavailable" but not why, and a
+    /// phone has no tooltip to fill the gap — so this rides the accessibility value and the
+    /// route line both.
+    private var railUnavailableReason: String? {
+        if !store.canControl { return "This device is view-only." }
+        if pinnedModel != nil {
+            return "A model is pinned for this chat. Choose Automatic Routing to use the rail."
+        }
+        return nil
+    }
+
+    private var canStart: Bool {
+        selected != nil && store.canControl
+            && !(draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty)
+    }
+
+    /// Start the chat. When the rail is driving, the request carries the **stop** and no model:
+    /// the host classifies the real prompt with its own stack and picks the pair, so the phone
+    /// never pins a worse model than the Mac would have (see `RemoteIntelligence`). A pinned pair
+    /// — or a host that doesn't route — sends the concrete values instead.
+    private func start() {
+        guard let project = selected else { return }
+        let routed = store.routesIntelligence && pinnedModel == nil && !orchestra
+        let sentModel = routed ? nil : (pinnedModel ?? model)
+        let sentEffort = orchestra
+            ? store.modelCatalog.orchestraSentinelOrFallback
+            : (routed ? nil : (pinnedEffort ?? effort))
+        let sentLevel = store.routesIntelligence ? intelligence : nil
+
+        if runOnMesh && meshAvailable {
+            // Mesh dispatch: route to the best eligible host (attachments can't ride a dispatch,
+            // same as a remote start).
+            store.dispatchChatToMesh(
+                projectID: project.id, message: draft, model: sentModel,
+                effort: sentEffort, auto: effectiveAuto, intelligence: sentLevel)
+        } else {
+            let branch = baseBranch.trimmingCharacters(in: .whitespaces)
+            store.startChat(
+                in: project.id, message: draft, model: sentModel, effort: sentEffort,
+                baseBranch: branch.isEmpty ? nil : branch,
+                useWorktree: useWorktree, auto: effectiveAuto,
+                attachments: attachments.wireAttachments, intelligence: sentLevel)
+        }
+        draft = ""
+        attachments = []
+        attachmentsOverflowed = false
+        onStart?()
+    }
+
+    /// Sync the composer to the freshly-selected project: show its default branch as the base,
+    /// restore the rail's remembered stop for this scope, and resolve a carried-over Orchestra
+    /// selection down to a real level when the new project isn't under Nucleic Control (Orchestra
+    /// can't run there — mirrors the Mac's `effectiveEffort`).
     private func syncToProject() {
         baseBranch = selected?.defaultBranch ?? ""
+        intelligence = store.newChatIntelligenceLevel(lockedProject?.id ?? projectID)
+        if !controlled { orchestra = false }
         if MobileEfforts.isOrchestra(effort), !controlled {
             effort = store.modelCatalog.offeredEfforts(forModel: model).last ?? MobileEfforts.fallback
         }

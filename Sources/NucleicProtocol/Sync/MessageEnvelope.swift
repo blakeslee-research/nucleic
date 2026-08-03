@@ -35,6 +35,12 @@ public enum ClientMsg: Sendable, Equatable {
     // affordances the Mac header exposes). `nil` model/effort resets to the host/app default.
     case setSessionModel(SessionID, String?)
     case setSessionEffort(SessionID, String?)
+    /// Control scope: move an existing chat's Intelligence rail to a stop
+    /// (`IntelligenceLevel.rawValue`), the wire counterpart of the Mac's in-session rail. The host
+    /// re-routes *within the chat's fixed backend lane* and applies the resulting model + effort +
+    /// routing note, so the phone never has to know the matrix — it just names the stop. Gated on
+    /// `WireCapabilities.canRouteIntelligence`; an older host throws on the unknown tag.
+    case setSessionIntelligence(SessionID, Int)
     case setSessionAuto(SessionID, Bool)
     case setSessionAutoShip(SessionID, Bool)
     case setSessionShipBranch(SessionID, String?)
@@ -399,6 +405,16 @@ public enum HostMsg: Sendable, Equatable {
     /// case + `messageLoop` branch.
     case settings(SyncedSettings)
 
+    /// The Intelligence rail's ladder and freshly-resolved routes (`WireIntelligenceCatalog`) —
+    /// pushed whenever the host's routing posture moves (a provider connects or signs out, a quota
+    /// window fills or resets, an incident opens), so a phone that has been connected for hours
+    /// still previews the route the Mac would actually take. The connect-time value rides in
+    /// `Welcome.intelligence`. Sent only to clients whose host advertised
+    /// `WireCapabilities.canRouteIntelligence`. Safe as a new tag (`.unknown` fallback), but a
+    /// client that acts on it ALSO needs a `SyncClient.Event.intelligenceCatalog` case +
+    /// `messageLoop` branch.
+    case intelligenceCatalog(WireIntelligenceCatalog)
+
     /// The host's half of a direct-path upgrade (Covalence direct, SYNC_PROTOCOL §3.3),
     /// answering `ClientMsg.directOffer` — its own candidates, NAT class, probe token, and
     /// QUIC cert pin. Both sides punch on receipt. Safe as a new tag (`.unknown` fallback),
@@ -464,6 +480,9 @@ private enum EnvelopeKey: String, CodingKey {
     case macPairRequest, deviceID, approved
     // Covalence runner: intelligence delegation + credential mesh (docs/COVALENCE_RUNNER.md).
     case intelligence, intelligenceResult, credentialNeed, credentials, manifest
+    // The Intelligence rail on a remote surface: the stop a client selects
+    // (`setSessionIntelligence`) and the host's projected ladder + routes (`intelligenceCatalog`).
+    case level, intelligenceCatalog
     // Mesh-wide credential deletion (key deletion from any device).
     case tombstones
     // Remote project creation (CLOUD_RUNTIME §4.3).
@@ -542,6 +561,10 @@ extension ClientMsg: Codable {
             self = .setSessionEffort(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decodeIfPresent(String.self, forKey: .effort))
+        case "setSessionIntelligence":
+            self = .setSessionIntelligence(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                try c.decode(Int.self, forKey: .level))
         case "setSessionAuto":
             self = .setSessionAuto(
                 try c.decode(SessionID.self, forKey: .sessionID),
@@ -716,6 +739,10 @@ extension ClientMsg: Codable {
             try c.encode("setSessionEffort", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encodeIfPresent(effort, forKey: .effort)
+        case .setSessionIntelligence(let id, let level):
+            try c.encode("setSessionIntelligence", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(level, forKey: .level)
         case .setSessionAuto(let id, let flag):
             try c.encode("setSessionAuto", forKey: .t)
             try c.encode(id, forKey: .sessionID)
@@ -929,6 +956,9 @@ extension HostMsg: Codable {
             self = .castCatchUp(try c.decode(CastCatchUp.self, forKey: .castCatchUp))
         case "settings":
             self = .settings(try c.decode(SyncedSettings.self, forKey: .settings))
+        case "intelligenceCatalog":
+            self = .intelligenceCatalog(
+                try c.decode(WireIntelligenceCatalog.self, forKey: .intelligenceCatalog))
         case "directAnswer":
             self = .directAnswer(try c.decode(DirectPunchOffer.self, forKey: .direct))
         case "directGo": self = .directGo
@@ -1061,6 +1091,9 @@ extension HostMsg: Codable {
         case .settings(let settings):
             try c.encode("settings", forKey: .t)
             try c.encode(settings, forKey: .settings)
+        case .intelligenceCatalog(let catalog):
+            try c.encode("intelligenceCatalog", forKey: .t)
+            try c.encode(catalog, forKey: .intelligenceCatalog)
         case .directAnswer(let offer):
             try c.encode("directAnswer", forKey: .t)
             try c.encode(offer, forKey: .direct)

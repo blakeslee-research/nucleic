@@ -1,8 +1,13 @@
 import Foundation
 
-/// Pure geometry for the Intelligence slider — fraction ↔ level mapping, hit-testing, and
+/// Pure geometry for the Intelligence rail — fraction ↔ level mapping, hit-testing, and
 /// detent magnetism — kept out of the SwiftUI layer so it's unit-testable (NucleicApp is an
 /// executable target with no test target). The view owns only drawing and gesture plumbing.
+///
+/// Shared by the Mac's `IntelligenceSlider` and the phone's `IntelligenceRail`: the two draw
+/// and gesture very differently (hover vs. touch), but a detent must sit at the same fraction
+/// and a drag must magnetize the same way on both, or the same gesture would land on different
+/// stops on the two devices.
 ///
 /// Coordinates: the nub's center travels `inset … trackWidth − inset`; `fraction` is its
 /// normalized position along that span (0 = Quick, 1 = Max).

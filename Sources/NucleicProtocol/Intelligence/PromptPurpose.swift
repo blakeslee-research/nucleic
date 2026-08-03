@@ -1,5 +1,12 @@
 import Foundation
 
+// The Intelligence rail's shared vocabulary: the level ladder, what a prompt is *for*, and the
+// deterministic classifier that answers without a model. Lives in NucleicProtocol because BOTH
+// surfaces need it — the Mac host (NucleicCore's `IntelligenceRouter`, which owns the routing
+// matrix) and the iOS remote (which links only this package and renders its own rail, previewing
+// a route from the host-projected `WireIntelligenceCatalog`). NucleicCore re-exports every type
+// here under its old name, so host call sites are unchanged.
+
 /// The Intelligence slider's discrete stops. Level is *ambition/budget* — how much
 /// capability (and therefore cost) a prompt deserves — not an API effort: the router
 /// (`IntelligenceRouter`) combines a level with the prompt's classified purpose to pick a
@@ -157,7 +164,7 @@ public struct PurposeVerdict: Sendable, Equatable {
     /// output contract — see `IntelligenceDelegate`). Nil when the label is off-menu or the
     /// line is garbled, so callers fall back to the heuristic verdict rather than guessing.
     public static func fromModelLine(_ raw: String, source: Source) -> PurposeVerdict? {
-        let line = HeuristicTitle.firstModelLine(of: raw)
+        let line = ModelOutput.firstLine(of: raw)
         guard !line.isEmpty else { return nil }
         let parts = line.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }

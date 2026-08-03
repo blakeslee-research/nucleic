@@ -833,6 +833,18 @@ public final class AppStore: ConflictArbiter {
     /// thoroughness lives in the supervisor and the fan-out, so workers route at the user's
     /// ordinary default rather than being forced to the top of the ladder.
     public var defaultIntelligenceLevel: IntelligenceLevel = .fallback
+    /// Whether Intelligence routing is on at all (the Settings toggle; set by the app). Off means
+    /// the Mac shows its manual Model + Effort menus — and this host projects an **empty**
+    /// `WireIntelligenceCatalog`, so a paired phone falls back to its own manual pickers rather
+    /// than showing a rail whose sends the host would ignore.
+    public var intelligenceRoutingEnabled = true
+    /// Restrict routing to one provider (the Settings pin; nil = any connected). Honored for
+    /// remote-originated routing exactly as the Mac's composers honor it for their own.
+    public var intelligencePinnedProvider: BackendID?
+    /// The last rail catalog fanned out to devices, so the posture hooks can re-push on genuine
+    /// change only — the steady-state usage/status polls must not re-send an identical 45-row
+    /// catalog over a metered relay (see `refreshRemoteIntelligenceCatalog`).
+    var lastBroadcastIntelligenceCatalog: WireIntelligenceCatalog?
     /// Cap on how many Orchestra workers one supervisor may run concurrently (set by the app from
     /// Settings). `<= 0` means unlimited. Enforced by `spawnOrchestraSubagent`, which parks a
     /// worker's `nucleic_subagent` call until a slot frees, so an over-eager fan-out queues rather
@@ -854,6 +866,9 @@ public final class AppStore: ConflictArbiter {
     public func refreshConnectedProviders() async {
         connectedProviders = Set(
             await ProviderAvailability.probeAll().filter(\.isConnected).map(\.backend))
+        // Which providers are reachable is the biggest input to the routing matrix, so a phone's
+        // rail must not keep previewing a lane this Mac just lost (or miss one it just gained).
+        refreshRemoteIntelligenceCatalog()
     }
 
     /// Idle window after which a *completed* chat is auto-archived, in seconds (set by
@@ -8771,7 +8786,12 @@ public final class AppStore: ConflictArbiter {
         revertModelFailoverIfRecovered()
         // Paired phones mirror the status pill off the dashboard; re-push on change only,
         // so the 30s poll doesn't re-send an identical snapshot each tick.
-        if statusFeeds != before { broadcast(.dashboard(await dashboardSnapshot())) }
+        if statusFeeds != before {
+            broadcast(.dashboard(await dashboardSnapshot()))
+            // An incident demotes its lane in the routing matrix, so the rail's preview moves
+            // with it (change-gated: most feed refreshes don't cross an incident boundary).
+            refreshRemoteIntelligenceCatalog()
+        }
     }
 
     /// Force-refresh a single provider's feed because one of its agents just errored — an agent
@@ -8983,7 +9003,13 @@ public final class AppStore: ConflictArbiter {
             usageBackoffUntil = nil
             // Paired phones mirror these gauges off the dashboard; re-push on change only,
             // so the steady-state poll doesn't re-send an identical hourly snapshot.
-            if subscriptionUsage != before { broadcast(.dashboard(await dashboardSnapshot())) }
+            if subscriptionUsage != before {
+                broadcast(.dashboard(await dashboardSnapshot()))
+                // A filled (or reset) quota window changes which models the rail can reach, so
+                // re-resolve it too — itself change-gated, since most usage moves don't cross a
+                // limit at all.
+                refreshRemoteIntelligenceCatalog()
+            }
         } catch {
             if case SubscriptionUsageError.http(429) = error {
                 usageBackoffUntil = now.addingTimeInterval(300)
@@ -9040,6 +9066,9 @@ public final class AppStore: ConflictArbiter {
             if case .codexUsage(let usage) = event.kind, usage != codexUsage {
                 codexUsage = usage
                 broadcast(.dashboard(await dashboardSnapshot()))
+                // Same reason as the Claude window above: a filled Codex window closes that lane
+                // for the rail, and a phone's preview must follow.
+                refreshRemoteIntelligenceCatalog()
             }
             // A Codex turn can refresh/rotate auth.json. Re-read its account claim at the terminal
             // boundary so a plan change made outside Nucleic is reflected without relaunching.
@@ -12277,6 +12306,12 @@ public final class AppStore: ConflictArbiter {
         syncBroadcastContinuation?.yield(event)
     }
 
+    /// Fan a freshly-resolved Intelligence rail out to paired devices. Separate from `broadcast`
+    /// only because that one is private and the rail's projection lives in `RemoteIntelligence`.
+    func broadcastIntelligenceCatalog(_ catalog: WireIntelligenceCatalog) {
+        broadcast(.intelligenceCatalog(catalog))
+    }
+
     // MARK: - Account-level synced settings (SyncedSettings)
 
     /// The account-level synced settings this host holds, backed by `UserDefaults` so the value
@@ -12501,7 +12536,12 @@ extension AppStore: SyncHostBridge {
             canServeCarbon: true,
             // Remote "Mark Done": every AppStore-backed host classifies dispositions, so it can
             // honor a hand-mark from a phone exactly as the sidebar's own does.
-            canMarkSessionDone: true)
+            canMarkSessionDone: true,
+            // The Intelligence rail on a remote surface (SYNC §5.2): this host projects the
+            // ladder + resolved routes, routes a `startChat` that names a stop, and honors
+            // `setSessionIntelligence`. Gated on the same Settings toggle the Mac's own rail is —
+            // with routing off, the phone gets an empty catalog and keeps its manual pickers.
+            canRouteIntelligence: intelligenceRoutingEnabled)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -13339,6 +13379,10 @@ extension AppStore: SyncHostBridge {
 
     public var modelCatalog: WireModelCatalog { injectedModelCatalog }
 
+    /// The Intelligence rail projected for paired devices — computed live (see
+    /// `wireIntelligenceCatalog`), so a welcome always carries this host's current posture.
+    public var intelligenceCatalog: WireIntelligenceCatalog { wireIntelligenceCatalog }
+
     /// This build's release channel, from the same compile-time `NUCLEIC_*` define the build
     /// banner and container-naming use (`Package.swift` sets it on `NucleicCore`). Sent in
     /// `Welcome` and gated against the remote's channel in `ConnectionHandler`.
@@ -13665,12 +13709,32 @@ extension AppStore: SyncHostBridge {
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
+        let selection = remoteStartSelection(request)
         _ = await startChat(
-            in: project, message: request.message, model: request.model, effort: request.effort,
+            in: project, message: request.message,
+            model: selection.model, effort: selection.effort, routing: selection.routing,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
             auto: request.auto, attachments: attachments, reveal: false,
             covalenceOriginDeviceID: request.covalenceOriginDeviceID)
         await pushDashboard()
+    }
+
+    /// Resolve what a remote-originated `startChat` actually runs. A request whose composer had
+    /// the Intelligence rail on names a **stop** and leaves `model` nil; this host then classifies
+    /// the opening message and routes it (`routedRemoteSelection`), so the phone never pins a pair
+    /// it lacks the matrix to choose well. An explicit `model` — a manual pick, or a request from
+    /// a peer Mac that already routed — always wins: it's a deliberate choice, and re-routing over
+    /// it would silently discard it. Orchestra rides the effort sentinel, which routing must not
+    /// overwrite either.
+    private func remoteStartSelection(
+        _ request: StartChatRequest
+    ) -> (model: String?, effort: String?, routing: RoutingNote?) {
+        guard request.model == nil,
+              !OrchestrationMode.isOrchestra(request.effort),
+              let level = request.intelligence,
+              let routed = routedRemoteSelection(prompt: request.message, level: level)
+        else { return (request.model, request.effort, nil) }
+        return (routed.model, routed.effort, routed.routing)
     }
 
     /// Mesh dispatch (mesh casting): the acknowledged `startChat`. **Idempotent per
@@ -13694,8 +13758,13 @@ extension AppStore: SyncHostBridge {
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
+        // Mesh dispatch routes on the host that ACCEPTS the work, not the one that sent it: the
+        // rail's stop travels with the request and the accepting host resolves it against its own
+        // providers and quota, which are the ones the chat will actually run on.
+        let selection = remoteStartSelection(request)
         guard let sessionID = await startChat(
-            in: project, message: request.message, model: request.model, effort: request.effort,
+            in: project, message: request.message,
+            model: selection.model, effort: selection.effort, routing: selection.routing,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
             auto: request.auto, attachments: attachments, reveal: false,
             covalenceOriginDeviceID: request.covalenceOriginDeviceID)
@@ -13986,6 +14055,18 @@ extension AppStore: SyncHostBridge {
     /// `mutateSessionForRemote`, split out for remote verbs that route through an existing
     /// `AppStore` action (which already mutates the controller its own way) rather than a bare
     /// controller setter.
+    /// `ensureController` + `pushSessionSummary` for remote verbs implemented outside this file.
+    /// The Intelligence rail needs the *decomposed* pair rather than `mutateSessionForRemote`'s
+    /// single closure: it reads the session to route against, may refuse the change outright (a
+    /// quota-blocked stop), and only then applies several setters.
+    func remoteController(for id: SessionID) async -> SessionController? {
+        await ensureController(for: id, prioritizing: true)
+    }
+
+    func pushRemoteSessionSummary(for controller: SessionController, id: SessionID) async {
+        await pushSessionSummary(for: controller, id: id)
+    }
+
     private func pushSessionSummary(for controller: SessionController, id: SessionID) async {
         let snapshot = await controller.snapshot
         persistedSessionRecords[id] = snapshot.session

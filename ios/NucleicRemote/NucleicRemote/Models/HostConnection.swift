@@ -28,6 +28,11 @@ final class HostConnection {
     private(set) var capabilities = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
     private(set) var grantedScope: DeviceScope = .approve
     private(set) var modelCatalog: WireModelCatalog = .empty
+    /// This host's Intelligence ladder + currently-resolved routes (SYNC §5.2), from
+    /// `Welcome.intelligence` and refreshed by `HostMsg.intelligenceCatalog` as its provider/quota
+    /// posture moves. `.empty` until a routing host welcomes us — the composers then keep their
+    /// manual model/effort pickers.
+    private(set) var intelligenceCatalog: WireIntelligenceCatalog = .empty
     private(set) var dashboard = DashboardSnapshot.empty
     private(set) var meshPeers: [PeerSummary] = []
     /// This host's per-provider install/auth state (remote agent sign-in) — pushed post-hello
@@ -626,6 +631,7 @@ final class HostConnection {
             capabilities = welcome.capabilities
             grantedScope = welcome.grantedScope
             modelCatalog = welcome.modelCatalog
+            intelligenceCatalog = welcome.intelligence
             // Adopt the host's account-level synced settings (relay-approvals opt-in, …). A host
             // that predates the field omits it, and we keep whatever we already had.
             if let settings = welcome.settings { callbacks.settingsChanged(settings) }
@@ -879,6 +885,11 @@ final class HostConnection {
         case .settings(let settings):
             // The account-level synced settings changed on the host — adopt the new truth.
             callbacks.settingsChanged(settings)
+        case .intelligenceCatalog(let catalog):
+            // The host re-resolved its routes (a provider came or went, a quota window moved) —
+            // the rail's preview follows, so it never names a model this Mac can't reach.
+            intelligenceCatalog = catalog
+            callbacks.didUpdate()
         case .agentLoginChallenge(let challenge):
             // Remote agent sign-in: the host built the consent URL for an attempt this phone
             // began — up to RemoteStore's flow (browser + redirect capture).
