@@ -427,19 +427,47 @@ import UniformTypeIdentifiers
                 == ["/one/Foo.app", "/three/Bar.app"])
     }
 
-    @Test func preferredHostXcodePicksStableOverBetaAndNeedsXcodebuild() {
+    @Test func preferredHostXcodePicksTheNewestAndNeedsXcodebuild() {
         // A full Xcode is identified by the `xcodebuild` the Command Line Tools don't ship — that
         // binary is the only supported Metal-toolchain installer, so a candidate without it is useless.
-        let has: (String) -> Bool = { path in
+        let both: (String) -> Bool = { path in
             path.hasPrefix("/Applications/Xcode.app") || path.hasPrefix("/Applications/Xcode-beta.app")
         }
-        #expect(MacVMEngine.preferredHostXcode(exists: has) == "/Applications/Xcode.app")
-        // Only the beta installed → the beta; stable is preferred only when it's really there.
+        let versions: (String) -> ((String) -> String?) = { betaVersion in
+            { $0 == "/Applications/Xcode-beta.app" ? betaVersion : "26.1" }
+        }
+        // A host on a macOS beta runs a NEWER Xcode-beta — that one, not the released Xcode that can't
+        // build against the new SDK.
         #expect(
-            MacVMEngine.preferredHostXcode(exists: { $0.hasPrefix("/Applications/Xcode-beta.app") })
+            MacVMEngine.preferredHostXcode(exists: both, version: versions("27.0"))
+                == "/Applications/Xcode-beta.app")
+        // …and the inverse: a leftover beta from a past cycle is OLDER than the shipped Xcode beside it.
+        #expect(
+            MacVMEngine.preferredHostXcode(exists: both, version: versions("26.0"))
+                == "/Applications/Xcode.app")
+        // Same version under both names, or versions we can't read at all → stable, the listed first.
+        #expect(
+            MacVMEngine.preferredHostXcode(exists: both, version: versions("26.1"))
+                == "/Applications/Xcode.app")
+        #expect(
+            MacVMEngine.preferredHostXcode(exists: both, version: { _ in nil })
+                == "/Applications/Xcode.app")
+        // Only the beta installed → the beta, whatever its version: it's the only full Xcode there.
+        #expect(
+            MacVMEngine.preferredHostXcode(
+                exists: { $0.hasPrefix("/Applications/Xcode-beta.app") }, version: versions("1.0"))
                 == "/Applications/Xcode-beta.app")
         // A bare bundle with no xcodebuild (a CLT-only host, or a stub) is not a full Xcode.
         #expect(MacVMEngine.preferredHostXcode(exists: { _ in false }) == nil)
+    }
+
+    @Test func compareVersionStringsOrdersXcodeMarketingVersions() {
+        #expect(MacVMEngine.compareVersionStrings("27.0", "26.4") == 1)
+        #expect(MacVMEngine.compareVersionStrings("26.4", "26.10") == -1)  // not a string compare
+        #expect(MacVMEngine.compareVersionStrings("26", "26.0") == 0)  // shorter pads with zeros
+        #expect(MacVMEngine.compareVersionStrings("26.1", "26.0.1") == 1)
+        #expect(MacVMEngine.compareVersionStrings("26.0b3", "26.0") == 0)  // junk in a component drops
+        #expect(MacVMEngine.compareVersionStrings("", "0") == 0)  // unreadable sorts oldest
     }
 
     @Test func addingHostXcodeAppendsUnlessTheOperatorStagedTheirOwn() {
@@ -2796,7 +2824,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 13)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 14)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale

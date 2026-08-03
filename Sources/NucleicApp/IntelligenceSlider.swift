@@ -303,7 +303,8 @@ struct IntelligenceSlider: View {
         }
         var hint = "Sets how much model capability this chat gets. "
             + "Higher levels give more thorough results and cost more. "
-            + "Command Option with an arrow key adjusts this from the message field."
+            + "Command Option with an arrow key adjusts this from the message field. "
+            + "Type slash override colon model dash level to lock a concrete selection."
         if orchestraAvailable {
             hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
         }
@@ -319,7 +320,8 @@ struct IntelligenceSlider: View {
         }
         var text = "Intelligence: \(displayedName) — higher levels route to more capable models "
             + "and cost more. Drag the rail, use the arrow keys, or press ⌘⌥↑/⌘⌥↓ "
-            + "(⌘⌥→/⌘⌥←) while typing."
+            + "(⌘⌥→/⌘⌥←) while typing. Type /override:<model>-<level> to lock a "
+            + "concrete model and effort."
         if orchestraAvailable {
             text += " The node past Max is Orchestra: parallel subagents."
         }
@@ -486,7 +488,7 @@ struct IntelligenceSlider: View {
                             x: inset + (maxX - inset) * stop.fraction,
                             y: trackY)
                         .animation(
-                            dragLane == nil && settled
+                            dragLane == nil && settled && isInteractive
                                 ? PanelMotion.indicator(reduceMotion) : nil,
                             value: standardFraction)
                 }
@@ -508,7 +510,7 @@ struct IntelligenceSlider: View {
                             deepGlowStrength * 0.35),
                         radius: 14 * standardFraction)
                     .animation(
-                        dragLane == nil && settled
+                        dragLane == nil && settled && isInteractive
                             ? PanelMotion.indicator(reduceMotion) : nil,
                         value: fillWidth)
                     .allowsHitTesting(false)
@@ -523,23 +525,31 @@ struct IntelligenceSlider: View {
                     .position(x: nubX, y: trackY)
                     .opacity(nubVisible ? 1 : 0)
                     .animation(
-                        dragLane == nil && settled
+                        dragLane == nil && settled && isInteractive
                             ? PanelMotion.indicator(reduceMotion) : nil,
                         value: nubX)
                     .animation(
-                        dragLane == nil && settled
+                        dragLane == nil && settled && isInteractive
                             ? PanelMotion.indicator(reduceMotion) : nil,
                         value: nubStretch)
-                    .animation(PanelMotion.hover(reduceMotion), value: nubVisible)
-                    .animation(PanelMotion.hover(reduceMotion), value: hoveringTrack)
-                    .animation(PanelMotion.hover(reduceMotion), value: keyboardFocused)
-                    .animation(PanelMotion.hover(reduceMotion), value: orchestraTier)
                     .animation(
-                        dragLane == nil && settled
+                        isInteractive ? PanelMotion.hover(reduceMotion) : nil,
+                        value: nubVisible)
+                    .animation(
+                        isInteractive ? PanelMotion.hover(reduceMotion) : nil,
+                        value: hoveringTrack)
+                    .animation(
+                        isInteractive ? PanelMotion.hover(reduceMotion) : nil,
+                        value: keyboardFocused)
+                    .animation(
+                        isInteractive ? PanelMotion.hover(reduceMotion) : nil,
+                        value: orchestraTier)
+                    .animation(
+                        dragLane == nil && settled && isInteractive
                             ? PanelMotion.indicator(reduceMotion) : nil,
                         value: level)
                     .animation(
-                        dragLane == nil && settled
+                        dragLane == nil && settled && isInteractive
                             ? PanelMotion.indicator(reduceMotion) : nil,
                         value: orchestraTier)
 
@@ -601,7 +611,7 @@ struct IntelligenceSlider: View {
                                 : .clear,
                             radius: selected ? 7 : 0)
                         .animation(
-                            PanelMotion.indicator(reduceMotion),
+                            isInteractive ? PanelMotion.indicator(reduceMotion) : nil,
                             value: selected)
                         .allowsHitTesting(false)
                     }
@@ -1032,7 +1042,10 @@ private struct IntelligenceEnergyFill: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !sweepAnimating)) { context in
+        // This is slow ambient motion, not direct manipulation. Twenty frames per second is
+        // visually continuous while cutting a permanently empty composer's main-thread timeline
+        // wakeups by a third; pointer/keyboard interaction remains untimed and immediate.
+        TimelineView(.animation(minimumInterval: 1 / 20, paused: !sweepAnimating)) { context in
             Canvas { graphics, size in
                 let gold = AppTheme.orchestra
                 // Base fill: accent shading into gold; the gold share scales with level so

@@ -105,6 +105,9 @@ struct ChatInputField: NSViewRepresentable {
     /// level be adjusted mid-sentence without leaving the field or reaching for the rail. `nil`
     /// for hosts with no rail (the quick-capture box), which leaves the chord untouched there.
     var onIntelligenceStep: ((Int) -> Void)?
+    /// A recognized `/override:<model>-<effort>` token. Its UTF-16 range is rendered as a muted,
+    /// monospaced chunk so the control syntax is visually distinct from the prompt it controls.
+    var modelOverride: ComposerModelOverride? = nil
     /// When true, the field grabs first-responder focus once it's on-screen — for sheets/panels
     /// (e.g. the quick-capture idea box) that should be ready to type into the moment they open.
     /// Off by default so an inline composer doesn't steal focus on appear.
@@ -178,7 +181,7 @@ struct ChatInputField: NSViewRepresentable {
             coordinator?.recomputeHeight()
             coordinator?.focusIfNeeded()
         }
-        apply(to: textView, coordinator: context.coordinator)
+        apply(to: textView, coordinator: context.coordinator, forceStyle: true)
         context.coordinator.recomputeHeight()
         // The window isn't attached yet in makeNSView; try once on the next runloop (and again
         // from onLayout above) so focus lands as soon as the field is on-screen.
@@ -202,7 +205,7 @@ struct ChatInputField: NSViewRepresentable {
             let isActiveEditor = textView.window?.firstResponder === textView
             textView.replaceString(text, preservingSelection: isActiveEditor)
         }
-        apply(to: textView, coordinator: context.coordinator)
+        apply(to: textView, coordinator: context.coordinator, forceStyle: textChanged)
         // The composer re-renders with every parent update — every streamed transcript
         // event — so the height pass (a full `ensureLayout`) runs only when this update
         // actually replaced the text. Typing recomputes via `textDidChange`, and window
@@ -214,7 +217,11 @@ struct ChatInputField: NSViewRepresentable {
     /// both make/update so the two paths can't drift. Each display-affecting property
     /// is written only on change — an unconditional set (notably `placeholderString`,
     /// whose didSet marks the view dirty) forced a redraw on every SwiftUI re-render.
-    private func apply(to textView: ComposerTextView, coordinator: Coordinator) {
+    private func apply(
+        to textView: ComposerTextView,
+        coordinator: Coordinator,
+        forceStyle: Bool
+    ) {
         if textView.placeholderString != placeholder { textView.placeholderString = placeholder }
         if textView.isEditable != isEnabled {
             textView.isEditable = isEnabled
@@ -242,6 +249,14 @@ struct ChatInputField: NSViewRepresentable {
         textView.onIntelligenceStep = onIntelligenceStep == nil ? nil : { [weak coordinator] delta in
             coordinator?.parent.onIntelligenceStep?(delta)
         }
+        let overrideRange = modelOverride?.range
+        if forceStyle || !coordinator.hasAppliedModelOverrideStyle
+            || coordinator.appliedModelOverrideRange != overrideRange
+        {
+            textView.applyModelOverrideStyle(range: overrideRange)
+            coordinator.appliedModelOverrideRange = overrideRange
+            coordinator.hasAppliedModelOverrideStyle = true
+        }
     }
 
     @MainActor
@@ -252,13 +267,31 @@ struct ChatInputField: NSViewRepresentable {
         /// Set when `autoFocus` is on; cleared once focus actually lands (the field needs a
         /// window first, which it lacks in `makeNSView`), so it fires exactly once.
         var pendingAutoFocus = false
+        /// Full attributed-storage styling is needed only when the directive range changes (or an
+        /// external replacement resets the storage). Parent transcript updates must not restyle
+        /// the entire draft at streaming cadence.
+        var hasAppliedModelOverrideStyle = false
+        var appliedModelOverrideRange: NSRange?
+        /// Coalesces TextKit fitting to the next run-loop turn. Native text insertion completes
+        /// immediately; a burst of key events pays at most one `ensureLayout` pass per turn.
+        private var heightRecomputeScheduled = false
 
         init(_ parent: ChatInputField) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             parent.text = textView.string
-            recomputeHeight()
+            scheduleHeightRecompute()
+        }
+
+        private func scheduleHeightRecompute() {
+            guard !heightRecomputeScheduled else { return }
+            heightRecomputeScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.heightRecomputeScheduled = false
+                self.recomputeHeight()
+            }
         }
 
         /// Make the text view first responder once it has a window — the auto-focus path for a
@@ -388,6 +421,38 @@ final class ComposerTextView: NSTextView {
     /// Intelligence-rail step for ⌘⌥-arrow (see `ChatInputField.onIntelligenceStep`). When set,
     /// it claims ⌘⌥↑/⌘⌥↓/⌘⌥←/⌘⌥→, a chord the field has no motion of its own bound to.
     var onIntelligenceStep: ((Int) -> Void)?
+
+    /// Repaint only the composer-control token while keeping the backing string plain text. The
+    /// token therefore remains freely editable and undoable, but reads as its own muted chunk.
+    func applyModelOverrideStyle(range: NSRange?) {
+        guard let storage = textStorage else { return }
+        let fullRange = NSRange(location: 0, length: storage.length)
+        storage.beginEditing()
+        if fullRange.length > 0 {
+            storage.addAttributes([
+                .foregroundColor: AppTheme.primaryTextNSColor,
+                .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                .backgroundColor: NSColor.clear,
+            ], range: fullRange)
+        }
+        if let range,
+           range.location != NSNotFound,
+           range.location >= 0,
+           NSMaxRange(range) <= storage.length
+        {
+            storage.addAttributes([
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: NSFont.monospacedSystemFont(
+                    ofSize: NSFont.systemFontSize - 0.5, weight: .medium),
+                .backgroundColor: NSColor.tertiaryLabelColor.withAlphaComponent(0.12),
+            ], range: range)
+        }
+        storage.endEditing()
+        typingAttributes = [
+            .foregroundColor: AppTheme.primaryTextNSColor,
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+        ]
+    }
 
     /// Escape reaches the text view as `cancelOperation` (via the standard key binding). With
     /// no host handler installed, defer to the superclass so inline composers keep the default

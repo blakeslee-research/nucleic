@@ -68,18 +68,12 @@ struct EditableCodeBlock: View {
                 // read-only padding, so committing an edit doesn't shift the code.
                 .padding(4)
         } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(current)
-                    // Same point size as body/inline code, just monospaced — so code
-                    // doesn't shrink relative to the prose.
-                    .font(.system(size: bodySize, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    // This block scrolls sideways only; vertical wheel events belong to
-                    // the transcript behind it.
-                    .background(CrossAxisScrollPassthrough())
-            }
+            ReadOnlyCodeBlock(text: current, fontSize: bodySize)
+                // A transcript table row starts at an estimated height. The code surface
+                // knows its exact unwrapped height and must not accept a smaller proposal:
+                // doing so turns complete code into a two-line ellipsis until some unrelated
+                // interaction happens to remeasure the row.
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -137,6 +131,151 @@ struct EditableCodeBlock: View {
     }
 }
 
+/// Selectable, read-only code with one job: preserve every line verbatim while allowing a
+/// genuinely long line to scroll sideways.
+///
+/// SwiftUI's horizontal `ScrollView` + `Text` is deliberately not used here. In a transcript
+/// table cell the text accepts the cell's estimated height and truncates, and the nested scroll
+/// view claims vertical wheel gestures while the pointer is over it. An AppKit leaf gives us an
+/// exact unwrapped height and lets the two axes route explicitly.
+private struct ReadOnlyCodeBlock: NSViewRepresentable {
+    let text: String
+    let fontSize: CGFloat
+
+    func makeNSView(context: Context) -> CodeBlockHorizontalScrollView {
+        let scroll = CodeBlockHorizontalScrollView()
+        scroll.configure(text: text, fontSize: fontSize)
+        return scroll
+    }
+
+    func updateNSView(_ scroll: CodeBlockHorizontalScrollView, context: Context) {
+        scroll.configure(text: text, fontSize: fontSize)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView scroll: CodeBlockHorizontalScrollView,
+        context: Context
+    ) -> CGSize? {
+        let natural = scroll.layOutDocument(minimumWidth: proposal.width ?? 0)
+        return CGSize(width: proposal.width ?? natural.width, height: natural.height)
+    }
+}
+
+/// The native horizontal scroll surface behind `ReadOnlyCodeBlock`.
+///
+/// It owns no vertical range. Dominantly vertical gestures are sent straight to the enclosing
+/// transcript scroll view, while horizontal/shift-wheel gestures continue to pan long code.
+final class CodeBlockHorizontalScrollView: NSScrollView {
+    private static let textInset = NSSize(width: 8, height: 8)
+    private static let effectivelyUnbounded: CGFloat = 1_000_000
+
+    private let codeTextView: NSTextView
+    private var configuredText = ""
+    private var configuredFontSize: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        let textView = NSTextView(frame: .zero)
+        codeTextView = textView
+        super.init(frame: frameRect)
+
+        drawsBackground = false
+        borderType = .noBorder
+        hasHorizontalScroller = false
+        hasVerticalScroller = false
+        horizontalScrollElasticity = .automatic
+        verticalScrollElasticity = .none
+        autohidesScrollers = true
+        scrollerStyle = .overlay
+
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.drawsBackground = false
+        textView.textColor = NSColor(AppTheme.primaryText)
+        textView.textContainerInset = Self.textInset
+        textView.isHorizontallyResizable = true
+        textView.isVerticallyResizable = true
+        textView.minSize = .zero
+        textView.maxSize = NSSize(
+            width: Self.effectivelyUnbounded, height: Self.effectivelyUnbounded)
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.heightTracksTextView = false
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.containerSize = NSSize(
+            width: Self.effectivelyUnbounded, height: Self.effectivelyUnbounded)
+        documentView = textView
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(text: String, fontSize: CGFloat) {
+        var changed = false
+        if configuredText != text {
+            configuredText = text
+            codeTextView.string = text
+            changed = true
+        }
+        if configuredFontSize != fontSize {
+            configuredFontSize = fontSize
+            codeTextView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            changed = true
+        }
+        guard changed else { return }
+        _ = layOutDocument(minimumWidth: contentSize.width)
+        needsLayout = true
+        invalidateIntrinsicContentSize()
+    }
+
+    /// Returns the unwrapped document size and makes the document at least as wide as its
+    /// viewport. That minimum is what keeps short snippets leading-aligned instead of floating
+    /// in the center of a full-width code block.
+    @discardableResult
+    func layOutDocument(minimumWidth: CGFloat) -> CGSize {
+        guard let layoutManager = codeTextView.layoutManager,
+              let container = codeTextView.textContainer else {
+            return CGSize(width: minimumWidth, height: 1)
+        }
+        container.containerSize = NSSize(
+            width: Self.effectivelyUnbounded, height: Self.effectivelyUnbounded)
+        layoutManager.ensureLayout(for: container)
+        let used = layoutManager.usedRect(for: container)
+        let lineHeight = layoutManager.defaultLineHeight(
+            for: codeTextView.font
+                ?? .monospacedSystemFont(ofSize: max(configuredFontSize, 1), weight: .regular))
+        let natural = CGSize(
+            width: ceil(max(used.width, 1) + Self.textInset.width * 2),
+            height: ceil(max(used.height, lineHeight) + Self.textInset.height * 2))
+        codeTextView.frame.size = CGSize(
+            width: max(natural.width, minimumWidth), height: natural.height)
+        return natural
+    }
+
+    override func layout() {
+        super.layout()
+        _ = layOutDocument(minimumWidth: contentSize.width)
+    }
+
+    nonisolated static func routesWheelToTranscript(deltaX: CGFloat, deltaY: CGFloat) -> Bool {
+        deltaY != 0 && abs(deltaY) >= abs(deltaX)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard Self.routesWheelToTranscript(
+            deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY)
+        else {
+            super.scrollWheel(with: event)
+            return
+        }
+        if let transcript = enclosingScrollView {
+            transcript.scrollWheel(with: event)
+        } else {
+            nextResponder?.scrollWheel(with: event)
+        }
+    }
+}
+
 /// The text view behind an editing `EditableCodeBlock`.
 ///
 /// An `NSTextView` rather than SwiftUI's `TextEditor`, for the two things the transcript
@@ -144,7 +283,7 @@ struct EditableCodeBlock: View {
 ///
 /// * **Scrolling.** `TextEditor` is an `NSScrollView` that claims the wheel whether or not
 ///   its text overflows, so hovering a code block stranded the transcript behind it. Here
-///   the wheel is handed back up unless the code genuinely runs past the bottom.
+///   the editor grows to its full height and always hands the wheel back to the transcript.
 /// * **Height.** `TextEditor`'s height can only be guessed at from outside, and a guess
 ///   drifts a fraction of a point per line — enough that a tall block was fractionally
 ///   taller than its frame (hence scrollable while looking like it fit) and enough to land
@@ -214,7 +353,6 @@ private struct CodeBlockEditor: NSViewRepresentable {
         scroll.horizontalScrollElasticity = .none
 
         context.coordinator.textView = textView
-        context.coordinator.scrollView = scroll
         scroll.onLayout = { [weak coordinator = context.coordinator] in
             coordinator?.recomputeHeight()
         }
@@ -241,7 +379,6 @@ private struct CodeBlockEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: CodeBlockEditor
         weak var textView: NSTextView?
-        weak var scrollView: CodeBlockScrollView?
 
         init(_ parent: CodeBlockEditor) { self.parent = parent }
 
@@ -251,8 +388,7 @@ private struct CodeBlockEditor: NSViewRepresentable {
             recomputeHeight()
         }
 
-        /// Report the height the text actually occupies, and tell the scroll view whether
-        /// there is anything to scroll.
+        /// Report the height the text actually occupies.
         func recomputeHeight() {
             guard let textView,
                   let layoutManager = textView.layoutManager,
@@ -293,38 +429,5 @@ final class CodeBlockScrollView: NSScrollView {
         } else {
             nextResponder?.scrollWheel(with: event)
         }
-    }
-}
-
-/// Stops a horizontally-scrolling block from swallowing vertical scrolls.
-///
-/// A SwiftUI `ScrollView(.horizontal)` is an `NSScrollView` that, left alone, keeps elastic
-/// bounce on *both* axes — so it accepts a vertical wheel event, rubber-bands a few points,
-/// and the transcript underneath never moves. Turning off vertical elasticity leaves it with
-/// nothing to do on that axis, and AppKit passes the event up to the enclosing scroll view.
-/// Sideways scrolling through a long line is untouched.
-///
-/// Reaches its scroll view the way `SidebarScrollElasticityConfigurator` does: an invisible
-/// host inside the content walks up to the nearest enclosing `NSScrollView`.
-private struct CrossAxisScrollPassthrough: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        // Not in the view tree yet during makeNSView; the MainActor hop lets it resolve first.
-        Task { @MainActor in configure(from: view) }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        // Reassert in case SwiftUI rebuilt the scroll view under us.
-        Task { @MainActor in configure(from: nsView) }
-    }
-
-    @MainActor
-    private func configure(from view: NSView) {
-        guard let scrollView = view.enclosingScrollView else { return }
-        if scrollView.verticalScrollElasticity != .none {
-            scrollView.verticalScrollElasticity = .none
-        }
-        if scrollView.hasVerticalScroller { scrollView.hasVerticalScroller = false }
     }
 }

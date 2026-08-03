@@ -59,6 +59,21 @@ lines. Once `status` reports `"complete": true`, promote the staged result expli
   --confirm overwrite-all-labels-with-sol-high
 ```
 
+If promotion reports a near-duplicate label conflict in the combined real-session
+population, inspect both prompts and exclude the reviewed bad/ambiguous copy explicitly.
+The 1-based line is relative to the reported `combined-real.labeled.jsonl`; repeat the
+option for multiple decisions:
+
+```bash
+"$PY" ml/purpose-classifier/rebuild_sol_high.py promote \
+  --confirm overwrite-all-labels-with-sol-high \
+  --exclude-real-line <line>
+```
+
+Each exclusion is bound to the prompt hash, prior purpose, and review reason in the
+combined dataset manifest and promotion result. This option does not change a teacher
+label or relax duplicate detection.
+
 Promotion first validates and curates the complete staged population. It then replaces
 the two canonical source files, regenerates all round-two mirrors, relabels shipped
 fixtures (teacher-rejected fixtures become the runtime `general` fallback), rebuilds the
@@ -76,6 +91,10 @@ Print the two clean, from-pretrained-base training commands after promotion:
 ```bash
 "$PY" ml/purpose-classifier/rebuild_sol_high.py train-commands
 ```
+
+By default the generated commands use the Python interpreter that invoked
+`rebuild_sol_high.py`, so running this from an activated virtual environment emits that
+environment's concrete Python path. Pass `--python <path>` only to override it.
 
 The purpose-lite command starts from the pinned MiniLM revision. The purpose-deep command
 starts from the pinned ModernBERT base variant; neither command supplies a prior classifier

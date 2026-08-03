@@ -49,6 +49,48 @@ struct TranscriptRenderSegment: Identifiable, Equatable, Sendable {
     var length: Int { range.count }
 }
 
+/// O(1)-at-the-main-thread invalidation tokens for native transcript rows.
+///
+/// `TranscriptCardPresentationBuilder` already derives a bounded revision for every projected item
+/// off-main (including streamed prose text). Folding those per item into a per-segment token lets
+/// `TranscriptTableView` update only the hosting cell whose two-row batch actually changed. The
+/// former global transcript-version token reassigned every visible `NSHostingView.rootView` at
+/// streaming cadence, so settled Markdown/tool rows kept diffing while the user scrolled.
+struct TranscriptRenderSegmentContentRevision {
+    static func make(
+        segments: [TranscriptRenderSegment],
+        items: [TranscriptItem],
+        cardPresentations: TranscriptCardPresentations,
+        lockLines: [String: [NoteLock]]
+    ) -> [Int: UInt64] {
+        // Lock lines are an environment lookup rather than part of TranscriptItem. They change
+        // rarely, so one shared signature is simpler and safer than rediscovering which nested
+        // card consumes each line; a lock transition may refresh all visible batches once.
+        var lockHasher = Hasher()
+        for key in lockLines.keys.sorted() {
+            lockHasher.combine(key)
+            for lock in lockLines[key] ?? [] {
+                lockHasher.combine(lock.state.rawValue)
+                lockHasher.combine(lock.paths)
+            }
+        }
+        let lockRevision = lockHasher.finalize()
+
+        var result: [Int: UInt64] = [:]
+        result.reserveCapacity(segments.count)
+        for segment in segments {
+            var hasher = Hasher()
+            hasher.combine(lockRevision)
+            for item in items[segment.range] {
+                hasher.combine(item.id)
+                hasher.combine(cardPresentations.revision(for: item))
+            }
+            result[segment.id] = UInt64(bitPattern: Int64(hasher.finalize()))
+        }
+        return result
+    }
+}
+
 /// Cheap content-derived cold height for a native-list segment. This is computed beside transcript
 /// projection, away from the main actor, and prevents the old fixed 48pt-per-item reservation from
 /// understating a multi-page assistant response by an order of magnitude. Persisted measurements

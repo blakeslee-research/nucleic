@@ -1071,8 +1071,14 @@ private struct UserMessageBubble: View {
     /// `nil` (or a since-cleaned file) degrades to a name/type card rather than a broken image.
     let worktreeRoot: String?
     let onRevert: (() -> Void)?
+    /// What this message typesets collapsed vs. expanded, resolved once at construction
+    /// rather than rescanned by every render (see `UserMessageDisplay`).
+    private let display: UserMessageDisplay
     @State private var hovering = false
     @State private var expanded = false
+    /// Lines a capped expansion leaves out. Counting them walks the whole omitted
+    /// remainder, so it happens once — on the tap that reveals the note — never per render.
+    @State private var hiddenLines = 0
 
     init(
         text rawText: String, routing: PromptRoutingDecision?,
@@ -1080,47 +1086,25 @@ private struct UserMessageBubble: View {
     ) {
         let split = AttachmentMaterializer.split(augmentedMessage: rawText)
         self.text = split.text
+        self.display = UserMessageDisplay.resolve(split.text)
         self.routing = routing
         self.attachmentPaths = split.attachmentPaths
         self.worktreeRoot = worktreeRoot
         self.onRevert = onRevert
     }
 
-    /// Collapsed bubbles show at most this many lines before a "Show more". A message
-    /// only counts as "long" (and gets the toggle) once it would overflow this.
-    private static let collapsedLineLimit = 12
-    /// A cheap pre-check so most messages never pay for the measurement probe: only text
-    /// past this many characters or newlines can *plausibly* exceed `collapsedLineLimit`
-    /// lines. This is necessary but not sufficient — a 700-char message can still wrap to
-    /// fewer than 12 lines, so the probe below confirms before showing the toggle.
-    private var isLong: Bool {
-        text.count > 700 || text.filter(\.isNewline).count >= Self.collapsedLineLimit
-    }
-    /// Past this size the message can never fit in `collapsedLineLimit` lines (the bubble
-    /// wraps well under 300 characters per line), so no measurement is needed — and running
-    /// one is what pinned the main thread: the hidden probe typesets the ENTIRE message
-    /// unbounded through CoreText, and a pasted-log-sized message froze the UI for seconds
-    /// per layout pass (hang-reports 2026-07-21, 100% of samples in `truncationProbe`).
-    /// Such messages skip the probe, get the toggle unconditionally, and while collapsed
-    /// render only a prefix — the visible text is clipped to 12 lines anyway, so typesetting
-    /// megabytes behind the clip buys nothing.
-    private static let certainlyLongCharacterCount = 4_000
-    private var certainlyLong: Bool {
-        text.utf8.count > Self.certainlyLongCharacterCount
-            || text.filter(\.isNewline).count >= 100
-    }
-    /// What the bubble actually typesets: the full message, except while a certainly-long
-    /// message is collapsed — then just a comfortably-over-the-clip prefix of it.
+    /// What the bubble actually hands to CoreText in its current state.
     private var displayText: String {
-        guard certainlyLong, !expanded else { return text }
-        return String(text.prefix(Self.certainlyLongCharacterCount))
+        expanded ? display.expandedText : display.collapsedText
     }
     /// Measured heights of the message clipped to `collapsedLineLimit` vs. unbounded. The
     /// limit only hides something — and the toggle is only meaningful — when the unbounded
     /// text is actually taller. Without this the button could appear yet toggle nothing.
     @State private var collapsedHeight: CGFloat = 0
     @State private var fullHeight: CGFloat = 0
-    private var isTruncated: Bool { certainlyLong || fullHeight > collapsedHeight + 0.5 }
+    private var isTruncated: Bool {
+        display.certainlyLong || fullHeight > collapsedHeight + 0.5
+    }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -1143,18 +1127,29 @@ private struct UserMessageBubble: View {
                         .lineSpacing(4)
                         .foregroundStyle(AppTheme.primaryText)
                         .textSelection(.enabled)
-                        .lineLimit(isLong && !expanded ? Self.collapsedLineLimit : nil)
+                        .lineLimit(
+                            display.isLong && !expanded
+                                ? UserMessageDisplay.collapsedLineLimit : nil)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(palette.accent.opacity(0.22), in: .rect(cornerRadius: 10))
-                        .background { if isLong && !certainlyLong { truncationProbe } }
+                        .background {
+                            if display.isLong && !display.certainlyLong { truncationProbe }
+                        }
                         .frame(alignment: .trailing)
                 }
+            }
+            if expanded, hiddenLines > 0 {
+                omittedNote
             }
             if showPurposeDiagnostics, let routing {
                 promptRoutingNote(routing)
             }
             if isTruncated {
                 Button {
+                    // Counted here rather than in `resolve` so the walk over the omitted
+                    // remainder — the one unbounded pass over a multi-megabyte paste —
+                    // happens once per bubble, on demand, instead of on every render.
+                    if !expanded, hiddenLines == 0 { hiddenLines = display.omittedLineCount() }
                     // Un-animated: a height-changing disclosure inside the transcript
                     // (see ToolCallRow's tap handler for the full rationale).
                     expanded.toggle()
@@ -1181,6 +1176,22 @@ private struct UserMessageBubble: View {
         }
         .onHover { hovering = $0 }
         .animation(.easeInOut(duration: 0.12), value: hovering)
+    }
+
+    /// The tail of a capped expansion, so a bubble never silently swallows part of what was
+    /// sent. Expanding a pasted-log-sized message stops at `expandedCharacterCount` — this
+    /// says how much is still below — and the copy button keeps the whole message reachable
+    /// without going through the destructive revert arrow.
+    private var omittedNote: some View {
+        HStack(spacing: 6) {
+            Text(hiddenLines == 1
+                ? "and 1 more line…"
+                : "and \(hiddenLines.formatted()) more lines…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            CopyButton(text: text, help: "Copy the full message", size: 9)
+        }
+        .padding(.trailing, 2)
     }
 
     /// A deliberately quiet audit line under the user's bubble. It stays expanded because the
@@ -1217,7 +1228,7 @@ private struct UserMessageBubble: View {
     /// Their measured heights tell us whether collapsing actually hides any lines.
     private var truncationProbe: some View {
         ZStack {
-            probeText(limit: Self.collapsedLineLimit)
+            probeText(limit: UserMessageDisplay.collapsedLineLimit)
                 .background(GeometryReader { g in
                     Color.clear.preference(key: CollapsedHeightKey.self, value: g.size.height)
                 })
@@ -1248,6 +1259,103 @@ private struct UserMessageBubble: View {
             .padding(.horizontal, 10).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// What a sent-message bubble typesets in each state, resolved once per message rather than
+/// rescanned on every render.
+///
+/// Both bounds exist for one reason: a pasted-log-sized message must never reach CoreText
+/// whole. Collapsed, the bubble clips to `collapsedLineLimit` lines anyway, so it typesets only
+/// a prefix comfortably past the clip. Expanded, it typesets a much larger — but still bounded —
+/// prefix and reports how many lines it left out. Handing the whole message to the typesetter is
+/// what pinned the main thread: a hidden probe laid out the entire text unbounded and a
+/// pasted-log-sized message froze the UI for seconds per layout pass (hang-reports 2026-07-21,
+/// 100% of samples in `truncationProbe`). Nobody reads four megabytes inside a chat bubble, and
+/// the bubble's copy button keeps the full text one click away.
+///
+/// The thresholds are compared against the message's UTF-8 size, which is `O(1)` on a native
+/// `String` and never smaller than its character count — so a multi-byte message can only be
+/// judged long *sooner*, never later, and the measurement probe still has the final say over
+/// whether the toggle appears at all.
+struct UserMessageDisplay {
+    /// Collapsed bubbles show at most this many lines before a "Show more". A message only
+    /// counts as "long" (and gets the toggle) once it would overflow this.
+    static let collapsedLineLimit = 12
+    /// A cheap pre-check so most messages never pay for the measurement probe: only text past
+    /// this size or newline count can *plausibly* exceed `collapsedLineLimit` lines. Necessary
+    /// but not sufficient — a 700-character message can still wrap to fewer than 12 lines.
+    static let probeCharacterCount = 700
+    /// Past this size the message can never fit in `collapsedLineLimit` lines (the bubble wraps
+    /// well under 300 characters per line), so it skips the probe, gets the toggle
+    /// unconditionally, and while collapsed renders only this much — the visible text is clipped
+    /// to 12 lines regardless, so typesetting the rest behind the clip buys nothing.
+    static let certainlyLongCharacterCount = 4_000
+    /// Ceiling on what an *expanded* bubble typesets. Roughly a few hundred wrapped lines: far
+    /// past what the collapsed clip hides, far short of what stalls a layout pass.
+    static let expandedCharacterCount = 20_000
+
+    /// Long enough to *plausibly* overflow the collapsed clip; the bubble's probe confirms.
+    let isLong: Bool
+    /// Long enough that it certainly overflows, so the probe is skipped entirely.
+    let certainlyLong: Bool
+    /// What the collapsed bubble renders — a prefix, for a certainly-long message.
+    let collapsedText: String
+    /// What the expanded bubble renders: the whole message, unless it exceeds
+    /// `expandedCharacterCount`, in which case a line-aligned prefix of it.
+    let expandedText: String
+    /// Everything `expandedText` leaves out. Empty when the expansion is complete.
+    let omitted: Substring
+
+    static func resolve(_ text: String) -> UserMessageDisplay {
+        let size = text.utf8.count
+        // Each `||` short-circuits away the scan below it for exactly the messages too big to
+        // want scanning: past 4,000 bytes the newline count cannot change the answer, so the
+        // only walks are over messages already known to be small.
+        let certainlyLong = size > certainlyLongCharacterCount
+            || newlineCount(in: text, upTo: 100) >= 100
+        let isLong = certainlyLong || size > probeCharacterCount
+            || newlineCount(in: text, upTo: collapsedLineLimit) >= collapsedLineLimit
+        let collapsedText = certainlyLong
+            ? String(text.prefix(certainlyLongCharacterCount))
+            : text
+
+        guard size > expandedCharacterCount else {
+            return UserMessageDisplay(
+                isLong: isLong, certainlyLong: certainlyLong,
+                collapsedText: collapsedText, expandedText: text,
+                omitted: text[text.endIndex...])
+        }
+        // Cut on a line boundary so the reveal doesn't stop mid-sentence. A first line longer
+        // than the entire budget has no boundary to cut on and falls back to the flat prefix.
+        let head = text.prefix(expandedCharacterCount)
+        let cut = head.lastIndex(where: \.isNewline).map(text.index(after:)) ?? head.endIndex
+        return UserMessageDisplay(
+            isLong: isLong, certainlyLong: certainlyLong,
+            collapsedText: collapsedText, expandedText: String(text[..<cut]),
+            omitted: text[cut...])
+    }
+
+    /// Lines `expandedText` leaves out, counting a trailing unterminated line as one. This is
+    /// the single unbounded walk over the message, so it is called on the tap that reveals the
+    /// note rather than from `resolve` — never on a render path.
+    func omittedLineCount() -> Int {
+        guard !omitted.isEmpty else { return 0 }
+        let terminated = Self.newlineCount(in: omitted, upTo: .max)
+        return omitted.utf8.last == UInt8(ascii: "\n") ? terminated : terminated + 1
+    }
+
+    /// Newlines in `text`, giving up once `limit` have been seen — callers only ever ask
+    /// "are there at least N?". Counted over UTF-8 rather than `Character`s on purpose:
+    /// grapheme-breaking a multi-megabyte paste is precisely the per-render cost being avoided.
+    /// `\r\n` counts once and a lone `\r` not at all, which no real message notices.
+    static func newlineCount(in text: some StringProtocol, upTo limit: Int) -> Int {
+        var count = 0
+        for byte in text.utf8 where byte == UInt8(ascii: "\n") {
+            count += 1
+            if count >= limit { break }
+        }
+        return count
     }
 }
 

@@ -34,4 +34,24 @@ struct ChatInputFieldTests {
 
         #expect(textView.selectedRange() == NSRange(location: 11, length: 0))
     }
+
+    @Test func recognizedOverrideIsStyledAsDistinctChunkAndCanBeCleared() {
+        let textView = ComposerTextView()
+        textView.string = "/override:gpt-5.6-sol-high fix this"
+        let range = NSRange(location: 0, length: 26)
+
+        textView.applyModelOverrideStyle(range: range)
+
+        let styledFont = textView.textStorage?.attribute(
+            .font, at: 0, effectiveRange: nil) as? NSFont
+        let background = textView.textStorage?.attribute(
+            .backgroundColor, at: 0, effectiveRange: nil) as? NSColor
+        #expect(styledFont?.isFixedPitch == true)
+        #expect(background != nil && background != .clear)
+
+        textView.applyModelOverrideStyle(range: nil)
+        let clearedBackground = textView.textStorage?.attribute(
+            .backgroundColor, at: 0, effectiveRange: nil) as? NSColor
+        #expect(clearedBackground == .clear)
+    }
 }

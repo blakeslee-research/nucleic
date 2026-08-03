@@ -788,6 +788,8 @@ extension MacVMEngine {
         // than an operator choice to carry forward. A missing host Xcode is fatal: publishing a base
         // without the Apple SDKs merely defers the failure to every session clone and defeats the
         // macOS build surface. Fail while building the base, where the remedy is actionable.
+        // With both Xcode.app and Xcode-beta.app on the host, the NEWEST wins (by version, not by
+        // name — a leftover beta from a past cycle is older than the shipped Xcode beside it).
         let hostXcode = Self.preferredHostXcode()
         let operatorXcode = userApps.first { path in
             let leaf = URL(fileURLWithPath: path).lastPathComponent
@@ -1079,7 +1081,13 @@ extension MacVMEngine {
         await surface.send(name: name, .key(chord: "cmd+space"))
         await pause(1.5)  // Spotlight can be slow to accept input on a freshly-booted desktop
         await surface.send(name: name, .text("Terminal"))
-        await pause(1.2)
+        // Give Spotlight time to POPULATE its results before committing. Under full CPU pressure
+        // (e.g. the host thrashing during a parallel build) indexing/result delivery lags the typed
+        // query by seconds, and a prompt Return fires on an empty/stale result list — launching
+        // nothing (or the wrong hit) instead of Terminal. A flat generous delay is enough here: this
+        // one-time launch path is not latency-sensitive, and the retry loop covers the truly
+        // pathological case.
+        await pause(4.0)
         await surface.send(name: name, .key(chord: "return"))
         await pause(4.0)  // Terminal cold-launch
         // Terminal has just taken keyboard focus, and the FIRST synthesized keystroke after a focus

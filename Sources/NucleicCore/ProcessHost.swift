@@ -287,6 +287,13 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 
     init(spec: ProcessSpec) throws {
         let process = Process()
+        #if canImport(Darwin)
+        // Agent, build, probe, and helper work is throughput-oriented. Giving the child an
+        // explicit Utility QoS lets AppKit's user-interactive main thread win CPU/I/O/timer
+        // scheduling under contention instead of competing with an unspecified/default child.
+        // Descendant operations inherit the task's default QoS as well.
+        process.qualityOfService = .utility
+        #endif
         // Resolve against the SAME widened PATH the child will receive (below) — otherwise a `git`
         // that only the augmented PATH can see would be declared missing here.
         let searchPath = LoginShellPATH.augment(

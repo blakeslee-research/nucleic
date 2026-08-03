@@ -11,18 +11,31 @@ import SwiftUI
 /// actually realized on screen.
 struct TranscriptTableRow {
     let id: String
+    /// Changes only when this row's rendered content/environment changes. The table itself still
+    /// receives a global revision so it can apply structural diffs, but settled hosting cells use
+    /// this token to avoid needless root-view replacement.
+    let contentRevision: AnyHashable
     let reservedHeight: CGFloat
+    /// Declares `reservedHeight` as this row's exact height rather than an estimate awaiting
+    /// measurement. The coordinator applies changes to it synchronously in `apply` — the tail
+    /// spacer rides the composer's measured height, and waiting a hosted-view measurement round
+    /// trip to grow it let the composer cover the last messages before the bottom re-pin ran.
+    let isFixedHeight: Bool
     let onMeasured: (CGFloat) -> Void
     let content: () -> AnyView
 
     init(
         id: String,
+        contentRevision: AnyHashable = AnyHashable(0),
         reservedHeight: CGFloat,
+        isFixedHeight: Bool = false,
         onMeasured: @escaping (CGFloat) -> Void = { _ in },
         content: @escaping () -> AnyView
     ) {
         self.id = id
+        self.contentRevision = contentRevision
         self.reservedHeight = reservedHeight
+        self.isFixedHeight = isFixedHeight
         self.onMeasured = onMeasured
         self.content = content
     }
@@ -77,6 +90,7 @@ struct TranscriptTableView: NSViewRepresentable {
         // reading an `@Observable` environment object (`@Environment(AppStore.self)` in
         // `TranscriptRow`) traps at first realization.
         coordinator.environment = context.environment
+        coordinator.reduceMotion = context.environment.accessibilityReduceMotion
         coordinator.apply(rows: rows, contentRevision: contentRevision)
         coordinator.handleJumpRequest(scrollToBottomRequest)
     }
@@ -133,6 +147,9 @@ struct TranscriptTableView: NSViewRepresentable {
         /// The surrounding hierarchy's resolved environment, installed into every hosted
         /// row (see `updateNSView`).
         var environment = EnvironmentValues()
+        /// Mirrors the accessibility setting so the tail glide (see `glideToBottom`) can
+        /// shorten to match `ComposerMotion.layout`'s reduced-motion timing.
+        var reduceMotion = false
 
         private var rowIDs: [String] = []
         private var rowsByID: [String: TranscriptTableRow] = [:]
@@ -272,6 +289,40 @@ struct TranscriptTableView: NSViewRepresentable {
                 if let anchor { restoreAnchor(anchor) }
             }
 
+            // Fixed-height rows serve their declared height directly: apply changes now, so the
+            // document height — and the bottom pin below — reflect them in this same pass. The
+            // tail spacer is the live case: it tracks the floating composer, whose growth must
+            // push the conversation up in the same frame instead of covering it while a hosted
+            // Color.clear gets around to re-measuring. Below-viewport rows need no origin
+            // compensation (the tail spacer always is); a fixed row above the viewport keeps the
+            // reading position still exactly like a measured correction would.
+            var fixedChanges = IndexSet()
+            var fixedCompensation: CGFloat = 0
+            let visibleTop = scrollView.documentVisibleRect.minY
+            for (index, id) in rowIDs.enumerated() {
+                guard let row = rowsByID[id], row.isFixedHeight else { continue }
+                // What the table was last told: the seeded store, or — on the row's first
+                // appearance, when the insert itself queries the delegate — the fresh height.
+                let current = height(forID: id)
+                heights[id] = row.reservedHeight
+                guard abs(current - row.reservedHeight) >= 0.5 else { continue }
+                fixedCompensation += TranscriptTableView.originCompensation(
+                    rowTop: tableView.rect(ofRow: index).minY,
+                    oldHeight: current, newHeight: row.reservedHeight,
+                    visibleTop: visibleTop)
+                fixedChanges.insert(index)
+            }
+            if !fixedChanges.isEmpty {
+                NSAnimationContext.runAndWait { context in
+                    context.duration = 0
+                    context.allowsImplicitAnimation = false
+                    tableView.noteHeightOfRows(withIndexesChanged: fixedChanges)
+                }
+                if !following, fixedCompensation != 0 {
+                    shiftOrigin(by: fixedCompensation)
+                }
+            }
+
             refreshVisibleCells()
 
             if !hasPerformedInitialPin, !rowIDs.isEmpty {
@@ -280,7 +331,18 @@ struct TranscriptTableView: NSViewRepresentable {
                 setFollowing(true)
                 scrollToBottom(animated: false)
             } else if following, !isUserScrolling {
-                scrollToBottom(animated: false)
+                // A tail-spacer change means the composer grew or shrank — an animated spring in
+                // the SwiftUI layer whose measured height lands here as one final value. Glide to
+                // the new bottom so the conversation is pushed up in step with the glass rather
+                // than jumping ahead of it. Everything else (streamed content) keeps the instant
+                // pin: those arrive many times a second and overlapping glides would fight.
+                // Headless (no window: unit tests, teardown races), animations cannot run a
+                // display cycle — pin instantly there too.
+                if !fixedChanges.isEmpty, scrollView.window != nil {
+                    glideToBottom()
+                } else {
+                    scrollToBottom(animated: false)
+                }
             }
         }
 
@@ -304,6 +366,9 @@ struct TranscriptTableView: NSViewRepresentable {
 
         private func noteMeasured(id: String, rawHeight: CGFloat) {
             guard rawHeight.isFinite, rawHeight > 0 else { return }
+            // Declared heights are authoritative and reconciled in `apply`; a hosted
+            // measurement must not fight them (its padding rounds a hair differently).
+            guard rowsByID[id]?.isFixedHeight != true else { return }
             let measured = (rawHeight * 2).rounded() / 2
             let current = height(forID: id)
             guard abs(current - measured) >= 0.5 else { return }
@@ -389,6 +454,24 @@ struct TranscriptTableView: NSViewRepresentable {
             }
         }
 
+        /// Animated counterpart to `scrollToBottom` for tail-spacer changes. The composer's
+        /// growth runs `ComposerMotion.layout` — a spring of ~0.36s response — but AppKit
+        /// animators cannot run SwiftUI springs, so approximate with an ease-out of similar
+        /// period; behind the composer's dissolve gradient the two read as one motion. The
+        /// reduced-motion timing mirrors `ComposerMotion.layout`'s shortened ease.
+        private func glideToBottom() {
+            let clipHeight = scrollView.contentView.bounds.height
+            let target = max(0, tableView.bounds.height - clipHeight)
+            NSAnimationContext.runAnimationGroup { [self] context in
+                context.duration = reduceMotion ? 0.14 : 0.3
+                context.timingFunction = CAMediaTimingFunction(
+                    name: reduceMotion ? .easeInEaseOut : .easeOut)
+                context.allowsImplicitAnimation = true
+                scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: target))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        }
+
         private func setOrigin(_ y: CGFloat) {
             let clipHeight = scrollView.contentView.bounds.height
             let clamped = min(max(0, y), max(0, tableView.bounds.height - clipHeight))
@@ -450,7 +533,10 @@ struct TranscriptTableView: NSViewRepresentable {
             let id = rowIDs[row]
             let cell = tableView.makeView(withIdentifier: Self.cellID, owner: nil)
                 as? HostingCell ?? HostingCell(identifier: Self.cellID)
-            cell.present(rootView(forID: id))
+            guard let model = rowsByID[id] else { return cell }
+            cell.present(rowID: id, contentRevision: model.contentRevision) {
+                rootView(forID: id)
+            }
             return cell
         }
 
@@ -465,6 +551,21 @@ struct TranscriptTableView: NSViewRepresentable {
                     // key the surrounding SwiftUI tree provides. Row-local `.environment`
                     // modifiers inside `content` still win — they apply further in.
                     .transformEnvironment(\.self) { $0 = environment }
+                    // Load-bearing: the hosting view is pinned to the cell, so SwiftUI proposes
+                    // the row exactly the height this coordinator last stored. `Text` honours a
+                    // too-short height proposal by truncating rather than overflowing (the same
+                    // property `UserMessageBubble.probeText` relies on), so without an ideal-size
+                    // measurement the content can never report itself *taller* than its own
+                    // reservation: it is squeezed back into the old height and measures unchanged.
+                    // Every in-place growth then dies silently — a "Show more" disclosure that
+                    // reveals nothing, an under-reserved cold estimate stuck at its estimate.
+                    // Taking the ideal vertical size makes the measurement a pure function of
+                    // (width, content), breaking that feedback loop; width stays flexible so rows
+                    // still wrap at the cell's width. The correction lands inside the very layout
+                    // pass that produced it (`noteHeightOfRows`, zero-duration), so the taller
+                    // content is never presented in the shorter cell — growth costs no
+                    // intermediate frame, and the cell therefore must not clip.
+                    .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                         [weak self] height in
                         self?.noteMeasured(id: id, rawHeight: height)
@@ -480,7 +581,11 @@ struct TranscriptTableView: NSViewRepresentable {
                       let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
                         as? HostingCell
                 else { continue }
-                cell.present(rootView(forID: rowIDs[row]))
+                let id = rowIDs[row]
+                guard let model = rowsByID[id] else { continue }
+                cell.present(rowID: id, contentRevision: model.contentRevision) {
+                    rootView(forID: id)
+                }
             }
         }
     }
@@ -500,13 +605,25 @@ struct TranscriptTableView: NSViewRepresentable {
     /// A reusable table cell hosting one SwiftUI transcript row.
     private final class HostingCell: NSTableCellView {
         private var hosting: NSHostingView<AnyView>?
+        private var presentedRowID: String?
+        private var presentedContentRevision: AnyHashable?
 
         convenience init(identifier: NSUserInterfaceItemIdentifier) {
             self.init(frame: .zero)
             self.identifier = identifier
         }
 
-        func present(_ rootView: AnyView) {
+        func present(
+            rowID: String,
+            contentRevision: AnyHashable,
+            makeRootView: () -> AnyView
+        ) {
+            guard presentedRowID != rowID || presentedContentRevision != contentRevision else {
+                return
+            }
+            let rootView = makeRootView()
+            presentedRowID = rowID
+            presentedContentRevision = contentRevision
             if let hosting {
                 hosting.rootView = rootView
                 return

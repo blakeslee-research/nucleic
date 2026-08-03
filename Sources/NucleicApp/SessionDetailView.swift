@@ -20,6 +20,9 @@ struct SessionDetailView: View {
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
     @State private var draft = ""
+    /// Avoid repeating the full-draft override regex across the composer's many derived
+    /// properties on every keystroke. Reference-backed and deliberately unobserved.
+    @State private var modelOverrideCache = ComposerModelOverrideCache()
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
     /// next message; materialized into the worktree on send (see `send()`).
     @State private var attachments: [ComposerAttachment] = []
@@ -154,6 +157,10 @@ struct SessionDetailView: View {
     /// mutation crosses an actor or the mesh; the persisted session remains authoritative.
     @State private var sliderManualModel: String?
     @State private var sliderManualEffort: String?
+    /// Rail state displaced temporarily by typed `/override:` syntax. Deleting the token restores
+    /// it; sending consumes the saved state because the concrete pair becomes the chat's choice.
+    @State private var preComposerOverrideIntelligenceLevel: IntelligenceLevel?
+    @State private var preComposerOverrideOrchestraSelected: Bool?
     /// The corresponding optimistic pair for a rail-driven route. Kept distinct so quota,
     /// stashing, and the “automatic routing” menu state do not mistake latency for a manual pin.
     @State private var sliderRoutedModel: String?
@@ -352,6 +359,32 @@ struct SessionDetailView: View {
             sliderOrchestraPreview = nil
             clearSessionManualSelection()
             clearSessionRoutedSelection()
+            preComposerOverrideIntelligenceLevel = nil
+            preComposerOverrideOrchestraSelected = nil
+        }
+        .onChange(of: composerModelOverride?.selection) { old, selection in
+            sliderIntelligenceLevelPreview = nil
+            sliderOrchestraPreview = nil
+            if let selection {
+                if old == nil {
+                    preComposerOverrideIntelligenceLevel = sliderIntelligenceLevel
+                    preComposerOverrideOrchestraSelected = sliderOrchestraSelected
+                }
+                sliderOrchestraSelected = false
+                sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+                    toModel: selection.model,
+                    effort: selection.effort,
+                    purpose: routedPurpose)
+            } else if old != nil {
+                if let previous = preComposerOverrideIntelligenceLevel {
+                    sliderIntelligenceLevel = previous
+                }
+                if let previousOrchestra = preComposerOverrideOrchestraSelected {
+                    sliderOrchestraSelected = previousOrchestra
+                }
+                preComposerOverrideIntelligenceLevel = nil
+                preComposerOverrideOrchestraSelected = nil
+            }
         }
         // A non-nil routing purpose can arrive after a mirrored session's first paint. Adopt it
         // once, but deliberately ignore nil when a manual pick clears routing provenance so the
@@ -808,8 +841,17 @@ struct SessionDetailView: View {
 
     private var sessionIntelligenceLevelBinding: Binding<IntelligenceLevel> {
         Binding(
-            get: { sliderIntelligenceLevel },
+            get: {
+                guard let selection = composerModelOverride?.selection else {
+                    return sliderIntelligenceLevel
+                }
+                return closestSessionIntelligenceLevel(
+                    toModel: selection.model,
+                    effort: selection.effort,
+                    purpose: routedPurpose)
+            },
             set: { next in
+                guard composerModelOverride == nil else { return }
                 clearSessionManualSelection()
                 setOptimisticSessionRoute(for: next)
                 sliderIntelligenceLevel = next
@@ -819,8 +861,11 @@ struct SessionDetailView: View {
 
     private var sessionOrchestraTierBinding: Binding<IntelligenceOrchestraTier?> {
         Binding(
-            get: { sliderOrchestraSelected ? .orchestra : nil },
+            get: {
+                composerModelOverride == nil && sliderOrchestraSelected ? .orchestra : nil
+            },
             set: { tier in
+                guard composerModelOverride == nil else { return }
                 clearSessionManualSelection()
                 clearSessionRoutedSelection()
                 sliderOrchestraSelected = tier != nil
@@ -834,7 +879,7 @@ struct SessionDetailView: View {
     /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
     /// Inert in an archived chat, matching the rail, which is disabled there.
     private func stepSessionIntelligence(_ delta: Int) {
-        guard session != nil, !isArchived else { return }
+        guard session != nil, !isArchived, composerModelOverride == nil else { return }
         guard let next = IntelligenceRailStep.stepped(
             from: sliderIntelligenceLevel,
             orchestraTier: sliderOrchestraSelected ? .orchestra : nil,
@@ -901,11 +946,29 @@ struct SessionDetailView: View {
         sliderRoutedModel != nil && sliderRoutedEffort != nil
     }
 
+    /// Existing chats cannot switch provider/backend, so only directives naming a model from the
+    /// chat's current backend are recognized. Invalid syntax remains ordinary prompt text.
+    private var composerModelOverride: ComposerModelOverride? {
+        guard let backend = session?.backend else { return nil }
+        return modelOverrideCache.value(
+            in: draft,
+            codexPro: store.isCodexPro,
+            allowedModels: ModelCatalog.models(for: backend))
+    }
+
+    private var composerOverrideLockReason: String? {
+        guard let selection = composerModelOverride?.selection else { return nil }
+        return "Locked by /override: \(ModelCatalog.displayName(selection.model)) · "
+            + ModelCatalog.effortDisplayName(selection.effort)
+    }
+
     /// A missing routing note means this existing chat's concrete pair is intentionally pinned.
     /// The optimistic state covers the short interval before that persisted change arrives.
     private var sessionManualSelectionActive: Bool {
         !hasOptimisticSessionRoutedSelection
-            && (hasOptimisticSessionManualSelection || session?.routedPurpose == nil)
+            && (composerModelOverride != nil
+                || hasOptimisticSessionManualSelection
+                || session?.routedPurpose == nil)
     }
 
     private var sessionPreviewResolution: IntelligenceRouter.Resolution? {
@@ -917,6 +980,11 @@ struct SessionDetailView: View {
     }
 
     private var sessionPreviewModel: String {
+        if sliderIntelligenceLevelPreview == nil,
+           let model = composerModelOverride?.selection.model
+        {
+            return model
+        }
         if sessionPreviewOrchestraActive {
             return routedResolution(for: .max)?.model ?? effectiveModel
         }
@@ -933,6 +1001,11 @@ struct SessionDetailView: View {
     }
 
     private var sessionPreviewEffort: String {
+        if sliderIntelligenceLevelPreview == nil,
+           let effort = composerModelOverride?.selection.effort
+        {
+            return effort
+        }
         if sessionPreviewOrchestraActive { return ModelCatalog.orchestraEffort }
         if sliderIntelligenceLevelPreview != nil {
             return sessionPreviewResolution?.effort ?? effectiveEffort
@@ -961,7 +1034,7 @@ struct SessionDetailView: View {
         let effort = sessionPreviewEffort
         return IntelligenceRoutePreview(model: model, effort: effort, isPending: false)
             .overlay {
-                if !sessionPreviewOrchestraActive {
+                if !sessionPreviewOrchestraActive, composerModelOverride == nil {
                     Menu {
                         sessionRouteSelectionMenu(currentModel: model, currentEffort: effort)
                     } label: {
@@ -1552,6 +1625,7 @@ struct SessionDetailView: View {
         let viewResult = TranscriptViewProjection(
             items: result.items,
             segments: result.segments,
+            segmentContentRevisions: result.segmentContentRevisions,
             segmentEstimates: result.segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: result.cardPresentations,
@@ -1591,6 +1665,7 @@ struct SessionDetailView: View {
     private struct TranscriptViewProjection {
         var items: [TranscriptItem]
         var segments: [TranscriptRenderSegment]
+        var segmentContentRevisions: [Int: UInt64]
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         var lockLines: [String: [NoteLock]]
         var cardPresentations: TranscriptCardPresentations
@@ -1609,7 +1684,8 @@ struct SessionDetailView: View {
     private final class ProjectionCache {
         var token: ProjectionToken?
         var value = TranscriptViewProjection(
-            items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+            items: [], segments: [], segmentContentRevisions: [:], segmentEstimates: [:],
+            lockLines: [:],
             cardPresentations: .empty, renderCost: .empty, usesVirtualizedLayout: false,
             metadata: .empty,
             benchmarkStatistics: nil,
@@ -1675,7 +1751,8 @@ struct SessionDetailView: View {
         func resetProjection() {
             token = nil
             value = TranscriptViewProjection(
-                items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+                items: [], segments: [], segmentContentRevisions: [:], segmentEstimates: [:],
+                lockLines: [:],
                 cardPresentations: .empty, renderCost: .empty,
                 usesVirtualizedLayout: false, metadata: .empty,
                 benchmarkStatistics: nil,
@@ -2196,6 +2273,27 @@ struct SessionDetailView: View {
                 }
                 scrollToEnd(proxy, animated: false)
             }
+            // Follow the floating cluster's measured height the same way. A growing composer — a
+            // draft wrapping onto more lines, queued-message pills, an attachment row — raises the
+            // glass over the transcript's tail. The tail spacer grows in the same update, but no
+            // projection revision accompanies it, and the passive bottom anchor alone does not
+            // reliably re-pin once the user has ever scrolled — so a reader parked at the bottom
+            // watched the composer climb over the last messages instead of pushing them up. Re-pin
+            // explicitly, gated exactly like the revision follow so history reading is never
+            // yanked down — and with the composer's own spring, since the spacer growth this
+            // closes up is itself animated (see the cluster's measurement) and an instant pin
+            // would jump the conversation ahead of the gliding glass. The virtualized table
+            // needs no counterpart: its coordinator applies the tail spacer's declared height
+            // synchronously in `apply` and glides to the bottom itself.
+            .task(id: transcriptTailInset) {
+                await Task.yield()
+                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
+                    return
+                }
+                withAnimation(ComposerMotion.layout(reduceMotion)) {
+                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                }
+            }
             // The tail Markdown is warm before the List exists, so its local row state begins with
             // real content. Yield one native layout turn, then pin to the sentinel below every
             // trailing row and the bottom padding.
@@ -2322,6 +2420,19 @@ struct SessionDetailView: View {
         let renderedSessionID = projection.revision.session
         let hydrationToken = transcriptSegmentHydrationToken(for: projection)
         let tailSegmentID = projection.segments.last?.id
+        let globalContentRevision = UInt64(
+            bitPattern: Int64(projection.revision.transcriptVersion))
+        func cellRevision(_ content: UInt64) -> AnyHashable {
+            AnyHashable(TranscriptTableCellRevisionToken(
+                session: renderedSessionID,
+                content: content,
+                fontSize: transcriptFontSize,
+                width: Int(containerWidth.rounded()),
+                showDebugLines: showDebugLines,
+                showLockEvents: showLockEvents,
+                busy: isBusy,
+                colorSchemeIsDark: colorScheme == .dark))
+        }
         // Once the continuous warm pass has parsed the whole history, every row can mount its
         // real content synchronously: the row then realizes at its final height and there is no
         // later placeholder→content swap to shift the document under an in-flight scroll.
@@ -2335,7 +2446,9 @@ struct SessionDetailView: View {
         var rows: [TranscriptTableRow] = []
         if reserveCardSpace {
             rows.append(TranscriptTableRow(
-                id: "preamble", reservedHeight: 120
+                id: "preamble",
+                contentRevision: cellRevision(globalContentRevision),
+                reservedHeight: 120
             ) { [self] in
                 tableRowContent(top: 14, projection: projection) {
                     transcriptPreamble(reserveCardSpace: true)
@@ -2353,6 +2466,8 @@ struct SessionDetailView: View {
             rows.append(TranscriptTableRow(
                 id: "seg-\(identity.lowerBound)-\(identity.rowCount)-"
                     + "\(identity.firstItemID)-\(identity.lastItemID)",
+                contentRevision: cellRevision(
+                    projection.segmentContentRevisions[segment.id] ?? globalContentRevision),
                 reservedHeight: reservedHeight + top + 3,
                 onMeasured: { [self] height in
                     // Store the content's own height (minus the row chrome), matching what
@@ -2372,7 +2487,9 @@ struct SessionDetailView: View {
         if hasTranscriptTrailingRows {
             let top: CGFloat = projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
             rows.append(TranscriptTableRow(
-                id: "trailing", reservedHeight: 44
+                id: "trailing",
+                contentRevision: cellRevision(globalContentRevision),
+                reservedHeight: 44
             ) { [self] in
                 tableRowContent(top: top, projection: projection) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -2385,8 +2502,19 @@ struct SessionDetailView: View {
             && projection.segments.isEmpty
             && !hasTranscriptTrailingRows
         let tailTop: CGFloat = anchorNeedsTopInset ? 14 : 3
+        var tailRevisionHasher = Hasher()
+        tailRevisionHasher.combine(globalContentRevision)
+        tailRevisionHasher.combine(transcriptTailInset)
+        tailRevisionHasher.combine(tailTop)
         rows.append(TranscriptTableRow(
-            id: "tail-inset", reservedHeight: transcriptTailInset + tailTop
+            id: "tail-inset",
+            contentRevision: cellRevision(UInt64(
+                bitPattern: Int64(tailRevisionHasher.finalize()))),
+            reservedHeight: transcriptTailInset + tailTop,
+            // The spacer's height IS the declared inset — the coordinator applies changes to it
+            // synchronously (and re-pins the bottom while following), so a growing composer
+            // pushes the conversation up in the same pass instead of covering its tail.
+            isFixedHeight: true
         ) { [self] in
             tableRowContent(top: tailTop, bottom: 0, projection: projection) {
                 Color.clear.frame(height: transcriptTailInset)
@@ -2403,6 +2531,7 @@ struct SessionDetailView: View {
                 showDebugLines: showDebugLines,
                 showLockEvents: showLockEvents,
                 busy: isBusy,
+                tailInset: Int((transcriptTailInset * 2).rounded()),
                 colorSchemeIsDark: colorScheme == .dark)),
             scrollToBottomRequest: scrollToBottomRequest,
             isScrolledToBottom: $isScrolledToBottom)
@@ -2482,6 +2611,21 @@ struct SessionDetailView: View {
     private struct TranscriptTableRevisionToken: Hashable {
         let session: SessionID?
         let transcriptVersion: Int
+        let fontSize: CGFloat
+        let width: Int
+        let showDebugLines: Bool
+        let showLockEvents: Bool
+        let busy: Bool
+        let tailInset: Int
+        let colorSchemeIsDark: Bool
+    }
+
+    /// Row-local counterpart to ``TranscriptTableRevisionToken``. The context fields affect every
+    /// row; `content` comes from the projection worker's per-segment revision so an unrelated live
+    /// tail does not replace a settled visible hosting tree.
+    private struct TranscriptTableCellRevisionToken: Hashable {
+        let session: SessionID?
+        let content: UInt64
         let fontSize: CGFloat
         let width: Int
         let showDebugLines: Bool
@@ -2805,13 +2949,16 @@ struct SessionDetailView: View {
     }
 
     private var hasSendableContent: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        return !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
     }
 
     /// Hold a fully automatic routed send when its current lane is quota-blocked. Orchestra
     /// and a concrete manual pair own their choices, matching the new-chat composer.
     private var routedRouteAvailable: Bool {
         !intelligenceRoutingActive
+            || composerModelOverride != nil
             || sessionManualSelectionActive
             || isOrchestra
             || !sessionQuotaBlocked
@@ -2844,12 +2991,13 @@ struct SessionDetailView: View {
         return .black.opacity(0.42)
     }
 
-    /// The pane's floating bottom furniture: a pending approval card (when there is one) above the
-    /// composer, both hovering over the transcript on glass. Measured as one block — the height the
-    /// transcript reserves beneath its last message and anchors its fade to — so the two stay in
-    /// step however the cluster grows.
+    /// The pane's floating bottom furniture. A pending permission/question is rendered inside the
+    /// composer's glass shell, so it reads as the composer growing an input section rather than a
+    /// separate card appearing above it. The whole shell is measured as one block — the height the
+    /// transcript reserves beneath its last message and anchors its fade to — so the transcript
+    /// stays in step throughout the grow/collapse animation.
     private var floatingBottomCluster: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 0) {
             if let approval = store.openApprovals.first {
                 Group {
                     if approval.toolName == AskUserQuestion.toolName,
@@ -2860,20 +3008,52 @@ struct SessionDetailView: View {
                         ApprovalBar(request: approval)
                     }
                 }
-                // Both bars are lightly tinted cards — legible over the pane, but not over live
-                // prose — so floating them puts them on the same glass as the composer below,
-                // with their own tint and border riding on top of it.
-                .padding(8)
-                .glassEffect(.regular, in: .rect(cornerRadius: 16))
-                .contentShape(.rect(cornerRadius: 16))
-                .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
-                .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
+                // Keep the attention-tinted request as a focused inset, but let the composer own
+                // the only outer material, corners, and shadow. Its stable identity also resets a
+                // question wizard cleanly when one pending request is replaced by another.
+                .padding(.horizontal, 8)
+                .padding(.top, 8)
+                .id(approval.id)
+                .transition(ComposerMotion.inputTransition(reduceMotion))
             }
             composer
         }
+        .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
+        .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
+        .animation(.easeInOut(duration: 0.15), value: controlActiveState)
+        // The glass itself does not claim pointer events. The solid shape prevents clicks in the
+        // request/composer breathing room from landing on the transcript behind the floating card.
+        .contentShape(.rect(cornerRadius: 16))
+        .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+        .chatColumn(
+            maxWidth: contentMaxWidth, inset: transcriptInset,
+            resizeWidth: columnWidth, settling: transcriptSettling)
+        // Do not animate the inherited approval of a chat that is merely being opened; live
+        // requests animate once the transcript has completed its first stable layout.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openApprovals.first?.id)
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: composerHeight)
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { floatingComposerHeight = $0 }
+        // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
+        // lands as one final value — geometry reports the layout endpoint, not the animation's
+        // frames — so an un-animated write would snap everything placed from it (the tail
+        // spacer, the fade, the chevron) while the glass is still gliding. Re-animating the
+        // write with the same spring keeps them all in step with the composer. While a freshly
+        // opened chat settles, the write stays instant: its first measurement must place the
+        // transcript, not slide it.
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if transcriptSettling {
+                floatingComposerHeight = height
+            } else {
+                withAnimation(ComposerMotion.layout(reduceMotion)) {
+                    floatingComposerHeight = height
+                }
+            }
+        }
     }
 
     /// The transcript's bottom dissolve. Fully drawn until just above the floating cluster, then a
@@ -2960,7 +3140,9 @@ struct SessionDetailView: View {
                     // while the rail is actually on screen; otherwise the model/effort menus
                     // are the control and the chord is left alone.
                     onIntelligenceStep: intelligenceRoutingActive
-                        ? { stepSessionIntelligence($0) } : nil)
+                            && composerModelOverride == nil
+                        ? { stepSessionIntelligence($0) } : nil,
+                    modelOverride: composerModelOverride)
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
@@ -3028,14 +3210,15 @@ struct SessionDetailView: View {
                             IntelligenceSlider(
                                 level: sessionIntelligenceLevelBinding,
                                 orchestraTier: sessionOrchestraTierBinding,
-                                enabled: !isArchived,
+                                enabled: !isArchived && composerModelOverride == nil,
                                 orchestraAvailable: isControlProject,
                                 animationsSettled: !transcriptSettling,
                                 composerText: draft,
                                 routeDescription: sessionRouteAccessibilityDescription,
-                                unavailableReason: isArchived
-                                    ? "This chat is archived — its Intelligence level can't be changed."
-                                    : nil,
+                                unavailableReason: composerOverrideLockReason
+                                    ?? (isArchived
+                                        ? "This chat is archived — its Intelligence level can't be changed."
+                                        : nil),
                                 onLevelPreviewChanged: { preview in
                                     if sliderIntelligenceLevelPreview != preview {
                                         sliderIntelligenceLevelPreview = preview
@@ -3083,27 +3266,10 @@ struct SessionDetailView: View {
         // row ends in a caption line ("GPT-5.6 Sol · Extra") whose descender space already reads
         // as padding, so matching the top's inset there left the card bottom-heavy.
         .padding(.horizontal, 14)
-        .padding(.top, 10)
+        // An attached request already contributes the card's top inset; close the space between
+        // the two sections so they read as one surface. The same layout spring eases this value.
+        .padding(.top, store.openApprovals.first == nil ? 10 : 5)
         .padding(.bottom, 4)
-        // Backed by the system Liquid Glass material, exactly like the floating new-chat
-        // composer: the input area is a card hovering over the conversation, sampling and
-        // refracting the transcript that scrolls behind it — no opaque backing, no divider.
-        // Tinted a little darker than the bare material (see `composerGlassTint`), with a scrim
-        // between the material and these contents for the window's unfocused state, where the
-        // system swaps the glass for a flat bright slab (see `inactiveGlassScrim`).
-        .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
-        .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
-        .animation(.easeInOut(duration: 0.15), value: controlActiveState)
-        // The glass renders but doesn't hit-test, so give the card a solid hit shape. It now
-        // floats over live transcript, so this is load-bearing: without it a click in the gap
-        // between two controls would land on the message underneath.
-        .contentShape(.rect(cornerRadius: 16))
-        // A soft drop shadow lifts the card off the prose behind it, matching the floating
-        // panel's treatment at a calmer weight — this one is always on screen.
-        .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
-        // Match the transcript's centered column so the input area and its
-        // accessories never extend wider than the chat text above them.
-        .chatColumn(maxWidth: contentMaxWidth, inset: transcriptInset, resizeWidth: columnWidth, settling: transcriptSettling)
         // Stream this composer's draft to the mesh (throttled in the store) so every other
         // device viewing this chat sees it live and locks its own composer; an emptied field —
         // including the clear in `send()` — ends the typing and unlocks them.
@@ -3312,13 +3478,14 @@ struct SessionDetailView: View {
             branch: nvrsionActive ? nil : session?.branch,
             intelligence: intelligenceRoutingActive
                 && !sessionManualSelectionActive
+                && composerModelOverride == nil
                 && !isOrchestra ? sliderIntelligenceLevel : nil,
-            orchestra: isOrchestra ? true : nil,
-            model: sessionManualSelectionActive
-                ? sessionPreviewModel : (intelligenceRoutingActive ? nil : effectiveModel),
-            effort: sessionManualSelectionActive
+            orchestra: composerModelOverride == nil && isOrchestra ? true : nil,
+            model: composerModelOverride?.selection.model ?? (sessionManualSelectionActive
+                ? sessionPreviewModel : (intelligenceRoutingActive ? nil : effectiveModel)),
+            effort: composerModelOverride?.selection.effort ?? (sessionManualSelectionActive
                 ? sessionPreviewEffort
-                : (intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort),
+                : (intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort)),
             auto: autoOn,
             ship: session?.autoShip)
     }
@@ -3364,11 +3531,27 @@ struct SessionDetailView: View {
         // Locked while another device is typing here (mirrors the disabled field/button —
         // this guards the keyboard path against a lock landing mid-keystroke).
         guard remoteTyping == nil else { return }
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typedOverride = composerModelOverride
+        let trimmed = (typedOverride?.promptText(in: draft) ?? draft)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         // Allow an attachment-only message (no typed text), but never an empty send.
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         // Hand the staged attachments to the send Task and clear the composer immediately.
         let staged = attachments
+        if let selection = typedOverride?.selection {
+            // Consume the temporary restore point: after send this concrete pair intentionally
+            // becomes the chat's manual lane, just like choosing it from the routed subtext.
+            preComposerOverrideIntelligenceLevel = nil
+            preComposerOverrideOrchestraSelected = nil
+            sliderOrchestraSelected = false
+            clearSessionRoutedSelection()
+            sliderManualModel = selection.model
+            sliderManualEffort = selection.effort
+            sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+                toModel: selection.model,
+                effort: selection.effort,
+                purpose: routedPurpose)
+        }
         draft = ""
         attachments = []
         // While the agent is busy this queues the message (the controller holds it and sends
@@ -3380,6 +3563,11 @@ struct SessionDetailView: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+            if let selection = typedOverride?.selection {
+                await store.setOpenSessionRoutingNote(nil)
+                await store.setOpenSessionModel(selection.model)
+                await store.setOpenSessionEffort(selection.effort)
+            }
             // The slider resolves on release, not on send. The quota hold at the top of
             // `send()` already refused a limited lane before the draft was cleared.
             await store.sendToOpenSession(text, attachments: pending)
@@ -3525,6 +3713,7 @@ actor TranscriptProjectionWorker {
     struct Output: Sendable {
         let items: [TranscriptItem]
         let segments: [TranscriptRenderSegment]
+        let segmentContentRevisions: [Int: UInt64]
         let segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         let lockLines: [String: [NoteLock]]
         let cardPresentations: TranscriptCardPresentations
@@ -3610,6 +3799,11 @@ actor TranscriptProjectionWorker {
         if renderCost.shouldVirtualize { hasVirtualized = true }
         let usesVirtualizedLayout = hasVirtualized
         let segments = segmenter.update(rowWeights: renderCost.rowWeights)
+        let segmentContentRevisions = TranscriptRenderSegmentContentRevision.make(
+            segments: segments,
+            items: result.items,
+            cardPresentations: cardPresentations,
+            lockLines: result.lockLines)
         var liveEstimateIdentities = Set<TranscriptRenderSegmentIdentity>()
         let tailID = segments.last?.id
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate] = [:]
@@ -3662,6 +3856,7 @@ actor TranscriptProjectionWorker {
         return Output(
             items: result.items,
             segments: segments,
+            segmentContentRevisions: segmentContentRevisions,
             segmentEstimates: segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: cardPresentations,
@@ -4036,6 +4231,7 @@ private struct AnimatedEllipsis: View {
 struct ApprovalBar: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let request: ApprovalRequest
     /// When set, the request belongs to a specific (off-screen) session — the ephemeral popup
     /// window — so answers route there rather than to the single open session. nil = open session.
@@ -4346,6 +4542,7 @@ struct ApprovalBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        .animation(ComposerMotion.layout(reduceMotion), value: revisingPlan)
         .onChange(of: request.id) { _, _ in
             revisingPlan = false
             planRevision = ""
@@ -4416,6 +4613,7 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 struct AskUserQuestionBar: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let request: ApprovalRequest
     let questions: [AskUserQuestion.Question]
     /// See `ApprovalBar.sessionID` — routes answers to the ephemeral popup's session. nil = open.
@@ -4448,6 +4646,8 @@ struct AskUserQuestionBar: View {
                     }
                     otherRow(question)
                 }
+                .id(step)
+                .transition(.opacity)
             }
             HStack {
                 Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
@@ -4472,6 +4672,7 @@ struct AskUserQuestionBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        .animation(ComposerMotion.layout(reduceMotion), value: step)
     }
 
     /// The question for the active step, or `nil` if the index is somehow out of range.
