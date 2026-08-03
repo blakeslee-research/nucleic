@@ -3327,6 +3327,10 @@ struct SessionDetailView: View {
                 PromptStashBox(accent: composerAccent, onPull: pull)
                     .frame(width: sendButtonWidth)
             }
+            // Pulls this row up closer to the field above it — the outer VStack's 5pt spacing
+            // (tuned for the pill/typing rows higher up) otherwise reads as extra air under a
+            // composer that's already snug against its field.
+            .padding(.top, -3)
             .animation(.easeInOut(duration: 0.25), value: autoOn)
             .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
             .task(id: session?.projectID) { await loadShipBranches() }
