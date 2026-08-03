@@ -515,11 +515,20 @@ source `.app` no longer exists on the host is skipped, exactly as at first insta
 
 ### 9.2 Xcode and the Metal compiler
 
-Every base bakes in the **host's own full Xcode**. `MacVMEngine.preferredHostXcode()` picks
-`/Applications/Xcode.app`, else `Xcode-beta.app` (identified by the `xcodebuild` inside it), and
-`addingHostXcode` appends it to the staged "Included apps" — unless the operator already staged an
-`Xcode*.app` of their own, who wins. It is deliberately **not** recorded in `installedAppPaths`: it's
-re-derived from the host on every build rather than an operator choice to carry forward.
+Every base bakes in the **host's own full Xcode**. `MacVMEngine.preferredHostXcode()` considers
+`/Applications/Xcode.app` and `/Applications/Xcode-beta.app` — a candidate counts only if it carries an
+`xcodebuild` — and with both installed picks the **newest by `CFBundleShortVersionString`**, not the
+stable one. Neither name tells you which is newer: a host on a macOS beta needs the beta Xcode (the
+released one can't build against the new SDK, and the guest is cut from that same macOS), while a
+leftover `Xcode-beta.app` from a past cycle is *older* than the shipped Xcode beside it. Exact ties and
+unreadable versions fall back to stable. `addingHostXcode` then appends the winner to the staged
+"Included apps" — unless the operator already staged an `Xcode*.app` of their own, who wins. It is
+deliberately **not** recorded in `installedAppPaths`: it's re-derived from the host on every build
+rather than an operator choice to carry forward.
+
+In-guest, `provision-macos-guest.sh` §7⅞ applies the same rule to `/Applications/Xcode*.app` (newest
+wins, stable breaks a tie) instead of taking the first match, so a re-provision that lands a newer Xcode
+next to a previous build's copy selects the new one; the older bundle is left in place and logged.
 
 This is what gives a guest a `metal` compiler, and there is no alternative:
 

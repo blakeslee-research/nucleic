@@ -59,8 +59,9 @@ extension MacVMPackage {
 
     /// Full **Xcode** + iOS simulators. Not a *package* — nothing to opt into and nothing to download:
     /// Xcode's own download is Apple-ID-gated, so instead the base build copies the HOST's
-    /// `/Applications/Xcode[-beta].app` into every base automatically (`MacVMEngine.addingHostXcode`),
-    /// which is also what gives the guest a `metal` compiler. Kept in the catalog, disabled, so the
+    /// newest `/Applications/Xcode[-beta].app` into every base automatically (`preferredHostXcode` and
+    /// `MacVMEngine.addingHostXcode`), which is also what gives the guest a `metal` compiler. Kept in
+    /// the catalog, disabled, so the
     /// Settings list explains where Xcode comes from rather than leaving its absence a mystery.
     public static let xcode = MacVMPackage(
         id: "xcode",
@@ -68,7 +69,8 @@ extension MacVMPackage {
         summary: "Full Xcode with the iOS simulators and the Metal toolchain.",
         available: false,
         unavailableNote:
-            "Installed automatically — the base image copies the Mac's own Xcode from /Applications.",
+            "Installed automatically — the base image copies the Mac's own Xcode from /Applications "
+            + "(the newer of Xcode and Xcode-beta when both are installed).",
         installScript: nil)
 
     /// Build the combined guest-side shell that installs every **installable** package whose id is in

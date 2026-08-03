@@ -803,11 +803,55 @@ fi
 echo "▸ [7⅞/8] Finalizing and verifying required full Xcode (license, SDK, SwiftUI, Metal) …"
 # Locate a FULL Xcode by BUNDLE, not by a fixed name — it may be "Xcode.app" (stable) or "Xcode-beta.app"
 # (beta channel), and the operator could stage either depending on their OS version/channel. Accept any
-# /Applications/Xcode*.app that carries a real xcodebuild; prefer stable, then beta, then any other.
+# /Applications/Xcode*.app that carries a real xcodebuild, and when several are present select the
+# NEWEST by marketing version (CFBundleShortVersionString). Which name is newer is not knowable from the
+# name: on a macOS beta the beta Xcode is the only one that builds against the new SDK, while a leftover
+# "Xcode-beta.app" from a past cycle is OLDER than the shipped Xcode beside it. A re-provision can also
+# find a previous build's Xcode already in /Applications next to the one just staged — same rule picks
+# the newer. Ties (or unreadable versions) keep the listed order, i.e. stable before beta.
+
+# Marketing version of an app bundle ("26.1"), or "0" when it can't be read as a dotted number.
+xcode_short_version() {
+  local v
+  v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+        "$1/Contents/version.plist" 2>/dev/null || true)"
+  [ -n "$v" ] || v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+        "$1/Contents/Info.plist" 2>/dev/null || true)"
+  case "$v" in "" | *[!0-9.]*) echo "0" ;; *) echo "$v" ;; esac
+}
+
+# 0 (true) when dotted version $1 is STRICTLY newer than $2; components pad with zeros.
+version_newer() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    na = split(a, A, "."); nb = split(b, B, ".");
+    n = (na > nb) ? na : nb;
+    for (i = 1; i <= n; i++) {
+      x = (i <= na) ? A[i] + 0 : 0; y = (i <= nb) ? B[i] + 0 : 0;
+      if (x != y) exit !(x > y);
+    }
+    exit 1
+  }'
+}
+
 XCODE_APP=""
+XCODE_VER="0"
 for cand in /Applications/Xcode.app /Applications/Xcode-beta.app /Applications/Xcode*.app; do
-  if [ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ]; then XCODE_APP="$cand"; break; fi
+  [ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ] || continue
+  cand_ver="$(xcode_short_version "$cand")"
+  # Strictly-newer-only, so the glob re-listing the two named paths can never displace an equal one and
+  # the first-listed (stable) wins a tie.
+  if [ -z "$XCODE_APP" ] || version_newer "$cand_ver" "$XCODE_VER"; then
+    XCODE_APP="$cand"
+    XCODE_VER="$cand_ver"
+  fi
 done
+if [ -n "$XCODE_APP" ]; then
+  for cand in /Applications/Xcode*.app; do
+    if [ "$cand" != "$XCODE_APP" ] && [ -x "$cand/Contents/Developer/usr/bin/xcodebuild" ]; then
+      echo "  ⚠︎ ignoring older $cand ($(xcode_short_version "$cand")) — still on disk here." >&2
+    fi
+  done
+fi
 
 if [ -z "$XCODE_APP" ]; then
   echo "  ✗ no full Xcode in /Applications — refusing to publish a base without Apple SDKs." >&2
@@ -815,7 +859,7 @@ if [ -z "$XCODE_APP" ]; then
   exit 1
 else
   XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
-  echo "  ▸ Using $XCODE_APP"
+  echo "  ▸ Using $XCODE_APP (version $XCODE_VER)"
   # Point the toolchain at full Xcode (overrides the CLT selected in Phase 3) so xcodebuild/xcrun and
   # every agent shell resolve into it — and so first-launch/Metal act on THIS Xcode, not the CLT.
   if sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR"; then

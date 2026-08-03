@@ -788,6 +788,8 @@ extension MacVMEngine {
         // than an operator choice to carry forward. A missing host Xcode is fatal: publishing a base
         // without the Apple SDKs merely defers the failure to every session clone and defeats the
         // macOS build surface. Fail while building the base, where the remedy is actionable.
+        // With both Xcode.app and Xcode-beta.app on the host, the NEWEST wins (by version, not by
+        // name — a leftover beta from a past cycle is older than the shipped Xcode beside it).
         let hostXcode = Self.preferredHostXcode()
         let operatorXcode = userApps.first { path in
             let leaf = URL(fileURLWithPath: path).lastPathComponent
