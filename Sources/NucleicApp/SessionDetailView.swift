@@ -3318,6 +3318,7 @@ struct SessionDetailView: View {
                     .disabled(!canSend || remoteTyping != nil)
                 }
             }
+            Divider()
             PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
         }
         .frame(width: sendButtonWidth)

@@ -200,6 +200,7 @@ struct EphemeralChatWindowView: View {
                     Button { send() } label: { SubmitKeyIcon(mode: submitMode) }
                         .buttonStyle(.plain)
                         .disabled(!hasStashableDraft)
+                    Divider()
                     PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                 }
                 .frame(width: sendButtonWidth)
