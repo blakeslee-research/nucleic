@@ -53,8 +53,9 @@ cross-device claim race). Two triggers arm a debounced sweep (`scheduleCovalence
   idle here.
 
 `rebalanceCovalenceSession` gates, in order: not already moving; `awaitingInput` (never mid-turn);
-**nobody is typing a follow-up** (the `composer.typing` cast — casting doubles as the user-
-intent veto); not an autoship chat (its post-turn merge pipeline must not race a transfer);
+**nobody is typing a follow-up** (an *editing* `composer.typing` entry — casting doubles as the
+user-intent veto; a draft left settled in the shared composer rides the same cast to every device,
+so it doesn't hold the veto open indefinitely); not an autoship chat (its post-turn merge pipeline must not race a transfer);
 per-session cooldown (120 s). Then the shared, pure `MeshDispatchScorer.rebalanceTarget`
 decides:
 

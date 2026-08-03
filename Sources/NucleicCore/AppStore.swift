@@ -1300,22 +1300,25 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var openPendingCovalence: PendingCovalenceDispatch?
     /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
     var presencePublishTask: Task<Void, Never>?
-    /// The live remote typer per session (mesh composer streaming) — folded from
-    /// `composer.typing` casts, *other* devices only (this device's own entries are skipped, so
-    /// a typer never locks itself). Views lock the session's composer and render the streamed
-    /// draft while an entry is present; expiry-guarded locally so a typer that vanished without
-    /// its tombstone can't leave the composer locked.
+    /// The session's shared composer draft as other devices left it (mesh composer streaming) —
+    /// folded from `composer.typing` casts, *other* devices only (this device's own entries are
+    /// skipped, so it never locks itself or re-adopts its own text). An `editing` entry locks the
+    /// session's composer and renders the incoming draft above the field; a settled one moves
+    /// into it. Settle-guarded locally too, so an editor that vanished can't leave composers
+    /// locked — and leaves its text behind rather than losing it.
     public internal(set) var composerTypingBySession: [SessionID: ComposerTypingState] = [:]
     /// Composer-streaming publisher bookkeeping, keyed by session: the throttle's in-flight
     /// trailing-edge publish, the last publish time, the newest not-yet-published draft, the
-    /// idle-stop timer, and which device the session's current entry was published for (this
-    /// Mac itself, or the client it relays — the tombstone must name the same device).
+    /// newest draft *known* (retained past publish, so the idle settle can republish it), the
+    /// idle-settle timer, and which device the session's current entry was published for (this
+    /// Mac itself, or the client it relays — only that device may settle it).
     var composerPublishTasks: [SessionID: Task<Void, Never>] = [:]
     var composerLastPublishAt: [SessionID: Date] = [:]
     var composerPendingText: [SessionID: String] = [:]
+    var composerLatestText: [SessionID: String] = [:]
     var composerIdleTasks: [SessionID: Task<Void, Never>] = [:]
     var composerPublishedDevice: [SessionID: (deviceID: String, deviceName: String)] = [:]
-    /// Watcher-side expiry timers for `composerTypingBySession` (the crash guard).
+    /// Watcher-side settle timers for `composerTypingBySession` (the crash guard).
     var composerRemoteExpiryTasks: [SessionID: Task<Void, Never>] = [:]
     /// Cached repo-identity descriptors (root commit / normalized remote are stable; probing is
     /// a git round-trip we don't want on every presence publish).
@@ -14338,29 +14341,46 @@ extension AppStore: SyncHostBridge {
     // MARK: Live composer streaming (the "composer.typing" state channel)
 
     /// A session composer's draft changed on THIS Mac — stream it to the mesh (throttled) and
-    /// (re)arm the idle stop. An emptied field ends the typing immediately (the tombstone
-    /// unlocks every watcher) rather than streaming an empty draft.
+    /// (re)arm the idle settle. An emptied field clears the shared draft immediately (the
+    /// tombstone empties every other composer) rather than streaming an empty draft.
     public func composerDraftChanged(_ sessionID: SessionID, text: String) {
-        guard !text.isEmpty else { composerDraftEnded(sessionID); return }
+        guard !text.isEmpty else { composerDraftCleared(sessionID); return }
         streamComposerText(sessionID, text: text, deviceID: castOriginID, deviceName: syncHostName)
     }
 
-    /// Typing in THIS Mac's composer finished — sent, cleared, or the chat closed.
+    /// Editing in THIS Mac's composer stopped, but the text stands — it went idle, or the chat
+    /// was closed/switched away from. The draft settles: every other composer keeps the text and
+    /// unlocks, so any device can pick it up from there.
     public func composerDraftEnded(_ sessionID: SessionID) {
-        endComposerTyping(sessionID, deviceID: castOriginID)
+        settleComposerTyping(sessionID, deviceID: castOriginID)
+    }
+
+    /// The shared draft was consumed on THIS Mac — sent, stashed, or emptied by hand. Clears the
+    /// session's entry mesh-wide, so every other composer empties too (the text is one shared
+    /// draft; sending it consumes it everywhere). Not device-guarded: any device that holds the
+    /// draft may consume it, not just the one that last typed.
+    public func composerDraftCleared(_ sessionID: SessionID) {
+        clearComposerTyping(sessionID, deviceID: castOriginID, deviceName: syncHostName)
     }
 
     /// A client's live composer report (`ClientMsg.composerTyping`) — republish it on the
     /// client's behalf, stamped with the authenticated connection's identity (a client can't
-    /// cast, and can't forge who is typing). The idle stop is armed here too, so a phone that
-    /// vanishes mid-word still gets its entry tombstoned for the whole mesh.
+    /// cast, and can't forge who is typing). The idle settle is armed here too, so a phone that
+    /// vanishes mid-word still settles its draft for the whole mesh.
     public func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
-        guard typing.active, !typing.text.isEmpty else {
-            endComposerTyping(typing.sessionID, deviceID: deviceID)
-            return
-        }
         let label = pairedDevices.first { $0.deviceID == deviceID }?.label
         let name = label.flatMap { $0.isEmpty ? nil : $0 } ?? "another device"
+        guard typing.active, !typing.text.isEmpty else {
+            // Stopped editing: a text in hand settles the draft, none clears it (see
+            // `WireComposerTyping`). A settle carries the phone's final text, which may be
+            // newer than anything that made it through the throttle.
+            if typing.text.isEmpty {
+                clearComposerTyping(typing.sessionID, deviceID: deviceID, deviceName: name)
+            } else {
+                settleComposerTyping(typing.sessionID, deviceID: deviceID, text: typing.text)
+            }
+            return
+        }
         streamComposerText(typing.sessionID, text: typing.text, deviceID: deviceID, deviceName: name)
     }
 
@@ -14380,6 +14400,7 @@ extension AppStore: SyncHostBridge {
         }
         composerPublishedDevice[sessionID] = (deviceID, deviceName)
         composerPendingText[sessionID] = text
+        composerLatestText[sessionID] = text
         scheduleComposerIdleStop(sessionID, deviceID: deviceID)
         guard composerPublishTasks[sessionID] == nil else { return }  // trailing edge armed
         let elapsed = now().timeIntervalSince(composerLastPublishAt[sessionID] ?? .distantPast)
@@ -14406,22 +14427,66 @@ extension AppStore: SyncHostBridge {
             key: sessionID.rawValue, payload: payload)
     }
 
-    /// End a device's typing for a session (send / cleared / idle / relay said stop): drop the
-    /// publisher bookkeeping and — if anything was actually published — tombstone the state
-    /// entry so every watcher unlocks. Device-guarded: an end from a device that no longer
-    /// holds the session's entry (a stale race loser) clears nothing.
-    private func endComposerTyping(_ sessionID: SessionID, deviceID: String) {
+    /// End a device's *editing claim* on a session's draft (idle / closed the chat / relay said
+    /// stop) while keeping the text: republish the entry settled, so every watcher unlocks and
+    /// moves that text into its composer. Device-guarded — a settle from a device that no longer
+    /// holds the session's entry (a stale race loser) settles nothing. `text` overrides the
+    /// newest draft this host saw, for a client whose final text outran the throttle.
+    ///
+    /// Nothing left to keep (never published, or the draft is empty) degenerates to a clear, so
+    /// an entry is never left holding an empty draft.
+    private func settleComposerTyping(
+        _ sessionID: SessionID, deviceID: String, text: String? = nil
+    ) {
         guard let held = composerPublishedDevice[sessionID], held.deviceID == deviceID else { return }
         composerPublishTasks[sessionID]?.cancel()
         composerPublishTasks[sessionID] = nil
         composerPendingText[sessionID] = nil
         composerIdleTasks[sessionID]?.cancel()
         composerIdleTasks[sessionID] = nil
-        composerPublishedDevice[sessionID] = nil
-        guard composerLastPublishAt.removeValue(forKey: sessionID) != nil else { return }
-        let tombstone = ComposerTypingState(
+        if let text { composerLatestText[sessionID] = text }
+        let draft = composerLatestText[sessionID] ?? ""
+        guard composerLastPublishAt[sessionID] != nil, !draft.isEmpty else {
+            clearComposerTyping(
+                sessionID, deviceID: held.deviceID, deviceName: held.deviceName)
+            return
+        }
+        composerLastPublishAt[sessionID] = now()
+        let settled = ComposerTypingState(
             sessionID: sessionID, deviceID: held.deviceID, deviceName: held.deviceName,
-            text: "", at: now())
+            text: draft, at: now(), editing: false)
+        guard let payload = settled.encodedCastPayload() else { return }
+        Task { [weak self] in
+            await self?.publishCast(
+                channel: MeshCastChannel.composerTyping, typeID: ComposerTypingState.typeID,
+                key: sessionID.rawValue, payload: payload)
+        }
+    }
+
+    /// The session's shared draft was consumed (sent) or emptied: drop the publisher bookkeeping
+    /// and — if anything was ever published — tombstone the state entry, emptying every device's
+    /// composer. Deliberately *not* device-guarded: whichever device holds the draft may consume
+    /// it, including one that only ever adopted a settled draft and never typed.
+    private func clearComposerTyping(
+        _ sessionID: SessionID, deviceID: String, deviceName: String
+    ) {
+        composerPublishTasks[sessionID]?.cancel()
+        composerPublishTasks[sessionID] = nil
+        composerPendingText[sessionID] = nil
+        composerLatestText[sessionID] = nil
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = nil
+        composerPublishedDevice[sessionID] = nil
+        // Consuming a draft this device adopted (rather than typed) still has to empty it
+        // mesh-wide, so a held remote entry warrants the tombstone just as much as something
+        // this host published. Drop the local fold too — own-origin casts never re-enter it.
+        let held = composerTypingBySession.removeValue(forKey: sessionID) != nil
+        composerRemoteExpiryTasks.removeValue(forKey: sessionID)?.cancel()
+        let published = composerLastPublishAt.removeValue(forKey: sessionID) != nil
+        guard published || held else { return }
+        let tombstone = ComposerTypingState(
+            sessionID: sessionID, deviceID: deviceID, deviceName: deviceName,
+            text: "", at: now(), editing: false)
         guard let payload = tombstone.encodedCastPayload() else { return }
         Task { [weak self] in
             await self?.publishCast(
@@ -14430,39 +14495,48 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    /// Re-arm the typer-side idle stop: `idleTimeout` with no fresh draft ends the typing.
+    /// Re-arm the editor-side idle settle: `idleTimeout` with no fresh draft ends the editing
+    /// claim and hands the text to every composer.
     private func scheduleComposerIdleStop(_ sessionID: SessionID, deviceID: String) {
         composerIdleTasks[sessionID]?.cancel()
         composerIdleTasks[sessionID] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(ComposerTypingState.idleTimeout))
             guard !Task.isCancelled else { return }
-            self?.endComposerTyping(sessionID, deviceID: deviceID)
+            self?.settleComposerTyping(sessionID, deviceID: deviceID)
         }
     }
 
-    /// Fold composer-typing casts into the watcher projection: fresh entries from other devices
-    /// lock (and render into) the session's composer; tombstones — and local expiry, for a
-    /// typer that vanished without one — unlock it.
+    /// Fold composer-typing casts into the watcher projection: a fresh `editing` entry from
+    /// another device locks (and renders above) the session's composer; a settled one hands its
+    /// text to the composer and unlocks; a tombstone empties it.
     private func updateComposerTyping(_ casts: [WireCast]) {
         for cast in casts where cast.channel == MeshCastChannel.composerTyping {
             guard let state = ComposerTypingState.decode(cast) else { continue }
-            if cast.deleted {
-                guard composerTypingBySession[state.sessionID]?.deviceID == state.deviceID
-                else { continue }
+            // This device's own entries (echoed back through the local publish fold) never
+            // touch its own composer — it already holds what it typed.
+            guard state.deviceID != castOriginID else { continue }
+            guard !cast.deleted else {
+                // The draft was consumed or emptied somewhere in the mesh. Authoritative from
+                // whichever device did it — any holder may consume a shared draft.
                 composerTypingBySession[state.sessionID] = nil
-                composerRemoteExpiryTasks[state.sessionID]?.cancel()
-                composerRemoteExpiryTasks[state.sessionID] = nil
+                composerRemoteExpiryTasks.removeValue(forKey: state.sessionID)?.cancel()
                 continue
             }
-            // Own typing (echoed back through the local publish fold) never locks this
-            // composer; an entry already past its window (a catch-up replay) never locks at all.
-            guard state.deviceID != castOriginID, state.isFresh(at: now()) else { continue }
-            composerTypingBySession[state.sessionID] = state
-            scheduleComposerRemoteExpiry(state.sessionID, publishedAt: state.at)
+            if state.locksComposers(at: now()) {
+                composerTypingBySession[state.sessionID] = state
+                scheduleComposerRemoteExpiry(state.sessionID, publishedAt: state.at)
+            } else {
+                // Settled — or an `editing` entry so old it's plainly abandoned (a catch-up
+                // replay), which is the same thing: keep the text, lock nobody.
+                composerTypingBySession[state.sessionID] = state.settled()
+                composerRemoteExpiryTasks.removeValue(forKey: state.sessionID)?.cancel()
+            }
         }
     }
 
-    /// Arm (or re-arm) the watcher-side expiry for a session's typing entry.
+    /// Arm (or re-arm) the watcher-side settle for a session's editing entry — the crash guard
+    /// for an editor that went silent without publishing its own settle. Its text is kept (it
+    /// moves into the composer, as a published settle would); only the lock is released.
     private func scheduleComposerRemoteExpiry(_ sessionID: SessionID, publishedAt: Date) {
         composerRemoteExpiryTasks[sessionID]?.cancel()
         let deadline = publishedAt.addingTimeInterval(ComposerTypingState.staleTimeout)
@@ -14471,8 +14545,8 @@ extension AppStore: SyncHostBridge {
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
             guard let entry = self.composerTypingBySession[sessionID],
-                  !entry.isFresh(at: self.now()) else { return }
-            self.composerTypingBySession[sessionID] = nil
+                  entry.editing, !entry.isFresh(at: self.now()) else { return }
+            self.composerTypingBySession[sessionID] = entry.settled()
             self.composerRemoteExpiryTasks[sessionID] = nil
         }
     }
@@ -14885,8 +14959,10 @@ extension AppStore: SyncHostBridge {
     /// Evaluate one Covalence-managed session for a between-turn move, and run the move when a
     /// strictly better host is open. Gates, in order: not already moving; quiescent
     /// (`awaitingInput` — never mid-turn); nobody on the mesh is typing a follow-up into it
-    /// (the `composer.typing` cast — moving a chat out from under a half-typed message would
-    /// strand the draft); not an autoship chat (its post-turn merge pipeline must not race a
+    /// (an *editing* `composer.typing` entry — moving a chat out from under someone mid-keystroke
+    /// is the one case that reads as a user-intent veto; a draft they left settled rides the same
+    /// mesh-wide cast and is waiting on every device either way, so it doesn't veto the move
+    /// forever); not an autoship chat (its post-turn merge pipeline must not race a
     /// transfer); past the per-session cooldown. Then the shared scorer decides: candidates are
     /// every presence-known peer except this host and the session's Covalence origin device, and
     /// the pick must beat our load by `MeshDispatchScorer.rebalanceMargin`.
@@ -14901,7 +14977,7 @@ extension AppStore: SyncHostBridge {
               !transferringSessions.contains(id),
               !session.archived,
               session.status == .awaitingInput,
-              composerTypingBySession[id] == nil,
+              composerTypingBySession[id]?.editing != true,
               !session.autoShip
         else { return }
         if let last = covalenceRebalanceLastAttempt[id],

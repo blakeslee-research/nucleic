@@ -11,6 +11,12 @@ struct SessionDetailView: View {
     // matching NUCLEIC_TAB / NUCLEIC_DEMO_SESSION.
     @State private var showDiff = ProcessInfo.processInfo.environment["NUCLEIC_DETAIL_TAB"] == "1"
     @State private var draft = ""
+    // Mesh composer streaming bookkeeping for `draft`: the text this composer last took from the
+    // mesh (so a draft consumed on another device clears only what came from there, never what
+    // has been typed here since), and the same text held for one update as the echo to swallow —
+    // adopting the shared draft must not stream it straight back out and lock every other device.
+    @State private var meshDraft: String?
+    @State private var meshDraftEcho: String?
     // Files/images staged for the next follow-up (see `ComposerAttachments`); shipped as bytes and
     // materialized into the session's working tree host-side. `attachmentsOverflowed` flags a pick
     // refused for exceeding the per-message size cap.
@@ -46,11 +52,47 @@ struct SessionDetailView: View {
         store.sessions.first { $0.sessionID == sessionID }
     }
 
-    /// Another device's live typing in this chat's composer (mesh composer streaming). While
-    /// present, this composer is locked and renders the streamed draft; it unlocks when the
-    /// typer sends or goes idle (their tombstone — or the local expiry guard — clears it).
-    private var remoteTyping: ComposerTypingState? {
+    /// This chat's shared composer draft as another device left it (mesh composer streaming) —
+    /// being edited there right now, or settled and waiting to be picked up here.
+    private var sharedComposerDraft: ComposerTypingState? {
         store.composerTypingBySession[sessionID]
+    }
+
+    /// Another device is editing this chat's composer right now. While present, this composer is
+    /// locked and renders the incoming draft above the field; it unlocks when that device stops
+    /// — and the text it left settles into the field (`sharedComposerDraftChanged`).
+    private var remoteTyping: ComposerTypingState? {
+        sharedComposerDraft.flatMap { $0.editing ? $0 : nil }
+    }
+
+    /// This chat's shared draft changed on another device — apply it to the field.
+    ///
+    /// A *settled* entry (the other device stopped typing) moves into the composer: the text
+    /// carries on where they left off, on every device, instead of vanishing with the lock. A
+    /// tombstone means the draft was consumed there (sent) or emptied, so this field empties too
+    /// — but only the part that came from the mesh; anything typed here since stands, and is
+    /// itself the newer shared draft. An `editing` entry applies nothing: it renders live in the
+    /// row above the (locked) field until it settles.
+    private func sharedComposerDraftChanged(
+        from old: ComposerTypingState?, to new: ComposerTypingState?
+    ) {
+        guard let new else {
+            guard old != nil, draft == meshDraft else { return }
+            meshDraft = nil
+            applyMeshDraft("")
+            return
+        }
+        guard !new.editing else { return }
+        meshDraft = new.text
+        applyMeshDraft(new.text)
+    }
+
+    /// Put mesh-sourced text in the composer without streaming it back out (see the `draft`
+    /// `onChange` — `meshDraftEcho` is the one update it swallows).
+    private func applyMeshDraft(_ text: String) {
+        guard draft != text else { return }
+        meshDraftEcho = text
+        draft = text
     }
 
     /// The friendly label for a remote typer, never blank.
@@ -109,8 +151,17 @@ struct SessionDetailView: View {
                 .onAppear {
                     openToken = store.open(sessionID)
                     // Restore any unsent follow-up — the composer keeps what was typed across
-                    // backgrounding, locking, or the view being torn down and remounted.
-                    draft = store.sessionDraft(sessionID)
+                    // backgrounding, locking, or the view being torn down and remounted. With
+                    // nothing kept here, pick up the chat's shared draft instead: another device
+                    // may have left one settled while this phone was away.
+                    let kept = store.sessionDraft(sessionID)
+                    if kept.isEmpty, let shared = sharedComposerDraft, !shared.editing,
+                       !shared.text.isEmpty {
+                        meshDraft = shared.text
+                        applyMeshDraft(shared.text)
+                    } else {
+                        draft = kept
+                    }
                 }
                 // Pass our own id + token so an iPad split-view A→B switch (which may mount B
                 // before A disappears) unsubscribes A without tearing down B's just-opened state —
@@ -126,13 +177,28 @@ struct SessionDetailView: View {
                 }
                 // Stream this composer's draft to the session's host (throttled in the store)
                 // so every other device viewing this chat sees it live and locks its own
-                // composer; an emptied field — including the clear on send — ends the typing
-                // and unlocks them. Leaving the detail ends it too.
+                // composer; an emptied field — including the clear on send — consumes the
+                // shared draft and empties theirs too. Leaving the detail releases the lock
+                // while leaving the text as the chat's shared draft.
                 .onChange(of: draft) { _, text in
-                    store.composerDraftChanged(sessionID, text: text)
+                    // Text this composer just took from the mesh is already the shared draft —
+                    // echoing it back out would claim the editing lock on every other device
+                    // for a change the user never made.
+                    if meshDraftEcho == text {
+                        meshDraftEcho = nil
+                    } else {
+                        meshDraftEcho = nil
+                        store.composerDraftChanged(sessionID, text: text)
+                    }
                     // Durably save the draft (cleared once the field empties, e.g. on send) so it
                     // survives leaving the app — see `RemoteStore.setSessionDraft`.
                     store.setSessionDraft(sessionID, text)
+                }
+                // The other device stopped typing (or its draft was consumed): move its text
+                // down into this field, or clear it — the composer's text is one draft shared
+                // across the mesh.
+                .onChange(of: sharedComposerDraft) { old, new in
+                    sharedComposerDraftChanged(from: old, to: new)
                 }
                 .onDisappear { store.composerDraftEnded(sessionID) }
         }

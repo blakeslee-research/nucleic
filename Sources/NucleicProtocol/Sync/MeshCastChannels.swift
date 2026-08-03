@@ -16,9 +16,10 @@ public enum MeshCastChannel {
     public static let messages = "messages"
     /// Runner eligibility/capacity for mesh dispatch, latest per host. State (key = hostID).
     public static let runnerPresence = "runner.presence"
-    /// Live composer text for a session — who is typing a follow-up right now, and what.
-    /// State (key = sessionID): the latest typer per session; a tombstone clears the key
-    /// (sent / went idle), unlocking every watcher's composer.
+    /// A session's shared composer draft — the text every device's composer holds, plus who (if
+    /// anyone) is editing it right now. State (key = sessionID): the entry locks other composers
+    /// while `editing`, settles into them when the editor stops, and is tombstoned only when the
+    /// draft is actually consumed (sent) or emptied.
     public static let composerTyping = "composer.typing"
 }
 
@@ -364,57 +365,72 @@ public struct RunnerPresence: CastPayload, Equatable {
 
 // MARK: - Live composer typing ("composer.typing", state, key = sessionID)
 
-/// One device's live composer draft for a session (`typeID` `"nucleic.composer.typing.v1"`):
-/// published (throttled) while the user types a follow-up, tombstoned when they send or go
-/// idle. Watchers render `text` live and *lock their own composer* for the session while the
-/// entry is fresh — one typer per session at a time (hence key = sessionID, not per device).
+/// A session's shared composer draft (`typeID` `"nucleic.composer.typing.v1"`) — the text every
+/// device's composer for that session holds, and whether a device is editing it right now.
 ///
-/// The publishing HOST stamps `deviceID`/`deviceName`: a Mac typer publishes as itself; a
+/// The draft is *one* piece of mesh state, not a per-device one (hence key = sessionID): any
+/// device may edit it, and while one does (`editing`, published throttled per keystroke) every
+/// other composer locks and renders the incoming `text` above the field. When the editor stops —
+/// idle, or it closed the chat — the entry is republished with `editing: false`: the same text
+/// then *settles into* every device's composer field and they unlock, so whoever picks it up next
+/// continues from where the last device left off. Only consuming the draft (sending it) or
+/// emptying the field tombstones the key, clearing the text mesh-wide.
+///
+/// The publishing HOST stamps `deviceID`/`deviceName`: a Mac editor publishes as itself; a
 /// phone's typing rides `ClientMsg.composerTyping` and the session's host republishes it on the
 /// phone's behalf (casts are HostMsg-only), stamping the authenticated connection's identity —
 /// a client can't forge who is typing.
 ///
-/// Liveness is dual-guarded: the typer's side tombstones after `idleTimeout` without
-/// keystrokes, and every watcher *also* expires an entry `staleTimeout` after `at` — so a typer
-/// that vanishes mid-word (crash, dropped socket) can never leave composers locked mesh-wide.
+/// Liveness is dual-guarded: the editor's side settles after `idleTimeout` without keystrokes,
+/// and every watcher *also* settles an entry locally `staleTimeout` after `at` — so an editor
+/// that vanishes mid-word (crash, dropped socket) can never leave composers locked mesh-wide,
+/// and what it had streamed is still kept.
 public struct ComposerTypingState: CastPayload, Equatable {
     public static let typeID = "nucleic.composer.typing.v1"
 
-    /// Typing ends after this long without a keystroke: the typer's device (or the host
-    /// relaying a phone) publishes the tombstone that unlocks every watcher.
+    /// Editing ends after this long without a keystroke: the editor's device (or the host
+    /// relaying a phone) republishes the entry settled, which unlocks every watcher and moves
+    /// the text into its composer.
     public static let idleTimeout: TimeInterval = 5
-    /// Watcher-side expiry for an entry that never got its tombstone: `idleTimeout` plus slack
-    /// for one publish interval and transit, so a healthy typer is always tombstoned first.
+    /// Watcher-side settle for an entry whose editor never published one: `idleTimeout` plus
+    /// slack for one publish interval and transit, so a healthy editor always settles first.
     public static let staleTimeout: TimeInterval = idleTimeout + 3
     /// Publish-time throttle: at most one cast per interval while typing (trailing edge kept,
     /// so watchers always converge on the final text).
     public static let minPublishInterval: TimeInterval = 0.25
-    /// Publish-time cap on the streamed draft — a live preview, not a transfer. Truncated,
+    /// Publish-time cap on the shared draft — a composer line, not a transfer. Truncated,
     /// never dropped, so a long draft still locks watchers.
     public static let maxTextChars = 2000
 
     public let sessionID: SessionID
-    /// The typing device (its hostID / paired deviceID) — watchers compare against their own
-    /// identity so the typer never locks itself.
+    /// The device that last touched the draft (its hostID / paired deviceID) — watchers compare
+    /// against their own identity so an editor never locks (or re-adopts from) itself.
     public let deviceID: String
-    /// The typer's friendly name at publish time ("Blake's iPhone", "Studio").
+    /// That device's friendly name at publish time ("Blake's iPhone", "Studio").
     public let deviceName: String
-    /// The draft so far, truncated to `maxTextChars`.
+    /// The shared draft, truncated to `maxTextChars`.
     public let text: String
     public let at: Date
+    /// True while `deviceID` is actively editing: other composers lock and render `text` above
+    /// their field. False once it stops — `text` is then the session's settled draft, which
+    /// every device moves into its own composer and unlocks. Defaults to true when decoding a
+    /// peer that predates settling: it only ever published entries while typing.
+    public let editing: Bool
 
     public init(
-        sessionID: SessionID, deviceID: String, deviceName: String, text: String, at: Date
+        sessionID: SessionID, deviceID: String, deviceName: String, text: String, at: Date,
+        editing: Bool = true
     ) {
         self.sessionID = sessionID
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.text = String(text.prefix(Self.maxTextChars))
         self.at = at
+        self.editing = editing
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sessionID, deviceID, deviceName, text, at
+        case sessionID, deviceID, deviceName, text, at, editing
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -423,23 +439,44 @@ public struct ComposerTypingState: CastPayload, Equatable {
         self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
         self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
         self.at = try c.decodeIfPresent(Date.self, forKey: .at) ?? .distantPast
+        self.editing = try c.decodeIfPresent(Bool.self, forKey: .editing) ?? true
     }
 
-    /// Whether this entry still locks watchers at `now` (watcher-side crash guard).
+    /// Whether an `editing` entry is still recent enough to lock watchers at `now` (the
+    /// watcher-side crash guard; a settled entry never locks, however old).
     public func isFresh(at now: Date) -> Bool {
         now.timeIntervalSince(at) < Self.staleTimeout
+    }
+
+    /// Whether this entry locks other devices' composers at `now`.
+    public func locksComposers(at now: Date) -> Bool { editing && isFresh(at: now) }
+
+    /// This entry with its editing claim dropped — the shared text stands, nobody holds it.
+    /// Published by the editor when it goes idle, and applied locally by a watcher whose editor
+    /// went silent (`staleTimeout`) so its text is kept rather than lost.
+    public func settled() -> ComposerTypingState {
+        editing
+            ? ComposerTypingState(
+                sessionID: sessionID, deviceID: deviceID, deviceName: deviceName, text: text,
+                at: at, editing: false)
+            : self
     }
 }
 
 /// The client→host report riding `ClientMsg.composerTyping`: what this device's composer for
-/// `sessionID` holds right now. `active: false` (send / cleared / went idle) asks the host to
-/// tombstone the session's typing entry. The host stamps the sender's identity from the
-/// authenticated connection — the struct deliberately carries none.
+/// `sessionID` holds right now, and whether it is still editing it. The host stamps the sender's
+/// identity from the authenticated connection — the struct deliberately carries none.
+///
+/// `active: false` ends this device's editing claim, and `text` says what to do with the draft:
+/// non-empty settles it (the host republishes the entry settled, so every composer keeps that
+/// text and unlocks), empty clears it mesh-wide (sent, or the field was emptied — the host
+/// tombstones the key). An older client only ever sends `active: false` with empty text, which
+/// clears exactly as it always did.
 public struct WireComposerTyping: Sendable, Codable, Equatable {
     public let sessionID: SessionID
-    /// The draft so far; ignored when `active` is false.
+    /// The draft so far. With `active: false` it is the text to settle — empty means clear.
     public let text: String
-    /// True while typing continues; false ends it (send or idle).
+    /// True while typing continues; false ends this device's editing claim (settle or clear).
     public let active: Bool
 
     public init(sessionID: SessionID, text: String, active: Bool) {
