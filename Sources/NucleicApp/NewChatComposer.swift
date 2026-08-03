@@ -400,6 +400,7 @@ struct NewChatComposer: View {
                     .buttonStyle(.plain)
                     .help(routedRouteAvailable ? submitMode.detail : routedResolution.reason)
                     .disabled(!canStart)
+                    Divider()
                     PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                 }
                 .frame(width: sendButtonWidth)

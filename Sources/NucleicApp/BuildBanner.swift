@@ -175,7 +175,10 @@ struct ChannelBannerHeader: ViewModifier {
 
     func body(content: Content) -> some View {
         if info.hasChannelBanner {
-            content.foregroundStyle(.white).tint(.white)
+            // `.foregroundStyle` alone recolors the glyph. Also setting `.tint(.white)` here
+            // washes out the button's background chrome toward white in light mode, so it's
+            // intentionally omitted.
+            content.foregroundStyle(.white)
         } else {
             content
         }

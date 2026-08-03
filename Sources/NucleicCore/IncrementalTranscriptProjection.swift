@@ -29,8 +29,10 @@ import Foundation
 ///    only falls where the last folded *top-level* item is a hard separator — a visible non-tool
 ///    row that a future tool call can't merge across. Subagent-owned events create nothing at the
 ///    top level, so they neither open nor close a run there (partitioning routes them into their
-///    Task card's `children`); debug rows, foldable lock notes, and empty redacted-thinking rows
-///    are transparent to runs and therefore to this rule too.
+///    Task card's `children`); debug rows and empty redacted-thinking rows are transparent to runs
+///    and therefore to this rule too. A *foldable lock note* is treated as run-continuing rather
+///    than transparent: it can fold onto a card that comes after it (rule 5), so it must not be
+///    sealed away from one — and forbidding a seam only ever removes candidates, never adds one.
 /// 4. **No thinking-tokens meter is split.** `flatItems` coalesces a run of
 ///    `system/thinking_tokens` pings into one live `.thinkingTokens` meter that stays open across
 ///    interleaved thinking deltas; the whole ping run is kept on one side of the seam (its
@@ -41,6 +43,9 @@ import Foundation
 ///    note that path-matches a sealed edit folds into `lockLines` under that call's id, exactly
 ///    where a whole-stream fold would put it. No lag heuristic, no divergence. (The macOS
 ///    projection carries lock lines *beside* the items, so no sealed item ever needs patching.)
+///    In the other direction — a Codex write, whose card is synthesized from the `fileChange` the
+///    patch emits *after* its gate took the lock — the note folds forward onto a card that has not
+///    arrived yet, which rule 3's treatment of lock notes is what keeps on this side of the seam.
 /// 6. **`worktreeRoot` is a carried input.** Lock-path normalization bakes the root into sealed
 ///    display folds, so a different root on a later update refolds the display consumer. (Only
 ///    the display consumer: the seam itself and the units consumer are root-independent.)
@@ -635,10 +640,11 @@ public final class IncrementalTranscriptProjection {
                     creations[r] = .separator
                 }
             case .fileChange(let change):
-                // Folded (dropped) when it belongs to a call in view; a standalone row otherwise.
+                // Folded (dropped) when it belongs to a call in view; otherwise it projects to a
+                // synthetic `Edit` **tool** card that coalesces with its neighbors like any other.
                 if owner == nil {
                     if let id = change.toolCallID, seenToolItem.contains(id) { break }
-                    creations[r] = .separator
+                    creations[r] = .tool
                 }
             case .toolCallInputDelta:
                 break  // creates nothing — the completion carries the assembled input
@@ -657,9 +663,13 @@ public final class IncrementalTranscriptProjection {
                 creations[r] = .transparent  // passthrough debug rows, held aside from runs
             case .note(let note):
                 if owner == nil {
-                    // A lock note with paths may fold onto an edit card (dropping it can fuse
-                    // the runs around it) → transparent; every other note is a hard row.
-                    if let lock = note.lock, !lock.paths.isEmpty { creations[r] = .transparent }
+                    // A lock note with paths may fold onto an edit card — dropping it fuses the
+                    // runs around it, and it can fold *forward* onto a card that anchors after its
+                    // lock (a Codex write, `foldLockNotes`). Classifying it as `.tool` is what
+                    // forbids a seam between the note and that still-unseen card; it only ever
+                    // removes candidate seams, so the sealed prefix stays a valid one. Every other
+                    // note is a hard row.
+                    if let lock = note.lock, !lock.paths.isEmpty { creations[r] = .tool }
                     else { creations[r] = .separator }
                 }
             case .raw:
@@ -1125,8 +1135,10 @@ final class ScopeChildProjection {
                 spans[result.toolCallID]?.resultSeen = true
                 if !seenToolItem.contains(result.toolCallID) { creations[r] = .separator }
             case .fileChange(let change):
+                // Unmatched, it projects to a synthetic `Edit` tool card that coalesces with its
+                // neighbors (`flatItems`), so it opens a run rather than separating one.
                 if let id = change.toolCallID, seenToolItem.contains(id) { break }
-                creations[r] = .separator
+                creations[r] = .tool
             case .toolCallInputDelta:
                 break  // creates nothing (and never appears in a scope list anyway)
             case .usage, .rateLimit, .codexUsage, .turnCompleted, .raw:

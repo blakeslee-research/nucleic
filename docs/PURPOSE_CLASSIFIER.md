@@ -1068,6 +1068,14 @@ teacher agreement 78.52%. The gain proves the cache and objective are effective 
 move the model; the remaining primary gap rejects the current representation/objective.
 No deep frozen evaluation was performed, and the result does not unlock ModernBERT large.
 
+Deep Metal training is now exactly pausable. `train_deep_mlx.py` traps `SIGINT`/`SIGTERM`
+after the current optimizer step and atomically writes model, AdamW/schedule state,
+epoch/batch cursor, shuffle order, accumulated losses, RNG, best-selection state, and
+history to `<output>/resume/`. `--resume-training <output>/resume` restores the saved
+arguments by itself, verifies hashes for both dataset splits and the optional teacher
+cache, and continues at the next unprocessed batch. A second interrupt remains the
+force-stop escape hatch; successful completion deletes the multi-GB optimizer resume copy.
+
 The bundled v1 W8A8 model remains historical deployed/runtime evidence only. Its old label
 contract was deliberately invalidated; it is not a Sol-high v2 candidate and must not be
 used as the teacher of truth for a new candidate cycle.

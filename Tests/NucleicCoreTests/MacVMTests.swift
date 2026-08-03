@@ -1534,7 +1534,7 @@ import UniformTypeIdentifiers
         let script = try String(contentsOf: provisioner, encoding: .utf8)
 
         let includedAppsInstalled = try #require(
-            script.range(of: "sudo /usr/bin/ditto \"$app\" \"$dest\""))
+            script.range(of: "install_app_bundle \"$app\" \"$dest\""))
         let commonPackagesInstalled = try #require(
             script.range(of: "/bin/bash \"$PKG_INSTALLER\""))
         let metalDownloaded = try #require(
@@ -1571,7 +1571,7 @@ import UniformTypeIdentifiers
             contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
             encoding: .utf8)
 
-        #expect(script.contains(#"sudo /usr/bin/ditto "$app" "$dest""#))
+        #expect(script.contains(#"install_app_bundle "$app" "$dest""#))
         #expect(script.contains("no full Xcode in /Applications — refusing to publish"))
         #expect(script.contains("xcodebuild is missing"))
         #expect(script.contains("import SwiftUI"))
@@ -1582,6 +1582,39 @@ import UniformTypeIdentifiers
         for tool in ["node", "npm", "python3", "rustc", "cargo", "go", "git", "cmake"] {
             #expect(script.contains(" \(tool)"))
         }
+    }
+
+    /// `ditto` cannot copy a symlink that lives on the virtiofs provisioning share: copyfile(3) opens
+    /// the link itself (O_SYMLINK) to carry its metadata, virtiofs vnodes can't be opened that way, and
+    /// the kernel answers ELOOP. A staged Xcode-beta.app failed on all 11152 of its symlinks — one
+    /// error each, every regular file fine — so `ditto` exited 1 and Phase 7½ aborted every base build
+    /// at "failed to install required Xcode-beta.app". No bundle may be dittoed straight off the share.
+    @Test func macOSGuestProvisionerCopiesSharedBundlesWithoutDittoingSymlinks() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        // Both bundle installs — the operator's apps + required Xcode, and the native agent — go
+        // through the one helper, and nothing dittos a share path directly any more.
+        #expect(script.contains(#"install_app_bundle "$app" "$dest""#))
+        #expect(script.contains(#"install_app_bundle "$AGENT_APP_SRC" "$AGENT_APP_DEST""#))
+        #expect(!script.contains(#"ditto "$app" "$dest""#))
+        #expect(!script.contains(#"ditto "$AGENT_APP_SRC" "$AGENT_APP_DEST""#))
+
+        // The helper probes the source filesystem with a real symlink instead of assuming, and keeps
+        // `ditto` wherever it still works (a local stage) — `cp -Rp` re-creates links with
+        // readlink()/symlink() and never opens them.
+        #expect(script.contains("ditto_preserves_symlinks_in()"))
+        #expect(script.contains(#"/bin/ln -s nucleic-probe-target "$probe/link""#))
+        #expect(script.contains(#"sudo /bin/cp -Rp "$src" "$dest""#))
+        #expect(script.contains(#"sudo /usr/bin/ditto "$AGENT_STAGE/NucleicVMAgent.app""#))
+
+        // A copier that silently dropped Xcode's links would leave an Xcode that looks installed and
+        // fails much later, so a link-less required bundle is fatal — as is no agent bundle at all.
+        #expect(script.contains("has no symlinks — the copy did not preserve them; aborting"))
+        #expect(script.contains("could not install $AGENT_APP_DEST"))
     }
 
     /// A copied-in Xcode is unusable until its license is accepted by root, and an agent exec has no

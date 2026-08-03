@@ -2998,24 +2998,35 @@ struct SessionDetailView: View {
     /// stays in step throughout the grow/collapse animation.
     private var floatingBottomCluster: some View {
         VStack(spacing: 0) {
-            if let approval = store.openApprovals.first {
-                Group {
-                    if approval.toolName == AskUserQuestion.toolName,
-                        let questions = AskUserQuestion.questions(from: approval.input)
-                    {
-                        AskUserQuestionBar(request: approval, questions: questions)
-                    } else {
-                        ApprovalBar(request: approval)
+            // This slot remains mounted while its child transitions, so the fade mask stays fixed
+            // at the composer's top edge instead of travelling with the request contents.
+            ZStack(alignment: .bottom) {
+                if let approval = store.openApprovals.first {
+                    Group {
+                        if approval.toolName == AskUserQuestion.toolName,
+                            let questions = AskUserQuestion.questions(from: approval.input)
+                        {
+                            AskUserQuestionBar(request: approval, questions: questions)
+                        } else {
+                            ApprovalBar(request: approval)
+                        }
                     }
+                    // The bottom inset is both breathing room and a clear reveal runway. At rest
+                    // the card ends before the gradient; in motion its contents pass through it.
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+                    .id(approval.id)
+                    .transition(ComposerMotion.inputTransition(reduceMotion))
                 }
-                // Keep the attention-tinted request as a focused inset, but let the composer own
-                // the only outer material, corners, and shadow. Its stable identity also resets a
-                // question wizard cleanly when one pending request is replaced by another.
-                .padding(.horizontal, 8)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
-                .id(approval.id)
-                .transition(ComposerMotion.inputTransition(reduceMotion))
+            }
+            .mask(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(
+                        colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 8)
+                }
             }
             composer
         }
@@ -3318,6 +3329,7 @@ struct SessionDetailView: View {
                     .disabled(!canSend || remoteTyping != nil)
                 }
             }
+            Divider()
             PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
         }
         .frame(width: sendButtonWidth)

@@ -280,6 +280,17 @@ public enum TranscriptProjection {
     /// segment (a lock released turns later) still folds under the same tool-call id a
     /// whole-stream fold would put it under. Whole-stream callers pass the default `[]`, which
     /// leaves the behavior exactly as before.
+    ///
+    /// **Cards that anchor after their lock.** Backward-only matching assumes the edit's card is
+    /// already in view when its lock note lands — true for Claude and Grok, whose card anchors at
+    /// the tool-use *start*, before the permission gate acquires. A Codex write has no such start:
+    /// its card is synthesized from the `fileChange` the patch emits *after* it applies, while the
+    /// `PreToolUse` edit gate (LOCKING §4.6) takes the lock before it — so `waiting`/`acquired`
+    /// always precede the card and a backward scan finds nothing. A path that misses backward
+    /// therefore also scans *forward*, and only onto file-change cards (``isFileChangeCard``) —
+    /// the ones that anchor late by construction — stopping at the first row that is neither such
+    /// a card, another foldable lock note, nor an invisible row. A Claude note that precedes its
+    /// card (a lock reconstructed at launch) keeps its existing standalone rendering.
     static func foldLockNotes(
         _ flat: [TranscriptItem], worktreeRoot: String?, priorEdits: [PriorEdit] = []
     ) -> (items: [TranscriptItem], lockLines: [String: [NoteLock]]) {
@@ -323,6 +334,23 @@ public enum TranscriptProjection {
                         break
                     }
                 }
+                if hitID == nil {
+                    // Still nothing behind: the edit may be one whose card anchors *after* its
+                    // lock (a Codex write — see the doc comment). Scan forward across this note's
+                    // sibling lock notes and any invisible row, and stop at the first row that
+                    // isn't a file-change card, so the match stays inside the adjacent run of
+                    // writes the lock was taken for.
+                    forward: for j in (i + 1)..<flat.count {
+                        if flat[j].rendersNothing || isFoldableLockNote(flat[j]) { continue }
+                        guard let edit = editsByIndex[j], isFileChangeCard(edit.id) else {
+                            break forward
+                        }
+                        if edit.paths.contains(where: { ConflictDetector.pathsOverlap($0, path) }) {
+                            hitID = edit.id
+                            break forward
+                        }
+                    }
+                }
                 guard let hitID else { matchedAll = false; break }
                 if let k = indexByID[hitID] { perCard[k].paths.append(path) }
                 else { indexByID[hitID] = perCard.count; perCard.append((hitID, [path])) }
@@ -336,6 +364,14 @@ public enum TranscriptProjection {
         guard !folded.isEmpty else { return (flat, lockLines) }
         let remaining = flat.enumerated().filter { !folded.contains($0.offset) }.map(\.element)
         return (remaining, lockLines)
+    }
+
+    /// Whether `item` is a lock-lifecycle note that ``foldLockNotes`` itself considers — the rows a
+    /// forward scan steps over, since the notes bracketing one edit (waiting, then acquired) arrive
+    /// back to back and must all reach the same card.
+    static func isFoldableLockNote(_ item: TranscriptItem) -> Bool {
+        guard case .event(let event) = item, case .note(let note) = event.kind else { return false }
+        return !(note.lock?.paths.isEmpty ?? true)
     }
 
     /// Make a raw tool-call path comparable to a lock note's repo-relative path: strip the worktree
@@ -421,6 +457,31 @@ public enum TranscriptProjection {
         default:
             return item
         }
+    }
+
+    /// Prefix of the tool-call id given to the synthetic card a standalone `fileChange` projects
+    /// to (see ``fileChangeCall(_:seq:)``). Namespaced so `isFileChangeCard` can recognize such a
+    /// card downstream — a backend's own tool-call id never looks like this.
+    static let fileChangeCardIDPrefix = "file-change-"
+
+    /// Whether `id` belongs to a card synthesized from a standalone `fileChange` rather than to a
+    /// real tool lifecycle. The distinction matters exactly once — in ``foldLockNotes``, where such
+    /// a card anchors *after* the lock it took rather than before it.
+    static func isFileChangeCard(_ id: String) -> Bool { id.hasPrefix(fileChangeCardIDPrefix) }
+
+    /// The synthetic tool call a standalone `fileChange` renders as: an `Edit` on the changed path.
+    /// Codex has no Claude-style Edit/Write lifecycle for its native writes, so normalizing them to
+    /// the same call shape is what lets one set of card, grouping, lock-folding, and summary rules
+    /// serve both backends; the canonical event keeps the precise mutation kind (add/delete/rename).
+    ///
+    /// Keyed by the event's canonical sequence rather than by `FileChange.toolCallID`: one Codex
+    /// patch reports every path it writes as a separate `fileChange` sharing ONE item id, so keying
+    /// on that id would collapse a multi-file patch into a single card and hand the transcript
+    /// duplicate row identities.
+    public static func fileChangeCall(_ change: FileChange, seq: UInt64) -> ToolCall {
+        ToolCall(
+            toolCallID: "\(fileChangeCardIDPrefix)\(seq)", name: "Edit",
+            input: .object(["file_path": .string(change.path)]))
     }
 
     /// Whether `call` spawns a subagent — Claude Code's `Task` tool (and its `Agent` alias).
@@ -717,13 +778,17 @@ public enum TranscriptProjection {
             case .fileChange(let change):
                 // An edit tool's inferred file change just repeats the path already on
                 // that tool's row — fold it in (drop the separate purple "Update <path>"
-                // line) when it belongs to a call in view. A change with no matching call
-                // (other backends, or a replayed transcript) stays a standalone row.
-                if let id = change.toolCallID, indexByKey["tool-\(id)"] != nil {
-                    break
-                } else {
-                    items.append(.event(event))
-                }
+                // line) when it belongs to a call in view.
+                if let id = change.toolCallID, indexByKey["tool-\(id)"] != nil { break }
+                // No call in view: Codex reports its native writes this way — an authoritative
+                // `fileChange` with no tool lifecycle at all (a replayed transcript missing its
+                // call looks the same). Project it as a synthetic `Edit` **tool item**, not a
+                // passthrough event row, so it takes exactly the path a Claude edit takes from
+                // here on: coalescing into a `.toolGroup` with its neighbors, folding its
+                // lock-lifecycle lines onto the card, a prepared presentation, and AI summary.
+                let call = fileChangeCall(change, seq: event.seq)
+                items.append(
+                    .tool(id: call.toolCallID, call: call, result: nil, finished: true, children: []))
             case .toolCallInputDelta:
                 break  // tool name shows on start; full input fills in on completion
             default:
