@@ -29,6 +29,11 @@ struct SessionDetailView: View {
     /// True while a file/image drag hovers the composer, to light up the drop zone.
     @State private var composerDropTargeted = false
     @State private var composerHeight = ChatInputField.restingHeight
+    /// Measured height of the send/stash action column. Below this height the field's own frame
+    /// (with its padding) would be shorter than the column, so the row switches to top alignment —
+    /// otherwise bottom alignment would push the column's top above the field's, overflowing the
+    /// send button above the text entry (see the `HStack` this feeds below).
+    @State private var composerActionColumnHeight: CGFloat = 0
     /// Measured height of the floating bottom cluster — the pending approval card, when there is
     /// one, plus the composer — which hovers over the transcript on Liquid Glass rather than
     /// sitting in the layout beneath it. The transcript reserves this much scroll content below
@@ -3133,7 +3138,10 @@ struct SessionDetailView: View {
                 remoteTypingBar(typing)
                     .padding(.trailing, sendButtonWidth + 8)
             }
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(
+                alignment: composerHeight + 16 < composerActionColumnHeight ? .top : .bottom,
+                spacing: 8
+            ) {
                 // Conversational sessions can always be resumed by sending — even
                 // after an interrupt or an errored turn — so the composer stays
                 // usable whenever a session is open. While a turn runs, sending
@@ -3193,6 +3201,7 @@ struct SessionDetailView: View {
                     }
                 }
             }
+            .onPreferenceChange(ComposerActionColumnHeightKey.self) { composerActionColumnHeight = $0 }
             HStack(spacing: 8) {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
@@ -3347,6 +3356,11 @@ struct SessionDetailView: View {
                 .frame(height: 15)
         }
         .frame(width: sendButtonWidth)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: ComposerActionColumnHeightKey.self, value: proxy.size.height)
+            }
+        }
         .hidden()
         .accessibilityHidden(true)
         .allowsHitTesting(false)
@@ -4613,6 +4627,13 @@ private struct ApprovalDetailBox: View {
 }
 
 private struct ApprovalDetailHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct ComposerActionColumnHeightKey: PreferenceKey {
     static var defaultValue: CGFloat { 0 }
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
