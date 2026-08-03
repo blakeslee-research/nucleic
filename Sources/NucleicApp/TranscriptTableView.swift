@@ -551,6 +551,21 @@ struct TranscriptTableView: NSViewRepresentable {
                     // key the surrounding SwiftUI tree provides. Row-local `.environment`
                     // modifiers inside `content` still win — they apply further in.
                     .transformEnvironment(\.self) { $0 = environment }
+                    // Load-bearing: the hosting view is pinned to the cell, so SwiftUI proposes
+                    // the row exactly the height this coordinator last stored. `Text` honours a
+                    // too-short height proposal by truncating rather than overflowing (the same
+                    // property `UserMessageBubble.probeText` relies on), so without an ideal-size
+                    // measurement the content can never report itself *taller* than its own
+                    // reservation: it is squeezed back into the old height and measures unchanged.
+                    // Every in-place growth then dies silently — a "Show more" disclosure that
+                    // reveals nothing, an under-reserved cold estimate stuck at its estimate.
+                    // Taking the ideal vertical size makes the measurement a pure function of
+                    // (width, content), breaking that feedback loop; width stays flexible so rows
+                    // still wrap at the cell's width. The correction lands inside the very layout
+                    // pass that produced it (`noteHeightOfRows`, zero-duration), so the taller
+                    // content is never presented in the shorter cell — growth costs no
+                    // intermediate frame, and the cell therefore must not clip.
+                    .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                         [weak self] height in
                         self?.noteMeasured(id: id, rawHeight: height)
