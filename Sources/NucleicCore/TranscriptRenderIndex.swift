@@ -940,6 +940,10 @@ public enum TranscriptRenderIndex {
     var firstMessageEvent: [String: AgentEvent] = [:]
     var firstToolEvent: [String: AgentEvent] = [:]
     var resultEvent: [String: AgentEvent] = [:]
+    // Standalone file changes (a Codex write), keyed by the id of the synthetic `Edit` card the
+    // projection gives them: those rows have no tool lifecycle to rebuild from, so the compacted
+    // turn re-emits the original `fileChange` event and lets the projection re-derive the card.
+    var fileChangeEvent: [String: AgentEvent] = [:]
     var latestUsage: AgentEvent?
     for event in preview {
       switch event.kind {
@@ -953,6 +957,9 @@ public enum TranscriptRenderIndex {
         if firstToolEvent[call.toolCallID] == nil { firstToolEvent[call.toolCallID] = event }
       case .toolResult(let result):
         resultEvent[result.toolCallID] = event
+      case .fileChange(let change):
+        fileChangeEvent[
+          TranscriptProjection.fileChangeCall(change, seq: event.seq).toolCallID] = event
       case .usage:
         latestUsage = event
       default:
@@ -985,6 +992,12 @@ public enum TranscriptRenderIndex {
             messageID: id, text: text, isPartial: false,
             parentToolCallID: original.parentToolCallID, routing: original.routing))))
       case .tool(_, let call, let result, let finished, _):
+        // A card synthesized from a standalone `fileChange` replays as that event, not as a tool
+        // lifecycle it never had.
+        if let source = fileChangeEvent[call.toolCallID] {
+          output.append(source)
+          continue
+        }
         guard let source = firstToolEvent[call.toolCallID] else { continue }
         output.append(AgentEvent(
           sessionID: source.sessionID, seq: source.seq, at: source.at,

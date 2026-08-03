@@ -732,14 +732,11 @@ struct TranscriptRow: View, Equatable {
             toolResultRow(result)
         case .fileChange(let change):
             // Codex reports its native writes as standalone `fileChange` events rather than
-            // Claude-style Edit/Write tool lifecycles. Present every such write (add, update,
-            // delete, or rename) through the same tool card as Claude and normalize its
-            // user-facing verb to "Edit"; the canonical event keeps the precise mutation kind.
+            // Claude-style Edit/Write tool lifecycles; the projection normalizes those to the same
+            // synthetic `Edit` card, so this branch is only reached by a surface that renders raw
+            // events without the projection. Built from the shared call so the two agree.
             ToolCallRow(
-                call: ToolCall(
-                    toolCallID: change.toolCallID ?? "file-change-\(event.seq)",
-                    name: "Edit",
-                    input: ["file_path": .string(change.path)]),
+                call: TranscriptProjection.fileChangeCall(change, seq: event.seq),
                 result: nil,
                 finished: true,
                 worktreeRoot: store.openSession?.worktreePath)

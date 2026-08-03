@@ -388,6 +388,52 @@ import Testing
         #expect(lockLines["e1"]?.map(\.state) == [.acquired, .released])
     }
 
+    /// Codex's shape: writes arrive as bare `fileChange` events (no tool lifecycle), and the edit
+    /// gate takes their lock *before* the patch applies — so `waiting`/`acquired` precede the cards
+    /// they fold onto. That forward fold is the one place the seam could split a note from its
+    /// still-unseen card, so every prefix is checked, interleaved with Codex's `Bash` calls.
+    @Test func codexWritesWithPrecedingLockNotes() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "patch two files")
+        s.textFinal("m0", "applying a patch")
+        s.note("Waiting for a lock on src/a.swift, src/b.swift…", lockEvent: true,
+               lock: NoteLock(state: .waiting, paths: ["src/a.swift", "src/b.swift"]))
+        s.note("Lock acquired on src/a.swift, src/b.swift.", lockEvent: true,
+               lock: NoteLock(state: .acquired, paths: ["src/a.swift", "src/b.swift"]))
+        // One patch, two paths, one shared Codex item id — and no Edit/Write lifecycle at all.
+        s.fileChange("item_7", "\(Self.root)/src/a.swift")
+        s.fileChange("item_7", "\(Self.root)/src/b.swift", .add)
+        // A command in the same run: the writes must coalesce with it, not sit apart.
+        s.toolStart("c1", "Bash", .object(["command": .string("swift build")]))
+        s.toolComplete("c1", "Bash", .object(["command": .string("swift build")]))
+        s.result("c1", .string("ok"))
+        s.textFinal("m1", "patched")
+        s.turn()
+        s.user("u1", "ship it")
+        s.textFinal("m2", "landing")
+        s.turn()
+        // The land releases both locks, turns after the cards were sealed.
+        s.note("Lock released on src/a.swift, src/b.swift.", lockEvent: true,
+               lock: NoteLock(state: .released, paths: ["src/a.swift", "src/b.swift"]))
+        s.textFinal("m3", "landed")
+        s.turn()
+        let projector = assertEquivalent(s.events)
+        // Make the claim explicit: both writes are one block, and each card carries the whole
+        // waiting → acquired → released trail for its own path.
+        let (items, lockLines) = projector.update(events: s.events, worktreeRoot: Self.root)
+        let group = items.compactMap { item -> [ToolEntry]? in
+            guard case .toolGroup(_, _, let calls) = item, calls.count == 3 else { return nil }
+            return calls
+        }.first
+        guard let group else { Issue.record("expected one 3-call block (2 writes + Bash)"); return }
+        #expect(group.map(\.call.name) == ["Edit", "Edit", "Bash"])
+        for (entry, path) in zip(group, ["src/a.swift", "src/b.swift"]) {
+            #expect(lockLines[entry.call.toolCallID]?.map(\.state) == [.waiting, .acquired, .released])
+            #expect(lockLines[entry.call.toolCallID]?.allSatisfy { $0.paths == [path] } == true)
+        }
+    }
+
     @Test func multiPathAndUnmatchedLockNotes() {
         let s = Stream()
         s.started()

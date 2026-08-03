@@ -657,6 +657,15 @@ without touching the lock system. Mechanics that matter:
 - **Scope** is locking's own (§4.4): Nucleic Control containers. A host (unsandboxed) codex run starts
   no control server, so there is no gate endpoint to consult — the same boundary the `git`/`gh`
   interceptors have.
+- **In the transcript, the lock precedes the card.** A Claude edit's card anchors at its tool-use
+  *start*, before `canUseTool` acquires, so its `waiting`/`acquired` notes fold *backward* onto a card
+  already in view. A Codex write has no such start: the gate above runs before `apply_patch` applies,
+  and the card is synthesized from the `fileChange` the patch emits *after* it lands (Codex reports
+  its native writes as bare `fileChange` events with no tool lifecycle — `TranscriptProjection`
+  normalizes those to an `Edit` card so they group, summarize, and bracket their locks exactly as a
+  Claude edit does). So those notes fold *forward* instead, onto the adjacent run of file-change
+  cards; the later `released` still folds backward onto the same card. Either way the whole
+  waiting → acquired → released trail rides the card rather than floating beside it.
 
 The `requestApproval` arbitration stays as a second gate for a run whose policy *does* ask; double
 arbitration is free, since a path this session already holds re-grants instantly (§4.2).

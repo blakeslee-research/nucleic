@@ -528,15 +528,61 @@ import Testing
         #expect(call.name == "Edit")
     }
 
-    @Test func unmatchedFileChangeStaysStandalone() {
+    /// Codex reports its native writes as bare `fileChange` events — no Edit/Write tool lifecycle
+    /// to fold into. Such a change projects to the same kind of `Edit` **tool card** a Claude edit
+    /// does, which is what puts both backends on one set of grouping/lock/summary rules.
+    @Test func unmatchedFileChangeBecomesAnEditCard() {
         let items = TranscriptProjection.items([
             makeEvent(seq: 0, kind: .fileChange(
                 FileChange(path: "A.swift", kind: .update, toolCallID: nil))),
         ])
         #expect(items.count == 1)
-        if case .event = items[0] {} else {
-            Issue.record("a file change with no matching call should stay a standalone row")
+        guard case .tool(_, let call, _, let finished, _) = items[0] else {
+            Issue.record("a file change with no matching call should render as an edit card"); return
         }
+        #expect(call.name == "Edit")
+        #expect(call.input["file_path"]?.stringValue == "A.swift")
+        #expect(finished)
+    }
+
+    /// A Codex patch touching several files reports one `fileChange` per path, all sharing one item
+    /// id. Each must get its own card (identified per event, not per item id) and the run must
+    /// coalesce into a single block — the same card a run of Claude edits produces.
+    @Test func codexFileChangesCoalesceIntoOneGroup() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .fileChange(
+                FileChange(path: "A.swift", kind: .update, toolCallID: "item_7"))),
+            makeEvent(seq: 1, kind: .fileChange(
+                FileChange(path: "B.swift", kind: .add, toolCallID: "item_7"))),
+            makeEvent(seq: 2, kind: .fileChange(
+                FileChange(path: "C.swift", kind: .delete, toolCallID: "item_7"))),
+        ])
+        #expect(items.count == 1)
+        guard case .toolGroup(_, _, let calls) = items[0] else {
+            Issue.record("expected the three writes to coalesce into one block"); return
+        }
+        #expect(calls.count == 3)
+        #expect(calls.map { $0.call.input["file_path"]?.stringValue } == ["A.swift", "B.swift", "C.swift"])
+        // Distinct row identities, despite the one shared Codex item id.
+        #expect(Set(calls.map(\.call.toolCallID)).count == 3)
+    }
+
+    /// A Codex write coalesces with the ordinary tool calls around it exactly as a Claude edit
+    /// does, instead of splitting the run into three separate cards.
+    @Test func codexFileChangeCoalescesWithNeighbouringToolCalls() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "t1", name: "Read", input: ["file_path": "A.swift"]))),
+            makeEvent(seq: 1, kind: .fileChange(
+                FileChange(path: "A.swift", kind: .update, toolCallID: "item_7"))),
+            makeEvent(seq: 2, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "t2", name: "Bash", input: ["command": "swift build"]))),
+        ])
+        #expect(items.count == 1)
+        guard case .toolGroup(_, _, let calls) = items[0] else {
+            Issue.record("expected the write to join the surrounding run"); return
+        }
+        #expect(calls.map(\.call.name) == ["Read", "Edit", "Bash"])
     }
 
     // MARK: - Subagent (orchestration) nesting
@@ -799,6 +845,78 @@ import Testing
         // The two edits still coalesce (the release folded away, not splitting the run).
         #expect(items.count == 1)
         if case .toolGroup = items[0] {} else { Issue.record("expected the two edits to coalesce") }
+    }
+
+    private func codexChange(_ seq: UInt64, _ path: String, id: String = "item_7") -> AgentEvent {
+        makeEvent(seq: seq, kind: .fileChange(
+            FileChange(path: path, kind: .update, toolCallID: id)))
+    }
+
+    /// A Codex write's card is synthesized from the `fileChange` the patch emits *after* it applies,
+    /// while the PreToolUse gate takes its lock *before* — so `waiting`/`acquired` precede the card
+    /// and a backward-only scan would leave them as free-floating rows above it. They fold forward
+    /// onto the card instead, and the later `released` still folds backward onto the same card, so
+    /// the whole trail rides the block exactly as it does for a Claude edit.
+    @Test func lockNotesPrecedingACodexWriteFoldOntoItsCard() {
+        let (items, lockLines) = TranscriptProjection.items([
+            lockNote(0, .waiting, ["A.swift"]),
+            lockNote(1, .acquired, ["A.swift"]),
+            codexChange(2, "A.swift"),
+            lockNote(3, .released, ["A.swift"]),
+        ], worktreeRoot: nil)
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _, _) = items[0], call.name == "Edit" else {
+            Issue.record("expected only the synthesized edit card to remain"); return
+        }
+        #expect(lockLines[call.toolCallID]?.map(\.state) == [.waiting, .acquired, .released])
+    }
+
+    /// One patch, several files: the pre-write lock note names every path it took, and each path
+    /// folds onto its own card inside the block — the multi-file split the backward scan already
+    /// does for a turn-end release, in the forward direction.
+    @Test func multiFileLockNoteSplitsAcrossCodexWriteCards() {
+        let (items, lockLines) = TranscriptProjection.items([
+            lockNote(0, .acquired, ["A.swift", "B.swift"]),
+            codexChange(1, "A.swift"),
+            codexChange(2, "B.swift"),
+        ], worktreeRoot: nil)
+        #expect(items.count == 1)
+        guard case .toolGroup(_, _, let calls) = items[0], calls.count == 2 else {
+            Issue.record("expected the two writes to coalesce"); return
+        }
+        #expect(lockLines[calls[0].call.toolCallID]?.first?.paths == ["A.swift"])
+        #expect(lockLines[calls[1].call.toolCallID]?.first?.paths == ["B.swift"])
+    }
+
+    /// Forward folding is bounded to the adjacent run of writes: a lock note separated from the
+    /// write by an ordinary row has no card to bracket and stays standalone, exactly as before.
+    @Test func lockNoteSeparatedFromACodexWriteStaysStandalone() {
+        let (items, lockLines) = TranscriptProjection.items([
+            lockNote(0, .acquired, ["A.swift"]),
+            makeEvent(seq: 1, kind: .assistantText(
+                TextChunk(messageID: "m0", text: "editing now", isPartial: false))),
+            codexChange(2, "A.swift"),
+        ], worktreeRoot: nil)
+        #expect(lockLines.isEmpty)
+        #expect(items.count == 3)
+        guard case .event(let event) = items[0], case .note = event.kind else {
+            Issue.record("expected the separated lock note to remain a standalone row"); return
+        }
+    }
+
+    /// Forward folding is scoped to cards that anchor after their lock. A Claude edit's card is
+    /// already in view when its lock note lands, so a note that *precedes* one (a lock
+    /// reconstructed at launch) keeps its existing standalone rendering.
+    @Test func lockNotePrecedingAClaudeEditCardStaysStandalone() {
+        let (items, lockLines) = TranscriptProjection.items([
+            lockNote(0, .acquired, ["A.swift"]),
+            toolEvent(1, "t1", "Edit", "A.swift"),
+        ], worktreeRoot: nil)
+        #expect(lockLines.isEmpty)
+        #expect(items.count == 2)
+        guard case .event(let event) = items[0], case .note = event.kind else {
+            Issue.record("expected the lock note to stay standalone above the edit"); return
+        }
     }
 
     /// A partial match (some paths land on a card, some don't) stays a single standalone row rather
