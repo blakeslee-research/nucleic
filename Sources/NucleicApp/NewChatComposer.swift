@@ -47,6 +47,11 @@ struct NewChatComposer: View {
     var maxEntryHeight: CGFloat?
 
     @State private var composerHeight = ChatInputField.restingHeight
+    /// Measured height of the send/stash action column. Below this height the field's own frame
+    /// (with its padding) would be shorter than the column, so the row switches to top alignment —
+    /// otherwise bottom alignment would push the column's top above the field's, overflowing the
+    /// send button above the text entry (see the `HStack` this feeds below).
+    @State private var composerActionColumnHeight: CGFloat = 0
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
     /// first message of the new chat; materialized into its worktree once it's created.
     @State private var attachments: [ComposerAttachment] = []
@@ -348,7 +353,10 @@ struct NewChatComposer: View {
                 ComposerAttachmentBar(attachments: $attachments)
                     .padding(.trailing, sendButtonWidth + 8)
             }
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(
+                alignment: entryFrameHeight + 16 < composerActionColumnHeight ? .top : .bottom,
+                spacing: 8
+            ) {
                 ChatInputField(
                     text: $draft,
                     placeholder: ephemeralMode ? "Start a scratch chat…" : "Start a new chat…",
@@ -404,7 +412,14 @@ struct NewChatComposer: View {
                     PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                 }
                 .frame(width: sendButtonWidth)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: ComposerActionColumnHeightKey.self, value: proxy.size.height)
+                    }
+                }
             }
+            .onPreferenceChange(ComposerActionColumnHeightKey.self) { composerActionColumnHeight = $0 }
             HStack(spacing: 8) {
                 autoToggle
                 // Shipping implies Auto, so the Ship toggle is only meaningful when Auto
@@ -1649,5 +1664,12 @@ enum LocalMachine {
             else { return false }
             return type == kIOPSInternalBatteryType
         }
+    }
+}
+
+private struct ComposerActionColumnHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
