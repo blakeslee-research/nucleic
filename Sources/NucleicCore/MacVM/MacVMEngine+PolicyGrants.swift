@@ -398,8 +398,8 @@ extension MacVMEngine {
         // A click POINT for a menu label — robust to Vision merging a whole menu bar into ONE line
         // ("Recovery File Edit Utilities Window"). First try a line that IS the label (its box center);
         // else find a line that CONTAINS the label and estimate the label's x by its character offset
-        // within that line's box. This is what makes "Utilities"/"Terminal" clickable whether Vision
-        // splits the menu into per-item boxes (some frames) or merges it (others).
+        // within that line's box. This is what makes "Utilities" findable whether Vision splits the
+        // menu into per-item boxes (some frames) or merges it (others).
         func pointForLabel(_ recognized: [(text: String, box: CGRect)], _ label: String)
             -> (x: Int, y: Int)?
         {
@@ -420,14 +420,6 @@ extension MacVMEngine {
             }
             return nil
         }
-        func clickPoint(_ point: (x: Int, y: Int)) async {
-            await surface.send(name: Self.baseRecoverySurfaceName, .move(x: point.x, y: point.y))
-            await pause(0.2)
-            await surface.send(
-                name: Self.baseRecoverySurfaceName,
-                .click(x: point.x, y: point.y, button: .left, count: 1))
-        }
-
         let deadline = Date().addingTimeInterval(timeout)
         let agentPassword = try? resolveAgentPassword()
         let user = MacVMSettings.sshUser
@@ -476,24 +468,18 @@ extension MacVMEngine {
             let inRecoveryWindow = ["Restore", "Reinstall", "Disk Utility", "Time Machine"]
                 .contains { Self.fuzzyContains(joined, $0) }
 
-            // (a) Inside recoveryOS: open Terminal from the MENU BAR — Utilities ▸ Terminal. This is the
-            //     ONLY correct way in; the center list must never be activated. Checked first, so a frame
-            //     that reads the menu bar wins over the center-window guard below. `pointForLabel` finds
-            //     "Utilities" even when Vision merges the whole menu bar into one line.
-            if let utilities = pointForLabel(recognized, "Utilities") {
-                await clickPoint(utilities)
-                await pause(1.2)  // let the menu drop before re-reading it
-                if let terminal = pointForLabel(await lines(), "Terminal") {
-                    await clickPoint(terminal)
-                    await pause(3.5)  // Terminal cold-launch in recoveryOS
-                    await runInRecoveryTerminal(
-                        surface: surface, command: command, agentPassword: agentPassword)
-                    return
-                }
-                // Menu didn't reveal Terminal (OCR/timing miss) — close it and retry from the top.
-                await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "esc"))
-                await pause(0.8)
-                continue
+            // (a) Inside recoveryOS: open Terminal with the Utilities ▸ Terminal KEY EQUIVALENT
+            //     (⌘⇧T). No menu click, no second OCR pass to find the "Terminal" row — the one
+            //     thing OCR still has to do is confirm we ARE in recoveryOS, which the "Utilities"
+            //     menu-bar label does (`pointForLabel` finds it even when Vision merges the whole
+            //     menu bar into one line). The center list must never be activated, so this is
+            //     checked first: a frame that reads the menu bar wins over the center-window guard.
+            if pointForLabel(recognized, "Utilities") != nil {
+                await surface.send(name: Self.baseRecoverySurfaceName, .key(chord: "cmd+shift+t"))
+                await pause(3.5)  // Terminal cold-launch in recoveryOS
+                await runInRecoveryTerminal(
+                    surface: surface, command: command, agentPassword: agentPassword)
+                return
             }
 
             // (b) The Apple-silicon STARTUP PICKER ("Macintosh HD" + "Options"). Detected by OCR, but
@@ -559,7 +545,7 @@ extension MacVMEngine {
         throw MacVMError.provisionFailed(
             "could not reach recoveryOS Terminal to run `\(command)` within \(Int(timeout))s "
                 + "(the fully-automated Recovery navigation did not get past the startup picker / "
-                + "Utilities → Terminal path). Host-side frames of the stuck screen: \(diagDir.path)")
+                + "⌘⇧T Terminal shortcut). Host-side frames of the stuck screen: \(diagDir.path)")
     }
 
     /// Save one non-empty framebuffer grab of the recovery boot into `dir`. A real actor method (not a
