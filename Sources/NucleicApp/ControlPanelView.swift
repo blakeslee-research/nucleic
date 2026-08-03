@@ -191,42 +191,52 @@ struct SidebarControlPanel: View {
                         Text(containerStatusText(c)).font(.caption2).foregroundStyle(.secondary)
                     }
                 } else {
+                    // One block per container: identity row, then that box's OWN meters. With Agent
+                    // Lifecycle Protection on there are several sandboxes with independent loads, so
+                    // the meters have to ride each row rather than the section — a single pair under
+                    // the list could only ever describe one of them.
                     ForEach(c.entries) { entry in
-                        HStack(spacing: 6) {
-                            Circle().fill(entry.running ? palette.success : palette.attention)
-                                .frame(width: 8, height: 8)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(entry.typeLabel).font(.callout).lineLimit(1)
-                                Text(entry.name).font(.caption2).foregroundStyle(.secondary)
-                                    .lineLimit(1).truncationMode(.middle)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Circle().fill(entry.running ? palette.success : palette.attention)
+                                    .frame(width: 8, height: 8)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(entry.typeLabel).font(.callout).lineLimit(1)
+                                    Text(entry.name).font(.caption2).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer(minLength: 8)
+                                Text(Self.statusText(for: entry))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .help(Self.statusDetail(for: entry))
                             }
-                            Spacer(minLength: 8)
-                            Text(statusText(running: entry.running, in: c))
-                                .font(.caption2).foregroundStyle(.secondary)
+                            // CPU count and RAM allocation are intentionally not shown: nucleic-control
+                            // containers auto-manage resources (allocated at the host maximum), so those
+                            // figures are constant and uninformative. The live agent count rides the row
+                            // above instead (see `statusText(for:)`); this real-time load meter remains,
+                            // since it reflects actual usage rather than the fixed ceiling.
+                            //
+                            // Resource monitor: live CPU + RAM of THIS container, color-coded by load
+                            // (green < 70%, amber 70–89%, red 90%+). Present only while running and the
+                            // probe succeeded — RAM nearing 100% precedes a status-137 OOM kill.
+                            if let usage = entry.usage {
+                                VStack(spacing: 4) {
+                                    ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                                    ResourceMeter(
+                                        label: "RAM", percent: usage.memoryPercent,
+                                        detail: Self.memoryDetail(usage))
+                                }
+                                .padding(.leading, 14)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
                         }
+                        .padding(.vertical, 2)
+                        // The meters arrive a beat after the row (the usage probe is async and
+                        // non-blocking), so fade them in rather than letting them pop the row taller.
+                        .animation(.easeInOut(duration: 0.28), value: entry.usage != nil)
                     }
                 }
-                if c.serviceEnabled {
-                    // CPU count and RAM allocation are intentionally not shown: nucleic-control
-                    // containers auto-manage resources (allocated at the host maximum), so those
-                    // figures are constant and uninformative. The live active-session count rides
-                    // the container row above instead (see `statusText`); the real-time load meter
-                    // below remains, since it reflects actual usage rather than the fixed ceiling.
-                    //
-                    // Resource monitor: live CPU + RAM of the running container, color-coded by load
-                    // (green < 70%, amber 70–89%, red 90%+). Present only while running and the probe
-                    // succeeded — RAM nearing 100% is the lead-up to a status-137 OOM kill.
-                    if let usage = c.usage {
-                        VStack(spacing: 4) {
-                            ResourceMeter(label: "CPU", percent: usage.cpuPercent)
-                            ResourceMeter(
-                                label: "RAM", percent: usage.memoryPercent,
-                                detail: Self.memoryDetail(usage))
-                        }
-                        .padding(.top, 4)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-                } else {
+                if !c.serviceEnabled {
                     Text("The container service isn't available on this machine, so Nucleic "
                         + "Control sessions can't run here.")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -234,9 +244,6 @@ struct SidebarControlPanel: View {
                 }
             }
             .padding(.vertical, 4)
-            // The meters arrive a beat after the section (the usage probe is async and non-blocking),
-            // so fade the pair in rather than letting them pop the section taller.
-            .animation(.easeInOut(duration: 0.28), value: c.usage != nil)
         }
     }
 
@@ -247,20 +254,31 @@ struct SidebarControlPanel: View {
         return .secondary
     }
 
+    /// Trailing status for the generic placeholder row — the only case with no container to describe,
+    /// so it stays a plain lifecycle word.
     private func containerStatusText(_ c: ControlContainerInfo) -> String {
         if !c.serviceEnabled { return "Service off" }
-        if c.running { return statusText(running: true, in: c) }
+        if c.running { return "Running" }
         if c.exists { return "Stopped" }
         return "Not created"
     }
 
-    /// Trailing status for a running container row. Once any Control session is active, the live
-    /// session count replaces a bare "Running" — with the (maxed-out) CPU/RAM figures hidden, the
-    /// active-session count is the at-a-glance signal worth surfacing. Idle running falls back to
-    /// "Running"; not-running falls back to "Stopped".
-    private func statusText(running: Bool, in c: ControlContainerInfo) -> String {
-        guard running else { return "Stopped" }
-        return c.activeSessions > 0 ? "\(c.activeSessions) active" : "Running"
+    /// Trailing status for one container row, scoped to **that** box. "N active" counts the agent
+    /// processes running in it right now (not chats app-wide — with Agent Lifecycle Protection on,
+    /// each family's sandbox has its own tally); a box holding only idle chats says "N idle", and an
+    /// empty running box falls back to "Running".
+    private static func statusText(for entry: ControlContainerEntry) -> String {
+        guard entry.running else { return "Stopped" }
+        if entry.activeSessions > 0 { return "\(entry.activeSessions) active" }
+        if entry.sessions > 0 { return "\(entry.sessions) idle" }
+        return "Running"
+    }
+
+    /// Tooltip spelling out the row's tally, so "2 active" can't be misread as an app-wide count.
+    private static func statusDetail(for entry: ControlContainerEntry) -> String {
+        guard entry.running else { return "This container isn't running." }
+        let chats = "\(entry.sessions) chat\(entry.sessions == 1 ? "" : "s") in this container"
+        return "\(chats) · \(entry.activeSessions) with an agent running right now."
     }
 
     /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip.

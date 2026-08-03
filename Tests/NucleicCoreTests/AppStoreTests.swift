@@ -2590,6 +2590,36 @@ struct AppStoreTests {
         #expect(snap.activity.contains { $0.kind == "commit" && $0.sessionID == s })
     }
 
+    @Test func controlContainerRowsAttributeSessionsPerBox() async throws {
+        // With Agent Lifecycle Protection on, each agent family runs in its own sandbox, so a
+        // container row must tally only the chats that land in THAT box — the panel used to show one
+        // app-wide count on every row. Same routing the spawn path uses, so the two can't drift.
+        let claude = AppStore.controlBoxAttribution(backend: .claudeCode, status: .running, split: true)
+        let codex = AppStore.controlBoxAttribution(backend: .codex, status: .running, split: true)
+        #expect(claude.logicalName == ContainerManager.claudeControlContainerName)
+        #expect(codex.logicalName == ContainerManager.codexControlContainerName)
+        #expect(claude.logicalName != codex.logicalName)
+
+        // Protection off: every backend shares the one primary container, so both land on one row.
+        #expect(
+            AppStore.controlBoxAttribution(backend: .claudeCode, status: .running, split: false)
+                .logicalName == ContainerManager.sharedControlContainerName)
+        #expect(
+            AppStore.controlBoxAttribution(backend: .codex, status: .running, split: false)
+                .logicalName == ContainerManager.sharedControlContainerName)
+
+        // "Active" is an agent process, not a live chat: a turn in flight (or blocked on an approval)
+        // counts; a chat parked waiting for the user does not.
+        #expect(AppStore.controlBoxAttribution(
+            backend: .claudeCode, status: .running, split: true).agentRunning)
+        #expect(AppStore.controlBoxAttribution(
+            backend: .claudeCode, status: .awaitingApproval, split: true).agentRunning)
+        #expect(!AppStore.controlBoxAttribution(
+            backend: .claudeCode, status: .awaitingInput, split: true).agentRunning)
+        #expect(!AppStore.controlBoxAttribution(
+            backend: .claudeCode, status: .finished, split: true).agentRunning)
+    }
+
     /// Liveness regression (LOCKING §4.4): the release-reconcile driver must keep detecting
     /// landings across the lock system going fully idle. A lone holder (no waiter forcing the loop
     /// alive) acquires, its work lands by an agent-style merge, and the driver releases it with an

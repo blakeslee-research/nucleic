@@ -82,7 +82,13 @@ extension MacVMEngine {
     //      Metal toolchain, or a failed SwiftUI typecheck abort provisioning. Core brew tools are also
     //      resolved before sealing. v12 could stamp a base usable after any of those failures, so
     //      force every such base through the verified recipe.
-    public static let macOSProvisioningRecipe = 13
+    // v14: with BOTH Xcode.app and Xcode-beta.app on the host, the base now bakes in the NEWER of the
+    //      two by version instead of always the stable one, and the guest's Phase 7⅞ selects the newest
+    //      /Applications/Xcode*.app rather than the first. v13 bases could be sealed around a released
+    //      Xcode that can't build against a beta macOS's SDK (the very reason the operator installed
+    //      Xcode-beta) — and the inverse, a stale leftover beta, was already possible whenever the
+    //      stable Xcode was absent. Re-derive the choice on every base.
+    public static let macOSProvisioningRecipe = 14
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

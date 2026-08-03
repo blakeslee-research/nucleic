@@ -269,6 +269,41 @@ struct TranscriptRenderSegmenterTests {
         #expect(grown.last?.range == (TranscriptRenderSegmenter.rowsPerSegment * 5)..<grownCount)
     }
 
+    @Test func streamingTailChangesOnlyItsNativeCellRevision() throws {
+        let settled: [TranscriptItem] = [
+            .assistant(id: "one", text: "settled one", partial: false),
+            .assistant(id: "two", text: "settled two", partial: false),
+        ]
+        let firstTail = TranscriptItem.assistant(
+            id: "tail", text: "partial", partial: true)
+        let nextTail = TranscriptItem.assistant(
+            id: "tail", text: "partial response grew", partial: true)
+        var segmenter = TranscriptRenderSegmenter()
+        let segments = segmenter.update(rowCount: 3)
+        let firstItems = settled + [firstTail]
+        let nextItems = settled + [nextTail]
+        let firstPresentations = TranscriptCardPresentations(
+            tools: [:], groups: [:],
+            nodeRevisions: ["assist-one": 1, "assist-two": 2, "assist-tail": 3],
+            coldToolIDs: [], coldGroupIDs: [])
+        let nextPresentations = TranscriptCardPresentations(
+            tools: [:], groups: [:],
+            nodeRevisions: ["assist-one": 1, "assist-two": 2, "assist-tail": 4],
+            coldToolIDs: [], coldGroupIDs: [])
+
+        let first = TranscriptRenderSegmentContentRevision.make(
+            segments: segments, items: firstItems,
+            cardPresentations: firstPresentations, lockLines: [:])
+        let next = TranscriptRenderSegmentContentRevision.make(
+            segments: segments, items: nextItems,
+            cardPresentations: nextPresentations, lockLines: [:])
+
+        let settledSegment = try #require(segments.first)
+        let tailSegment = try #require(segments.last)
+        #expect(first[settledSegment.id] == next[settledSegment.id])
+        #expect(first[tailSegment.id] != next[tailSegment.id])
+    }
+
     @Test func crossingABoundaryPreservesSettledSegmentIdentity() {
         var segmenter = TranscriptRenderSegmenter()
         let initial = segmenter.update(rowCount: TranscriptRenderSegmenter.rowsPerSegment)

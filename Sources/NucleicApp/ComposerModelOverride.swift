@@ -93,3 +93,36 @@ struct ComposerModelOverride: Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+/// Unobserved, reference-backed memoization for composer directive parsing.
+///
+/// A composer references its parsed override from many derived properties (routing, button state,
+/// styling, accessibility, and send preparation). SwiftUI may evaluate each property more than
+/// once per body pass, so parsing directly from every accessor ran the regular expression over the
+/// complete draft dozens of times per keystroke. Both composers keep one of these boxes in
+/// `@State`; mutating the box is only a cache fill and intentionally publishes no observation.
+@MainActor
+final class ComposerModelOverrideCache {
+    private var text: String?
+    private var codexPro = false
+    private var allowedModels: [String]?
+    private var result: ComposerModelOverride?
+
+    func value(
+        in text: String,
+        codexPro: Bool = false,
+        allowedModels: [String]? = nil
+    ) -> ComposerModelOverride? {
+        guard self.text != text
+                || self.codexPro != codexPro
+                || self.allowedModels != allowedModels
+        else { return result }
+
+        self.text = text
+        self.codexPro = codexPro
+        self.allowedModels = allowedModels
+        result = ComposerModelOverride.parse(
+            in: text, codexPro: codexPro, allowedModels: allowedModels)
+        return result
+    }
+}

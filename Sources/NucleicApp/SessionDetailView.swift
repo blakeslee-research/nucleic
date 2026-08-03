@@ -20,6 +20,9 @@ struct SessionDetailView: View {
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
     @State private var draft = ""
+    /// Avoid repeating the full-draft override regex across the composer's many derived
+    /// properties on every keystroke. Reference-backed and deliberately unobserved.
+    @State private var modelOverrideCache = ComposerModelOverrideCache()
     /// Files/images staged in the composer (attach button, paste, or drag) to send with the
     /// next message; materialized into the worktree on send (see `send()`).
     @State private var attachments: [ComposerAttachment] = []
@@ -947,7 +950,7 @@ struct SessionDetailView: View {
     /// chat's current backend are recognized. Invalid syntax remains ordinary prompt text.
     private var composerModelOverride: ComposerModelOverride? {
         guard let backend = session?.backend else { return nil }
-        return ComposerModelOverride.parse(
+        return modelOverrideCache.value(
             in: draft,
             codexPro: store.isCodexPro,
             allowedModels: ModelCatalog.models(for: backend))
@@ -1622,6 +1625,7 @@ struct SessionDetailView: View {
         let viewResult = TranscriptViewProjection(
             items: result.items,
             segments: result.segments,
+            segmentContentRevisions: result.segmentContentRevisions,
             segmentEstimates: result.segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: result.cardPresentations,
@@ -1661,6 +1665,7 @@ struct SessionDetailView: View {
     private struct TranscriptViewProjection {
         var items: [TranscriptItem]
         var segments: [TranscriptRenderSegment]
+        var segmentContentRevisions: [Int: UInt64]
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         var lockLines: [String: [NoteLock]]
         var cardPresentations: TranscriptCardPresentations
@@ -1679,7 +1684,8 @@ struct SessionDetailView: View {
     private final class ProjectionCache {
         var token: ProjectionToken?
         var value = TranscriptViewProjection(
-            items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+            items: [], segments: [], segmentContentRevisions: [:], segmentEstimates: [:],
+            lockLines: [:],
             cardPresentations: .empty, renderCost: .empty, usesVirtualizedLayout: false,
             metadata: .empty,
             benchmarkStatistics: nil,
@@ -1745,7 +1751,8 @@ struct SessionDetailView: View {
         func resetProjection() {
             token = nil
             value = TranscriptViewProjection(
-                items: [], segments: [], segmentEstimates: [:], lockLines: [:],
+                items: [], segments: [], segmentContentRevisions: [:], segmentEstimates: [:],
+                lockLines: [:],
                 cardPresentations: .empty, renderCost: .empty,
                 usesVirtualizedLayout: false, metadata: .empty,
                 benchmarkStatistics: nil,
@@ -2266,6 +2273,27 @@ struct SessionDetailView: View {
                 }
                 scrollToEnd(proxy, animated: false)
             }
+            // Follow the floating cluster's measured height the same way. A growing composer — a
+            // draft wrapping onto more lines, queued-message pills, an attachment row — raises the
+            // glass over the transcript's tail. The tail spacer grows in the same update, but no
+            // projection revision accompanies it, and the passive bottom anchor alone does not
+            // reliably re-pin once the user has ever scrolled — so a reader parked at the bottom
+            // watched the composer climb over the last messages instead of pushing them up. Re-pin
+            // explicitly, gated exactly like the revision follow so history reading is never
+            // yanked down — and with the composer's own spring, since the spacer growth this
+            // closes up is itself animated (see the cluster's measurement) and an instant pin
+            // would jump the conversation ahead of the gliding glass. The virtualized table
+            // needs no counterpart: its coordinator applies the tail spacer's declared height
+            // synchronously in `apply` and glides to the bottom itself.
+            .task(id: transcriptTailInset) {
+                await Task.yield()
+                guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
+                    return
+                }
+                withAnimation(ComposerMotion.layout(reduceMotion)) {
+                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                }
+            }
             // The tail Markdown is warm before the List exists, so its local row state begins with
             // real content. Yield one native layout turn, then pin to the sentinel below every
             // trailing row and the bottom padding.
@@ -2392,6 +2420,19 @@ struct SessionDetailView: View {
         let renderedSessionID = projection.revision.session
         let hydrationToken = transcriptSegmentHydrationToken(for: projection)
         let tailSegmentID = projection.segments.last?.id
+        let globalContentRevision = UInt64(
+            bitPattern: Int64(projection.revision.transcriptVersion))
+        func cellRevision(_ content: UInt64) -> AnyHashable {
+            AnyHashable(TranscriptTableCellRevisionToken(
+                session: renderedSessionID,
+                content: content,
+                fontSize: transcriptFontSize,
+                width: Int(containerWidth.rounded()),
+                showDebugLines: showDebugLines,
+                showLockEvents: showLockEvents,
+                busy: isBusy,
+                colorSchemeIsDark: colorScheme == .dark))
+        }
         // Once the continuous warm pass has parsed the whole history, every row can mount its
         // real content synchronously: the row then realizes at its final height and there is no
         // later placeholder→content swap to shift the document under an in-flight scroll.
@@ -2405,7 +2446,9 @@ struct SessionDetailView: View {
         var rows: [TranscriptTableRow] = []
         if reserveCardSpace {
             rows.append(TranscriptTableRow(
-                id: "preamble", reservedHeight: 120
+                id: "preamble",
+                contentRevision: cellRevision(globalContentRevision),
+                reservedHeight: 120
             ) { [self] in
                 tableRowContent(top: 14, projection: projection) {
                     transcriptPreamble(reserveCardSpace: true)
@@ -2423,6 +2466,8 @@ struct SessionDetailView: View {
             rows.append(TranscriptTableRow(
                 id: "seg-\(identity.lowerBound)-\(identity.rowCount)-"
                     + "\(identity.firstItemID)-\(identity.lastItemID)",
+                contentRevision: cellRevision(
+                    projection.segmentContentRevisions[segment.id] ?? globalContentRevision),
                 reservedHeight: reservedHeight + top + 3,
                 onMeasured: { [self] height in
                     // Store the content's own height (minus the row chrome), matching what
@@ -2442,7 +2487,9 @@ struct SessionDetailView: View {
         if hasTranscriptTrailingRows {
             let top: CGFloat = projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
             rows.append(TranscriptTableRow(
-                id: "trailing", reservedHeight: 44
+                id: "trailing",
+                contentRevision: cellRevision(globalContentRevision),
+                reservedHeight: 44
             ) { [self] in
                 tableRowContent(top: top, projection: projection) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -2455,8 +2502,19 @@ struct SessionDetailView: View {
             && projection.segments.isEmpty
             && !hasTranscriptTrailingRows
         let tailTop: CGFloat = anchorNeedsTopInset ? 14 : 3
+        var tailRevisionHasher = Hasher()
+        tailRevisionHasher.combine(globalContentRevision)
+        tailRevisionHasher.combine(transcriptTailInset)
+        tailRevisionHasher.combine(tailTop)
         rows.append(TranscriptTableRow(
-            id: "tail-inset", reservedHeight: transcriptTailInset + tailTop
+            id: "tail-inset",
+            contentRevision: cellRevision(UInt64(
+                bitPattern: Int64(tailRevisionHasher.finalize()))),
+            reservedHeight: transcriptTailInset + tailTop,
+            // The spacer's height IS the declared inset — the coordinator applies changes to it
+            // synchronously (and re-pins the bottom while following), so a growing composer
+            // pushes the conversation up in the same pass instead of covering its tail.
+            isFixedHeight: true
         ) { [self] in
             tableRowContent(top: tailTop, bottom: 0, projection: projection) {
                 Color.clear.frame(height: transcriptTailInset)
@@ -2473,6 +2531,7 @@ struct SessionDetailView: View {
                 showDebugLines: showDebugLines,
                 showLockEvents: showLockEvents,
                 busy: isBusy,
+                tailInset: Int((transcriptTailInset * 2).rounded()),
                 colorSchemeIsDark: colorScheme == .dark)),
             scrollToBottomRequest: scrollToBottomRequest,
             isScrolledToBottom: $isScrolledToBottom)
@@ -2552,6 +2611,21 @@ struct SessionDetailView: View {
     private struct TranscriptTableRevisionToken: Hashable {
         let session: SessionID?
         let transcriptVersion: Int
+        let fontSize: CGFloat
+        let width: Int
+        let showDebugLines: Bool
+        let showLockEvents: Bool
+        let busy: Bool
+        let tailInset: Int
+        let colorSchemeIsDark: Bool
+    }
+
+    /// Row-local counterpart to ``TranscriptTableRevisionToken``. The context fields affect every
+    /// row; `content` comes from the projection worker's per-segment revision so an unrelated live
+    /// tail does not replace a settled visible hosting tree.
+    private struct TranscriptTableCellRevisionToken: Hashable {
+        let session: SessionID?
+        let content: UInt64
         let fontSize: CGFloat
         let width: Int
         let showDebugLines: Bool
@@ -2939,6 +3013,7 @@ struct SessionDetailView: View {
                 // question wizard cleanly when one pending request is replaced by another.
                 .padding(.horizontal, 8)
                 .padding(.top, 8)
+                .padding(.bottom, 4)
                 .id(approval.id)
                 .transition(ComposerMotion.inputTransition(reduceMotion))
             }
@@ -2964,7 +3039,22 @@ struct SessionDetailView: View {
             value: composerHeight)
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { floatingComposerHeight = $0 }
+        // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
+        // lands as one final value — geometry reports the layout endpoint, not the animation's
+        // frames — so an un-animated write would snap everything placed from it (the tail
+        // spacer, the fade, the chevron) while the glass is still gliding. Re-animating the
+        // write with the same spring keeps them all in step with the composer. While a freshly
+        // opened chat settles, the write stays instant: its first measurement must place the
+        // transcript, not slide it.
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if transcriptSettling {
+                floatingComposerHeight = height
+            } else {
+                withAnimation(ComposerMotion.layout(reduceMotion)) {
+                    floatingComposerHeight = height
+                }
+            }
+        }
     }
 
     /// The transcript's bottom dissolve. Fully drawn until just above the floating cluster, then a
@@ -3624,6 +3714,7 @@ actor TranscriptProjectionWorker {
     struct Output: Sendable {
         let items: [TranscriptItem]
         let segments: [TranscriptRenderSegment]
+        let segmentContentRevisions: [Int: UInt64]
         let segmentEstimates: [Int: TranscriptRenderSegmentEstimate]
         let lockLines: [String: [NoteLock]]
         let cardPresentations: TranscriptCardPresentations
@@ -3709,6 +3800,11 @@ actor TranscriptProjectionWorker {
         if renderCost.shouldVirtualize { hasVirtualized = true }
         let usesVirtualizedLayout = hasVirtualized
         let segments = segmenter.update(rowWeights: renderCost.rowWeights)
+        let segmentContentRevisions = TranscriptRenderSegmentContentRevision.make(
+            segments: segments,
+            items: result.items,
+            cardPresentations: cardPresentations,
+            lockLines: result.lockLines)
         var liveEstimateIdentities = Set<TranscriptRenderSegmentIdentity>()
         let tailID = segments.last?.id
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate] = [:]
@@ -3761,6 +3857,7 @@ actor TranscriptProjectionWorker {
         return Output(
             items: result.items,
             segments: segments,
+            segmentContentRevisions: segmentContentRevisions,
             segmentEstimates: segmentEstimates,
             lockLines: result.lockLines,
             cardPresentations: cardPresentations,

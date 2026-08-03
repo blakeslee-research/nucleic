@@ -22,13 +22,14 @@ import os
 final class MainThreadHangReporter: @unchecked Sendable {
     static let shared = MainThreadHangReporter()
 
-    /// Seconds of main-thread silence before it counts as a hang. Above the ~2s a genuinely
-    /// slow layout pass can take on a long transcript (see the Jul 12 spin report), so the
-    /// watchdog fires on real wedges, not on a heavy-but-recovering frame.
-    private static let hangThreshold: TimeInterval = 3
+    /// Seconds of main-thread silence before it counts as a responsiveness stall. The original
+    /// three-second threshold caught wedges but was blind to the repeatable 1–2 second input and
+    /// composer delays users actually feel under load. A captured busy stack distinguishes app
+    /// work from a main thread that is runnable but simply not being scheduled.
+    private static let hangThreshold: TimeInterval = 1
     /// Seconds `/usr/bin/sample` profiles once a hang is detected — long enough to prove a
     /// steady-state block, short enough to still capture a hang the user force-quits early.
-    private static let sampleSeconds = 3
+    private static let sampleSeconds = 1
     /// At most this many reports per app run — a machine that keeps hanging shouldn't keep
     /// forking `sample`.
     private static let maxReportsPerRun = 3
@@ -78,7 +79,9 @@ final class MainThreadHangReporter: @unchecked Sendable {
                 self.queue.async(execute: pong)
             }
             let source = DispatchSource.makeTimerSource(queue: queue)
-            source.schedule(deadline: .now() + 1, repeating: 1)
+            // Four inexpensive preallocated pings per second give a one-second threshold enough
+            // resolution to catch short stalls before the main thread recovers.
+            source.schedule(deadline: .now() + 0.25, repeating: 0.25)
             source.setEventHandler { [weak self] in self?.tick() }
             source.resume()
             timer = source
@@ -112,6 +115,7 @@ final class MainThreadHangReporter: @unchecked Sendable {
         log.error(
             "Main thread unresponsive for \(silentFor, format: .fixed(precision: 1))s — sampling to \(file.path, privacy: .public)")
         let sample = Process()
+        sample.qualityOfService = .utility
         sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
         sample.arguments = [
             String(ProcessInfo.processInfo.processIdentifier),

@@ -1042,7 +1042,10 @@ private struct IntelligenceEnergyFill: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !sweepAnimating)) { context in
+        // This is slow ambient motion, not direct manipulation. Twenty frames per second is
+        // visually continuous while cutting a permanently empty composer's main-thread timeline
+        // wakeups by a third; pointer/keyboard interaction remains untimed and immediate.
+        TimelineView(.animation(minimumInterval: 1 / 20, paused: !sweepAnimating)) { context in
             Canvas { graphics, size in
                 let gold = AppTheme.orchestra
                 // Base fill: accent shading into gold; the gold share scales with level so

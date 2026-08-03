@@ -47,6 +47,10 @@ struct MarkdownText: View {
         .font(.system(size: bodySize))
         // Soft off-white (vs. pure white) so chat prose reads calmly at night.
         .foregroundStyle(AppTheme.primaryText)
+        // Native transcript rows begin at cached/estimated heights. Markdown is complete
+        // content, not a preview: keep its ideal vertical size so the row measurement grows
+        // to fit instead of asking Text to satisfy the estimate with ellipses.
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - blocks
@@ -88,11 +92,12 @@ struct MarkdownText: View {
         while index < lines.count {
             if lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
                 flush()
+                let fenceIndent = lines[index].prefix { $0 == " " }.count
                 var code: [String] = []
                 index += 1
                 while index < lines.count,
                     !lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    code.append(lines[index])
+                    code.append(removingFenceIndent(from: lines[index], count: fenceIndent))
                     index += 1
                 }
                 blocks.append(.code(code.joined(separator: "\n")))
@@ -114,6 +119,22 @@ struct MarkdownText: View {
         }
         flush()
         return blocks
+    }
+
+    /// CommonMark removes up to the opening fence's indentation from every content line.
+    /// Without that normalization a fence nested under a list leaks its Markdown structure
+    /// into the copied command as real leading spaces.
+    nonisolated private static func removingFenceIndent(
+        from line: String, count: Int
+    ) -> String {
+        guard count > 0 else { return line }
+        var start = line.startIndex
+        var removed = 0
+        while start < line.endIndex, removed < count, line[start] == " " {
+            start = line.index(after: start)
+            removed += 1
+        }
+        return String(line[start...])
     }
 
     // MARK: - tables
@@ -416,6 +437,13 @@ struct MarkdownText: View {
 
     nonisolated static func cachedInlineForTesting(_ source: String) -> AttributedString? {
         inlineCache.object(forKey: source as NSString)?.value
+    }
+
+    nonisolated static func codeBlocksForTesting(_ markdown: String) -> [String] {
+        parseUncached(markdown).compactMap { block in
+            if case .code(let code) = block { return code }
+            return nil
+        }
     }
     #endif
 }
