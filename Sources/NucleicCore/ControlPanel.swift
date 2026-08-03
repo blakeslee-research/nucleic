@@ -144,13 +144,34 @@ public struct AutoshipEntry: Identifiable, Sendable, Equatable {
 public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
     public let typeLabel: String
     public let name: String
+    /// The stable **logical** name (`nucleic-control`, `nucleic-control-claude`, …) behind the
+    /// randomized physical `name`. Never shown — it's the key everything per-container is looked up
+    /// by: which sessions land here (`ContainerManager.sharedContainerName(for:split:)`) and this
+    /// box's own resource sample. Without it the panel can only report container-wide aggregates,
+    /// which is what made every split container repeat one figure.
+    public let logicalName: String
     public let running: Bool
+    /// Live (non-archived) Control chats assigned to **this** container — not the app-wide total.
+    public var sessions: Int
+    /// Of those, the ones with an agent process actually live in this box right now (mid-turn,
+    /// provisioning, or parked on an approval). This is the "N active" the row reports.
+    public var activeSessions: Int
+    /// Live CPU/memory of **this** container, sampled per box. `nil` when it isn't running or the
+    /// probe failed (the meters hide rather than show zeros).
+    public var usage: ContainerResourceSample?
     public var id: String { name }
 
-    public init(typeLabel: String, name: String, running: Bool) {
+    public init(
+        typeLabel: String, name: String, logicalName: String, running: Bool,
+        sessions: Int = 0, activeSessions: Int = 0, usage: ContainerResourceSample? = nil
+    ) {
         self.typeLabel = typeLabel
         self.name = name
+        self.logicalName = logicalName
         self.running = running
+        self.sessions = sessions
+        self.activeSessions = activeSessions
+        self.usage = usage
     }
 }
 
@@ -261,14 +282,10 @@ public struct ControlContainerInfo: Sendable, Equatable {
     public let activeSessions: Int
     /// Number of Nucleic Control projects.
     public let controlProjects: Int
-    /// Live CPU/memory usage of the running container, for the resource monitor. `nil` when the
-    /// container isn't running or the probe failed (the monitor hides rather than showing zeros).
-    public let usage: ContainerResourceSample?
 
     public init(
         serviceEnabled: Bool, exists: Bool, running: Bool, entries: [ControlContainerEntry], cpus: Int,
-        memoryGiB: Int, activeSessions: Int, controlProjects: Int,
-        usage: ContainerResourceSample? = nil
+        memoryGiB: Int, activeSessions: Int, controlProjects: Int
     ) {
         self.serviceEnabled = serviceEnabled
         self.exists = exists
@@ -278,7 +295,6 @@ public struct ControlContainerInfo: Sendable, Equatable {
         self.memoryGiB = memoryGiB
         self.activeSessions = activeSessions
         self.controlProjects = controlProjects
-        self.usage = usage
     }
 }
 

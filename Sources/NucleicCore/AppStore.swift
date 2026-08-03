@@ -1610,14 +1610,16 @@ public final class AppStore: ConflictArbiter {
     public private(set) var commandInterceptorEvents: [CommandInterceptorEvent] = []
     private let maxCommandEvents = 250
 
-    /// Last-known live resource sample for the Control panel's container meter, refreshed *off* the
-    /// snapshot's critical path. The probe (`controlContainerUsage` → `statistics()`) is a vsock
-    /// round-trip to the in-guest agent that can stall when the guest is under memory pressure or
-    /// busy — awaiting it inline once froze the whole Control panel on its spinner. We keep the most
-    /// recent reading and refresh it in the background, so `controlSnapshot` returns immediately and
-    /// the meter just shows the last value (or nothing yet). `usageProbe` is a single-flight guard so
-    /// a slow probe doesn't pile up a new one on every 2 s poll.
-    private var controlUsageSample: ContainerResourceSample?
+    /// Last-known live resource samples for the Control panel's container meters, **keyed by logical
+    /// container name** so each Agent-Lifecycle-Protection box reports its own load rather than every
+    /// row echoing the first container's reading. Refreshed *off* the snapshot's critical path: the
+    /// probe (`controlContainerUsages` → `statistics()`) is a vsock round-trip to the in-guest agent
+    /// that can stall when the guest is under memory pressure or busy — awaiting it inline once froze
+    /// the whole Control panel on its spinner. We keep the most recent readings and refresh them in
+    /// the background, so `controlSnapshot` returns immediately and the meters just show the last
+    /// values (or nothing yet). `controlUsageProbe` is a single-flight guard so a slow probe doesn't
+    /// pile up a new one on every 2 s poll.
+    private var controlUsageSamples: [String: ContainerResourceSample] = [:]
     private var controlUsageProbe: Task<Void, Never>?
 
     /// Last-known resource samples for the Control panel's per-session macOS-VM meters, keyed by VM
@@ -6640,22 +6642,21 @@ public final class AppStore: ConflictArbiter {
         // panel reads `containerDownload` directly for its progress bar.
         await refreshContainerDownload()
         var exists = false, running = false
-        var usage: ContainerResourceSample?
         var containerEntries: [ControlContainerEntry] = []
         if serviceEnabled, let containerManager {
             let status = await containerManager.controlContainerStatus()
             exists = status.exists
             running = status.running
             containerEntries = await containerManager.controlContainers()
-            // The live CPU/RAM meter is best-effort and must NOT block the panel: its probe is a
+            // The live CPU/RAM meters are best-effort and must NOT block the panel: the probe is a
             // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
-            // it inline here froze the whole Control panel on its spinner. Refresh it in the
-            // background and serve the last-known reading; clear it when nothing's running.
+            // it inline here froze the whole Control panel on its spinner. Refresh in the background
+            // and serve the last-known readings (attached per entry below); clear them when nothing's
+            // running.
             if running {
                 refreshControlUsageInBackground()
-                usage = controlUsageSample
             } else {
-                controlUsageSample = nil
+                controlUsageSamples = [:]
             }
         }
 
@@ -6663,9 +6664,20 @@ public final class AppStore: ConflictArbiter {
         // index every session by its guest-VM name(s) so a running VM below can show its chat's title
         // and be observable (mapping covers all sessions, not just Control ones — VMs are per-session,
         // and a session may run either a macOS or a Linux guest).
-        let controlProjectIDs = Set(projectsByID.values.filter(\.isNucleicControlled).map(\.id))
+        let controlProjects = projectsByID.values.filter(\.isNucleicControlled)
+        let controlProjectIDs = Set(controlProjects.map(\.id))
+        // Only sessions of a project that actually uses a *shared* control box can be attributed to a
+        // row in the Container section — a project on per-session containers has its own sandbox and
+        // belongs to none of them.
+        let sharedBoxProjectIDs = Set(controlProjects.filter(\.usesSharedControlContainer).map(\.id))
+        // The same routing the spawn path uses (`SessionController`), so the panel's attribution can't
+        // drift from where the session's agent really runs. With Agent Lifecycle Protection off every
+        // backend resolves to the one `nucleic-control`.
+        let splitByBackend = ContainerServiceSettings.splitControlContainersByBackend
         let nowDate = now()
         var activeSessions = 0
+        var sessionsPerContainer: [String: Int] = [:]      // logical name → live chats assigned
+        var busyPerContainer: [String: Int] = [:]          // logical name → agent processes live now
         var autoship: [AutoshipEntry] = []
         var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
         for (id, controller) in controllers {
@@ -6674,6 +6686,12 @@ public final class AppStore: ConflictArbiter {
             sessionByVMName[MacVMManager.linuxVMName(for: session.id)] = (session.id, session.title)
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
+            if sharedBoxProjectIDs.contains(session.projectID) {
+                let box = Self.controlBoxAttribution(
+                    backend: session.backend, status: session.status, split: splitByBackend)
+                sessionsPerContainer[box.logicalName, default: 0] += 1
+                if box.agentRunning { busyPerContainer[box.logicalName, default: 0] += 1 }
+            }
             // Show a session when autoship is armed or the queue has acted on it (so the section
             // spans armed → queued → merging → landed/failed).
             guard session.autoShip || shipStatuses[id] != nil else { continue }
@@ -6691,13 +6709,22 @@ public final class AppStore: ConflictArbiter {
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
 
+        // Give every container row its own figures. Each is keyed by logical name, so with Agent
+        // Lifecycle Protection on the Claude box reports Claude's chats and Claude's load, the Codex
+        // box its own, and so on — instead of every row echoing one app-wide tally.
+        for i in containerEntries.indices {
+            let logical = containerEntries[i].logicalName
+            containerEntries[i].sessions = sessionsPerContainer[logical] ?? 0
+            containerEntries[i].activeSessions = busyPerContainer[logical] ?? 0
+            containerEntries[i].usage = containerEntries[i].running ? controlUsageSamples[logical] : nil
+        }
+
         let container = ControlContainerInfo(
             serviceEnabled: serviceEnabled, exists: exists, running: running,
             entries: containerEntries,
             cpus: ContainerServiceSettings.controlContainerCPUs,
             memoryGiB: ContainerServiceSettings.controlContainerMemoryGiB,
-            activeSessions: activeSessions, controlProjects: controlProjectIDs.count,
-            usage: usage)
+            activeSessions: activeSessions, controlProjects: controlProjectIDs.count)
 
         // Per-session guest VMs. Each running VM becomes a row with its session title, guest OS,
         // live status (booting until the guest's vsock agent is up — NOT until it has a NAT IP, which
@@ -6772,16 +6799,39 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Refresh the cached container resource sample off the snapshot's critical path. Single-flight:
-    /// a probe already in flight is left to finish (so a slow/stuck `statistics()` can't pile up a new
-    /// probe on every 2 s poll). The result lands in `controlUsageSample` for the next snapshot; the
-    /// snapshot itself never awaits this, so a stalled guest agent degrades the meter, not the panel.
+    /// Which shared control container a Control chat belongs to, and whether it has an agent process
+    /// live in that box right now — the two facts the Container section's per-row tallies are built
+    /// from. Pure and static so the attribution is testable without a live container runtime.
+    ///
+    /// The container is resolved by the *same* routing the spawn path uses
+    /// (`ContainerManager.sharedContainerName(for:split:)`), so the panel can't drift from where the
+    /// agent actually runs; with Agent Lifecycle Protection off every backend resolves to the single
+    /// `nucleic-control`. "Running" means the agent process is alive in the box — mid-turn,
+    /// provisioning, or parked on an approval (alive, just blocked). A chat in `awaitingInput` is
+    /// deliberately excluded: its turn ended and the container's own ref-count already dropped, so
+    /// counting it would report idle chats as load.
+    static func controlBoxAttribution(
+        backend: BackendID, status: SessionStatus, split: Bool
+    ) -> (logicalName: String, agentRunning: Bool) {
+        let logical = ContainerManager.sharedContainerName(for: backend, split: split)
+        switch status {
+        case .running, .provisioning, .awaitingApproval: return (logical, true)
+        case .idle, .awaitingInput, .finished, .interrupted, .error: return (logical, false)
+        }
+    }
+
+    /// Refresh the cached per-container resource samples off the snapshot's critical path. One probe
+    /// covers every shared control container, so a split fleet costs the same single-flight round as
+    /// one box: a probe already in flight is left to finish (so a slow/stuck `statistics()` can't pile
+    /// up a new one on every 2 s poll). The results land in `controlUsageSamples` for the next
+    /// snapshot; the snapshot itself never awaits this, so a stalled guest agent degrades the meters,
+    /// not the panel.
     private func refreshControlUsageInBackground() {
         guard controlUsageProbe == nil, let containerManager else { return }
         controlUsageProbe = Task { [weak self] in
-            let sample = await containerManager.controlContainerUsage()
+            let samples = await containerManager.controlContainerUsages()
             guard let self else { return }
-            self.controlUsageSample = sample
+            self.controlUsageSamples = samples
             self.controlUsageProbe = nil
         }
     }

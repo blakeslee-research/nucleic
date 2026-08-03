@@ -463,23 +463,25 @@ public actor ContainerManager {
             if !exists { exists = await engine.containerExists(phys) }
             guard exists else { continue }
             out.append(ControlContainerEntry(
-                typeLabel: Self.controlTypeLabel(forLogical: logical), name: phys, running: running))
+                typeLabel: Self.controlTypeLabel(forLogical: logical), name: phys,
+                logicalName: logical, running: running))
         }
         return out
     }
 
-    /// Live CPU/memory usage of the running shared control container, for the Control panel's
-    /// resource monitor. Samples the first shared control container that's actually up (Claude's
-    /// `nucleic-control` or the split-out Codex one) — the resources are shared, so either reading
-    /// reflects the load. Best-effort: `nil` when none is running or the probe fails.
-    public func controlContainerUsage() async -> ContainerResourceSample? {
+    /// Live CPU/memory of **every** shared control container that's up, keyed by *logical* name, for
+    /// the Control panel's per-container resource monitors. With Agent Lifecycle Protection on, each
+    /// agent family runs in its own box with its own load, so one reading can't stand in for the
+    /// rest — sample them all. Best-effort: a container that isn't running (or whose probe fails)
+    /// is simply absent from the result, and the panel hides its meters rather than showing zeros.
+    public func controlContainerUsages() async -> [String: ContainerResourceSample] {
         // Sample each shared name directly — the probe is an in-process `statistics()` read, which
         // returns nil against a stopped/absent container, so no separate running check is needed.
-        // The first that yields a reading wins, so the common single-container case costs one read.
+        var out: [String: ContainerResourceSample] = [:]
         for name in Self.allSharedControlContainerNames {
-            if let sample = await engine.sampleResourceUsage(name: physical(name)) { return sample }
+            if let sample = await engine.sampleResourceUsage(name: physical(name)) { out[name] = sample }
         }
-        return nil
+        return out
     }
 
     /// The shared engine's in-flight artifact download (kernel / init / image pull + unpack), for
