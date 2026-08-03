@@ -150,6 +150,61 @@ clt_present() { /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --fin
 # call can't stall the whole build. `alarm` survives the exec, so the wrapped process is killed on time.
 run_timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 
+# ── Copying .app bundles OFF the virtiofs provisioning share ──────────────────────────────────────
+# `ditto` CANNOT copy a symlink that lives on the share. copyfile(3) carries a link's own metadata by
+# opening the LINK (open(2) with O_SYMLINK), and a virtiofs vnode doesn't support being opened as a
+# symlink, so the kernel answers ELOOP — "Too many levels of symbolic links". It is not a link cycle:
+# a staged Xcode-beta.app failed on all 11152 of its symlinks (one error each, every regular file
+# copied fine), including same-directory links like Contents/Developer/usr/bin/g++ → clang++ that
+# cannot loop. `ditto` then exits 1 and Phase 7½ aborts the whole base build on the required Xcode.
+# `cp -R` is immune: it re-creates a link with readlink(2)+symlink(2) and never opens it.
+#
+# So probe the source filesystem — write a throwaway directory holding one symlink and try to `ditto`
+# it — and pick the copier that actually works there. ditto keeps its bundle fidelity everywhere it
+# still can (a local source, or a share whose symlinks it can read); the share falls back to cp -Rp,
+# which preserves symlinks, modes, timestamps, ACLs and extended attributes.
+ditto_preserves_symlinks_in() {  # $1 = directory whose filesystem to probe
+  local probe out rc
+  probe="$1/.nucleic-ditto-probe.$$"
+  /bin/rm -rf "$probe" 2>/dev/null || true
+  # An unwritable source (read-only share) can't be probed — assume ditto is unsafe there.
+  /bin/mkdir -p "$probe" 2>/dev/null || return 1
+  /bin/ln -s nucleic-probe-target "$probe/link" 2>/dev/null || { /bin/rm -rf "$probe"; return 1; }
+  out="$(/usr/bin/mktemp -d)"
+  rc=0
+  /usr/bin/ditto "$probe" "$out/copy" >/dev/null 2>&1 || rc=1
+  [ "$rc" -eq 0 ] && [ -L "$out/copy/link" ] || rc=1
+  /bin/rm -rf "$probe" "$out"
+  return "$rc"
+}
+
+# Install the .app bundle $1 at $2, replacing whatever is there, and strip quarantine. Nonzero when
+# the copy fails, so a REQUIRED bundle (Xcode) can abort the build instead of publishing a broken base.
+install_app_bundle() {  # $1 = source bundle, $2 = destination
+  local src="$1" dest="$2" leaf
+  leaf="$(basename "$src")"
+  sudo /bin/rm -rf "$dest" || return 1
+  sudo /bin/mkdir -p "$(dirname "$dest")" || return 1
+  if ditto_preserves_symlinks_in "$(dirname "$src")"; then
+    sudo /usr/bin/ditto "$src" "$dest" || return 1
+  else
+    echo "    ↪ $leaf: this filesystem (virtiofs) can't be dittoed symlink-safely — copying with cp -Rp"
+    if ! sudo /bin/cp -Rp "$src" "$dest"; then
+      # One bounded retry through a different primitive: bsdtar also re-creates links with
+      # readlink()/symlink(), and carries modes, times and xattrs — it is what the running-clone app
+      # installer streams (MacVMEngine+InstallApps.swift), so it is a proven shape for a bundle.
+      echo "    ⚠ cp -Rp failed for $leaf — retrying with tar …" >&2
+      sudo /bin/rm -rf "$dest"
+      ( cd "$(dirname "$src")" && sudo /usr/bin/tar -cf - "$leaf" ) \
+        | ( cd "$(dirname "$dest")" && sudo /usr/bin/tar -xpf - ) || return 1
+      [ "$leaf" = "$(basename "$dest")" ] \
+        || sudo /bin/mv "$(dirname "$dest")/$leaf" "$dest" || return 1
+    fi
+  fi
+  sudo /usr/bin/xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+  return 0
+}
+
 if clt_present; then
   echo "  ✓ CLT already installed at $(xcode-select -p)."
 else
@@ -582,20 +637,33 @@ else
   /bin/launchctl bootout "gui/$AGENT_UID/$AGENT_BUNDLE_ID" 2>/dev/null || true
   sleep 1
 
-  # Copy the bundle with `ditto`, not `cp -R`: ditto is bundle-aware and reliably preserves an .app's
-  # structure + code signature (cp -R can mangle a bundle copied off a virtiofs share), then strip any
-  # quarantine xattr.
-  sudo rm -rf "$AGENT_APP_DEST"
-  sudo /usr/bin/ditto "$AGENT_APP_SRC" "$AGENT_APP_DEST"
-  sudo xattr -dr com.apple.quarantine "$AGENT_APP_DEST" 2>/dev/null || true
+  # Copy the bundle with `install_app_bundle`: it prefers `ditto` — bundle-aware, and the most
+  # reliable preserver of an .app's structure + code signature — and drops to `cp -Rp` only on a
+  # filesystem where ditto cannot copy symlinks at all (the virtiofs share; see the helper). Then
+  # strip any quarantine xattr.
+  install_app_bundle "$AGENT_APP_SRC" "$AGENT_APP_DEST" \
+    || echo "    ⚠ first copy of the agent bundle failed — retrying below." >&2
 
   # VERIFY the installed bundle before trusting it — an invalid bundle here is the difference between a
-  # working base and a clone whose agent silently never launches. One bounded re-copy on failure.
+  # working base and a clone whose agent silently never launches. One bounded re-copy on failure, and
+  # it takes a DIFFERENT route than the attempt that just failed: stage the bundle onto local disk
+  # first, then `ditto` it into place, so the install into /Applications is bundle-aware even when the
+  # source filesystem is the one ditto can't read links from.
   if ! sudo /usr/bin/codesign -v "$AGENT_APP_DEST" 2>/dev/null; then
-    echo "    ⚠ installed agent bundle failed codesign verification — re-copying with ditto …" >&2
-    sudo rm -rf "$AGENT_APP_DEST"
-    sudo /usr/bin/ditto "$AGENT_APP_SRC" "$AGENT_APP_DEST"
-    sudo xattr -dr com.apple.quarantine "$AGENT_APP_DEST" 2>/dev/null || true
+    echo "    ⚠ installed agent bundle failed codesign verification — re-copying via a local stage …" >&2
+    AGENT_STAGE="$(mktemp -d)"
+    if sudo /bin/cp -Rp "$AGENT_APP_SRC" "$AGENT_STAGE/NucleicVMAgent.app"; then
+      sudo rm -rf "$AGENT_APP_DEST"
+      sudo /usr/bin/ditto "$AGENT_STAGE/NucleicVMAgent.app" "$AGENT_APP_DEST" || true
+      sudo xattr -dr com.apple.quarantine "$AGENT_APP_DEST" 2>/dev/null || true
+    fi
+    sudo rm -rf "$AGENT_STAGE"
+  fi
+  # No bundle at all means BOTH copies failed — the same hard stop the single `ditto` used to give
+  # under `set -e`. A base with no agent has no control plane; don't carry on and seal one.
+  if [ ! -d "$AGENT_APP_DEST" ]; then
+    echo "    ✗ could not install $AGENT_APP_DEST from $AGENT_APP_SRC — aborting." >&2
+    exit 1
   fi
   if sudo /usr/bin/codesign -v "$AGENT_APP_DEST" 2>/dev/null; then
     echo "    ✓ installed $AGENT_APP_DEST (from $AGENT_APP_SRC; codesign valid)."
@@ -662,9 +730,11 @@ echo "  ────────────────────────
 # Nucleic stages any .app bundles the operator picked in Settings ("Base image" → "Included apps")
 # into a `user-apps/` subdir of the provisioning share; bake each into the base's /Applications so
 # every session clone has them. Optional apps remain best effort, but Xcode is a required base
-# invariant: a failed or incomplete Xcode copy aborts provisioning. `ditto` is bundle-aware and
-# preserves symlinks, executable bits, and signatures across virtiofs. Quarantine is stripped so
-# copied apps launch without Gatekeeper prompting inside the (disposable, NAT-isolated) guest.
+# invariant: a failed or incomplete Xcode copy aborts provisioning. `install_app_bundle` picks a
+# copier that survives the share's virtiofs symlink limitation (see its definition — a plain `ditto`
+# here failed on every one of Xcode's 11152 symlinks) while preserving symlinks, executable bits and
+# signatures. Quarantine is stripped so copied apps launch without Gatekeeper prompting inside the
+# (disposable, NAT-isolated) guest.
 USER_APPS_DIR="$PROVISION_SHARE/user-apps"
 if [ -d "$USER_APPS_DIR" ]; then
   echo "▸ Installing user-provided apps into /Applications …"
@@ -674,10 +744,16 @@ if [ -d "$USER_APPS_DIR" ]; then
     dest="/Applications/$name"
     required=0
     case "$name" in Xcode*.app) required=1 ;; esac
-    if sudo rm -rf "$dest" && sudo /usr/bin/ditto "$app" "$dest"; then
-      sudo xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+    if install_app_bundle "$app" "$dest"; then
       if [ "$required" -eq 1 ] && [ ! -x "$dest/Contents/Developer/usr/bin/xcodebuild" ]; then
         echo "  ✗ installed $name is incomplete (xcodebuild is missing) — aborting." >&2
+        exit 1
+      fi
+      # A copier that silently DROPPED the bundle's symlinks leaves an Xcode whose frameworks have no
+      # Versions/Current and whose usr/bin aliases (g++, python3, xcrun shims) are gone — it looks
+      # installed and fails much later. Xcode has thousands of links; zero means the copy was wrong.
+      if [ "$required" -eq 1 ] && [ -z "$(/usr/bin/find "$dest" -type l -print -quit 2>/dev/null)" ]; then
+        echo "  ✗ installed $name has no symlinks — the copy did not preserve them; aborting." >&2
         exit 1
       fi
       echo "  ✓ installed $dest"
