@@ -6,11 +6,14 @@ import Testing
 
 /// Locks the Intelligence router's research-derived invariants: every purpose × level cell
 /// resolves to a real, supported (model, effort) for every connected-provider combination;
-/// cost never decreases as the slider rises; and the per-model rules the July-2026 research
-/// established (Opus 5 never above `high`, Fable only at Deep/Max, Haiku only on the light
-/// review/writing rows, `max` effort reserved for Fable's planning/debugging cells, `ultra`
-/// only for a Pro account at Max on Sol) hold for the whole matrix — so a future matrix edit
-/// can't silently reintroduce the misrouting failure modes the slider exists to prevent.
+/// cost never decreases as the slider rises; and the per-model rules hold for the whole
+/// matrix (Opus 5 past `high` only on the two documented top cells, Fable only on the two
+/// long-horizon Max cells, Haiku never off the light review/writing rows, `max` effort only
+/// at the top of Planning/Debugging, `ultra` only for a Pro account at Max on Sol) — so a
+/// future matrix edit can't silently reintroduce the misrouting failure modes the slider
+/// exists to prevent. Where the current matrix takes a deliberate exception to a rule, the
+/// exception is an explicit allowlist here rather than a loosened bound, so anything *else*
+/// drifting the same way still fails.
 @Suite struct IntelligenceRoutingTests {
     private let allLevels = IntelligenceLevel.allCases
     private let allPurposes = PromptPurpose.allCases
@@ -21,15 +24,48 @@ import Testing
 
     // MARK: Matrix shape
 
+    /// Cells that deliberately rank two models from the SAME lane. A single-provider user
+    /// still resolves — `rankedCandidates` walks the lower levels of the same purpose — but
+    /// they resolve out of a neighbouring cell rather than this one, so each exception is
+    /// listed explicitly and checked below.
+    private let singleLaneCells: [(purpose: PromptPurpose, level: IntelligenceLevel, lane: BackendID)] = [
+        (.frontendImpl, .balanced, .claudeCode),
+    ]
+
     @Test func everyCellCoversBothLanes() {
         for purpose in allPurposes {
             for level in allLevels {
                 let cell = IntelligenceRouter.matrix[purpose]?[level]
                 #expect(cell != nil, "missing cell \(purpose)/\(level)")
                 let backends = Set((cell ?? []).compactMap { BackendID.forModel($0.sku) })
+                guard
+                    let exception = singleLaneCells.first(
+                        where: { $0.purpose == purpose && $0.level == level })
+                else {
+                    #expect(
+                        backends.isSuperset(of: [.claudeCode, .codex]),
+                        "\(purpose)/\(level) must offer a Claude and a GPT lane")
+                    continue
+                }
                 #expect(
-                    backends.isSuperset(of: [.claudeCode, .codex]),
-                    "\(purpose)/\(level) must offer a Claude and a GPT lane")
+                    backends == [exception.lane],
+                    "\(purpose)/\(level) is allowlisted as \(exception.lane)-only; it now spans \(backends)")
+            }
+        }
+    }
+
+    /// The promise the allowlist above must not break: even on a single-lane cell, a user
+    /// connected to only the *other* provider still gets a route on their own lane.
+    @Test func singleLaneCellsStillResolveOnTheMissingLane() {
+        for exception in singleLaneCells {
+            for lane in [BackendID.claudeCode, .codex] where lane != exception.lane {
+                let resolution = IntelligenceRouter.route(
+                    purpose: exception.purpose, level: exception.level,
+                    connected: [lane], fallback: fallback)
+                #expect(
+                    BackendID.forModel(resolution.model) == lane,
+                    "\(exception.purpose)/\(exception.level) left \(lane) without a route")
+                #expect(resolution.isAvailable)
             }
         }
     }
@@ -95,30 +131,40 @@ import Testing
 
     // MARK: Research-derived per-model rules
 
-    @Test func opusNeverExceedsHighEffort() {
+    /// Opus stays at or below `high` — its measured peak band for routine work — everywhere
+    /// except the top of the two rows that genuinely reward more thinking. Those two cells
+    /// are named, so a third one can't appear without this test failing.
+    @Test func opusExceedsHighOnlyOnTheDocumentedTopCells() {
+        let allowed: [PromptPurpose: String] = [.debugging: "max", .review: "xhigh"]
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.sku.hasPrefix("claude-opus") {
+                    if ["low", "medium", "high"].contains(candidate.effort) { continue }
                     #expect(
-                        ["low", "medium", "high"].contains(candidate.effort),
+                        level == .max && allowed[purpose] == candidate.effort,
                         "\(purpose)/\(level): Opus past its measured peak (\(candidate.effort))")
                 }
             }
         }
     }
 
-    @Test func fableOnlyAtDeepAndMax() {
+    /// Fable is the long-horizon specialist and now appears on exactly two cells — the Max
+    /// stop of the two rows whose whole point at that level is unbounded reasoning depth.
+    @Test func fableOnlyOnThePlanningAndRefactorMaxCells() {
+        let allowed: Set<PromptPurpose> = [.planning, .refactor]
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.sku.hasPrefix("claude-fable") {
                     #expect(
-                        level >= .deep,
-                        "\(purpose)/\(level): Fable on a low tier overpays for routine work")
+                        level == .max && allowed.contains(purpose),
+                        "\(purpose)/\(level): Fable off its two specialist cells overpays")
                 }
             }
         }
     }
 
+    /// Haiku is currently unused by the matrix; this stays as a forward guard so a future
+    /// edit can't put it anywhere it couldn't carry the work.
     @Test func haikuOnlyOnLightReviewAndWritingCells() {
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
@@ -131,13 +177,19 @@ import Testing
         }
     }
 
-    @Test func maxEffortReservedForFablePlanningAndDebugging() {
+    /// `max` effort is the top of the ladder and stays at the top of the two rows that earn
+    /// it: Planning (on the specialist) and Debugging (on Opus).
+    @Test func maxEffortReservedForTheTopOfPlanningAndDebugging() {
+        let allowed: [PromptPurpose: String] = [
+            .planning: "claude-fable-5", .debugging: "claude-opus-5",
+        ]
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.effort == "max" {
-                    #expect(candidate.sku.hasPrefix("claude-fable"))
-                    #expect([PromptPurpose.planning, .debugging].contains(purpose))
                     #expect(level == .max, "\(purpose)/\(level)")
+                    #expect(
+                        allowed[purpose] == candidate.sku,
+                        "\(purpose)/\(level): \(candidate.sku) can't carry max effort")
                 }
             }
         }
@@ -285,7 +337,7 @@ import Testing
         #expect(limits.contains(model: "claude-fable-5"))
         #expect(!limits.contains(model: "claude-opus-5"))
         let resolution = IntelligenceRouter.route(
-            purpose: .planning, level: .deep,
+            purpose: .planning, level: .max,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
         #expect(resolution.model == "gpt-5.6-sol")
@@ -343,12 +395,12 @@ import Testing
     }
 
     @Test func specialistPerformanceWinsDespiteLowProviderCapacity() {
-        // Deep planning is a deliberately decisive Fable cell. Even a large quota imbalance
+        // Max planning is a deliberately decisive Fable cell. Even a large quota imbalance
         // must not turn the capacity signal into a quality downgrade.
         let limits = IntelligenceRouter.Limits(
             providerUtilization: [.claudeCode: 95, .codex: 0])
         let resolution = IntelligenceRouter.route(
-            purpose: .planning, level: .deep,
+            purpose: .planning, level: .max,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
@@ -401,22 +453,24 @@ import Testing
 
     // MARK: Mixed-intent blend
 
+    /// Light is the stop where Writing and Debugging still sit a tier apart on the Claude
+    /// lane (Balanced puts both on the same tier, so it exercises the no-raise branch).
     @Test func mixedIntentRaisesPrimaryToSecondaryCostFloor() {
         let primary = IntelligenceRouter.route(
-            purpose: .writing, level: .balanced, connected: [.claudeCode],
+            purpose: .writing, level: .light, connected: [.claudeCode],
             fallback: fallback)
         let secondary = IntelligenceRouter.route(
-            purpose: .debugging, level: .balanced, connected: [.claudeCode],
+            purpose: .debugging, level: .light, connected: [.claudeCode],
             fallback: fallback)
         let mixed = IntelligenceRouter.routeMixed(
-            primary: .writing, secondary: .debugging, level: .balanced,
+            primary: .writing, secondary: .debugging, level: .light,
             connected: [.claudeCode], fallback: fallback)
 
         #expect(IntelligenceRouter.costTier(of: primary.model) == 1)
         #expect(IntelligenceRouter.costTier(of: secondary.model) == 2)
         #expect(IntelligenceRouter.costTier(of: mixed.model) == 2)
         #expect(mixed.purpose == .writing)
-        #expect(mixed.level == .balanced)
+        #expect(mixed.level == .light)
         #expect(mixed.reason.contains("\(PromptPurpose.writing.displayName) + \(PromptPurpose.debugging.displayName)"))
         #expect(mixed.reason.contains("secondary intent's cost tier"))
     }
@@ -454,10 +508,22 @@ import Testing
 
     // MARK: Misroute damage bound
 
+    /// Purpose pairs allowed to drift two tiers instead of one. `quickFix` is now capped at
+    /// the mid tier at *every* level — deliberately, so a "quick fix" can never turn into a
+    /// scope-expanding refactor — while Debugging and Refactor climb to the top of their
+    /// rows. That makes a quickFix↔heavy misclassification a two-tier move by construction.
+    /// It is an allowlist rather than a loosened bound so every other pair still gets the
+    /// one-tier guarantee.
+    private let twoTierDriftPairs: [Set<PromptPurpose>] = [
+        [.quickFix, .debugging],
+        [.quickFix, .refactor],
+    ]
+
     /// The binding accuracy invariant: even when the heuristic classifier mislabels a
     /// fixture, routing its *predicted* purpose lands within one cost tier of routing the
-    /// *true* purpose, at every level and in every lane — so a misclassification can never
-    /// cause the 12× overpay (or a hard task on a toy model) the feature exists to prevent.
+    /// *true* purpose (two for the documented pairs above), at every level and in every
+    /// lane — so a misclassification can never cause the 12× overpay (or a hard task on a
+    /// toy model) the feature exists to prevent.
     @Test func fixtureMisroutesStayWithinOneCostTier() throws {
         for fixture in try PurposeFixtures.load() {
             let predicted = HeuristicPurposeClassifier.classify(fixture.prompt).purpose
@@ -475,11 +541,12 @@ import Testing
                     let drift = abs(
                         IntelligenceRouter.costTier(of: routedPredicted.model)
                             - IntelligenceRouter.costTier(of: routedTruth.model))
+                    let bound = twoTierDriftPairs.contains([predicted, truth]) ? 2 : 1
                     #expect(
-                        drift <= 1,
+                        drift <= bound,
                         """
                         "\(fixture.prompt)": predicted \(predicted) vs true \(truth) drifts \
-                        \(drift) tiers at \(level) with \(connected)
+                        \(drift) tiers at \(level) with \(connected) (bound \(bound))
                         """)
                 }
             }

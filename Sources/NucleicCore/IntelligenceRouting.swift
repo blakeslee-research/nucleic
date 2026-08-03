@@ -79,12 +79,14 @@ public struct RoutingNote: Sendable, Equatable {
 
 /// Purpose × level → concrete (model, effort). The routing knowledge is a hand-encoded
 /// matrix grounded in July-2026 model research (see the plan's research table and the
-/// per-cell comments): Opus 5 peaks at *medium* effort on routine coding and never exceeds
-/// `high`; GPT-5.6 Sol owns the backend lane at high+; Fable 5 appears only at Deep/Max on
-/// the lanes that genuinely reward long-horizon reasoning; Haiku/Luna only where a light
-/// model can't hurt. Every cell carries a Claude-lane and a GPT-lane candidate so a
-/// single-provider user always resolves; `IntelligenceRoutingTests` enforces the
-/// invariants (tier monotonicity, per-model caps, valid efforts for every connected set).
+/// per-cell comments): Opus 5 carries the heavy Claude lane and is allowed past `high` only
+/// at the top of the two rows that reward it (`debugging`/`review` at Max); GPT-5.6 Sol owns
+/// the backend lane at high+; Fable 5 is now reserved for the two long-horizon Max cells
+/// (`planning`, `refactor`); Luna only where a light model can't hurt. Nearly every cell
+/// carries a Claude-lane and a GPT-lane candidate so a single-provider user resolves inside
+/// its own row — `frontendImpl`/`balanced` is the one deliberate exception, and falls back
+/// to the row's Light GPT candidate. `IntelligenceRoutingTests` enforces the invariants
+/// (tier monotonicity, per-model caps, valid efforts for every connected set).
 public enum IntelligenceRouter {
     /// One ranked routing option: a SKU, its effort, and whether a ChatGPT Pro account
     /// upgrades the effort to Sol's `ultra` mode at Max level.
@@ -267,83 +269,88 @@ public enum IntelligenceRouter {
     /// inline where a cell is deliberately *not* the obvious escalation.
     static let matrix: [PromptPurpose: [IntelligenceLevel: [Candidate]]] = [
         .planning: [
-            .quick: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            .light: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "high")],
+            .quick: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
+            .light: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
             .balanced: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .deep: [.init("claude-fable-5", "high"), .init("gpt-5.6-sol", "xhigh")],
-            // Fable is the long-horizon planning specialist; max effort is reserved for it.
+            .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
+            // The preferred lane here is the long-horizon specialist; max effort is reserved for it.
             .max: [.init("claude-fable-5", "max"), .init("gpt-5.6-sol", "xhigh", ultraEligible: true)],
         ],
         .backendImpl: [
-            .quick: [.init("claude-sonnet-5", "low"), .init("gpt-5.6-luna", "medium")],
-            .light: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            // Sol leads the backend lane from Balanced up — it rewards high+ effort on
-            // implementation where Opus 5 would already be past its medium-effort peak.
+            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
+            .light: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
+            // Lane preference flips from Balanced up: the preferred model rewards high+ effort on
+            // implementation, where the secondary would already be past its medium-effort peak.
             .balanced: [.init("gpt-5.6-sol", "high"), .init("claude-opus-5", "medium")],
-            .deep: [.init("gpt-5.6-sol", "xhigh"), .init("claude-fable-5", "high")],
-            .max: [.init("gpt-5.6-sol", "xhigh", ultraEligible: true), .init("claude-fable-5", "high")],
+            .deep: [.init("gpt-5.6-sol", "xhigh"), .init("claude-opus-5", "high")],
+            .max: [.init("gpt-5.6-sol", "xhigh", ultraEligible: true), .init("claude-opus-5", "high")],
         ],
         .frontendImpl: [
-            .quick: [.init("claude-sonnet-5", "low"), .init("gpt-5.6-luna", "medium")],
-            .light: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            // Opus 5 is the consensus UI pick — at medium, its measured peak for routine work.
-            .balanced: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "high")],
+            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
+            .light: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
+            // The one deliberately single-lane cell: routine UI work sits on the Claude lane at
+            // both ranks (Sonnet at its peak, Opus behind it), because neither GPT-lane model
+            // is worth the swap here. A Codex-only account falls back to this row's Light
+            // candidate — see `everyCellCoversBothLanes`, which allowlists exactly this cell.
+            .balanced: [.init("claude-sonnet-5", "medium"), .init("claude-opus-5", "high")],
             .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .max: [.init("claude-fable-5", "high"), .init("gpt-5.6-sol", "xhigh")],
+            .max: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
         ],
         .quickFix: [
             .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "low")],
-            .light: [.init("claude-sonnet-5", "low"), .init("gpt-5.6-luna", "medium")],
-            .balanced: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            // Deep tops out at Opus·medium (its measured peak) — a "deep" quick fix wants
+            .light: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
+            .balanced: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
+            // Deep tops out at the preferred model's measured peak effort — a "deep" quick fix wants
             // care, not scope; and it keeps this row within one cost tier of the heavy rows
             // a borderline classification could have landed on (the drift invariant).
-            .deep: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "high")],
-            // Even "Max" on a quick fix stops at Opus·medium — more model would only invite
-            // out-of-scope refactors (the measured Opus-past-medium failure mode).
-            .max: [.init("claude-opus-5", "medium"), .init("gpt-5.6-sol", "high")],
+            .deep: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
+            // Even "Max" on a quick fix stops at that same peak — more model would only invite
+            // out-of-scope refactors (the measured past-peak failure mode).
+            .max: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
         ],
         .refactor: [
-            .quick: [.init("claude-sonnet-5", "low"), .init("gpt-5.6-luna", "medium")],
+            .quick: [.init("gpt-5.6-terra", "low"), .init("claude-sonnet-5", "medium")],
             .light: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            .balanced: [.init("claude-sonnet-5", "high"), .init("gpt-5.6-terra", "high")],
+            .balanced: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
             .deep: [.init("claude-opus-5", "medium"), .init("gpt-5.6-sol", "high")],
             .max: [.init("claude-fable-5", "high"), .init("gpt-5.6-sol", "xhigh")],
         ],
         .debugging: [
-            .quick: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            .light: [.init("claude-sonnet-5", "high"), .init("gpt-5.6-terra", "high")],
+            .quick: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
+            .light: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
             .balanced: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .deep: [.init("claude-fable-5", "high"), .init("gpt-5.6-sol", "xhigh")],
-            // Root-causing gnarly failures is the other lane that genuinely rewards Fable max.
-            .max: [.init("claude-fable-5", "max"), .init("gpt-5.6-sol", "xhigh", ultraEligible: true)],
+            .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
+            // Root-causing gnarly failures is one of the two rows where Opus earns effort past
+            // its routine-coding peak — `max` here, `xhigh` on Review's top cell.
+            .max: [.init("claude-opus-5", "max"), .init("gpt-5.6-sol", "xhigh", ultraEligible: true)],
         ],
         .review: [
-            .quick: [.init("claude-haiku-4-5", "low"), .init("gpt-5.6-luna", "low")],
-            .light: [.init("claude-sonnet-5", "low"), .init("gpt-5.6-terra", "medium")],
+            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "low")],
+            .light: [.init("gpt-5.6-terra", "low"), .init("claude-sonnet-5", "medium")],
+            .balanced: [.init("gpt-5.6-sol", "medium"), .init("claude-opus-5", "high")],
+            .deep: [.init("gpt-5.6-sol", "high"), .init("claude-opus-5", "high")],
+            .max: [.init("gpt-5.6-sol", "high"), .init("claude-opus-5", "xhigh")],
+        ],
+        .writing: [
+            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "low")],
+            .light: [.init("gpt-5.6-terra", "low"), .init("claude-sonnet-5", "medium")],
+            // Off the bargain tier from Balanced up: prose prompts routinely border on
+            // backend/docs mixes, so the row stays within one cost tier of the implementation
+            // rows a borderline classification could have meant (the drift invariant) — and
+            // serious writing genuinely reads better off a heavier model, held at its
+            // routine-work peak effort rather than pushed higher.
+            .balanced: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "medium")],
+            .deep: [.init("claude-opus-5", "medium"), .init("gpt-5.6-sol", "high")],
+            .max: [.init("claude-opus-5", "medium"), .init("gpt-5.6-sol", "high")],
+        ],
+        // The conservative row every failed classification lands on: mid-tier at every stop,
+        // so "we couldn't tell" can never mean the specialist at max or a light model on a hard task.
+        .general: [
+            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
+            .light: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
             .balanced: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
             .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
             .max: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
-        ],
-        .writing: [
-            .quick: [.init("claude-haiku-4-5", "low"), .init("gpt-5.6-luna", "low")],
-            .light: [.init("claude-sonnet-5", "low"), .init("gpt-5.6-luna", "medium")],
-            // Sonnet/Terra (not the bargain tier) from Balanced up: prose prompts routinely
-            // border on backend/docs mixes, so the row stays within one cost tier of the
-            // implementation rows a borderline classification could have meant (the drift
-            // invariant) — and serious writing genuinely reads better off the mid tier.
-            .balanced: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            .deep: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "high")],
-            .max: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "high")],
-        ],
-        // The conservative row every failed classification lands on: mid-tier at every stop,
-        // so "we couldn't tell" can never mean Fable-at-max or Haiku-on-a-hard-task.
-        .general: [
-            .quick: [.init("claude-sonnet-5", "low"), .init("gpt-5.6-luna", "medium")],
-            .light: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            .balanced: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "high")],
-            .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .max: [.init("claude-fable-5", "high"), .init("gpt-5.6-sol", "xhigh")],
         ],
     ]
 
