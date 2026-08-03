@@ -89,6 +89,21 @@ staged=0
 for dmg in "${dist_dmgs[@]}"; do
   base="$(basename "$dmg")"
   if [ -f "$STAGE/$APPCAST_NAME" ] && grep -qF "$base" "$STAGE/$APPCAST_NAME"; then
+    # Already signed into the feed — but the signature covers the exact bytes staged at the time.
+    # A dist DMG that no longer matches the staged copy means this build number was REBUILT after
+    # it was signed (typically re-running a release that failed after this step). The feed keeps
+    # the OLD signature + length, so whichever bytes reach the bucket must be the old ones too;
+    # publishing the rebuild instead makes Sparkle reject the update with "The update is improperly
+    # signed and could not be validated". We can't re-sign under the same name (enclosure URLs are
+    # served immutable), and the old bytes are usually already published — which is fine and is why
+    # this only warns. upload-r2.sh enforces the invariant where it actually matters, refusing to
+    # publish bytes that don't match the length the feed signed.
+    if [ -f "$STAGE/$base" ] && ! cmp -s "$dmg" "$STAGE/$base"; then
+      echo "  ! $base was rebuilt after signing — feed keeps the signed copy" \
+           "($(wc -c <"$STAGE/$base" | tr -d ' ') bytes, not the $(wc -c <"$dmg" | tr -d ' ')-byte rebuild)." >&2
+      echo "    Only the signed bytes may be published under this name; release a new build number" \
+           "to ship the rebuild." >&2
+    fi
     continue   # already in the feed — nothing to (re)process
   fi
   [ -e "$STAGE/$base" ] || ln "$dmg" "$STAGE/$base" 2>/dev/null || cp "$dmg" "$STAGE/$base"
