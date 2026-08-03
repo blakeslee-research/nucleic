@@ -1,9 +1,12 @@
 # PURPOSE_CLASSIFIER — a purpose-built prompt classifier for Intelligence routing
 
-> **Status:** runtime integrated, artifact qualification in progress, 2026-08-01. Synthetic
-> dataset v1, training/export, and the macOS `purpose-lite` Core ML path are implemented;
-> SWE-chat real-session dataset v2 is the next data milestone. See the
-> handoff ledger in
+> **Status:** runtime integrated; Sol-high v2 retraining has no qualified artifact,
+> 2026-08-03. The complete public, fixture, Nucleic-history, and SWE-chat population was
+> relabeled with `gpt-5.6-sol` at high reasoning effort and promoted. The best new lite
+> float model scored 93.72% frozen; the best deep model scored 77.64% validation and was
+> not opened against frozen evaluation. A validation-only representation probe is next;
+> no further continuation, QAT/export, large, or max run is authorized by these results.
+> See the handoff ledger in
 > §11. Follow-on to the Intelligence slider (the purpose-routed
 > model/effort feature in `Sources/NucleicCore/IntelligenceRouting.swift` +
 > `PromptPurpose.swift`). This document specifies replacing the *generic* on-device LLM
@@ -91,6 +94,10 @@ skips L1 because no deep artifact is bundled). HIGH/MEDIUM local verdicts are ac
 LOW must agree with L0. Session routing notes retain the `.custom` source and artifact
 version for diagnosis.
 
+The bundled L1 weights still implement the historical v1 label contract. They remain
+useful runtime evidence and a guarded fallback, but the Sol-high v2 reset deliberately
+invalidated their candidate status; no replacement artifact has qualified yet.
+
 Shared assets already in place that this plan builds on: the 92-prompt labeled fixture set
 (`Tests/NucleicCoreTests/Fixtures/purpose-prompts.json`), the eval harness
 (`PromptPurposeClassifierTests`, incl. the `NUCLEIC_PURPOSE_EVAL=1` end-to-end gate), the
@@ -144,15 +151,16 @@ locked by `PromptPurposeClassifierTests` extensions.
 
 ### 4.1 Dataset
 
-- **Synthetic v1 (implemented):** 12,214 generated records cover varied register
+- **Historical synthetic v1 (implemented):** 12,214 generated records cover varied register
   (terse/verbose), length (2 words → pasted stack traces), domain (web, systems, mobile,
   data), language quirks, and deliberate near-boundary cases (backend-vs-writing "update
   the API docs…", refactor-vs-quickFix "rename X everywhere"). Generation sources and the
   deterministic curation/split contract live under `ml/purpose-classifier/data/`; §11 has
   the exact retained counts and provenance limitations. The 92 shipped fixtures remain
   completely outside training.
-- **Real-session v2 — `SALT-NLP/SWE-chat` (next data milestone):** augment, and measure
-  separately from, v1 using [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat).
+- **Real-session v2 — `SALT-NLP/SWE-chat` (implemented for the Sol-high reset; a new
+  independent holdout remains):** augment, and measure separately from, the public corpus
+  using [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat).
   This is real coding-agent traffic from Claude Code, Codex, Gemini CLI, Cursor, OpenCode,
   and Copilot CLI. It is large but heterogeneous: the current dataset card reports 5,851
   sessions and 2,692,480 `conversations` rows, while the
@@ -177,7 +185,7 @@ locked by `PromptPurposeClassifierTests` extensions.
   the publishers applied Presidio and TruffleHog redaction, run the repository's own
   secret/PII scan before retaining or committing any derived prompt.
 
-  **Mechanical extraction.** Add `export_swe_chat.py`, reading only the `conversations` and
+  **Mechanical extraction.** `export_swe_chat.py` reads only the `conversations` and
   `sessions` configs with column projection/streaming rather than materializing every large
   text field. Keep rows with `turn_type == "user_prompt"`, `role == "user"`, and
   `is_conversational == true`; reject continuation boilerplate (`is_continuation`), system
@@ -192,11 +200,14 @@ locked by `PromptPurposeClassifierTests` extensions.
   examples per `repo_id` and `user_id` so a prolific repository or author cannot dominate.
   Report counts at every filter; do not estimate the usable yield from the 2.7M row count.
 
-  **Prompt-and-response teacher, one-message student.** Add `label_swe_chat_prompts.py`, sharing
+  **Prompt-and-response teacher, one-message student.** `label_swe_chat_prompts.py` shares
   the hardened Codex runner and canonical label definitions from
-  `label_nucleic_prompts.py`. For each candidate it sends the first user message and its
-  conversational agent response to **`gpt-5.6-luna` through `codex exec`**, using subscription access—not an API key or a
-  direct Responses API call. Run ephemerally with ignored user config/project rules, no
+  `label_nucleic_prompts.py`. Its original standalone path sends the first user message
+  and conversational agent response to **`gpt-5.6-luna` through `codex exec`**, using
+  subscription access—not an API key or a direct Responses API call. The promoted reset
+  superseded that teacher contract: `rebuild_sol_high.py` hard-locks every population to
+  `gpt-5.6-sol` at high reasoning effort. Run either path ephemerally with ignored user
+  config/project rules, no
   tools, a read-only/external-isolation choice matching the existing labeler, low reasoning
   effort initially, a strict JSON Schema, bounded character/token batches, retries, and an
   append-only resumable state file. A one-record availability/schema canary and then a
@@ -643,19 +654,19 @@ path to the slider later, for free.
 
 ## 10. Work items
 
-Status reflects this worktree as of 2026-08-01; details and continuation commands are in
+Status reflects this worktree as of 2026-08-03; details and continuation gates are in
 §11.
 
 | # | Item | Status | Deliverables |
 |---|---|---|---|
 | 1 | Phase-1 centroid classifier (Apple) | Superseded | Phase 2 reached runtime first; `.custom` provenance and calibrated acceptance ship with Core ML instead |
-| 2 | Dataset pipeline | **v1 complete; SWE-chat v2 planned** | Existing synth+curate+split scripts and frozen v1; next: pinned/gated SWE-chat importer, prompt-and-response Luna-via-Codex labeler, review ledger, group-safe real-session split, frozen v2 holdout and manifest |
-| 3 | `purpose-lite` training + export | **Complete** | canonical 23.1 MB int8-QDQ ONNX, fixed-shape tokenizer contract, calibration JSON, frozen reports, selected distilled-QAT weights |
+| 2 | Dataset pipeline | **Sol-high v2 promoted; independent real holdout remains** | 12,007 canonical public labels plus fixture/history/SWE-chat reset, reviewed conflict exclusions, 12,164-record combined train split, immutable hashes; reserve a new group-safe holdout before the next candidate cycle |
+| 3 | `purpose-lite` training + export | **v1 historical; Sol-high v2 unqualified** | legacy v1 ONNX/Core ML evidence remains deployed; Sol-high v2 float base and boundary continuation are recorded and rejected at 93.29% and 93.72% frozen accuracy; no QAT/export until a new float candidate qualifies |
 | 4 | macOS Core ML runtime | **Integrated; qualification pending** | bundled 22.8 MB W8A8 package, exact Swift tokenizer, `PurposeMLClassifier` with `.cpuAndNeuralEngine`, lazy warm loading, kill switch/model pin, layered fallback, frozen runtime gate; formal ONNX parity + W8A8 `MLComputePlan`/energy reports remain |
-| 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy spot-measurement procedure documented |
+| 5 | Eval hardening | **In progress** | accuracy + per-purpose recall gates, hard-slice split, tier-drift over model predictions, latency smoke, energy procedure, Sol-high v2 experiment ledger; add identical lite/deep validation-hard reporting and reserve a new holdout |
 | 6 | Wire routing verbs | Not started | `WireRouteIntelligence` request/response, hostd handler over `IntelligenceRouter`, `WireMessageTests` |
 | 7 | Windows ML runtime (with the port's §7 renderer) | Not started | `PurposeClassifier.cs` (Windows App SDK 1.8.1+, power-source-aware policy ladder — `MAX_EFFICIENCY` on battery; NPU→GPU (NvTensorRT-RTX/MIGraphX/OpenVINO-GPU)→CPU on AC — explicit-EP validation path, AOT compile-at-first-use), shared threshold JSON, degradation ladder |
-| 8 | `purpose-deep` training + heads | **In progress** | MLX-native ModernBERT base/large graph, pinned upstream revisions, fixed 512-token head-tail contract, four joint heads, hard-aware selection, real-backbone parity verifier, and mixed-intent router blend are implemented; base Metal training/frozen evaluation remain |
+| 8 | `purpose-deep` training + heads | **Architecture diagnostic** | Sol-high v2 base and distilled Metal runs completed but reached only 73.39% and 77.64% validation accuracy; build the primary-only CLS-vs-mean representation probe before one possible revised base run; large remains blocked |
 | 9 | Deep-model distribution + selection | Not started | on-demand asset download/verify/pin (macOS-VM base-image pattern), §4.3 runtime selection ladder, accelerator-residency gating on both platforms, Settings download affordance |
 | 10 | Rollout | Not started | dark-ship + local A/B logging, lite default flip, deep one cycle later, max one after that, AFM layer retirement |
 | 11 | `purpose-max` (optional tier, after 8–9 prove out) | Not started | 1.5–4B LoRA-fine-tuned decoder, masked-label constrained readout + calibration, GenAI-format ONNX + stateful Core ML exports, GPU+memory+AC eligibility gating with live power-transition stepping, async rationale generation, idle-unload |
@@ -687,7 +698,8 @@ in `ml/purpose-classifier/README.md`.
   word-trigram Jaccard near-deduplication behind SimHash LSH candidate search, deterministic
   stratification by purpose/slice/primary language, and a fail-closed frozen-test check.
   Conflicting labels on a detected near-duplicate stop the run for review.
-- **Frozen dataset v1:** 12,214 canonical source records become 12,193 after 18 lexical
+- **Historical frozen dataset v1:** before the Sol-high reset, 12,214 canonical source
+  records became 12,193 after 18 lexical
   near-duplicate templates and 3 human-reviewed semantic template copies are excluded.
   The logical split remains 80/10/10 to rounding: 9,824 train, 1,228 validation, and
   1,228 test. The versioned test membership is 1,141 synthetic
@@ -696,7 +708,8 @@ in `ml/purpose-classifier/README.md`.
   The test set contains 634 synthetic hard-slice records. Counts, distributions, input
   hashes, output hashes, seed, and the hard-slice definition are locked in
   `data/dataset-v1-manifest.json`. All 605 `vague-eval` source records are validation/test
-  only.
+  only. Those counts and labels are preserved here as experiment history; §11.3 records
+  the promoted Sol-high v2 replacement.
 - **Semantic audit and review:** `audit_data.py` embeds all curated prompts plus the 87
   classifiable fixtures with the pinned MiniLM encoder, proposes high-cosine nearest
   neighbors without auto-editing data, and emits a deterministic 10% human-review CSV.
@@ -735,7 +748,7 @@ in `ml/purpose-classifier/README.md`.
   and primary language; the report records the seed, distributions, and prompt hashes.
   The first real export is 45,546,039 bytes fp16 and 23,148,504 bytes int8-QDQ; the latter
   passes the 25 MiB shipping budget.
-- **Evaluation:** `eval.py` combines the frozen synthetic set with the 87 classifiable
+- **Evaluation:** `eval.py` combines the current frozen synthetic set with the 89 classifiable
   shipped fixtures and reports overall accuracy, macro/per-purpose recall, confusion
   matrix, per-slice and label-scored hard-slice accuracy, fixture accuracy, OOD abstention,
   ECE, accepted coverage/precision, every misclassification, routing tier drift, and
@@ -895,7 +908,8 @@ fake-quant validation accuracy and a **95.77%** teacher-aware selection score. I
 recall, **94.17%** scored-hard accuracy, and **98.08%** scorable PyTorch↔ONNX agreement.
 Every purpose recall is above 91%; the vague-abstention and routing-tier-drift gates pass.
 The corresponding float checkpoint scores only 94.88% frozen, confirming that the gain is
-specific to quantization robustness and that the int8 artifact is the candidate of record.
+specific to quantization robustness and that the int8 artifact was the accepted v1
+artifact. It is not label-compatible with Sol-high v2.
 Container CPU latency is not an accelerator result; target-runtime latency and
 energy/residency remain open hardware gates.
 
@@ -935,7 +949,7 @@ decisions and repairs five, versus six breaks and nine repairs for the accepted 
 The real-history augmentation therefore helps the selected float model but does not
 improve the shipping graph. Preserve it under
 `outputs/purpose-lite-v1-distilled-qat-mlx-history-v1/` as a rejected experiment; keep
-`purpose-lite-v1-distilled-qat-mlx-4e` as the candidate of record.
+`purpose-lite-v1-distilled-qat-mlx-4e` as the accepted historical v1 artifact only.
 
 Direct float16 Core ML conversion subsequently completed on physical Apple Silicon. The
 45,218,688-byte ML Program scored **94.98% frozen (890/937)**, **94.98%** macro recall,
@@ -981,8 +995,9 @@ decoder alone was ignored, and Hugging Face↔MLX pooled maximum absolute error 
 backpropagation and exact checkpoint round-tripping. A Linux CPU full-shape training
 canary was intentionally terminated after more than five minutes in its first two-step
 epoch; as with the lite MLX work, CPU is a diagnostic backend, not evidence about Metal
-throughput. The next result-bearing action is the documented base Metal run against the
-training-only first-prompt augmentation. Large remains gated on base's frozen result.
+throughput. The subsequent Sol-high v2 base and distilled Metal runs are recorded in
+§11.3. Their validation gap rejects another continuation; the next result-bearing action
+is §11.4's primary-only CLS-vs-mean representation probe. Large remains blocked.
 
 To reproduce the smoke path:
 
@@ -1003,76 +1018,97 @@ training machine, install the matching `torch==2.13.0` build from PyTorch's plat
 selector, then install `requirements-base.txt` rather than replacing it with the Linux CPU
 wheel.
 
-### 11.3 What remains and where to resume
+### 11.3 Sol-high v2 reset and observed experiments
 
-Future classifier work should preserve these constraints and finish item 5's rollout
-evidence before changing the selected lite artifact:
+The full label reset completed with **15,048 teacher decisions**: 14,704 labeled and 344
+rejected. The labeled population was 12,007 canonical public prompts, 89 shipped fixtures,
+1,068 Nucleic-history prompts, and 1,540 SWE-chat prompts. The corresponding rejected
+counts were 207, 3, 68, and 66. Every decision used `gpt-5.6-sol` at high reasoning
+effort. The old semantic/human review assertions are marked superseded because their labels
+belonged to the invalidated v1 population.
 
-1. **Build the pinned SWE-chat v2 data pass before another training sweep.** Implement the
-   gated importer and `gpt-5.6-luna`-via-`codex exec` labeler exactly as §4.1 specifies:
-   first genuine user prompt plus its agent response provide teacher context, only the prompt survives
-   into the classifier record, and context-dependent labels are abstention-only. Start with
-   the access/schema canary and filter-funnel report, then the 100-session dry run and human
-   audit before a resumable full run. Reserve repository/user-grouped validation and test
-   partitions before training; benchmark the accepted lite artifact on the untouched real
-   holdout and publish the pinned revision, hashes, attribution, review ledger, and removal
-   lineage in `dataset-v2-manifest.json`. Do not begin another lite/deep optimizer experiment
-   until this data gate is reviewable.
-2. **Strengthen the narrow PyTorch pass with targeted data.** The dataset owner accepted
-   the existing generated labels/difficulty values as-is, so the optional 1,219-row audit
-   is no longer a blocker. Exact generator model IDs and sampling parameters were not
-   retained; keep that limitation explicit rather than guessing provenance. The
-   validation-selected distilled-QAT MLX artifact clears frozen accuracy at 95.20%, but
-   only by three records and without making that margin robust. Stop spending frozen-set
-   looks on optimizer tweaks. The all-history augmentation improves its float checkpoint
-   but regresses the int8 shipping graph to 94.66%, so do not promote or tune against that
-   frozen result. Reserve a deterministic real-history holdout before the next data
-   experiment, add planning-vs-writing and quick-fix-vs-debugging/refactor coverage, and
-   select quantized candidates on validation before evaluating against a newly frozen
-   version.
-3. **Keep the cached-teacher QAT result as the candidate of record.** The experiment is
-   complete and clears the shipping-format accuracy gate. Do not select another optimizer
-   continuation against frozen v1. Preserve the selected model, calibration, export
-   metrics, tokenizer contract, and float/int8 frozen reports under
-   `outputs/purpose-lite-v1-distilled-qat-mlx-4e/`. Do not retry entropy calibration on
-   this transformer graph.
-4. **Finish hardware-bound evidence.** W8A8 generation and app integration are complete;
-   the native runtime clears accuracy, recall, abstention, and latency. Produce the formal
-   Core ML↔ONNX label-parity report, run `inspect_coreml.py` (or its native equivalent) on
-   the W8A8 package, and complete the CPU-only energy comparison in
-   `ENERGY_AND_RESIDENCY.md`. Keep the default-on runtime behind
-   `nucleic.purposeClassifierEnabled` until those rollout artifacts are reviewed. Run the
-   Windows half on one NPU when that renderer exists.
+Promotion retained 12,007 public records and replaced the three rejected fixtures with the
+runtime `general` fallback. It stopped on two cross-source near-duplicate conflicts; human
+review explicitly excluded combined-real labeled lines 1201 (`planning`, prompt hash
+`124e98f3…110`) and 1481 (`refactor`, prompt hash `a6dd960a…035`). The successful command
+recorded those exclusions, backed up the previous state under
+`.artifacts/sol-high-reset/backups/20260802T234020Z`, and produced **12,164 train**, **1,208
+validation**, and **1,119 synthetic test** records. Of 2,606 retained real labeled inputs,
+2,502 entered training; 87 `vague-eval` records and 17 near-history duplicates were
+excluded. Validation and test remain byte-identical to the promoted public split.
 
-5. **Run and evaluate purpose-deep base on Metal.** First run
-   `verify_deep_mlx.py --variant base`, then use `train_deep_mlx.py --variant base` with
-   `.artifacts/dataset-v1-history-first-prompts` as documented in the ML README. Evaluate
-   the selected checkpoint without tuning against frozen v1. Do not start large unless
-   base establishes useful hard-slice lift; large still needs a two-point hard-slice win
-   over base to justify its size.
+The versioned public manifest is `purpose-dataset-sol-high-v2`: 12,007 inputs become
+11,989 after 18 near-duplicate exclusions, with 9,662 public train records. Frozen
+evaluation is 1,119 synthetic records plus 89 classifiable fixtures; 269 synthetic vague
+records are unscored, leaving 939 scored records. `validate-data.py` accepted all 12,007
+canonical records with zero errors and 22 expected shape warnings. Exact dataset, private
+manifest, checkpoint, configuration, metric, calibration, and report hashes are locked in
+`ml/purpose-classifier/experiments/sol-high-v2.json`; no private prompt text is versioned.
 
-   The first three-epoch Metal run completed in 4,892 seconds and selected epoch three at
-   **74.18%** scored primary validation accuracy and **69.97%** hard-slice accuracy. Its
-   calibrated mixed-intent F1 was **51.85%**, vague LOW rate **95.86%**, and difficulty
-   MAE **0.1334**. This is not a deep candidate and does not warrant a frozen-set look or
-   the large rung. Primary training loss and both selected accuracies improved every epoch,
-   however, so the base recipe ended underfit rather than plateaued. The trainer now has a
-   strict `--resume-from` continuation path that restores all 144 tensors—including all
-   four task heads—and starts a fresh optimizer.
+The result-bearing runs were:
 
-   The conservative three-epoch continuation then selected its third epoch at **80.31%**
-   primary and **78.28%** hard-slice validation accuracy, with calibrated mixed-intent F1
-   at **67.12%** and difficulty MAE at **0.1317**. This is a useful six-point overall and
-   eight-point hard-slice gain, but it remains roughly fourteen points behind purpose-lite
-   and rejects the unchanged training recipe. Do not chain another plain continuation.
-   The previously bounded next experiment in the ML README adds prompt-bound purpose-lite
-   teacher distillation to the continued checkpoint for two epochs. It is now paused behind
-   §4.1's SWE-chat v2 data gate: establish the real-session baseline and reviewed training
-   split before spending another optimizer run. When resumed, deep selection remains purely
-   label/hard-slice based, and epoch zero is preserved so distillation cannot replace the
-   80.31% checkpoint with a regression. If the new data plus distillation does not close
-   most of the primary gap, stop optimizer experiments and revisit the
-   representation/objective before any large run or frozen evaluation.
+| Run | Selected validation | Frozen result | Disposition |
+|---|---:|---:|---|
+| lite from pretrained, epoch 3 | 91.28% primary | 93.29% overall, 88.84% hard, 21.52 ms p95 | rejected |
+| lite boundary continuation, epoch 1 | 92.04% primary | **93.72% overall (880/939), 91.16% hard (196/215), 8.40 ms p95** | rejected; 13 correct decisions short of 95% |
+| deep base, epoch 3 | 73.39% primary, 67.50% hard | not opened | rejected on validation |
+| deep distilled continuation, epoch 2 | **77.64% primary, 72.92% hard** | not opened | rejected on validation |
 
-Do not start purpose-max from this handoff. It remains optional and depends on deep first
-clearing its own comparison gates.
+The boundary continuation improved the lite frozen result by four decisions and the hard
+slice by five, but shipped-fixture accuracy fell from 88.76% to 85.39%. It is retained as
+the selected Sol-high v2 validation baseline and as the source of a prompt-and-label-bound
+teacher cache for all 12,164/1,208 train/validation records, not as a shipping candidate.
+The initial MiniLM load report's missing `classifier.weight` and `classifier.bias` was
+benign: those are the deliberately new eight-way downstream head and were trained.
+
+Deep distillation gained 4.25 points overall and 5.42 points hard over the Sol-high v2
+base checkpoint, but still trailed lite validation accuracy by 14.40 points. Its calibrated
+mixed F1 was 47.34%, supported secondary macro recall 41.54%, difficulty MAE 0.1244, and
+teacher agreement 78.52%. The gain proves the cache and objective are effective enough to
+move the model; the remaining primary gap rejects the current representation/objective.
+No deep frozen evaluation was performed, and the result does not unlock ModernBERT large.
+
+The bundled v1 W8A8 model remains historical deployed/runtime evidence only. Its old label
+contract was deliberately invalidated; it is not a Sol-high v2 candidate and must not be
+used as the teacher of truth for a new candidate cycle.
+
+### 11.4 What remains and where to resume
+
+Resume in this order:
+
+1. **Build a validation-only deep representation diagnostic.** Cache the pinned
+   ModernBERT-base representations with model-revision, tokenizer-contract, dataset, and
+   normalized-prompt hashes. On the exact same 917 scored validation records and 240-record
+   deep hard slice, compare the current pretrained prediction-head CLS representation with
+   attention-masked mean pooling. Fit only a regularized eight-way primary linear probe;
+   leave secondary, mixed, and difficulty objectives out so they cannot mask representation
+   quality.
+2. **Fail fast before another full Metal run.** Mean pooling earns implementation only if
+   it beats CLS by at least three points on overall or hard validation, reaches at least
+   85% overall, and causes no per-purpose collapse. If it passes, add explicit
+   `--pooling cls|mean` and `--primary-only` trainer options and run exactly one new
+   from-pretrained ModernBERT-base experiment, selected only by overall/hard primary
+   validation accuracy. Add auxiliary heads only after primary viability is established.
+3. **Use a validation comparison gate before any deep frozen look.** First report lite on
+   the identical 240-record validation hard definition. A revised deep checkpoint must
+   come within two points of the selected lite validation overall score and beat lite by
+   at least three hard-slice points. The shipping contract remains ≥97% frozen overall and
+   ≥5 hard-slice points over the qualified lite artifact.
+4. **If the representation probe fails, change representation family, not scale.** Compare
+   sentence-trained encoder backbones with the same cached primary-only probe protocol or
+   remove the deep tier. Do not run another plain/distilled continuation, ModernBERT large,
+   or purpose-max from the current results.
+5. **Improve lite without another frozen-selected tweak.** Audit errors and class boundaries
+   on validation only, improve targeted data, and reserve a new independent, group-safe
+   real-session holdout before another candidate cycle. The current frozen result has
+   already informed a hyperparameter continuation; do not use it again for optimizer,
+   data, calibration, or checkpoint selection.
+6. **Defer artifact work until float qualification.** Do not start lite QAT/export or deep
+   distribution work for Sol-high v2 until a float candidate clears its pre-frozen gates.
+   Only then run the one-time frozen evaluation followed by ONNX/Core ML parity, accelerator
+   latency, energy, and residency. Keep the existing runtime behind its kill switch while
+   its historical v1 evidence remains deployed.
+
+The machine-readable source of truth for this handoff is
+`ml/purpose-classifier/experiments/sol-high-v2.json`. Update it with every future probe,
+training run, frozen look, decision, and content hash rather than relying on terminal logs.
