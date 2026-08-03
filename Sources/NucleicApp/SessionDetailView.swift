@@ -2281,8 +2281,8 @@ struct SessionDetailView: View {
             // watched the composer climb over the last messages instead of pushing them up. Re-pin
             // explicitly on each measured change (the id tracks the grow animation frame by frame),
             // gated exactly like the revision follow so history reading is never yanked down. The
-            // virtualized table needs no counterpart: its tail-inset row carries the inset in its
-            // revision and re-pins itself on the resulting height correction.
+            // virtualized table needs no counterpart: its coordinator applies the tail spacer's
+            // declared height synchronously in `apply` and re-pins the bottom itself.
             .task(id: transcriptTailInset) {
                 await Task.yield()
                 guard !Task.isCancelled, isScrolledToBottom, !isUserScrollingTranscript else {
@@ -2506,7 +2506,11 @@ struct SessionDetailView: View {
             id: "tail-inset",
             contentRevision: cellRevision(UInt64(
                 bitPattern: Int64(tailRevisionHasher.finalize()))),
-            reservedHeight: transcriptTailInset + tailTop
+            reservedHeight: transcriptTailInset + tailTop,
+            // The spacer's height IS the declared inset — the coordinator applies changes to it
+            // synchronously (and re-pins the bottom while following), so a growing composer
+            // pushes the conversation up in the same pass instead of covering its tail.
+            isFixedHeight: true
         ) { [self] in
             tableRowContent(top: tailTop, bottom: 0, projection: projection) {
                 Color.clear.frame(height: transcriptTailInset)

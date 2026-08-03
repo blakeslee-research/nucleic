@@ -16,6 +16,11 @@ struct TranscriptTableRow {
     /// this token to avoid needless root-view replacement.
     let contentRevision: AnyHashable
     let reservedHeight: CGFloat
+    /// Declares `reservedHeight` as this row's exact height rather than an estimate awaiting
+    /// measurement. The coordinator applies changes to it synchronously in `apply` — the tail
+    /// spacer rides the composer's measured height, and waiting a hosted-view measurement round
+    /// trip to grow it let the composer cover the last messages before the bottom re-pin ran.
+    let isFixedHeight: Bool
     let onMeasured: (CGFloat) -> Void
     let content: () -> AnyView
 
@@ -23,12 +28,14 @@ struct TranscriptTableRow {
         id: String,
         contentRevision: AnyHashable = AnyHashable(0),
         reservedHeight: CGFloat,
+        isFixedHeight: Bool = false,
         onMeasured: @escaping (CGFloat) -> Void = { _ in },
         content: @escaping () -> AnyView
     ) {
         self.id = id
         self.contentRevision = contentRevision
         self.reservedHeight = reservedHeight
+        self.isFixedHeight = isFixedHeight
         self.onMeasured = onMeasured
         self.content = content
     }
@@ -278,6 +285,40 @@ struct TranscriptTableView: NSViewRepresentable {
                 if let anchor { restoreAnchor(anchor) }
             }
 
+            // Fixed-height rows serve their declared height directly: apply changes now, so the
+            // document height — and the bottom pin below — reflect them in this same pass. The
+            // tail spacer is the live case: it tracks the floating composer, whose growth must
+            // push the conversation up in the same frame instead of covering it while a hosted
+            // Color.clear gets around to re-measuring. Below-viewport rows need no origin
+            // compensation (the tail spacer always is); a fixed row above the viewport keeps the
+            // reading position still exactly like a measured correction would.
+            var fixedChanges = IndexSet()
+            var fixedCompensation: CGFloat = 0
+            let visibleTop = scrollView.documentVisibleRect.minY
+            for (index, id) in rowIDs.enumerated() {
+                guard let row = rowsByID[id], row.isFixedHeight else { continue }
+                // What the table was last told: the seeded store, or — on the row's first
+                // appearance, when the insert itself queries the delegate — the fresh height.
+                let current = height(forID: id)
+                heights[id] = row.reservedHeight
+                guard abs(current - row.reservedHeight) >= 0.5 else { continue }
+                fixedCompensation += TranscriptTableView.originCompensation(
+                    rowTop: tableView.rect(ofRow: index).minY,
+                    oldHeight: current, newHeight: row.reservedHeight,
+                    visibleTop: visibleTop)
+                fixedChanges.insert(index)
+            }
+            if !fixedChanges.isEmpty {
+                NSAnimationContext.runAndWait { context in
+                    context.duration = 0
+                    context.allowsImplicitAnimation = false
+                    tableView.noteHeightOfRows(withIndexesChanged: fixedChanges)
+                }
+                if !following, fixedCompensation != 0 {
+                    shiftOrigin(by: fixedCompensation)
+                }
+            }
+
             refreshVisibleCells()
 
             if !hasPerformedInitialPin, !rowIDs.isEmpty {
@@ -310,6 +351,9 @@ struct TranscriptTableView: NSViewRepresentable {
 
         private func noteMeasured(id: String, rawHeight: CGFloat) {
             guard rawHeight.isFinite, rawHeight > 0 else { return }
+            // Declared heights are authoritative and reconciled in `apply`; a hosted
+            // measurement must not fight them (its padding rounds a hair differently).
+            guard rowsByID[id]?.isFixedHeight != true else { return }
             let measured = (rawHeight * 2).rounded() / 2
             let current = height(forID: id)
             guard abs(current - measured) >= 0.5 else { return }
