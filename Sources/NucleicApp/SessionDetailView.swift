@@ -4343,13 +4343,18 @@ struct LockContentionBanner: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // The deadlock wash runs higher than it would over the flat transcript background:
+        // sitting in the composer's frosted, black-tinted glass (`ComposerGlass`) dilutes a tint
+        // tuned for a plain background into a near-gray smudge, so it needs more ink to read as
+        // amber. The non-deadlocked `composerFill`/`composerStroke` case is already tuned for the
+        // composer's own chrome and needs no adjustment.
         .background(
-            deadlocked ? palette.attention.opacity(0.08) : AppTheme.composerFill,
+            deadlocked ? palette.attention.opacity(0.16) : AppTheme.composerFill,
             in: .rect(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(
-                    deadlocked ? palette.attention.opacity(0.35) : AppTheme.composerStroke,
+                    deadlocked ? palette.attention.opacity(0.5) : AppTheme.composerStroke,
                     lineWidth: 1))
     }
 }
@@ -4714,8 +4719,11 @@ struct ApprovalBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        // Both opacities run higher than they would over the flat transcript background: sitting
+        // in the composer's frosted, black-tinted glass (`ComposerGlass`) dilutes a wash tuned for
+        // a plain background into a near-gray smudge, so this card needs more ink to read as amber.
+        .background(palette.attention.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.45), lineWidth: 1))
         .animation(ComposerMotion.layout(reduceMotion), value: revisingPlan)
         .onChange(of: request.id) { _, _ in
             revisingPlan = false
@@ -4864,8 +4872,11 @@ struct AskUserQuestionBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        // Both opacities run higher than they would over the flat transcript background: sitting
+        // in the composer's frosted, black-tinted glass (`ComposerGlass`) dilutes a wash tuned for
+        // a plain background into a near-gray smudge, so this card needs more ink to read as amber.
+        .background(palette.attention.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.45), lineWidth: 1))
         .animation(ComposerMotion.layout(reduceMotion), value: step)
     }
 
