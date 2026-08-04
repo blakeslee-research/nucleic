@@ -45,6 +45,18 @@ import Testing
         #expect(decodedLegacy.text == "hello")
     }
 
+    @Test func runFinishedInterruptionReasonRoundTripsAndDefaultsForOlderTranscripts() throws {
+        let queued = RunFinished(
+            outcome: .interrupted, interruptionReason: .sendQueuedMessages)
+        #expect(try JSONDecoder().decode(
+            RunFinished.self, from: JSONEncoder().encode(queued)) == queued)
+
+        let legacy = Data(#"{"outcome":"interrupted"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(RunFinished.self, from: legacy)
+        #expect(decodedLegacy.outcome == .interrupted)
+        #expect(decodedLegacy.interruptionReason == nil)
+    }
+
     /// The C ABI hands C# a UTF-8 `String`, not `Data` — the string form must be the same bytes.
     @Test func stringAndDataFormsAgree() throws {
         let msg = ClientMsg.interrupt(sid)

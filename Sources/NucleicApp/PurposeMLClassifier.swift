@@ -3,12 +3,6 @@ import Foundation
 import NucleicCore
 import OSLog
 
-/// Small seam between composer routing and the bundled task-specific model. Tests can inject a
-/// deterministic implementation without loading Core ML; production uses the shared actor below.
-protocol PurposeModelClassifying: Sendable {
-    func classify(prompt: String) async -> PurposeVerdict?
-}
-
 /// Lazy, actor-isolated Core ML inference for the Intelligence Bar's purpose router.
 ///
 /// The model is loaded once on first meaningful draft, configured for CPU + Neural Engine, and

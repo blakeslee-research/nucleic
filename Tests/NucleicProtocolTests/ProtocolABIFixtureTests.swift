@@ -143,7 +143,9 @@ import Testing
         branch: "nucleic/abi", lastSeq: 7, revertEpoch: 2,
         diffStat: DiffStat(filesChanged: 1, added: 2, removed: 3), pendingApprovalCount: 1,
         firstApprovalID: approvalID, firstApprovalIsHighRisk: true, favorite: true,
-        model: "claude-sonnet", effort: "high", auto: true, autoShip: true,
+        model: "claude-sonnet", effort: "high",
+        routedLevel: 4, routedPurpose: "debugging",
+        auto: true, autoShip: true,
         shipBranch: "main", contextInputTokens: 321, updatedAt: date,
         lastUserMessageAt: date)
 

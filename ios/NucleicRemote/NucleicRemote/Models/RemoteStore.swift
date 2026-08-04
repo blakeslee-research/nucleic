@@ -432,35 +432,38 @@ final class RemoteStore: ObservableObject {
 
     // MARK: - Live composer streaming (the "composer.typing" channel)
 
-    /// The live remote typer per session (mesh composer streaming) — folded from
-    /// `composer.typing` casts, *other* devices only (this phone's own typing, republished by
-    /// the session's host, is skipped so the typer never locks itself). The session detail
-    /// locks its composer and renders the streamed draft while an entry is present;
-    /// expiry-guarded locally so a typer that vanished without its tombstone can't leave the
-    /// composer locked.
+    /// The session's shared composer draft as other devices left it (mesh composer streaming) —
+    /// folded from `composer.typing` casts, *other* devices only (this phone's own typing,
+    /// republished by the session's host, is skipped so it never locks itself or re-adopts its
+    /// own text). An `editing` entry locks the session detail's composer and renders the
+    /// incoming draft above the field; a settled one moves into it. Settle-guarded locally too,
+    /// so an editor that vanished can't leave the composer locked — and its text is kept.
     @Published private(set) var composerTypingBySession: [SessionID: ComposerTypingState] = [:]
-    /// Watcher-side expiry timers for `composerTypingBySession` (the crash guard).
+    /// Watcher-side settle timers for `composerTypingBySession` (the crash guard).
     private var composerExpiryTasks: [SessionID: Task<Void, Never>] = [:]
     /// Sender-side throttle + idle bookkeeping for streaming THIS device's drafts: the
-    /// trailing-edge send, the last send time, the newest not-yet-sent draft, the idle-stop
-    /// timer, and which sessions have an active report out (so `ended` sends exactly one stop).
+    /// trailing-edge send, the last send time, the newest not-yet-sent draft, the newest draft
+    /// known (retained past the send, so the idle settle can report the final text), the idle
+    /// timer, and which sessions have an active report out (so a settle reports exactly once).
     private var composerSendTasks: [SessionID: Task<Void, Never>] = [:]
     private var composerLastSentAt: [SessionID: Date] = [:]
     private var composerPendingText: [SessionID: String] = [:]
+    private var composerLatestText: [SessionID: String] = [:]
     private var composerIdleTasks: [SessionID: Task<Void, Never>] = [:]
     private var composerStreamingSessions: Set<SessionID> = []
 
     /// The composer's draft for `sessionID` changed on this phone — report it (throttled) to
     /// the session's host, which republishes it on the `composer.typing` channel for the rest
-    /// of the mesh, and (re)arm the idle stop. An emptied field ends the typing immediately.
-    /// A no-op toward a host that never advertised `canStreamComposer` (an older host would
-    /// throw on the unknown tag).
+    /// of the mesh, and (re)arm the idle settle. An emptied field clears the shared draft
+    /// mesh-wide immediately. A no-op toward a host that never advertised `canStreamComposer`
+    /// (an older host would throw on the unknown tag).
     func composerDraftChanged(_ sessionID: SessionID, text: String) {
         guard !demoMode else { return }
-        guard !text.isEmpty else { composerDraftEnded(sessionID); return }
+        guard !text.isEmpty else { composerDraftCleared(sessionID); return }
         guard let conn = connection(owningSession: sessionID), conn.connectivity.isLive,
               conn.capabilities.canStreamComposer else { return }
         composerPendingText[sessionID] = text
+        composerLatestText[sessionID] = text
         scheduleComposerIdleStop(sessionID)
         guard composerSendTasks[sessionID] == nil else { return }  // trailing edge armed
         let elapsed = Date().timeIntervalSince(composerLastSentAt[sessionID] ?? .distantPast)
@@ -472,19 +475,43 @@ final class RemoteStore: ObservableObject {
         }
     }
 
-    /// Typing for `sessionID` finished on this phone — sent, cleared, or the detail closed.
-    /// Sends the stop that tombstones the session's entry (the host also idle-stops on its own
-    /// after `idleTimeout`, so a phone that vanishes still unlocks everyone).
+    /// Editing stopped on this phone but the text stands — it went idle, or the detail closed.
+    /// Reports the final draft with `active: false`, which settles the session's entry: every
+    /// composer keeps that text and unlocks. (The host also idle-settles on its own after
+    /// `idleTimeout`, so a phone that vanishes still unlocks everyone.)
+    ///
+    /// A no-op when this phone never claimed the editing lock — a chat whose shared draft it
+    /// merely adopted is left exactly as it found it, not settled *or* cleared.
     func composerDraftEnded(_ sessionID: SessionID) {
-        composerSendTasks[sessionID]?.cancel()
-        composerSendTasks[sessionID] = nil
-        composerPendingText[sessionID] = nil
-        composerIdleTasks[sessionID]?.cancel()
-        composerIdleTasks[sessionID] = nil
-        composerLastSentAt[sessionID] = nil
+        cancelComposerSendWork(sessionID)
+        let text = composerLatestText.removeValue(forKey: sessionID) ?? ""
         guard composerStreamingSessions.remove(sessionID) != nil else { return }
         connection(owningSession: sessionID)?.send(
-            .composerTyping(WireComposerTyping(sessionID: sessionID, text: "", active: false)))
+            .composerTyping(WireComposerTyping(sessionID: sessionID, text: text, active: false)))
+    }
+
+    /// The shared draft was consumed on this phone — sent, or the field emptied by hand. Clears
+    /// the session's entry mesh-wide so every other composer empties too. Reported even when
+    /// this phone never streamed anything: it may be consuming a draft it merely adopted.
+    func composerDraftCleared(_ sessionID: SessionID) {
+        guard !demoMode else { return }
+        cancelComposerSendWork(sessionID)
+        composerLatestText[sessionID] = nil
+        let held = composerTypingBySession.removeValue(forKey: sessionID) != nil
+        composerExpiryTasks.removeValue(forKey: sessionID)?.cancel()
+        let streamed = composerStreamingSessions.remove(sessionID) != nil
+        guard streamed || held else { return }
+        guard let conn = connection(owningSession: sessionID), conn.connectivity.isLive,
+              conn.capabilities.canStreamComposer else { return }
+        conn.send(.composerTyping(WireComposerTyping(sessionID: sessionID, text: "", active: false)))
+    }
+
+    /// Drop the throttle's in-flight work for a session (shared by settle and clear).
+    private func cancelComposerSendWork(_ sessionID: SessionID) {
+        composerSendTasks.removeValue(forKey: sessionID)?.cancel()
+        composerPendingText[sessionID] = nil
+        composerIdleTasks.removeValue(forKey: sessionID)?.cancel()
+        composerLastSentAt[sessionID] = nil
     }
 
     /// One throttle-window flush: report the newest pending draft to the session's host.
@@ -498,7 +525,8 @@ final class RemoteStore: ObservableObject {
         conn.send(.composerTyping(WireComposerTyping(sessionID: sessionID, text: text, active: true)))
     }
 
-    /// Re-arm the typer-side idle stop: `idleTimeout` with no keystrokes ends the typing.
+    /// Re-arm the editor-side idle settle: `idleTimeout` with no keystrokes hands the text to
+    /// every composer and unlocks them.
     private func scheduleComposerIdleStop(_ sessionID: SessionID) {
         composerIdleTasks[sessionID]?.cancel()
         composerIdleTasks[sessionID] = Task { [weak self] in
@@ -508,31 +536,37 @@ final class RemoteStore: ObservableObject {
         }
     }
 
-    /// Fold composer-typing casts into the watcher projection: fresh entries from other
-    /// devices lock (and render into) that session's composer; tombstones — and local expiry,
-    /// for a typer that vanished without one — unlock it.
+    /// Fold composer-typing casts into the watcher projection: a fresh `editing` entry from
+    /// another device locks (and renders above) that session's composer; a settled one hands
+    /// its text to the composer and unlocks; a tombstone empties it.
     private func updateComposerTyping(_ casts: [WireCast]) {
         for cast in casts where cast.channel == MeshCastChannel.composerTyping {
             guard let state = ComposerTypingState.decode(cast) else { continue }
-            if cast.deleted {
-                guard composerTypingBySession[state.sessionID]?.deviceID == state.deviceID
-                else { continue }
+            // This phone's own entries (republished by the session's host under its deviceID)
+            // never touch its own composer — it already holds what it typed.
+            guard state.deviceID != IdentityStore.deviceID() else { continue }
+            guard !cast.deleted else {
+                // The draft was consumed or emptied somewhere in the mesh. Authoritative from
+                // whichever device did it — any holder may consume a shared draft.
                 composerTypingBySession[state.sessionID] = nil
-                composerExpiryTasks[state.sessionID]?.cancel()
-                composerExpiryTasks[state.sessionID] = nil
+                composerExpiryTasks.removeValue(forKey: state.sessionID)?.cancel()
                 continue
             }
-            // Own typing (republished by the session's host under this phone's deviceID)
-            // never locks this composer; an entry already past its window (a catch-up
-            // replay) never locks at all.
-            guard state.deviceID != IdentityStore.deviceID(),
-                  state.isFresh(at: Date()) else { continue }
-            composerTypingBySession[state.sessionID] = state
-            scheduleComposerExpiry(state.sessionID, publishedAt: state.at)
+            if state.locksComposers(at: Date()) {
+                composerTypingBySession[state.sessionID] = state
+                scheduleComposerExpiry(state.sessionID, publishedAt: state.at)
+            } else {
+                // Settled — or an `editing` entry so old it's plainly abandoned (a catch-up
+                // replay), which is the same thing: keep the text, lock nobody.
+                composerTypingBySession[state.sessionID] = state.settled()
+                composerExpiryTasks.removeValue(forKey: state.sessionID)?.cancel()
+            }
         }
     }
 
-    /// Arm (or re-arm) the watcher-side expiry for a session's typing entry.
+    /// Arm (or re-arm) the watcher-side settle for a session's editing entry — the crash guard
+    /// for an editor that went silent without publishing its own settle. Its text is kept (it
+    /// moves into the composer, as a published settle would); only the lock is released.
     private func scheduleComposerExpiry(_ sessionID: SessionID, publishedAt: Date) {
         composerExpiryTasks[sessionID]?.cancel()
         let deadline = publishedAt.addingTimeInterval(ComposerTypingState.staleTimeout)
@@ -541,8 +575,8 @@ final class RemoteStore: ObservableObject {
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
             guard let entry = self.composerTypingBySession[sessionID],
-                  !entry.isFresh(at: Date()) else { return }
-            self.composerTypingBySession[sessionID] = nil
+                  entry.editing, !entry.isFresh(at: Date()) else { return }
+            self.composerTypingBySession[sessionID] = entry.settled()
             self.composerExpiryTasks[sessionID] = nil
         }
     }
@@ -694,10 +728,13 @@ final class RemoteStore: ObservableObject {
     private var agentLoginListener: OAuthRedirectListener?
 
     /// Per-session high-water seq below which a tail auth failure is considered resolved by a
-    /// completed sign-in. Set to the open transcript's newest seq the moment an agent sign-in
-    /// succeeds (`agentLoginResultReceived`), so the in-chat "Sign in" banner clears immediately —
-    /// without waiting for a fresh run to push a non-error event onto the tail. A genuinely newer
-    /// auth failure (a token that lapses again) carries a higher seq, so it re-arms the banner.
+    /// completed sign-in. Anchored at the transcript's tip by `resolveAuthBanners` the moment a
+    /// sign-in for that session's provider completes — this phone's own attempt
+    /// (`agentLoginResultReceived`) or one observed landing on a host, which is how a login the
+    /// user finished on *another* device reaches this banner — so the in-chat "Sign in" banner
+    /// clears immediately, without waiting for a fresh run to push a non-error event onto the
+    /// tail. A genuinely newer auth failure (a token that lapses again) carries a higher seq, so
+    /// it re-arms the banner.
     /// Keyed by session because seqs are per-session; this is the *observable* dismissal signal,
     /// deliberately not tied to credential *presence* (an expired-but-present login still reads as
     /// "authenticated", so presence can't tell a stale token from a fresh sign-in).
@@ -1652,6 +1689,14 @@ final class RemoteStore: ObservableObject {
             guard let self, hostID == self.agentLoginHostID else { return }
             self.agentLoginResultReceived(result)
         }
+        cb.agentAuthRefreshed = { [weak self] providers in
+            // A sign-in landed on that host without this phone driving it — the user finished the
+            // login on their Mac, or on another device that shares the mesh credential. Resolve
+            // the in-chat banner the same way this phone's own sign-in does; from any host,
+            // because a landed credential syncs to every member (and if some host somehow misses
+            // it, that host's next run fails again and re-arms the banner at a newer seq).
+            self?.resolveAuthBanners(for: providers)
+        }
         return cb
     }
 
@@ -2456,17 +2501,33 @@ final class RemoteStore: ObservableObject {
         agentLoginListener?.stop()
         agentLoginListener = nil
         agentLoginRequestID = nil
-        // A successful sign-in resolves any auth failure already in the open transcript's tail:
-        // anchor the dismissal at the newest seq so the in-chat banner clears now, and only a
-        // *newer* failure re-arms it. Scoped to the open session whose provider we just signed in
-        // — the in-chat "Sign in" CTA is always the open session's, and a provider mismatch (a
-        // Settings-initiated login for a different provider) must not dismiss an unrelated banner.
-        if result.succeeded, let sid = openSessionID,
-           let backend = sessions.first(where: { $0.sessionID == sid })?.backend,
-           AgentLoginProvider.forBackend(backend) == agentLoginProvider {
-            authResolvedSeqBySession[sid] = openEvents.map(\.seq).max() ?? 0
+        if result.succeeded, let provider = agentLoginProvider {
+            resolveAuthBanners(for: [provider])
         }
         agentLogin = .done(success: result.succeeded, message: result.error)
+    }
+
+    /// A sign-in for `providers` completed — here, or on any other device in the mesh. Resolve
+    /// every session those providers back: anchor its dismissal at the transcript's current tip so
+    /// an auth failure already sitting in the tail stops showing the in-chat banner immediately —
+    /// no waiting for a fresh run to rewrite the tail — while a genuinely newer failure (a token
+    /// that lapses again) carries a higher seq and re-arms it. Provider-matched, so a login for
+    /// one provider never dismisses another's banner, and `max` so an older signal can't lower an
+    /// anchor already set.
+    private func resolveAuthBanners(for providers: [AgentLoginProvider]) {
+        guard !providers.isEmpty else { return }
+        // The open session's on-screen tail can lead its summary's `lastSeq` (the events that
+        // arrived since the last summary push) — anchor past those too, or the very failure being
+        // resolved could sit above the anchor.
+        let openTip = openEvents.map(\.seq).max() ?? 0
+        for session in sessions {
+            guard let provider = AgentLoginProvider.forBackend(session.backend),
+                  providers.contains(provider) else { continue }
+            let tip = session.sessionID == openSessionID
+                ? max(session.lastSeq, openTip) : session.lastSeq
+            authResolvedSeqBySession[session.sessionID] = max(
+                authResolvedSeqBySession[session.sessionID] ?? 0, tip)
+        }
     }
 
     /// Whether `hostID` can take an API key from this phone right now (REMOTE_AGENT_LOGIN §8):

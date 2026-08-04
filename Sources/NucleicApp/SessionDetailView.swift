@@ -20,6 +20,14 @@ struct SessionDetailView: View {
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
     @State private var draft = ""
+    /// Mesh composer streaming bookkeeping for `draft`: the text this composer last took from
+    /// the mesh (so a draft consumed elsewhere clears only what came from there, never what the
+    /// user has typed since), the same text held for one update as the echo to swallow (adopting
+    /// the shared draft must not stream it straight back out and lock every other device), and
+    /// which chat those refer to (this view serves them all in turn).
+    @State private var meshDraft: String?
+    @State private var meshDraftEcho: String?
+    @State private var meshDraftSession: SessionID?
     /// Avoid repeating the full-draft override regex across the composer's many derived
     /// properties on every keystroke. Reference-backed and deliberately unobserved.
     @State private var modelOverrideCache = ComposerModelOverrideCache()
@@ -247,12 +255,18 @@ struct SessionDetailView: View {
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
 
-    /// Another device's live typing in this chat's composer (mesh composer streaming). While
-    /// present, this composer is locked and renders the streamed draft; it unlocks when the
-    /// typer sends or goes idle (their tombstone — or the local expiry guard — clears it).
-    private var remoteTyping: ComposerTypingState? {
+    /// This chat's shared composer draft as another device left it (mesh composer streaming) —
+    /// being edited there right now, or settled and waiting to be picked up here.
+    private var sharedComposerDraft: ComposerTypingState? {
         guard let id = session?.id else { return nil }
         return store.composerTypingBySession[id]
+    }
+
+    /// Another device is editing this chat's composer right now. While present, this composer is
+    /// locked and renders the incoming draft above the field; it unlocks when that device stops
+    /// — and the text it left settles into the field (`sharedComposerDraftChanged`).
+    private var remoteTyping: ComposerTypingState? {
+        sharedComposerDraft.flatMap { $0.editing ? $0 : nil }
     }
 
     // Effective concrete values (never shows "Default"): the session's override, or
@@ -398,6 +412,24 @@ struct SessionDetailView: View {
             guard let raw, let purpose = PromptPurpose(rawValue: raw) else { return }
             lockedRoutedPurpose = purpose
             reconcileSessionSelections()
+        }
+        // The rail can be moved from ANOTHER device — a phone's `setSessionIntelligence` re-routes
+        // here and rewrites this session's `routedLevel`. Without this the bar only ever seeded
+        // itself on `openSessionID` change, so a level set from the phone updated the chat's model
+        // while this rail stayed visibly parked on the old stop.
+        //
+        // Deliberately skipped while a pointer is on the rail (`…LevelPreview != nil`): the user's
+        // own gesture outranks a concurrent remote edit, and the release commits over it anyway. A
+        // local move needs no special case — it writes the level first and the host echoes the same
+        // value back, so this re-seed is a no-op for it.
+        .onChange(of: session?.routedLevel) { _, raw in
+            guard sliderIntelligenceLevelPreview == nil,
+                  let raw, let recorded = IntelligenceLevel(rawValue: raw),
+                  recorded != sliderIntelligenceLevel
+            else { return }
+            sliderIntelligenceLevel = recorded
+            clearSessionManualSelection()
+            clearSessionRoutedSelection()
         }
         .onChange(of: session?.model) { _, _ in reconcileSessionSelections() }
         .onChange(of: session?.effort) { _, _ in reconcileSessionSelections() }
@@ -2742,11 +2774,7 @@ struct SessionDetailView: View {
             .listRowSeparator(.hidden)
     }
 
-    private var hasTranscriptTrailingRows: Bool {
-        if isBusy { return true }
-        guard let id = session?.id, store.openHostID == nil else { return false }
-        return store.lockWaits[id] != nil
-    }
+    private var hasTranscriptTrailingRows: Bool { isBusy }
 
     @ViewBuilder
     private func transcriptPreamble(reserveCardSpace: Bool) -> some View {
@@ -2793,16 +2821,19 @@ struct SessionDetailView: View {
         if isBusy {
             WorkingIndicator(text: progressText).id(Self.workingID)
         }
-        // A chat parked in the file-lock queue (or caught in a lock deadlock) must explain itself
-        // here, where the user is watching it "hang". Local only: peer lock state is not mirrored.
-        if let id = session?.id, store.openHostID == nil, let wait = store.lockWaits[id] {
-            LockContentionBanner(
-                wait: wait,
-                deadlocked: store.deadlockedSessions.contains(id),
-                onReleaseHolder: { holder in
-                    Task { await store.forceReleaseLocks(holder.sessionID) }
-                })
-        }
+    }
+
+    /// What the open chat is blocked on in the file-lock queue, when it is — drives the
+    /// contention card in the composer's glass. Local only: peer lock state is not mirrored.
+    private var openLockWait: AppStore.LockWaitInfo? {
+        guard let id = session?.id, store.openHostID == nil else { return nil }
+        return store.lockWaits[id]
+    }
+
+    /// Whether the composer's reveal slot has anything to show — a permission/question request,
+    /// a lock-contention card, or both.
+    private var hasComposerRevealContent: Bool {
+        store.openApprovals.first != nil || openLockWait != nil
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -2996,35 +3027,57 @@ struct SessionDetailView: View {
         return .black.opacity(0.42)
     }
 
-    /// The pane's floating bottom furniture. A pending permission/question is rendered inside the
-    /// composer's glass shell, so it reads as the composer growing an input section rather than a
-    /// separate card appearing above it. The whole shell is measured as one block — the height the
-    /// transcript reserves beneath its last message and anchors its fade to — so the transcript
-    /// stays in step throughout the grow/collapse animation.
+    /// The pane's floating bottom furniture. A pending permission/question — and a chat parked in
+    /// the file-lock queue — is rendered inside the composer's glass shell, so it reads as the
+    /// composer growing an input section rather than a separate card appearing above it. The whole
+    /// shell is measured as one block — the height the transcript reserves beneath its last message
+    /// and anchors its fade to — so the transcript stays in step throughout the grow/collapse
+    /// animation.
     private var floatingBottomCluster: some View {
         VStack(spacing: 0) {
             // This slot remains mounted while its child transitions, so the fade mask stays fixed
             // at the composer's top edge instead of travelling with the request contents.
             ZStack(alignment: .bottom) {
-                if let approval = store.openApprovals.first {
-                    Group {
-                        if approval.toolName == AskUserQuestion.toolName,
-                            let questions = AskUserQuestion.questions(from: approval.input)
-                        {
-                            AskUserQuestionBar(request: approval, questions: questions)
-                        } else {
-                            ApprovalBar(request: approval)
-                        }
+                // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
+                // permission request grows the same glass instead of opening a second surface.
+                VStack(spacing: 8) {
+                    // A chat parked in the file-lock queue (or caught in a lock deadlock) must
+                    // explain itself where the user is about to type into what looks like a
+                    // frozen chat — beside the send button, not buried at the transcript's tail.
+                    if let wait = openLockWait, let id = session?.id {
+                        LockContentionBanner(
+                            wait: wait,
+                            deadlocked: store.deadlockedSessions.contains(id),
+                            onReleaseHolder: { holder in
+                                Task { await store.forceReleaseLocks(holder.sessionID) }
+                            })
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
-                    // The bottom inset is both breathing room and a clear reveal runway. At rest
-                    // the card ends before the gradient; in motion its contents pass through it.
-                    .padding(.horizontal, 8)
-                    .padding(.top, 8)
-                    .padding(.bottom, 8)
-                    .id(approval.id)
-                    .transition(ComposerMotion.inputTransition(reduceMotion))
+                    if let approval = store.openApprovals.first {
+                        Group {
+                            if approval.toolName == AskUserQuestion.toolName,
+                                let questions = AskUserQuestion.questions(from: approval.input)
+                            {
+                                AskUserQuestionBar(request: approval, questions: questions)
+                            } else {
+                                ApprovalBar(request: approval)
+                            }
+                        }
+                        .id(approval.id)
+                        .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                 }
+                // The bottom inset is both breathing room and a clear reveal runway. At rest
+                // the card ends before the gradient; in motion its contents pass through it.
+                // Dropped to zero when the slot is empty, so an idle composer's glass is exactly
+                // the composer — the insets belong to the cards, not to the slot.
+                .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
+                .padding(.vertical, hasComposerRevealContent ? 8 : 0)
             }
+            // Keep the reveal slot at the composer's full width even when it has no child. Only
+            // its height can now change, so the outer glass grows straight upward instead of the
+            // request resolving from an intrinsic point into its final horizontal footprint.
+            .frame(maxWidth: .infinity, alignment: .bottom)
             .mask(alignment: .bottom) {
                 VStack(spacing: 0) {
                     Color.black
@@ -3050,6 +3103,10 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: store.openApprovals.first?.id)
+        // The lock card grows and collapses the same glass, so it rides the same spring.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: openLockWait != nil)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
@@ -3123,6 +3180,17 @@ struct SessionDetailView: View {
                     ForEach(queued) { message in
                         queuedMessageBar(message)
                     }
+                    if store.openHostID == nil {
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button("Interrupt") {
+                                Task { await store.interruptOpenSessionAndSendQueue() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Interrupt the current run and send the queued messages now")
+                        }
+                    }
                 }
                 .padding(.trailing, sendButtonWidth + 8)
             }
@@ -3139,7 +3207,13 @@ struct SessionDetailView: View {
                     .padding(.trailing, sendButtonWidth + 8)
             }
             HStack(
-                alignment: composerHeight + 16 < composerActionColumnHeight ? .top : .bottom,
+                // Archived chats only ever show the shorter Unarchive button, not the
+                // full action column, so the top/bottom heuristic below (which exists to
+                // keep a live Send/Stop pinned to the top of a tall growing field) doesn't
+                // apply — always pin Unarchive to the field's bottom instead.
+                alignment: isArchived
+                    ? .bottom
+                    : composerHeight + 16 < composerActionColumnHeight ? .top : .bottom,
                 spacing: 8
             ) {
                 // Conversational sessions can always be resumed by sending — even
@@ -3202,7 +3276,7 @@ struct SessionDetailView: View {
                 }
             }
             .onPreferenceChange(ComposerActionColumnHeightKey.self) { composerActionColumnHeight = $0 }
-            HStack(spacing: 8) {
+            HStack(alignment: .composerControlBar, spacing: 8) {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
@@ -3224,7 +3298,11 @@ struct SessionDetailView: View {
                 // backend metadata is unavailable. The fallback Model/Effort menus are shorter;
                 // without this invariant footprint the composer begins one caption-line lower
                 // and pops up as soon as a routable session finishes loading.
-                ZStack(alignment: .trailing) {
+                // Vertical is pinned to the custom `.composerControlBar` guide (not the default
+                // `.center`) so this ZStack passes the rail's own center through to the outer row
+                // instead of falling back to its own bounding-box center — see the guide's doc
+                // comment for why that distinction matters here.
+                ZStack(alignment: Alignment(horizontal: .trailing, vertical: .composerControlBar)) {
                     composerIntelligenceControlsFootprint
                     if intelligenceRoutingActive {
                         VStack(alignment: .leading, spacing: Self.intelligenceCaptionSpacing) {
@@ -3246,6 +3324,7 @@ struct SessionDetailView: View {
                                     }
                                 },
                                 onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
+                                .alignmentGuide(.composerControlBar) { $0[VerticalAlignment.center] }
                             sessionRouteSelectionPreview
                         }
                         .padding(.top, -Self.intelligenceStackLift)
@@ -3264,6 +3343,10 @@ struct SessionDetailView: View {
                 PromptStashBox(accent: composerAccent, onPull: pull)
                     .frame(width: sendButtonWidth)
             }
+            // Pulls this row up closer to the field above it — the outer VStack's 5pt spacing
+            // (tuned for the pill/typing rows higher up) otherwise reads as extra air under a
+            // composer that's already snug against its field.
+            .padding(.top, -3)
             .animation(.easeInOut(duration: 0.25), value: autoOn)
             .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
             .task(id: session?.projectID) { await loadShipBranches() }
@@ -3293,12 +3376,23 @@ struct SessionDetailView: View {
         .padding(.bottom, 4)
         // Stream this composer's draft to the mesh (throttled in the store) so every other
         // device viewing this chat sees it live and locks its own composer; an emptied field —
-        // including the clear in `send()` — ends the typing and unlocks them.
+        // including the clear in `send()` — consumes the shared draft and empties theirs too.
         .onChange(of: draft) { _, text in
             guard let id = session?.id, !isArchived else { return }
+            // Text this composer just took from the mesh is already the shared draft — echoing
+            // it back out would claim the editing lock on every other device for a change the
+            // user never made.
+            guard meshDraftEcho != text else { meshDraftEcho = nil; return }
+            meshDraftEcho = nil
             store.composerDraftChanged(id, text: text)
         }
-        // Switching chats (or closing to none) ends any streaming typing in the one we left.
+        // The other device stopped typing (or its draft was consumed): move its text down into
+        // this field, or clear it — the composer's text is one draft shared across the mesh.
+        .onChange(of: sharedComposerDraft) { old, new in
+            sharedComposerDraftChanged(from: old, to: new)
+        }
+        // Switching chats (or closing to none) releases the editing lock on the one we left,
+        // leaving its text as that chat's shared draft for whoever picks it up next.
         .onChange(of: session?.id) { old, _ in
             if let old { store.composerDraftEnded(old) }
         }
@@ -3373,6 +3467,7 @@ struct SessionDetailView: View {
             Color.clear.frame(
                 width: IntelligenceSlider.preferredWidth,
                 height: IntelligenceSlider.preferredHeight)
+                .alignmentGuide(.composerControlBar) { $0[VerticalAlignment.center] }
             IntelligenceRoutePreview(model: nil, effort: nil, isPending: false)
         }
         .padding(.top, -Self.intelligenceStackLift)
@@ -3385,6 +3480,44 @@ struct SessionDetailView: View {
     /// The friendly label for a remote typer, never blank.
     private func typerName(_ typing: ComposerTypingState) -> String {
         typing.deviceName.isEmpty ? "Another device" : typing.deviceName
+    }
+
+    /// This chat's shared draft changed on another device — apply it to the field.
+    ///
+    /// A *settled* entry (the other device stopped typing) moves into the composer: the text
+    /// carries on where they left off, on every device, instead of vanishing with the lock. A
+    /// tombstone means the draft was consumed there (sent) or emptied, so this field empties
+    /// too — but only the part that came from the mesh; anything typed here since stands, and is
+    /// itself the newer shared draft. An `editing` entry applies nothing: it renders live in the
+    /// bar above the (locked) field until it settles.
+    private func sharedComposerDraftChanged(
+        from old: ComposerTypingState?, to new: ComposerTypingState?
+    ) {
+        guard let id = session?.id, !isArchived else { meshDraftSession = nil; return }
+        // This value is keyed off the open chat, so switching chats changes it too — that's a
+        // different chat's draft arriving, not a change to the one that was on screen.
+        let switched = meshDraftSession != id
+        meshDraftSession = id
+        guard let new else {
+            guard !switched, old != nil, draft == meshDraft else { return }
+            meshDraft = nil
+            applyMeshDraft("")
+            return
+        }
+        guard !new.editing else { return }
+        // On a chat switch, adopt only into an empty field: the text sitting there was carried
+        // in from the chat we just left, and is not this chat's draft to overwrite.
+        guard !switched || draft.isEmpty else { return }
+        meshDraft = new.text
+        applyMeshDraft(new.text)
+    }
+
+    /// Put mesh-sourced text in the composer without streaming it back out (see the `draft`
+    /// `onChange` — `meshDraftEcho` is the one update it swallows).
+    private func applyMeshDraft(_ text: String) {
+        guard draft != text else { return }
+        meshDraftEcho = text
+        draft = text
     }
 
     /// The live view of another device's in-progress draft for this chat, shown where the
@@ -3411,7 +3544,8 @@ struct SessionDetailView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(AppTheme.composerFill, in: .rect(cornerRadius: 12))
-        .help("Someone is composing a message for this chat on another device. The composer unlocks when they send or stop.")
+        .help("Someone is composing a message for this chat on another device. When they stop, "
+            + "their text moves into this composer so you can carry on from it.")
     }
 
     /// A "message queued" pill shown above the composer while a follow-up waits for the current
@@ -4149,13 +4283,18 @@ private struct JumpToBottomButton: View {
     }
 }
 
-/// A live "the agent is working" row shown at the foot of the transcript while a
-/// turn is in flight, so a sent message visibly has somewhere to land.
-/// In-transcript banner for a chat parked in the file-lock queue (LOCKING §4): names the
-/// contended files and the chat(s) holding them, escalates to the attention style for a genuine
-/// deadlock, and offers the manual escape hatch — releasing a holder's locks — right where the
-/// user is watching the chat "hang". The queued wait resolves itself when the holder's work
-/// lands; this exists so that wait is never mistaken for a frozen app.
+/// Composer card for a chat parked in the file-lock queue (LOCKING §4): names the contended files
+/// and the chat(s) holding them, escalates to the attention style for a genuine deadlock, and
+/// offers the manual escape hatch — releasing the holders' locks. It rides in the composer's glass
+/// shell alongside permission prompts rather than at the transcript's tail, so the explanation sits
+/// where the user is about to type into what otherwise looks like a frozen chat — and stays put
+/// instead of scrolling away. The queued wait resolves itself when the holder's work lands; this
+/// exists so that wait is never mistaken for a frozen app.
+///
+/// Everything here is derived from `wait`, which the store re-derives from the live lock table on
+/// every reconcile pass — so when the current holder releases and the next chat in the queue is
+/// granted the files, the named holder below follows it rather than freezing on whoever was
+/// holding them at the moment this chat parked.
 struct LockContentionBanner: View {
     @Environment(\.appPalette) private var palette
     let wait: AppStore.LockWaitInfo
@@ -4190,29 +4329,38 @@ struct LockContentionBanner: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if !wait.holders.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(wait.holders) { holder in
-                        Button("Release “\(holder.title)”’s locks") { onReleaseHolder(holder) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("Force-release every file lock that chat holds so this one can proceed. Its unmerged work stays intact; the lock re-arms if it keeps editing.")
-                    }
-                }
+                // One button for the whole escape hatch. The holder is named in the sentence
+                // above — and can change under this card as the queue advances — so baking a
+                // name into the label only risked it disagreeing with the text beside it.
+                Button("Release locks") { wait.holders.forEach(onReleaseHolder) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(
+                        "Force-release every file lock \(holderList) holds so this one can "
+                            + "proceed. Its unmerged work stays intact; the lock re-arms if it "
+                            + "keeps editing.")
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // The deadlock wash runs higher than it would over the flat transcript background:
+        // sitting in the composer's frosted, black-tinted glass (`ComposerGlass`) dilutes a tint
+        // tuned for a plain background into a near-gray smudge, so it needs more ink to read as
+        // amber. The non-deadlocked `composerFill`/`composerStroke` case is already tuned for the
+        // composer's own chrome and needs no adjustment.
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(deadlocked ? palette.attention.opacity(0.08) : Color.primary.opacity(0.04)))
+            deadlocked ? palette.attention.opacity(0.16) : AppTheme.composerFill,
+            in: .rect(cornerRadius: 10))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(
-                    deadlocked ? palette.attention.opacity(0.35) : Color.primary.opacity(0.08)))
-        .transition(.opacity)
+                    deadlocked ? palette.attention.opacity(0.5) : AppTheme.composerStroke,
+                    lineWidth: 1))
     }
 }
 
+/// A live "the agent is working" row shown at the foot of the transcript while a
+/// turn is in flight, so a sent message visibly has somewhere to land.
 struct WorkingIndicator: View {
     let text: String
 
@@ -4571,8 +4719,11 @@ struct ApprovalBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        // Both opacities run higher than they would over the flat transcript background: sitting
+        // in the composer's frosted, black-tinted glass (`ComposerGlass`) dilutes a wash tuned for
+        // a plain background into a near-gray smudge, so this card needs more ink to read as amber.
+        .background(palette.attention.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.45), lineWidth: 1))
         .animation(ComposerMotion.layout(reduceMotion), value: revisingPlan)
         .onChange(of: request.id) { _, _ in
             revisingPlan = false
@@ -4638,6 +4789,19 @@ private struct ComposerActionColumnHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
     }
+}
+
+/// Shared vertical alignment for the composer's control row (Auto/Ship/Attach, the Intelligence
+/// rail, the stash box). Every item but the rail falls back to its own center — SwiftUI's default
+/// for an unmarked view — which is what we want for single-line controls. The rail opts out of
+/// that default (see its `.alignmentGuide` below) so the row aligns on the rail's own center
+/// rather than the center of the taller rail+caption stack; without it, Auto/Ship/Attach drift
+/// down to split the difference with the caption line beneath the rail.
+private extension VerticalAlignment {
+    private struct ComposerControlBarAlignment: AlignmentID {
+        static func defaultValue(in context: ViewDimensions) -> CGFloat { context[VerticalAlignment.center] }
+    }
+    static let composerControlBar = VerticalAlignment(ComposerControlBarAlignment.self)
 }
 
 /// Answer UI for the built-in `AskUserQuestion` tool. Unlike a permission gate,
@@ -4708,8 +4872,11 @@ struct AskUserQuestionBar: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.attention.opacity(0.08), in: .rect(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.25), lineWidth: 1))
+        // Both opacities run higher than they would over the flat transcript background: sitting
+        // in the composer's frosted, black-tinted glass (`ComposerGlass`) dilutes a wash tuned for
+        // a plain background into a near-gray smudge, so this card needs more ink to read as amber.
+        .background(palette.attention.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.attention.opacity(0.45), lineWidth: 1))
         .animation(ComposerMotion.layout(reduceMotion), value: step)
     }
 

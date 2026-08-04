@@ -69,14 +69,17 @@ send when the entire backend is limited. All exclusions disappear automatically 
    `PurposeVerdict.Source`; routing, session plumbing, UI, and wire stay as shipped.
 
 **Non-goals:** classifying anything beyond `PromptPurpose.classifiable` (8 labels);
-server-side classification (privacy posture stays local-only); replacing the deterministic
-heuristics (they remain the fast path and the last-resort fallback everywhere).
+server-side classification *by default* — the privacy posture stays local-only unless the
+user explicitly enables the cloud lane described in §1, and every layer this document
+specifies is on-device; replacing the deterministic heuristics (they remain the fast path and
+the last-resort fallback everywhere).
 
 ---
 
 ## 1. Current state
 
-Layering (see `Sources/NucleicApp/PromptPurposeService.swift`, mirrored in
+Layering (see `Sources/NucleicCore/PurposeClassification.swift`, which both the Mac
+composer's `PromptPurposeService` and the host-side remote send path run; mirrored in
 `DelegatedIntelligenceProvider.classifyPromptPurpose`):
 
 | Layer | What | Where it runs today |
@@ -86,6 +89,18 @@ Layering (see `Sources/NucleicApp/PromptPurposeService.swift`, mirrored in
 | L2 | AFM guided generation (`PurposeVerdictGen`, fixed label set) | macOS fallback (`AppleIntelligence.swift`) |
 | L3 | One-shot `claude -p --model haiku` escalation (`AgentCLIIntelligenceBackend`) | Anywhere with a logged-in agent CLI |
 | L4 | `PurposeVerdict.general` → the deliberately mid-tier routing row | Everywhere |
+
+**The opt-in cloud lane.** Settings → Agents → Intelligence → "Classify with a cloud model"
+(`CloudPurposeClassifierMode`, off by default) replaces L0, L2 and L3 with a single small
+cloud SKU — `gpt-5.6-luna` preferred, `claude-haiku-4-5` where only Claude is connected,
+either one pinnable. L1 still leads and is still preferred, but its acceptance bar rises from
+"calibrated MEDIUM, or LOW agreeing with L0" to **HIGH only**: everything below that is what
+the user opted into a real model for. L0 survives solely as the offline fallback, for when the
+lane can't serve (CLI missing, signed out, deadline). The lane sends the first 600 characters
+of the draft, on a provider the user is already signed in to for chats, through the same
+`IntelligenceDelegate.classifyPromptPurpose` template every other model layer uses — so
+switching lanes changes who answers, never what was asked. It runs on the Mac composer's
+debounce *and* on remote (phone/mesh) sends, where it is bounded at 12 s and falls back to L0.
 
 The L1 model loads lazily on its own actor, remains warm for the app run, and fails closed
 to L2. `nucleic.purposeClassifierEnabled` is the default-on kill switch;

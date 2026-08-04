@@ -5,16 +5,10 @@ import Observation
 /// Classifies the composer's draft prompt as the user types, so the Intelligence slider's
 /// router already knows the purpose by the time they hit send. One instance per composer.
 ///
-/// Layering (the accuracy/cost contract):
-/// 1. `HeuristicPurposeClassifier` — a HIGH-confidence keyword verdict is final; no model.
-/// 2. `PurposeMLClassifier` — the bundled task-specific Core ML model; accepted when
-///    calibrated HIGH/MEDIUM, or LOW-but-agreeing with the heuristic guardrail.
-/// 3. `AppleIntelligenceProvider.classifyPromptPurpose` — AFM guided generation; accepted
-///    when confident (or LOW-but-agreeing). Returns the heuristic verdict otherwise.
-/// 4. One-shot small-SKU escalation (`DelegatedIntelligenceProvider.agent()`, `claude -p`
-///    on haiku) — only when the AFM layer couldn't or wouldn't answer.
-/// 5. The heuristic's best guess (ultimately `PurposeVerdict.general`, whose routing row
-///    is deliberately mid-tier).
+/// The layering itself — local by default, with the opt-in cloud lane taking over the layers
+/// below the bundled model when the user enables it — lives in `LayeredPurposeClassifier`, which
+/// the host-side remote send path shares. This type owns the *composer* half: debounce, caching,
+/// the preview state, and the send-time latency contract.
 ///
 /// Latency contract: classification is *debounced draft work* — the send path never blocks
 /// on a model. `resolveForSend` returns a cached verdict instantly, grace-waits at most
@@ -44,9 +38,21 @@ final class PromptPurposeService {
     /// The local task-specific Core ML layer. Nil disables it (primarily for tests); the
     /// production actor also honors the defaults-backed kill switch and model pin.
     private let modelClassifier: (any PurposeModelClassifying)?
-    /// The escalation provider — nil disables Layer 4 (tests, or a Mac with no agent CLI;
-    /// the call itself also degrades to nil harmlessly if the CLI is missing).
+    /// The one-shot small-SKU escalation behind AFM — nil removes that rung (tests, or a Mac
+    /// with no agent CLI; the call itself also degrades harmlessly if the CLI is missing).
     private let escalation: (any IntelligenceProviding)?
+
+    /// Backends this host can actually reach, kept current by the mounting composer before each
+    /// classification. The cloud lane only ever runs on a provider the user is already signed in
+    /// to, and which of the two SKUs it picks depends on which one that is.
+    var connectedProviders: Set<BackendID> = []
+
+    /// The cloud lane for this classification, resolved fresh each time: both the Settings choice
+    /// and the connected providers can move mid-session, and a stale answer here would either
+    /// keep sending prompts to a lane the user just turned off or ignore one they just turned on.
+    private var cloud: CloudPurposeClassifier? {
+        CloudPurposeClassifier.resolved(connected: connectedProviders)
+    }
 
     /// Verdicts keyed by normalized draft hash, so backspacing to a prior draft (or the
     /// send following the last debounce tick) never re-classifies. Bounded — drafts churn,
@@ -59,9 +65,6 @@ final class PromptPurposeService {
     /// meaningful change clears it and starts another debounced classification.
     private var classifiedDraft: String?
 
-    /// Drafts shorter than this carry too little signal to spend a model call on — the
-    /// heuristic (which handles the "fix typo"-sized prompts well) answers alone.
-    private static let minModelLength = 12
     /// How long the send path is willing to wait on an in-flight classification. Users
     /// pause before hitting send, so this rarely triggers — and `createSession` does its
     /// own async work after, so the wait is imperceptible when it does.
@@ -152,10 +155,11 @@ final class PromptPurposeService {
         inFlight?.cancel()
         inFlightDraft = normalized
         previewState = .classifying
+        let cloud = self.cloud
         let task = Task { [intelligence, modelClassifier, escalation] in
             await Self.classifyLayered(
                 normalized, modelClassifier: modelClassifier,
-                intelligence: intelligence, escalation: escalation)
+                intelligence: intelligence, escalation: escalation, cloud: cloud)
         }
         inFlight = task
         let result = await task.value
@@ -191,33 +195,18 @@ final class PromptPurposeService {
 
     // MARK: - Internals
 
-    /// Layers 0–4. Kept internal so the app tests can pin the acceptance/fallback contract
-    /// without loading Core ML or waiting through the composer's debounce.
+    /// The layered ladder, as the composer calls it. Kept here so the app tests can pin the
+    /// acceptance/fallback contract without loading Core ML or waiting through the debounce.
     static func classifyLayered(
         _ text: String,
         modelClassifier: (any PurposeModelClassifying)?,
         intelligence: any IntelligenceProviding,
-        escalation: (any IntelligenceProviding)?
+        escalation: (any IntelligenceProviding)?,
+        cloud: (any CloudPurposeClassifying)? = nil
     ) async -> PurposeVerdict {
-        let heuristic = HeuristicPurposeClassifier.classify(text)
-        if heuristic.confidence == .high { return heuristic }
-        guard text.count >= minModelLength else {
-            return heuristic
-        }
-        if let local = await modelClassifier?.classify(prompt: text),
-           local.confidence >= .medium || local.purpose == heuristic.purpose {
-            return local
-        }
-        let primary = await intelligence.classifyPromptPurpose(prompt: text)
-        // A model answer, or an unambiguous heuristic one, is final.
-        if primary.source != .heuristic || primary.confidence == .high { return primary }
-        // The AFM layer couldn't (off/unavailable) or wouldn't (low + disagreeing) answer —
-        // one bounded small-SKU shot before settling for the uncertain heuristic.
-        if let escalation {
-            let escalated = await escalation.classifyPromptPurpose(prompt: text)
-            if escalated.source == .agent { return escalated }
-        }
-        return primary
+        await LayeredPurposeClassifier.classify(
+            text, modelClassifier: modelClassifier, cloud: cloud,
+            intelligence: intelligence, escalation: escalation)
     }
 
     private func remember(draft: String, verdict: PurposeVerdict) {

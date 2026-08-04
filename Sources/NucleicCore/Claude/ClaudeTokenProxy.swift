@@ -7,11 +7,14 @@ import FoundationNetworking
 import Network
 #endif
 
+#if os(Linux)
+import Glibc
+#endif
 /// A loopback token-injecting reverse proxy for Claude's API traffic.
 ///
 /// The problem it solves: Nucleic keeps the rotating refresh token broker-only and hands a session
 /// only a *static* `CLAUDE_CODE_OAUTH_TOKEN`, fixed for the life of the `claude` process. Access
-/// tokens are short-lived (~1h), so a single long turn outlives its token and 401s mid-turn — and
+/// tokens are short-lived, so a single long turn can outlive its token and 401 mid-turn — and
 /// `claude` can't self-refresh because it never held the refresh token. This proxy closes that gap
 /// without loosening the security posture: `claude` is pointed at `http://127.0.0.1:<port>` via
 /// `ANTHROPIC_BASE_URL`, and on **every request** the proxy overwrites the `Authorization` header
@@ -238,18 +241,11 @@ public actor ClaudeTokenProxy {
         if !request.body.isEmpty { urlRequest.httpBody = request.body }
 
         #if canImport(FoundationNetworking)
-        // The Linux runner's URLSession lacks the async `bytes(for:)` overload; buffer instead. The
-        // runner path barely exercises the proxy (its `claude` self-refreshes from the credentials
-        // file), so a non-streamed body there is acceptable.
-        let (data, response) = try await URLSession.shared.data(for: urlRequest)
-        let http = response as? HTTPURLResponse
-        let stream = AsyncThrowingStream<Data, Error> { continuation in
-            if !data.isEmpty { continuation.yield(data) }
-            continuation.finish()
-        }
+        // FoundationNetworking has no async `bytes(for:)`. A data delegate preserves the SSE
+        // stream instead of buffering an entire Claude turn before returning it.
+        let (http, stream) = try await StreamingUpstreamTask.start(urlRequest)
         return UpstreamResponse(
-            status: http?.statusCode ?? 502,
-            headers: ClaudeTokenProxy.headerPairs(http), body: stream)
+            status: http.statusCode, headers: ClaudeTokenProxy.headerPairs(http), body: stream)
         #else
         let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
         let http = response as? HTTPURLResponse
@@ -294,12 +290,11 @@ public actor ClaudeTokenProxy {
         case listenerFailed(String)
     }
 
-    // MARK: - Listeners (Darwin host only)
+    // MARK: - Listeners
     //
-    // The proxy only ever runs on the macOS host — for a host `claude` (loopback TCP) or as the host
-    // end of a container's relayed unix socket. The Linux runner's `claude` self-refreshes from its
-    // own credentials file and never needs this, so the listeners are Apple-only; the pure `serve`
-    // logic above stays cross-platform (and unit-tested on any host).
+    // Darwin uses Network.framework for host TCP and a BSD AF_UNIX listener for container relays.
+    // Linux uses a BSD loopback listener: all runner chats share one credential broker, rather than
+    // letting several Claude processes race Anthropic's rotating refresh token.
 
     #if canImport(Network)
     private var tcpListener: NWListener?
@@ -413,8 +408,228 @@ public actor ClaudeTokenProxy {
         if let path = boundUnixPath { try? FileManager.default.removeItem(atPath: path) }
         boundUnixPath = nil
     }
+    #elseif os(Linux)
+    private var linuxTCPListenFD: Int32?
+    private var linuxTCPAcceptSource: DispatchSourceRead?
+
+    /// Linux/headless loopback listener. This is intentionally host-only: the cloud container is
+    /// already the sandbox, so there is no second AF_UNIX container-relay hop on this platform.
+    @discardableResult
+    public func start(host: String = "127.0.0.1") async throws -> UInt16 {
+        let fd = Glibc.socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        guard fd >= 0 else {
+            throw ProxyError.listenerFailed("socket(): \(String(cString: strerror(errno)))")
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var one: Int32 = 1
+        _ = setsockopt(
+            fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var inAddress = in_addr()
+        guard inet_pton(AF_INET, host, &inAddress) == 1 else {
+            Glibc.close(fd)
+            throw ProxyError.listenerFailed("invalid IPv4 listen host: \(host)")
+        }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(0).bigEndian
+        address.sin_addr = inAddress
+        let bindResult = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Glibc.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            let message = String(cString: strerror(errno))
+            Glibc.close(fd)
+            throw ProxyError.listenerFailed("bind(\(host)): \(message)")
+        }
+        guard Glibc.listen(fd, SOMAXCONN) == 0 else {
+            let message = String(cString: strerror(errno))
+            Glibc.close(fd)
+            throw ProxyError.listenerFailed("listen(): \(message)")
+        }
+
+        var bound = sockaddr_in()
+        var boundLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Glibc.getsockname(fd, $0, &boundLength)
+            }
+        }
+        guard nameResult == 0 else {
+            let message = String(cString: strerror(errno))
+            Glibc.close(fd)
+            throw ProxyError.listenerFailed("getsockname(): \(message)")
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        let source = DispatchSource.makeReadSource(
+            fileDescriptor: fd, queue: .global(qos: .userInitiated))
+        source.setEventHandler { [weak self] in
+            while true {
+                let client = Glibc.accept(fd, nil, nil)
+                if client >= 0 {
+                    _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+                    let connection = LinuxSocketConn(fd: client)
+                    Task { await self?.serve(reader: connection, writer: connection) }
+                    continue
+                }
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                break
+            }
+        }
+        source.setCancelHandler { Glibc.close(fd) }
+        source.resume()
+
+        linuxTCPListenFD = fd
+        linuxTCPAcceptSource = source
+        return port
+    }
+
+    /// Tear down the loopback listener. Idempotent.
+    public func stop() {
+        linuxTCPAcceptSource?.cancel()
+        linuxTCPAcceptSource = nil
+        linuxTCPListenFD = nil
+    }
     #endif
 }
+
+#if canImport(FoundationNetworking)
+/// FoundationNetworking's delegate bridge for one streamed upstream request. Linux does not expose
+/// `URLSession.bytes(for:)`; yielding `didReceive data` chunks keeps Claude's SSE/tool stream live.
+private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    typealias Body = AsyncThrowingStream<Data, Error>
+
+    private let lock = NSLock()
+    private let bodyContinuation: Body.Continuation
+    let body: Body
+    private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
+    private var task: URLSessionDataTask?
+    private var session: URLSession?
+    private var finished = false
+    private var terminalError: Error?
+
+    override init() {
+        let pair = Body.makeStream()
+        body = pair.stream
+        bodyContinuation = pair.continuation
+        super.init()
+        bodyContinuation.onTermination = { [weak self] termination in
+            guard case .cancelled = termination else { return }
+            self?.cancel()
+        }
+    }
+
+    static func start(_ request: URLRequest) async throws -> (HTTPURLResponse, Body) {
+        let bridge = StreamingUpstreamTask()
+        let response = try await bridge.response(for: request)
+        return (response, bridge.body)
+    }
+
+    private func response(for request: URLRequest) async throws -> HTTPURLResponse {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let session = URLSession(
+                    configuration: .ephemeral, delegate: self, delegateQueue: nil)
+                let task = session.dataTask(with: request)
+
+                lock.lock()
+                if finished {
+                    let error = terminalError ?? CancellationError()
+                    lock.unlock()
+                    session.invalidateAndCancel()
+                    continuation.resume(throwing: error)
+                    return
+                }
+                self.responseContinuation = continuation
+                self.session = session
+                self.task = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            complete(ClaudeTokenProxy.ProxyError.listenerFailed("non-HTTP upstream response"))
+            return
+        }
+
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        let continuation = responseContinuation
+        responseContinuation = nil
+        lock.unlock()
+        continuation?.resume(returning: http)
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data
+    ) {
+        if !data.isEmpty { bodyContinuation.yield(data) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: (any Error)?
+    ) {
+        complete(error)
+    }
+
+    private func cancel() {
+        lock.lock()
+        let task = self.task
+        lock.unlock()
+        complete(CancellationError())
+        task?.cancel()
+    }
+
+    private func complete(_ error: Error?) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        terminalError = error
+        let response = responseContinuation
+        responseContinuation = nil
+        let session = self.session
+        self.session = nil
+        task = nil
+        lock.unlock()
+
+        if let error {
+            response?.resume(throwing: error)
+            bodyContinuation.finish(throwing: error)
+        } else if let response {
+            let error = ClaudeTokenProxy.ProxyError.listenerFailed("upstream ended before response")
+            response.resume(throwing: error)
+            bodyContinuation.finish(throwing: error)
+        } else {
+            bodyContinuation.finish()
+        }
+        session?.finishTasksAndInvalidate()
+    }
+}
+#endif
 
 #if canImport(Network)
 /// A resume-once guard for the `NWListener` state handler (`.ready` may be followed by `.failed`).
@@ -512,6 +727,79 @@ private final class UnixSocketConn: ByteReader, ByteWriter, @unchecked Sendable 
 
 // macOS has no MSG_NOSIGNAL; SO_NOSIGPIPE (set on the fd above) covers it, so send flags are 0.
 private let MSG_NOSIGNAL_COMPAT: Int32 = 0
+#endif
+
+#if os(Linux)
+/// ``ByteReader`` + ``ByteWriter`` over an accepted Linux loopback stream socket. Blocking
+/// syscalls stay on a background queue; the descriptor is closed exactly once from `deinit`.
+private final class LinuxSocketConn: ByteReader, ByteWriter, @unchecked Sendable {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+
+    init(fd: Int32) { self.fd = fd }
+    deinit { Glibc.close(fd) }
+
+    private var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    func read() async -> Data? {
+        guard !isClosed else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+                while true {
+                    let count = buffer.withUnsafeMutableBytes {
+                        Glibc.read(self.fd, $0.baseAddress, 64 * 1024)
+                    }
+                    if count > 0 {
+                        continuation.resume(returning: Data(buffer[0..<count]))
+                    } else if count == 0 {
+                        continuation.resume(returning: nil)
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    func write(_ data: Data) async {
+        guard !isClosed else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                data.withUnsafeBytes { bytes in
+                    guard let base = bytes.baseAddress else { return }
+                    var offset = 0
+                    while offset < bytes.count {
+                        let count = Glibc.send(
+                            self.fd, base + offset, bytes.count - offset, Int32(MSG_NOSIGNAL))
+                        if count > 0 { offset += count }
+                        else if count < 0 && errno == EINTR { continue }
+                        else { break }
+                    }
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    func close() async { shutdownOnce() }
+
+    private func shutdownOnce() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        closed = true
+        _ = Glibc.shutdown(fd, Int32(SHUT_RDWR))
+    }
+}
 #endif
 
 // MARK: - Byte-stream seams (in-memory in tests; socket-backed in the listeners)

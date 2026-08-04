@@ -1,0 +1,86 @@
+import Foundation
+import NucleicProtocol
+
+/// Small seam between the routing surfaces and the bundled task-specific Core ML model. The
+/// implementation lives in the app layer (Core ML is an app dependency); Core holds the protocol so
+/// both the Mac composer's `PromptPurposeService` and the host-side remote send path can be handed
+/// the same classifier. Tests inject a deterministic stand-in without loading Core ML.
+public protocol PurposeModelClassifying: Sendable {
+    func classify(prompt: String) async -> PurposeVerdict?
+}
+
+/// The purpose classifier's layering — the accuracy/cost contract every routing surface shares.
+///
+/// **Local (the default, nothing leaves the machine):**
+/// 1. `HeuristicPurposeClassifier` — a HIGH-confidence keyword verdict is final; no model runs.
+/// 2. `PurposeMLClassifier` — the bundled task-specific Core ML model; accepted when calibrated
+///    HIGH/MEDIUM, or LOW-but-agreeing with the heuristic guardrail.
+/// 3. `AppleIntelligenceProvider.classifyPromptPurpose` — AFM guided generation; accepted when
+///    confident (or LOW-but-agreeing).
+/// 4. One-shot small-SKU escalation (`claude -p` on haiku) — only when AFM couldn't or wouldn't.
+/// 5. The heuristic's best guess (ultimately `PurposeVerdict.general`, routed mid-tier).
+///
+/// **With the cloud lane on** (Settings → Agents → Intelligence, off by default):
+/// 1. `PurposeMLClassifier` — still first, and still preferred: it is faster, free, private, and
+///    trained for exactly this label set. But only a HIGH verdict is final now.
+/// 2. The cloud model — everything the local classifier couldn't call with high confidence. It
+///    stands in for the keyword heuristic, AFM, *and* the one-shot escalation, all of which the
+///    user has effectively said they'd rather not decide routing with.
+/// 3. Those local layers remain only as the offline fallback, for when the lane can't serve.
+///
+/// The damage bound is unchanged in both modes: a misroute can still never cross more than one
+/// cost tier (`IntelligenceRoutingTests`), because that invariant lives in the routing matrix
+/// rather than in any classifier.
+public enum LayeredPurposeClassifier {
+    /// Drafts shorter than this carry too little signal to spend a model call on — the heuristic
+    /// (which handles the "fix typo"-sized prompts well) answers alone.
+    public static let minModelLength = 12
+
+    /// Classify `text`. Every layer is optional: nil `modelClassifier`/`cloud`/`intelligence`/
+    /// `escalation` simply removes that rung, and the ladder still terminates on the heuristic.
+    public static func classify(
+        _ text: String,
+        modelClassifier: (any PurposeModelClassifying)?,
+        cloud: (any CloudPurposeClassifying)? = nil,
+        intelligence: (any IntelligenceProviding)?,
+        escalation: (any IntelligenceProviding)?
+    ) async -> PurposeVerdict {
+        let heuristic = HeuristicPurposeClassifier.classify(text)
+        // Locally, an unambiguous keyword verdict is final and no model runs at all. With the
+        // cloud lane on, the heuristic is demoted to a fallback: prompts it merely pattern-matches
+        // are precisely the ones the user opted into a real model for.
+        if cloud == nil, heuristic.confidence == .high { return heuristic }
+        guard text.count >= minModelLength else { return heuristic }
+
+        let local = await modelClassifier?.classify(prompt: text)
+        if let local, accepts(local, heuristic: heuristic, cloudEnabled: cloud != nil) {
+            return local
+        }
+        if let cloud, let verdict = await cloud.classify(prompt: text) { return verdict }
+
+        // Cloud off, or the lane couldn't serve (not installed, signed out, offline, past its
+        // deadline). The local model layers answer, exactly as they did before the lane existed.
+        guard let intelligence else { return heuristic }
+        let primary = await intelligence.classifyPromptPurpose(prompt: text)
+        // A model answer, or an unambiguous heuristic one, is final.
+        if primary.source != .heuristic || primary.confidence == .high { return primary }
+        // The AFM layer couldn't (off/unavailable) or wouldn't (low + disagreeing) answer —
+        // one bounded small-SKU shot before settling for the uncertain heuristic.
+        if let escalation {
+            let escalated = await escalation.classifyPromptPurpose(prompt: text)
+            if escalated.source == .agent { return escalated }
+        }
+        return primary
+    }
+
+    /// Whether the bundled model's verdict is final. With the cloud lane on the bar rises to a
+    /// calibrated HIGH, because what sits behind it is a real model rather than keyword matching;
+    /// locally the looser calibrated-or-agreeing rule stands, since the layers behind it are
+    /// weaker and slower than this one.
+    private static func accepts(
+        _ local: PurposeVerdict, heuristic: PurposeVerdict, cloudEnabled: Bool
+    ) -> Bool {
+        if cloudEnabled { return local.confidence == .high }
+        return local.confidence >= .medium || local.purpose == heuristic.purpose
+    }
+}

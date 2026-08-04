@@ -725,6 +725,11 @@ public final class AppStore: ConflictArbiter {
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
+    /// The bundled task-specific purpose classifier (Core ML lives in the app layer, which
+    /// installs it at launch). Used by the *remote* send path, so a chat started from a phone is
+    /// labeled by the same model the Mac's own composer routes on rather than by keywords alone.
+    /// Nil in tests/headless — the ladder simply drops that rung.
+    public var purposeModelClassifier: (any PurposeModelClassifying)?
     /// Installed by NucleicApp to play a macOS system sound the moment a chat's
     /// displayed status settles to "Done" (`.done`) or "needs you" (`.blocked`).
     /// Called on the main actor; the per-cue on/off switches live in the app layer.
@@ -881,13 +886,38 @@ public final class AppStore: ConflictArbiter {
     /// This lives in Core so headless hosts get the same cleanup behavior as the macOS app.
     public static let defaultArchivedWorktreeCleanupInterval: TimeInterval = 24 * 60 * 60
 
-    /// How long a chat may stay archived before its worktree checkout is reclaimed to free
-    /// disk, in seconds. The branch is kept and any WIP is committed first, so unarchiving
-    /// the chat re-creates the worktree exactly. `nil` — the macOS Settings "Never" choice —
-    /// disables cleanup. Defaults to one day for every host; the app may override it from
-    /// Settings at launch.
+    /// How long a **Done** chat may stay archived before its worktree checkout is reclaimed
+    /// to free disk, in seconds (a chat archived with unfinished work keeps its checkout —
+    /// see `sweepArchivedWorktrees`). The branch is kept and any WIP is committed first, so
+    /// unarchiving the chat re-creates the worktree exactly. `nil` — the macOS Settings
+    /// "Never" choice — disables cleanup. Defaults to one day for every host; the app may
+    /// override it from Settings at launch.
     public var archivedWorktreeCleanupInterval: TimeInterval? =
         AppStore.defaultArchivedWorktreeCleanupInterval
+
+    /// Idle window after which a chat's *session storage* (`sessions/<id>/` — transcript, render
+    /// sidecars, agent home) is compressed into a `.tar.gz` to reclaim disk, in seconds. `nil`
+    /// disables the sweep — the default, because the app layer owns the policy: it pushes an
+    /// interval only on Macs whose Carbon storage role is "All Copies" (the machines carrying the
+    /// mesh's full storage burden, where thousands of sessions balloon into real gigabytes; see
+    /// `SessionStorageCompressionPolicy`). Anything that needs the files back — opening the chat,
+    /// a mesh transcript request, a transfer — unpacks them transparently.
+    public var sessionStorageCompressionInterval: TimeInterval?
+
+    /// How long a chat may stay archived before its session data is reclaimed outright, in
+    /// seconds (set by the app from Settings — `SessionDataRetentionPolicy`). `nil` — the
+    /// "Never" choice — disables the sweep; left `nil` by default (unlike the worktree-cleanup
+    /// interval) because reclaiming a chat's data is destructive-by-default and must be an
+    /// explicit opt-in, not a silent background default for an unconfigured store. What
+    /// "reclaimed" means depends on `carbonFullStorageEnabled` — see `sweepExpiredSessionData`.
+    public var sessionDataRetentionInterval: TimeInterval?
+
+    /// Whether this Mac's Carbon storage role is "All Copies" (full-storage), set by the app
+    /// from the Carbon settings (`CarbonStorageMode`). Governs how `sweepExpiredSessionData`
+    /// reclaims an expired chat: compressed in place when true (full-storage means keep
+    /// everything, recoverable), deleted outright when false (optimized/default — this Mac
+    /// isn't trying to hold everything anyway).
+    public var carbonFullStorageEnabled: Bool = false
 
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
@@ -953,6 +983,17 @@ public final class AppStore: ConflictArbiter {
     /// are removed immediately after installation so their large event arrays are not retained.
     @ObservationIgnored private var controllerHydrationTasks:
         [SessionID: Task<PreparedSession, Never>] = [:]
+    /// In-flight session-storage compressions (`sweepCompressibleSessionStorage`), keyed on the
+    /// main actor so hydration and compression order themselves without touching the filesystem:
+    /// the sweep never starts one for a session with a hydration entry, and `ensureController`
+    /// chains any entry found here ahead of its transcript decode. Entries clear themselves when
+    /// their tar finishes.
+    @ObservationIgnored private var sessionCompressionTasks: [SessionID: Task<Void, Never>] = [:]
+    /// Sessions whose storage is being read *outside* the controller/hydration funnels right now
+    /// (mesh transcript serving, the dashboard's stale-cache repair). The compression sweep skips
+    /// them, closing the one gap where tar could otherwise remove files under an unannounced
+    /// reader mid-read.
+    @ObservationIgnored private var storagePinnedSessions: Set<SessionID> = []
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
     /// The per-session event reducers behind `observers` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
@@ -1300,22 +1341,25 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var openPendingCovalence: PendingCovalenceDispatch?
     /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
     var presencePublishTask: Task<Void, Never>?
-    /// The live remote typer per session (mesh composer streaming) — folded from
-    /// `composer.typing` casts, *other* devices only (this device's own entries are skipped, so
-    /// a typer never locks itself). Views lock the session's composer and render the streamed
-    /// draft while an entry is present; expiry-guarded locally so a typer that vanished without
-    /// its tombstone can't leave the composer locked.
+    /// The session's shared composer draft as other devices left it (mesh composer streaming) —
+    /// folded from `composer.typing` casts, *other* devices only (this device's own entries are
+    /// skipped, so it never locks itself or re-adopts its own text). An `editing` entry locks the
+    /// session's composer and renders the incoming draft above the field; a settled one moves
+    /// into it. Settle-guarded locally too, so an editor that vanished can't leave composers
+    /// locked — and leaves its text behind rather than losing it.
     public internal(set) var composerTypingBySession: [SessionID: ComposerTypingState] = [:]
     /// Composer-streaming publisher bookkeeping, keyed by session: the throttle's in-flight
     /// trailing-edge publish, the last publish time, the newest not-yet-published draft, the
-    /// idle-stop timer, and which device the session's current entry was published for (this
-    /// Mac itself, or the client it relays — the tombstone must name the same device).
+    /// newest draft *known* (retained past publish, so the idle settle can republish it), the
+    /// idle-settle timer, and which device the session's current entry was published for (this
+    /// Mac itself, or the client it relays — only that device may settle it).
     var composerPublishTasks: [SessionID: Task<Void, Never>] = [:]
     var composerLastPublishAt: [SessionID: Date] = [:]
     var composerPendingText: [SessionID: String] = [:]
+    var composerLatestText: [SessionID: String] = [:]
     var composerIdleTasks: [SessionID: Task<Void, Never>] = [:]
     var composerPublishedDevice: [SessionID: (deviceID: String, deviceName: String)] = [:]
-    /// Watcher-side expiry timers for `composerTypingBySession` (the crash guard).
+    /// Watcher-side settle timers for `composerTypingBySession` (the crash guard).
     var composerRemoteExpiryTasks: [SessionID: Task<Void, Never>] = [:]
     /// Cached repo-identity descriptors (root commit / normalized remote are stable; probing is
     /// a git round-trip we don't want on every presence publish).
@@ -2293,6 +2337,12 @@ public final class AppStore: ConflictArbiter {
         _ item: SessionPreparationPool.Item, calendar: Calendar
     ) -> PreparedSession {
         let transcriptURL = URL(fileURLWithPath: item.path)
+        // A compressed-away session (`sweepCompressibleSessionStorage`) unpacks before any
+        // read. Every transcript-hydration funnel — the startup pool, on-demand
+        // `ensureController`, the dashboard's stale-cache repair — passes through here, so
+        // this is the one place restore has to happen; when no archive exists it costs a stat.
+        SessionStorageArchiver.ensureUnpacked(
+            sessionDir: transcriptURL.deletingLastPathComponent())
         let events = (try? TranscriptReader(url: transcriptURL).read().events) ?? []
         // A missing/stale sidecar must never block controller recovery. Once the canonical decode
         // has paid that unavoidable fallback cost, use the already-decoded array to rebuild the
@@ -2368,8 +2418,15 @@ public final class AppStore: ConflictArbiter {
         } else {
             let item = SessionPreparationPool.Item(id: id, path: session.transcriptPath)
             let calendar = Calendar.current
+            // An in-flight storage compression owns this session's files; chain it ahead of
+            // the decode (which then unpacks the fresh archive right back). Read here and
+            // registered below in the same main-actor slice, so the sweep — which skips any
+            // session with a `controllerHydrationTasks` entry — can never start a *new*
+            // compression under this decode.
+            let compression = sessionCompressionTasks[id]
             task = Task.detached(priority: prioritizing ? .userInitiated : .utility) {
-                AppStore.prepareSession(item, calendar: calendar)
+                await compression?.value
+                return AppStore.prepareSession(item, calendar: calendar)
             }
             controllerHydrationTasks[id] = task
         }
@@ -2444,7 +2501,7 @@ public final class AppStore: ConflictArbiter {
         persistedSessionRecords[session.id] = session
         namedSessions.insert(session.id)
         if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
-        observe(controller, session.id)
+        await observe(controller, session.id)
         if changed || !approvals.isEmpty {
             upsertSummary(SessionSummary(session, pendingApprovals: approvals))
         }
@@ -3422,6 +3479,15 @@ public final class AppStore: ConflictArbiter {
                 try? await worktrees.discard(worktree, in: project, force: true)
             }
             try? await database.deleteSession(id: session.id)
+            // Deleting the project is permanent for its chats too — drop each one's transcript
+            // files (and compressed archive, if the storage sweep packed it away) plus any
+            // local Carbon-mirror copy, same as a direct `deleteSession`.
+            let sessionDir = transcriptsDir.appendingPathComponent(
+                session.id.rawValue, isDirectory: true)
+            try? FileManager.default.removeItem(at: sessionDir)
+            try? FileManager.default.removeItem(
+                at: SessionStorageArchiver.archiveURL(forSessionDir: sessionDir))
+            await mirrorStore.remove(session.id)
             summaries.removeAll { $0.id == session.id }
             updateAlarm(clearing: session.id)  // the chat is gone — stop ringing for it
             if openSessionID == session.id { openSessionID = nil }
@@ -3961,16 +4027,13 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Tear down an ephemeral chat and reclaim its scratch dir. Reuses the standard `deleteSession`
-    /// teardown (controller discard is a no-op for a worktree-less session), then removes the
-    /// per-session scratch directory. Never broadcasts — ephemeral chats were never shared.
+    /// teardown (controller discard is a no-op for a worktree-less session, and it already removes
+    /// the transcript files), then removes the per-session scratch directory too. Never
+    /// broadcasts — ephemeral chats were never shared.
     public func deleteEphemeralSession(_ id: SessionID) async {
         ephemeralPersistedSessions.remove(id)
         await deleteSession(id)
         EphemeralScratch.remove(base: ephemeralScratchBase, session: id)
-        // deleteSession removes the DB row but leaves the transcript on disk; a discarded scratch
-        // chat leaves nothing behind, so drop its transcript directory too.
-        try? FileManager.default.removeItem(
-            at: transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true))
     }
 
     // MARK: - Session-scoped drivers (for the ephemeral popup window)
@@ -5044,7 +5107,7 @@ public final class AppStore: ConflictArbiter {
         // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
         // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
         // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
-        // tool-use id; the pre-edit `check_conflict` probe passes nil and leaves the map untouched.
+        // tool-use id; calls without one leave the map untouched.
         if let toolUseID, !toolUseID.isEmpty {
             for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
         }
@@ -5268,8 +5331,8 @@ public final class AppStore: ConflictArbiter {
         /// sibling that file is the divergence the lock exists to prevent), while the turn-end
         /// sweep **reaps** them (the turn is over, so a discarded edit shouldn't pin the file).
         var settledWithoutLanding: Set<String> = []
-        /// Held paths never observed to differ from the parent: declarations the edit gate or
-        /// `check_conflict` took that the agent never actually wrote. The poll holds these (the
+        /// Held paths never observed to differ from the parent: locks the edit gate took that the
+        /// agent never actually wrote. The poll holds these (the
         /// write may still be coming); the turn-end sweep reaps them.
         var neverWritten: Set<String> = []
     }
@@ -5284,15 +5347,10 @@ public final class AppStore: ConflictArbiter {
         _ sessionID: SessionID, controller: SessionController, held: Set<String>
     ) async throws -> HeldPathDisposition {
         let unmerged = Set(try await controller.unmergedFiles())
-        var materialized = materializedLockWork[sessionID] ?? [:]
-        defer {
-            materialized = materialized.filter { held.contains($0.key) }  // prune to the live set
-            materializedLockWork[sessionID] = materialized.isEmpty ? nil : materialized
-        }
         // Does a held path still have unmerged work under (or at) it? Matched by directory-aware
         // OVERLAP, not string equality, because the two sides speak different vocabularies:
         //
-        // - A held path can be a DIRECTORY (`check_conflict` invites "files/areas"), and the lock
+        // - A held path can be a DIRECTORY, and the lock
         //   table blocks siblings on it via the same overlap rule — but `git --name-only` never
         //   emits a directory, so exact subtraction always classified it as nothing-to-protect and
         //   freed it while files under it were unmerged.
@@ -5301,12 +5359,20 @@ public final class AppStore: ConflictArbiter {
         //
         // `pathsOverlap` is componentwise, so `src` still never matches `src2/x` (Conflict.swift).
         //
-        // Computed ONCE as a set, not as a `held × unmerged` scan per query: this method runs on
-        // the MainActor every reconcile pass (3s cadence while any lock is held) and used to ask
-        // the overlap question three times per held path — on a heavily diverged trunk that pinned
-        // the main thread for tens of seconds per pass, freezing transcripts and starving the
-        // spawn path into its 60s no-output watchdog (hang-reports 2026-07-28).
-        let divergent = Self.divergentHeldPaths(held: held, unmerged: unmerged)
+        // Computed ONCE, and OFF the MainActor. `unmerged` is the session's ENTIRE divergence from
+        // its parent, so this scales with the repo rather than with the lock table — unbounded pure
+        // CPU that the 3s poll must never spend on the main thread, however cheap the per-path work
+        // gets (hang-reports 2026-07-28 and 2026-08-03). Placed immediately after the
+        // `unmergedFiles` await deliberately: the suspension it adds is adjacent to one already
+        // there, so it opens no new interleaving window against `materializedLockWork` below.
+        let divergent = await Task.detached(priority: .utility) {
+            Self.divergentHeldPaths(held: held, unmerged: unmerged)
+        }.value
+        var materialized = materializedLockWork[sessionID] ?? [:]
+        defer {
+            materialized = materialized.filter { held.contains($0.key) }  // prune to the live set
+            materializedLockWork[sessionID] = materialized.isEmpty ? nil : materialized
+        }
         func diverges(_ heldPath: String) -> Bool { divergent.contains(heldPath) }
         // Arm: any held path observed diverging now, stamped with the parent's blob at this moment.
         let newlyDiffering = held.filter { materialized[$0] == nil && diverges($0) }
@@ -5338,58 +5404,42 @@ public final class AppStore: ConflictArbiter {
         return result
     }
 
-    /// The subset of `held` overlapping some unmerged path — same componentwise semantics as
-    /// `ConflictDetector.pathsOverlap` (a held path diverges when unmerged work sits at it, under
-    /// it, or at a path above it, e.g. a submodule gitlink), but computed in
-    /// O((held + unmerged) · depth) with two hash sets instead of the `held × unmerged`
-    /// cross-product the reconcile poll used to burn the main thread on.
+    /// The subset of `held` overlapping some unmerged path — a held path diverges when unmerged
+    /// work sits at it, under it (a held DIRECTORY), or at a path above it (a file inside a
+    /// submodule, which git reports only as its gitlink). Componentwise via
+    /// `ConflictDetector.pathsOverlap`, so `src` still never matches `src2/x` (Conflict.swift).
+    ///
+    /// **Sized for the poll, not for elegance.** `unmerged` is the holder's whole divergence from
+    /// its parent — thousands of paths on a busy trunk — while `held` is the lock table's handful.
+    /// So the work here must stay proportional to `held`:
+    ///
+    /// - The hash lookup answers the overwhelmingly common case (a held FILE that git reported
+    ///   verbatim) without examining `unmerged` at all.
+    /// - Only what's left — held directories, gitlinks, non-canonical spellings — falls through to
+    ///   the componentwise scan, which `pathsOverlap` runs allocation-free over UTF-8 in place and
+    ///   which short-circuits at the first overlapping path.
+    ///
+    /// The predecessor inverted that budget: it canonicalized and indexed every ancestor of every
+    /// *unmerged* path, so the per-path cost — a `String.contains("//")` that binds to
+    /// **Foundation**'s locale-aware `range(of:options:range:locale:)`, plus a fresh `String` per
+    /// component — was paid thousands of times per pass instead of tens. The 2026-08-03T11:29 hang
+    /// report caught that pinning the main thread with 321 of its 436 samples inside this one
+    /// function (137 in Foundation's `contains` alone), stalling the sidebar and the new-session
+    /// path behind a poll that re-fires every 3s.
     nonisolated static func divergentHeldPaths(
         held: Set<String>, unmerged: Set<String>
     ) -> Set<String> {
         guard !held.isEmpty, !unmerged.isEmpty else { return [] }
-        // The form `pathsOverlap` effectively compares: components joined by single slashes.
-        // Paths from git and the lock table are already canonical; only allocate when not.
-        func canonical(_ p: String) -> String {
-            if !p.hasPrefix("/") && !p.hasSuffix("/") && !p.contains("//") { return p }
-            return p.split(separator: "/").joined(separator: "/")
-        }
-        var unmergedCanon = Set<String>(minimumCapacity: unmerged.count)
-        var unmergedAncestors = Set<String>()  // every proper component-prefix of an unmerged path
-        // An all-slash path has zero components, which `pathsOverlap` treats as a universal prefix.
-        var unmergedMatchesAll = false
-        for u in unmerged {
-            guard !u.isEmpty else { continue }
-            let cu = canonical(u)
-            guard !cu.isEmpty else {
-                unmergedMatchesAll = true
-                continue
-            }
-            unmergedCanon.insert(cu)
-            var searchFrom = cu.startIndex
-            while let slashIdx = cu[searchFrom...].firstIndex(of: "/") {
-                unmergedAncestors.insert(String(cu[..<slashIdx]))
-                searchFrom = cu.index(after: slashIdx)
-            }
-        }
         var result: Set<String> = []
+        var needsScan: [String] = []
         for h in held {
-            guard !h.isEmpty else { continue }
-            let ch = canonical(h)
-            if unmergedMatchesAll || ch.isEmpty  // zero-component held path: universal prefix
-                || unmergedCanon.contains(ch)  // exact file/gitlink match
-                || unmergedAncestors.contains(ch) {  // held DIRECTORY with unmerged work under it
-                result.insert(h)
-                continue
-            }
-            // Held path INSIDE a path git reported (a file within a submodule's gitlink).
-            var searchFrom = ch.startIndex
-            while let slashIdx = ch[searchFrom...].firstIndex(of: "/") {
-                if unmergedCanon.contains(String(ch[..<slashIdx])) {
-                    result.insert(h)
-                    break
-                }
-                searchFrom = ch.index(after: slashIdx)
-            }
+            // A non-empty held path git reported verbatim overlaps itself — no scan needed.
+            // The emptiness guard matters: `pathsOverlap("", "")` is false, so an empty held
+            // path must NOT be resolved by an empty unmerged entry it happens to equal.
+            if !h.isEmpty, unmerged.contains(h) { result.insert(h) } else { needsScan.append(h) }
+        }
+        for h in needsScan where unmerged.contains(where: { ConflictDetector.pathsOverlap(h, $0) }) {
+            result.insert(h)
         }
         return result
     }
@@ -5550,18 +5600,28 @@ public final class AppStore: ConflictArbiter {
     /// (agent/user-merge) release and leaked until a mediated merge or manual release. Liveness now
     /// keys off the LockManager's authoritative `isIdle()`, so the driver cannot stop while a lock
     /// is held; `reconcileSignals()` (coalesced) wakes it the instant a new lock is acquired.
+    ///
+    /// `self` is re-acquired weakly on every pass rather than hoisted once: this loop only ever
+    /// exits by cancellation or by the lock table going idle *and* staying idle, so hoisting it
+    /// made the driver hold the store alive for the lifetime of the process. In the app that is
+    /// invisible (the store is the root object), but a test bundle builds a store per test and
+    /// leaves each one's locks held — so every finished test left an immortal driver polling a
+    /// worktree the test had since moved or deleted, spawning a `git` that failed instantly, every
+    /// interval, forever. A dropped store must take its driver with it.
     private func startLockReconcileIfNeeded() {
         guard lockReconcileTask == nil else { return }
+        let locks = lockManager  // held by the driver; `self` deliberately is not
         lockReconcileTask = Task { [weak self] in
-            guard let self else { return }
-            var signals = await self.lockManager.reconcileSignals().makeAsyncIterator()
+            var signals = await locks.reconcileSignals().makeAsyncIterator()
             while !Task.isCancelled {
                 // Drain on the backstop cadence until the table is idle. Runs immediately on
                 // start, so a lock already held when the driver (re)starts is covered even though
                 // the grant that signaled it predated this subscription.
-                while await !self.lockManager.isIdle() {
-                    try? await Task.sleep(for: self.lockReconcileInterval)
+                while await !locks.isIdle() {
+                    guard let interval = self?.lockReconcileInterval else { return }
+                    try? await Task.sleep(for: interval)
                     if Task.isCancelled { return }
+                    guard let self else { return }
                     await self.reconcileLocks()
                 }
                 // Idle — park until the next acquire signals activity. A signal raised between the
@@ -6101,8 +6161,65 @@ public final class AppStore: ConflictArbiter {
         sessionsWaitingForAccess = Set(raw.waits.map(\.session))
         deadlockedSessions = await lockManager.deadlockedSessions()
         // Keep the banner truthful: drop wait-info for anything no longer actually queued (its
-        // arbitrate resolved on another path), so a stale banner can't outlive its wait.
-        lockWaits = lockWaits.filter { sessionsWaitingForAccess.contains($0.key) }
+        // arbitrate resolved on another path), and re-derive the rest from the live table.
+        refreshLockWaits(raw)
+    }
+
+    /// Re-derive every parked chat's `LockWaitInfo` from the live lock table, dropping the ones
+    /// no longer queued.
+    ///
+    /// The holders captured when `arbitrate` parked are only true for the head of the queue.
+    /// Contention is routinely a *line*: A holds the file, B and C queue behind it. When A
+    /// releases, B is granted and becomes C's blocker — but C's park-time snapshot still names A,
+    /// so its banner keeps pointing at a chat that moved on (and its "Release locks" button aims
+    /// at locks nobody holds). Recomputing here — the pass that already reads `rawState` — walks
+    /// the name down the queue with the lock, and refreshes holder titles that were renamed
+    /// mid-wait for free.
+    private func refreshLockWaits(
+        _ raw: (holds: [CarbonLockManager.RawHold], waits: [CarbonLockManager.RawWait])
+    ) {
+        guard !lockWaits.isEmpty else { return }
+        var domainOfWaiter: [SessionID: LockDomain] = [:]
+        for wait in raw.waits { domainOfWaiter[wait.session] = wait.domain }
+        var refreshed: [SessionID: LockWaitInfo] = [:]
+        for (session, wait) in lockWaits {
+            // No longer in any queue: its arbitrate resolved on another path (granted, cancelled,
+            // reaped), so the banner has nothing left to describe.
+            guard let domain = domainOfWaiter[session] else { continue }
+            let holders = holders(
+                in: raw.holds, domain: domain, overlapping: wait.files, excluding: session)
+            // `since` is the wait's own clock, not the holder's — a new blocker taking over does
+            // not restart how long this chat has been queued.
+            refreshed[session] = holders == wait.holders
+                ? wait
+                : LockWaitInfo(files: wait.files, holders: holders, since: wait.since)
+        }
+        lockWaits = refreshed
+    }
+
+    /// The sessions in `holds` (a `rawState` snapshot) whose held paths overlap `files` in
+    /// `domain` — the same contention test as `contendedHolders`, but off an already-taken
+    /// snapshot so a reconcile pass needn't hop back into the lock actor per waiter.
+    private func holders(
+        in holds: [CarbonLockManager.RawHold], domain: LockDomain, overlapping files: [String],
+        excluding: SessionID
+    ) -> [LockWaitInfo.Holder] {
+        var pathsBySession: [SessionID: [String]] = [:]
+        for hold in holds where hold.domain == domain && hold.session != excluding {
+            pathsBySession[hold.session, default: []].append(hold.path)
+        }
+        return pathsBySession
+            .filter { _, held in
+                held.contains { path in files.contains { ConflictDetector.pathsOverlap(path, $0) } }
+            }
+            .map { session, _ in
+                let title = summaries.first { $0.id == session }?.title ?? ""
+                return LockWaitInfo.Holder(
+                    sessionID: session, title: title.isEmpty ? "another chat" : title)
+            }
+            // Stable order, matching `contendedHolders` — a dictionary walk alone would let the
+            // banner reshuffle its holder names between otherwise identical passes.
+            .sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
     }
 
     /// `ConflictArbiter` (LOCKING §4.4): a git op the in-container interceptor shim observed for
@@ -6609,7 +6726,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Force-release every file lock a session is holding: clear its conflict footprint so
     /// it stops blocking other agents. A session's unmerged files act as an implicit lock
-    /// (other sessions' `check_conflict` calls and queued "Wait for Access" waiters see them
+    /// (other sessions' edit gates and queued "Wait for Access" waiters see them
     /// via `gatherActiveWork`); when that work stalls without merging, the lock persists and
     /// can block others indefinitely. This is the manual escape hatch. The release lasts until
     /// the footprint genuinely empties or the session ends, then re-arms automatically. Any
@@ -7010,6 +7127,16 @@ public final class AppStore: ConflictArbiter {
         // Refresh any cold/stale sessions off the main actor, persist them, and republish so
         // the grid fills in without ever blocking the UI.
         guard !stale.isEmpty else { return }
+        // This repair reads transcripts outside the controller/hydration funnels, so pin the
+        // stale set (the compression sweep skips pinned ids) and wait out any compression
+        // already running. A session that *is* compressed simply unpacks inside
+        // `prepareSession`; once its cache settles here, a later sweep re-packs it.
+        let staleIDs = stale.map(\.id)
+        storagePinnedSessions.formUnion(staleIDs)
+        defer { storagePinnedSessions.subtract(staleIDs) }
+        for id in staleIDs {
+            if let compression = sessionCompressionTasks[id] { await compression.value }
+        }
         let prepared = await Self.prepareSessions(stale, calendar: calendar)
         for (id, prep) in prepared {
             messages += prep.messageCount
@@ -7624,7 +7751,7 @@ public final class AppStore: ConflictArbiter {
             broadcast(.sessionUpdated(wireSummary(for: session)))
         }
 
-        observe(controller, sessionID)
+        await observe(controller, sessionID)
         // `startRun: false` creates the session and its controller but leaves the opening turn
         // unstarted — the caller drives `controller.start` itself later. Orchestra worker spawns use
         // this so `nucleic_subagent` can return a `worker_id` immediately while the worker's run is
@@ -8268,6 +8395,18 @@ public final class AppStore: ConflictArbiter {
         await controller.interrupt()
     }
 
+    /// The queued-message action: stop the active turn, then let the controller's ordinary
+    /// turn-finalization path drain the queue. Local-only until the sync protocol grows a matching
+    /// reason-bearing interrupt command; the composer hides this action for peer-owned sessions.
+    public func interruptOpenSessionAndSendQueue() async {
+        guard openHostID == nil,
+              let sessionID = openSessionID, let controller = controllers[sessionID]
+        else { return }
+        meshMessageWaiters.removeValue(forKey: sessionID)?
+            .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
+        await controller.interruptAndSendQueuedMessages()
+    }
+
     /// Abandon a single stuck tool call in the open session (the user tapped **Skip** on a running
     /// host/VM exec card) so the agent stops blocking on it and continues the turn. Local sessions
     /// only — the button is not surfaced for a peer-owned session (its exec runs on the owner, and
@@ -8620,6 +8759,17 @@ public final class AppStore: ConflictArbiter {
         nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         try? await database.deleteSession(id: id)
+        // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
+        // the compressed archive if the storage sweep packed them away, and any Carbon-mirror
+        // copy this Mac cached from a peer; none is reachable once the DB row is gone. (An
+        // in-flight compression of this very session is waited out first so tar can't re-create
+        // the archive after the removal below.)
+        if let compression = sessionCompressionTasks[id] { await compression.value }
+        let sessionDir = transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true)
+        try? FileManager.default.removeItem(at: sessionDir)
+        try? FileManager.default.removeItem(
+            at: SessionStorageArchiver.archiveURL(forSessionDir: sessionDir))
+        await mirrorStore.remove(id)
         summaries.removeAll { $0.id == id }
         updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
@@ -8898,6 +9048,11 @@ public final class AppStore: ConflictArbiter {
                 // threshold is far coarser (an hour at the shortest), so a minute's
                 // granularity is plenty and avoids a second timer.
                 await self?.sweepArchivedWorktrees()
+                // As does compressing long-idle chats' session storage (a day at the
+                // shortest, and off entirely unless the app pushed an interval)…
+                await self?.sweepCompressibleSessionStorage()
+                // …and retention over archived chats' data (a month at the shortest, opt-in).
+                await self?.sweepExpiredSessionData()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -8950,32 +9105,170 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every chat that
-    /// has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk a
-    /// full checkout occupies. The branch (and any uncommitted work, committed as WIP first)
-    /// is kept, so unarchiving the chat re-creates the worktree exactly — see
-    /// `setSessionArchived(_:false)`. Worktree-less chats (no `baseSHA` — they ran in the main
-    /// checkout) have nothing to remove and are skipped, as is anything whose directory is
+    /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every **Done**
+    /// chat (``Session/isCompleted`` — a finished run, or a last turn classified `.completed`)
+    /// that has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk
+    /// a full checkout occupies. A chat archived mid-conversation — one that ended asking a
+    /// question, errored, or was interrupted — keeps its checkout however long it sits archived:
+    /// its work isn't finished, so the WIP-commit-and-reclaim treatment stays reserved for chats
+    /// whose work is actually done. (Moved-away tombstones are the exception: their work lives
+    /// on another Mac now, so a checkout the transfer's own discard left behind is reclaimed
+    /// regardless of how the chat's last turn ended.) The branch (and any uncommitted work,
+    /// committed as WIP first) is kept, so unarchiving the chat re-creates the worktree exactly
+    /// — see `setSessionArchived(_:false)`. Worktree-less chats (no `baseSHA` — they ran in the
+    /// main checkout) have nothing to remove and are skipped, as is anything whose directory is
     /// already gone. Each reclaim is best-effort; a transient git failure is retried next pass.
+    ///
+    /// Candidates come from `database.loadAllSessions()` — not `persistedSessionRecords`, which
+    /// only holds *active* projects' sessions (`loadSessions` filters on `activeProjectIDs`). A
+    /// session whose project has since been archived (and the app relaunched) would otherwise
+    /// drop out of that map entirely and become permanently unreachable here, silently leaking
+    /// its worktree checkout forever. `projectsByID` resolves archived projects too, so the
+    /// reclaim itself works for them.
     func sweepArchivedWorktrees() async {
         guard let interval = archivedWorktreeCleanupInterval else { return }
         let cutoff = now().addingTimeInterval(-interval)
         // A session mid-transfer must never have its worktree reclaimed/committed-WIP under it
         // (mesh P5) — the transfer owns the worktree until it discards it post-commit.
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
-        for session in persistedSessionRecords.values {
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        for session in allSessions {
             guard !transferring.contains(session.id),
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
+                  session.isCompleted || session.movedToDeviceID != nil,
                   let path = session.worktreePath, let branch = session.branch,
                   let baseSHA = session.baseSHA,
                   FileManager.default.fileExists(atPath: path),
-                  let project = project(session.projectID)
+                  let project = projectsByID[session.projectID]
             else { continue }
             let worktree = Worktree(
                 sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,
                 createdAt: session.createdAt)
             do { try await worktrees.reclaim(worktree, in: project) }
             catch { /* best-effort — leave it for the next sweep */ }
+        }
+    }
+
+    /// The most storage compressions one sweep pass may start. Each is a background `tar` of a
+    /// whole session directory, so the first pass after enabling the policy — potentially facing
+    /// hundreds of eligible sessions — trickles through them a few per minute instead of pinning
+    /// the disk; the backlog drains across passes.
+    private static let maxCompressionsPerSweep = 4
+
+    /// One session-storage compression pass (rides the auto-archive loop). Packs the
+    /// `sessions/<id>/` directory of every chat that's been idle past
+    /// `sessionStorageCompressionInterval` into `sessions/<id>.tar.gz` — transcripts and seeded
+    /// agent homes are the redundant text gzip collapses ~10×, and at thousands of sessions they
+    /// are what balloons this Mac's storage (the app pushes an interval only in Carbon's
+    /// "All Copies" role, where that burden is heaviest).
+    ///
+    /// Eligibility is deliberately strict, because tar must never run under a live reader:
+    /// no live controller (so no turn, no Carbon producer, no writer), no hydration in flight
+    /// or queued (startup pool), not the open chat, not pinned by an out-of-funnel reader
+    /// (mesh serving / dashboard repair), not mid-transfer, not ephemeral (scratch chats have
+    /// their own discard lifecycle), and idle since `updatedAt`. Everything that can *start*
+    /// reading — `ensureController`, the startup pool, the open path — registers its interest
+    /// on this same actor first, so "not being read" here can't go stale mid-pass. The tar
+    /// itself runs detached at background priority; its main-actor map entry is what
+    /// `ensureController` awaits before hydrating the same session.
+    func sweepCompressibleSessionStorage() async {
+        guard let interval = sessionStorageCompressionInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        // A transferring session's files belong to the transfer until it commits (mesh P5).
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        // All persisted sessions, not `persistedSessionRecords`: that map only holds active
+        // projects' sessions, and an archived project's chats are exactly the long-idle bulk
+        // this sweep exists to shrink (same sourcing rationale as `sweepArchivedWorktrees`).
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        var started = 0
+        for session in allSessions {
+            guard started < Self.maxCompressionsPerSweep else { break }
+            guard session.updatedAt <= cutoff else { continue }
+            if beginSessionStorageCompression(session, transferring: transferring) {
+                started += 1
+            }
+        }
+    }
+
+    /// Start one session's storage compression if every safety guard passes; returns whether a
+    /// tar was actually launched. The guard set is what lets tar run unsupervised: never the
+    /// open chat, never one with a live controller (a turn, a writer, the Carbon producer),
+    /// never one whose hydration is in flight or queued (startup pool), never one an
+    /// out-of-funnel reader has pinned (mesh serving / dashboard repair), never mid-transfer,
+    /// never a scratch chat (their discard-on-close lifecycle owns those files), and only the
+    /// canonical `sessions/<id>/` layout — anything else is left alone rather than guessed at.
+    /// Everything that can *start* reading registers its interest on this same actor first, so
+    /// these checks can't go stale mid-pass. The tar itself runs detached at background
+    /// priority; its main-actor map entry is what `ensureController` (and `deleteSession`)
+    /// await before touching the same files.
+    @discardableResult
+    private func beginSessionStorageCompression(
+        _ session: Session, transferring: Set<SessionID>
+    ) -> Bool {
+        let id = session.id
+        guard id != openSessionID,
+              controllers[id] == nil,
+              controllerHydrationTasks[id] == nil,
+              startupHydrationSessions[id] == nil,
+              sessionCompressionTasks[id] == nil,
+              !storagePinnedSessions.contains(id),
+              !transferring.contains(id),
+              session.projectID != Self.ephemeralProjectID
+        else { return false }
+        let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+        guard dir.lastPathComponent == id.rawValue,
+              FileManager.default.fileExists(atPath: dir.path)
+        else { return false }
+        sessionCompressionTasks[id] = Task { [weak self] in
+            // Best-effort: a failed tar leaves the directory authoritative and the next
+            // pass retries. Detached so neither the archive I/O nor gzip runs a single
+            // cycle on the main actor.
+            await Task.detached(priority: .background) {
+                try? SessionStorageArchiver.compress(sessionDir: dir)
+            }.value
+            self?.sessionCompressionTasks[id] = nil
+        }
+        return true
+    }
+
+    /// The most retention deletions one sweep pass performs. Each is a full `deleteSession`
+    /// (worktree + branch discard, container/VM teardown, DB row) — heavyweight enough that
+    /// the first pass after enabling the policy, facing a months-deep backlog, should drain
+    /// across passes rather than run hundreds of git operations in one gulp.
+    private static let maxRetentionDeletionsPerSweep = 8
+
+    /// One session-data-retention pass (rides the auto-archive loop), bounding how long an
+    /// archived chat's data can sit on disk once `sessionDataRetentionInterval` is set — it's
+    /// opt-in, "Never" by default (see that property's doc). A favorited or currently-open
+    /// chat is always spared, as is anything mid-transfer. What happens to an eligible chat
+    /// depends on the Mac's Carbon storage role (`carbonFullStorageEnabled`):
+    ///   • full-storage ("All Copies") — the chat's storage is compressed in place through the
+    ///     same guarded path the idle-compression sweep uses; nothing is ever deleted, since
+    ///     full-storage means the user wants everything kept and recoverable. (On these Macs
+    ///     the idle sweep has usually packed the chat long before retention comes due — this
+    ///     branch is the backstop for chats that dodged it.)
+    ///   • optimized (default) — the chat is deleted outright via `deleteSession`, which also
+    ///     removes its transcript files, compressed archive, and any local Carbon-mirror copy.
+    ///     This is the literal "delete archived chats after N" the setting promises.
+    /// Candidates come from `database.loadAllSessions()` for the same reason the other storage
+    /// sweeps' do: archived projects' chats must stay reachable here.
+    func sweepExpiredSessionData() async {
+        guard let interval = sessionDataRetentionInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        var deleted = 0
+        for session in allSessions {
+            guard !transferring.contains(session.id), session.id != openSessionID,
+                  session.archived, !session.favorite,
+                  let archivedAt = session.archivedAt, archivedAt <= cutoff
+            else { continue }
+            if carbonFullStorageEnabled {
+                beginSessionStorageCompression(session, transferring: transferring)
+            } else if deleted < Self.maxRetentionDeletionsPerSweep {
+                await deleteSession(session.id)
+                deleted += 1
+            }
         }
     }
 
@@ -9019,7 +9312,19 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Observation bridge (controller → @Observable state)
 
-    private func observe(_ controller: SessionController, _ sessionID: SessionID) {
+    /// Async on purpose: the subscription must be **established before this returns**, because
+    /// every caller starts (or resumes) the controller's run right afterwards. Subscribing inside
+    /// the observer task instead — `Task { let stream = await controller.subscribe() }` — left the
+    /// attach racing the run. `SessionController.ingest` bumps `session.lastSeq` and fans out to
+    /// whoever is subscribed *at that instant*, and `subscribe()` never replays, so every event the
+    /// run emitted before that task got a slot was invisible to the UI. A short run could finish
+    /// outright — `finishSubscribers()` and all — before the task ran at all, leaving the projector
+    /// parked on a stream that would never yield an event nor ever finish. That is what hung
+    /// `swift test` for nine hours: `awaitOpenSessionSettled` waited forever on an ingest watermark
+    /// the lost events had already moved past. `AsyncStream`'s default buffering is unbounded, so
+    /// the stream holds everything from the moment `subscribe()` returns until the projector task
+    /// gets around to draining it — the *attach* is what has to be ordered, not the drain.
+    private func observe(_ controller: SessionController, _ sessionID: SessionID) async {
         observers[sessionID]?.cancel()
         // Reduce the raw event stream OFF the main actor (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
         // item 2): the projector actor consumes the controller's stream, delivers semantic
@@ -9033,8 +9338,8 @@ public final class AppStore: ConflictArbiter {
             await self?.ingestUI(sessionID, batch)
         }
         projectors[sessionID] = projector
+        let stream = await controller.subscribe()
         observers[sessionID] = Task {
-            let stream = await controller.subscribe()
             await projector.run(stream)
         }
     }
@@ -9340,6 +9645,17 @@ public final class AppStore: ConflictArbiter {
     private func streamStartupTranscriptPreview(_ session: Session) async {
         let sessionID = session.id
         let transcriptURL = URL(fileURLWithPath: session.transcriptPath)
+        // A compressed-away chat has no sidecars to page until its files return: wait out any
+        // compression still finishing (the sweep never *starts* one for the open chat), then
+        // restore off-main. Hydration's own unpack would also get there, but doing it here too
+        // lets the fast preview path work instead of silently falling back to an empty pane.
+        if let compression = sessionCompressionTasks[sessionID] { await compression.value }
+        let sessionDir = transcriptURL.deletingLastPathComponent()
+        if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
+            await Task.detached(priority: .userInitiated) {
+                SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir)
+            }.value
+        }
         let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
         let validation = try? await Task.detached(priority: .userInitiated) {
             try indexReader.validate(expectedLastSequence: session.lastSeq)
@@ -9861,16 +10177,33 @@ public final class AppStore: ConflictArbiter {
     /// classification). Once the observer has caught up, every follow-on task has been
     /// *issued*; the final loop drains them, re-checking `intelligenceWorkSeq` because
     /// they chain (a reload or a classification each spawns a summary) until none remain.
+    ///
+    /// Both convergence loops are **deadline-bounded**, and that bound is not decoration.
+    /// The ingest wait used to be a bare `while … { await Task.yield() }`, on the reasoning
+    /// that draining an already-emitted stream is finite work. It is — but only if the
+    /// observer is actually attached to the stream carrying those events. When `observe`
+    /// subscribed asynchronously (see its note) a lost attach race made the watermark
+    /// unreachable, and this loop spun a core at 100% for **nine hours** inside `swift test`,
+    /// with no output, until it was killed by hand. A hook whose contract is "wait for work
+    /// that has already been issued" must fail like a bad assertion, not like a hung machine:
+    /// on expiry these return so the caller's real assertions run (and fail informatively)
+    /// instead of wedging the whole test binary. `Task.sleep` rather than `Task.yield` for the
+    /// same reason — a yield-spin starves the very executor it is waiting on and pins a CPU.
     func awaitOpenSessionSettled() async {
+        let deadline = ContinuousClock.now + Self.settleTimeout
         if let sessionID = openSessionID, let controller = controllers[sessionID] {
             await controller.join()  // run done at the source: all events fanned out
             let finalSeq = await controller.snapshot.session.lastSeq
-            // The observer drains a buffered stream; yield until it has ingested the
-            // terminal event (finite work, so this completes — it is not a timed wait).
-            while (lastIngestedSeq[sessionID] ?? 0) < finalSeq { await Task.yield() }
+            // The observer drains a buffered stream; wait until it has ingested the terminal
+            // event. Ordinarily one or two hops — the sleep only matters when it never lands.
+            while (lastIngestedSeq[sessionID] ?? 0) < finalSeq {
+                if ContinuousClock.now >= deadline { return }
+                try? await Task.sleep(for: .milliseconds(1))
+            }
         }
         var seq = intelligenceWorkSeq &- 1
         while seq != intelligenceWorkSeq {
+            if ContinuousClock.now >= deadline { return }
             seq = intelligenceWorkSeq
             // The coalesced display flush first: it's what fills `openTranscript` and issues
             // the tool-group/summary work the tasks below drain (an event that landed inside
@@ -9882,6 +10215,16 @@ public final class AppStore: ConflictArbiter {
             await toolGroupTask?.value
         }
     }
+
+    /// How long `awaitOpenSessionSettled` waits for the pipelines behind the open session to
+    /// quiesce before giving up. Generous next to the milliseconds a settle actually takes —
+    /// this is the "something is broken" bound, not a tuning knob.
+    private static let settleTimeout: Duration = .seconds(30)
+
+    /// Test hook: how far the UI observer has drained this session's canonical event stream.
+    /// Equal to the controller's `lastSeq` once observation has caught up; a permanent shortfall
+    /// means events were fanned out before the observer attached (see `observe`).
+    func observedSeq(_ sessionID: SessionID) -> UInt64 { lastIngestedSeq[sessionID] ?? 0 }
 
     /// The live merged Bash line for a block, keyed by the block's stable id (its first
     /// Bash call's `toolCallID`), or nil while the first merge is pending — the view shows a
@@ -10631,12 +10974,7 @@ public final class AppStore: ConflictArbiter {
     /// reclaim its VMs directly, so the reap has nothing to add.
     func isChatDone(_ sessionID: SessionID) async -> Bool {
         guard let controller = controllers[sessionID] else { return false }
-        let session = await controller.snapshot.session
-        switch session.status {
-        case .finished: return true
-        case .awaitingInput: return session.lastTurnDisposition == .completed
-        default: return false
-        }
+        return await controller.snapshot.session.isCompleted
     }
 
     /// On a session's first user message, derive a concise title and rename. Runs at
@@ -12410,6 +12748,11 @@ public final class AppStore: ConflictArbiter {
             queuedMessages: session.queuedMessages,
             model: session.model,
             effort: session.effort,
+            // The router's decision, not just its result — a remote rail reads its stop from this
+            // rather than guessing it back out of the pair, and previews with the same purpose the
+            // host routes on, so the two devices can't name different models for one stop.
+            routedLevel: session.routedLevel,
+            routedPurpose: session.routedPurpose,
             auto: session.auto,
             autoShip: session.autoShip,
             shipBranch: session.shipBranch,
@@ -13022,7 +13365,7 @@ extension AppStore: SyncHostBridge {
         guard let controller = reconstructController(for: session, in: project, events: events) else { return }
         controllers[session.id] = controller
         namedSessions.insert(session.id)
-        observe(controller, session.id)
+        await observe(controller, session.id)
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
@@ -13151,10 +13494,10 @@ extension AppStore: SyncHostBridge {
         controllers[id] = nil
         summaries.removeAll { $0.id == id }
         if wasOpen { openSessionID = nil }
-        func restore() {
+        func restore() async {
             transferringSessions.remove(id)
             controllers[id] = controller
-            observe(controller, id)
+            await observe(controller, id)
             if let removedSummary { upsertSummary(removedSummary) }
             if wasOpen { openSessionID = id }  // a failed move returns the user to the open chat
             // Mid-transfer the session is hidden from the wire list; a viewer that refreshed
@@ -13164,7 +13507,7 @@ extension AppStore: SyncHostBridge {
 
         let session = await controller.snapshot.session
         guard let project = projectsByID[session.projectID] else {
-            restore(); throw SessionTransferError.rejected(.internalError, message: "Project not found.")
+            await restore(); throw SessionTransferError.rejected(.internalError, message: "Project not found.")
         }
 
         // Classify: session-level first, then repo shape (a git probe). An in-flight turn started
@@ -13172,25 +13515,25 @@ extension AppStore: SyncHostBridge {
         let isParent = await isParentOfLiveChild(id)
         if let reason = TransferClassifier.sessionReject(
             session: session, project: project, isParentOfLiveChild: isParent) {
-            restore(); throw SessionTransferError.rejected(reason, message: reason.message)
+            await restore(); throw SessionTransferError.rejected(reason, message: reason.message)
         }
         let probe = TransferGitProbe()
         if let reason = (try? await probe.repoShape(rootPath: project.rootPath))?.rejectReason {
-            restore(); throw SessionTransferError.rejected(reason, message: reason.message)
+            await restore(); throw SessionTransferError.rejected(reason, message: reason.message)
         }
 
         // Only send transfer verbs to a peer that advertised it can receive them (the locked
         // capability-gating invariant) and is a connected mac.
         guard let peerClient, await peerClient.canTransfer(to: peerDeviceID) else {
-            restore(); throw SessionTransferError.disconnected("The other Mac isn't connected or can't receive transfers.")
+            await restore(); throw SessionTransferError.disconnected("The other Mac isn't connected or can't receive transfers.")
         }
         guard let channel = await peerClient.openTransferChannel(to: peerDeviceID) else {
-            restore(); throw SessionTransferError.disconnected("The other Mac isn't connected.")
+            await restore(); throw SessionTransferError.disconnected("The other Mac isn't connected.")
         }
         func close() async { await peerClient.closeTransferChannel(to: peerDeviceID) }
 
         guard let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA else {
-            await close(); restore()
+            await close(); await restore()
             throw SessionTransferError.rejected(.noWorktree, message: TransferRejectReason.noWorktree.message)
         }
         let worktree = Worktree(sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
@@ -13217,7 +13560,7 @@ extension AppStore: SyncHostBridge {
                 transcriptHeaderVersion: SessionHeader.currentVersion,
                 stagingRoot: stagingRoot, worktrees: worktrees)
         } catch {
-            await close(); restore()  // pre-tombstone failure — the session lives here again
+            await close(); await restore()  // pre-tombstone failure — the session lives here again
             throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
         }
 
@@ -13243,7 +13586,7 @@ extension AppStore: SyncHostBridge {
             meshDiag(.transfer, level: .error,
                 "transfer out: \"\(session.title)\" failed pre-tombstone — session stays",
                 detail: "\(error)")
-            await close(); restore()  // pre-tombstone failure — the session lives here again
+            await close(); await restore()  // pre-tombstone failure — the session lives here again
             throw error
         }
         meshDiag(.transfer,
@@ -13592,6 +13935,18 @@ extension AppStore: SyncHostBridge {
         // epoch is authoritative here too (same re-stamp as above).
         if let session = try? await database.loadSession(id: id) {
             let url = URL(fileURLWithPath: session.transcriptPath)
+            // Serving a compressed-away chat to the mesh restores it first: pin the id so the
+            // compression sweep can't start a fresh pass under this read, wait out any pass
+            // already running, then unpack off-main. An uncompressed session pays one stat.
+            storagePinnedSessions.insert(id)
+            defer { storagePinnedSessions.remove(id) }
+            if let compression = sessionCompressionTasks[id] { await compression.value }
+            let sessionDir = url.deletingLastPathComponent()
+            if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
+                await Task.detached(priority: .utility) {
+                    SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir)
+                }.value
+            }
             if FileManager.default.fileExists(atPath: url.path),
                let (readHeader, all) = try? TranscriptReader(url: url).read() {
                 var header = readHeader
@@ -13709,7 +14064,7 @@ extension AppStore: SyncHostBridge {
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
-        let selection = remoteStartSelection(request)
+        let selection = await remoteStartSelection(request)
         _ = await startChat(
             in: project, message: request.message,
             model: selection.model, effort: selection.effort, routing: selection.routing,
@@ -13728,11 +14083,11 @@ extension AppStore: SyncHostBridge {
     /// overwrite either.
     private func remoteStartSelection(
         _ request: StartChatRequest
-    ) -> (model: String?, effort: String?, routing: RoutingNote?) {
+    ) async -> (model: String?, effort: String?, routing: RoutingNote?) {
         guard request.model == nil,
               !OrchestrationMode.isOrchestra(request.effort),
               let level = request.intelligence,
-              let routed = routedRemoteSelection(prompt: request.message, level: level)
+              let routed = await routedRemoteSelection(prompt: request.message, level: level)
         else { return (request.model, request.effort, nil) }
         return (routed.model, routed.effort, routed.routing)
     }
@@ -13761,7 +14116,7 @@ extension AppStore: SyncHostBridge {
         // Mesh dispatch routes on the host that ACCEPTS the work, not the one that sent it: the
         // rail's stop travels with the request and the accepting host resolves it against its own
         // providers and quota, which are the ones the chat will actually run on.
-        let selection = remoteStartSelection(request)
+        let selection = await remoteStartSelection(request)
         guard let sessionID = await startChat(
             in: project, message: request.message,
             model: selection.model, effort: selection.effort, routing: selection.routing,
@@ -14338,29 +14693,46 @@ extension AppStore: SyncHostBridge {
     // MARK: Live composer streaming (the "composer.typing" state channel)
 
     /// A session composer's draft changed on THIS Mac — stream it to the mesh (throttled) and
-    /// (re)arm the idle stop. An emptied field ends the typing immediately (the tombstone
-    /// unlocks every watcher) rather than streaming an empty draft.
+    /// (re)arm the idle settle. An emptied field clears the shared draft immediately (the
+    /// tombstone empties every other composer) rather than streaming an empty draft.
     public func composerDraftChanged(_ sessionID: SessionID, text: String) {
-        guard !text.isEmpty else { composerDraftEnded(sessionID); return }
+        guard !text.isEmpty else { composerDraftCleared(sessionID); return }
         streamComposerText(sessionID, text: text, deviceID: castOriginID, deviceName: syncHostName)
     }
 
-    /// Typing in THIS Mac's composer finished — sent, cleared, or the chat closed.
+    /// Editing in THIS Mac's composer stopped, but the text stands — it went idle, or the chat
+    /// was closed/switched away from. The draft settles: every other composer keeps the text and
+    /// unlocks, so any device can pick it up from there.
     public func composerDraftEnded(_ sessionID: SessionID) {
-        endComposerTyping(sessionID, deviceID: castOriginID)
+        settleComposerTyping(sessionID, deviceID: castOriginID)
+    }
+
+    /// The shared draft was consumed on THIS Mac — sent, stashed, or emptied by hand. Clears the
+    /// session's entry mesh-wide, so every other composer empties too (the text is one shared
+    /// draft; sending it consumes it everywhere). Not device-guarded: any device that holds the
+    /// draft may consume it, not just the one that last typed.
+    public func composerDraftCleared(_ sessionID: SessionID) {
+        clearComposerTyping(sessionID, deviceID: castOriginID, deviceName: syncHostName)
     }
 
     /// A client's live composer report (`ClientMsg.composerTyping`) — republish it on the
     /// client's behalf, stamped with the authenticated connection's identity (a client can't
-    /// cast, and can't forge who is typing). The idle stop is armed here too, so a phone that
-    /// vanishes mid-word still gets its entry tombstoned for the whole mesh.
+    /// cast, and can't forge who is typing). The idle settle is armed here too, so a phone that
+    /// vanishes mid-word still settles its draft for the whole mesh.
     public func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
-        guard typing.active, !typing.text.isEmpty else {
-            endComposerTyping(typing.sessionID, deviceID: deviceID)
-            return
-        }
         let label = pairedDevices.first { $0.deviceID == deviceID }?.label
         let name = label.flatMap { $0.isEmpty ? nil : $0 } ?? "another device"
+        guard typing.active, !typing.text.isEmpty else {
+            // Stopped editing: a text in hand settles the draft, none clears it (see
+            // `WireComposerTyping`). A settle carries the phone's final text, which may be
+            // newer than anything that made it through the throttle.
+            if typing.text.isEmpty {
+                clearComposerTyping(typing.sessionID, deviceID: deviceID, deviceName: name)
+            } else {
+                settleComposerTyping(typing.sessionID, deviceID: deviceID, text: typing.text)
+            }
+            return
+        }
         streamComposerText(typing.sessionID, text: typing.text, deviceID: deviceID, deviceName: name)
     }
 
@@ -14380,6 +14752,7 @@ extension AppStore: SyncHostBridge {
         }
         composerPublishedDevice[sessionID] = (deviceID, deviceName)
         composerPendingText[sessionID] = text
+        composerLatestText[sessionID] = text
         scheduleComposerIdleStop(sessionID, deviceID: deviceID)
         guard composerPublishTasks[sessionID] == nil else { return }  // trailing edge armed
         let elapsed = now().timeIntervalSince(composerLastPublishAt[sessionID] ?? .distantPast)
@@ -14406,22 +14779,66 @@ extension AppStore: SyncHostBridge {
             key: sessionID.rawValue, payload: payload)
     }
 
-    /// End a device's typing for a session (send / cleared / idle / relay said stop): drop the
-    /// publisher bookkeeping and — if anything was actually published — tombstone the state
-    /// entry so every watcher unlocks. Device-guarded: an end from a device that no longer
-    /// holds the session's entry (a stale race loser) clears nothing.
-    private func endComposerTyping(_ sessionID: SessionID, deviceID: String) {
+    /// End a device's *editing claim* on a session's draft (idle / closed the chat / relay said
+    /// stop) while keeping the text: republish the entry settled, so every watcher unlocks and
+    /// moves that text into its composer. Device-guarded — a settle from a device that no longer
+    /// holds the session's entry (a stale race loser) settles nothing. `text` overrides the
+    /// newest draft this host saw, for a client whose final text outran the throttle.
+    ///
+    /// Nothing left to keep (never published, or the draft is empty) degenerates to a clear, so
+    /// an entry is never left holding an empty draft.
+    private func settleComposerTyping(
+        _ sessionID: SessionID, deviceID: String, text: String? = nil
+    ) {
         guard let held = composerPublishedDevice[sessionID], held.deviceID == deviceID else { return }
         composerPublishTasks[sessionID]?.cancel()
         composerPublishTasks[sessionID] = nil
         composerPendingText[sessionID] = nil
         composerIdleTasks[sessionID]?.cancel()
         composerIdleTasks[sessionID] = nil
-        composerPublishedDevice[sessionID] = nil
-        guard composerLastPublishAt.removeValue(forKey: sessionID) != nil else { return }
-        let tombstone = ComposerTypingState(
+        if let text { composerLatestText[sessionID] = text }
+        let draft = composerLatestText[sessionID] ?? ""
+        guard composerLastPublishAt[sessionID] != nil, !draft.isEmpty else {
+            clearComposerTyping(
+                sessionID, deviceID: held.deviceID, deviceName: held.deviceName)
+            return
+        }
+        composerLastPublishAt[sessionID] = now()
+        let settled = ComposerTypingState(
             sessionID: sessionID, deviceID: held.deviceID, deviceName: held.deviceName,
-            text: "", at: now())
+            text: draft, at: now(), editing: false)
+        guard let payload = settled.encodedCastPayload() else { return }
+        Task { [weak self] in
+            await self?.publishCast(
+                channel: MeshCastChannel.composerTyping, typeID: ComposerTypingState.typeID,
+                key: sessionID.rawValue, payload: payload)
+        }
+    }
+
+    /// The session's shared draft was consumed (sent) or emptied: drop the publisher bookkeeping
+    /// and — if anything was ever published — tombstone the state entry, emptying every device's
+    /// composer. Deliberately *not* device-guarded: whichever device holds the draft may consume
+    /// it, including one that only ever adopted a settled draft and never typed.
+    private func clearComposerTyping(
+        _ sessionID: SessionID, deviceID: String, deviceName: String
+    ) {
+        composerPublishTasks[sessionID]?.cancel()
+        composerPublishTasks[sessionID] = nil
+        composerPendingText[sessionID] = nil
+        composerLatestText[sessionID] = nil
+        composerIdleTasks[sessionID]?.cancel()
+        composerIdleTasks[sessionID] = nil
+        composerPublishedDevice[sessionID] = nil
+        // Consuming a draft this device adopted (rather than typed) still has to empty it
+        // mesh-wide, so a held remote entry warrants the tombstone just as much as something
+        // this host published. Drop the local fold too — own-origin casts never re-enter it.
+        let held = composerTypingBySession.removeValue(forKey: sessionID) != nil
+        composerRemoteExpiryTasks.removeValue(forKey: sessionID)?.cancel()
+        let published = composerLastPublishAt.removeValue(forKey: sessionID) != nil
+        guard published || held else { return }
+        let tombstone = ComposerTypingState(
+            sessionID: sessionID, deviceID: deviceID, deviceName: deviceName,
+            text: "", at: now(), editing: false)
         guard let payload = tombstone.encodedCastPayload() else { return }
         Task { [weak self] in
             await self?.publishCast(
@@ -14430,39 +14847,48 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    /// Re-arm the typer-side idle stop: `idleTimeout` with no fresh draft ends the typing.
+    /// Re-arm the editor-side idle settle: `idleTimeout` with no fresh draft ends the editing
+    /// claim and hands the text to every composer.
     private func scheduleComposerIdleStop(_ sessionID: SessionID, deviceID: String) {
         composerIdleTasks[sessionID]?.cancel()
         composerIdleTasks[sessionID] = Task { [weak self] in
             try? await Task.sleep(for: .seconds(ComposerTypingState.idleTimeout))
             guard !Task.isCancelled else { return }
-            self?.endComposerTyping(sessionID, deviceID: deviceID)
+            self?.settleComposerTyping(sessionID, deviceID: deviceID)
         }
     }
 
-    /// Fold composer-typing casts into the watcher projection: fresh entries from other devices
-    /// lock (and render into) the session's composer; tombstones — and local expiry, for a
-    /// typer that vanished without one — unlock it.
+    /// Fold composer-typing casts into the watcher projection: a fresh `editing` entry from
+    /// another device locks (and renders above) the session's composer; a settled one hands its
+    /// text to the composer and unlocks; a tombstone empties it.
     private func updateComposerTyping(_ casts: [WireCast]) {
         for cast in casts where cast.channel == MeshCastChannel.composerTyping {
             guard let state = ComposerTypingState.decode(cast) else { continue }
-            if cast.deleted {
-                guard composerTypingBySession[state.sessionID]?.deviceID == state.deviceID
-                else { continue }
+            // This device's own entries (echoed back through the local publish fold) never
+            // touch its own composer — it already holds what it typed.
+            guard state.deviceID != castOriginID else { continue }
+            guard !cast.deleted else {
+                // The draft was consumed or emptied somewhere in the mesh. Authoritative from
+                // whichever device did it — any holder may consume a shared draft.
                 composerTypingBySession[state.sessionID] = nil
-                composerRemoteExpiryTasks[state.sessionID]?.cancel()
-                composerRemoteExpiryTasks[state.sessionID] = nil
+                composerRemoteExpiryTasks.removeValue(forKey: state.sessionID)?.cancel()
                 continue
             }
-            // Own typing (echoed back through the local publish fold) never locks this
-            // composer; an entry already past its window (a catch-up replay) never locks at all.
-            guard state.deviceID != castOriginID, state.isFresh(at: now()) else { continue }
-            composerTypingBySession[state.sessionID] = state
-            scheduleComposerRemoteExpiry(state.sessionID, publishedAt: state.at)
+            if state.locksComposers(at: now()) {
+                composerTypingBySession[state.sessionID] = state
+                scheduleComposerRemoteExpiry(state.sessionID, publishedAt: state.at)
+            } else {
+                // Settled — or an `editing` entry so old it's plainly abandoned (a catch-up
+                // replay), which is the same thing: keep the text, lock nobody.
+                composerTypingBySession[state.sessionID] = state.settled()
+                composerRemoteExpiryTasks.removeValue(forKey: state.sessionID)?.cancel()
+            }
         }
     }
 
-    /// Arm (or re-arm) the watcher-side expiry for a session's typing entry.
+    /// Arm (or re-arm) the watcher-side settle for a session's editing entry — the crash guard
+    /// for an editor that went silent without publishing its own settle. Its text is kept (it
+    /// moves into the composer, as a published settle would); only the lock is released.
     private func scheduleComposerRemoteExpiry(_ sessionID: SessionID, publishedAt: Date) {
         composerRemoteExpiryTasks[sessionID]?.cancel()
         let deadline = publishedAt.addingTimeInterval(ComposerTypingState.staleTimeout)
@@ -14471,8 +14897,8 @@ extension AppStore: SyncHostBridge {
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
             guard let entry = self.composerTypingBySession[sessionID],
-                  !entry.isFresh(at: self.now()) else { return }
-            self.composerTypingBySession[sessionID] = nil
+                  entry.editing, !entry.isFresh(at: self.now()) else { return }
+            self.composerTypingBySession[sessionID] = entry.settled()
             self.composerRemoteExpiryTasks[sessionID] = nil
         }
     }
@@ -14885,8 +15311,10 @@ extension AppStore: SyncHostBridge {
     /// Evaluate one Covalence-managed session for a between-turn move, and run the move when a
     /// strictly better host is open. Gates, in order: not already moving; quiescent
     /// (`awaitingInput` — never mid-turn); nobody on the mesh is typing a follow-up into it
-    /// (the `composer.typing` cast — moving a chat out from under a half-typed message would
-    /// strand the draft); not an autoship chat (its post-turn merge pipeline must not race a
+    /// (an *editing* `composer.typing` entry — moving a chat out from under someone mid-keystroke
+    /// is the one case that reads as a user-intent veto; a draft they left settled rides the same
+    /// mesh-wide cast and is waiting on every device either way, so it doesn't veto the move
+    /// forever); not an autoship chat (its post-turn merge pipeline must not race a
     /// transfer); past the per-session cooldown. Then the shared scorer decides: candidates are
     /// every presence-known peer except this host and the session's Covalence origin device, and
     /// the pick must beat our load by `MeshDispatchScorer.rebalanceMargin`.
@@ -14901,7 +15329,7 @@ extension AppStore: SyncHostBridge {
               !transferringSessions.contains(id),
               !session.archived,
               session.status == .awaitingInput,
-              composerTypingBySession[id] == nil,
+              composerTypingBySession[id]?.editing != true,
               !session.autoShip
         else { return }
         if let last = covalenceRebalanceLastAttempt[id],

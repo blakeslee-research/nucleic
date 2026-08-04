@@ -486,8 +486,9 @@ On top of that, two ways to customize what every session clone ships with, both 
 Settings → "macOS virtual machines":
 
 - **Included apps** (`bundledAppPaths`) — local `.app` bundles the *operator supplies*. The engine
-  stages each into the provisioning share's `user-apps/` and the provisioner copies them into the
-  guest's `/Applications` (`provision-macos-guest.sh` §7½).
+  `tar`s each into the provisioning share's `user-apps/` as `<Name>.app.tar` (`stageAppArchive`) and
+  the provisioner unpacks them into the guest's `/Applications` (`provision-macos-guest.sh` §7½). An
+  archive rather than a copied tree because the share is virtiofs — see the note below.
 - **Common packages** (`selectedPackages`) — curated, well-known *optional* tools the guest fetches and
   installs itself (`MacVMPackage.catalog`). Currently only **Xcode**, and it's grayed out because
   Xcode is no longer optional: Apple gates its download behind an Apple ID, so the base build copies
@@ -554,25 +555,34 @@ hits), because `-license accept` can exit 0 having recorded nothing. It also run
 `DevToolsSecurity -enable` and adds the agent to the `_developer` group, so the first debug/test run in
 a clone doesn't pop the "Developer Tools Access needs to take control" authentication panel.
 Xcode is a base-publication invariant, not a best-effort extra. Host-side staging errors propagate;
-the guest copies the bundle with `install_app_bundle` (preserving symlinks, modes, and signatures — see
-the note on `ditto` and the share below), and §7⅞ aborts
+the guest unpacks the staged `Xcode*.app.tar` with `install_app_archive` (see the virtiofs note
+below), and §7⅞ aborts
 the build if Xcode is missing/incomplete, license or first-launch setup fails, Metal cannot compile a
 probe, or the selected macOS SDK cannot typecheck a minimal `import SwiftUI` view. The same pass
 resolves the core Homebrew tools promised by the base. This keeps failures in the one-time base build
 instead of cloning them into every agent session.
 Budget roughly **6 GB** of base disk for this (Xcode ≈ 3.6 GB, the Metal toolchain asset ≈ 2.5 GB).
 
-> **`ditto` cannot copy a symlink that lives on the virtiofs share.** `copyfile(3)` carries a link's own
-> metadata by opening the *link* (`open(2)` with `O_SYMLINK`); a virtiofs vnode doesn't support being
-> opened that way, so the kernel answers `ELOOP` — *"Too many levels of symbolic links"*. It is not a
-> link cycle: a staged `Xcode-beta.app` failed on **all 11152** of its symlinks (one error each, every
-> regular file copied fine), including same-directory links like `Contents/Developer/usr/bin/g++ →
-> clang++` that cannot loop. `ditto` exits 1, and Phase 7½ aborted every base build at *"failed to
-> install required Xcode-beta.app"*. `cp -R` is immune — it re-creates a link with `readlink(2)` +
-> `symlink(2)` and never opens it. So `install_app_bundle` (scripts/provision-macos-guest.sh) probes the
-> source filesystem with a throwaway symlink, keeps `ditto` wherever it still works (local disk), and
-> copies with `cp -Rp` (then `tar`) off the share. A required bundle that lands with **no** symlinks is
-> fatal, because it would look installed and fail much later.
+> **A bundle cannot be copied file-by-file off the virtiofs share — it is staged as an archive.**
+> `copyfile(3)` carries a link's own metadata by opening the *link* (`open(2)` with `O_SYMLINK`); a
+> virtiofs vnode doesn't support being opened that way, so the kernel answers `ELOOP` — *"Too many
+> levels of symbolic links"*. It is not a link cycle: a staged `Xcode-beta.app` failed on **all 11160**
+> of its symlinks (one error each, every regular file copied fine), including same-directory links like
+> `Contents/Developer/usr/bin/g++ → clang++` that cannot loop.
+>
+> Every copier hits it, and the dangerous one hits it *quietly*. `ditto` exits 1 outright. `cp -Rp`
+> re-creates the link with `readlink(2)` + `symlink(2)` but still reads its xattrs, so it errors per
+> symlink. `tar` reading the share warns per symlink (*"Could not pack extended attributes"*), **exits 0
+> regardless**, and lands a bit-damaged Xcode: `xcodebuild` is then SIGKILLed by the kernel's
+> code-signing check on exec (`Killed: 9`) and Finder calls the bundle *"damaged and can't be opened"*.
+> Phase 7⅞ read that SIGKILL as an unaccepted Xcode **license** and failed every base build there.
+>
+> So the engine `tar`s each bundle **host-side, off APFS** (`stageAppArchive`), where symlinks, xattrs
+> and Xcode's ~32000 hardlinks are all faithful, and the guest makes one sequential read of one file to
+> unpack it locally (`install_app_archive`). `install_app_bundle` — the ditto/`cp -Rp`/`tar` cascade,
+> now with `--no-mac-metadata` on the create side — survives only for a hand-staged bundle directory.
+> A required bundle that lands with **no** symlinks, or whose `xcodebuild` dies on a *signal* rather
+> than an exit code, is fatal at §7½: both look installed and fail much later.
 
 ---
 

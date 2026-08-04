@@ -92,7 +92,7 @@ struct NucleicApp: App {
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 })
             let macVMManager = MacVMManager()
-            // Shared conflict coordinator: every backend consults it from the `check_conflict`
+            // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
             let store = AppStore(
@@ -156,6 +156,9 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
+            // The bundled purpose classifier, so a chat started from a paired phone is labeled by
+            // the same model this Mac's composer routes on (see `RemoteIntelligence`).
+            store.purposeModelClassifier = PurposeMLClassifier.shared
             // Offer this Mac as a mesh intelligence executor (COVALENCE_RUNNER §5): a runner
             // peer's AFM queue may place delegated work here. Desktop class — eligible for
             // every priority tier — with the chip name driving the queue's power bias. Only
@@ -196,6 +199,14 @@ struct NucleicApp: App {
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
+            // Idle-chat storage compression runs only on a Mac holding All Carbon Copies —
+            // the role that concentrates the mesh's storage burden (Settings ▸ Carbon).
+            store.sessionStorageCompressionInterval =
+                SessionStorageCompressionPolicy.resolvedInterval(mode: CarbonSettings.storedStorageMode)
+            // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
+            // Mac, compresses on an All-Copies one — the role rides along for that branch.
+            store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval
+            store.carbonFullStorageEnabled = CarbonSettings.storedStorageMode == .all
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.

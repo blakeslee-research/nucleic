@@ -391,6 +391,8 @@ struct AgentAuthErrorBanner: View {
         // sign-in hasn't already resolved. A successful sign-in anchors `authResolvedSeq` at the
         // tail's newest seq, so the banner clears the instant login finishes — no waiting for a
         // fresh run to rewrite the tail — while a genuinely newer failure (a higher seq) re-arms it.
+        // "Completed" covers a sign-in finished on any device, not just this phone: the host's
+        // post-change `agentAuthStatus` push anchors the same seq (see `resolveAuthBanners`).
         if AgentLoginProvider.forBackend(backend) != nil,
            let failSeq = AgentAuthErrors.authFailureSeq(store.openEvents),
            failSeq > store.authResolvedSeq(forSession: sessionID)
@@ -407,10 +409,12 @@ struct AgentAuthErrorBanner: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            // The same floating glass the disconnected banner and the chat bar it stacks with
+            // use, washed warning-orange — it hovers over the transcript right above the
+            // composer, where a flat translucent fill read as an unfinished sheet.
+            .glassSurface(cornerRadius: 20, tint: .orange)
         }
     }
 }

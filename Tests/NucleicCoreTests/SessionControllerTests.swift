@@ -124,6 +124,28 @@ struct SessionControllerTests {
         #expect(snap.pendingApprovals.isEmpty)
     }
 
+    /// Subscribing after a one-shot run has already ended must hand back a stream that
+    /// *finishes*, not one that parks forever. `finishSubscribers()` closes the fan-out at the
+    /// end of a one-shot run and nothing reopens it until the next run, so a stream created
+    /// after that point can never yield an event and — before this — could never terminate
+    /// either: `for await` on it simply never came back. That is how a lost subscribe race in
+    /// `AppStore.observe` left a UI projector wedged, and `swift test` with it, for nine hours.
+    /// The time limit is the backstop: a regression here hangs rather than fails.
+    @Test(.timeLimit(.minutes(1))) func subscribingAfterTheRunEndedGetsAFinishedStream() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "hi"))
+        await controller.join()
+        #expect(await controller.snapshot.session.status == .finished)
+
+        // The late subscriber sees no events (it missed them all) but the loop still ends.
+        var late: [AgentEvent] = []
+        for await event in await controller.subscribe() { late.append(event) }
+        #expect(late.isEmpty)
+    }
+
     /// Streaming deltas advance `lastSeq` without restamping `updatedAt` (plan item 3):
     /// the sidebar, Recents, and dashboard key off `updatedAt`, so a token burst must not
     /// rewrite the session record every event — only real activity (here, the turn
@@ -1122,6 +1144,32 @@ struct SessionControllerTests {
         await controller.shutdown()
     }
 
+    @Test func interruptQueueActionStopsCurrentTurnAndSendsQueuedMessages() async throws {
+        let backend = QueueInterruptBackend()
+        let (controller, _, cleanup) = try makeController(backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "q1"))
+        await waitForStatus(controller, .running)
+        try await controller.sendInput(AgentInput(text: "q2"))
+        #expect(await controller.snapshot.session.queuedMessages.map(\.text) == ["q2"])
+
+        await controller.interruptAndSendQueuedMessages()
+        await waitFor { await self.userTexts(controller) == ["q1", "q2"] }
+        await waitForStatus(controller, .awaitingInput)
+
+        let finishes = await controller.transcriptSoFar().compactMap { event -> RunFinished? in
+            if case .runFinished(let finished) = event.kind { return finished }
+            return nil
+        }
+        #expect(finishes.map(\.outcome) == [.interrupted, .completed])
+        #expect(finishes.first?.interruptionReason == .sendQueuedMessages)
+        #expect(finishes.last?.interruptionReason == nil)
+        #expect(await controller.snapshot.session.queuedMessages.isEmpty)
+
+        await controller.shutdown()
+    }
+
     private func waitFor(timeoutMs: Int = 3000, _ predicate: @Sendable () async -> Bool) async {
         var elapsed = 0
         while await predicate() == false && elapsed < timeoutMs {
@@ -1454,6 +1502,66 @@ private final class GatedTurnBackend: AgentBackend, @unchecked Sendable {
         let g = gates.get()
         gates.set([:])
         for cont in g.values { cont.finish() }
+    }
+}
+
+/// Holds its opening turn until interrupted, then completes the queued resume immediately. This
+/// isolates the queue-Interrupt contract from the normal end-of-turn close race above.
+private final class QueueInterruptBackend: AgentBackend, @unchecked Sendable {
+    static let id = BackendID.claudeCode
+
+    let capabilities = BackendCapabilities(
+        interactiveApprovals: true, allowAlwaysScopes: [.session], canModifyToolInput: false,
+        partialMessageStreaming: false, emitsThinking: false, emitsFileChangeEvents: false,
+        nativeResume: true, sandboxModes: [], followUpWhileRunning: false)
+
+    private let active = LockedBox<(
+        sessionID: SessionID,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    )?>(nil)
+
+    private func event(_ kind: AgentEvent.Kind, sessionID: SessionID) -> AgentEvent {
+        AgentEvent(
+            sessionID: sessionID, seq: 1, at: fixedNow, backend: Self.id,
+            nativeType: nil, kind: kind)
+    }
+
+    func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { continuation in
+            active.set((run.sessionID, continuation))
+            continuation.yield(event(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])),
+                sessionID: run.sessionID))
+        }
+    }
+
+    func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { continuation in
+            continuation.yield(event(.assistantText(TextChunk(
+                messageID: "queued-answer", text: "answer 2", isPartial: false)),
+                sessionID: resume.sessionID))
+            continuation.yield(event(.turnCompleted(TurnCompleted(
+                stopReason: "end_turn", usage: nil)), sessionID: resume.sessionID))
+            continuation.yield(event(.runFinished(RunFinished(outcome: .completed)),
+                sessionID: resume.sessionID))
+            continuation.finish()
+        }
+    }
+
+    func send(_ input: AgentInput) async throws {}
+    func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {}
+    func interrupt() async {
+        guard let running = active.get() else { return }
+        active.set(nil)
+        running.continuation.yield(event(.turnCompleted(TurnCompleted(
+            stopReason: "interrupted", usage: nil)), sessionID: running.sessionID))
+        running.continuation.yield(event(.runFinished(RunFinished(outcome: .interrupted)),
+            sessionID: running.sessionID))
+        running.continuation.finish()
+    }
+    func shutdown() async {
+        active.get()?.continuation.finish()
+        active.set(nil)
     }
 }
 

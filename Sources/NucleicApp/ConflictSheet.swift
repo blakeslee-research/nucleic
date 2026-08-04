@@ -1,7 +1,7 @@
 import SwiftUI
 import NucleicCore
 
-/// Shown when an agent's `check_conflict` call detects its task overlaps another active
+/// Shown when the edit gate detects an agent's task overlaps another active
 /// agent's work. The asking agent is blocked until the user picks one of three actions;
 /// the choice flows back to it as the tool result (internal project management).
 struct ConflictSheet: View {

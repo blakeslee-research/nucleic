@@ -210,6 +210,20 @@ Implement a `SessionUIProjector` actor (one per session, or an equivalently isol
 Keep canonical transcript writing, event order, sync delivery, conflict arbitration, and persistence
 semantics unchanged. UI coalescing must never discard canonical events.
 
+**Subscribe on the caller's turn, not the projector's.** Moving the *reduction* off the main actor
+must not move the *attach* off it too. `SessionController.subscribe()` never replays, and
+`ingest` fans out to whoever is subscribed at that instant, so an attach performed inside the
+projector task — `Task { let stream = await controller.subscribe() }` — races the run its caller is
+about to start. Every event emitted before that task gets an executor slot is simply never seen: the
+session's `lastSeq` advances past a watermark the observer can no longer reach. A short run (any
+scripted backend, any cached/instant turn) can finish outright in that window, and
+`finishSubscribers()` with it, leaving the projector parked on a stream that never yields and never
+ends. This cost nine hours of a wedged `swift test` before it was found. `AppStore.observe` is
+therefore `async` and awaits `subscribe()` before returning; `AsyncStream`'s unbounded buffering
+holds the backlog until the projector task drains it, so ordering the attach costs nothing and
+ordering the drain is unnecessary. `subscribe()` after the fan-out has closed returns an
+already-finished stream rather than a live-looking one that can only park.
+
 Required tests:
 
 - event order and terminal flush;
@@ -217,7 +231,9 @@ Required tests:
 - cancellation and session deletion with a pending batch;
 - several sessions projecting concurrently without cross-session state leakage;
 - open-session switching while old-session work is in flight;
-- equivalence of final summaries before and after coalescing.
+- equivalence of final summaries before and after coalescing;
+- an instant run is fully observed (the attach-ordering guarantee above), and subscribing after a
+  run has ended yields a stream that finishes rather than one that parks.
 
 ### 3. Stop invalidating the whole sidebar for every event
 

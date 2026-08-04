@@ -76,6 +76,13 @@ public actor SessionController {
     /// queued message individually. `input` is the agent-facing text (attachment paths already
     /// folded in); `display` is the original text + attachments for the composer's indicator.
     private var pendingQueue: [(input: AgentInput, display: QueuedMessage, silent: Bool)] = []
+    /// True once this run's terminal event has arrived, even if its stream is still closing. A
+    /// queue appearing in that close window needs no interruption — it is already about to drain.
+    private var currentRunFinished = false
+    /// Set while the queue's Interrupt action is stopping the current turn. The backend still
+    /// reports the ordinary `.interrupted` lifecycle outcome; the controller annotates that one
+    /// terminal event so transcript surfaces can distinguish this intent from the standalone Stop.
+    private var interruptingToSendQueuedMessages = false
 
     public init(
         session: Session,
@@ -145,9 +152,18 @@ public actor SessionController {
 
     /// A live fan-out of canonical events. Multiple subscribers are independent;
     /// each gets every event appended after it subscribes.
+    ///
+    /// Subscribing after the fan-out has already ended hands back an **already-finished**
+    /// stream rather than a live one. Once `finishSubscribers()` has run, no further event
+    /// will ever be yielded here — a stream left open in that state is not "quiet", it is a
+    /// permanent park: `for await` on it never yields and never returns, so whatever consumes
+    /// it (the UI projector, a mirror) hangs for the life of the process. Finishing up front
+    /// gives a late subscriber the same ending an early one got.
     public func subscribe() -> AsyncStream<AgentEvent> {
         let id = UUID()
+        let ended = fanoutFinished
         return AsyncStream { continuation in
+            guard !ended else { return continuation.finish() }
             subscribers[id] = continuation
             continuation.onTermination = { [weak self] _ in
                 Task { await self?.removeSubscriber(id) }
@@ -923,11 +939,14 @@ public actor SessionController {
         // sandbox image ≥ v4; a custom image must carry `node` + the bridge script, enforced by
         // the engine's fresh-clone preflight so a bridge-less image fails loudly at start.
         let controlSocketHostPath = ApprovalServerRegistry.controlSocketPath(for: name)
-        // Claude token proxy (opt-in): relay a second socket so the backend can run its per-request
-        // token-injecting proxy for this container. Only for Claude sessions and only when enabled —
-        // otherwise nil, and the container behaves exactly as before (static token, no proxy relay).
+        // Claude token proxy: relay a second socket so the backend can inject a broker-fresh bearer
+        // on every request. A shared control container must carry the relay even when a non-Claude
+        // session happens to create it first; sockets cannot be added to an already-running VM, and
+        // a later Claude session may reuse that same box. Per-session sandboxes need it only for
+        // Claude. API-key Claude sessions retain the relay but never start/use the proxy.
         let proxySocketHostPath: String? =
-            (session.backend == .claudeCode && ContainerServiceSettings.claudeTokenProxyEnabled)
+            (ContainerServiceSettings.claudeTokenProxyEnabled
+                && (session.backend == .claudeCode || shared))
             ? ApprovalServerRegistry.proxySocketPath(for: name) : nil
 
         return ContainerSpec(
@@ -1214,6 +1233,11 @@ public actor SessionController {
     private func consume(
         _ stream: AsyncThrowingStream<AgentEvent, Error>, injectingUserChunk userChunk: TextChunk?
     ) {
+        // A new run reopens the fan-out: events are about to flow again, so a subscriber
+        // attaching from here on gets a live stream rather than the closed one a preceding
+        // one-shot run left behind.
+        fanoutFinished = false
+        currentRunFinished = false
         runTask = Task {
             if let userChunk {
                 await ingest(synthetic(.userText(userChunk)))
@@ -1620,6 +1644,15 @@ public actor SessionController {
         await backend.interrupt()
     }
 
+    /// Stop the current turn so its queued user follow-ups can run immediately. `finishRun` owns
+    /// the actual queue drain; this method only records the distinct user intent and interrupts the
+    /// backend, keeping message ordering identical to an ordinary naturally-finished turn.
+    public func interruptAndSendQueuedMessages() async {
+        guard runTask != nil, !currentRunFinished, !pendingQueue.isEmpty else { return }
+        interruptingToSendQueuedMessages = true
+        await backend.interrupt()
+    }
+
     /// Abandon a single stuck tool call (the user tapped **Skip** on it) — the agent gets a "skipped"
     /// result and continues the turn. A no-op for calls that aren't abandonable exec calls.
     public func skipToolCall(_ call: ToolCall) async {
@@ -1878,8 +1911,8 @@ public actor SessionController {
     }
 
     /// Repo-relative files this session has changed that aren't yet merged into its parent
-    /// (`parentRef`, LOCKING §3.3; falls back to the project default) — its `check_conflict`
-    /// footprint. Empties once the work lands. Returns `[]` for a worktree-less session.
+    /// (`parentRef`, LOCKING §3.3; falls back to the project default) — its lock footprint.
+    /// Empties once the work lands. Returns `[]` for a worktree-less session.
     public func unmergedFiles() async throws -> [String] {
         guard let worktreeManager, let worktree, let project else { return [] }
         return try await worktreeManager.unmergedFiles(of: worktree, into: parentTarget(project))
@@ -2050,7 +2083,8 @@ public actor SessionController {
         }
     }
 
-    private func ingest(_ event: AgentEvent) async {
+    private func ingest(_ incoming: AgentEvent) async {
+        let event = eventMarkingQueuedInterruption(incoming)
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
         let canonical: AgentEvent
         do {
@@ -2095,6 +2129,8 @@ public actor SessionController {
             pendingApprovals[request.id] = request
         case .approvalResolved(let resolved):
             pendingApprovals[resolved.id] = nil
+        case .runFinished:
+            currentRunFinished = true
         default:
             break
         }
@@ -2131,6 +2167,25 @@ public actor SessionController {
         }
     }
 
+    /// Attach the queue-specific reason to the backend's terminal interrupt before it is made
+    /// canonical. Any other terminal result wins a completion race and clears the pending marker,
+    /// so it can never leak onto a later turn.
+    private func eventMarkingQueuedInterruption(_ event: AgentEvent) -> AgentEvent {
+        guard interruptingToSendQueuedMessages,
+              case .runFinished(let finished) = event.kind
+        else { return event }
+        interruptingToSendQueuedMessages = false
+        guard finished.outcome == .interrupted else { return event }
+        return AgentEvent(
+            sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+            nativeType: event.nativeType,
+            kind: .runFinished(RunFinished(
+                outcome: finished.outcome, finalText: finished.finalText,
+                totalUsage: finished.totalUsage, durationMs: finished.durationMs,
+                waitingOnBackground: finished.waitingOnBackground,
+                interruptionReason: .sendQueuedMessages)))
+    }
+
     /// Resolve every approval still pending now that the run has ended. With the backend
     /// stream closed there is no live waiter left to answer — the request cards are orphaned
     /// (their Allow/Deny buttons would call into a coordinator that no longer holds the
@@ -2159,6 +2214,13 @@ public actor SessionController {
 
     private func finishRun() async {
         runTask = nil
+        // A backend stream should carry its terminal event, but if an interrupted process exits
+        // without one, preserve both lifecycle settlement and the queue-specific transcript label.
+        if interruptingToSendQueuedMessages {
+            interruptingToSendQueuedMessages = false
+            await ingest(synthetic(.runFinished(RunFinished(
+                outcome: .interrupted, interruptionReason: .sendQueuedMessages))))
+        }
         // Dismiss any approval cards orphaned by this run ending — the single choke point
         // every run passes through, so a lost/raced `approvalResolved` can never leave a
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
@@ -2221,7 +2283,13 @@ public actor SessionController {
     private func finishSubscribers() {
         for continuation in subscribers.values { continuation.finish() }
         subscribers.removeAll()
+        fanoutFinished = true
     }
+
+    /// Whether `finishSubscribers()` has closed the fan-out with no run since. Read by
+    /// `subscribe()` so a stream handed out after the end is born finished rather than
+    /// parked forever; cleared by `consume` when a new run reopens the fan-out.
+    private var fanoutFinished = false
 
     /// Builds a synthetic event the adapter never produced (errors, lifecycle
     /// markers). Provisional seq is 0 — `TranscriptWriter` assigns the canonical one.

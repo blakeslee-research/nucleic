@@ -198,6 +198,42 @@ struct CarbonSnapshotRestoreTests {
         #expect(try await snapshotter.snapshotWorktree(ctx) == .clean)
     }
 
+    @Test func scratchIndexPersistsAcrossTicksAndIsDroppedOnArchive() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = CarbonSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+
+        // The persistent scratch index (and any stale lock) lives in the worktree's own git
+        // dir — invisible to porcelain, reclaimed with the worktree. One file per session,
+        // reused across ticks so `add -A` only re-hashes what changed since the last tick.
+        let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
+        let scratch = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+        #expect(FileManager.default.fileExists(atPath: scratch))
+
+        // A killed tick can leave `index.lock` behind (SIGKILL skips git's cleanup); the next
+        // tick must sweep it and still capture the new state through the reused index.
+        FileManager.default.createFile(atPath: scratch + ".lock", contents: Data())
+        try f.write("README.md", "hello carbon — second tick\n", in: f.sessionWT)
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        guard case .snapshotted = try await snapshotter.snapshotWorktree(ctx) else {
+            Issue.record("expected a snapshot through the persisted scratch index")
+            return
+        }
+        #expect(!FileManager.default.fileExists(atPath: scratch + ".lock"))
+        // User-visible git state is untouched by a tick through the persistent index (the §16
+        // producer invariant, re-pinned on the reuse path).
+        let after = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        #expect(after == before)
+
+        // Archive drops the scratch index along with the anchor refs.
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+        #expect(!FileManager.default.fileExists(atPath: scratch))
+    }
+
     @Test func hiddenAnchorRefsSurviveGC() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

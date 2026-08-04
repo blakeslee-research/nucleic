@@ -32,6 +32,30 @@ import Foundation
 /// build/tooling output is never dragged into the lock system: a redirection is a write only when
 /// its producer is a plain content emitter (`make > build.log` and a compiler's `-o` are not), and
 /// clearly-ephemeral destinations (`/tmp`, `/dev/null`, `$TMPDIR`, `.git/`) are never claimed.
+///
+/// **Every way of writing a file counts, not just redirection (2026-08-04).** This parse *is* the
+/// gate — a `Bash` call it reads as writing nothing is allowed to run with no lock at all, and
+/// nash cannot catch that later: nash observes redirections the *shell* performs, so bytes a child
+/// process writes through its own descriptors leave no `redirect` event and never reach
+/// `AppStore.claimShellWrite`. A guard that models only `>` and `sed -i` therefore hands a denied
+/// agent a menu of one-line escapes, which is exactly what Codex sessions were found doing:
+/// blocked on the `apply_patch` tool, they re-ran the identical patch as a shell command and it
+/// sailed through unlocked. So the families below are modeled too — each one an ordinary way to
+/// author a file, each previously invisible:
+///
+/// * **`apply_patch`** (Codex's own editor, invoked from the shell): the envelope names its files,
+///   so they are locked exactly as the `apply_patch` *tool* call's are (LOCKING §4.6).
+/// * **Copy/move/link** — `cp`, `mv`, `install`, `ln`, `rsync`: the destination is the write.
+/// * **VCS content restores** — `git apply`/`am`/`stash pop` (targets live in the diff → denied),
+///   `git checkout -- <paths>`/`git restore <paths>` (named → locked). These overwrite a file with
+///   committed content, which clobbers a sibling's in-flight work as thoroughly as an edit does.
+/// * **Inline interpreter programs** — `python3 -c`, `node -e`, `perl -e`, a `python3 - <<'PY'`
+///   heredoc: the program text is *in* the command, so a file-write API in it is read and its
+///   literal target locked (an unreadable target is denied). A program in a *file*
+///   (`python3 build.py`, `bash script.sh`) stays out of scope — we can't see it, and it is
+///   ordinary tooling far more often than it is an edit.
+/// * **Nested shells** — `bash -c '…'`, `sudo sh -c '…'`: the payload is analyzed as its own
+///   command line, so wrapping a write in one more shell hides nothing.
 public enum WorktreeMutationGuard {
 
     /// What a shell command does to worktree files.
@@ -65,12 +89,21 @@ public enum WorktreeMutationGuard {
     /// Giving up is never a regression: an unnameable target is denied, which is what *every* one
     /// of these commands got before locks reached them at all.
     public static func analyze(command: String) -> ShellWriteAnalysis {
-        let (flattened, _) = ShellLexer.stripHeredocs(command)
+        analyze(command: command, depth: 0)
+    }
+
+    /// How many nested `bash -c` payloads deep the walk will follow before it stops looking. A
+    /// couple of levels covers every real command (`sudo bash -c 'sh -c …'`); the bound is only
+    /// here so a pathological command can't drive the recursion.
+    private static let maxNestedShellDepth = 3
+
+    private static func analyze(command: String, depth: Int) -> ShellWriteAnalysis {
+        let (flattened, heredocs) = ShellLexer.stripHeredocs(command)
         var writes: [String] = []
         var unnameable: [String] = []
         var cwd: String? = ""  // relative to the shell's own cwd; nil once we've lost track
         for segment in ShellLexer.splitSegments(flattened) {
-            let found = mutations(in: segment)
+            let found = mutations(in: segment, heredocs: heredocs, depth: depth)
             for target in found.writes {
                 if target.hasPrefix("/") {
                     writes.append(target)
@@ -119,7 +152,15 @@ public enum WorktreeMutationGuard {
 
     /// The worktree writes one command segment performs, split into nameable targets and
     /// mutations whose target can't be resolved without running the shell.
-    private static func mutations(in segment: String) -> (writes: [String], unnameable: [String]) {
+    ///
+    /// `heredocs` are the bodies lifted out of the *whole* command line, not just this segment —
+    /// ``ShellLexer/stripHeredocs(_:)`` flattens before the split, so per-segment attribution is
+    /// gone by here. That only matters for the two readers that consult them (a patch envelope, an
+    /// interpreter reading its program from stdin), and both look for a body whose *content* fits,
+    /// so a stray heredoc belonging to another segment is passed over rather than misread.
+    private static func mutations(
+        in segment: String, heredocs: [String], depth: Int
+    ) -> (writes: [String], unnameable: [String]) {
         let (commandText, redirectTargets) = splitRedirections(segment)
         let rawTokens = ShellLexer.tokenize(commandText)
         guard !rawTokens.isEmpty else { return ([], []) }
@@ -185,8 +226,48 @@ public enum WorktreeMutationGuard {
         case "truncate":
             claim(ShellLexer.positionals(args, valueFlags: ["-s", "--size", "-r", "--reference"]),
                   culprit: "truncate", requireTarget: false)
+        case "apply_patch", "applypatch":
+            // Codex's editor, run as a shell command. The envelope names the files it writes, so
+            // they lock exactly like the `apply_patch` *tool* call's do — this is the shape a
+            // Codex session reaches for the moment the tool call itself is denied. An envelope we
+            // can't see (`apply_patch < patch.txt`, or one piped in) leaves nothing to lock.
+            claim(patchEnvelopeTargets(args: args, heredocs: heredocs),
+                  culprit: "apply_patch", requireTarget: true)
+        case "cp", "mv", "install", "ln", "rsync":
+            let copied = copyTargets(cmd: cmd, args: args)
+            claim(copied.writes, culprit: cmd, requireTarget: false)
+            unnameable.append(contentsOf: copied.unnameable)
+        case "git":
+            let restored = gitWorktreeWrites(args)
+            claim(restored.writes, culprit: "git", requireTarget: false)
+            unnameable.append(contentsOf: restored.unnameable)
         default:
             break
+        }
+
+        // 1b. A program written inline on the command line (`python3 -c …`, `node -e …`, a
+        //     `python3 - <<'PY'` heredoc). The text is right there, so a file-write API in it is
+        //     read and its literal target claimed.
+        if let programFlags = inlineProgramFlags[cmd] {
+            let programs = inlinePrograms(
+                cmd: cmd, args: args, flags: programFlags, heredocs: heredocs)
+            for program in programs {
+                let found = inlineWriteTargets(in: program)
+                claim(found.writes, culprit: "\(cmd) -c", requireTarget: false)
+                unnameable.append(contentsOf: found.unnameable.map { "\(cmd) -c: \($0)" })
+            }
+        }
+
+        // 1c. A nested shell (`bash -c '…'`, `sudo sh -c '…'`). Its payload is a command line in
+        //     its own right; analyzing it here is what keeps one more layer of shell from being a
+        //     way around everything above. Targets come back already filtered, so they bypass
+        //     `claim` and merge directly.
+        if nestedShells.contains(cmd), depth < maxNestedShellDepth,
+            let payload = nestedShellPayload(args)
+        {
+            let inner = analyze(command: payload, depth: depth + 1)
+            writes.append(contentsOf: inner.writes)
+            unnameable.append(contentsOf: inner.unnameable)
         }
 
         // 2. Output redirection (`>`, `>>`) whose producer is a plain content emitter — the
@@ -212,6 +293,484 @@ public enum WorktreeMutationGuard {
         "-r", "--reject-file", "-b", "--suffix", "-D", "--ifdef", "-F", "--fuzz",
         "-z", "--backup-suffix", "-V", "--version-control",
     ]
+
+    // MARK: - `apply_patch` run from the shell
+
+    /// The paths a patch envelope carried *inside a shell command* writes — the heredoc form
+    /// (`apply_patch <<'EOF' … EOF`) or the envelope passed as one argument.
+    ///
+    /// The envelope parser is ``CodexToolGate/patchPaths(in:)`` rather than a second copy: the
+    /// exact same text reaches Nucleic as an `apply_patch` *tool* call (LOCKING §4.6), and a shell
+    /// invocation of it must lock the same files as the tool call does — two parsers would be two
+    /// answers to one question.
+    private static func patchEnvelopeTargets(args: [String], heredocs: [String]) -> [String] {
+        var paths: [String] = []
+        for source in args + heredocs where source.contains("*** Begin Patch") {
+            for path in CodexToolGate.patchPaths(in: source) where !paths.contains(path) {
+                paths.append(path)
+            }
+        }
+        return paths
+    }
+
+    // MARK: - Copy / move / link
+
+    /// Flags of the copy family that consume the following argument, so the operand walk doesn't
+    /// mistake a flag's value (`install -m 644`) for a source or destination.
+    private static let copyValueFlags: [String: Set<String>] = [
+        "cp": ["-t", "--target-directory", "-S", "--suffix"],
+        "mv": ["-t", "--target-directory", "-S", "--suffix"],
+        "ln": ["-t", "--target-directory", "-S", "--suffix"],
+        "install": [
+            "-t", "--target-directory", "-m", "--mode", "-o", "--owner", "-g", "--group",
+            "-S", "--suffix", "--strip-program", "-Z", "--context",
+        ],
+        "rsync": [
+            "-e", "--rsh", "--rsync-path", "--exclude", "--include", "--exclude-from",
+            "--include-from", "--files-from", "--chmod", "--chown", "--log-file", "--partial-dir",
+            "--temp-dir", "-T", "--compare-dest", "--copy-dest", "--link-dest", "--backup-dir",
+            "--suffix", "--bwlimit", "--timeout", "--port", "--out-format", "--max-size",
+            "--min-size", "--modify-window", "--block-size", "-B",
+        ],
+    ]
+
+    /// What a `cp`/`mv`/`install`/`ln`/`rsync` writes: its destination.
+    ///
+    /// A destination *directory* is still nameable — the file that lands in it is
+    /// `dir/basename(source)` — so `cp a.swift Sources/` locks `Sources/a.swift` rather than being
+    /// refused. What can't be named is a **recursive** copy (`cp -r`, `rsync -a`): the set of files
+    /// it writes lives in the source tree, which we would have to walk to know, so it is refused
+    /// the same way `patch` is.
+    private static func copyTargets(
+        cmd: String, args: [String]
+    ) -> (writes: [String], unnameable: [String]) {
+        // `install -d` only creates directories.
+        if cmd == "install", args.contains(where: { $0 == "-d" || $0 == "--directory" }) {
+            return ([], [])
+        }
+        let operands = ShellLexer.positionals(args, valueFlags: copyValueFlags[cmd] ?? [])
+            .filter { !$0.isEmpty }
+
+        // An explicit `-t DIR` moves the destination off the end of the operand list.
+        if let directory = ShellLexer.flagValue(args, short: "-t", long: "--target-directory") {
+            if isRecursiveCopy(args) { return ([], refusal(cmd, directory)) }
+            return intoDirectory(directory, sources: operands, culprit: cmd)
+        }
+
+        guard let destination = operands.last else { return ([], []) }
+        let sources = Array(operands.dropLast())
+
+        // `ln target` links `./basename(target)`; every other one-operand form writes nothing.
+        guard !sources.isEmpty else {
+            guard cmd == "ln", isNameable(destination) else { return ([], []) }
+            let name = (destination as NSString).lastPathComponent
+            return name.isEmpty ? ([], []) : ([name], [])
+        }
+        if isRecursiveCopy(args) { return ([], refusal(cmd, destination)) }
+        // More than one source, or a trailing slash, means the destination is a directory.
+        if sources.count > 1 || destination.hasSuffix("/") {
+            return intoDirectory(destination, sources: sources, culprit: cmd)
+        }
+        return ([destination], [])
+    }
+
+    /// Whether a copy carries a recursive/archive flag, including inside a short cluster (`-av`).
+    private static func isRecursiveCopy(_ args: [String]) -> Bool {
+        for arg in args {
+            if arg == "--recursive" || arg == "--archive" { return true }
+            guard arg.hasPrefix("-"), !arg.hasPrefix("--"), arg.count > 1 else { continue }
+            if arg.dropFirst().contains(where: { $0 == "r" || $0 == "R" || $0 == "a" }) { return true }
+        }
+        return false
+    }
+
+    /// The files `sources` land as inside `directory` — one `directory/basename(source)` each.
+    /// A source we can't name (a glob, a `$VAR`, a directory's contents via a trailing slash)
+    /// lands under a name we can't predict, so it is refused instead.
+    private static func intoDirectory(
+        _ directory: String, sources: [String], culprit: String
+    ) -> (writes: [String], unnameable: [String]) {
+        guard !isEphemeral(directory) else { return ([], []) }
+        guard isNameable(directory) else { return ([], ["\(culprit) \(directory)"]) }
+        var writes: [String] = []
+        var unnameable: [String] = []
+        for source in sources {
+            let name = (source as NSString).lastPathComponent
+            guard isNameable(source), !source.hasSuffix("/"), !name.isEmpty,
+                name != ".", name != ".."
+            else {
+                unnameable.append("\(culprit) \(source)")
+                continue
+            }
+            writes.append(
+                directory.hasSuffix("/") ? "\(directory)\(name)" : "\(directory)/\(name)")
+        }
+        return (writes, unnameable)
+    }
+
+    /// A refusal for `command` writing `destination`, suppressed when the destination is
+    /// throwaway — `cp -r build /tmp/snapshot` is nobody's business but the agent's.
+    private static func refusal(_ command: String, _ destination: String) -> [String] {
+        isEphemeral(destination) ? [] : ["\(command) \(destination)"]
+    }
+
+    // MARK: - VCS content restores
+
+    /// The worktree files a `git` invocation overwrites with committed content.
+    ///
+    /// Only the ops that put *file content* back are modeled. A commit, a branch switch, a
+    /// push/fetch write no tracked file this session could be holding, and `git clean`/`reset` are
+    /// destructive ops the risk classifier owns — the same line `rm` sits on. What's here is the
+    /// set that silently replaces a sibling's in-flight file: an applied diff (targets inside the
+    /// patch, so refused like `patch`) and a named path restore (locked).
+    private static func gitWorktreeWrites(_ args: [String]) -> (writes: [String], unnameable: [String]) {
+        let operands = ShellLexer.positionals(
+            args, valueFlags: ["-C", "-c", "--git-dir", "--work-tree", "--exec-path", "--namespace"])
+        guard let sub = operands.first else { return ([], []) }
+        switch sub {
+        case "apply", "am":
+            // Inspection-only runs touch nothing; `--cached`/`--index-only` stop at the index.
+            let inspection: Set<String> = [
+                "--check", "--stat", "--numstat", "--summary", "--cached", "--index-only",
+                "--abort", "--quit",
+            ]
+            if args.contains(where: { inspection.contains($0) }) { return ([], []) }
+            return ([], ["git \(sub)"])
+        case "stash":
+            // `pop`/`apply` write stashed content back over the worktree. A plain `git stash`
+            // (push) reverts tracked files, which the interceptor's git observation already sees
+            // and which is an ordinary VCS op, not an edit.
+            let action = operands.dropFirst().first ?? "push"
+            return ["pop", "apply"].contains(action) ? ([], ["git stash \(action)"]) : ([], [])
+        case "checkout", "restore":
+            return gitRestoreTargets(sub: sub, args: args, operands: operands)
+        default:
+            return ([], [])
+        }
+    }
+
+    /// The pathspecs a `git checkout`/`git restore` writes into the worktree.
+    ///
+    /// The pathspecs are what follows `--`; without one, `git restore`'s operands are pathspecs by
+    /// definition, while `git checkout <rev>` alone is a branch switch and only a *second* operand
+    /// can be a path. A pathspec naming a set rather than a file (`.`, a directory, a glob) can't
+    /// be locked, so it is refused.
+    private static func gitRestoreTargets(
+        sub: String, args: [String], operands: [String]
+    ) -> (writes: [String], unnameable: [String]) {
+        // `git restore --staged` alone stops at the index; `--worktree` brings the file back in.
+        if sub == "restore", args.contains(where: { $0 == "--staged" || $0 == "-S" }),
+            !args.contains(where: { $0 == "--worktree" || $0 == "-W" })
+        {
+            return ([], [])
+        }
+        let pathspecs: [String]
+        if let dash = args.firstIndex(of: "--") {
+            pathspecs = Array(args[args.index(after: dash)...])
+        } else if sub == "restore" {
+            pathspecs = Array(operands.dropFirst())
+        } else {
+            let rest = Array(operands.dropFirst())
+            pathspecs = rest.count >= 2 ? Array(rest.dropFirst()) : []
+        }
+        var writes: [String] = []
+        var unnameable: [String] = []
+        for spec in pathspecs where !spec.isEmpty {
+            if spec == "." || spec == ".." || spec.hasSuffix("/") || !isNameable(spec) {
+                unnameable.append("git \(sub) \(spec)")
+            } else {
+                writes.append(spec)
+            }
+        }
+        return (writes, unnameable)
+    }
+
+    // MARK: - Inline interpreter programs
+
+    /// Interpreters whose program can arrive *on the command line*, and the flags that carry it.
+    /// A program passed this way is part of the command, so it can be read; a program in a file
+    /// (`python3 build.py`) can't be, and stays out of scope for the same reason `bash script.sh`
+    /// does — it is ordinary tooling far more often than it is an edit.
+    private static let inlineProgramFlags: [String: Set<String>] = [
+        "python": ["-c"], "python3": ["-c"], "python2": ["-c"],
+        "node": ["-e", "--eval", "-p", "--print"], "bun": ["-e", "--eval"],
+        "ruby": ["-e"], "perl": ["-e", "-E"], "php": ["-r"],
+    ]
+
+    /// The program texts an interpreter invocation carries: each `-c`/`-e` payload, plus a heredoc
+    /// body when the program is being read from stdin (`python3 - <<'PY'`).
+    private static func inlinePrograms(
+        cmd: String, args: [String], flags: Set<String>, heredocs: [String]
+    ) -> [String] {
+        var programs: [String] = []
+        var skipNext = false
+        var sawProgramFlag = false
+        for (index, arg) in args.enumerated() {
+            if skipNext { skipNext = false; continue }
+            // Attached form: `--eval=…`.
+            if let flag = flags.first(where: { arg.hasPrefix("\($0)=") }) {
+                programs.append(String(arg.dropFirst(flag.count + 1)))
+                sawProgramFlag = true
+                continue
+            }
+            // Exact flag, or a bundled short cluster carrying it (`perl -pe`, `ruby -ne`).
+            let isProgramFlag =
+                flags.contains(arg)
+                || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.count > 2
+                    && arg.dropFirst().allSatisfy(\.isLetter)
+                    && arg.dropFirst().contains { flags.contains("-\($0)") })
+            guard isProgramFlag else { continue }
+            sawProgramFlag = true
+            if index + 1 < args.count {
+                programs.append(args[index + 1])
+                skipNext = true
+            }
+        }
+        // Reading the program from stdin. Only when no script *file* operand was given, so
+        // `python3 build.py` — whose program we can't see anyway — is never handed an unrelated
+        // heredoc from elsewhere on the command line.
+        if !sawProgramFlag {
+            let operands = ShellLexer.positionals(args, valueFlags: [])
+                .filter { !$0.isEmpty && $0 != "-" }
+            if operands.isEmpty { programs.append(contentsOf: heredocs) }
+        }
+        return programs
+    }
+
+    /// Where a write call keeps the path it writes.
+    private enum PathPosition {
+        /// `writeFileSync('f', …)`, `open('f', 'w')`.
+        case firstArgument
+        /// `shutil.move(src, 'f')`, `fs.copyFileSync(src, 'f')` — the destination is the write.
+        case secondArgument
+        /// `Path('f').write_text(…)` — the path is the receiver, before the call.
+        case receiver
+    }
+
+    /// One file-writing API, as it appears in program text. `requiresWriteMode` marks the calls
+    /// that are only writes when opened for writing — `open('f')` reads, `open('f', 'w')` authors.
+    private struct WriteCall {
+        let token: String
+        let path: PathPosition
+        let requiresWriteMode: Bool
+
+        init(_ token: String, _ path: PathPosition, requiresWriteMode: Bool = false) {
+            self.token = token
+            self.path = path
+            self.requiresWriteMode = requiresWriteMode
+        }
+    }
+
+    /// The file-writing calls this parse recognizes across the inline-program interpreters.
+    /// Deliberately a short list of unambiguous ones: a call that isn't here reads as no write at
+    /// all, which is the same posture the redirection parse takes toward build tools.
+    private static let writeCalls: [WriteCall] = [
+        // Python's `open(…, 'w')`, Ruby's `File.open(…, 'w')`, Perl's `open(FH, '>', …)`.
+        WriteCall("open(", .firstArgument, requiresWriteMode: true),
+        WriteCall("writeFileSync(", .firstArgument),
+        WriteCall("appendFileSync(", .firstArgument),
+        WriteCall("writeFile(", .firstArgument),
+        WriteCall("appendFile(", .firstArgument),
+        WriteCall("createWriteStream(", .firstArgument),
+        WriteCall("File.write(", .firstArgument),
+        WriteCall("IO.write(", .firstArgument),
+        WriteCall("write_text(", .receiver),
+        WriteCall("write_bytes(", .receiver),
+        WriteCall("copyfile(", .secondArgument),
+        WriteCall("copyFileSync(", .secondArgument),
+        WriteCall("renameSync(", .secondArgument),
+        WriteCall("os.rename(", .secondArgument),
+        WriteCall("os.replace(", .secondArgument),
+        WriteCall("shutil.copy(", .secondArgument),
+        WriteCall("shutil.copy2(", .secondArgument),
+        WriteCall("shutil.move(", .secondArgument),
+        WriteCall("File.rename(", .secondArgument),
+    ]
+
+    /// The files an inline program writes, and the writes whose target it doesn't spell out.
+    ///
+    /// A program that writes through a path it *builds* (`open(dest, 'w')`, a joined path, an
+    /// f-string) is refused rather than guessed at — the same rule the shell side applies to
+    /// `echo … > $OUT`. A program with no write call at all is not a mutation and passes silently,
+    /// which is the overwhelming majority of `python3 -c` / `node -e` one-liners.
+    private static func inlineWriteTargets(
+        in program: String
+    ) -> (writes: [String], unnameable: [String]) {
+        var writes: [String] = []
+        var unnameable: [String] = []
+        let chars = Array(program)
+        for call in writeCalls {
+            var searchStart = program.startIndex
+            while let found = program.range(of: call.token, range: searchStart..<program.endIndex) {
+                searchStart = found.upperBound
+                switch call.path {
+                case .receiver:
+                    // `Path('f').write_text(…)`: the last literal before the call names the file.
+                    if let literal = quotedLiterals(in: String(program[program.startIndex..<found.lowerBound])).last,
+                        isPathLike(literal)
+                    {
+                        writes.append(literal)
+                    } else {
+                        unnameable.append(call.token)
+                    }
+                case .firstArgument, .secondArgument:
+                    let openParen = program.distance(from: program.startIndex, to: found.upperBound) - 1
+                    let literals = topLevelArguments(chars, afterParenAt: openParen)
+                        .map(soleQuotedLiteral)
+                    if call.requiresWriteMode {
+                        // No write mode among the arguments means this call only reads.
+                        guard let mode = writeMode(among: literals) else { continue }
+                        // Perl's two-argument `open(FH, ">out.txt")` folds mode and path together.
+                        if let folded = pathFromModeLiteral(mode), isPathLike(folded) {
+                            writes.append(folded)
+                        } else if let path = literals.compactMap({ $0 })
+                            .first(where: { $0 != mode && isPathLike($0) })
+                        {
+                            writes.append(path)
+                        } else {
+                            unnameable.append(call.token)
+                        }
+                        continue
+                    }
+                    let wanted = call.path == .secondArgument ? 1 : 0
+                    if wanted < literals.count, let path = literals[wanted], isPathLike(path) {
+                        writes.append(path)
+                    } else {
+                        unnameable.append(call.token)
+                    }
+                }
+            }
+        }
+        return (writes, unnameable)
+    }
+
+    /// The top-level arguments of a call whose `(` sits at `parenIndex`, split on commas that
+    /// aren't inside a nested call, a bracket, or a quote. Stops at the matching `)`.
+    private static func topLevelArguments(_ chars: [Character], afterParenAt parenIndex: Int) -> [String] {
+        guard parenIndex >= 0, parenIndex < chars.count, chars[parenIndex] == "(" else { return [] }
+        var arguments: [String] = []
+        var current = ""
+        var depth = 0
+        var quote: Character? = nil
+        var index = parenIndex
+        while index < chars.count {
+            let c = chars[index]
+            index += 1
+            if let q = quote {
+                current.append(c)
+                if c == q { quote = nil }
+                continue
+            }
+            switch c {
+            case "'", "\"":
+                quote = c
+                current.append(c)
+            case "(", "[", "{":
+                depth += 1
+                if depth > 1 { current.append(c) }
+            case ")", "]", "}":
+                depth -= 1
+                if depth == 0 {
+                    arguments.append(current)
+                    return arguments
+                }
+                current.append(c)
+            case "," where depth == 1:
+                arguments.append(current)
+                current = ""
+            default:
+                current.append(c)
+            }
+        }
+        arguments.append(current)
+        return arguments
+    }
+
+    /// The string an argument is, when it is nothing but one quoted literal — the only shape whose
+    /// value we know without running the program.
+    private static func soleQuotedLiteral(_ argument: String) -> String? {
+        let trimmed = argument.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, let quote = trimmed.first, quote == "'" || quote == "\"",
+            trimmed.last == quote
+        else { return nil }
+        let inner = String(trimmed.dropFirst().dropLast())
+        return inner.contains(quote) ? nil : inner
+    }
+
+    /// Every quoted literal in a fragment of program text, in order.
+    private static func quotedLiterals(in text: String) -> [String] {
+        var literals: [String] = []
+        var current = ""
+        var quote: Character? = nil
+        for c in text {
+            if let q = quote {
+                if c == q {
+                    literals.append(current)
+                    current = ""
+                    quote = nil
+                } else {
+                    current.append(c)
+                }
+                continue
+            }
+            if c == "'" || c == "\"" { quote = c }
+        }
+        return literals
+    }
+
+    /// The literal among a call's arguments that opens the file for *writing* — a Python/Ruby mode
+    /// string (`w`, `a`, `wb`, `r+`) or a Perl mode operator (`>`, `>>`), nil when the call only
+    /// reads.
+    private static func writeMode(among literals: [String?]) -> String? {
+        for case let literal? in literals {
+            if literal.hasPrefix(">") { return literal }
+            let modeCharacters = Set("rwaxbt+U")
+            guard !literal.isEmpty, literal.count <= 3, literal.allSatisfy({ modeCharacters.contains($0) })
+            else { continue }
+            if literal.contains(where: { "wax+".contains($0) }) { return literal }
+        }
+        return nil
+    }
+
+    /// The path folded into a Perl two-argument mode literal (`">out.txt"` → `out.txt`), nil when
+    /// the literal is a bare mode operator.
+    private static func pathFromModeLiteral(_ literal: String) -> String? {
+        guard literal.hasPrefix(">") else { return nil }
+        let path = literal.drop(while: { $0 == ">" }).trimmingCharacters(in: .whitespaces)
+        return path.isEmpty ? nil : path
+    }
+
+    /// Whether a literal reads as a path rather than as some other string the call happened to
+    /// take. Deliberately strict: an unrecognized shape is refused (we can't lock what we can't
+    /// recognize), never silently allowed.
+    private static func isPathLike(_ literal: String) -> Bool {
+        guard !literal.isEmpty, !literal.contains(" ") else { return false }
+        return literal.contains("/") || literal.contains(".")
+    }
+
+    // MARK: - Nested shells
+
+    /// Shells whose `-c` payload is analyzed as a command line of its own.
+    private static let nestedShells: Set<String> = ["bash", "sh", "zsh", "dash", "ksh", "nash"]
+
+    /// The command string a nested shell invocation runs, from a bash-style `-c` (including the
+    /// combined `-lc` / `-euc` forms), or nil when the invocation carries none.
+    private static func nestedShellPayload(_ args: [String]) -> String? {
+        var iterator = args.makeIterator()
+        while let arg = iterator.next() {
+            if arg == "--" { return nil }
+            guard arg.hasPrefix("-"), !arg.hasPrefix("--") else { continue }
+            let flags = arg.dropFirst()
+            guard !flags.isEmpty, flags.allSatisfy(\.isLetter), flags.hasSuffix("c") else { continue }
+            while let candidate = iterator.next() {
+                if candidate == "--" { return iterator.next() }
+                if candidate.count > 1, candidate.hasPrefix("-") { continue }
+                return candidate
+            }
+            return nil
+        }
+        return nil
+    }
 
     // MARK: - Following `cd` across a command line
 
@@ -420,8 +979,9 @@ public enum WorktreeMutationGuard {
         "Blocked: `\(culprit)` mutates a file in the workspace, but its target isn't a path Nucleic "
             + "can name before the command runs, so the file can't be locked against other agents. "
             + "Either name the file explicitly in the command, or use the structured edit tool "
-            + "(Edit/Write, apply_patch, or the ACP edit). Raw-shell writes to a *named* file are "
-            + "fine — they take the same locks an edit does. For scratch output, redirect to /tmp "
-            + "or /dev/null."
+            + "(Edit/Write, an apply_patch whose envelope is inline, or the ACP edit). Writes to a "
+            + "*named* file are fine however you make them — a redirect, `sed -i`, `cp`, an "
+            + "apply_patch envelope — they all take the same locks an edit does. For scratch "
+            + "output, write to /tmp or /dev/null."
     }
 }

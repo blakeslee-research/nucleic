@@ -56,30 +56,35 @@ extension RemoteStore {
 
     // MARK: - The new-chat rail's remembered stop
 
-    private static let newChatLevelsKey = "nucleic.newChatIntelligence"
+    private static let newChatLevelKey = "nucleic.newChatIntelligence"
+    private static let newChatOrchestraKey = "nucleic.newChatOrchestra"
 
-    /// The rail's stop for a new chat in `project`, remembered per project scope exactly as the
-    /// draft text is. Reaching for the phone to start a chat in the same repo should not silently
-    /// reset a level the user deliberately chose last time.
+    /// The rail's stop for a new chat — **one value, not one per project**. How much capability
+    /// you want is a property of the person and the moment, not of the repo; keying it per project
+    /// meant the bar jumped every time the picker moved and silently discarded a level just chosen.
     ///
-    /// Falls back to the host's default, so a first-ever composer opens where the Mac would.
-    func newChatIntelligenceLevel(_ project: ProjectID?) -> Int {
-        let stored = UserDefaults.standard.dictionary(forKey: Self.newChatLevelsKey) as? [String: Int]
-        guard let level = stored?[newChatIntelligenceKey(project)],
-              intelligenceCatalog.level(level) != nil
-        else { return defaultIntelligenceLevel }
-        return level
+    /// Falls back to the host's default, so a first-ever composer opens where the Mac would, and
+    /// re-falls-back if a stored value names a rung this host's ladder doesn't have.
+    var newChatIntelligenceLevel: Int {
+        let stored = UserDefaults.standard.integer(forKey: Self.newChatLevelKey)
+        guard stored != 0, intelligenceCatalog.level(stored) != nil else {
+            return defaultIntelligenceLevel
+        }
+        return stored
     }
 
-    func setNewChatIntelligenceLevel(_ project: ProjectID?, _ level: Int) {
-        var stored = UserDefaults.standard.dictionary(forKey: Self.newChatLevelsKey)
-            as? [String: Int] ?? [:]
-        stored[newChatIntelligenceKey(project)] = level
-        UserDefaults.standard.set(stored, forKey: Self.newChatLevelsKey)
+    func setNewChatIntelligenceLevel(_ level: Int) {
+        UserDefaults.standard.set(level, forKey: Self.newChatLevelKey)
     }
 
-    private func newChatIntelligenceKey(_ project: ProjectID?) -> String {
-        project?.rawValue ?? "__none__"
+    /// Whether the new-chat rail sits on the constellation, remembered alongside the stop and for
+    /// the same reason.
+    var newChatOrchestra: Bool {
+        UserDefaults.standard.bool(forKey: Self.newChatOrchestraKey)
+    }
+
+    func setNewChatOrchestra(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Self.newChatOrchestraKey)
     }
 
     /// Turn Orchestra on for an open chat. It rides the existing effort sentinel rather than a
@@ -89,24 +94,45 @@ extension RemoteStore {
         setSessionEffort(id, modelCatalog.orchestraSentinelOrFallback)
     }
 
-    /// The stop an open chat's rail should show. The host records the level it routed the chat at
-    /// (`SessionSummary.effort`/`model` are the *result*, not the stop), so until that rides the
-    /// wire the rail reads back the level whose resolved route matches the session's current pair
-    /// — which is exactly what the Mac does for a chat that predates routing.
+    /// The stop an open chat's rail sits at — the level the **host** recorded when it routed the
+    /// chat, straight off the wire. This is the same number the Mac's own rail reads, which is
+    /// what keeps the two devices on the same stop.
+    ///
+    /// The fallback only covers a chat that was never routed (started before routing, or with a
+    /// model pinned by hand): there it matches the pair back through the route table, exactly as
+    /// the Mac's `closestSessionIntelligenceLevel` does. That inference is *only* a fallback —
+    /// using it for routed chats was the bug that let the two devices disagree, since several
+    /// stops legitimately share a model.
     func sessionIntelligenceLevel(_ summary: WireSessionSummary) -> Int {
         guard routesIntelligence else { return defaultIntelligenceLevel }
+        if let routed = summary.routedLevel, intelligenceCatalog.level(routed) != nil {
+            return routed
+        }
         if modelCatalog.isOrchestra(summary.effort) {
             return intelligenceCatalog.levels.last?.rawValue ?? defaultIntelligenceLevel
         }
         guard let model = summary.model, let effort = summary.effort else {
             return defaultIntelligenceLevel
         }
-        // Prefer an exact (model, effort) match on the chat's own purpose row; fall back to a
-        // model-only match before giving up, so a chat whose effort was nudged by hand still puts
-        // the rail somewhere truthful rather than snapping it to the default.
         let candidates = intelligenceCatalog.routes.filter { $0.model == model }
         if let exact = candidates.first(where: { $0.effort == effort }) { return exact.level }
         return candidates.first?.level ?? defaultIntelligenceLevel
+    }
+
+    /// What moving an open chat's rail to `level` would resolve to — predicted with the purpose
+    /// the **host** routed this chat under, not with a fresh classification of the composer draft.
+    ///
+    /// That distinction is the whole fix for the model mismatch: the host re-routes an existing
+    /// chat against its recorded purpose (moving the rail changes the budget, not what the chat is
+    /// for), so classifying the follow-up draft here instead produced a different row of the matrix
+    /// and named a model the Mac never picked. A chat with no recorded purpose falls back to the
+    /// conservative `general` row — which is also what the host falls back to.
+    func sessionIntelligenceRoute(
+        _ summary: WireSessionSummary, level: Int
+    ) -> WireIntelligenceCatalog.Route? {
+        guard routesIntelligence else { return nil }
+        let purpose = summary.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+        return intelligenceCatalog.route(purpose: purpose, level: level)
     }
 
     /// A stand-in ladder for demo mode, so the rail, its constellation and the route line are all

@@ -7,6 +7,9 @@
 # Object layout:
 #   <channel>/<file>.dmg      DMGs, foldered by channel for tidy download links
 #                             (e.g. beta/Nucleic-Beta-0.1.0.828.dmg)
+#   <channel>/<name>.delta    Sparkle binary deltas for the recent builds (e.g.
+#                             "canary/Nucleic Canary973-972.delta"), so updating from a recent
+#                             build downloads a few MB instead of the whole DMG
 #   appcast-<channel>.xml     Sparkle feed at the bucket root (build's baked-in SUFeedURL)
 #   <channel>/latest          302 → newest DMG, served by the cloud/nucleic-updates Worker
 #
@@ -16,7 +19,9 @@
 #   NUCLEIC_R2_BUCKET   target R2 bucket (default: nucleic-updates)
 #   NUCLEIC_FEED_BASE   feed host, used for the printed verify URL AND the
 #                       already-uploaded existence check (default: https://updates.nucleic.blakeslee.xyz)
-#   NUCLEIC_R2_FORCE    re-upload every DMG even if already present (default 0)
+#   NUCLEIC_R2_FORCE    re-upload every artifact even if already present (default 0)
+#   NUCLEIC_R2_DELTA_ITEMS  how many of the newest feed items to publish deltas for
+#                       (default 3; "all" publishes every delta on disk — see the delta loop)
 #   WRANGLER            wrangler invocation (default: "npx --yes wrangler")
 #
 # Auth: wrangler must be logged in (`wrangler login`) or CLOUDFLARE_API_TOKEN set with R2 write.
@@ -50,14 +55,41 @@ put() { # <local-file> <key> <content-type> <cache-control>
     --content-type "$3" --cache-control "$4" --remote
 }
 
-# already_uploaded <key> — true if the object is already served at FEED_BASE. DMGs are immutable
-# and content-addressed by version, so once a key exists its bytes never change; a cheap HEAD
-# (no body transfer) against the public host lets us skip re-PUTting it. Requires curl; if curl is
-# absent or NUCLEIC_R2_FORCE=1, we don't skip (fall back to uploading).
-already_uploaded() { # <key>
-  [ "${NUCLEIC_R2_FORCE:-0}" = "1" ] && return 1
-  command -v curl >/dev/null 2>&1 || return 1
-  curl -fsI -o /dev/null "$FEED_BASE/$1"
+# published_length <key> — Content-Length served at FEED_BASE, empty if absent (or curl missing /
+# NUCLEIC_R2_FORCE=1, both of which mean "don't skip, just upload"). A cheap HEAD, no body transfer.
+# Every path must succeed: these run in command substitutions, where `set -e` is live and a bare
+# non-match (curl 404, grep miss) would abort the script instead of yielding "unknown".
+published_length() { # <key>
+  [ "${NUCLEIC_R2_FORCE:-0}" != "1" ] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  curl -fsI "$FEED_BASE/$1" 2>/dev/null | tr -d '\r' \
+    | sed -n 's/^[Cc]ontent-[Ll]ength: *//p' | head -1 || true
+}
+
+# appcast_length <dmg-basename> — the length recorded for that enclosure in the feed, empty if the
+# feed doesn't reference it. This is the byte count the entry's EdDSA signature was computed over.
+appcast_length() { # <dmg basename>
+  grep -F "$1\"" "$APPCAST" | grep -F '<enclosure' \
+    | sed -n 's/.*[[:space:]]length="\([0-9]*\)".*/\1/p' | head -1 || true
+}
+
+# Guard: what we publish must be exactly what the feed signed. Sparkle validates the downloaded
+# file against the entry's edSignature, so any drift between the DMG on disk (or already in the
+# bucket) and the length the appcast records for it means the update will fail validation with
+# "The update is improperly signed and could not be validated". Refuse to publish that.
+signature_mismatch() { # <what> <expected> <actual> <where>
+  cat >&2 <<EOF
+upload-r2: $1 does not match the signed feed entry — refusing to publish.
+  appcast: $2 bytes  (what the EdDSA signature covers)
+  $4: $3 bytes
+The DMG was rebuilt or replaced after generate-appcast.sh signed it. Recover by releasing a fresh
+build number so the feed and the published bytes agree; if the mismatched bytes are already in the
+bucket, first delete that <item> block from both copies of the feed so it stops being advertised:
+  dist/appcast-$CHANNEL.xml   dist/appcast/$CHANNEL/appcast-$CHANNEL.xml
+(NUCLEIC_R2_FORCE=1 overrides this check, but the enclosure URL is served immutable/cache-forever,
+so overwriting an already-fetched object in place won't reliably reach clients.)
+EOF
+  exit 1
 }
 
 echo "▸ Uploading $CHANNEL → r2://$BUCKET"
@@ -67,13 +99,80 @@ echo "▸ Uploading $CHANNEL → r2://$BUCKET"
 # content-addressed by version → cache forever, so prior releases already in the bucket are skipped
 # (they never change): only genuinely new DMGs upload, sparing egress + ops on every re-release.
 for dmg in "${dmgs[@]}"; do
-  key="$CHANNEL/$(basename "$dmg")"
-  if already_uploaded "$key"; then
+  base="$(basename "$dmg")"
+  key="$CHANNEL/$base"
+  signed="$(appcast_length "$base")"
+  if [ -z "$signed" ]; then
+    echo "  ! $base isn't referenced by $(basename "$APPCAST") — skipping (run generate-appcast.sh $CHANNEL)" >&2
+    continue
+  fi
+  # Published objects are authoritative: once the signed bytes are in the bucket the local copy in
+  # dist/ is irrelevant (a later rebuild of an old build number is harmless and must not block a
+  # release). Only when the key is NOT yet published does the local file become what we'd publish,
+  # and only then does it have to match the length the feed signed.
+  live="$(published_length "$key")"
+  if [ -n "$live" ]; then
+    [ "$live" = "$signed" ] || signature_mismatch "$key" "$signed" "$live" "bucket"
     echo "  = $key (already uploaded — skipping)"
     continue
   fi
+  local_len="$(wc -c <"$dmg" | tr -d ' ')"
+  [ "$local_len" = "$signed" ] || signature_mismatch "$base" "$signed" "$local_len" "local "
   put "$dmg" "$key" "application/octet-stream" "public, max-age=31536000, immutable"
 done
+
+# Sparkle's binary deltas. generate_appcast writes them next to the archives it scans — the
+# per-channel staging dir, NOT dist/ — and advertises them in the feed under the same channel
+# prefix as the DMGs. They were never uploaded (this loop didn't exist and the DMG glob can't match
+# them), so every delta enclosure 404'd and every client silently fell back to the full download.
+#
+# Scope: Sparkle only ever offers deltas belonging to the item it picked, which is the NEWEST
+# applicable one — so the back-catalogue of deltas for superseded items is dead weight (2 GB+ on a
+# long-lived canary channel). Publish the newest few items' worth and report what that leaves out.
+# NUCLEIC_R2_DELTA_ITEMS=all publishes every delta present.
+STAGE="$ROOT/dist/appcast/$CHANNEL"
+DELTA_ITEMS="${NUCLEIC_R2_DELTA_ITEMS:-3}"
+shopt -s nullglob
+deltas=("$STAGE"/*.delta)
+shopt -u nullglob
+if [ "${#deltas[@]}" -gt 0 ]; then
+  # Builds whose deltas we publish: the first N <sparkle:version> values, the feed being newest-first.
+  if [ "$DELTA_ITEMS" = "all" ]; then
+    in_scope() { :; }
+  else
+    recent="$(sed -n 's/.*<sparkle:version>\([0-9]*\)<.*/\1/p' "$APPCAST" | head -n "$DELTA_ITEMS")"
+    in_scope() { printf '%s\n' "$recent" | grep -qxF "$1"; }
+  fi
+  out_of_scope=0
+  for delta in "${deltas[@]}"; do
+    base="$(basename "$delta")"
+    # "<App Name><to>-<from>.delta" — the build it updates TO decides which item owns it.
+    [[ "$base" =~ ([0-9]+)-[0-9]+\.delta$ ]] || continue
+    if ! in_scope "${BASH_REMATCH[1]}"; then
+      out_of_scope=$((out_of_scope + 1)); continue
+    fi
+    # The app name puts a space in the filename, so the feed (and the URL) percent-encode it while
+    # the bucket key keeps it literal — the custom domain decodes the path back to the key.
+    encoded="${base// /%20}"
+    key="$CHANNEL/$base"
+    signed="$(appcast_length "$encoded")"
+    if [ -z "$signed" ]; then
+      echo "  ! $base isn't referenced by $(basename "$APPCAST") — skipping (stale delta)" >&2
+      continue
+    fi
+    live="$(published_length "$CHANNEL/$encoded")"
+    if [ -n "$live" ]; then
+      [ "$live" = "$signed" ] || signature_mismatch "$key" "$signed" "$live" "bucket"
+      continue
+    fi
+    local_len="$(wc -c <"$delta" | tr -d ' ')"
+    [ "$local_len" = "$signed" ] || signature_mismatch "$base" "$signed" "$local_len" "local "
+    put "$delta" "$key" "application/octet-stream" "public, max-age=31536000, immutable"
+  done
+  [ "$out_of_scope" -eq 0 ] || echo "  · $out_of_scope delta(s) for older items not published" \
+    "(NUCLEIC_R2_DELTA_ITEMS=$DELTA_ITEMS; use 'all' to publish every delta)"
+fi
+
 # The appcast (the Sparkle feed) stays at the bucket root, where each build's baked-in SUFeedURL
 # points it. It changes each release → short cache so updates surface quickly.
 put "$APPCAST" "appcast-$CHANNEL.xml" "application/xml" "public, max-age=300"

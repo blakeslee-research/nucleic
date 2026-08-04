@@ -393,7 +393,7 @@ public actor GitWorktreeManager: WorktreeManaging {
     }
 
     /// Repo-relative files this session has changed that are **not yet present in
-    /// `target`** — its `check_conflict` footprint (the files it has "borrowed").
+    /// `target`** — its lock footprint (the files it has "borrowed").
     ///
     /// The footprint intersects "what the session itself contributed, not yet in `target`"
     /// with "what still differs from `target`'s tip": a file is held only while the session

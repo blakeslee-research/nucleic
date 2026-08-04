@@ -164,9 +164,14 @@ ios-release-canary:
 ## ios-release: alias for ios-release-beta (the public TestFlight build)
 ios-release: ios-release-beta
 
-## test: run the test suite
+## test: run the test suite (deadline-bounded; NUCLEIC_TEST_TIMEOUT=<seconds>, 0 disables)
+# Never invoke `swift test` bare here — see scripts/lib/run-tests.sh. It has no timeout, so a
+# wedged test hangs forever, and piping it through the usual `| grep … | tail` filter hides
+# that fact completely: a working run and a hung one are the same blank screen. That
+# combination cost nine hours of a shared host on 2026-08-03. The wrapper adds the deadline,
+# a heartbeat that survives the filter, and a `sample`-based post-mortem naming the hung test.
 test: swift-cache-guard
-	swift test $(SCRATCH) $(BUILDSYS)
+	@bash ./scripts/lib/run-tests.sh $(SCRATCH) $(BUILDSYS)
 
 ## clean: remove build products
 clean:

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 
 @testable import NucleicCore
@@ -99,6 +102,36 @@ struct ClaudeTokenProxyTests {
         #expect(!forwarded.headers.contains { $0.name.caseInsensitiveCompare("host") == .orderedSame })
     }
 
+    @Test func asksForAFreshTokenOnEveryRequest() async throws {
+        final class Tokens: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values = ["first", "rotated"]
+            func next() -> String? {
+                lock.lock()
+                defer { lock.unlock() }
+                return values.isEmpty ? nil : values.removeFirst()
+            }
+        }
+        let tokens = Tokens()
+        let stub = UpstreamStub { _ in Self.response(status: 200) }
+        let proxy = ClaudeTokenProxy(tokenProvider: { tokens.next() }, upstream: stub.upstream())
+        let request = Self.requestBytes(
+            headers: [("Host", "x"), ("Authorization", "Bearer stale")])
+
+        await proxy.serve(
+            reader: ScriptedReader([request]), writer: CollectingWriter())
+        #expect(stub.request?.headers.contains {
+            $0.name.caseInsensitiveCompare("authorization") == .orderedSame
+                && $0.value == "Bearer first"
+        } == true)
+        await proxy.serve(
+            reader: ScriptedReader([request]), writer: CollectingWriter())
+        #expect(stub.request?.headers.contains {
+            $0.name.caseInsensitiveCompare("authorization") == .orderedSame
+                && $0.value == "Bearer rotated"
+        } == true)
+    }
+
     @Test func leavesClientAuthWhenBrokerHasNoToken() async throws {
         // API-key mode / signed out: the broker returns nil, so an x-api-key request is untouched.
         let stub = UpstreamStub { _ in Self.response(status: 200, chunks: ["ok"]) }
@@ -170,4 +203,56 @@ struct ClaudeTokenProxyTests {
         await proxy.serve(reader: ScriptedReader([head, rest]), writer: CollectingWriter())
         #expect(String(decoding: try #require(stub.request).body, as: UTF8.self) == "1234567890")
     }
+    // MARK: - Live listener / shared ownership
+
+    #if canImport(Network) || os(Linux)
+    @Test func loopbackListenerInjectsTokenEndToEnd() async throws {
+        let stub = UpstreamStub { _ in
+            Self.response(status: 200, headers: [("content-type", "text/plain")], chunks: ["ok"])
+        }
+        let proxy = ClaudeTokenProxy(tokenProvider: { "fresh" }, upstream: stub.upstream())
+        let port = try await proxy.start()
+        do {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+            request.httpMethod = "POST"
+            request.httpBody = Data("{}".utf8)
+            request.setValue("Bearer stale", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let (body, response) = try await URLSession.shared.data(for: request)
+            #expect((response as? HTTPURLResponse)?.statusCode == 200)
+            #expect(String(decoding: body, as: UTF8.self) == "ok")
+            #expect(stub.request?.headers.contains {
+                $0.name.caseInsensitiveCompare("authorization") == .orderedSame
+                    && $0.value == "Bearer fresh"
+            } == true)
+        } catch {
+            await proxy.stop()
+            throw error
+        }
+        await proxy.stop()
+    }
+    #endif
+
+    #if canImport(Network)
+    @Test func sharedContainerProxyLivesUntilFinalLeaseReleases() async throws {
+        // AF_UNIX paths are capped at ~104 bytes on Darwin. Production uses the deliberately short
+        // Nucleic/run path; keep this fixture short too instead of nesting under macOS's long
+        // per-user temporary-directory prefix.
+        let path = "/tmp/nuc-proxy-\(UUID().uuidString.prefix(8)).sock"
+        let registry = ApprovalServerRegistry()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let first = await registry.acquireTokenProxy(
+            for: "shared", socketPath: path, tokenProvider: { "token" })
+        let second = await registry.acquireTokenProxy(
+            for: "shared", socketPath: path, tokenProvider: { "token" })
+        #expect(first && second)
+        #expect(FileManager.default.fileExists(atPath: path))
+
+        await registry.releaseTokenProxy(for: "shared")
+        #expect(FileManager.default.fileExists(atPath: path))
+        await registry.releaseTokenProxy(for: "shared")
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+    #endif
 }

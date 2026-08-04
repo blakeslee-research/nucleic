@@ -40,13 +40,61 @@ import Testing
                 == .shell("ls -la"))
     }
 
+    /// codex's shell tool is session-shaped: `exec_command` starts a process and hands back a
+    /// `session_id`, and every later line typed into it arrives as `write_stdin` — which fires no
+    /// hook for the command it carries. Verified against 0.146.0: a `tools.write_stdin(...)` on a
+    /// live session produced no `PreToolUse` call at all. Classifying it as shell text is what
+    /// keeps a session opened with a harmless command from becoming an unlocked write channel.
+    @Test func classifiesTypedStdinAsShell() {
+        #expect(
+            CodexToolGate.classify(
+                toolName: "write_stdin",
+                input: ["session_id": .number(92597), "chars": .string("echo x > notes.txt\n")])
+                == .shell("echo x > notes.txt\n"))
+        // Input that isn't a command writes nothing — it reaches the shell-write analysis and
+        // comes back clean, rather than being refused for looking unusual.
+        #expect(
+            CodexToolGate.classify(toolName: "write_stdin", input: ["chars": .string("y\n")])
+                == .shell("y\n"))
+        #expect(CodexToolGate.classify(toolName: "write_stdin", input: [:]) == .ignore)
+    }
+
+    /// `unified_exec` is codex's own name for the session-shaped shell tool (a stable, enabled
+    /// feature in 0.146.0). Its argv shape is the one `exec_command` already uses.
+    @Test func classifiesUnifiedExecAsShell() {
+        #expect(
+            CodexToolGate.classify(
+                toolName: "unified_exec",
+                input: ["input": .array([.string("bash"), .string("-lc"), .string("echo x > f")])])
+                == .shell("echo x > f"))
+    }
+
+    /// The reported bypass, end to end at the classification layer: the `apply_patch` *tool* call
+    /// is denied on a contended file, so the model re-runs the identical envelope as a shell
+    /// command. It arrives as `Bash` (confirmed against 0.146.0), and the shell-write analysis has
+    /// to find the same file the patch branch would have locked — otherwise the edit runs unlocked
+    /// and nash never sees it (codex applies the envelope internally, spawning no process).
+    @Test func aShellApplyPatchLocksTheSameFileAsTheToolCall() {
+        let envelope =
+            "*** Begin Patch\n*** Update File: Sources/App/Auth.swift\n@@\n-old\n+new\n"
+            + "*** End Patch\n"
+        #expect(
+            CodexToolGate.classify(toolName: "apply_patch", input: ["command": .string(envelope)])
+                == .patch(["Sources/App/Auth.swift"]))
+
+        let shell = "apply_patch <<'EOF'\n\(envelope)EOF\n"
+        #expect(CodexToolGate.classify(toolName: "Bash", input: ["command": .string(shell)])
+            == .shell(shell))
+        #expect(
+            WorktreeMutationGuard.lockableWrites(command: shell, workdir: "/w/repo")
+                == ["/w/repo/Sources/App/Auth.swift"])
+    }
+
     @Test func ignoresEverythingThatIsNotAMutation() {
         // A tool the gate doesn't know must never invent a lock — the hook fires for every call.
         #expect(CodexToolGate.classify(toolName: "web_search", input: ["query": "x"]) == .ignore)
         #expect(CodexToolGate.classify(toolName: "update_plan", input: [:]) == .ignore)
         #expect(CodexToolGate.classify(toolName: "view_image", input: ["path": "a.png"]) == .ignore)
-        #expect(
-            CodexToolGate.classify(toolName: "mcp__nucleic__check_conflict", input: [:]) == .ignore)
         // Right tool, unreadable input → ignore rather than a spurious denial.
         #expect(CodexToolGate.classify(toolName: "apply_patch", input: [:]) == .ignore)
         #expect(CodexToolGate.classify(toolName: "Bash", input: [:]) == .ignore)

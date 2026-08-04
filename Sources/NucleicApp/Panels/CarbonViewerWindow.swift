@@ -46,6 +46,14 @@ enum CarbonSettings {
 
     static let storageModeKey = "nucleic.carbon.storageMode"
 
+    /// The persisted storage role, resolved with the same `.optimize` fallback the panes use —
+    /// one accessor so launch seeding (`NucleicApp`) and the Settings pane's pushes agree on
+    /// what "unset" means (it gates `SessionStorageCompressionPolicy.resolvedInterval`).
+    static var storedStorageMode: CarbonStorageMode {
+        CarbonStorageMode(
+            rawValue: UserDefaults.standard.string(forKey: storageModeKey) ?? "") ?? .optimize
+    }
+
     static let diskCapGiBKey = "nucleic.carbon.diskCapGiB"
     static let diskCapGiBDefault = 2
 

@@ -1,5 +1,8 @@
 .build/
 .build-verify/
+# Any other ad-hoc `--build-path` tree (BUILD.md says not to use them, but a 4.8 GB
+# .build-host was committed on 2026-08-03 and made every git op crawl — never again).
+.build-*/
 dist/
 .nucleic-spike/
 *.xcodeproj

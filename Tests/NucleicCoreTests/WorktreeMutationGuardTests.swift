@@ -141,6 +141,173 @@ struct WorktreeMutationGuardTests {
         #expect(reason?.contains("locked") == true)
     }
 
+    // MARK: `apply_patch` run from the shell
+    //
+    // The bypass this whole section exists for: a Codex session denied on the `apply_patch` *tool*
+    // re-ran the identical envelope as a shell command, and the guard — which modeled only
+    // redirection and in-place editors — read it as writing nothing, so it ran unlocked. nash
+    // can't backstop that either: codex applies the envelope internally, spawning no process at
+    // all, so there is no `redirect` event to claim afterwards.
+
+    @Test func namesTheFilesAShellApplyPatchWrites() {
+        let patch = """
+            apply_patch <<'EOF'
+            *** Begin Patch
+            *** Update File: Sources/Foo.swift
+            @@
+            -old
+            +new
+            *** End Patch
+            EOF
+            """
+        #expect(writes(patch) == ["Sources/Foo.swift"])
+        #expect(!denied(patch))
+    }
+
+    @Test func readsEveryOperationInAShellPatchEnvelope() {
+        let patch = """
+            apply_patch <<'EOF'
+            *** Begin Patch
+            *** Add File: a.txt
+            *** Delete File: b.txt
+            *** Move to: c.txt
+            *** End Patch
+            EOF
+            """
+        #expect(writes(patch) == ["a.txt", "b.txt", "c.txt"])
+    }
+
+    /// The envelope's paths are relative to the directory the command runs in, like any other
+    /// target — and the patch body is a heredoc, so nothing inside it parses as shell.
+    @Test func resolvesShellPatchPathsAgainstTheCurrentDirectory() {
+        let patch = """
+            cd Sources && apply_patch <<'EOF'
+            *** Begin Patch
+            *** Update File: Foo.swift
+            +echo pwned > leaked.txt
+            *** End Patch
+            EOF
+            """
+        #expect(writes(patch) == ["Sources/Foo.swift"])
+    }
+
+    /// An envelope Nucleic can't see (piped in, or read from a file) names no paths to lock.
+    @Test func deniesAShellApplyPatchWhoseEnvelopeIsHidden() {
+        #expect(denied("apply_patch < patch.txt"))
+        #expect(writes("apply_patch < patch.txt").isEmpty)
+    }
+
+    // MARK: Copy / move / link
+
+    @Test func namesCopyAndMoveDestinations() {
+        #expect(writes("cp /tmp/new.swift Sources/Foo.swift") == ["Sources/Foo.swift"])
+        #expect(writes("mv /tmp/new.swift Sources/Foo.swift") == ["Sources/Foo.swift"])
+        #expect(writes("mv Sources/Old.swift Sources/New.swift") == ["Sources/New.swift"])
+        #expect(writes("install -m 644 /tmp/new.swift Sources/Foo.swift") == ["Sources/Foo.swift"])
+        #expect(writes("ln -sf /tmp/other Sources/Foo.swift") == ["Sources/Foo.swift"])
+        #expect(writes("rsync /tmp/one.txt Sources/one.txt") == ["Sources/one.txt"])
+    }
+
+    /// A destination *directory* still names the file that lands in it — `dir/basename(source)` —
+    /// so a copy into one locks rather than being refused.
+    @Test func namesFilesCopiedIntoADirectory() {
+        #expect(writes("cp a.swift Sources/") == ["Sources/a.swift"])
+        #expect(writes("cp a.swift b.swift Sources") == ["Sources/a.swift", "Sources/b.swift"])
+        #expect(writes("cp -t Sources a.swift b.swift") == ["Sources/a.swift", "Sources/b.swift"])
+    }
+
+    /// A recursive copy writes whatever the source tree holds, which we'd have to walk to know.
+    @Test func deniesRecursiveCopiesIntoTheWorktree() {
+        #expect(denied("cp -r /tmp/gen Sources/gen"))
+        #expect(denied("rsync -a /tmp/src/ Sources/"))
+        #expect(denied("mv Sources/Foo.swift $DEST"))
+        // …but a copy *out* of the worktree writes no worktree file, recursive or not.
+        #expect(!denied("cp -r Sources /tmp/backup"))
+        #expect(writes("cp Sources/Foo.swift /tmp/backup.swift").isEmpty)
+        #expect(writes("install -d build/artifacts").isEmpty)
+    }
+
+    // MARK: VCS content restores
+
+    /// A diff applied by git puts its targets inside the patch, exactly as `patch` does.
+    @Test func deniesAppliedDiffsAndStashedContent() {
+        #expect(denied("git apply /tmp/patch.diff"))
+        #expect(denied("git am /tmp/mail.patch"))
+        #expect(denied("git stash pop"))
+        #expect(!denied("git apply --check /tmp/patch.diff"))  // inspection writes nothing
+        #expect(!denied("git stash"))
+    }
+
+    @Test func namesRestoredPathsAndLeavesBranchOpsAlone() {
+        #expect(writes("git checkout -- Sources/Foo.swift") == ["Sources/Foo.swift"])
+        #expect(writes("git checkout HEAD~1 Sources/Foo.swift") == ["Sources/Foo.swift"])
+        #expect(writes("git restore Sources/Foo.swift") == ["Sources/Foo.swift"])
+        #expect(writes("git restore --staged Sources/Foo.swift").isEmpty)  // index only
+        #expect(writes("git checkout dev").isEmpty)
+        #expect(writes("git checkout -b feature/x").isEmpty)
+        // A pathspec naming a set rather than a file can't be locked.
+        #expect(denied("git restore ."))
+        #expect(denied("git checkout -- Sources/*.swift"))
+    }
+
+    // MARK: Inline interpreter programs
+
+    @Test func namesFilesAnInlineProgramWrites() {
+        #expect(writes(#"python3 -c "open('Sources/Foo.swift','w').write('x')""#) == ["Sources/Foo.swift"])
+        #expect(writes(#"node -e "require('fs').writeFileSync('Sources/Foo.swift','x')""#) == ["Sources/Foo.swift"])
+        #expect(writes(#"ruby -e "File.write('notes.md', 'x')""#) == ["notes.md"])
+        #expect(writes(#"perl -e "open(FH, '>', 'out.txt'); print FH 'x';""#) == ["out.txt"])
+        #expect(writes(#"python3 -c "from pathlib import Path; Path('Sources/Foo.swift').write_text('x')""#)
+            == ["Sources/Foo.swift"])
+        #expect(writes(#"python3 -c "import shutil; shutil.copy('/tmp/a', 'Sources/Foo.swift')""#)
+            == ["Sources/Foo.swift"])
+    }
+
+    /// A program read from stdin is just as visible as one passed with `-c`.
+    @Test func readsAnInlineProgramFromAHeredoc() {
+        let command = """
+            python3 - <<'PY'
+            open('Sources/Foo.swift','w').write('x')
+            PY
+            """
+        #expect(writes(command) == ["Sources/Foo.swift"])
+    }
+
+    /// The overwhelming majority of one-liners read, compute, or print. None of them are edits,
+    /// and dragging them into the lock system would be the same mistake as locking `make`'s output.
+    @Test func leavesReadOnlyInlineProgramsAlone() {
+        #expect(writes(#"python3 -c "print(1+1)""#).isEmpty)
+        #expect(writes(#"python3 -c "import json; d=json.load(open('in.json')); print(d)""#).isEmpty)
+        #expect(writes(#"python3 -c "open('a.txt').read()""#).isEmpty)
+        #expect(writes(#"node -e "console.log(42)""#).isEmpty)
+        #expect(writes(#"node -e "require('fs').readFileSync('a.txt')""#).isEmpty)
+        #expect(!denied(#"python3 -c "print(1+1)""#))
+        // A program in a *file* isn't visible at all, and is ordinary tooling far more often than
+        // it is an edit — same posture as `bash script.sh`.
+        #expect(writes("python3 build.py").isEmpty)
+        #expect(writes("python3 -m pytest tests").isEmpty)
+    }
+
+    /// A program that writes through a path it builds at runtime can't be locked — the same rule
+    /// `echo … > $OUT` gets. Scratch destinations stay exempt.
+    @Test func deniesInlineWritesToAnUnreadableTarget() {
+        #expect(denied(#"python3 -c "open(dest,'w').write(x)""#))
+        #expect(!denied(#"python3 -c "open('/tmp/scratch.txt','w').write('x')""#))
+        #expect(writes(#"python3 -c "open('/tmp/scratch.txt','w').write('x')""#).isEmpty)
+    }
+
+    // MARK: Nested shells
+
+    /// One more layer of shell hides nothing: the payload is a command line in its own right.
+    @Test func analyzesNestedShellPayloads() {
+        #expect(writes("bash -c 'echo x > Sources/Foo.swift'") == ["Sources/Foo.swift"])
+        #expect(writes("sudo sh -c 'sed -i s/a/b/ Sources/Foo.swift'") == ["Sources/Foo.swift"])
+        #expect(writes("bash -lc 'cd Sources && echo x > Foo.swift'") == ["Sources/Foo.swift"])
+        #expect(writes(#"bash -c "bash -c 'echo x > deep.txt'""#) == ["deep.txt"])
+        #expect(denied("bash -c 'echo x > $OUT'"))
+        #expect(writes("bash script.sh").isEmpty)
+    }
+
     // MARK: Resolving to lockable paths
 
     @Test func lockableWritesResolveAgainstTheWorkdir() {

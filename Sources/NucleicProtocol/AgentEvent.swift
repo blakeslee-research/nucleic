@@ -311,10 +311,17 @@ public struct RunFinished: Sendable, Codable, Equatable {
     public enum Outcome: String, Sendable, Codable {
         case completed, interrupted, errored, maxTurns
     }
+    /// Why an interrupted run was stopped. `nil` is the ordinary Stop action; a value lets
+    /// transcript surfaces explain a more specific user intent without adding a new lifecycle
+    /// outcome that older readers would reject.
+    public enum InterruptionReason: String, Sendable, Codable {
+        case sendQueuedMessages
+    }
     public let outcome: Outcome
     public let finalText: String?
     public let totalUsage: Usage?
     public let durationMs: Int?
+    public let interruptionReason: InterruptionReason?
     /// The turn ended with a background watch (`nucleic_monitor`) still armed: the agent isn't
     /// done and isn't blocked on the user — it's waiting to be re-invoked when the watch fires.
     /// Refines the settled `.awaitingInput` into a "Monitoring…" disposition and suppresses the
@@ -324,17 +331,19 @@ public struct RunFinished: Sendable, Codable, Equatable {
 
     public init(
         outcome: Outcome, finalText: String? = nil, totalUsage: Usage? = nil,
-        durationMs: Int? = nil, waitingOnBackground: Bool = false
+        durationMs: Int? = nil, waitingOnBackground: Bool = false,
+        interruptionReason: InterruptionReason? = nil
     ) {
         self.outcome = outcome
         self.finalText = finalText
         self.totalUsage = totalUsage
         self.durationMs = durationMs
         self.waitingOnBackground = waitingOnBackground
+        self.interruptionReason = interruptionReason
     }
 
     private enum CodingKeys: String, CodingKey {
-        case outcome, finalText, totalUsage, durationMs, waitingOnBackground
+        case outcome, finalText, totalUsage, durationMs, waitingOnBackground, interruptionReason
     }
 
     // Custom decode so `waitingOnBackground` defaults to false when absent — older persisted
@@ -347,6 +356,8 @@ public struct RunFinished: Sendable, Codable, Equatable {
         totalUsage = try c.decodeIfPresent(Usage.self, forKey: .totalUsage)
         durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
         waitingOnBackground = try c.decodeIfPresent(Bool.self, forKey: .waitingOnBackground) ?? false
+        interruptionReason = try c.decodeIfPresent(
+            InterruptionReason.self, forKey: .interruptionReason)
     }
 }
 

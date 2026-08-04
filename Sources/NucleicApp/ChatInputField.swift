@@ -193,6 +193,12 @@ struct ChatInputField: NSViewRepresentable {
         return scroll
     }
 
+    /// Drop the field's undo history before the text view goes away, so no action can outlive
+    /// the view it would act on. See `Coordinator.fieldUndoManager`.
+    static func dismantleNSView(_ scroll: HeightTrackingScrollView, coordinator: Coordinator) {
+        coordinator.fieldUndoManager.removeAllActions()
+    }
+
     func updateNSView(_ scroll: HeightTrackingScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scroll.documentView as? ComposerTextView else { return }
@@ -275,8 +281,23 @@ struct ChatInputField: NSViewRepresentable {
         /// Coalesces TextKit fitting to the next run-loop turn. Native text insertion completes
         /// immediately; a burst of key events pays at most one `ensureLayout` pass per turn.
         private var heightRecomputeScheduled = false
+        /// Undo history private to this field, handed to the text view by `undoManager(for:)`.
+        ///
+        /// Left to itself an `NSTextView` registers its edits with the *window's* undo manager —
+        /// one stack shared by every composer, code block, and file editor in that window — and
+        /// AppKit's registrations neither retain the text view they act on nor unregister when it
+        /// goes away. A composer torn down by SwiftUI (switching sessions, closing the ⌘N overlay,
+        /// dismissing the quick-capture box) therefore left live actions behind pointing at freed
+        /// memory, and pressing ⌘Z past the current field's own edits popped one and messaged that
+        /// dangling pointer: `-[_NSUndoStack popAndInvoke]` → `EXC_BAD_ACCESS`.
+        ///
+        /// Owning the stack here scopes undo to the field being typed in — which is also what the
+        /// user means by ⌘Z in a composer — and lets it die with the view that registered it.
+        let fieldUndoManager = UndoManager()
 
         init(_ parent: ChatInputField) { self.parent = parent }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { fieldUndoManager }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
@@ -470,6 +491,11 @@ final class ComposerTextView: NSTextView {
     /// end; clamping also makes this safe when the replacement is shorter than the old draft.
     func replaceString(_ replacement: String, preservingSelection: Bool) {
         let ranges = selectedRanges
+        // Assigning `string` bypasses the undo machinery, so every action already on the stack
+        // describes a buffer that no longer exists — replaying one would apply a stale range to
+        // different (often shorter) text. An external replacement — the draft cleared after send,
+        // or swapped when SwiftUI reuses this field for another session — ends the undo history.
+        undoManager?.removeAllActions()
         string = replacement
         guard preservingSelection else { return }
 

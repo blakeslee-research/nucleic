@@ -53,9 +53,6 @@ struct StartChatComposer: View {
     /// The stop under the finger mid-drag, so the route line follows it before the binding
     /// commits on release. `nil` between gestures.
     @State private var intelligencePreview: Int?
-    /// A concrete pair pinned from the route line, which suspends routing for this chat only.
-    @State private var pinnedModel: String?
-    @State private var pinnedEffort: String?
     // Advanced options (the Mac new-session sheet's base branch + worktree fields). Now reached
     // from the `⋯` menu rather than a disclosed row — they're set once per project, not per chat.
     @State private var showOptions = false
@@ -114,17 +111,25 @@ struct StartChatComposer: View {
         // Mac composer's `effectiveBranch`), rather than sitting as an empty placeholder.
         .onAppear(perform: syncToProject)
         .onChange(of: projectID) { _, _ in syncToProject() }
+        // Restore the rail once the host's ladder is in hand. Keyed on the catalog because it
+        // arrives with the welcome, often after this view first appears — seeding on `onAppear`
+        // alone would clamp a remembered stop against an empty ladder and fall back to the default.
+        .task(id: store.intelligenceCatalog) {
+            guard store.routesIntelligence else { return }
+            intelligence = store.newChatIntelligenceLevel
+            orchestra = store.newChatOrchestra
+        }
         // Orchestra is a rail position on screen but the effort sentinel on the wire; keep the two
         // in step here so the start path below needs no special case.
         .onChange(of: orchestra) { _, on in
             effort = on
                 ? store.modelCatalog.orchestraSentinelOrFallback
                 : (store.modelCatalog.offeredEfforts(forModel: model).last ?? MobileEfforts.fallback)
+            store.setNewChatOrchestra(on)
         }
-        // Remember the stop per project scope, exactly as the draft text is remembered: coming
-        // back to the same repo shouldn't silently reset a level the user chose deliberately.
+        // One remembered stop for the composer, not one per project — see `newChatIntelligenceLevel`.
         .onChange(of: intelligence) { _, level in
-            store.setNewChatIntelligenceLevel(lockedProject?.id ?? projectID, level)
+            store.setNewChatIntelligenceLevel(level)
         }
         // Switching to a model with a lower effort cap can't leave an unsupported level selected.
         .onChange(of: model) { _, newModel in
@@ -260,9 +265,12 @@ struct StartChatComposer: View {
 
     // MARK: - Row 3: how much intelligence
 
-    /// The rail and its route line — or, on a host that doesn't route, the model and effort menus
-    /// it replaces. Placed last so it sits closest to the thumb: it's the control most likely to
-    /// be adjusted in the moment before sending.
+    /// The rail and its (static) route line — or, on a host that doesn't route, the model and
+    /// effort menus it replaces. Placed last so it sits closest to the thumb: it's the control
+    /// most likely to be adjusted in the moment before sending.
+    ///
+    /// With the rail on, the rail is the *only* control here — the route line below it is a
+    /// readout, and manual model/effort selection is off. The two are alternatives, not layers.
     @ViewBuilder
     private var intelligenceRow: some View {
         if store.routesIntelligence {
@@ -271,41 +279,26 @@ struct StartChatComposer: View {
                     level: $intelligence,
                     orchestra: $orchestra,
                     catalog: store.intelligenceCatalog,
-                    enabled: store.canControl && pinnedModel == nil,
-                    orchestraAvailable: controlled,
+                    enabled: store.canControl,
+                    // Always offered. Orchestra used to be gated on the project being under
+                    // Nucleic Control, which meant the constellation appeared and vanished as the
+                    // project picker moved — the rail changing shape under the user's thumb for a
+                    // reason nothing on screen explained.
+                    orchestraAvailable: store.intelligenceCatalog.orchestraAvailable,
                     composerText: draft,
                     routeDescription: store.intelligenceRouteDescription(
                         for: draft, level: previewLevel),
-                    unavailableReason: railUnavailableReason,
+                    unavailableReason: store.canControl ? nil : "This device is view-only.",
                     onPreviewChanged: { intelligencePreview = $0 })
                 IntelligenceRouteLine(
                     level: previewLevel,
                     orchestra: orchestra,
                     catalog: store.intelligenceCatalog,
-                    route: previewRoute,
-                    orchestraAvailable: controlled,
-                    enabled: store.canControl,
-                    onSelect: { level, wantsOrchestra in
-                        pinnedModel = nil
-                        pinnedEffort = nil
-                        intelligence = level
-                        orchestra = wantsOrchestra
-                    },
-                    onSelectRoute: { model, effort in
-                        // A deliberate pin suspends routing for this chat only — the rail stays on
-                        // screen at the stop it was, dimmed, and the route line says it's pinned.
-                        pinnedModel = model
-                        pinnedEffort = effort
-                        orchestra = false
-                    },
-                    modelCatalog: store.modelCatalog,
-                    manualSelection: pinnedModel.flatMap { model in
-                        pinnedEffort.map { (model: model, effort: $0) }
-                    },
-                    onResumeRouting: {
-                        pinnedModel = nil
-                        pinnedEffort = nil
-                    })
+                    model: previewRoute?.model,
+                    effort: previewRoute?.effort,
+                    unavailableReason: previewRoute?.isAvailable == false
+                        ? "at its usage limit" : nil,
+                    modelCatalog: store.modelCatalog)
             }
         } else {
             // No routing on this host (older Mac, or the Settings toggle off) — the pair of menus
@@ -327,18 +320,7 @@ struct StartChatComposer: View {
         store.intelligenceRoute(for: draft, level: previewLevel)
     }
 
-    private var orchestraActive: Bool { controlled && (orchestra || MobileEfforts.isOrchestra(effort)) }
-
-    /// Why the rail is inert, when it is. Dimming alone says "unavailable" but not why, and a
-    /// phone has no tooltip to fill the gap — so this rides the accessibility value and the
-    /// route line both.
-    private var railUnavailableReason: String? {
-        if !store.canControl { return "This device is view-only." }
-        if pinnedModel != nil {
-            return "A model is pinned for this chat. Choose Automatic Routing to use the rail."
-        }
-        return nil
-    }
+    private var orchestraActive: Bool { orchestra || MobileEfforts.isOrchestra(effort) }
 
     private var canStart: Bool {
         selected != nil && store.canControl
@@ -347,15 +329,15 @@ struct StartChatComposer: View {
 
     /// Start the chat. When the rail is driving, the request carries the **stop** and no model:
     /// the host classifies the real prompt with its own stack and picks the pair, so the phone
-    /// never pins a worse model than the Mac would have (see `RemoteIntelligence`). A pinned pair
-    /// — or a host that doesn't route — sends the concrete values instead.
+    /// never pins a worse model than the Mac would have (see `RemoteIntelligence`). A host that
+    /// doesn't route sends the concrete values from its manual menus instead.
     private func start() {
         guard let project = selected else { return }
-        let routed = store.routesIntelligence && pinnedModel == nil && !orchestra
-        let sentModel = routed ? nil : (pinnedModel ?? model)
+        let routed = store.routesIntelligence && !orchestra
+        let sentModel = routed ? nil : model
         let sentEffort = orchestra
             ? store.modelCatalog.orchestraSentinelOrFallback
-            : (routed ? nil : (pinnedEffort ?? effort))
+            : (routed ? nil : effort)
         let sentLevel = store.routesIntelligence ? intelligence : nil
 
         if runOnMesh && meshAvailable {
@@ -378,17 +360,15 @@ struct StartChatComposer: View {
         onStart?()
     }
 
-    /// Sync the composer to the freshly-selected project: show its default branch as the base,
-    /// restore the rail's remembered stop for this scope, and resolve a carried-over Orchestra
-    /// selection down to a real level when the new project isn't under Nucleic Control (Orchestra
-    /// can't run there — mirrors the Mac's `effectiveEffort`).
+    /// Sync the composer to the freshly-selected project.
+    ///
+    /// Only the base branch is project-derived. The rail is deliberately *not* touched here: how
+    /// much capability you want is a property of the person and the moment, not of the repo, and
+    /// re-seeding it per project meant the bar visibly jumped every time the picker moved — and
+    /// silently downgraded a level you'd just chosen. Orchestra likewise survives the switch now
+    /// that it's offered everywhere.
     private func syncToProject() {
         baseBranch = selected?.defaultBranch ?? ""
-        intelligence = store.newChatIntelligenceLevel(lockedProject?.id ?? projectID)
-        if !controlled { orchestra = false }
-        if MobileEfforts.isOrchestra(effort), !controlled {
-            effort = store.modelCatalog.offeredEfforts(forModel: model).last ?? MobileEfforts.fallback
-        }
     }
 }
 

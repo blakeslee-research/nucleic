@@ -102,6 +102,53 @@ struct ConflictDetectorTests {
         #expect(AppStore.divergentHeldPaths(held: ["a/b"], unmerged: ["/"]) == ["a/b"])
         #expect(AppStore.divergentHeldPaths(held: ["/"], unmerged: ["a/b"]) == ["/"])
         #expect(AppStore.divergentHeldPaths(held: [""], unmerged: ["a"]).isEmpty)
+        // An empty held path must stay unresolved even when git reports an empty entry: the
+        // exact-match fast path is guarded on emptiness precisely because `pathsOverlap("", "")`
+        // is false, and the two must not disagree.
+        #expect(AppStore.divergentHeldPaths(held: [""], unmerged: [""]).isEmpty)
+    }
+
+    // The vocabularies the exact-match fast path must NOT swallow: git never emits a directory,
+    // and it reports a submodule only as its gitlink. Both resolve solely through the
+    // componentwise scan, so a fast path that shadowed them would silently free a live lock.
+    @Test func divergentHeldPathsResolvesDirectoriesAndGitlinks() {
+        // Held DIRECTORY, unmerged work beneath it — no verbatim match anywhere.
+        #expect(
+            AppStore.divergentHeldPaths(held: ["src/auth"], unmerged: ["src/auth/Login.swift"])
+                == ["src/auth"])
+        // Held file INSIDE a submodule; git reports only the gitlink above it.
+        #expect(
+            AppStore.divergentHeldPaths(held: ["sub/deep/x.swift"], unmerged: ["sub"])
+                == ["sub/deep/x.swift"])
+        // Component boundaries survive both paths through the function.
+        #expect(AppStore.divergentHeldPaths(held: ["src"], unmerged: ["src2/x"]).isEmpty)
+        #expect(AppStore.divergentHeldPaths(held: ["a/bc"], unmerged: ["a/b"]).isEmpty)
+        // A non-canonical held spelling still matches its canonical unmerged twin (it misses the
+        // hash lookup and is answered by the scan).
+        #expect(AppStore.divergentHeldPaths(held: ["/a//b/"], unmerged: ["a/b"]) == ["/a//b/"])
+        // Mixed set: only the overlapping members come back, keyed by their ORIGINAL spelling.
+        let held: Set<String> = ["src/auth", "docs/README.md", "sub/deep/x.swift", "unrelated/y"]
+        #expect(
+            AppStore.divergentHeldPaths(
+                held: held, unmerged: ["src/auth/Login.swift", "sub", "docs/README.md"])
+                == ["src/auth", "docs/README.md", "sub/deep/x.swift"])
+    }
+
+    // The reconcile poll's real shape: a handful of held paths against a trunk's whole divergence.
+    // Guards the cost model the rewrite is built on — the work must stay proportional to `held`,
+    // not to `unmerged` — while still agreeing with the brute-force oracle.
+    @Test func divergentHeldPathsScalesWithHeldNotUnmerged() {
+        let unmerged = Set((0..<4000).map { "Sources/Module\($0 % 40)/File\($0).swift" })
+        let held: Set<String> = [
+            "Sources/Module7/File247.swift",  // exact match (hash lookup)
+            "Sources/Module7",  // held directory (scan)
+            "Sources/Module40/Nope.swift",  // no overlap — scans all of `unmerged`
+            "",  // empty: never divergent
+        ]
+        let fast = AppStore.divergentHeldPaths(held: held, unmerged: unmerged)
+        let brute = held.filter { h in unmerged.contains { ConflictDetector.pathsOverlap(h, $0) } }
+        #expect(fast == brute)
+        #expect(fast == ["Sources/Module7/File247.swift", "Sources/Module7"])
     }
 
     @Test func noOverlapYieldsNoMatches() {

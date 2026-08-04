@@ -313,6 +313,20 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
 }
 
 extension Session {
+    /// Whether the chat's work is **Done** — a finished run, or an interactive chat whose
+    /// last turn was classified `.completed` (by the agent or the user's "Mark Done").
+    /// The persisted-record mirror of ``SessionSummary/isCompleted`` (the property behind
+    /// the sidebar's "Done" label), for callers that hold a `Session` rather than a live
+    /// summary — e.g. the archived-worktree cleanup sweep, which must not reclaim the
+    /// checkout of a chat that was archived mid-conversation.
+    public var isCompleted: Bool {
+        switch status {
+        case .finished: return true
+        case .awaitingInput: return lastTurnDisposition == .completed
+        default: return false
+        }
+    }
+
     /// The branch this session's work autoship-merges (and manually integrates) into. Resolves
     /// the per-session override (`shipBranch`) first, then the project-wide `autoShipBranch`,
     /// then the legacy default — the branch this session forked from (`parentRef`), falling back

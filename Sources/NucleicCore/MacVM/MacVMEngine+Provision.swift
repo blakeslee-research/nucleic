@@ -770,8 +770,13 @@ extension MacVMEngine {
         try fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
 
         // Stage any user-picked `.app` bundles (Settings → "Included apps") into a `user-apps/`
-        // subdir of the share; the provisioner copies each into the guest's `/Applications`. Best
-        // effort per bundle — a copy that fails (bad/huge bundle) just doesn't make it into the base.
+        // subdir of the share, each as a single `<Name>.app.tar`; the provisioner unpacks them into the
+        // guest's `/Applications`. Best effort per bundle — a bundle that can't be archived (bad/huge)
+        // just doesn't make it into the base.
+        //
+        // An ARCHIVE, not a copied tree, because the share is virtiofs: reading a bundle out of it file
+        // by file cannot preserve it (see ``stageAppArchive(at:into:)`` — `ELOOP` on every symlink, and
+        // a silently damaged Xcode at the end of it). Archiving keeps all the per-file reads on APFS.
         //
         // The set is the current Settings selection UNIONED with `carryAppPaths` — the apps recorded on
         // the base being replaced/reprovisioned — so an app the user had installed here but has since
@@ -815,13 +820,28 @@ extension MacVMEngine {
         if !stagedApps.isEmpty {
             let userAppsDir = stageDir.appendingPathComponent("user-apps", isDirectory: true)
             try fm.createDirectory(at: userAppsDir, withIntermediateDirectories: true)
+            // The required Xcode is checked at its SOURCE, before it is archived — the archive itself
+            // can't be inspected cheaply (finding one member in a multi-GB tar means reading the whole
+            // file), and a source that is already incomplete is the failure worth naming.
+            let xcodeSource = URL(fileURLWithPath: requiredXcode)
+            guard
+                fm.isExecutableFile(
+                    atPath: xcodeSource.appendingPathComponent(
+                        "Contents/Developer/usr/bin/xcodebuild"
+                    ).path)
+            else {
+                throw MacVMError.provisionFailed(
+                    "the host's \(xcodeSource.lastPathComponent) is incomplete "
+                        + "(Contents/Developer/usr/bin/xcodebuild is missing); "
+                        + "the macOS base was not published.")
+            }
             for path in stagedApps {
                 let src = URL(fileURLWithPath: path)
-                let destination = userAppsDir.appendingPathComponent(src.lastPathComponent)
                 do {
-                    try fm.copyItem(at: src, to: destination)
+                    try Self.stageAppArchive(at: src, into: userAppsDir)
                 } catch {
-                    try? fm.removeItem(at: destination)
+                    try? fm.removeItem(
+                        at: userAppsDir.appendingPathComponent(Self.stagedArchiveName(forBundleAt: src)))
                     if path == requiredXcode {
                         throw MacVMError.provisionFailed(
                             "could not stage the required \(src.lastPathComponent) into the macOS "
@@ -832,13 +852,13 @@ extension MacVMEngine {
                     provisionLog.warning("\(message, privacy: .public)")
                 }
             }
-            let stagedXcodebuild = userAppsDir
-                .appendingPathComponent(URL(fileURLWithPath: requiredXcode).lastPathComponent)
-                .appendingPathComponent("Contents/Developer/usr/bin/xcodebuild")
-            guard fm.isExecutableFile(atPath: stagedXcodebuild.path) else {
+            let stagedXcodeArchive = userAppsDir.appendingPathComponent(
+                Self.stagedArchiveName(forBundleAt: xcodeSource))
+            let stagedBytes =
+                (try? fm.attributesOfItem(atPath: stagedXcodeArchive.path))?[.size] as? UInt64
+            guard let stagedBytes, stagedBytes > 0 else {
                 throw MacVMError.provisionFailed(
-                    "the staged \(URL(fileURLWithPath: requiredXcode).lastPathComponent) is "
-                        + "incomplete (Contents/Developer/usr/bin/xcodebuild is missing); "
+                    "the staged \(stagedXcodeArchive.lastPathComponent) is missing or empty; "
                         + "the macOS base was not published.")
             }
         }

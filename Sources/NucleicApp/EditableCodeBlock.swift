@@ -360,6 +360,12 @@ private struct CodeBlockEditor: NSViewRepresentable {
         return scroll
     }
 
+    /// Drop the block's undo history before the text view goes away, so no action can outlive
+    /// the view it would act on. See `Coordinator.blockUndoManager`.
+    static func dismantleNSView(_ scroll: CodeBlockScrollView, coordinator: Coordinator) {
+        coordinator.blockUndoManager.removeAllActions()
+    }
+
     func updateNSView(_ scroll: CodeBlockScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scroll.documentView as? NSTextView else { return }
@@ -368,6 +374,10 @@ private struct CodeBlockEditor: NSViewRepresentable {
         // in range rather than letting AppKit fling it to the end of a shorter buffer.
         if textView.string != text {
             let caret = textView.selectedRange()
+            // Assigning `string` bypasses the undo machinery, so the stack now describes a buffer
+            // that is gone. Notably this is the block's own Undo button reverting to the agent's
+            // original: ⌘Z afterwards must not replay edits recorded against the discarded text.
+            textView.undoManager?.removeAllActions()
             textView.string = text
             let length = (text as NSString).length
             textView.setSelectedRange(NSRange(location: min(caret.location, length), length: 0))
@@ -379,8 +389,15 @@ private struct CodeBlockEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: CodeBlockEditor
         weak var textView: NSTextView?
+        /// Undo history private to this block rather than the window's shared stack — the same
+        /// reason the composer owns its own; see `ChatInputField.Coordinator.fieldUndoManager`.
+        /// A transcript scrolls editable blocks in and out of existence constantly, so this is
+        /// the biggest source of undo actions that would otherwise outlive their text view.
+        let blockUndoManager = UndoManager()
 
         init(_ parent: CodeBlockEditor) { self.parent = parent }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { blockUndoManager }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }

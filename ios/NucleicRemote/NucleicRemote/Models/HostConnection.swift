@@ -38,6 +38,11 @@ final class HostConnection {
     /// This host's per-provider install/auth state (remote agent sign-in) — pushed post-hello
     /// and on every change; feeds Settings ▸ Agent Accounts.
     private(set) var agentAuthStatuses: [WireProviderAuthStatus] = []
+    /// Whether this connection has already taken its post-hello auth snapshot. The snapshot is
+    /// just "how things stand"; every *later* push follows a credential change on that host, which
+    /// is the only way this phone learns a sign-in happened somewhere else. Reset per client, so a
+    /// reconnect's snapshot is never mistaken for a change.
+    private var didReceiveAgentAuthSnapshot = false
     /// This host's credential-sealing X25519 public key, from its post-hello `credentialNeeded`
     /// push — what the phone seals an API key to (REMOTE_AGENT_LOGIN §8). Nil until pushed.
     private(set) var credentialSealingKey: Data?
@@ -156,6 +161,10 @@ final class HostConnection {
         var agentLoginChallenge: (WireAgentLoginChallenge) -> Void = { _ in }
         /// The definitive outcome of this phone's sign-in attempt, keyed by requestID.
         var agentLoginResult: (WireAgentLoginResult) -> Void = { _ in }
+        /// A credential landed on this host *after* the post-hello snapshot — a sign-in completed
+        /// on another device, a mesh mirror, an API key set — carrying the providers that now hold
+        /// one. RemoteStore treats it exactly like this phone's own completed sign-in.
+        var agentAuthRefreshed: ([AgentLoginProvider]) -> Void = { _ in }
         /// The phone vault changed under this connection — kinds landed from a
         /// `credentialUpdate` or cleared by a mesh-wide deletion. RemoteStore refreshes the
         /// held-kinds mirror the Settings surface reads.
@@ -899,8 +908,19 @@ final class HostConnection {
         case .agentAuthStatus(let statuses):
             // Per-provider install/auth state (pushed post-hello and on change) — feeds the
             // Agent Accounts list and the in-chat sign-in affordance.
+            let isSnapshot = !didReceiveAgentAuthSnapshot
+            didReceiveAgentAuthSnapshot = true
             agentAuthStatuses = statuses
             callbacks.didUpdate()
+            // The host only re-pushes this after a credential moved (a sign-in here or on any
+            // other device, a mirrored login, a key entry, a revocation), so a *non-snapshot*
+            // push naming an authenticated provider is this phone's one observable "the login
+            // you were nagged about happened" signal. It has to be the transition, not the flag:
+            // an expired-but-present credential still reads as authenticated.
+            if !isSnapshot {
+                let refreshed = statuses.filter(\.authenticated).map(\.provider)
+                if !refreshed.isEmpty { callbacks.agentAuthRefreshed(refreshed) }
+            }
         case .directAnswer(let offer):
             directBox?.deliver(.answer(offer))
         case .directGo:
@@ -1284,6 +1304,9 @@ final class HostConnection {
         teardownDirect()
         if let client { Task { await client.disconnect() } }
         client = nil
+        // The next connection opens with its own post-hello auth snapshot — arm the latch so that
+        // one isn't read as a credential change.
+        didReceiveAgentAuthSnapshot = false
         // A dropped connection loses the in-flight prefetch's remaining chunks — settle it empty
         // so RemoteStore's queue isn't left waiting on a completion that will never arrive.
         finishPrefetch(delivering: false)
