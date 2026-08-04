@@ -268,7 +268,7 @@ blocker):
 ┌─ ⇄ Context switch? ───────────────────────────────────────────────────┐
 │ This chat was routed for Backend implementation                        │
 │ (GPT-5.6 Sol · Extra). The last turn reads like Frontend               │
-│ implementation — matched "swiftui, layout, animation".                 │
+│ implementation.                                                        │
 │                                                                        │
 │ Balanced level → Claude Sonnet 5 · Medium effort                       │
 │                                                                        │
@@ -276,8 +276,10 @@ blocker):
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-- Reason line = `PurposeVerdict.reason` (the classifier's matched-terms string), same
-  transparency contract as the routing chip tooltip.
+- The classifier's verdict (`PurposeVerdict.reason` / matched terms / confidence /
+  source) is deliberately **not** rendered in the card — the offer speaks plain language
+  only and never exposes detection mechanics. The verdict rides the offer struct
+  internally, for the dark-ship log and switch provenance (§8).
 - Primary button `.keyboardShortcut(.defaultAction)`; ⋯ menu holds "Don't offer again for
   this chat".
 - **Slot ordering:** approval card > lock banner > context-switch card. A pending approval
