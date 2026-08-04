@@ -4,6 +4,8 @@
 > Protocol DLL is Linux-verified and Windows x64 build/export/P/Invoke-verified), **item 11's
 > portable interop/renderer core and hostd local rendezvous slice is implemented and
 > Linux/macOS-verified, with its native Windows integration gate still pending**,
+> **item 12's first portable presentation-model slice is implemented and Linux-verified,
+> with the actual WinUI project/XAML still pending**,
 > and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
 > passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
 > status" below for per-item state, and §13.1 for the wslc findings. This
@@ -381,10 +383,29 @@ item 12:
   `SyncHost` path. The rendezvous carries `hostID` because its PSK is deliberately one-time;
   deleting the renderer identity while the same hostd stays alive therefore requires a hostd
   restart to mint a fresh bootstrap PSK.
+- **Known lifecycle gap:** an in-process `AppStore.stopSyncServer()` / parameterless
+  `startSyncServer()` cycle currently drops supplemental listeners, including hostd's local
+  renderer endpoint, and leaves its rendezvous stale. Persist/reinstall the supplemental
+  listener (and rewrite/remove the rendezvous consistently) before any WinUI settings action
+  is allowed to bounce the sync server.
 - `windows/NucleicApp.Tests` covers all 117 current golden JSON discriminators, callback lifetime,
   native projection ownership, typed intent shapes, renderer projections, ready-state bootstrap,
   and hostd liveness discovery. The remaining gate is a real Windows hostd + DLL + managed
   connect/pair/relaunch echo, followed by the `windows/build.ps1` core/protocol/broker gates.
+
+**Item 12 — Screens. First portable presentation slice implemented [Linux ✓: .NET 9 solution
+31/31, Release build 0 warnings][WinUI/XAML pending].** This is the renderer-facing logic for
+the first three screens, not a claim that a Windows UI has landed:
+- `ShellViewModel` owns navigation and session subscription lifetime; leaving a session sends
+  `unsubscribe` and releases its detail projection.
+- `HomeViewModel` derives greeting, dashboard counts, live/attention/in-progress sessions, and
+  open todos exclusively from `RendererStore` host projections.
+- `SessionDetailViewModel` exposes the selected session, transcript splices, composer send, and
+  typed allow/deny/always-allow/cancel-run approval intents. It filters transcript updates to the
+  selected session and invents no canonical state.
+- Focused fake-backed tests pin subscription/composer/approval JSON and view-model projection
+  behavior. The WinUI 3 application project, XAML views, virtualization, UI Automation peers,
+  Windows packaging, and real Windows UI-host integration remain open.
 
 **M1 spike (a), phase 1 — DONE and CONFIRMED ON HARDWARE, 2026-07-29.**
 `windows/spikes/WslcApiDump --probe` runs clean on Windows 11 amd64 with WSL 2.9.3: all 54
@@ -421,7 +442,8 @@ capability**. See §13.1 for the full comparison; the headline is that the SDK h
 enumeration, no per-container statistics, and no pty, and that the §5 gateway address does not
 come from the SDK at all.
 
-**Not started:** items 12–13, 15–16; item 11's Windows integration/UI-host hookup remains.
+**Partially started:** item 12 (portable presentation models only). **Not started:** items 13,
+15–16; item 11's Windows integration/UI-host hookup remains.
 **M1 is complete** — (a1) the API surface, (a2) the
 live happy path, and (b) gateway reachability are all answered on hardware (§13.2, §13.3). The D13 internal-COM arm is
 unblocked and unwritten — §13.2 records its entry point (confirmed on hardware) and the one
@@ -452,7 +474,7 @@ invocation dies in `CultureInfo`'s static constructor with a stack trace that na
 and not the missing package. Then:
 
 ```bash
-dotnet test  windows/Nucleic.sln                                              # fake-backed, 29/29
+dotnet test  windows/Nucleic.sln                                              # fake-backed, 31/31
 dotnet build windows/NucleicBroker/NucleicBroker.csproj \
              -p:UseWslc=true -p:EnableWindowsTargeting=true                   # the REAL facade
 ```
@@ -1337,9 +1359,11 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 > surface, all 117 golden CBOR↔JSON vectors, DLL entry points, NIO TCP channel, and shared
 > projection splice adapter. Item **11's portable core is implemented** (managed interop,
 > renderer store/connection/launcher/onboarding state, and hostd's local rendezvous), with its
-> live Windows integration gate still pending. See
+> live Windows integration gate still pending. Item **12** has its first portable
+> shell/home/session-detail/approval presentation-model slice, while the WinUI project and XAML
+> remain pending. See
 > "Execution status" at the top of this document for per-item verification state,
-> divergences, and known gaps. Items 12–16 remain after that integration gate (item 14 has
+> divergences, and known gaps. Items 13–16 remain after that integration gate (item 14 has
 > build-script/CI design groundwork, but the MSIX/release implementation is not done).
 
 Ordered; items 1–4 are **Darwin-first refactors** verifiable by the existing macOS suite
@@ -1377,6 +1401,9 @@ and safe to start immediately on macOS hardware.
     real Windows hostd/DLL/managed pairing-relaunch gate and WinUI host hookup remain.*
 12. **Screens** — Home → SessionDetail/Transcript → Composer → Approvals → Projects/
     Settings → Panels (Terminal, Diff, Build&Run, Todos) → RemoteAccess/host picker.
+    *Portable Shell/Home/SessionDetail/approval presentation models and their focused tests are
+    done; the WinUI 3 project, XAML, transcript virtualization, accessibility peers, and all later
+    screens remain.*
 13. **Remote parity** — DNS-SD advertise + QR (reuse the `mintPairingCode()` path), relay
     (portable already), tailnet DLL + `NucleicTailnet` Windows leg.
 14. **Packaging/release** — MSIX projects, appinstaller templates,
