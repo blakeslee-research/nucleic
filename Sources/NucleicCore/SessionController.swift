@@ -230,6 +230,25 @@ public actor SessionController {
         }
     }
 
+    /// Replay events appended after a caller's captured history count, then stay attached for new
+    /// events if the controller is still live. This closes the otherwise unavoidable race between
+    /// starting a machine-injected turn and attaching a monitor: a very fast backend may finish
+    /// before the second actor hop, but its complete turn is still replayed here.
+    public func subscribe(afterHistoryCount count: Int) -> AsyncStream<AgentEvent> {
+        let id = UUID()
+        let start = min(max(0, count), history.count)
+        let replay = Array(history.dropFirst(start))
+        let ended = fanoutFinished
+        return AsyncStream { continuation in
+            for event in replay { continuation.yield(event) }
+            guard !ended else { return continuation.finish() }
+            subscribers[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeSubscriber(id) }
+            }
+        }
+    }
+
     private func removeSubscriber(_ id: UUID) {
         subscribers[id] = nil
     }

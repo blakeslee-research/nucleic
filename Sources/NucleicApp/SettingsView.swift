@@ -2664,6 +2664,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
+    @AppStorage(ModelCatalog.contextSwitchEnabledKey) private var contextSwitchEnabled = false
     @AppStorage(ModelCatalog.defaultIntelligenceLevelKey) private var defaultIntelligenceLevel =
         IntelligenceLevel.fallback.rawValue
     @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var intelligencePinnedProvider = ""
@@ -2738,6 +2739,45 @@ private struct AgentsSettingsTab: View {
                         + "overpowered model for a simple task. Turn off to pick model and "
                         + "effort manually.")
                     .settingsCaption()
+                Toggle("Offer context switches", isOn: $contextSwitchEnabled)
+                Text(
+                    "When a chat's work drifts to a different kind of task, offer to hand the "
+                        + "chat over to the better-fit model.")
+                    .settingsCaption()
+                if !contextSwitchEnabled {
+                    DisclosureGroup(
+                        "Canary log (\(store.contextSwitchCanaryEvents.count) would-have-offered)")
+                    {
+                        if store.contextSwitchCanaryEvents.isEmpty {
+                            Text(
+                                "No would-have-offered events yet. Detection stays local and "
+                                    + "records no prompt or reply text.")
+                                .settingsCaption()
+                        } else {
+                            ForEach(store.contextSwitchCanaryEvents.suffix(5).reversed()) { event in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(
+                                        "\(contextSwitchPurposeName(event.fromPurpose)) → "
+                                            + "\(contextSwitchPurposeName(event.toPurpose)) · "
+                                            + "\(ModelCatalog.displayName(event.model)) · "
+                                            + ModelCatalog.effortDisplayName(event.effort))
+                                        .font(.caption.weight(.medium))
+                                    Text(
+                                        "\(event.trigger == .draft ? "Draft" : "Turn end") · "
+                                            + "\(event.confidence.uppercased()) via \(event.source): "
+                                            + event.reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        Text(ContextSwitchCanaryLog.logFileURL.path)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .textSelection(.enabled)
+                    }
+                }
                 if intelligenceSliderEnabled {
                     Picker("Default level", selection: $defaultIntelligenceLevel) {
                         ForEach(IntelligenceLevel.allCases) { level in
@@ -2880,6 +2920,7 @@ private struct AgentsSettingsTab: View {
         // from it), so these two have to push as well as persist — turning the slider off here
         // must retire the phone's rail too, not just this Mac's.
         .onChange(of: intelligenceSliderEnabled) { _, _ in pushDefaults() }
+        .onChange(of: contextSwitchEnabled) { _, _ in pushDefaults() }
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
         .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
     }
@@ -2962,6 +3003,7 @@ private struct AgentsSettingsTab: View {
         store.defaultIntelligenceLevel =
             IntelligenceLevel(rawValue: defaultIntelligenceLevel) ?? .fallback
         store.intelligenceRoutingEnabled = intelligenceSliderEnabled
+        store.contextSwitchEnabled = contextSwitchEnabled
         store.intelligencePinnedProvider =
             intelligencePinnedProvider.isEmpty
                 ? nil : BackendID(rawValue: intelligencePinnedProvider)
@@ -2969,6 +3011,10 @@ private struct AgentsSettingsTab: View {
         // The rail a paired phone renders is projected from exactly the values just pushed, so
         // re-resolve and fan it out now rather than waiting for the next provider/quota poll.
         store.refreshRemoteIntelligenceCatalogAfterSettingsChange()
+    }
+
+    private func contextSwitchPurposeName(_ rawValue: String) -> String {
+        PromptPurpose(rawValue: rawValue)?.displayName ?? rawValue
     }
 
     /// Toggle binding for one provider's status monitoring: reads/writes the live store set

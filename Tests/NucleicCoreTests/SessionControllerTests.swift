@@ -100,6 +100,17 @@ private func simpleTurn(_ e: ScriptedBackend.Emitter) {
 @Suite("SessionController — single-writer pipeline", .isolatedContainerSettings)
 struct SessionControllerTests {
 
+    private func handoverTarget() -> ContextSwitchTarget {
+        ContextSwitchTarget(
+            fromPurpose: .backendImpl,
+            level: .deep,
+            backend: .codex,
+            resolution: IntelligenceRouter.Resolution(
+                model: "gpt-5.6-sol", effort: "xhigh",
+                purpose: .frontendImpl, level: .deep,
+                reason: "Frontend implementation · Deep"))
+    }
+
     @Test func assignsCanonicalSeqAndReachesFinished() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
         let (controller, _, cleanup) = try makeController(backend: backend)
@@ -902,6 +913,169 @@ struct SessionControllerTests {
         // state and every synthetic post-switch event use the new backend.
         let (header, _) = try TranscriptReader(url: transcriptURL).read()
         #expect(header.backend == .claudeCode)
+    }
+
+    @Test func outgoingAgentHandoverCapturesVisibleToolFreeBrief() async throws {
+        let turn = LockedBox(0)
+        let backend = ScriptedBackend { emitter, _ in
+            let current = turn.get() + 1
+            turn.set(current)
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
+                toolNames: [])))
+            let reply = current == 1
+                ? "The API implementation is complete."
+                : "# Current state\n\nAPI work is complete. Next, build the settings UI."
+            emitter.emit(.assistantText(TextChunk(
+                messageID: "reply-\(current)", text: reply, isPartial: false)))
+            emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "Implement the API"))
+        await controller.join()
+        let session = await controller.snapshot.session
+        let before = await controller.transcriptSoFar()
+        let brief = await OutgoingAgentHandover().compose(
+            session: session, controller: controller, events: before,
+            target: handoverTarget())
+
+        #expect(brief.provenance == .outgoingAgent(model: "claude-opus-5"))
+        #expect(brief.markdown.contains("Next, build the settings UI"))
+        #expect(backend.lastResume?.prompt?.plainText?.contains(
+            "Do not use any tools") == true)
+        #expect(backend.lastResume?.prompt?.plainText?.contains("gpt-5.6-sol") == true)
+        let visibleUserText = await controller.transcriptSoFar().compactMap { event -> String? in
+            if case .userText(let chunk) = event.kind { return chunk.text }
+            return nil
+        }
+        #expect(visibleUserText == ["Implement the API"])
+        await controller.shutdown()
+    }
+
+    @Test func outgoingAgentHandoverAbortLadderUsesDigest() async throws {
+        let modes = ["tool", "approval", "errored", "maxTurns"]
+        for mode in modes {
+            let turn = LockedBox(0)
+            let backend = ScriptedBackend { emitter, _ in
+                let current = turn.get() + 1
+                turn.set(current)
+                emitter.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
+                    toolNames: [])))
+                if current == 1 {
+                    emitter.emit(.fileChange(FileChange(
+                        path: "Sources/API.swift", kind: .update)))
+                    emitter.emit(.assistantText(TextChunk(
+                        messageID: "initial", text: "API work is complete.", isPartial: false)))
+                    emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+                    return
+                }
+                switch mode {
+                case "tool":
+                    emitter.emit(.toolCallStarted(ToolCall(
+                        toolCallID: "tool", name: "Read", input: .object([:]))))
+                    emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+                case "approval":
+                    emitter.emit(.approvalRequested(ApprovalRequest(
+                        id: .generate(), sessionID: emitter.sessionID,
+                        toolCallID: "tool", toolName: "Write", input: .object([:]),
+                        title: "Write a file", risk: .write, createdAt: fixedNow)))
+                    emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+                case "errored":
+                    emitter.emit(.runFinished(RunFinished(outcome: .errored)))
+                default:
+                    emitter.emit(.runFinished(RunFinished(outcome: .maxTurns)))
+                }
+            }
+            let (controller, _, cleanup) = try makeController(
+                backend: backend, conversational: true)
+
+            await controller.start(prompt: AgentInput(text: "Implement the API"))
+            await controller.join()
+            let brief = await OutgoingAgentHandover().compose(
+                session: await controller.snapshot.session,
+                controller: controller,
+                events: await controller.transcriptSoFar(),
+                target: handoverTarget())
+
+            #expect(brief.provenance == .digest, "abort mode: \(mode)")
+            #expect(brief.markdown.contains("Auto-generated digest"), "abort mode: \(mode)")
+            #expect(brief.markdown.contains("Sources/API.swift"), "abort mode: \(mode)")
+            await controller.shutdown()
+            cleanup()
+        }
+    }
+
+    @Test func outgoingAgentHandoverTimeoutUsesDigestWithoutWaitingForAgent() async throws {
+        let turn = LockedBox(0)
+        let backend = ScriptedBackend { emitter, _ in
+            let current = turn.get() + 1
+            turn.set(current)
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
+                toolNames: [])))
+            if current == 1 {
+                emitter.emit(.assistantText(TextChunk(
+                    messageID: "initial", text: "API work is complete.", isPartial: false)))
+                emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            } else {
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "Implement the API"))
+        await controller.join()
+        let brief = await OutgoingAgentHandover(
+            timeoutSeconds: 0.02, interruptGraceSeconds: 0.02
+        ).compose(
+            session: await controller.snapshot.session,
+            controller: controller,
+            events: await controller.transcriptSoFar(),
+            target: handoverTarget())
+
+        #expect(brief.provenance == .digest)
+        #expect(brief.markdown.contains("Auto-generated digest"))
+        await controller.shutdown()
+    }
+
+    @Test func digestHandoverIncludesStructuredSessionFacts() async throws {
+        var session = Session(
+            id: .generate(), projectID: .generate(), backend: .codex,
+            title: "API migration", model: "gpt-5.6-sol", effort: "xhigh",
+            transcriptPath: "/tmp/digest.jsonl", createdAt: fixedNow, updatedAt: fixedNow)
+        session.diffStat = DiffStat(filesChanged: 2, added: 40, removed: 7)
+        let events = [
+            AgentEvent(
+                sessionID: session.id, seq: 1, at: fixedNow, backend: .codex,
+                nativeType: nil,
+                kind: .userText(TextChunk(
+                    messageID: "user", text: "Migrate the API", isPartial: false))),
+            AgentEvent(
+                sessionID: session.id, seq: 2, at: fixedNow, backend: .codex,
+                nativeType: nil,
+                kind: .fileChange(FileChange(path: "Sources/API.swift", kind: .update))),
+            AgentEvent(
+                sessionID: session.id, seq: 3, at: fixedNow, backend: .codex,
+                nativeType: nil,
+                kind: .assistantText(TextChunk(
+                    messageID: "reply", text: "Migration is partly complete.", isPartial: false))),
+        ]
+
+        let brief = DigestHandover.brief(
+            session: session, events: events, target: handoverTarget(),
+            todoItems: ["Add migration coverage"])
+        #expect(brief.provenance == .digest)
+        #expect(brief.markdown.contains("Migrate the API"))
+        #expect(brief.markdown.contains("`Sources/API.swift` — update"))
+        #expect(brief.markdown.contains("2 files, +40/-7"))
+        #expect(brief.markdown.contains("Add migration coverage"))
     }
 
     @Test func switchEngineRejectsAnUnsettledOrTerminalSession() async throws {

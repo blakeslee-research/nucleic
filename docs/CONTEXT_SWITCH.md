@@ -1,10 +1,12 @@
 # CONTEXT_SWITCH — mid-chat model handover when the work's domain shifts
 
-> **Status:** implementation in progress, 2026-08-04. Work items 1–3 are implemented with
-> focused tests: the mutable engine/switch seam, persisted per-chat mute, offer policy and
-> throttle, and the local-only turn-end drift watcher. Work item 4 (draft-time watcher) is
-> next. This document remains the
-> self-contained specification. Sibling of docs/PURPOSE_CLASSIFIER.md (whose layered
+> **Status:** v1 runtime implementation complete and dark-shipped, 2026-08-04. The runtime
+> portions of work items 1–9 are implemented with focused core/app/wire tests plus macOS
+> and iOS builds. The kill switch intentionally remains default-false until canary review;
+> that review and the resulting default-on decision are rollout operations, not missing
+> runtime machinery. Work item 10 remains on the parallel classifier-training roadmap and
+> can improve drift quality without changing this runtime contract. This document remains
+> the self-contained specification. Sibling of docs/PURPOSE_CLASSIFIER.md (whose layered
 > classifier stack and Intelligence-routing matrix this feature rides) and
 > docs/DONE_CLASSIFIER.md (whose turn-end hook discipline it mirrors). An agent picking up
 > any work item in §11 should be able to execute it from this document plus the referenced
@@ -555,9 +557,9 @@ per-backend container split on; iPhone shows the updated model/backend after a s
   `DigestHandover` on error states.
 - **Cross-harness always-allow rules** silently stop matching after a lane change —
   the user re-answers a few prompts. Acceptable; revisit if it reads as a regression.
-- **Sync assumptions**: any host/remote surface that treats `session.backend` as
-  immutable (the iOS model picker does — §7) must be audited; the wire field itself is
-  already per-summary.
+- **Sync assumptions**: the wire summary already carries the current backend, and the iOS
+  model picker is now re-keyed from that field. New remote surfaces must preserve that
+  per-update behavior rather than caching a session's initial backend.
 - **Open:** should acceptance be offerable from the dashboard card / ephemeral window
   (v1: session detail only)? Should a switch be undoable ("switch back" reusing the same
   machinery with the purposes reversed — cheap to add since the old native session is
@@ -580,6 +582,6 @@ per-backend container split on; iPhone shows the updated model/backend after a s
 | 9 | iOS/wire audit | 6 | backend-field sync verification, remote model-picker re-key off current backend |
 | 10 | Classifier extension (parallel track) | ml pipeline | assistant-prose dataset slice per PURPOSE_CLASSIFIER §4.1 conventions; mixed-intent consumption when purpose-deep ships |
 
-Items 1–2 are pure core work and unblock everything; 3–5 parallelize after 2; 8 gates the
-default; 10 rides the existing `ml/purpose-classifier/` roadmap and improves verdicts
-without runtime changes.
+Implementation status (2026-08-04): the runtime portions of items 1–9 are complete. Item
+8's canary review still gates changing the default from false to true. Item 10 rides the
+existing `ml/purpose-classifier/` roadmap and improves verdicts without runtime changes.

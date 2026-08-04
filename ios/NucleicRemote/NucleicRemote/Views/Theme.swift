@@ -477,8 +477,10 @@ extension WireModelCatalog {
 
 /// A compact model selector driven by the wire catalog (SYNC §5.2). `backend == nil` — the
 /// home composer, where the model also selects the backend — shows every provider group with
-/// dividers; a fixed `backend` (in-session, where the backend is immutable) shows only that
-/// provider's models. Selecting sets the SKU; the binding's `nil` means "host default".
+/// dividers; an in-session `backend` shows only the models for the session summary's *current*
+/// provider. Context Switch may change that field between turns, so callers pass the live summary
+/// rather than retaining the creation-time lane. Selecting sets the SKU; the binding's `nil` means
+/// "host default".
 struct ModelMenu: View {
     @Binding var model: String?
     let catalog: WireModelCatalog

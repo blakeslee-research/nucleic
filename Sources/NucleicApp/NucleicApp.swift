@@ -200,6 +200,7 @@ struct NucleicApp: App {
             // phone's rail routes under the identical policy (SYNC §5.2 — see RemoteIntelligence).
             store.intelligenceRoutingEnabled = ModelCatalog.storedIntelligenceSliderEnabled
             store.intelligencePinnedProvider = ModelCatalog.storedIntelligencePinnedProvider
+            store.contextSwitchEnabled = ModelCatalog.storedContextSwitchEnabled
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls

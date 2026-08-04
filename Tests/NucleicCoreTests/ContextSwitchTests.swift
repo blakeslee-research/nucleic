@@ -8,6 +8,22 @@ private struct FixedPurposeModel: PurposeModelClassifying {
     func classify(prompt: String) async -> PurposeVerdict? { verdict }
 }
 
+private actor ContextSwitchHandoverGate {
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 private enum ContextSwitchFixtures {
     struct Turn: Decodable {
         var name: String
@@ -472,5 +488,263 @@ struct ContextSwitchAppStoreTests {
             return
         }
         #expect(seq > 0)
+
+        let draft = "Build the SwiftUI settings screen, toolbar, and responsive view layout"
+        let draftVerdict = PurposeVerdict(
+            purpose: .frontendImpl, confidence: .high, source: .heuristic,
+            reason: "draft UI signal")
+        await store.contextSwitchDraftChanged(draft, verdict: draftVerdict, for: sessionID)
+        let refreshed = try #require(store.contextSwitchOffer(for: sessionID))
+        #expect(refreshed.id == offer.id)  // same identity refreshes without card churn
+        #expect(refreshed.trigger == .draft(draft))
+        #expect(refreshed.verdict == draftVerdict)
+
+        let routedVerdict = PurposeVerdict(
+            purpose: .backendImpl, confidence: .high, source: .heuristic,
+            reason: "returned to the routed work")
+        await store.contextSwitchDraftChanged(
+            "Continue implementing the API endpoint and database schema",
+            verdict: routedVerdict,
+            for: sessionID)
+        #expect(store.contextSwitchOffer(for: sessionID) == nil)
+        #expect(store.openContextSwitchOffer == nil)
+
+        // The composer clears optimistically on Switch. Even an accept-time failure (the kill
+        // switch moved here) must retain that exact draft until dismissal restores it.
+        await store.contextSwitchDraftChanged(draft, verdict: draftVerdict, for: sessionID)
+        let failingOffer = try #require(store.contextSwitchOffer(for: sessionID))
+        store.contextSwitchEnabled = false
+        await store.acceptContextSwitch(
+            failingOffer.id, for: sessionID, pendingDraft: draft)
+        guard case .failed = store.contextSwitchOffer(for: sessionID)?.phase else {
+            Issue.record("accept-time failure did not leave a failed card")
+            return
+        }
+        #expect(store.contextSwitchStashedDraft(for: sessionID) == draft)
+        #expect(await store.cancelContextSwitchPreparation(
+            failingOffer.id, for: sessionID) == draft)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func disabledCanaryLogsWouldHaveOfferedWithoutPublishingACard() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let root = repo.root
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(),
+            transcriptsDir: URL(fileURLWithPath: repo.container)
+                .appendingPathComponent("transcripts-canary")
+        ) { _ in
+            ScriptedBackend { emitter, _ in
+                emitter.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "canary-source", model: "gpt-5.6-sol",
+                    cwd: root, toolNames: [])))
+                emitter.emit(.assistantText(TextChunk(
+                    messageID: "reply",
+                    text: "The API is complete. Next I will build the SwiftUI settings screen, "
+                        + "toolbar, and view layout.",
+                    isPartial: false)))
+                emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        store.contextSwitchEnabled = false
+        store.defaultModel = "claude-opus-5"
+        store.defaultEffort = "high"
+        let initialCanaryCount = store.contextSwitchCanaryEvents.count
+
+        let project = try #require(await store.addProject(
+            name: "context-switch-canary", rootPath: root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(
+            in: project, title: "backend work",
+            prompt: "Finish the API endpoint and database schema",
+            model: "gpt-5.6-sol", effort: "xhigh",
+            routing: RoutingNote(
+                purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
+            useWorktree: false)
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        #expect(store.contextSwitchOffer(for: sessionID) == nil)
+        let turnEvent = try #require(store.contextSwitchCanaryEvents.last)
+        #expect(store.contextSwitchCanaryEvents.count == initialCanaryCount + 1)
+        #expect(turnEvent.trigger == .turnEnd)
+        #expect(turnEvent.fromPurpose == PromptPurpose.backendImpl.rawValue)
+        #expect(turnEvent.toPurpose == PromptPurpose.frontendImpl.rawValue)
+        #expect(turnEvent.model == "claude-opus-5")
+        #expect(turnEvent.confidence == PurposeVerdict.Confidence.high.rawValue)
+
+        // Draft edits with the same offer identity are one canary situation, not one log line per
+        // debounce. Disabled remains classifier-eligible while still publishing no card.
+        #expect(await store.contextSwitchDraftIsEligible(sessionID))
+        let draft = "Build the SwiftUI settings screen, toolbar, and responsive view layout"
+        let verdict = PurposeVerdict(
+            purpose: .frontendImpl, confidence: .high, source: .heuristic,
+            reason: "draft UI signal")
+        await store.contextSwitchDraftChanged(draft, verdict: verdict, for: sessionID)
+        await store.contextSwitchDraftChanged(draft + " now", verdict: verdict, for: sessionID)
+        #expect(store.contextSwitchOffer(for: sessionID) == nil)
+        #expect(store.contextSwitchCanaryEvents.count == initialCanaryCount + 2)
+        #expect(store.contextSwitchCanaryEvents.last?.trigger == .draft)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func acceptingOfferWritesBriefSwapsEngineAndStartsFreshTurn() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let root = repo.root
+        let transcripts = URL(fileURLWithPath: repo.container)
+            .appendingPathComponent("transcripts-accept")
+        let oldTurns = LockedBox(0)
+        let oldBackend = ScriptedBackend { emitter, _ in
+            let turn = oldTurns.get() + 1
+            oldTurns.set(turn)
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "old-native", model: "gpt-5.6-sol", cwd: root,
+                toolNames: [])))
+            let reply = turn == 1
+                ? "The API endpoint is complete."
+                : "# Handover\n\nThe API is complete. Build the settings UI next."
+            emitter.emit(.assistantText(TextChunk(
+                messageID: "old-\(turn)", text: reply, isPartial: false)))
+            emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let newBackend = ScriptedBackend { emitter, _ in
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "new-native", model: "claude-opus-5", cwd: root,
+                toolNames: [])))
+            emitter.emit(.assistantText(TextChunk(
+                messageID: "new", text: "The settings UI is underway.", isPartial: false)))
+            emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(),
+            transcriptsDir: transcripts
+        ) { session in
+            session.backend == .codex ? oldBackend : newBackend
+        }
+        store.contextSwitchEnabled = true
+        store.defaultModel = "claude-opus-5"
+        store.defaultEffort = "high"
+
+        let project = try #require(await store.addProject(
+            name: "context-switch-accept", rootPath: root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(
+            in: project, title: "backend work", prompt: "Implement the API endpoint",
+            model: "gpt-5.6-sol", effort: "xhigh",
+            routing: RoutingNote(
+                purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
+            useWorktree: false)
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let draft = "Build the SwiftUI settings screen and toolbar layout"
+        await store.contextSwitchDraftChanged(
+            draft,
+            verdict: PurposeVerdict(
+                purpose: .frontendImpl, confidence: .high, source: .heuristic,
+                reason: "draft UI signal"),
+            for: sessionID)
+        let offer = try #require(store.contextSwitchOffer(for: sessionID))
+        await store.acceptContextSwitch(offer.id, for: sessionID, pendingDraft: draft)
+        await store.awaitOpenSessionSettled()
+
+        #expect(oldBackend.shutdownCount == 1)
+        #expect(oldBackend.lastResume?.prompt?.plainText?.contains(
+            "Write a complete handover brief") == true)
+        let firstNewRun = try #require(newBackend.lastRun)
+        #expect(newBackend.lastResume == nil)
+        #expect(firstNewRun.model == "claude-opus-5")
+        #expect(firstNewRun.prompt.plainText?.contains("The API is complete") == true)
+        #expect(firstNewRun.prompt.plainText?.contains(draft) == true)
+        #expect(store.openSession?.backend == .claudeCode)
+        #expect(store.openSession?.routedPurpose == PromptPurpose.frontendImpl.rawValue)
+        #expect(store.contextSwitchOffer(for: sessionID) == nil)
+        let visibleDrafts = store.openTranscript.compactMap { event -> String? in
+            if case .userText(let chunk) = event.kind, chunk.text == draft { return chunk.text }
+            return nil
+        }
+        #expect(visibleDrafts == [draft])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func preparingHandoverStashesSendsOutsideOldControllerAndCancelRestoresThem() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let root = repo.root
+        let gate = ContextSwitchHandoverGate()
+        let oldTurns = LockedBox(0)
+        let oldBackend = ScriptedBackend { emitter, _ in
+            let turn = oldTurns.get() + 1
+            oldTurns.set(turn)
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "old-native", model: "gpt-5.6-sol", cwd: root,
+                toolNames: [])))
+            if turn == 1 {
+                emitter.emit(.assistantText(TextChunk(
+                    messageID: "old", text: "API complete.", isPartial: false)))
+            } else {
+                await gate.wait()
+                emitter.emit(.assistantText(TextChunk(
+                    messageID: "brief", text: "Handover brief.", isPartial: false)))
+            }
+            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let unusedNewBackend = ScriptedBackend { _, _ in }
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(),
+            transcriptsDir: URL(fileURLWithPath: repo.container)
+                .appendingPathComponent("transcripts-cancel")
+        ) { session in
+            session.backend == .codex ? oldBackend : unusedNewBackend
+        }
+        store.contextSwitchEnabled = true
+        store.defaultModel = "claude-opus-5"
+        store.defaultEffort = "high"
+
+        let project = try #require(await store.addProject(
+            name: "context-switch-cancel", rootPath: root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(
+            in: project, title: "backend work", prompt: "Implement the API endpoint",
+            model: "gpt-5.6-sol", effort: "xhigh",
+            routing: RoutingNote(
+                purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
+            useWorktree: false)
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+        let initialDraft = "Build the SwiftUI settings screen and toolbar"
+        await store.contextSwitchDraftChanged(
+            initialDraft,
+            verdict: PurposeVerdict(
+                purpose: .frontendImpl, confidence: .high, source: .heuristic,
+                reason: "draft UI signal"),
+            for: sessionID)
+        let offer = try #require(store.contextSwitchOffer(for: sessionID))
+
+        let accepting = Task {
+            await store.acceptContextSwitch(
+                offer.id, for: sessionID, pendingDraft: initialDraft)
+        }
+        while store.contextSwitchOffer(for: sessionID)?.phase != .preparing {
+            await Task.yield()
+        }
+        let followUp = "Also include keyboard shortcuts"
+        await store.sendToOpenSession(followUp)
+        #expect(store.contextSwitchStashedDraft(for: sessionID)
+            == initialDraft + "\n" + followUp)
+        #expect(await store.liveSnapshot(sessionID)?.session.queuedMessages.isEmpty == true)
+
+        let restored = await store.cancelContextSwitchPreparation(
+            offer.id, for: sessionID)
+        await gate.release()
+        await accepting.value
+        #expect(restored == initialDraft + "\n" + followUp)
+        #expect(store.contextSwitchOffer(for: sessionID) == nil)
+        #expect(unusedNewBackend.lastRun == nil)
+        #expect(oldBackend.lastResume?.prompt?.plainText?.contains(followUp) == false)
     }
 }

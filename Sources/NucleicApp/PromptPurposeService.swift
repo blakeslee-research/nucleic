@@ -17,6 +17,14 @@ import Observation
 @MainActor
 @Observable
 final class PromptPurposeService {
+    /// Which classifier ladder a composer is allowed to use. New-chat routing may use the full
+    /// configured stack; Context Switch is deliberately zero-network and stops after the bundled
+    /// model, while retaining this type's debounce/cache behavior.
+    enum ClassificationScope: Sendable {
+        case layered
+        case localOnly
+    }
+
     enum PreviewState: Equatable {
         case idle
         case pending
@@ -41,6 +49,7 @@ final class PromptPurposeService {
     /// The one-shot small-SKU escalation behind AFM — nil removes that rung (tests, or a Mac
     /// with no agent CLI; the call itself also degrades harmlessly if the CLI is missing).
     private let escalation: (any IntelligenceProviding)?
+    private let classificationScope: ClassificationScope
 
     /// Backends this host can actually reach, kept current by the mounting composer before each
     /// classification. The cloud lane only ever runs on a provider the user is already signed in
@@ -73,11 +82,13 @@ final class PromptPurposeService {
     init(
         intelligence: any IntelligenceProviding,
         modelClassifier: (any PurposeModelClassifying)? = PurposeMLClassifier.shared,
-        escalation: (any IntelligenceProviding)? = DelegatedIntelligenceProvider.agent()
+        escalation: (any IntelligenceProviding)? = DelegatedIntelligenceProvider.agent(),
+        classificationScope: ClassificationScope = .layered
     ) {
         self.intelligence = intelligence
         self.modelClassifier = modelClassifier
         self.escalation = escalation
+        self.classificationScope = classificationScope
     }
 
     /// Registers an immediate text edit, before the composer's debounce. Returns true only when
@@ -156,10 +167,18 @@ final class PromptPurposeService {
         inFlightDraft = normalized
         previewState = .classifying
         let cloud = self.cloud
-        let task = Task { [intelligence, modelClassifier, escalation] in
-            await Self.classifyLayered(
-                normalized, modelClassifier: modelClassifier,
-                intelligence: intelligence, escalation: escalation, cloud: cloud)
+        let task = Task { [
+            intelligence, modelClassifier, escalation, classificationScope
+        ] in
+            switch classificationScope {
+            case .layered:
+                await Self.classifyLayered(
+                    normalized, modelClassifier: modelClassifier,
+                    intelligence: intelligence, escalation: escalation, cloud: cloud)
+            case .localOnly:
+                await ContextSwitchPurposeClassifier.classify(
+                    normalized, modelClassifier: modelClassifier)
+            }
         }
         inFlight = task
         let result = await task.value

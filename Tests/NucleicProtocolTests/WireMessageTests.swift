@@ -624,6 +624,10 @@ import Testing
                 contextBadge: "256K", contextWindow: 256_000,
                 efforts: ["low", "medium", "high", "xhigh", "max"], effortNoun: "Effort")],
             [WireModelCatalog.Model(
+                sku: "gpt-5.5", displayName: "GPT-5.5", backend: .codex,
+                contextBadge: nil, contextWindow: 400_000,
+                efforts: ["low", "medium", "high", "xhigh"], effortNoun: "Reasoning")],
+            [WireModelCatalog.Model(
                 sku: "grok-build", displayName: "Grok Build", backend: .grok,
                 contextBadge: nil, contextWindow: 256_000,
                 efforts: ["low", "medium", "high"], effortNoun: "Reasoning")],
@@ -677,6 +681,30 @@ import Testing
         #expect(back.queuedMessages.count == 1)
         #expect(back.queuedMessages.first?.text == "look at this")
         #expect(back.queuedMessages.first?.attachments.first?.filename == "shot.png")
+    }
+
+    @Test func sessionUpdateCarriesCurrentBackendAndRekeysModelCatalog() throws {
+        let switched = SessionSummary(
+            sessionID: summary.sessionID, projectID: summary.projectID,
+            projectName: summary.projectName,
+            backend: .codex, status: .awaitingInput,
+            title: summary.title, branch: summary.branch, lastSeq: summary.lastSeq + 1,
+            diffStat: summary.diffStat,
+            model: "gpt-5.5", effort: "xhigh",
+            routedLevel: 3, routedPurpose: PromptPurpose.backendImpl.rawValue,
+            updatedAt: summary.updatedAt.addingTimeInterval(1))
+        guard case .sessionUpdated(let decoded) = try roundTrip(
+            HostMsg.sessionUpdated(switched))
+        else {
+            Issue.record("sessionUpdated changed wire kind")
+            return
+        }
+
+        #expect(decoded.backend == .codex)
+        #expect(decoded.model == "gpt-5.5")
+        #expect(catalog.models(for: decoded.backend).map(\.sku) == ["gpt-5.5"])
+        #expect(catalog.models(for: .claudeCode).map(\.sku)
+            != catalog.models(for: decoded.backend).map(\.sku))
     }
 
     @Test func sessionSummaryToleratesMissingNewFields() throws {

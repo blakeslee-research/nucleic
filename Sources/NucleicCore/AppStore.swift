@@ -811,6 +811,17 @@ public final class AppStore: ConflictArbiter {
     /// Offers live per session so switching chats does not discard background detection.
     private var contextSwitchOffers: [SessionID: ContextSwitchOffer] = [:]
     private var contextSwitchThrottle = ContextSwitchThrottle()
+    /// Last logged canary identity per session, preventing draft debounce edits from recording the
+    /// same visible situation over and over while the feature is dark-shipped.
+    private var contextSwitchCanaryKeys: [SessionID: String] = [:]
+    public private(set) var contextSwitchCanaryEvents =
+        ContextSwitchCanaryLog.recentEvents()
+    /// Accept-flow ownership and composer sends captured while the outgoing agent writes its brief.
+    /// These stay outside SessionController's ordinary pending queue so no queued user turn can
+    /// race `finishRun` and start on the old engine.
+    private var contextSwitchPreparationTasks: [SessionID: Task<Void, Never>] = [:]
+    private var contextSwitchPreparationTokens: [SessionID: UUID] = [:]
+    private var contextSwitchStashedDrafts: [SessionID: String] = [:]
     private var summaryTask: Task<Void, Never>?
     /// Most recently issued tool-group summary task (one of possibly several per
     /// transcript update); drained by the settle helper alongside the others.
@@ -8282,6 +8293,12 @@ public final class AppStore: ConflictArbiter {
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        if contextSwitchPreparationTokens[sessionID] != nil {
+            let (augmented, _) = await augmentWithAttachments(
+                text, attachments, worktree: openSession?.worktreePath)
+            stashContextSwitchDraft(augmented, for: sessionID)
+            return
+        }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a locally-run turn must
         // never start against not-yet-rebuilt lock state. Free once the gate completes; the
         // remote-peer branch above is exempt — the owning Mac's lock state governs that turn.
@@ -8294,6 +8311,11 @@ public final class AppStore: ConflictArbiter {
         let (augmented, queuedAttachments) = await augmentWithAttachments(
             text, attachments, worktree: openSession?.worktreePath)
         let display = QueuedMessage(text: text, attachments: queuedAttachments)
+        if let offer = contextSwitchOffers[sessionID], offer.phase == .offered {
+            contextSwitchThrottle.implicitlyDecline(
+                offer, atUserTurn: (await controller.snapshot).userTurnCount)
+            setContextSwitchOffer(nil, for: sessionID)
+        }
         do {
             try await controller.sendInput(AgentInput(text: augmented), display: display)
             maybeNameSession(sessionID, firstMessage: augmented)  // first send names the session
@@ -8797,7 +8819,11 @@ public final class AppStore: ConflictArbiter {
         projectors[id] = nil
         controllers[id] = nil
         contextSwitchTasks.removeValue(forKey: id)?.cancel()
+        contextSwitchPreparationTasks.removeValue(forKey: id)?.cancel()
+        contextSwitchPreparationTokens[id] = nil
+        contextSwitchStashedDrafts[id] = nil
         contextSwitchOffers[id] = nil
+        contextSwitchCanaryKeys[id] = nil
         contextSwitchThrottle.removeSession(id)
         if openSessionID == id { openContextSwitchOffer = nil }
         persistedSessionRecords[id] = nil
@@ -9489,14 +9515,20 @@ public final class AppStore: ConflictArbiter {
                     // no-op when the session was never pinned.
                     await containerManager?.releaseBackgroundWait(sessionID)
                     await macVMManager?.releaseBackgroundWait(sessionID)
-                    classifyDisposition(sessionID, controller, outcome: finished.outcome)
+                    if contextSwitchPreparationTokens[sessionID] == nil {
+                        classifyDisposition(sessionID, controller, outcome: finished.outcome)
+                    }
                 }
                 // Mesh dispatch: the active-session count changed — refresh the presence card.
                 publishRunnerPresence()
                 // Covalence: a turn just ended — the between-turn window where a managed session may
                 // move to a strictly better host. Debounced; no-ops when nothing here is managed.
-                scheduleCovalenceRebalanceSweep()
-                if !finished.waitingOnBackground {
+                if contextSwitchPreparationTokens[sessionID] == nil {
+                    scheduleCovalenceRebalanceSweep()
+                }
+                if !finished.waitingOnBackground,
+                   contextSwitchPreparationTokens[sessionID] == nil
+                {
                     scheduleContextSwitchTurnEnd(sessionID, controller, seq: event.seq)
                 }
             }
@@ -10868,6 +10900,386 @@ public final class AppStore: ConflictArbiter {
         contextSwitchOffers[sessionID]
     }
 
+    /// User text held outside the controller while a handover turn is running. The offer card uses
+    /// this as its queued pill; cancel returns the same text to the composer.
+    public func contextSwitchStashedDraft(for sessionID: SessionID) -> String? {
+        contextSwitchStashedDrafts[sessionID]
+    }
+
+    /// Accept a visible offer and run the complete old-agent brief → engine swap → fresh first-turn
+    /// sequence. This method owns a cancellable task so the card's Cancel action can interrupt the
+    /// handover while the caller is suspended awaiting completion.
+    public func acceptContextSwitch(
+        _ offerID: UUID, for sessionID: SessionID, pendingDraft: String?
+    ) async {
+        guard openHostID == nil,
+              let controller = controllers[sessionID],
+              var offer = contextSwitchOffers[sessionID], offer.id == offerID,
+              offer.phase == .offered
+        else { return }
+
+        // Capture before any accept-time check can fail. The composer clears optimistically when
+        // Switch is pressed; a stale route or newly-arrived blocker must leave that text attached
+        // to the failed card so dismiss can restore it instead of losing the user's draft.
+        let captured = nonempty(pendingDraft)
+            ?? {
+                guard case .draft(let text) = offer.trigger else { return nil }
+                return nonempty(text)
+            }()
+        contextSwitchStashedDrafts[sessionID] = captured
+
+        let snapshot = await controller.snapshot
+        guard ContextSwitchEvaluator.preflight(
+            session: snapshot.session,
+            enabled: contextSwitchEnabled,
+            controllerIsIdle: snapshot.isBetweenTurns,
+            hasPendingApproval: !snapshot.pendingApprovals.isEmpty) == nil
+        else {
+            failContextSwitchOffer(
+                sessionID, message: "This chat is no longer idle enough to switch engines.")
+            return
+        }
+
+        let target: ContextSwitchTarget
+        switch ContextSwitchTargetResolver.resolve(
+            session: snapshot.session,
+            detectedPurpose: offer.toPurpose,
+            routing: contextSwitchRoutingContext)
+        {
+        case .success(let resolved):
+            target = resolved
+            offer.resolution = resolved.resolution
+        case .failure(let failure):
+            failContextSwitchOffer(sessionID, message: contextSwitchFailureMessage(failure))
+            return
+        }
+
+        offer.phase = .preparing
+        setContextSwitchOffer(offer, for: sessionID)
+
+        let token = UUID()
+        contextSwitchPreparationTokens[sessionID] = token
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performContextSwitch(
+                offer: offer, target: target, sourceSession: snapshot.session,
+                controller: controller, token: token,
+                useDigestOnly: false, engineAlreadySwitched: false)
+        }
+        contextSwitchPreparationTasks[sessionID] = task
+        await task.value
+    }
+
+    /// Retry a failed preparation with the deterministic local digest. If the engine swap already
+    /// succeeded and only its first turn failed to start, this resumes directly on that fresh
+    /// engine; otherwise it re-resolves and performs the swap without spending another old-agent
+    /// handover turn.
+    public func useDigestForContextSwitch(
+        _ offerID: UUID, for sessionID: SessionID, pendingDraft: String? = nil
+    ) async {
+        guard openHostID == nil,
+              let controller = controllers[sessionID],
+              var offer = contextSwitchOffers[sessionID], offer.id == offerID,
+              case .failed = offer.phase
+        else { return }
+
+        if let pendingDraft = nonempty(pendingDraft) {
+            stashContextSwitchDraft(pendingDraft, for: sessionID)
+        }
+        let snapshot = await controller.snapshot
+        guard snapshot.isBetweenTurns, snapshot.pendingApprovals.isEmpty,
+              !snapshot.session.status.isTerminal
+        else {
+            failContextSwitchOffer(
+                sessionID, message: "This chat is no longer idle enough to switch engines.")
+            return
+        }
+
+        let alreadySwitched = snapshot.session.routedPurpose == offer.toPurpose.rawValue
+            && snapshot.session.model == offer.resolution.model
+            && snapshot.session.backendSessionID == nil
+        let target: ContextSwitchTarget
+        if alreadySwitched, let backend = offer.targetBackend {
+            target = ContextSwitchTarget(
+                fromPurpose: offer.fromPurpose, level: offer.level,
+                backend: backend, resolution: offer.resolution)
+        } else {
+            switch ContextSwitchTargetResolver.resolve(
+                session: snapshot.session,
+                detectedPurpose: offer.toPurpose,
+                routing: contextSwitchRoutingContext)
+            {
+            case .success(let resolved):
+                target = resolved
+                offer.resolution = resolved.resolution
+            case .failure(let failure):
+                failContextSwitchOffer(sessionID, message: contextSwitchFailureMessage(failure))
+                return
+            }
+        }
+
+        offer.phase = .preparing
+        setContextSwitchOffer(offer, for: sessionID)
+        let token = UUID()
+        contextSwitchPreparationTokens[sessionID] = token
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performContextSwitch(
+                offer: offer, target: target, sourceSession: snapshot.session,
+                controller: controller, token: token,
+                useDigestOnly: true, engineAlreadySwitched: alreadySwitched)
+        }
+        contextSwitchPreparationTasks[sessionID] = task
+        await task.value
+    }
+
+    /// Cancel a handover or dismiss a failed one, restoring every captured send to the composer.
+    /// Cancellation uses the ordinary full decline cooldown because it is an explicit "not now".
+    public func cancelContextSwitchPreparation(
+        _ offerID: UUID, for sessionID: SessionID
+    ) async -> String? {
+        guard let offer = contextSwitchOffers[sessionID], offer.id == offerID else { return nil }
+        contextSwitchPreparationTasks.removeValue(forKey: sessionID)?.cancel()
+        contextSwitchPreparationTokens[sessionID] = nil
+        if let controller = controllers[sessionID] {
+            await controller.interrupt()
+            contextSwitchThrottle.decline(
+                offer, atUserTurn: (await controller.snapshot).userTurnCount, now: now())
+        }
+        let restored = contextSwitchStashedDrafts.removeValue(forKey: sessionID)
+        setContextSwitchOffer(nil, for: sessionID)
+        return restored
+    }
+
+    public func declineContextSwitch(_ offerID: UUID, for sessionID: SessionID) async {
+        guard let offer = contextSwitchOffers[sessionID], offer.id == offerID else { return }
+        if offer.phase != .offered {
+            _ = await cancelContextSwitchPreparation(offerID, for: sessionID)
+            return
+        }
+        if let controller = controllers[sessionID] {
+            contextSwitchThrottle.decline(
+                offer, atUserTurn: (await controller.snapshot).userTurnCount, now: now())
+        }
+        setContextSwitchOffer(nil, for: sessionID)
+    }
+
+    public func muteContextSwitch(_ offerID: UUID, for sessionID: SessionID) async -> String? {
+        guard contextSwitchOffers[sessionID]?.id == offerID else { return nil }
+        let restored: String?
+        if contextSwitchOffers[sessionID]?.phase != .offered {
+            restored = await cancelContextSwitchPreparation(offerID, for: sessionID)
+        } else {
+            restored = nil
+            setContextSwitchOffer(nil, for: sessionID)
+        }
+        await controllers[sessionID]?.setContextSwitchMuted(true)
+        contextSwitchThrottle.removeSession(sessionID)
+        return restored
+    }
+
+    private func performContextSwitch(
+        offer: ContextSwitchOffer,
+        target: ContextSwitchTarget,
+        sourceSession: Session,
+        controller: SessionController,
+        token: UUID,
+        useDigestOnly: Bool,
+        engineAlreadySwitched: Bool
+    ) async {
+        let sessionID = offer.sessionID
+        let todoItems = todos.filter { $0.dispatchedSessionID == sessionID }.map(\.text)
+        let events = await controller.transcriptSoFar()
+        let digest = DigestHandover(todoItems: todoItems)
+        let brief = if useDigestOnly {
+            await digest.compose(
+                session: sourceSession, controller: controller, events: events, target: target)
+        } else {
+            await OutgoingAgentHandover(fallback: digest).compose(
+                session: sourceSession, controller: controller, events: events, target: target)
+        }
+        guard !Task.isCancelled, contextSwitchPreparationTokens[sessionID] == token else { return }
+
+        do {
+            if !engineAlreadySwitched {
+                let latest = await controller.snapshot
+                var factorySession = latest.session
+                factorySession.setBackendFromController(target.backend)
+                factorySession.model = target.resolution.model
+                factorySession.effort = target.resolution.effort
+                let newBackend = backendFactory(factorySession)
+                let oldModel = latest.session.model ?? latest.session.backend.rawValue
+                let oldEffort = latest.session.effort ?? EffortLadder.fallbackEffort
+                let routingNote = RoutingNote(
+                    purpose: offer.toPurpose,
+                    level: offer.level,
+                    reason: "context-switched from \(offer.fromPurpose.rawValue): "
+                        + target.resolution.reason)
+                let divider = "⇄ Context switched — \(offer.fromPurpose.displayName) → "
+                    + "\(offer.toPurpose.displayName) · \(oldModel) (\(oldEffort)) → "
+                    + "\(target.resolution.model) (\(target.resolution.effort)) · handover brief above"
+                do {
+                    try await controller.switchEngine(
+                        to: target.resolution.model,
+                        effort: target.resolution.effort,
+                        backendID: target.backend,
+                        backend: newBackend,
+                        routingNote: routingNote,
+                        dividerText: divider)
+                } catch {
+                    await newBackend.shutdown()
+                    throw error
+                }
+            }
+            let draft = contextSwitchStashedDrafts[sessionID]
+            try await controller.beginSwitchedTurn(handover: brief.markdown, userText: draft)
+        } catch {
+            guard contextSwitchPreparationTokens[sessionID] == token else { return }
+            contextSwitchPreparationTokens[sessionID] = nil
+            contextSwitchPreparationTasks[sessionID] = nil
+            failContextSwitchOffer(
+                sessionID, message: "The engine switch could not be completed: \(error)")
+            return
+        }
+
+        contextSwitchThrottle.accept(offer)
+        contextSwitchPreparationTokens[sessionID] = nil
+        contextSwitchPreparationTasks[sessionID] = nil
+        contextSwitchStashedDrafts[sessionID] = nil
+        setContextSwitchOffer(nil, for: sessionID)
+        let switched = await controller.snapshot
+        upsertSummary(SessionSummary(
+            switched.session, pendingApprovals: switched.pendingApprovals))
+        if openSessionID == sessionID { openSession = switched.session }
+        broadcast(.sessionUpdated(wireSummary(
+            for: switched.session, pendingApprovals: switched.pendingApprovals)))
+    }
+
+    private func stashContextSwitchDraft(_ text: String, for sessionID: SessionID) {
+        guard let text = nonempty(text) else { return }
+        if let existing = contextSwitchStashedDrafts[sessionID], !existing.isEmpty {
+            contextSwitchStashedDrafts[sessionID] = existing + "\n" + text
+        } else {
+            contextSwitchStashedDrafts[sessionID] = text
+        }
+        // The offer is a value inside an unobserved registry; re-projecting it wakes the selected
+        // card so its queued pill updates even though the phase/id did not change.
+        if let offer = contextSwitchOffers[sessionID] {
+            setContextSwitchOffer(offer, for: sessionID)
+        }
+    }
+
+    private func failContextSwitchOffer(_ sessionID: SessionID, message: String) {
+        guard var offer = contextSwitchOffers[sessionID] else { return }
+        offer.phase = .failed(message: message)
+        setContextSwitchOffer(offer, for: sessionID)
+    }
+
+    private func contextSwitchFailureMessage(_ failure: ContextSwitchTargetFailure) -> String {
+        switch failure {
+        case .missingRoutingNote: return "This chat is no longer Intelligence-routed."
+        case .samePurpose: return "The draft now matches this chat's current route."
+        case .unavailable(let reason): return reason
+        case .sameModel: return "The current model is already the best available target."
+        case .unknownBackend(let model): return "No agent backend is available for \(model)."
+        }
+    }
+
+    private func nonempty(_ text: String?) -> String? {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return text
+    }
+
+    /// Cheap eligibility check for the in-session composer's debounced watcher. Keeping it here
+    /// means the view never has to approximate controller-idle or pending-approval state from its
+    /// display projection. The feature-enabled bit is deliberately excluded here: during the
+    /// default-off canary the same local-only classifier work records would-have-offered events,
+    /// while manual/orchestra/muted/busy chats still schedule nothing.
+    public func contextSwitchDraftIsEligible(_ sessionID: SessionID) async -> Bool {
+        guard openSessionID == sessionID, openHostID == nil,
+              let controller = controllers[sessionID]
+        else { return false }
+        let snapshot = await controller.snapshot
+        let eligible = ContextSwitchEvaluator.preflight(
+            session: snapshot.session,
+            enabled: true,
+            controllerIsIdle: snapshot.isBetweenTurns,
+            hasPendingApproval: !snapshot.pendingApprovals.isEmpty) == nil
+        if !eligible { retractContextSwitchDraftOffer(for: sessionID) }
+        if !contextSwitchEnabled,
+           contextSwitchOffers[sessionID]?.phase == .offered
+        {
+            setContextSwitchOffer(nil, for: sessionID)
+        }
+        return eligible
+    }
+
+    /// Publish the newest resolved draft signal. The session id is explicit because SwiftUI can
+    /// cancel a debounce at the same moment the user opens another chat; a late answer must never
+    /// attach the old composer's text to the newly selected session.
+    public func contextSwitchDraftChanged(
+        _ text: String, verdict: PurposeVerdict?, for sessionID: SessionID
+    ) async {
+        guard openSessionID == sessionID, openHostID == nil,
+              let controller = controllers[sessionID]
+        else { return }
+        guard let verdict,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            retractContextSwitchDraftOffer(for: sessionID)
+            return
+        }
+
+        let snapshot = await controller.snapshot
+        switch ContextSwitchEvaluator.evaluate(
+            session: snapshot.session,
+            verdict: verdict,
+            trigger: .draft(text),
+            routing: contextSwitchRoutingContext,
+            throttle: contextSwitchThrottle,
+            currentUserTurn: snapshot.userTurnCount,
+            now: now(),
+            enabled: true,
+            controllerIsIdle: snapshot.isBetweenTurns,
+            hasPendingApproval: !snapshot.pendingApprovals.isEmpty)
+        {
+        case .offer(let offer):
+            if contextSwitchEnabled {
+                contextSwitchCanaryKeys[sessionID] = nil
+                publishContextSwitchOffer(offer, for: sessionID)
+            } else {
+                setContextSwitchOffer(nil, for: sessionID)
+                recordContextSwitchCanary(offer)
+            }
+        case .ineligible:
+            // A resolved draft is the newest natural-language signal. LOW confidence, a return to
+            // the routed purpose, or a now-unavailable target invalidates any older visible offer.
+            if contextSwitchOffers[sessionID]?.phase == .offered {
+                setContextSwitchOffer(nil, for: sessionID)
+            }
+            contextSwitchCanaryKeys[sessionID] = nil
+        }
+    }
+
+    private func recordContextSwitchCanary(_ offer: ContextSwitchOffer) {
+        let key = switch offer.trigger {
+        case .draft:
+            "draft:\(offer.toPurpose.rawValue):\(offer.resolution.model)"
+        case .turnEnd(let seq):
+            "turn:\(seq):\(offer.toPurpose.rawValue):\(offer.resolution.model)"
+        }
+        guard contextSwitchCanaryKeys[offer.sessionID] != key else { return }
+        contextSwitchCanaryKeys[offer.sessionID] = key
+        let event = ContextSwitchCanaryEvent(offer: offer, at: now())
+        contextSwitchCanaryEvents.append(event)
+        if contextSwitchCanaryEvents.count > 50 {
+            contextSwitchCanaryEvents.removeFirst(contextSwitchCanaryEvents.count - 50)
+        }
+        ContextSwitchCanaryLog.append(event)
+    }
+
     private func setContextSwitchOffer(
         _ offer: ContextSwitchOffer?, for sessionID: SessionID
     ) {
@@ -10875,6 +11287,45 @@ public final class AppStore: ConflictArbiter {
         if openSessionID == sessionID, openHostID == nil {
             openContextSwitchOffer = offer
         }
+    }
+
+    /// Refresh a same-identity offer in place so ongoing edits update the captured draft without
+    /// re-animating the card. A genuinely different purpose/model gets a fresh identity and id.
+    private func publishContextSwitchOffer(
+        _ offer: ContextSwitchOffer, for sessionID: SessionID
+    ) {
+        if let existing = contextSwitchOffers[sessionID], existing.identity == offer.identity {
+            setContextSwitchOffer(ContextSwitchOffer(
+                id: existing.id,
+                sessionID: offer.sessionID,
+                fromPurpose: offer.fromPurpose,
+                toPurpose: offer.toPurpose,
+                level: offer.level,
+                resolution: offer.resolution,
+                trigger: offer.trigger,
+                verdict: offer.verdict,
+                phase: existing.phase), for: sessionID)
+        } else {
+            setContextSwitchOffer(offer, for: sessionID)
+        }
+    }
+
+    private func retractContextSwitchDraftOffer(for sessionID: SessionID) {
+        guard let offer = contextSwitchOffers[sessionID], offer.phase == .offered,
+              case .draft = offer.trigger
+        else { return }
+        setContextSwitchOffer(nil, for: sessionID)
+    }
+
+    private var contextSwitchRoutingContext: ContextSwitchRoutingContext {
+        ContextSwitchRoutingContext(
+            connected: connectedProviders,
+            pinned: intelligencePinnedProvider,
+            degraded: degradedRoutingProviders,
+            limits: intelligenceRoutingLimits,
+            codexPro: isCodexPro,
+            fallbackModel: defaultModel ?? OrchestrationMode.intelligentWorkerFallbackModel,
+            fallbackEffort: defaultEffort ?? EffortLadder.fallbackEffort)
     }
 
     /// Classify one settled turn on Context Switch's local-only L0/L1 lane. Joining the source
@@ -10893,7 +11344,7 @@ public final class AppStore: ConflictArbiter {
             let initial = await controller.snapshot
             guard ContextSwitchEvaluator.preflight(
                 session: initial.session,
-                enabled: self.contextSwitchEnabled,
+                enabled: true,
                 controllerIsIdle: initial.isBetweenTurns,
                 hasPendingApproval: !initial.pendingApprovals.isEmpty) == nil,
                 let rawPurpose = initial.session.routedPurpose,
@@ -10932,35 +11383,29 @@ public final class AppStore: ConflictArbiter {
 
             let current = await controller.snapshot
             guard current.userTurnCount == initial.userTurnCount else { return }
-            let fallbackModel = self.defaultModel
-                ?? OrchestrationMode.intelligentWorkerFallbackModel
-            let fallbackEffort = self.defaultEffort ?? EffortLadder.fallbackEffort
-            let routing = ContextSwitchRoutingContext(
-                connected: self.connectedProviders,
-                pinned: self.intelligencePinnedProvider,
-                degraded: self.degradedRoutingProviders,
-                limits: self.intelligenceRoutingLimits,
-                codexPro: self.isCodexPro,
-                fallbackModel: fallbackModel,
-                fallbackEffort: fallbackEffort)
             switch ContextSwitchEvaluator.evaluate(
                 session: current.session,
                 verdict: selected,
                 trigger: .turnEnd(seq: seq),
-                routing: routing,
+                routing: self.contextSwitchRoutingContext,
                 throttle: self.contextSwitchThrottle,
                 currentUserTurn: current.userTurnCount,
                 now: self.now(),
-                enabled: self.contextSwitchEnabled,
+                enabled: true,
                 controllerIsIdle: current.isBetweenTurns,
                 hasPendingApproval: !current.pendingApprovals.isEmpty)
             {
             case .offer(let offer):
-                if self.contextSwitchOffers[sessionID]?.identity != offer.identity {
-                    self.setContextSwitchOffer(offer, for: sessionID)
+                if self.contextSwitchEnabled {
+                    self.contextSwitchCanaryKeys[sessionID] = nil
+                    self.publishContextSwitchOffer(offer, for: sessionID)
+                } else {
+                    self.setContextSwitchOffer(nil, for: sessionID)
+                    self.recordContextSwitchCanary(offer)
                 }
             case .ineligible:
                 self.setContextSwitchOffer(nil, for: sessionID)
+                self.contextSwitchCanaryKeys[sessionID] = nil
             }
         }
     }

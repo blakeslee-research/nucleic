@@ -166,6 +166,10 @@ struct SessionDetailView: View {
     @State private var sliderOrchestraSelected = false
     @State private var sliderOrchestraPreview: Bool?
     @State private var lockedRoutedPurpose = PromptPurpose.general
+    /// Local-only purpose watcher for the live composer. It reuses the new-chat service's
+    /// debounce/cache machinery but is constrained to heuristic + bundled Core ML: Context Switch
+    /// never wakes AFM, a CLI, or the network merely because the user is typing.
+    @State private var contextSwitchPurposeService: PromptPurposeService?
     /// Optimistic pair chosen from the labels. It keeps both words instant while the session
     /// mutation crosses an actor or the mesh; the persisted session remains authoritative.
     @State private var sliderManualModel: String?
@@ -180,6 +184,29 @@ struct SessionDetailView: View {
     @State private var sliderRoutedEffort: String?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
+
+    /// Include every eligibility edge in the debounce identity. That makes an already-typed draft
+    /// classify as soon as a turn becomes idle or an approval clears, and retracts a draft offer
+    /// immediately when provenance, status, or the kill switch moves the other way.
+    private var contextSwitchDraftClassificationTaskID: String {
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        let approval = store.openApprovals.first?.id.rawValue ?? "none"
+        let parts = [
+            session?.id.rawValue ?? "none",
+            String(PromptPurposeService.normalizedHash(prompt)),
+            session?.status.rawValue ?? "none",
+            session?.routedPurpose ?? "none",
+            session?.routedLevel.map(String.init) ?? "none",
+            String(session?.contextSwitchMuted ?? false),
+            String(store.contextSwitchEnabled),
+            approval,
+            store.openHostID ?? "local",
+            store.openTranscriptReadySessionID?.rawValue ?? "loading",
+            String(composerModelOverride != nil),
+            String(contextSwitchPurposeService != nil),
+        ]
+        return parts.joined(separator: ":")
+    }
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -380,6 +407,38 @@ struct SessionDetailView: View {
             clearSessionRoutedSelection()
             preComposerOverrideIntelligenceLevel = nil
             preComposerOverrideOrchestraSelected = nil
+            contextSwitchPurposeService = PromptPurposeService(
+                intelligence: store.intelligence,
+                modelClassifier: store.purposeModelClassifier,
+                escalation: nil,
+                classificationScope: .localOnly)
+        }
+        // Context Switch classifies only after the session/controller eligibility gate passes.
+        // The id-keyed task is cancelled and restarted across edits, chat changes, status changes,
+        // approvals, routing provenance changes, and the rollout toggle. The service separately
+        // filters cosmetic edits, so punctuation fixes refresh the captured draft without paying
+        // for another classifier pass.
+        .task(id: contextSwitchDraftClassificationTaskID) {
+            guard let sessionID = session?.id,
+                  let service = contextSwitchPurposeService
+            else { return }
+            let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+            guard composerModelOverride == nil else {
+                await store.contextSwitchDraftChanged("", verdict: nil, for: sessionID)
+                return
+            }
+            guard await store.contextSwitchDraftIsEligible(sessionID) else { return }
+
+            guard service.prepareDraftChange(prompt) else {
+                await store.contextSwitchDraftChanged(
+                    prompt, verdict: service.verdict, for: sessionID)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+            let verdict = await service.draftChanged(prompt)
+            guard !Task.isCancelled else { return }
+            await store.contextSwitchDraftChanged(prompt, verdict: verdict, for: sessionID)
         }
         .onChange(of: composerModelOverride?.selection) { old, selection in
             sliderIntelligenceLevelPreview = nil
@@ -2835,10 +2894,23 @@ struct SessionDetailView: View {
         return store.openStalls.first
     }
 
+    /// Context Switch is the lowest-priority composer reveal. A permission, lock wait, or hung
+    /// command is an active blocker and temporarily hides the offer; the store retains it and
+    /// projects it again as soon as the blocker retires.
+    private var visibleContextSwitchOffer: ContextSwitchOffer? {
+        guard !isArchived, store.openHostID == nil,
+              store.openApprovals.first == nil, openLockWait == nil, openStall == nil,
+              let sessionID = session?.id,
+              let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
+        else { return nil }
+        return offer
+    }
+
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
-    /// a hang alert, a lock-contention card, or any combination.
+    /// a hang alert, a lock-contention card, a context-switch offer, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
+            || visibleContextSwitchOffer != nil
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3046,6 +3118,26 @@ struct SessionDetailView: View {
                 // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
                 // permission request grows the same glass instead of opening a second surface.
                 VStack(spacing: 8) {
+                    if let offer = visibleContextSwitchOffer {
+                        ContextSwitchBar(
+                            offer: offer,
+                            currentModel: effectiveModel,
+                            currentEffort: effectiveEffort,
+                            stashedDraft: store.contextSwitchStashedDraft(for: offer.sessionID),
+                            onSwitch: { acceptContextSwitch(offer) },
+                            onDecline: {
+                                Task {
+                                    await store.declineContextSwitch(
+                                        offer.id, for: offer.sessionID)
+                                }
+                            },
+                            onCancel: { cancelContextSwitch(offer) },
+                            onUseDigest: { useDigestForContextSwitch(offer) },
+                            onDismiss: { cancelContextSwitch(offer) },
+                            onMute: { muteContextSwitch(offer) })
+                            .id(offer.id)
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
@@ -3128,6 +3220,14 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: openStall?.id)
+        // Context Switch is another app-originated reveal card; its identity changes when the
+        // detected situation changes, while its phase morphs in place during preparation.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openContextSwitchOffer?.id)
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openContextSwitchOffer?.phase)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
@@ -3759,6 +3859,42 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Accept clears the text field immediately, but the store captures the same text before any
+    /// accept-time route check and owns it until the new engine starts. Attachments remain staged:
+    /// the v1 handover contract is text-only, so silently consuming media would be surprising.
+    private func acceptContextSwitch(_ offer: ContextSwitchOffer) {
+        let captured = draft
+        draft = ""
+        Task {
+            await store.acceptContextSwitch(
+                offer.id, for: offer.sessionID, pendingDraft: captured)
+        }
+    }
+
+    private func cancelContextSwitch(_ offer: ContextSwitchOffer) {
+        Task {
+            let restored = await store.cancelContextSwitchPreparation(
+                offer.id, for: offer.sessionID)
+            if let restored { appendPulledPrompt(restored, to: &draft) }
+        }
+    }
+
+    private func useDigestForContextSwitch(_ offer: ContextSwitchOffer) {
+        let captured = draft
+        draft = ""
+        Task {
+            await store.useDigestForContextSwitch(
+                offer.id, for: offer.sessionID, pendingDraft: captured)
+        }
+    }
+
+    private func muteContextSwitch(_ offer: ContextSwitchOffer) {
+        Task {
+            let restored = await store.muteContextSwitch(offer.id, for: offer.sessionID)
+            if let restored { appendPulledPrompt(restored, to: &draft) }
+        }
+    }
+
     /// Flip the open chat out of the archive, restoring an interactive composer and
     /// transcript. Wired to the Unarchive button that replaces send while archived.
     /// Routed through the open-session verb so it reaches a peer Mac's chat too — the
@@ -4301,6 +4437,155 @@ private struct JumpToBottomButton: View {
         }
         .buttonStyle(.plain)
         .help("Jump to the latest transcript entry")
+    }
+}
+
+/// Composer-side offer to move an Intelligence-routed chat onto the lane that now fits its work.
+/// The card owns presentation only: detection, cooldowns, handover preparation, and the in-place
+/// engine swap remain AppStore/Core concerns. Its identity stays stable as it morphs through
+/// offered → preparing → failed, preventing a stack of transient banners in the reveal slot.
+struct ContextSwitchBar: View {
+    @Environment(\.appPalette) private var palette
+
+    let offer: ContextSwitchOffer
+    let currentModel: String
+    let currentEffort: String
+    let stashedDraft: String?
+    let onSwitch: () -> Void
+    let onDecline: () -> Void
+    let onCancel: () -> Void
+    let onUseDigest: () -> Void
+    let onDismiss: () -> Void
+    let onMute: () -> Void
+
+    private var targetName: String { ModelCatalog.displayName(offer.resolution.model) }
+    private var targetEffort: String {
+        ModelCatalog.effortDisplayName(offer.resolution.effort)
+    }
+    private var sourceDescription: String {
+        switch offer.trigger {
+        case .draft: return "The draft"
+        case .turnEnd: return "The last turn"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Context switch?", systemImage: "arrow.triangle.2.circlepath")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.accent)
+
+            switch offer.phase {
+            case .offered:
+                offeredContent
+            case .preparing:
+                preparingContent
+            case .failed(let message):
+                failedContent(message)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.accent.opacity(0.10), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(palette.accent.opacity(0.38), lineWidth: 1))
+    }
+
+    private var offeredContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(
+                "This chat was routed for \(offer.fromPurpose.displayName) "
+                    + "(\(ModelCatalog.displayName(currentModel)) · "
+                    + "\(ModelCatalog.effortDisplayName(currentEffort))). "
+                    + "\(sourceDescription) reads like \(offer.toPurpose.displayName).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("\(offer.level.displayName) level → \(targetName) · \(targetEffort) effort")
+                .font(.caption.weight(.medium))
+
+            HStack(spacing: 8) {
+                Menu {
+                    Button("Don't offer again for this chat", action: onMute)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 20, height: 16)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("More context switch options")
+                Spacer()
+                Button("Not now", action: onDecline)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Switch to \(targetName)", action: onSwitch)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var preparingContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(
+                    "Preparing handover — the current agent is writing a brief for "
+                        + "\(targetName)…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let queued = stashedDraft?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !queued.isEmpty
+            {
+                Label {
+                    Text(queued).lineLimit(2)
+                } icon: {
+                    Text("Queued").font(.caption2.weight(.semibold))
+                }
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func failedContent(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(palette.attention)
+                .fixedSize(horizontal: false, vertical: true)
+            if let queued = stashedDraft?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !queued.isEmpty
+            {
+                Text("Your pending draft is saved and will be restored if you dismiss.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Dismiss", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Use digest instead", action: onUseDigest)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+            }
+        }
     }
 }
 

@@ -35,6 +35,18 @@ struct PurposeMLClassifierTests {
         }
     }
 
+    private actor CountingIntelligence: IntelligenceProviding {
+        private(set) var calls = 0
+        func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+        func sessionName(fromFirstMessage message: String) async -> String? { nil }
+        func classifyPromptPurpose(prompt: String) async -> PurposeVerdict {
+            calls += 1
+            return PurposeVerdict(
+                purpose: .debugging, confidence: .high, source: .afm,
+                reason: "must not run for Context Switch")
+        }
+    }
+
     private struct FixedIntelligence: IntelligenceProviding {
         let verdict: PurposeVerdict
         func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
@@ -181,6 +193,23 @@ struct PurposeMLClassifierTests {
 
         #expect(service.prepareDraftChange(initial + " and then implement the required fixes"))
         #expect(service.previewState == .pending)
+    }
+
+    @Test @MainActor func contextSwitchDraftScopeNeverReachesAFMOrEscalation() async {
+        let local = PurposeVerdict(
+            purpose: .frontendImpl, confidence: .medium, source: .custom,
+            reason: "bundled local model")
+        let intelligence = CountingIntelligence()
+        let service = PromptPurposeService(
+            intelligence: intelligence,
+            modelClassifier: FixedModel(verdict: local),
+            escalation: intelligence,
+            classificationScope: .localOnly)
+        let prompt = "Please consider the requested behavior across the application"
+
+        #expect(service.prepareDraftChange(prompt))
+        #expect(await service.draftChanged(prompt) == local)
+        #expect(await intelligence.calls == 0)
     }
 
     @Test @MainActor func newChatLaunchUsesOnlyTheResolvedDisplayedPair() throws {
