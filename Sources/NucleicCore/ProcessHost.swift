@@ -287,13 +287,13 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
 
     init(spec: ProcessSpec) throws {
         let process = Process()
-        #if canImport(Darwin)
-        // Agent, build, probe, and helper work is throughput-oriented. Giving the child an
-        // explicit Utility QoS lets AppKit's user-interactive main thread win CPU/I/O/timer
-        // scheduling under contention instead of competing with an unspecified/default child.
-        // Descendant operations inherit the task's default QoS as well.
-        process.qualityOfService = .utility
-        #endif
+        // Deliberately NO `qualityOfService` clamp here (it was `.utility` briefly). On Apple
+        // Silicon, Utility children are efficiency-core-biased and priority-20 (vs 31 default):
+        // measured on a loaded M2 Max, that made an 8-way parallel child workload 3.2× slower and
+        // single commands up to 2.5× slower — session builds/tests are exactly that workload, and
+        // the same clamp on GitRunner children pushed every git call past its wall-clock timeout.
+        // Default-tier children already lose to the user-interactive main thread under contention,
+        // so UI responsiveness does not need this.
         // Resolve against the SAME widened PATH the child will receive (below) — otherwise a `git`
         // that only the augmented PATH can see would be declared missing here.
         let searchPath = LoginShellPATH.augment(
