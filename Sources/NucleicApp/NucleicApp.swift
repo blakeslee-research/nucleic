@@ -199,6 +199,10 @@ struct NucleicApp: App {
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
+            // Idle-chat storage compression runs only on a Mac holding All Carbon Copies —
+            // the role that concentrates the mesh's storage burden (Settings ▸ Carbon).
+            store.sessionStorageCompressionInterval =
+                SessionStorageCompressionPolicy.resolvedInterval(mode: CarbonSettings.storedStorageMode)
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.

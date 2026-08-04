@@ -516,8 +516,10 @@ enum AutoArchivePolicy: Int, CaseIterable, Identifiable {
 }
 
 
-/// How long a chat may stay *archived* before Nucleic reclaims its worktree checkout to free
-/// disk. The branch — and any uncommitted work, committed as a WIP commit first — is kept, so
+/// How long a **Done** chat may stay *archived* before Nucleic reclaims its worktree checkout
+/// to free disk. Only chats whose work finished (the sidebar's "Done") are reclaimed — one
+/// archived mid-conversation (asking a question, errored, interrupted) keeps its checkout. The
+/// branch — and any uncommitted work, committed as a WIP commit first — is kept, so
 /// unarchiving the chat re-creates the worktree exactly. Persisted as the raw seconds value;
 /// `.never` (0) turns cleanup off. Like `AutoArchivePolicy`, the `AppStore` only ever sees the
 /// resolved `interval`, keeping the core unaware of the UI's specific choices.
@@ -567,5 +569,71 @@ enum ArchivedWorktreeCleanupPolicy: Int, CaseIterable, Identifiable {
         guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
         return ArchivedWorktreeCleanupPolicy(
             rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+}
+
+/// How long a chat may sit idle before its *session storage* — the transcript and agent
+/// state under `Application Support/Nucleic/sessions/<id>` — is compressed on disk. At
+/// hundreds-to-thousands of sessions that storage is what balloons, and a Mac in Carbon's
+/// "All Copies" role is the one carrying the mesh's full storage burden, so compression is
+/// applied only there (the Settings pane resolves the Carbon storage mode before pushing an
+/// interval to `AppStore.sessionStorageCompressionInterval`; Optimized-mode Macs push nil).
+/// Opening, resuming, or transferring a compressed chat unpacks it transparently. Persisted
+/// as the raw seconds value; `.never` (0) turns compression off. Like its sibling policies,
+/// the `AppStore` only ever sees the resolved `interval`.
+enum SessionStorageCompressionPolicy: Int, CaseIterable, Identifiable {
+    case never = 0
+    case afterDay = 86_400
+    case after3Days = 259_200
+    case afterWeek = 604_800
+    case after2Weeks = 1_209_600
+    case afterMonth = 2_592_000
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: "Never"
+        case .afterDay: "After 1 day"
+        case .after3Days: "After 3 days"
+        case .afterWeek: "After 7 days"
+        case .after2Weeks: "After 14 days"
+        case .afterMonth: "After 1 month"
+        }
+    }
+
+    /// The bare duration phrase used in explanatory copy ("a day", "7 days").
+    var durationPhrase: String {
+        switch self {
+        case .never: ""
+        case .afterDay: "a day"
+        case .after3Days: "3 days"
+        case .afterWeek: "7 days"
+        case .after2Weeks: "14 days"
+        case .afterMonth: "a month"
+        }
+    }
+
+    /// Idle threshold in seconds the `AppStore` sweeps against, or nil to disable.
+    var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
+
+    static let storageKey = "nucleic.sessionStorageCompressionPolicy"
+    /// Out of the box, an idle chat's session storage compresses after 7 days (on Macs in
+    /// Carbon's "All Copies" role); the user can shorten it, lengthen it, or pick "Never".
+    static let fallback = SessionStorageCompressionPolicy.afterWeek
+
+    static var stored: SessionStorageCompressionPolicy {
+        // No stored key yet → the default behavior; `.never` is a real stored 0.
+        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
+        return SessionStorageCompressionPolicy(
+            rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+
+    /// The interval the app pushes to `AppStore.sessionStorageCompressionInterval`, resolving
+    /// the Carbon storage-mode gate: only a Mac holding **All Copies** compresses (it bears the
+    /// mesh's full storage burden), so an Optimized-mode Mac always resolves nil. One place, so
+    /// launch (`NucleicApp`) and the Settings pane's `.onChange` pushes can't drift.
+    static func resolvedInterval(mode: CarbonStorageMode) -> TimeInterval? {
+        mode == .all ? stored.interval : nil
     }
 }

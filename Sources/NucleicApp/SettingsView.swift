@@ -2598,6 +2598,13 @@ private struct ChatSettingsTab: View {
                 Picker("Delete archived chat worktrees", selection: $worktreeCleanupRaw) {
                     ForEach(ArchivedWorktreeCleanupPolicy.allCases) { Text($0.label).tag($0.rawValue) }
                 }
+                if worktreeCleanupPolicy != .never {
+                    Text("Applies only to chats whose work is Done. A chat archived "
+                        + "mid-conversation keeps its worktree; either way the branch (with any "
+                        + "uncommitted work saved first) is kept, so unarchiving restores the "
+                        + "chat exactly.")
+                        .settingsCaption()
+                }
             }
 
             Section("Scratch chats") {
@@ -3184,9 +3191,15 @@ private struct CarbonSettingsTab: View {
     @AppStorage(CarbonSettings.snapshotSecondsKey) private var snapshotSeconds = CarbonSettings.snapshotSecondsDefault
     @AppStorage(CarbonSettings.relayAllowedKey) private var relayAllowed = CarbonSettings.relayAllowedDefault
     @AppStorage(CarbonSettings.paranoidModeKey) private var paranoidMode = CarbonSettings.paranoidModeDefault
+    @AppStorage(SessionStorageCompressionPolicy.storageKey)
+    private var compressionRaw = SessionStorageCompressionPolicy.fallback.rawValue
 
     private var storageMode: CarbonStorageMode {
         CarbonStorageMode(rawValue: storageModeRaw) ?? .optimize
+    }
+
+    private var compressionPolicy: SessionStorageCompressionPolicy {
+        SessionStorageCompressionPolicy(rawValue: compressionRaw) ?? .fallback
     }
 
     var body: some View {
@@ -3227,6 +3240,23 @@ private struct CarbonSettingsTab: View {
                             + "stops taking on new Copies for the least-needed projects and marks "
                             + "them \u{201C}not protected\u{201D} rather than dropping data you might "
                             + "still roll back to.")
+                            .settingsCaption()
+                    }
+
+                    if storageMode == .all {
+                        Picker("Compress idle chat storage", selection: $compressionRaw) {
+                            ForEach(SessionStorageCompressionPolicy.allCases) {
+                                Text($0.label).tag($0.rawValue)
+                            }
+                        }
+                        Text(compressionPolicy == .never
+                            ? "Every chat keeps its full session data — transcript and agent "
+                                + "state — uncompressed on disk. With hundreds of chats that can "
+                                + "run to many gigabytes on an All-Copies Mac."
+                            : "A chat idle longer than \(compressionPolicy.durationPhrase) has "
+                                + "its session data — transcript and agent state — compressed on "
+                                + "disk (roughly a tenth the size). Opening the chat, or serving "
+                                + "it to your mesh, unpacks it seamlessly.")
                             .settingsCaption()
                     }
                 }
@@ -3277,6 +3307,19 @@ private struct CarbonSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { pushCompressionPolicy() }
+        .onChange(of: storageModeRaw) { _, _ in pushCompressionPolicy() }
+        .onChange(of: compressionRaw) { _, _ in pushCompressionPolicy() }
+    }
+
+    /// Resolve the compression policy against the storage role and hand the store the result —
+    /// the `pushDefaults()` pattern the Chats tab uses, so flipping either the role or the age
+    /// takes effect without a relaunch. Unlike the other `nucleic.carbon.*` knobs (parked until
+    /// the data layer lands), this one is live today: it drives the store's idle-chat storage
+    /// compression sweep directly.
+    private func pushCompressionPolicy() {
+        store.sessionStorageCompressionInterval =
+            SessionStorageCompressionPolicy.resolvedInterval(mode: storageMode)
     }
 }
 

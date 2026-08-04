@@ -886,13 +886,23 @@ public final class AppStore: ConflictArbiter {
     /// This lives in Core so headless hosts get the same cleanup behavior as the macOS app.
     public static let defaultArchivedWorktreeCleanupInterval: TimeInterval = 24 * 60 * 60
 
-    /// How long a chat may stay archived before its worktree checkout is reclaimed to free
-    /// disk, in seconds. The branch is kept and any WIP is committed first, so unarchiving
-    /// the chat re-creates the worktree exactly. `nil` — the macOS Settings "Never" choice —
-    /// disables cleanup. Defaults to one day for every host; the app may override it from
-    /// Settings at launch.
+    /// How long a **Done** chat may stay archived before its worktree checkout is reclaimed
+    /// to free disk, in seconds (a chat archived with unfinished work keeps its checkout —
+    /// see `sweepArchivedWorktrees`). The branch is kept and any WIP is committed first, so
+    /// unarchiving the chat re-creates the worktree exactly. `nil` — the macOS Settings
+    /// "Never" choice — disables cleanup. Defaults to one day for every host; the app may
+    /// override it from Settings at launch.
     public var archivedWorktreeCleanupInterval: TimeInterval? =
         AppStore.defaultArchivedWorktreeCleanupInterval
+
+    /// Idle window after which a chat's *session storage* (`sessions/<id>/` — transcript, render
+    /// sidecars, agent home) is compressed into a `.tar.gz` to reclaim disk, in seconds. `nil`
+    /// disables the sweep — the default, because the app layer owns the policy: it pushes an
+    /// interval only on Macs whose Carbon storage role is "All Copies" (the machines carrying the
+    /// mesh's full storage burden, where thousands of sessions balloon into real gigabytes; see
+    /// `SessionStorageCompressionPolicy`). Anything that needs the files back — opening the chat,
+    /// a mesh transcript request, a transfer — unpacks them transparently.
+    public var sessionStorageCompressionInterval: TimeInterval?
 
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
@@ -958,6 +968,17 @@ public final class AppStore: ConflictArbiter {
     /// are removed immediately after installation so their large event arrays are not retained.
     @ObservationIgnored private var controllerHydrationTasks:
         [SessionID: Task<PreparedSession, Never>] = [:]
+    /// In-flight session-storage compressions (`sweepCompressibleSessionStorage`), keyed on the
+    /// main actor so hydration and compression order themselves without touching the filesystem:
+    /// the sweep never starts one for a session with a hydration entry, and `ensureController`
+    /// chains any entry found here ahead of its transcript decode. Entries clear themselves when
+    /// their tar finishes.
+    @ObservationIgnored private var sessionCompressionTasks: [SessionID: Task<Void, Never>] = [:]
+    /// Sessions whose storage is being read *outside* the controller/hydration funnels right now
+    /// (mesh transcript serving, the dashboard's stale-cache repair). The compression sweep skips
+    /// them, closing the one gap where tar could otherwise remove files under an unannounced
+    /// reader mid-read.
+    @ObservationIgnored private var storagePinnedSessions: Set<SessionID> = []
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
     /// The per-session event reducers behind `observers` (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
@@ -2301,6 +2322,12 @@ public final class AppStore: ConflictArbiter {
         _ item: SessionPreparationPool.Item, calendar: Calendar
     ) -> PreparedSession {
         let transcriptURL = URL(fileURLWithPath: item.path)
+        // A compressed-away session (`sweepCompressibleSessionStorage`) unpacks before any
+        // read. Every transcript-hydration funnel — the startup pool, on-demand
+        // `ensureController`, the dashboard's stale-cache repair — passes through here, so
+        // this is the one place restore has to happen; when no archive exists it costs a stat.
+        SessionStorageArchiver.ensureUnpacked(
+            sessionDir: transcriptURL.deletingLastPathComponent())
         let events = (try? TranscriptReader(url: transcriptURL).read().events) ?? []
         // A missing/stale sidecar must never block controller recovery. Once the canonical decode
         // has paid that unavoidable fallback cost, use the already-decoded array to rebuild the
@@ -2376,8 +2403,15 @@ public final class AppStore: ConflictArbiter {
         } else {
             let item = SessionPreparationPool.Item(id: id, path: session.transcriptPath)
             let calendar = Calendar.current
+            // An in-flight storage compression owns this session's files; chain it ahead of
+            // the decode (which then unpacks the fresh archive right back). Read here and
+            // registered below in the same main-actor slice, so the sweep — which skips any
+            // session with a `controllerHydrationTasks` entry — can never start a *new*
+            // compression under this decode.
+            let compression = sessionCompressionTasks[id]
             task = Task.detached(priority: prioritizing ? .userInitiated : .utility) {
-                AppStore.prepareSession(item, calendar: calendar)
+                await compression?.value
+                return AppStore.prepareSession(item, calendar: calendar)
             }
             controllerHydrationTasks[id] = task
         }
@@ -7072,6 +7106,16 @@ public final class AppStore: ConflictArbiter {
         // Refresh any cold/stale sessions off the main actor, persist them, and republish so
         // the grid fills in without ever blocking the UI.
         guard !stale.isEmpty else { return }
+        // This repair reads transcripts outside the controller/hydration funnels, so pin the
+        // stale set (the compression sweep skips pinned ids) and wait out any compression
+        // already running. A session that *is* compressed simply unpacks inside
+        // `prepareSession`; once its cache settles here, a later sweep re-packs it.
+        let staleIDs = stale.map(\.id)
+        storagePinnedSessions.formUnion(staleIDs)
+        defer { storagePinnedSessions.subtract(staleIDs) }
+        for id in staleIDs {
+            if let compression = sessionCompressionTasks[id] { await compression.value }
+        }
         let prepared = await Self.prepareSessions(stale, calendar: calendar)
         for (id, prep) in prepared {
             messages += prep.messageCount
@@ -8960,6 +9004,9 @@ public final class AppStore: ConflictArbiter {
                 // threshold is far coarser (an hour at the shortest), so a minute's
                 // granularity is plenty and avoids a second timer.
                 await self?.sweepArchivedWorktrees()
+                // As does compressing long-idle chats' session storage (a day at the
+                // shortest, and off entirely unless the app pushed an interval).
+                await self?.sweepCompressibleSessionStorage()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -9012,12 +9059,18 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every chat that
-    /// has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk a
-    /// full checkout occupies. The branch (and any uncommitted work, committed as WIP first)
-    /// is kept, so unarchiving the chat re-creates the worktree exactly — see
-    /// `setSessionArchived(_:false)`. Worktree-less chats (no `baseSHA` — they ran in the main
-    /// checkout) have nothing to remove and are skipped, as is anything whose directory is
+    /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every **Done**
+    /// chat (``Session/isCompleted`` — a finished run, or a last turn classified `.completed`)
+    /// that has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk
+    /// a full checkout occupies. A chat archived mid-conversation — one that ended asking a
+    /// question, errored, or was interrupted — keeps its checkout however long it sits archived:
+    /// its work isn't finished, so the WIP-commit-and-reclaim treatment stays reserved for chats
+    /// whose work is actually done. (Moved-away tombstones are the exception: their work lives
+    /// on another Mac now, so a checkout the transfer's own discard left behind is reclaimed
+    /// regardless of how the chat's last turn ended.) The branch (and any uncommitted work,
+    /// committed as WIP first) is kept, so unarchiving the chat re-creates the worktree exactly
+    /// — see `setSessionArchived(_:false)`. Worktree-less chats (no `baseSHA` — they ran in the
+    /// main checkout) have nothing to remove and are skipped, as is anything whose directory is
     /// already gone. Each reclaim is best-effort; a transient git failure is retried next pass.
     func sweepArchivedWorktrees() async {
         guard let interval = archivedWorktreeCleanupInterval else { return }
@@ -9028,6 +9081,7 @@ public final class AppStore: ConflictArbiter {
         for session in persistedSessionRecords.values {
             guard !transferring.contains(session.id),
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
+                  session.isCompleted || session.movedToDeviceID != nil,
                   let path = session.worktreePath, let branch = session.branch,
                   let baseSHA = session.baseSHA,
                   FileManager.default.fileExists(atPath: path),
@@ -9038,6 +9092,67 @@ public final class AppStore: ConflictArbiter {
                 createdAt: session.createdAt)
             do { try await worktrees.reclaim(worktree, in: project) }
             catch { /* best-effort — leave it for the next sweep */ }
+        }
+    }
+
+    /// The most storage compressions one sweep pass may start. Each is a background `tar` of a
+    /// whole session directory, so the first pass after enabling the policy — potentially facing
+    /// hundreds of eligible sessions — trickles through them a few per minute instead of pinning
+    /// the disk; the backlog drains across passes.
+    private static let maxCompressionsPerSweep = 4
+
+    /// One session-storage compression pass (rides the auto-archive loop). Packs the
+    /// `sessions/<id>/` directory of every chat that's been idle past
+    /// `sessionStorageCompressionInterval` into `sessions/<id>.tar.gz` — transcripts and seeded
+    /// agent homes are the redundant text gzip collapses ~10×, and at thousands of sessions they
+    /// are what balloons this Mac's storage (the app pushes an interval only in Carbon's
+    /// "All Copies" role, where that burden is heaviest).
+    ///
+    /// Eligibility is deliberately strict, because tar must never run under a live reader:
+    /// no live controller (so no turn, no Carbon producer, no writer), no hydration in flight
+    /// or queued (startup pool), not the open chat, not pinned by an out-of-funnel reader
+    /// (mesh serving / dashboard repair), not mid-transfer, not ephemeral (scratch chats have
+    /// their own discard lifecycle), and idle since `updatedAt`. Everything that can *start*
+    /// reading — `ensureController`, the startup pool, the open path — registers its interest
+    /// on this same actor first, so "not being read" here can't go stale mid-pass. The tar
+    /// itself runs detached at background priority; its main-actor map entry is what
+    /// `ensureController` awaits before hydrating the same session.
+    func sweepCompressibleSessionStorage() async {
+        guard let interval = sessionStorageCompressionInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        // A transferring session's files belong to the transfer until it commits (mesh P5).
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        var started = 0
+        for session in persistedSessionRecords.values {
+            guard started < Self.maxCompressionsPerSweep else { break }
+            let id = session.id
+            guard session.updatedAt <= cutoff,
+                  id != openSessionID,
+                  controllers[id] == nil,
+                  controllerHydrationTasks[id] == nil,
+                  startupHydrationSessions[id] == nil,
+                  sessionCompressionTasks[id] == nil,
+                  !storagePinnedSessions.contains(id),
+                  !transferring.contains(id),
+                  session.projectID != Self.ephemeralProjectID
+            else { continue }
+            let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+            // Only the canonical `sessions/<id>/` layout compresses — a transcript that lives
+            // anywhere else (a future layout, a test fixture) is left alone rather than
+            // guessed at with tar.
+            guard dir.lastPathComponent == id.rawValue,
+                  FileManager.default.fileExists(atPath: dir.path)
+            else { continue }
+            started += 1
+            sessionCompressionTasks[id] = Task { [weak self] in
+                // Best-effort: a failed tar leaves the directory authoritative and the next
+                // pass retries. Detached so neither the archive I/O nor gzip runs a single
+                // cycle on the main actor.
+                await Task.detached(priority: .background) {
+                    try? SessionStorageArchiver.compress(sessionDir: dir)
+                }.value
+                self?.sessionCompressionTasks[id] = nil
+            }
         }
     }
 
@@ -9414,6 +9529,17 @@ public final class AppStore: ConflictArbiter {
     private func streamStartupTranscriptPreview(_ session: Session) async {
         let sessionID = session.id
         let transcriptURL = URL(fileURLWithPath: session.transcriptPath)
+        // A compressed-away chat has no sidecars to page until its files return: wait out any
+        // compression still finishing (the sweep never *starts* one for the open chat), then
+        // restore off-main. Hydration's own unpack would also get there, but doing it here too
+        // lets the fast preview path work instead of silently falling back to an empty pane.
+        if let compression = sessionCompressionTasks[sessionID] { await compression.value }
+        let sessionDir = transcriptURL.deletingLastPathComponent()
+        if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
+            await Task.detached(priority: .userInitiated) {
+                SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir)
+            }.value
+        }
         let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
         let validation = try? await Task.detached(priority: .userInitiated) {
             try indexReader.validate(expectedLastSequence: session.lastSeq)
@@ -10732,12 +10858,7 @@ public final class AppStore: ConflictArbiter {
     /// reclaim its VMs directly, so the reap has nothing to add.
     func isChatDone(_ sessionID: SessionID) async -> Bool {
         guard let controller = controllers[sessionID] else { return false }
-        let session = await controller.snapshot.session
-        switch session.status {
-        case .finished: return true
-        case .awaitingInput: return session.lastTurnDisposition == .completed
-        default: return false
-        }
+        return await controller.snapshot.session.isCompleted
     }
 
     /// On a session's first user message, derive a concise title and rename. Runs at
@@ -13698,6 +13819,18 @@ extension AppStore: SyncHostBridge {
         // epoch is authoritative here too (same re-stamp as above).
         if let session = try? await database.loadSession(id: id) {
             let url = URL(fileURLWithPath: session.transcriptPath)
+            // Serving a compressed-away chat to the mesh restores it first: pin the id so the
+            // compression sweep can't start a fresh pass under this read, wait out any pass
+            // already running, then unpack off-main. An uncompressed session pays one stat.
+            storagePinnedSessions.insert(id)
+            defer { storagePinnedSessions.remove(id) }
+            if let compression = sessionCompressionTasks[id] { await compression.value }
+            let sessionDir = url.deletingLastPathComponent()
+            if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
+                await Task.detached(priority: .utility) {
+                    SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir)
+                }.value
+            }
             if FileManager.default.fileExists(atPath: url.path),
                let (readHeader, all) = try? TranscriptReader(url: url).read() {
                 var header = readHeader
