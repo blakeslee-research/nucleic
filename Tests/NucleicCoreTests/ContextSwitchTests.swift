@@ -33,12 +33,28 @@ private enum ContextSwitchFixtures {
         var expectedPurpose: String?
     }
 
+    /// One case of the prose-extraction contract shared with the training pipeline.
+    struct Prose: Decodable {
+        var name: String
+        var reply: String
+        var characterLimit: Int
+        var expectedProse: String?
+        var expectedEndsInQuestion: Bool
+    }
+
     static func turns() throws -> [Turn] {
+        try decode("context-switch-turns")
+    }
+
+    static func prose() throws -> [Prose] {
+        try decode("context-switch-prose")
+    }
+
+    private static func decode<T: Decodable>(_ resource: String) throws -> [T] {
         guard let url = Bundle.module.url(
-            forResource: "context-switch-turns", withExtension: "json",
-            subdirectory: "Fixtures")
-        else { fatalError("missing fixture context-switch-turns.json") }
-        return try JSONDecoder().decode([Turn].self, from: Data(contentsOf: url))
+            forResource: resource, withExtension: "json", subdirectory: "Fixtures")
+        else { fatalError("missing fixture \(resource).json") }
+        return try JSONDecoder().decode([T].self, from: Data(contentsOf: url))
     }
 }
 
@@ -360,6 +376,26 @@ struct ContextSwitchTests {
 
         let unclosed = "Summary prose.\n```swift\nButton(\"UI view layout\")"
         #expect(HeuristicSummary.contextSwitchReplyProse(unclosed) == "Summary prose.")
+    }
+
+    /// The assistant-prose training slice extracts its student text with a Python port of
+    /// `contextSwitchReplyProse` (`ml/purpose-classifier/prose_extract.py`), so that the
+    /// classifier is trained on exactly the text the runtime hands it. This fixture is the
+    /// contract between the two: `tests/test_prose_extract.py` asserts the same file.
+    @Test func replyProseMatchesTheSharedParityFixture() throws {
+        let cases = try ContextSwitchFixtures.prose()
+        #expect(!cases.isEmpty)
+        for fixture in cases {
+            let prose = HeuristicSummary.contextSwitchReplyProse(
+                fixture.reply, characterLimit: fixture.characterLimit)
+            #expect(prose == fixture.expectedProse, "fixture: \(fixture.name)")
+            #expect(
+                (prose?.hasSuffix("?") == true) == fixture.expectedEndsInQuestion,
+                "fixture: \(fixture.name)")
+            if let prose {
+                #expect(prose.count <= fixture.characterLimit, "fixture: \(fixture.name)")
+            }
+        }
     }
 
     @Test func turnTextIgnoresToolPayloadsAndMarksReplyQuestions() throws {

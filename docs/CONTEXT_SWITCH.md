@@ -214,14 +214,26 @@ all (both layers are local and fast); a simple detached task with
 *Classifier caveat, and the extension path:* purpose-lite is trained on user prompts;
 agent-reply prose is out-of-domain for L1 (L0's keyword buckets are register-agnostic).
 v1 accepts this with the HIGH-only gate and the prompt-wins-on-conflict rule. The dataset
-pipeline (`ml/purpose-classifier/`) gains an **assistant-prose slice** in its next round —
-labeled reply tails from SWE-chat's `assistant_response` rows under the same
-gated-import/teacher contract (PURPOSE_CLASSIFIER §4.1, DONE_CLASSIFIER §4.3 extraction) —
-and the purpose-deep **secondary-purpose / mixed-intent head** (PURPOSE_CLASSIFIER §4.3),
+pipeline (`ml/purpose-classifier/`) closes it with an **assistant-prose slice** — labeled
+reply tails from SWE-chat's `assistant_response` rows under the same gated-import/teacher
+contract (PURPOSE_CLASSIFIER §4.1, DONE_CLASSIFIER §4.3 extraction) — and the purpose-deep
+**secondary-purpose / mixed-intent head** (PURPOSE_CLASSIFIER §4.3),
 when it ships, directly serves drift: a genuinely mixed prompt ("fix the API then update
 the screen") is *known* mixed and must not trigger. This aligns with the classifier being
 extended and made more powerful for this use-case; the runtime contract here doesn't
 change when those artifacts land — only verdict quality does.
+
+*Extraction parity is a hard contract.* A prose slice is worth nothing if the training text
+differs from the text the runtime hands the classifier, so the extraction exists twice —
+`HeuristicSummary.contextSwitchReplyProse` and `ml/purpose-classifier/prose_extract.py` —
+and the two are pinned to one fixture,
+`Tests/NucleicCoreTests/Fixtures/context-switch-prose.json`, asserted by both
+`ContextSwitchTests.replyProseMatchesTheSharedParityFixture` and
+`tests/test_prose_extract.py`. Changing either extraction without the other fails a test.
+The fixture deliberately covers the places Swift and Python disagree by default: the
+character limit counts **grapheme clusters** (a ZWJ emoji or a combining mark is one
+character, not several), and trimming uses Unicode `White_Space` — which, unlike Python's
+`str.strip()`, leaves U+001C–U+001F alone.
 
 ### 3.3 Target resolution
 
@@ -540,9 +552,16 @@ per-backend container split on; iPhone shows the updated model/backend after a s
 
 ## 10. Risks / open questions
 
-- **Reply prose is out-of-domain for purpose-lite** until the assistant-prose dataset
-  slice lands (§3.2). Mitigated by HIGH-only + prompt-wins + the dark-ship log review;
-  the risk is a quiet one (missed offers), not a loud one.
+- **Reply prose is out-of-domain for purpose-lite** until an assistant-prose model ships.
+  The dataset slice exists (§3.2, PURPOSE_CLASSIFIER §4.1); the risk closes only when a
+  purpose-lite trained on it replaces the current model. Until then, mitigated by
+  HIGH-only + prompt-wins + the dark-ship log review; the risk is a quiet one (missed
+  offers), not a loud one.
+- **A reply that only offers work is not that work.** "Should I start on the settings
+  screen?" states no purpose, and the reply-only trigger must not fire on it. The runtime
+  carries `replyEndsInQuestion`; the prose slice's teacher is instructed to reject
+  offer-only replies, and `label_swe_chat_prose.py` reports the rejection rate among
+  question-ending replies so a teacher prompt that stops holding is visible.
 - **Mixed-intent prompts** can misfire single-label HIGH. The purpose-deep mixed-intent
   head is the real fix; until then the fixture set pins the worst cases and the heuristic
   layer's two-hit HIGH bar is the guard.
@@ -580,8 +599,11 @@ per-backend container split on; iPhone shows the updated model/backend after a s
 | 7 | `ContextSwitchBar` UI | 2 | card (offered/preparing/failed), reveal-slot integration + animations + slot ordering, ⋯ mute, Settings toggle |
 | 8 | Dark-ship + rollout | 3–7 | `nucleic.contextSwitchEnabled` default-false, local would-have-offered logging, canary review, default flip |
 | 9 | iOS/wire audit | 6 | backend-field sync verification, remote model-picker re-key off current backend |
-| 10 | Classifier extension (parallel track) | ml pipeline | assistant-prose dataset slice per PURPOSE_CLASSIFIER §4.1 conventions; mixed-intent consumption when purpose-deep ships |
+| 10 | Classifier extension (parallel track) | ml pipeline | assistant-prose dataset slice per PURPOSE_CLASSIFIER §4.1 conventions (`prose_extract.py` + shared parity fixture, `export_swe_chat_prose.py`, `label_swe_chat_prose.py`); mixed-intent consumption when purpose-deep ships |
 
 Implementation status (2026-08-04): the runtime portions of items 1–9 are complete. Item
-8's canary review still gates changing the default from false to true. Item 10 rides the
-existing `ml/purpose-classifier/` roadmap and improves verdicts without runtime changes.
+8's canary review still gates changing the default from false to true. Item 10's tooling is
+complete and tested — the extraction port and its parity fixture, the turn-end exporter, and
+the prose labeler — and rides the existing `ml/purpose-classifier/` roadmap from here: a
+gated import run, a labeling canary, then a purpose-lite trained on the merged corpus. None
+of that changes the runtime contract; only verdict quality moves.
