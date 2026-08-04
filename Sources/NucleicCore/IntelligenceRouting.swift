@@ -20,16 +20,32 @@ public enum EffortLadder {
     public static let fallbackEffort = "high"
 
     /// The backends whose agents expose only the single "Auto" reasoning — the ACP wrapper
-    /// agents, which don't take a `reasoning_effort`-style flag.
+    /// agents, which don't take a `reasoning_effort`-style flag. Individual SKUs on those
+    /// backends can still opt into a graded ladder (see `gradedReasoningModels`).
     public static let autoReasoningBackends: Set<BackendID> = [
         .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp,
     ]
 
+    /// SKUs that expose a graded reasoning ladder even though their backend is otherwise an
+    /// auto-reasoning ACP wrapper. Grok 4.5 is the routed xAI SKU — the Intelligence matrix
+    /// ranks it per effort level, so it needs real levels rather than the wrapper's single
+    /// "Auto". The wrapper SKU (`grok-build`) is deliberately *not* listed: it stays on
+    /// "Auto", so sessions started before this SKU existed keep the effort they stored.
+    ///
+    /// - Note: `GrokACPBackend` sends neither model nor reasoning level on `session/new`
+    ///   (ACP has no standard field for either), so the selected level is currently stored,
+    ///   routed on, and displayed — but not yet transmitted to the agent. Wiring it through
+    ///   needs an xAI-side ACP extension; see docs/GROK_ADAPTER.md.
+    public static let gradedReasoningModels: Set<String> = ["grok-4.5"]
+
     /// The effort levels `sku` actually supports for this account. ACP wrappers expose only
-    /// "Auto"; GPT-5.6 models support "max"; a ChatGPT Pro account additionally gets Sol's
-    /// `ultra` wire mode; older Codex models top out at "xhigh".
+    /// "Auto" (except `gradedReasoningModels`); GPT-5.6 models support "max"; a ChatGPT Pro
+    /// account additionally gets Sol's `ultra` wire mode; older Codex models top out at
+    /// "xhigh"; Grok 4.5 tops out at "high".
     public static func efforts(for sku: String, codexPro: Bool = false) -> [String] {
-        if let backend = BackendID.forModel(sku), autoReasoningBackends.contains(backend) {
+        if !gradedReasoningModels.contains(sku), let backend = BackendID.forModel(sku),
+            autoReasoningBackends.contains(backend)
+        {
             return autoEfforts
         }
         if sku == "gpt-5.6-sol", codexPro {
@@ -44,6 +60,9 @@ public enum EffortLadder {
     /// Highest effort `sku` supports, or `nil` for the full range.
     private static func effortCap(for sku: String) -> String? {
         if sku.hasPrefix("gpt-5.6-") { return "max" }
+        // Grok 4.5's ladder stops at "high" — the ceiling the routing matrix uses for the
+        // lane, and past which xAI exposes no deeper reasoning mode.
+        if gradedReasoningModels.contains(sku) { return "high" }
         return BackendID.forModel(sku) == .codex ? "xhigh" : nil
     }
 
@@ -81,26 +100,62 @@ public struct RoutingNote: Sendable, Equatable {
 /// matrix grounded in July-2026 model research (see the plan's research table and the
 /// per-cell comments): Opus 5 carries the heavy Claude lane and is allowed past `high` only
 /// at the top of the two rows that reward it (`debugging`/`review` at Max); GPT-5.6 Sol owns
-/// the backend lane at high+; Fable 5 is now reserved for the two long-horizon Max cells
-/// (`planning`, `refactor`); Luna only where a light model can't hurt. Nearly every cell
-/// carries a Claude-lane and a GPT-lane candidate so a single-provider user resolves inside
-/// its own row — `frontendImpl`/`balanced` is the one deliberate exception, and falls back
-/// to the row's Light GPT candidate. `IntelligenceRoutingTests` enforces the invariants
-/// (tier monotonicity, per-model caps, valid efforts for every connected set).
+/// the backend lane at high+; Fable 5 is reserved for the two long-horizon Max cells
+/// (`planning`, `refactor`); Grok 4.5 is the tertiary lane everywhere and the *preferred* one
+/// on the two cheapest quick-fix cells; Luna only where a light model can't hurt. Every cell
+/// carries one candidate per lane, so a single-provider user resolves inside its own row.
+///
+/// **Competence and the swap decision.** Each candidate carries a `competence` score for its
+/// cell, and the router uses it for one thing: deciding whether moving off the preferred
+/// candidate is *free*. Rank still says what the cell wants; competence says what a swap
+/// would cost. Within `marginalCompetenceBand` points the two are interchangeable, and the
+/// choice falls to remaining quota and price — so a hot provider sheds load onto a cool one,
+/// and an equivalent answer isn't bought a cost tier too high. Outside the band the preferred
+/// candidate stands however lopsided the quota picture is: that is the "significant
+/// difference" case, where switching would be a downgrade rather than a rebalance.
+///
+/// `IntelligenceRoutingTests` enforces the invariants (tier monotonicity, per-model caps,
+/// valid efforts for every connected set, and that no route lands outside the band).
 public enum IntelligenceRouter {
-    /// One ranked routing option: a SKU, its effort, and whether a ChatGPT Pro account
-    /// upgrades the effort to Sol's `ultra` mode at Max level.
+    /// One ranked routing option: a SKU, its effort, how capable that pair is on this kind of
+    /// work, and whether a ChatGPT Pro account upgrades the effort to Sol's `ultra` mode at
+    /// Max level.
     public struct Candidate: Sendable, Equatable {
         public var sku: String
         public var effort: String
+        /// How capable this (model, effort) pair is on this cell's kind of work, 0–100.
+        /// **Comparable only within a cell**: it is the research table's read on this task,
+        /// not a global model ranking, so the same SKU carries different numbers in different
+        /// rows (Sonnet 5 is 72 on a Quick review and 82 on Light planning). The router uses
+        /// only *differences between candidates in one cell* — see `marginalCompetenceBand`.
+        public var competence: Int
         public var ultraEligible: Bool
 
-        public init(_ sku: String, _ effort: String, ultraEligible: Bool = false) {
+        public init(
+            _ sku: String, _ effort: String, competence: Int, ultraEligible: Bool = false
+        ) {
             self.sku = sku
             self.effort = effort
+            self.competence = competence
             self.ultraEligible = ultraEligible
         }
     }
+
+    /// How far apart two candidates in the same cell may be before swapping between them
+    /// stops being free. Within this many competence points the router treats them as
+    /// interchangeable and is allowed to pick on quota headroom and cost instead; beyond it
+    /// the matrix's preferred candidate stands no matter how lopsided the quota picture is.
+    ///
+    /// The band is symmetric on purpose. A *weaker* alternative is excluded because the task
+    /// would suffer; a much *stronger* one is excluded because the cell already decided that
+    /// extra capability isn't what this level buys — routing Light quick-fix work to Opus is
+    /// as much a misroute as routing Max debugging to Luna, just in the expensive direction.
+    public static let marginalCompetenceBand = 4
+
+    /// Capacity assumed for a provider that publishes no quota telemetry (Grok and the ACP
+    /// wrappers). Deliberately the neutral midpoint: crediting them full headroom would let
+    /// an unmetered lane win every in-band contest purely for being unmeasured.
+    static let unmeteredCapacity = 0.5
 
     /// Live quota posture applied on top of the purpose ranking. Reached provider-wide
     /// windows remove a whole lane; Claude model-family windows remove only that family so
@@ -240,10 +295,14 @@ public enum IntelligenceRouter {
         public var level: IntelligenceLevel
         public var reason: String
         public var isAvailable: Bool
+        /// The chosen candidate's `Candidate.competence`, or nil when the route fell through
+        /// to the app default (which isn't a matrix candidate and has no cell to score in).
+        public var competence: Int?
 
         public init(
             model: String, effort: String, purpose: PromptPurpose,
-            level: IntelligenceLevel, reason: String, isAvailable: Bool = true
+            level: IntelligenceLevel, reason: String, isAvailable: Bool = true,
+            competence: Int? = nil
         ) {
             self.model = model
             self.effort = effort
@@ -251,106 +310,115 @@ public enum IntelligenceRouter {
             self.level = level
             self.reason = reason
             self.isAvailable = isAvailable
+            self.competence = competence
         }
     }
 
-    /// Cost tiers for the "a misroute can never cross more than one tier" test invariant:
-    /// T0 haiku/luna · T1 terra/sonnet · T2 opus-5/sol · T3 fable. Unknown SKUs rank T2 so
-    /// a future addition fails toward caution in the tests, not silently into the cheap bin.
+    /// Cost tiers for the "a misroute can never cross more than one tier" test invariant, and
+    /// for the cost half of the in-band cost/benefit call: T0 haiku/luna · T1 terra/sonnet/
+    /// grok-4.5 · T2 opus-5/sol · T3 fable. Unknown SKUs rank T2 so a future addition fails
+    /// toward caution in the tests, not silently into the cheap bin.
     public static func costTier(of sku: String) -> Int {
         if sku.hasPrefix("claude-haiku") || sku == "gpt-5.6-luna" { return 0 }
-        if sku.hasPrefix("claude-sonnet") || sku == "gpt-5.6-terra" { return 1 }
+        if sku.hasPrefix("claude-sonnet") || sku == "gpt-5.6-terra" || sku.hasPrefix("grok-") {
+            return 1
+        }
         if sku.hasPrefix("claude-fable") { return 3 }
         return 2
     }
 
-    /// The routing matrix. Per cell: ranked candidates, preferred lane first. Claude lane
-    /// uses sonnet-5/opus-5/fable-5/haiku-4-5; GPT lane uses luna/terra/sol. Research notes
-    /// inline where a cell is deliberately *not* the obvious escalation.
+    /// The routing matrix. Per cell: ranked candidates, preferred lane first, each carrying
+    /// the `competence` this (model, effort) pair shows on *this* kind of work. Claude lane
+    /// uses sonnet-5/opus-5/fable-5/haiku-4-5; GPT lane uses luna/terra/sol; the xAI lane is
+    /// grok-4.5, ranked last as the tertiary fallback (SWE-Bench Pro ceiling and hallucination
+    /// risk) except on quick fixes, where it leads. Research notes inline where a cell is
+    /// deliberately *not* the obvious escalation.
+    ///
+    /// Rank encodes purpose fit; competence encodes raw capability, and the two deliberately
+    /// disagree in places (Quick-fix Light prefers Grok at 70 over Sonnet at 82 — the cell is
+    /// buying pass-at-one and token efficiency, not headroom). The router never reorders a
+    /// cell by competence; it only uses competence to decide whether a *swap* is free.
     static let matrix: [PromptPurpose: [IntelligenceLevel: [Candidate]]] = [
         .planning: [
-            .quick: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
-            .light: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
-            .balanced: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
+            .quick:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
+            .light:    [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
+            .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
             // The preferred lane here is the long-horizon specialist; max effort is reserved for it.
-            .max: [.init("claude-fable-5", "max"), .init("gpt-5.6-sol", "xhigh", ultraEligible: true)],
+            // Grok serves as the final tertiary fallback due to its SWE-Bench Pro ceiling and hallucination risks.
+            .max:      [.init("claude-fable-5", "max", competence: 98),      .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
         ],
         .backendImpl: [
-            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
-            .light: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
+            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            .light:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
             // Lane preference flips from Balanced up: the preferred model rewards high+ effort on
             // implementation, where the secondary would already be past its medium-effort peak.
-            .balanced: [.init("gpt-5.6-sol", "high"), .init("claude-opus-5", "medium")],
-            .deep: [.init("gpt-5.6-sol", "xhigh"), .init("claude-opus-5", "high")],
-            .max: [.init("gpt-5.6-sol", "xhigh", ultraEligible: true), .init("claude-opus-5", "high")],
+            .balanced: [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "medium", competence: 88),     .init("grok-4.5", "high", competence: 83)],
+            .deep:     [.init("gpt-5.6-sol", "xhigh", competence: 94),       .init("claude-opus-5", "high", competence: 91),       .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("claude-opus-5", "high", competence: 91), .init("grok-4.5", "high", competence: 83)],
         ],
         .frontendImpl: [
-            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
-            .light: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
-            // The one deliberately single-lane cell: routine UI work sits on the Claude lane at
-            // both ranks (Sonnet at its peak, Opus behind it), because neither GPT-lane model
-            // is worth the swap here. A Codex-only account falls back to this row's Light
-            // candidate — see `everyCellCoversBothLanes`, which allowlists exactly this cell.
-            .balanced: [.init("claude-sonnet-5", "medium"), .init("claude-opus-5", "high")],
-            .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .max: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
+            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            .light:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
+            // The preferred model is the consensus UI pick — at medium, its measured peak for routine work.
+            .balanced: [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
+            .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
         ],
         .quickFix: [
-            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "low")],
-            .light: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
-            .balanced: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
+            // Grok 4.5 leads on pass-at-one (SWE Marathon) for quick fixes and brings unbeatable token efficiency and TPS.
+            .quick:    [.init("grok-4.5", "low", competence: 70),            .init("gpt-5.6-luna", "low", competence: 62),         .init("claude-sonnet-5", "low", competence: 72)],
+            .light:    [.init("grok-4.5", "low", competence: 70),            .init("gpt-5.6-terra", "low", competence: 75),        .init("claude-sonnet-5", "medium", competence: 82)],
+            .balanced: [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
             // Deep tops out at the preferred model's measured peak effort — a "deep" quick fix wants
             // care, not scope; and it keeps this row within one cost tier of the heavy rows
             // a borderline classification could have landed on (the drift invariant).
-            .deep: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
+            .deep:     [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
             // Even "Max" on a quick fix stops at that same peak — more model would only invite
             // out-of-scope refactors (the measured past-peak failure mode).
-            .max: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
+            .max:      [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
         ],
         .refactor: [
-            .quick: [.init("gpt-5.6-terra", "low"), .init("claude-sonnet-5", "medium")],
-            .light: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            .balanced: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .deep: [.init("claude-opus-5", "medium"), .init("gpt-5.6-sol", "high")],
-            .max: [.init("claude-fable-5", "high"), .init("gpt-5.6-sol", "xhigh")],
+            .quick:    [.init("gpt-5.6-terra", "low", competence: 75),       .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            .light:    [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "medium", competence: 79),     .init("grok-4.5", "medium", competence: 80)],
+            .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .deep:     [.init("claude-opus-5", "medium", competence: 88),    .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("claude-fable-5", "high", competence: 91),     .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
         ],
         .debugging: [
-            .quick: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
-            .light: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .balanced: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
-            // Root-causing gnarly failures is one of the two rows where Opus earns effort past
-            // its routine-coding peak — `max` here, `xhigh` on Review's top cell.
-            .max: [.init("claude-opus-5", "max"), .init("gpt-5.6-sol", "xhigh", ultraEligible: true)],
+            .quick:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
+            .light:    [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
+            // Root-causing gnarly failures is the other lane that genuinely rewards the specialist at max.
+            .max:      [.init("claude-opus-5", "max", competence: 96),       .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
         ],
         .review: [
-            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "low")],
-            .light: [.init("gpt-5.6-terra", "low"), .init("claude-sonnet-5", "medium")],
-            .balanced: [.init("gpt-5.6-sol", "medium"), .init("claude-opus-5", "high")],
-            .deep: [.init("gpt-5.6-sol", "high"), .init("claude-opus-5", "high")],
-            .max: [.init("gpt-5.6-sol", "high"), .init("claude-opus-5", "xhigh")],
+            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "low", competence: 72),      .init("grok-4.5", "low", competence: 70)],
+            .light:    [.init("gpt-5.6-terra", "low", competence: 75),       .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            .balanced: [.init("gpt-5.6-sol", "medium", competence: 88),      .init("claude-opus-5", "high", competence: 91),       .init("grok-4.5", "medium", competence: 80)],
+            .deep:     [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "high", competence: 91),       .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "xhigh", competence: 94),      .init("grok-4.5", "high", competence: 83)],
         ],
         .writing: [
-            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "low")],
-            .light: [.init("gpt-5.6-terra", "low"), .init("claude-sonnet-5", "medium")],
-            // Off the bargain tier from Balanced up: prose prompts routinely border on
-            // backend/docs mixes, so the row stays within one cost tier of the implementation
-            // rows a borderline classification could have meant (the drift invariant) — and
-            // serious writing genuinely reads better off a heavier model, held at its
-            // routine-work peak effort rather than pushed higher.
-            .balanced: [.init("claude-opus-5", "medium"), .init("gpt-5.6-terra", "medium")],
-            .deep: [.init("claude-opus-5", "medium"), .init("gpt-5.6-sol", "high")],
-            .max: [.init("claude-opus-5", "medium"), .init("gpt-5.6-sol", "high")],
+            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "low", competence: 72),      .init("grok-4.5", "low", competence: 70)],
+            .light:    [.init("gpt-5.6-terra", "low", competence: 75),       .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            // Mid tier (not the bargain tier) from Balanced up: prose prompts routinely
+            // border on backend/docs mixes, so the row stays within one cost tier of the
+            // implementation rows a borderline classification could have meant (the drift
+            // invariant) — and serious writing genuinely reads better off the mid tier.
+            .balanced: [.init("claude-opus-5", "medium", competence: 88),    .init("gpt-5.6-terra", "medium", competence: 79),     .init("grok-4.5", "medium", competence: 80)],
+            .deep:     [.init("claude-opus-5", "medium", competence: 88),    .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("claude-opus-5", "medium", competence: 88),    .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
         ],
         // The conservative row every failed classification lands on: mid-tier at every stop,
         // so "we couldn't tell" can never mean the specialist at max or a light model on a hard task.
         .general: [
-            .quick: [.init("gpt-5.6-luna", "low"), .init("claude-sonnet-5", "medium")],
-            .light: [.init("gpt-5.6-terra", "medium"), .init("claude-sonnet-5", "medium")],
-            .balanced: [.init("claude-sonnet-5", "medium"), .init("gpt-5.6-terra", "high")],
-            .deep: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "high")],
-            .max: [.init("claude-opus-5", "high"), .init("gpt-5.6-sol", "xhigh")],
+            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            .light:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
+            .balanced: [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
+            .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
         ],
     ]
 
@@ -364,9 +432,14 @@ public enum IntelligenceRouter {
     /// candidates, walk lower levels of the same purpose from nearest to cheapest before
     /// considering higher levels. This preserves the user budget whenever possible while
     /// still providing a same-purpose match for a single-provider account.
-    private static func rankedCandidates(
+    ///
+    /// Each level stays its own group rather than being flattened, because the cost/benefit
+    /// swap below must only ever choose *within one cell*. Flattened, "prefer the cheaper
+    /// in-band candidate" would happily reach down into the Deep row's leftovers while
+    /// resolving Max and silently undo the slider — the tiers keep a fallback a fallback.
+    private static func candidateTiers(
         purpose: PromptPurpose, level: IntelligenceLevel
-    ) -> [Candidate] {
+    ) -> [[Candidate]] {
         let row = matrix[purpose] ?? matrix[.general] ?? [:]
         let lower = IntelligenceLevel.allCases
             .filter { $0 <= level }
@@ -375,7 +448,9 @@ public enum IntelligenceRouter {
             .filter { $0 > level }
             .sorted { $0.rawValue < $1.rawValue }
         var seen = Set<String>()
-        return (lower + higher).flatMap { row[$0] ?? [] }.filter { seen.insert($0.sku).inserted }
+        return (lower + higher)
+            .map { (row[$0] ?? []).filter { seen.insert($0.sku).inserted } }
+            .filter { !$0.isEmpty }
     }
 
     /// One-line research rationale per model family, composed into `Resolution.reason` so
@@ -394,22 +469,48 @@ public enum IntelligenceRouter {
         if sku == "gpt-5.6-luna" { return "fast lane for clear, contained tasks" }
         if sku.hasPrefix("claude-sonnet") { return "balanced daily driver" }
         if sku.hasPrefix("claude-haiku") { return "light model — plenty for prose and lookups" }
+        if sku.hasPrefix("grok-") {
+            return effort == "low"
+                ? "leads pass-at-one on contained fixes, at the best tokens-per-second"
+                : "efficient third lane — keeps the other two providers' quota in reserve"
+        }
         return "closest available match"
     }
 
-    /// Combined task-fit/capacity score. Matrix rank supplies the performance signal, and
-    /// remaining quota can overturn only a close call: performance owns 85% of the score,
-    /// capacity 15%, with each rank step costing 10% of task fit. A first-ranked Fable gets
-    /// a specialist premium large enough that even an empty competing provider cannot displace
-    /// it — those are the matrix cells where long-horizon quality is the point of the level.
-    private static func worthwhileScore(
-        for candidate: Candidate, rank: Int, limits: Limits
+    /// The candidates in `cell` that are interchangeable with its preferred (first) entry:
+    /// those within `marginalCompetenceBand` points of it, in either direction. Everything
+    /// outside the band is off the table — no amount of quota pressure or cost saving buys a
+    /// materially worse model, and no cheap-lane exhaustion promotes work to a materially
+    /// heavier one. The preferred candidate is always in its own band.
+    static func interchangeable(within cell: [Candidate]) -> [Candidate] {
+        guard let preferred = cell.first else { return [] }
+        return cell.filter {
+            abs($0.competence - preferred.competence) <= marginalCompetenceBand
+        }
+    }
+
+    /// The cost/benefit call *among candidates already judged interchangeable*. Because the
+    /// band has already established that quality is not in play, this scores the two things
+    /// that are: remaining quota (so a hot provider sheds load onto a cool one, and no lane is
+    /// driven to its limit while another idles) and cost tier (so an equivalent answer is not
+    /// bought at a higher price). The residual competence edge only breaks what those leave
+    /// tied — inside a 4-point band it is worth a fraction of a lopsided quota picture, which
+    /// is what makes this a rebalance rather than a re-ranking.
+    private static func balanceScore(
+        for candidate: Candidate, preferred: Candidate, limits: Limits
     ) -> Double {
-        let specialistPremium =
-            rank == 0 && candidate.sku.hasPrefix("claude-fable") ? 0.10 : 0
-        let taskFit = max(0, 1 - (Double(rank) * 0.10)) + specialistPremium
-        let availableCapacity = limits.availableCapacity(forModel: candidate.sku) ?? 0.5
-        return (taskFit * 0.85) + (availableCapacity * 0.15)
+        let capacity = limits.availableCapacity(forModel: candidate.sku) ?? unmeteredCapacity
+        let costSaving = 1 - (Double(costTier(of: candidate.sku)) / 3)
+        // Map the ±band window onto 0...1, so the preferred candidate sits at 0.5 and a
+        // candidate at either edge of the band sits at 0 or 1.
+        let span = Double(marginalCompetenceBand * 2)
+        let edge = min(
+            1,
+            max(
+                0,
+                (Double(candidate.competence - preferred.competence) + Double(marginalCompetenceBand))
+                    / span))
+        return (capacity * 0.50) + (costSaving * 0.30) + (edge * 0.20)
     }
 
     /// Pick the (model, effort) for `purpose` at `level`.
@@ -433,7 +534,8 @@ public enum IntelligenceRouter {
         codexPro: Bool = false,
         fallback: (model: String, effort: String)
     ) -> Resolution {
-        let ranked = rankedCandidates(purpose: purpose, level: level)
+        let tiers = candidateTiers(purpose: purpose, level: level)
+        let ranked = tiers.flatMap { $0 }
         func lane(_ backend: BackendID) -> BackendID {
             backend == .codexExec ? .codex : backend
         }
@@ -449,43 +551,49 @@ public enum IntelligenceRouter {
             return lockedLane == nil || backend == lockedLane
         }
 
+        // Whether the pin holds is a whole-route decision (it depends on there being *no*
+        // usable candidate on the pinned lane anywhere), so it is settled before walking the
+        // tiers; the per-tier filter below just applies the verdict.
+        let pinnedLane = pinned.map(lane)
         let quotaEligible = ranked.filter {
             structurallyEligible($0) && !limits.contains(model: $0.sku)
         }
-        var pinBypassedForLimit = false
-        var eligible: [Candidate]
-        if let pinnedLane = pinned.map(lane) {
-            let onPin = quotaEligible.filter { candidateLane($0) == pinnedLane }
-            let limitedOnPin = ranked.contains {
-                structurallyEligible($0) && candidateLane($0) == pinnedLane
-                    && limits.contains(model: $0.sku)
-            }
-            if !onPin.isEmpty {
-                eligible = onPin
-            } else if limitedOnPin, lockedLane == nil {
-                // A pin expresses preference, not a request to launch against a provider
-                // known to be rejecting work. Restore it automatically after the reset.
-                eligible = quotaEligible
-                pinBypassedForLimit = true
-            } else {
-                eligible = []
-            }
-        } else {
-            eligible = quotaEligible
+        let limitedOnPin = ranked.contains {
+            structurallyEligible($0) && candidateLane($0) == pinnedLane
+                && limits.contains(model: $0.sku)
         }
+        // A pin expresses preference, not a request to launch against a provider known to be
+        // rejecting work. Restore it automatically after the reset.
+        let pinBypassedForLimit =
+            pinnedLane != nil && limitedOnPin && lockedLane == nil
+            && !quotaEligible.contains { candidateLane($0) == pinnedLane }
+        let honorsPin = pinnedLane != nil && !pinBypassedForLimit
+        let degradedLanes = Set(degraded.map(lane))
 
-        // Demote (never drop) degraded lanes after quota filtering. A healthy alternative
-        // wins, but if all remaining lanes have incidents the purpose ranking stands.
+        // Walk the tiers (requested cell, then the fallback chain) and stop at the first one
+        // with a usable candidate. Everything after this point works inside that single cell,
+        // so a cost/quota swap can never quietly resolve out of a different level.
         var demoted = false
-        let healthy = eligible.filter { candidate in
-            candidateLane(candidate).map { !degraded.map(lane).contains($0) } ?? false
-        }
-        if !healthy.isEmpty, healthy.count < eligible.count {
-            demoted = true
-            eligible = healthy
+        var cell: [Candidate] = []
+        for tier in tiers {
+            var usable = tier.filter { structurallyEligible($0) && !limits.contains(model: $0.sku) }
+            if honorsPin { usable = usable.filter { candidateLane($0) == pinnedLane } }
+            guard !usable.isEmpty else { continue }
+            // Demote (never drop) degraded lanes. A healthy alternative in the same cell
+            // wins, but if every lane in it has an incident the purpose ranking stands —
+            // an incident is a reason to prefer a sibling, not to leave the level.
+            let healthy = usable.filter { candidate in
+                candidateLane(candidate).map { !degradedLanes.contains($0) } ?? false
+            }
+            if !healthy.isEmpty, healthy.count < usable.count {
+                demoted = true
+                usable = healthy
+            }
+            cell = usable
+            break
         }
 
-        guard let unbalancedPick = eligible.first else {
+        guard let preferred = cell.first else {
             let clamped = EffortLadder.clampedEffort(
                 fallback.effort, for: fallback.model, codexPro: codexPro)
             let quotaBlockedRoute = limits.contains(model: fallback.model) || ranked.contains {
@@ -499,17 +607,16 @@ public enum IntelligenceRouter {
                 reason: reason, isAvailable: !quotaBlockedRoute)
         }
 
-        // Preserve matrix order on exact ties. Capacity is deliberately only a bounded
-        // adjustment to the research-derived performance ranking, not a replacement for it.
-        let pick = eligible.sorted { lhs, rhs in
-            let lhsRank = ranked.firstIndex(of: lhs) ?? ranked.count
-            let rhsRank = ranked.firstIndex(of: rhs) ?? ranked.count
-            let lhsScore = worthwhileScore(for: lhs, rank: lhsRank, limits: limits)
-            let rhsScore = worthwhileScore(for: rhs, rank: rhsRank, limits: limits)
-            if abs(lhsScore - rhsScore) > 0.000_001 { return lhsScore > rhsScore }
-            return lhsRank < rhsRank
-        }.first ?? unbalancedPick
-        let capacityRebalanced = pick != unbalancedPick
+        // Only candidates the competence band calls interchangeable are up for the swap; the
+        // cost/benefit score then decides among them, preserving matrix order on exact ties.
+        let swappable = interchangeable(within: cell)
+        let pick =
+            swappable.enumerated().max { lhs, rhs in
+                let lhsScore = balanceScore(for: lhs.element, preferred: preferred, limits: limits)
+                let rhsScore = balanceScore(for: rhs.element, preferred: preferred, limits: limits)
+                if abs(lhsScore - rhsScore) > 0.000_001 { return lhsScore < rhsScore }
+                return lhs.offset > rhs.offset
+            }?.element ?? preferred
 
         var effort = pick.effort
         if pick.ultraEligible, codexPro, level == .max {
@@ -527,12 +634,25 @@ public enum IntelligenceRouter {
         } else if preferredWasLimited {
             reason += " (preferred route is at its usage limit; using the nearest available match)"
         }
-        if capacityRebalanced {
-            reason += " (close performance call favored the provider with more available quota)"
+        if pick != preferred {
+            let gap = abs(pick.competence - preferred.competence)
+            let pickCapacity = limits.availableCapacity(forModel: pick.sku) ?? unmeteredCapacity
+            let preferredCapacity =
+                limits.availableCapacity(forModel: preferred.sku) ?? unmeteredCapacity
+            let why: String
+            if pickCapacity > preferredCapacity {
+                why = "favored the provider with more available quota"
+            } else if costTier(of: pick.sku) < costTier(of: preferred.sku) {
+                why = "the same result one cost tier cheaper"
+            } else {
+                why = "the stronger of the two on this task"
+            }
+            reason += " (within \(gap) competence pts of \(preferred.sku) — \(why))"
         }
         if demoted { reason += " (preferred lane has a provider incident)" }
         return Resolution(
-            model: pick.sku, effort: effort, purpose: purpose, level: level, reason: reason)
+            model: pick.sku, effort: effort, purpose: purpose, level: level, reason: reason,
+            competence: pick.competence)
     }
 
     /// Route a prompt the deep classifier identifies as genuinely mixed-intent. The
