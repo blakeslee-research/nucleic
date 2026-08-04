@@ -60,6 +60,16 @@ public actor SessionController {
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
+    /// Live "host command looks hung" alerts, oldest first — raised by a stall note and retired by
+    /// its resolution note (see `ProcessStallNote`). Surfaced through ``Snapshot`` so the composer
+    /// can present the alert as a popup beside the send button, exactly like a permission request,
+    /// rather than as a button buried in the transcript.
+    ///
+    /// Deliberately fed only from live ``ingest`` — never from `initialHistory`. A stall belongs to
+    /// a process in *this* process's flight; replaying a resumed session's transcript would
+    /// otherwise resurrect an alert whose command died with the app that ran it, leaving a popup
+    /// whose Kill button has nothing to reap.
+    private var activeStalls: [ProcessStallNote] = []
     private var history: [AgentEvent] = []
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
@@ -138,12 +148,25 @@ public actor SessionController {
     public struct Snapshot: Sendable, Equatable {
         public let session: Session
         public let pendingApprovals: [ApprovalRequest]
+        /// Live host-command hang alerts awaiting a Kill / Keep-waiting answer, oldest first.
+        public let activeStalls: [ProcessStallNote]
+
+        public init(
+            session: Session,
+            pendingApprovals: [ApprovalRequest],
+            activeStalls: [ProcessStallNote] = []
+        ) {
+            self.session = session
+            self.pendingApprovals = pendingApprovals
+            self.activeStalls = activeStalls
+        }
     }
 
     public var snapshot: Snapshot {
         Snapshot(
             session: session,
-            pendingApprovals: pendingApprovals.values.sorted { $0.createdAt < $1.createdAt })
+            pendingApprovals: pendingApprovals.values.sorted { $0.createdAt < $1.createdAt },
+            activeStalls: activeStalls)
     }
 
     /// Canonical events appended so far — replayed into a newly opened transcript
@@ -1516,6 +1539,7 @@ public actor SessionController {
         history = retained
         userTurnCount = retainedUserTurns
         pendingApprovals.removeAll()
+        activeStalls.removeAll()
         session.lastSeq = retained.last?.seq ?? 0
         session.lastTurnDisposition = nil
         session.status = .awaitingInput
@@ -2134,8 +2158,25 @@ public actor SessionController {
             pendingApprovals[request.id] = request
         case .approvalResolved(let resolved):
             pendingApprovals[resolved.id] = nil
+        case .note(let note):
+            // A hang alert opens (`resolution == nil`) or closes out. Both notes stay in the
+            // transcript as the historical record; this set is what the composer presents live.
+            if let stall = note.processStall {
+                if stall.resolution == nil {
+                    if !activeStalls.contains(where: { $0.id == stall.id }) {
+                        activeStalls.append(stall)
+                    }
+                } else {
+                    activeStalls.removeAll { $0.id == stall.id }
+                }
+            }
         case .runFinished:
             currentRunFinished = true
+            // Nothing the agent launched this turn is still in flight, so any alert still open has
+            // no process left to kill (its closing note can be lost if the monitor's cancel races
+            // the process exit). Retire them with the turn rather than leaving a dead popup pinned
+            // over the composer — the transcript keeps the alert either way.
+            activeStalls.removeAll()
         default:
             break
         }

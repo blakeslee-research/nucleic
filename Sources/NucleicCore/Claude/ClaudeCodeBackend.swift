@@ -3683,7 +3683,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                     await self?.resolveHostStallInternal(stallID: stallID, resolution: resolution.rawValue)
                 })
             stallMonitor.start()
-            defer { stallMonitor.cancel() }
+            // Cancelling the monitor here races its own exit watcher, and whichever lands first
+            // suppresses the other — so a command that exits at the same moment this call returns
+            // can lose its `.exited` resolution. Close the alert out directly as well: the
+            // resolution is idempotent (it no-ops unless an alert is actually live), and an alert
+            // that never closes would leave its popup pinned over the composer.
+            defer {
+                stallMonitor.cancel()
+                resolveHostStallInternal(
+                    stallID: stallID, resolution: StallResolution.exited.rawValue)
+            }
 
             // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
             async let out = Self.collect(handle.stdoutLines)

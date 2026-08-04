@@ -2807,12 +2807,6 @@ struct SessionDetailView: View {
             onSkip: (isArchived || store.openHostID != nil)
                 ? nil
                 : { call in Task { await store.skipOpenSessionToolCall(call) } },
-            // Stall resolution likewise acts only on a local session's in-flight command.
-            onResolveStall: (isArchived || store.openHostID != nil)
-                ? nil
-                : { stallID, kill in
-                    Task { await store.resolveOpenSessionStall(stallID, kill: kill) }
-                },
             // A plan can dispatch more workers than its card lists inline.
             onOpenSubagents: { panels.revealSubagents() })
             .equatable()
@@ -2833,10 +2827,18 @@ struct SessionDetailView: View {
         return store.lockWaits[id]
     }
 
+    /// The live host-command hang alert the open chat should answer, when there is one. Archived
+    /// chats and peer-owned ones can't act on it (their commands don't run here), and the store only
+    /// tracks alerts for a local session's in-flight command, so this is the whole gate.
+    private var openStall: ProcessStallNote? {
+        guard !isArchived, store.openHostID == nil else { return nil }
+        return store.openStalls.first
+    }
+
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
-    /// a lock-contention card, or both.
+    /// a hang alert, a lock-contention card, or any combination.
     private var hasComposerRevealContent: Bool {
-        store.openApprovals.first != nil || openLockWait != nil
+        store.openApprovals.first != nil || openStall != nil || openLockWait != nil
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3056,6 +3058,18 @@ struct SessionDetailView: View {
                             })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
+                    // A host command that looks wedged is the same shape of ask as a permission
+                    // request — the user has to answer it before the turn can move on — so it
+                    // surfaces the same way, in the composer's glass rather than as a button in
+                    // scrollback that scrolls away from the person who needs to press it.
+                    if let stall = openStall {
+                        ProcessStallBar(
+                            stall: stall,
+                            onKill: { Task { await store.resolveOpenSessionStall(stall.id, kill: true) } },
+                            onDismiss: { Task { await store.resolveOpenSessionStall(stall.id, kill: false) } })
+                            .id(stall.id)
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     if let approval = store.openApprovals.first {
                         Group {
                             if approval.toolName == AskUserQuestion.toolName,
@@ -3110,6 +3124,10 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: openLockWait != nil)
+        // As does the hang alert, which can arrive and retire mid-turn on its own.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: openStall?.id)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
@@ -4218,7 +4236,6 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     var onLogin: (() -> Void)?
     var onOpenVMMonitor: (() -> Void)?
     var onSkip: ((ToolCall) -> Void)?
-    var onResolveStall: ((String, Bool) -> Void)?
     var onOpenSubagents: (() -> Void)?
 
     nonisolated static func == (
@@ -4236,7 +4253,6 @@ private struct TranscriptRenderSegmentView: View, Equatable {
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
                 && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-                && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
                 && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
         }
     }
@@ -4258,7 +4274,6 @@ private struct TranscriptRenderSegmentView: View, Equatable {
             onLogin: onLogin,
             onOpenVMMonitor: onOpenVMMonitor,
             onSkip: onSkip,
-            onResolveStall: onResolveStall,
             onOpenSubagents: onOpenSubagents)
             .equatable()
             .id(item.id)
@@ -4359,6 +4374,69 @@ struct LockContentionBanner: View {
                 .strokeBorder(
                     deadlocked ? palette.attention.opacity(0.5) : AppTheme.composerStroke,
                     lineWidth: 1))
+    }
+}
+
+/// The composer-side "this host command looks hung" alert: the harness watched a `host_exec`
+/// command go output-silent with near-zero CPU and disk I/O for long enough to be worth asking
+/// about (``ProcessStallMonitor``), and the user decides whether to reap it.
+///
+/// It sits in the composer's glass with the permission requests rather than in the transcript
+/// because it is the same kind of ask — a turn is parked until someone answers — and a button in
+/// scrollback scrolls away from the person who needs to press it. Both notes still land in the
+/// transcript as the record; only the decision moved here.
+///
+/// Nothing here touches the process: Kill routes to the backend's tree-reap, Keep waiting just
+/// closes the alert and lets the command run on. The alert also retires itself if the command
+/// starts producing output again or exits before the user answers.
+struct ProcessStallBar: View {
+    @Environment(\.appPalette) private var palette
+    let stall: ProcessStallNote
+    let onKill: () -> Void
+    let onDismiss: () -> Void
+
+    /// "3 processes" / "1 process" — what a Kill would actually reap (the command plus the tree
+    /// its login shell forked), so the button's blast radius is stated before it's pressed.
+    private var processCount: String {
+        stall.pidCount == 1 ? "1 process" : "\(stall.pidCount) processes"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Host command looks hung", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.attention)
+            Text(
+                "“\(stall.label)” has produced no output for \(stall.idleSeconds)s and is using "
+                    + "almost no CPU or disk. It may be wedged — kill it, or keep waiting.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            HStack(spacing: 8) {
+                Button(action: onKill) {
+                    Label("Kill", systemImage: "xmark.octagon")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(palette.danger)
+                .help("Terminate the command's whole process tree (\(processCount)).")
+                Button("Keep waiting", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Dismiss this alert and let the command keep running.")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Same reasoning as `LockContentionBanner`'s deadlock wash: an amber tuned for the flat
+        // transcript background dilutes to a gray smudge inside the composer's tinted glass, so
+        // it needs more ink here to read as amber at all.
+        .background(palette.attention.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(palette.attention.opacity(0.5), lineWidth: 1))
     }
 }
 

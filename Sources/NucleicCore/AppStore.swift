@@ -522,6 +522,7 @@ public final class AppStore: ConflictArbiter {
             openTranscriptReadySessionID = nil
             openTranscriptPreviewSessionID = nil
             openApprovals = []
+            openStalls = []
             openSession = openSessionID.flatMap { persistedSessionRecords[$0] }
             openSummary = ""
             clearToolGroupSummaries()  // the previous session's tool-group summaries don't apply
@@ -601,6 +602,12 @@ public final class AppStore: ConflictArbiter {
     /// version cannot collide.
     public private(set) var openTranscriptVersion: Int = 0
     public private(set) var openApprovals: [ApprovalRequest] = []
+    /// Live "host command looks hung" alerts for the open chat — the composer's stall popup, the
+    /// hang-alert sibling of `openApprovals`. Mirrored from the controller snapshot, so it holds
+    /// only alerts whose command is genuinely in flight here; a resumed session's replayed history
+    /// never resurrects one, and a peer-owned (`openHostID`) chat has none (its commands run on the
+    /// owner, where the alert surfaces). The transcript still carries both notes as the record.
+    public private(set) var openStalls: [ProcessStallNote] = []
     /// Approvals the user has answered here but whose authoritative `approvalResolved` hasn't come
     /// back yet. Answering travels a long way — main actor → controller → backend → the approval
     /// coordinator → the blocked tool handler → back through the run stream → ingest → projector →
@@ -4099,8 +4106,10 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Stall ids for which a "host command looks hung" alert has been resolved (killed / dismissed /
-    /// exited / resumed). Read by the transcript's alert row to hide its Kill/Keep-waiting buttons
-    /// once the alert is closed out. Rebuilt from events on session load, so it survives resume.
+    /// exited / resumed). Filters `openStalls` so the composer's alert popup retires the instant the
+    /// user answers it, rather than at the end of the answer's round-trip to the backend — the same
+    /// in-flight gap `answeredApprovalIDs` covers for permission requests. Rebuilt from events on
+    /// session load, so it survives resume.
     public private(set) var resolvedStalls: Set<String> = []
 
     /// The title + question-ness of each surfaced approval, kept from `approvalRequested` until
@@ -4109,13 +4118,13 @@ public final class AppStore: ConflictArbiter {
     /// the title is the same one-liner already broadcast when the approval surfaced.
     private var approvalMetaByID: [ApprovalID: (title: String, isQuestion: Bool)] = [:]
 
-    /// The user acted on a "host command looks hung" alert in the transcript: `kill` tears down that
-    /// command's whole process tree (the running `host_exec` then returns a terminated result),
-    /// otherwise the alert is dismissed and the command keeps running. Optimistically marks the alert
-    /// resolved so its button retires immediately; the backend then emits the authoritative
-    /// resolution note.
+    /// The user acted on a "host command looks hung" alert: `kill` tears down that command's whole
+    /// process tree (the running `host_exec` then returns a terminated result), otherwise the alert
+    /// is dismissed and the command keeps running. Optimistically retires the popup so the answered
+    /// card leaves at once; the backend then emits the authoritative resolution note.
     public func resolveProcessStall(_ stallID: String, kill: Bool, inSession id: SessionID) async {
         resolvedStalls.insert(stallID)
+        openStalls.removeAll { $0.id == stallID }
         await ensureController(for: id, prioritizing: true)?
             .resolveProcessStall(stallID: stallID, kill: kill)
     }
@@ -8191,6 +8200,15 @@ public final class AppStore: ConflictArbiter {
         return pending.filter { !answeredApprovalIDs.contains($0.id) }
     }
 
+    /// The hang alerts the open chat should actually show: what the controller still reports as
+    /// live, minus the ones already answered here. Same reasoning as `visibleApprovals` — the
+    /// controller keeps an alert live until the backend's resolution note completes its round-trip,
+    /// and re-showing an answered card in that window reads as a Kill button that did nothing.
+    private func visibleStalls(_ active: [ProcessStallNote]) -> [ProcessStallNote] {
+        guard !resolvedStalls.isEmpty else { return active }
+        return active.filter { !resolvedStalls.contains($0.id) }
+    }
+
     /// Record that the local user just answered `id`, and retire its card now. The authoritative
     /// `approvalResolved` clears the record when it lands (see `ingestUI` / the remote stream).
     private func markApprovalAnswered(_ id: ApprovalID) {
@@ -8343,6 +8361,7 @@ public final class AppStore: ConflictArbiter {
         openTranscriptVersion &+= 1
         openSession = snapshot.session
         openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        openStalls = visibleStalls(snapshot.activeStalls)
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // Fan the revert out to the mesh so subscribed devices (phones + peer Macs) shrink their
@@ -8418,7 +8437,7 @@ public final class AppStore: ConflictArbiter {
         await controller.skipToolCall(call)
     }
 
-    /// Resolve a "host command looks hung" alert in the open session — the transcript row's Kill /
+    /// Resolve a "host command looks hung" alert in the open session — the composer popup's Kill /
     /// Keep-waiting buttons. `kill` reaps the command's whole process tree; otherwise the alert is
     /// dismissed and the command runs on.
     public func resolveOpenSessionStall(_ stallID: String, kill: Bool) async {
@@ -9355,10 +9374,10 @@ public final class AppStore: ConflictArbiter {
         var sawRunFinished = false
         for event in batch {
             await handleNvrsionEvent(sessionID, controller, event)
-            // A "host command looks hung" alert closing out (killed/dismissed/exited/resumed): record its
-            // stall id so the alert row retires its Kill button. Runs on replay too, so a resumed session
-            // shows already-resolved alerts as resolved. Live alerts (resolution == nil) need no state —
-            // the row shows the button until a resolution arrives.
+            // A "host command looks hung" alert closing out (killed/dismissed/exited/resumed): record
+            // its stall id so an answered alert can't be re-shown by a snapshot landing mid-round-trip.
+            // Runs on replay too, which is harmless — the live set (`openStalls`) is fed only by the
+            // controller, which never raises an alert from replayed history.
             if case .note(let note) = event.kind, let stall = note.processStall, stall.resolution != nil {
                 resolvedStalls.insert(stall.id)
             }
@@ -9620,6 +9639,8 @@ public final class AppStore: ConflictArbiter {
         let toolStructureMaybeChanged = applyOpenTranscript(history, for: sessionID)
         let approvals = visibleApprovals(snapshot.pendingApprovals)
         if openApprovals != approvals { openApprovals = approvals }
+        let stalls = visibleStalls(snapshot.activeStalls)
+        if openStalls != stalls { openStalls = stalls }
         // Only re-run the O(transcript) tool-summary pass when the events just applied could actually
         // have changed a tool group (a tool started/finished, a note/file/approval landed, …). A refresh
         // that added only prose/thinking deltas — most of a streaming turn — leaves the groups untouched,
@@ -9847,6 +9868,7 @@ public final class AppStore: ConflictArbiter {
 
         openSession = snapshot.session
         openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        openStalls = visibleStalls(snapshot.activeStalls)
         // Show a cached summary at the readiness edge; generating a missing one belongs to the
         // derived post-open work below and must not delay transcript creation.
         let hasCachedSummary = snapshot.session.summary?.isEmpty == false
