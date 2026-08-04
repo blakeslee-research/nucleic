@@ -154,14 +154,16 @@ public actor ClaudeTokenProxy {
         }
     }
 
-    /// Serialize an upstream response back to the client: status line, headers (hop-by-hop stripped,
-    /// `Connection: close` added, `Content-Length`/`Transfer-Encoding` dropped since we stream and
-    /// close), then the body chunks as they arrive.
+    /// Serialize an upstream response back to the client: status line, headers (hop-by-hop and stale
+    /// representation framing stripped), `Connection: close`, then the body chunks as they arrive.
+    /// URLSession transparently decodes compressed upstream bodies, so forwarding the original
+    /// `Content-Encoding` would make Claude's fetch decode those bytes a second time (`ZlibError`).
     static func writeResponse(_ response: UpstreamResponse, to writer: ByteWriter) async {
         var head = "HTTP/1.1 \(response.status) \(reasonPhrase(response.status))\r\n"
         for (name, value) in response.headers {
             let lower = name.lowercased()
-            if lower == "content-length" || lower == "transfer-encoding" || lower == "connection" { continue }
+            if lower == "content-length" || lower == "transfer-encoding"
+                || lower == "content-encoding" || lower == "connection" { continue }
             head += "\(name): \(value)\r\n"
         }
         head += "Connection: close\r\n\r\n"
@@ -238,6 +240,11 @@ public actor ClaudeTokenProxy {
         for (name, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
+        // Claude's fetch advertises gzip/br. URLSession decodes compressed responses before exposing
+        // their bytes but can retain the upstream Content-Encoding header, which would make the
+        // downstream fetch decompress the decoded stream again. Request identity as the primary
+        // defense; writeResponse also drops stale encoding metadata defensively.
+        urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if !request.body.isEmpty { urlRequest.httpBody = request.body }
 
         #if canImport(FoundationNetworking)
