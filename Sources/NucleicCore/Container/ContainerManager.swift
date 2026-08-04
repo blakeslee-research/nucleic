@@ -220,7 +220,7 @@ public actor ContainerManager {
         switch logical {
         case claudeControlContainerName: return "Claude"
         case codexControlContainerName: return "Codex"
-        case xaiControlContainerName: return "xAI"
+        case xaiControlContainerName: return "Grok"
         case opencodeControlContainerName: return "OpenCode"
         case openclawControlContainerName: return "OpenClaw"
         case hermesControlContainerName: return "Hermes"

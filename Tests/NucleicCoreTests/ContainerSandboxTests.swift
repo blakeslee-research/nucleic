@@ -237,7 +237,7 @@ struct ContainerSandboxTests {
         #expect(ContainerManager.controlTypeLabel(
             forLogical: ContainerManager.codexControlContainerName) == "Codex")
         #expect(ContainerManager.controlTypeLabel(
-            forLogical: ContainerManager.xaiControlContainerName) == "xAI")
+            forLogical: ContainerManager.xaiControlContainerName) == "Grok")
     }
 
     // MARK: - memory management (balloon)
