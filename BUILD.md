@@ -119,6 +119,42 @@ artifact any other way (`git clean -fdx`, deleting it to reclaim space), run
 `rm -rf ~/Library/Caches/org.swift.swiftpm/manifests` before the next `swift build`
 (in Xcode: File ▸ Packages ▸ Reset Package Caches).
 
+## Running the tests
+
+Use `make test`. It wraps `swift test` in `scripts/lib/run-tests.sh`, which supplies three
+things the bare command does not:
+
+- **A deadline** (`NUCLEIC_TEST_TIMEOUT`, default 1200s; `0` disables). `swift test` has no
+  timeout, and a `.serialized` suite blocks every test queued behind a wedged one.
+- **A heartbeat** while the run is quiet, so slow and stuck are distinguishable.
+- **A post-mortem** when the deadline trips: `sample` stacks for the test helper, plus the
+  names of tests that started and never finished — normally exactly the one that wedged.
+
+It also kills the process *tree*. `swiftpm-testing-helper` is a child of `swift-package`;
+killing the parent orphans it, and an orphan keeps running.
+
+Prefer it over `swift test` piped into a filter. This idiom in particular —
+
+```sh
+swift test 2>&1 | grep -vE "^objc\[" | grep -E "Test run|✘|error:" | tail -30
+```
+
+— is how a wedged suite went unnoticed for **nine hours** on the shared host on 2026-08-03
+(the underlying bug: an unbounded `Task.yield()` spin in `AppStore.awaitOpenSessionSettled`,
+reached through a lost subscribe race in `AppStore.observe`; both fixed). `tail` prints
+nothing until EOF and the filter drops all progress, so a healthy run and a hung one are the
+same blank screen, indefinitely. `make test` stays safe under that same pipeline.
+
+Two more things worth knowing:
+
+- **Don't pass `--build-path .build-host`.** It forces a full cold rebuild into a second tree
+  instead of reusing `.build`. `make test` goes through `scripts/lib/build-scratch.sh`, which
+  already picks the right scratch directory per environment (see *Cross-environment builds*).
+- **Some suites are environment-coupled.** Tests that create a git repo inherit your global
+  `~/.gitconfig`; with `commit.gpgsign=true` and an SSH/1Password signing key configured, the
+  fixtures' `git commit` fails against a Nucleic-provisioned key path. That is host state, not
+  a code regression — worth checking before chasing a wave of `git commit` failures.
+
 ## Packaging `.app` bundles
 
 The channels build as bare SwiftPM executables; `scripts/package-app.sh` wraps one in
