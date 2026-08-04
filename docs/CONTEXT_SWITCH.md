@@ -1,6 +1,8 @@
 # CONTEXT_SWITCH — mid-chat model handover when the work's domain shifts
 
-> **Status:** planned, 2026-08-04. Nothing implemented yet; this document is the
+> **Status:** implementation in progress, 2026-08-04. Work item 1 (core mutability,
+> persisted per-chat mute, in-place engine swap/fresh switched turn, and revert seam) is
+> implemented with focused tests; work item 2 is next. This document remains the
 > self-contained specification. Sibling of docs/PURPOSE_CLASSIFIER.md (whose layered
 > classifier stack and Intelligence-routing matrix this feature rides) and
 > docs/DONE_CLASSIFIER.md (whose turn-end hook discipline it mirrors). An agent picking up

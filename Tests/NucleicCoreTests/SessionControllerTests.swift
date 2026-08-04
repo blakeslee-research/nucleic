@@ -12,6 +12,7 @@ private func makeController(
     worktree: Worktree? = nil,
     effort: String? = nil,
     conversational: Bool = false,
+    metadataStore: (any SessionMetadataStore)? = nil,
     now: @escaping @Sendable () -> Date = { fixedNow }
 ) throws -> (controller: SessionController, transcriptURL: URL, cleanup: @Sendable () -> Void) {
     let dir = (NSTemporaryDirectory() as NSString)
@@ -30,7 +31,7 @@ private func makeController(
     let controller = SessionController(
         session: session, backend: backend, transcript: writer,
         worktreeManager: worktreeManager, project: project, worktree: worktree,
-        conversational: conversational, now: now)
+        metadataStore: metadataStore, conversational: conversational, now: now)
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
 }
 
@@ -802,6 +803,212 @@ struct SessionControllerTests {
         #expect(userTexts == ["q1", "q2"])
         #expect(answers == ["answer 1", "answer 2"])
         #expect(turnCount.get() == 2)  // two separate runs (start + resume)
+    }
+
+    @Test func switchEngineResetsNativeStateAndStartsWithPortableHandover() async throws {
+        let oldBackend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "old-native", model: "claude-opus-4-8", cwd: "/tmp",
+                toolNames: [], nativeTranscriptPath: "/tmp/old-native.jsonl")))
+            e.emit(.assistantText(TextChunk(
+                messageID: "old-answer", text: "Backend work is complete.", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let newBackend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "new-native", model: "gpt-5.6-sol", cwd: "/tmp",
+                toolNames: [])))
+            e.emit(.assistantText(TextChunk(
+                messageID: "new-answer", text: "Frontend work is underway.", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let metadataStore = try GRDBMetadataStore(path: nil)
+        let (controller, transcriptURL, cleanup) = try makeController(
+            backend: oldBackend, conversational: true, metadataStore: metadataStore)
+        defer { cleanup() }
+
+        await controller.setRoutingNote(RoutingNote(
+            purpose: .backendImpl, level: .deep, reason: "Backend implementation · Deep"))
+        await controller.start(prompt: AgentInput(text: "Implement the API"))
+        await controller.join()
+        #expect(await controller.snapshot.session.backendSessionID == "old-native")
+        #expect(await controller.snapshot.session.nativeTranscriptPath == "/tmp/old-native.jsonl")
+
+        let newRouting = RoutingNote(
+            purpose: .frontendImpl, level: .deep,
+            reason: "context-switched from backendImpl: Frontend implementation · Deep")
+        let divider = "⇄ Context switched — Backend implementation → Frontend implementation"
+        try await controller.switchEngine(
+            to: "gpt-5.6-sol", effort: "xhigh", backendID: .codex,
+            backend: newBackend, routingNote: newRouting, dividerText: divider)
+
+        let switched = await controller.snapshot.session
+        #expect(oldBackend.shutdownCount == 1)
+        #expect(switched.backend == .codex)
+        #expect(switched.backendSessionID == nil)
+        #expect(switched.nativeTranscriptPath == nil)
+        #expect(switched.model == "gpt-5.6-sol")
+        #expect(switched.effort == "xhigh")
+        #expect(switched.routedPurpose == PromptPurpose.frontendImpl.rawValue)
+        #expect(switched.routedLevel == IntelligenceLevel.deep.rawValue)
+        #expect(switched.routedReason == newRouting.reason)
+        let persistedSwitch = try #require(try await metadataStore.loadSession(id: switched.id))
+        #expect(persistedSwitch.backend == .codex)
+        #expect(persistedSwitch.backendSessionID == nil)
+        #expect(persistedSwitch.nativeTranscriptPath == nil)
+        #expect(persistedSwitch.model == "gpt-5.6-sol")
+        #expect(persistedSwitch.effort == "xhigh")
+
+        let brief = "API complete. Next, build the settings screen."
+        try await controller.beginSwitchedTurn(
+            handover: brief, userText: "Build the settings UI")
+        await controller.join()
+
+        let firstNewRun = try #require(newBackend.lastRun)
+        #expect(newBackend.lastResume == nil)
+        #expect(firstNewRun.model == "gpt-5.6-sol")
+        #expect(firstNewRun.effort == "xhigh")
+        #expect(firstNewRun.prompt.plainText?.contains("--- HANDOVER BRIEF ---\n\(brief)") == true)
+        #expect(firstNewRun.prompt.plainText?.contains(
+            "The user's next request:\nBuild the settings UI") == true)
+
+        let events = await controller.transcriptSoFar()
+        let visibleUserText = events.compactMap { event -> String? in
+            if case .userText(let chunk) = event.kind { return chunk.text }
+            return nil
+        }
+        #expect(visibleUserText == ["Implement the API", "Build the settings UI"])
+        #expect(!visibleUserText.contains { $0.contains("HANDOVER BRIEF") })
+        #expect(events.contains { event in
+            if case .note(let note) = event.kind {
+                return note.text == divider && note.icon == "arrow.triangle.2.circlepath"
+            }
+            return false
+        })
+
+        try await controller.sendInput(AgentInput(text: "Polish the layout"))
+        await controller.join()
+        #expect(newBackend.lastResume?.backendSessionID == "new-native")
+        #expect(newBackend.lastResume?.prompt?.plainText == "Polish the layout")
+
+        await controller.setContextSwitchMuted(true)
+        #expect(await controller.snapshot.session.contextSwitchMuted)
+        #expect(try await metadataStore.loadSession(id: switched.id)?.contextSwitchMuted == true)
+        await controller.shutdown()
+
+        // The canonical transcript header remains creation-time history even though live session
+        // state and every synthetic post-switch event use the new backend.
+        let (header, _) = try TranscriptReader(url: transcriptURL).read()
+        #expect(header.backend == .claudeCode)
+    }
+
+    @Test func switchEngineRejectsAnUnsettledOrTerminalSession() async throws {
+        let heldBackend = GatedTurnBackend()
+        let replacement = ScriptedBackend { _, _ in }
+        let (liveController, _, cleanupLive) = try makeController(
+            backend: heldBackend, conversational: true)
+        defer { cleanupLive() }
+
+        await liveController.start(prompt: AgentInput(text: "still closing"))
+        await waitForStatus(liveController, .awaitingInput)
+        do {
+            try await liveController.switchEngine(
+                to: "gpt-5.6-sol", effort: "high", backendID: .codex,
+                backend: replacement,
+                routingNote: RoutingNote(
+                    purpose: .frontendImpl, level: .balanced, reason: "frontend"),
+                dividerText: "⇄ Context switched — test")
+            Issue.record("expected an in-flight switch rejection")
+        } catch let error as SessionController.EngineSwitchError {
+            #expect(error == .runInFlight)
+        }
+        heldBackend.release(turn: 1)
+        await liveController.join()
+        await liveController.shutdown()
+
+        let terminalBackend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (terminalController, _, cleanupTerminal) = try makeController(backend: terminalBackend)
+        defer { cleanupTerminal() }
+        await terminalController.start(prompt: AgentInput(text: "finish"))
+        await terminalController.join()
+        do {
+            try await terminalController.switchEngine(
+                to: "gpt-5.6-sol", effort: "high", backendID: .codex,
+                backend: replacement,
+                routingNote: RoutingNote(
+                    purpose: .frontendImpl, level: .balanced, reason: "frontend"),
+                dividerText: "⇄ Context switched — test")
+            Issue.record("expected a terminal-session switch rejection")
+        } catch let error as SessionController.EngineSwitchError {
+            #expect(error == .terminalSession)
+        }
+        await terminalController.shutdown()
+    }
+
+    @Test func revertCannotCrossLatestEngineSwitchDivider() async throws {
+        let oldBackend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let newBackend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "new-native", model: "gpt-5.6-sol", cwd: "/tmp",
+                toolNames: [])))
+            e.emit(.assistantText(TextChunk(
+                messageID: UUID().uuidString, text: "new answer", isPartial: false)))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: oldBackend, conversational: true)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "old prompt"))
+        await controller.join()
+        try await controller.switchEngine(
+            to: "gpt-5.6-sol", effort: "high", backendID: .codex,
+            backend: newBackend,
+            routingNote: RoutingNote(
+                purpose: .frontendImpl, level: .balanced, reason: "frontend"),
+            dividerText: "⇄ Context switched — Backend → Frontend")
+        try await controller.beginSwitchedTurn(
+            handover: "Backend complete.", userText: "new prompt one")
+        await controller.join()
+        try await controller.sendInput(AgentInput(text: "new prompt two"))
+        await controller.join()
+
+        let before = await controller.transcriptSoFar()
+        let oldSeq = try #require(before.first { event in
+            if case .userText(let chunk) = event.kind { return chunk.text == "old prompt" }
+            return false
+        }).seq
+        let firstNewSeq = try #require(before.first { event in
+            if case .userText(let chunk) = event.kind { return chunk.text == "new prompt one" }
+            return false
+        }).seq
+        let secondNewSeq = try #require(before.first { event in
+            if case .userText(let chunk) = event.kind { return chunk.text == "new prompt two" }
+            return false
+        }).seq
+
+        #expect(await controller.revert(toSeq: oldSeq) == nil)
+        #expect(await controller.revert(toSeq: secondNewSeq) == "new prompt two")
+        #expect(await controller.snapshot.session.backendSessionID == "new-native")
+        #expect(await controller.revert(toSeq: firstNewSeq) == "new prompt one")
+        #expect(await controller.snapshot.session.backendSessionID == nil)
+        let retained = await controller.transcriptSoFar()
+        #expect(retained.contains { event in
+            if case .note(let note) = event.kind { return note.text.hasPrefix("⇄ Context switched") }
+            return false
+        })
+        #expect(retained.contains { event in
+            if case .userText(let chunk) = event.kind { return chunk.text == "old prompt" }
+            return false
+        })
+        #expect(!retained.contains { event in
+            if case .userText(let chunk) = event.kind { return chunk.text.hasPrefix("new prompt") }
+            return false
+        })
+        await controller.shutdown()
     }
 
     @Test func revertToUserMessageTruncatesTranscriptAndReturnsText() async throws {

@@ -388,6 +388,11 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(sql: "ALTER TABLE session ADD COLUMN routed_level INTEGER;")
             try db.execute(sql: "ALTER TABLE session ADD COLUMN routed_reason TEXT;")
         }
+        migrator.registerMigration("v37-context-switch-muted") { db in
+            // Durable per-chat opt-out for Context Switch offers. Existing chats remain eligible.
+            try db.execute(
+                sql: "ALTER TABLE session ADD COLUMN context_switch_muted INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -745,6 +750,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var routed_purpose: String?
     var routed_level: Int?
     var routed_reason: String?
+    var context_switch_muted: Bool
     var last_seq: Int64
     var revert_epoch: Int64
     var transcript_path: String
@@ -796,6 +802,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         routed_purpose = s.routedPurpose
         routed_level = s.routedLevel
         routed_reason = s.routedReason
+        context_switch_muted = s.contextSwitchMuted
         last_seq = Int64(s.lastSeq)
         revert_epoch = Int64(s.revertEpoch)
         transcript_path = s.transcriptPath
@@ -852,6 +859,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             routedPurpose: routed_purpose,
             routedLevel: routed_level,
             routedReason: routed_reason,
+            contextSwitchMuted: context_switch_muted,
             lastSeq: UInt64(max(0, last_seq)),
             revertEpoch: UInt64(max(0, revert_epoch)),
             transcriptPath: transcript_path,
