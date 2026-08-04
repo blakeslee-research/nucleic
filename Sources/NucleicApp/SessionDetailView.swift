@@ -3197,23 +3197,26 @@ struct SessionDetailView: View {
             // instant the current turn finishes. Each is shown as its own pill (with its
             // attachments) and can be cancelled individually; they still send as one combined turn.
             if let queued = session?.queuedMessages, !queued.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(queued) { message in
-                        queuedMessageBar(message)
-                    }
-                    if store.openHostID == nil {
-                        HStack {
-                            Spacer(minLength: 0)
-                            Button("Interrupt") {
-                                Task { await store.interruptOpenSessionAndSendQueue() }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("Interrupt the current run and send the queued messages now")
+                ZStack(alignment: .bottomTrailing) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(queued) { message in
+                            queuedMessageBar(message)
                         }
                     }
+                    .padding(.trailing, sendButtonWidth + 8)
+                    // Rather than sitting in its own row inset by the same trailing padding as
+                    // the pills above, Interrupt overlaps the reserved send-button gutter next
+                    // to the bottom pill — nothing else lives there, so it can cut into it.
+                    if store.openHostID == nil {
+                        Button("Interrupt") {
+                            Task { await store.interruptOpenSessionAndSendQueue() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.red)
+                        .help("Interrupt the current run and send the queued messages now")
+                    }
                 }
-                .padding(.trailing, sendButtonWidth + 8)
             }
             // Staged attachments (attach button / paste / drag), shown above the field. Hidden in
             // an archived chat, where the composer is inert.
