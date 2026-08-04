@@ -24,15 +24,21 @@ import Foundation
 /// blocks the call and hands the model our reason ("Command blocked by PreToolUse hook: …").
 /// `allow`/`ask` are not honored by codex — deny-or-nothing, which is all a lock gate needs.
 ///
-/// Two tool shapes reach the gate, and both already have a Nucleic path:
+/// Three tool shapes reach the gate, and all three already have a Nucleic path:
 ///
 /// | `tool_name` | `tool_input` | arbitrated as |
 /// | --- | --- | --- |
 /// | `apply_patch` | `{command: "*** Begin Patch…"}` | the patch's paths → `arbitrate` (an `Edit`) |
 /// | `Bash` | `{command: "echo … > f"}` | `arbitrateShellWrites` (NASH §5.6) |
+/// | `write_stdin` | `{session_id, chars: "echo … > f\n"}` | `arbitrateShellWrites` on the typed text |
 ///
-/// (codex normalizes its shell tool to `Bash` for hook compatibility, so the Claude/Grok shell-write
-/// logic applies verbatim.) Everything else — `view_image`, `update_plan`, `web_search`, MCP tools
+/// (codex normalizes its shell tool to `Bash` for hook compatibility — verified against 0.146.0,
+/// where a code-mode `tools.exec_command(…)` arrives as `Bash` — so the Claude/Grok shell-write
+/// logic applies verbatim.) `write_stdin` is here because codex's shell tool is *session*-shaped:
+/// `exec_command` starts a process and returns a `session_id`, and everything typed into it
+/// afterwards arrives as `write_stdin`, which fires no hook of its own for the command it carries.
+/// Without that branch, a session opened with a harmless first command is an unlimited supply of
+/// unlocked writes. Everything else — `view_image`, `update_plan`, `web_search`, MCP tools
 /// (already gated by Nucleic's own handlers) — is allowed without a round-trip.
 ///
 /// **Where the gate lives.** The hook is declared in the container's **root-owned** managed config
@@ -96,9 +102,18 @@ public enum CodexToolGate {
         case "apply_patch", "applyPatch", "ApplyPatch":
             let paths = patchPaths(in: patchText(input) ?? "")
             return paths.isEmpty ? .ignore : .patch(paths)
-        case "Bash", "shell", "exec_command", "local_shell":
+        case "Bash", "shell", "exec_command", "local_shell", "unified_exec":
             guard let command = shellCommand(input), !command.isEmpty else { return .ignore }
             return .shell(command)
+        case "write_stdin", "writeStdin":
+            // Input typed into a shell codex already has running (`exec_command` returns a
+            // `session_id`, and this feeds it). Only the *first* command of such a session reaches
+            // the gate as a tool call; everything typed afterwards arrives here, so without this
+            // branch a session started with a harmless command is an open channel for unlocked
+            // writes. Arbitrated as the shell text it is — text that isn't a command writes
+            // nothing and passes.
+            guard let chars = stdinText(input), !chars.isEmpty else { return .ignore }
+            return .shell(chars)
         default:
             return .ignore
         }
@@ -139,11 +154,21 @@ public enum CodexToolGate {
         return paths
     }
 
+    /// The text a `write_stdin` call types into a running session.
+    static func stdinText(_ input: JSONValue) -> String? {
+        if let text = input.stringValue { return text }
+        for key in ["chars", "input", "text", "stdin"] {
+            if let text = input[key]?.stringValue { return text }
+        }
+        return nil
+    }
+
     /// The shell command out of a command-tool input: a plain string (`Bash`, the normalized shape),
-    /// `cmd` (codex's own `exec_command`), or an argv whose `-c`/`-lc` payload is the real command.
+    /// `cmd` (codex's own `exec_command`), `input` (`unified_exec`'s argv), or an argv whose
+    /// `-c`/`-lc` payload is the real command.
     static func shellCommand(_ input: JSONValue) -> String? {
         if let text = input.stringValue { return text }
-        for key in ["command", "cmd"] {
+        for key in ["command", "cmd", "input"] {
             if let text = input[key]?.stringValue { return text }
             if let argv = input[key]?.arrayValue {
                 let parts = argv.compactMap(\.stringValue)

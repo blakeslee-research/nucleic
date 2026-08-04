@@ -607,6 +607,39 @@ the worktree isn't a worktree mutation, so no lock is taken — the approval pro
 has already happened, so there is nothing left to gate, and a path another session holds is left
 alone rather than queued behind.
 
+**Every way of writing a file, not just redirection (2026-08-04).** The parse above was the whole
+gate for a `Bash` call, and it modeled only redirection and the in-place editors — so a command
+that put bytes in a file any *other* way read as writing nothing and ran with no lock at all. That
+is not a gap nash closes later: nash observes redirections the **shell** performs, so bytes a child
+process writes through its own descriptors emit no `redirect` event and never reach
+`claimShellWrite`. Codex sessions found the hole and used it: blocked on the `apply_patch` tool by a
+contended lock, the model re-ran the identical envelope as `apply_patch <<'EOF'` in a shell command
+— which reaches the hook as `Bash` (codex normalizes it) and, worse, which codex applies
+*internally* without spawning a process, so nash sees literally nothing. Reproduced against
+codex-cli 0.146.0; the file changed with the gate consulted and satisfied.
+
+So `WorktreeMutationGuard` now models the rest of the ways an agent authors a file, each one
+arbitrated exactly like `echo … > f` already was: a shell `apply_patch` (its envelope names the
+files — parsed with `CodexToolGate.patchPaths`, so a shell invocation and a tool call can't
+disagree), the copy family (`cp`/`mv`/`install`/`ln`/`rsync`, destination — a destination
+*directory* still names `dir/basename(source)`), VCS content restores (`git checkout -- <paths>`,
+`git restore <paths>`), inline interpreter programs (`python3 -c`, `node -e`, `perl -e`, a
+`python3 - <<'PY'` heredoc — the program text is in the command, so a file-write call in it is read
+and its literal target locked), and the payload of a nested `bash -c`. The unnameable half denies
+as it always has: `git apply`/`am`/`stash pop` (targets inside the diff, like `patch`), a recursive
+`cp -r`/`rsync -a` into the worktree, a pathspec naming a set (`git restore .`), and an inline
+program writing through a path it builds at runtime. What stays out of scope is what genuinely
+can't be seen — a program in a *file* (`python3 build.py`, `bash script.sh`) — and what is ordinary
+tooling rather than authoring, which is the same line the redirection parse already draws at
+`make > build.log`.
+
+One more surface was ungated entirely: **`write_stdin`**. codex's shell tool is session-shaped —
+`exec_command` starts a process and returns a `session_id`, and every later line typed into it
+arrives as `write_stdin`, which (verified against 0.146.0) fires no `PreToolUse` hook for the
+command it carries. A session opened with a harmless first command was therefore an unlimited
+supply of unlocked writes. `CodexToolGate.classify` now arbitrates the typed text as shell input,
+alongside `unified_exec`, codex's own name for that session-shaped tool.
+
 **Codex acquires through a `PreToolUse` hook, not an approval (2026-07-30).** The seam above is
 reached differently per provider, and Codex had **no** working path to it. Claude routes every tool
 call through `canUseTool`, so each `Edit`/`Write`/`MultiEdit` and each raw-shell write arbitrates.
@@ -906,6 +939,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 17 | Mesh release fence (2026-07-21) | A remote member without `requiredHeads` still sees the lock held (`releasing — syncing files`); it observes release — and can be granted — only after manifests + shards are held and packs applied (CARBON_SHARDING §17.9) |
 | 18 | **Codex edit acquires** (2026-07-30) | A `PreToolUse` `apply_patch` call locks the envelope's paths before the patch applies; a contended path parks the tool call and it proceeds once the holder's work lands |
 | 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |
+| 20 | **Re-routed edit still acquires** (2026-08-04) | The same edit written any other way — `apply_patch <<'EOF'` in a shell command, `cp`/`mv` over the file, `git restore` of it, `python3 -c "open(…,'w')"`, `bash -c` around any of them — locks the same paths the structured edit would; what still can't be named (`git apply`, `cp -r`, a runtime-built path) is denied, not waved through |
 
 ---
 
