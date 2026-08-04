@@ -400,6 +400,33 @@ import Testing
         #expect(coarseReset.providers.isEmpty)
     }
 
+    @Test func exhaustedGrokCreditsLimitTheGrokLane() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let future = now.addingTimeInterval(600)
+        // Included credits spent, and on-demand is off — the account is stopped either way.
+        let spent = IntelligenceRouter.Limits(
+            claudeUsage: nil, codexUsage: nil,
+            grokUsage: GrokUsage(cycle: "monthly", utilization: 100, resetsAt: future),
+            claudeRateLimit: nil, now: now)
+        #expect(spent.providers == [.grok])
+        #expect(spent.providerUtilization[.grok] == 100)
+        // The same snapshot frees up once the billing period rolls over.
+        let reset = IntelligenceRouter.Limits(
+            claudeUsage: nil, codexUsage: nil,
+            grokUsage: GrokUsage(cycle: "monthly", utilization: 100, resetsAt: future),
+            claudeRateLimit: nil, now: future)
+        #expect(reset.providers.isEmpty)
+        #expect(reset.providerUtilization[.grok] == 0)
+        // Room on the included allowance but the on-demand cap hit: still out of capacity.
+        let overage = IntelligenceRouter.Limits(
+            claudeUsage: nil, codexUsage: nil,
+            grokUsage: GrokUsage(
+                cycle: "monthly", utilization: 40, resetsAt: future,
+                onDemandUsed: 20, onDemandCap: 20, onDemandEnabled: true),
+            claudeRateLimit: nil, now: now)
+        #expect(overage.providers == [.grok])
+    }
+
     @Test func limitedPreferredProviderFallsThroughToOtherRankedLane() {
         let resolution = IntelligenceRouter.route(
             purpose: .backendImpl, level: .balanced,

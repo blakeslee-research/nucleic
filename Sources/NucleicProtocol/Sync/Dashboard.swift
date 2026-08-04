@@ -148,6 +148,11 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
     /// directly (no separate projection). Nil until a Codex backend reports one, or from a
     /// host that predates the field.
     public let codexUsage: CodexUsage?
+    /// Grok (xAI-subscription) credit usage for the phone's Grok quota gauge — the billing
+    /// period's included allowance the host's `AppStore.grokUsage` holds. `GrokUsage` is
+    /// already wire-safe, so it rides directly. Nil until the host's poll finds a grok login,
+    /// or from a host that predates the field.
+    public let grokUsage: GrokUsage?
     /// Provider status feeds for the phone's status pill (empty before the host's first
     /// poll, or from a host that predates the field).
     public let statusFeeds: [WireStatusFeed]
@@ -155,7 +160,7 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
     public init(
         counts: DashboardCounts, activity: [ActivityDay], projects: [WireProject],
         todos: [WireTodo], usage: WireSubscriptionUsage? = nil, codexUsage: CodexUsage? = nil,
-        statusFeeds: [WireStatusFeed] = []
+        grokUsage: GrokUsage? = nil, statusFeeds: [WireStatusFeed] = []
     ) {
         self.counts = counts
         self.activity = activity
@@ -163,12 +168,13 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
         self.todos = todos
         self.usage = usage
         self.codexUsage = codexUsage
+        self.grokUsage = grokUsage
         self.statusFeeds = statusFeeds
     }
     public static let empty = DashboardSnapshot(counts: .empty, activity: [], projects: [], todos: [])
 
     private enum CodingKeys: String, CodingKey {
-        case counts, activity, projects, todos, usage, codexUsage, statusFeeds
+        case counts, activity, projects, todos, usage, codexUsage, grokUsage, statusFeeds
     }
 
     public init(from decoder: Decoder) throws {
@@ -180,6 +186,7 @@ public struct DashboardSnapshot: Sendable, Codable, Equatable {
         // Tolerate dashboards from a host that predates usage/status projection.
         self.usage = try c.decodeIfPresent(WireSubscriptionUsage.self, forKey: .usage)
         self.codexUsage = try c.decodeIfPresent(CodexUsage.self, forKey: .codexUsage)
+        self.grokUsage = try c.decodeIfPresent(GrokUsage.self, forKey: .grokUsage)
         self.statusFeeds = try c.decodeIfPresent([WireStatusFeed].self, forKey: .statusFeeds) ?? []
     }
 }

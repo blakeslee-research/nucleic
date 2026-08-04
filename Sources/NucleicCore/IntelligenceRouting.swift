@@ -176,6 +176,7 @@ public enum IntelligenceRouter {
 
         public init(
             claudeUsage: SubscriptionUsage?, codexUsage: CodexUsage?,
+            grokUsage: GrokUsage? = nil,
             claudeRateLimit: RateLimit?, now: Date
         ) {
             var providers = Set<BackendID>()
@@ -206,6 +207,12 @@ public enum IntelligenceRouter {
                 Self.clampedUtilization($0.utilization(at: now))
             }) {
                 providerUtilization[.codex] = codexProviderUsage
+            }
+            // Grok's allowance is a single credit pool per billing period; its peak (included
+            // credits vs. the on-demand cap) is the provider-wide number, same as Codex's weekly.
+            if let grokUsage {
+                providerUtilization[.grok] = Self.clampedUtilization(max(
+                    grokUsage.utilization(at: now), grokUsage.onDemandUtilization(at: now) ?? 0))
             }
 
             if reached(claudeUsage?.fiveHour) || reached(claudeUsage?.sevenDay) {
@@ -243,6 +250,9 @@ public enum IntelligenceRouter {
             }
             if providerUtilization[.codex] ?? 0 >= 100 {
                 providers.insert(.codex)
+            }
+            if providerUtilization[.grok] ?? 0 >= 100 {
+                providers.insert(.grok)
             }
             self.init(
                 providers: providers,

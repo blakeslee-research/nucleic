@@ -10,6 +10,9 @@ import NucleicProtocol
 enum QuotaFormat {
     static let fiveHourIcon = "clock"
     static let weeklyIcon = "calendar"
+    /// Grok bills a credit allowance rather than a time window, so its rows read as credits.
+    static let creditsIcon = "creditcard"
+    static let onDemandIcon = "plus.forwardslash.minus"
 
     static func percent(_ value: Double) -> String { "\(Int(value.rounded()))%" }
 
@@ -152,6 +155,72 @@ struct CodexQuotaCard: View {
                 if let caption = QuotaFormat.resetCaption(window.resetsAt, now: now) {
                     Text(caption).font(.caption2).foregroundStyle(.secondary)
                 }
+            }
+        }
+    }
+
+    private func bar(fraction: Double, color: Color) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.secondary.opacity(0.18))
+                Capsule().fill(color)
+                    .frame(width: max(3, geo.size.width * min(1, max(0, fraction))))
+            }
+        }
+        .frame(height: 6)
+    }
+}
+
+// MARK: - Grok quota card (the Mac's GrokUsageCard, dashboard form)
+
+/// The Grok counterpart to `QuotaCard`, rendered from `DashboardSnapshot.grokUsage` — the
+/// billing period's included credit allowance the host polls from grok's chat proxy. Grok bills
+/// credits rather than time windows, so the primary row is the period's allowance; the
+/// on-demand overage row joins it only for accounts that have on-demand billing enabled with a
+/// cap. Renders nothing until the host has a grok login to poll, so Claude-only users never
+/// carry an empty card. Same thresholds, icons, and copy as the Mac's card.
+struct GrokQuotaCard: View {
+    let usage: GrokUsage?
+
+    var body: some View {
+        if let usage {
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "gauge.with.dots.needle.67percent").foregroundStyle(.secondary)
+                        Text("Grok").font(.headline)
+                    }
+                    row(label: usage.cycleLabel, icon: QuotaFormat.creditsIcon,
+                        utilization: usage.utilization(at: context.date),
+                        resetsAt: usage.resetsAt, now: context.date)
+                    if let onDemand = usage.onDemandUtilization(at: context.date) {
+                        row(label: "On-demand", icon: QuotaFormat.onDemandIcon,
+                            utilization: onDemand,
+                            resetsAt: usage.resetsAt, now: context.date)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .card()
+        }
+    }
+
+    private func row(
+        label: String, icon: String, utilization: Double, resetsAt: Date?, now: Date
+    ) -> some View {
+        let color = QuotaFormat.color(forPercent: utilization)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
+                Text(label).font(.subheadline)
+                Spacer()
+                Text(QuotaFormat.percent(utilization))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(color)
+            }
+            bar(fraction: utilization / 100, color: color)
+            if let caption = QuotaFormat.resetCaption(resetsAt, now: now) {
+                Text(caption).font(.caption2).foregroundStyle(.secondary)
             }
         }
     }

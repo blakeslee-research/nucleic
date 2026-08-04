@@ -82,9 +82,11 @@ struct HomeView: View {
                     statCards
 
                     // The Mac's usage gauges (5-hour / weekly windows); hidden when the host
-                    // doesn't project usage. Codex's card follows, shown once a Codex chat reports.
+                    // doesn't project usage. Codex's card follows, shown once a Codex chat
+                    // reports, then Grok's once the host's poll finds a grok login.
                     QuotaCard(usage: store.dashboard.usage)
                     CodexQuotaCard(usage: store.dashboard.codexUsage)
+                    GrokQuotaCard(usage: store.dashboard.grokUsage)
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Activity").font(.headline)

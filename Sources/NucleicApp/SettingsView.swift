@@ -2986,9 +2986,12 @@ private struct AgentsSettingsTab: View {
 }
 
 /// Usage: the subscription-limit gauges from the home dashboard, gathered into Settings so
-/// they're checkable without leaving the panel. Both are the same cards the home view shows:
-/// `QuotaCard` reads `AppStore.subscriptionUsage` (Claude) and `CodexUsageCard` reads
-/// `AppStore.codexUsage` (Codex), each falling back to its own placeholder before data lands.
+/// they're checkable without leaving the panel. All three are the same cards the home view
+/// shows: `QuotaCard` reads `AppStore.subscriptionUsage` (Claude), `CodexUsageCard` reads
+/// `AppStore.codexUsage` (Codex), and `GrokUsageCard` reads `AppStore.grokUsage` (Grok), each
+/// falling back to its own placeholder before data lands. Unlike the dashboard, which hides a
+/// provider's card until it reports, every card shows here — this is where you come to check
+/// whether a provider is reporting at all.
 /// Not a `Form`: the pane shows the dashboard cards verbatim so the two views stay identical.
 private struct UsageSettingsTab: View {
     var body: some View {
@@ -2999,6 +3002,7 @@ private struct UsageSettingsTab: View {
 
                 QuotaCard(title: "Claude")
                 CodexUsageCard()
+                GrokUsageCard()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)

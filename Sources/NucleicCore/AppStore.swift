@@ -1207,11 +1207,17 @@ public final class AppStore: ConflictArbiter {
     /// the dashboard/settings.
     public private(set) var codexUsage: CodexUsage?
 
+    /// Grok (xAI subscription) credit usage — how much of the billing period's included
+    /// allowance is spent. Grok's stream carries no quota record, so unlike `codexUsage` this
+    /// is polled over HTTP alongside `subscriptionUsage` by `startQuotaPolling()`; nil until
+    /// the first successful fetch (and held at the last good value if a later one fails).
+    public private(set) var grokUsage: GrokUsage?
+
     /// Quota exclusions for Intelligence routing, derived from the same live snapshots the
     /// dashboard gauges display. Reset-aware window access makes every exclusion temporary.
     public var intelligenceRoutingLimits: IntelligenceRouter.Limits {
         IntelligenceRouter.Limits(
-            claudeUsage: subscriptionUsage, codexUsage: codexUsage,
+            claudeUsage: subscriptionUsage, codexUsage: codexUsage, grokUsage: grokUsage,
             claudeRateLimit: latestRateLimit, now: now())
     }
 
@@ -1220,6 +1226,10 @@ public final class AppStore: ConflictArbiter {
     private var lastUsageFetchAt: Date?
     /// Set after a 429 so we stop hammering the rate-limited endpoint until it clears.
     private var usageBackoffUntil: Date?
+    /// The Grok counterparts of the two above — tracked separately so one provider's backoff
+    /// or throttle window never suppresses the other's poll.
+    private var lastGrokUsageFetchAt: Date?
+    private var grokUsageBackoffUntil: Date?
 
     /// Live service status for the providers we watch (Claude, OpenAI), each reduced to the
     /// incidents touching its watched components (Claude Code / Claude API, Codex / OpenAI
@@ -8878,10 +8888,12 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Subscription quota
 
-    /// Begin polling the Pro/Max subscription usage endpoint into `subscriptionUsage`
-    /// (idempotent — the app calls it once at launch). Queries once per wall-clock hour
-    /// at minute 01. Recomputing the next boundary on every pass keeps the schedule aligned
-    /// after a delayed fetch or system sleep instead of drifting by one hour from wake time.
+    /// Begin polling the Pro/Max subscription usage endpoint into `subscriptionUsage`, and
+    /// grok's credit-balance endpoint into `grokUsage` (idempotent — the app calls it once at
+    /// launch). Queries once per wall-clock hour at minute 01. Recomputing the next boundary on
+    /// every pass keeps the schedule aligned after a delayed fetch or system sleep instead of
+    /// drifting by one hour from wake time. Both providers are polled on the same tick and each
+    /// tolerates its own failure, so a logged-out provider never stalls the other's gauge.
     public func startQuotaPolling() {
         guard quotaPollTask == nil else { return }
         quotaPollTask = Task { [weak self] in
@@ -8898,6 +8910,7 @@ public final class AppStore: ConflictArbiter {
                 guard wokeAt >= scheduledDate,
                       wokeAt < scheduledDate.addingTimeInterval(60) else { continue }
                 await self?.refreshSubscriptionUsage()
+                await self?.refreshGrokUsage()
             }
         }
     }
@@ -9325,6 +9338,31 @@ public final class AppStore: ConflictArbiter {
         } catch {
             if case SubscriptionUsageError.http(429) = error {
                 usageBackoffUntil = now.addingTimeInterval(300)
+            }
+        }
+    }
+
+    /// Fetch Grok credit usage once, subject to the same throttling and post-429 backoff as
+    /// `refreshSubscriptionUsage` (with its own independent state). Grok reports no quota on its
+    /// stream, so polling this endpoint is the only way the gauge ever fills. Any failure — not
+    /// logged in, an API-key account with no credit allowance, offline, endpoint change — just
+    /// leaves the last good value in place, so the card never blanks on a transient error.
+    public func refreshGrokUsage(minInterval: TimeInterval = 90) async {
+        let now = Date()
+        if let backoff = grokUsageBackoffUntil, now < backoff { return }
+        if let last = lastGrokUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
+        lastGrokUsageFetchAt = now
+        do {
+            let before = grokUsage
+            grokUsage = try await GrokUsageFetcher.fetch()
+            grokUsageBackoffUntil = nil
+            if grokUsage != before {
+                broadcast(.dashboard(await dashboardSnapshot()))
+                refreshRemoteIntelligenceCatalog()
+            }
+        } catch {
+            if case GrokUsageError.http(429) = error {
+                grokUsageBackoffUntil = now.addingTimeInterval(300)
             }
         }
     }
@@ -14036,7 +14074,8 @@ extension AppStore: SyncHostBridge {
         }
         return DashboardSnapshot(
             counts: counts, activity: activity, projects: projects, todos: todos,
-            usage: wireUsage(), codexUsage: codexUsage, statusFeeds: wireStatusFeeds())
+            usage: wireUsage(), codexUsage: codexUsage, grokUsage: grokUsage,
+            statusFeeds: wireStatusFeeds())
     }
 
     /// The account quota windows for the phone's gauges — the same `subscriptionUsage`

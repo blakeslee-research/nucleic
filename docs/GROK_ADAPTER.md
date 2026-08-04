@@ -249,10 +249,9 @@ samples. **Settle Tier A vs B here.**
   (run/approve/resume/interrupt), and an approval round-trip test asserting the exact hook-reply
   bytes Grok accepts. Build/test with `swift test`.
 
-### Phase 8 — Quota / polish (optional)
-- [`SubscriptionUsage`](../Sources/NucleicCore/SubscriptionUsage.swift) /
-  [`QuotaIndicator`](../Sources/NucleicApp/QuotaIndicator.swift) are Claude-OAuth-specific. Gate
-  the indicator off for Grok sessions until/unless xAI exposes an equivalent usage endpoint.
+### Phase 8 — Quota
+Shipped. Grok reports credit usage, so the indicator is live rather than gated off — see
+[§6.2](#62-quota) for the endpoint and the polled shape.
 
 ---
 
@@ -284,6 +283,8 @@ the wiring, decoder, approval bridge, and tests are hermetic:
 - **Phase 6 — wiring.** Factory dispatches `.grok → GrokBuildBackend`; Settings names Grok Build.
 - **Phase 7 — tests.** `fake-grok` stub replays a streaming-json fixture and performs the real
   `/pre-tool-use` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
+- **Phase 8 — quota.** Credit usage is polled and surfaced everywhere Claude's and Codex's are
+  (§6.2).
 
 **Resolved against the real CLI (`grok --help`, captured 2026-06-21):**
 - **Invocation** — headless is `grok -p/--single "<prompt>"` (prints to stdout and exits);
@@ -300,6 +301,32 @@ the wiring, decoder, approval bridge, and tests are hermetic:
 **Upgrade discipline:** record the installed CLI version with fixtures and re-run decoder plus
 fake-process contracts when Grok changes its native stream or hook schema.
 
+### 6.2 Quota
+
+Grok's native stream carries no quota record (its `usage` record is per-turn token counts), and
+`GrokBuildBackend` owns a one-shot `grok -p` with no live JSON-RPC channel — so unlike Codex,
+nothing can be *pushed*. Usage is therefore **polled like Claude's**, on the same
+`AppStore.startQuotaPolling()` tick:
+
+- **Source.** [`GrokUsageFetcher`](../Sources/NucleicCore/GrokUsageFetcher.swift) issues
+  `GET {base}/billing?format=credits` with `Authorization: Bearer <token>`, where `base` is
+  `https://cli-chat-proxy.grok.com/v1` (`GROK_CLI_CHAT_PROXY_BASE_URL` overrides). This is the
+  endpoint behind grok's own `/usage` screen. The bearer token is read from `~/.grok/auth.json`
+  (`GROK_HOME` relocates it) — a 0600 secret that is only ever sent as a header, never logged.
+- **Model.** [`GrokUsage`](../Sources/NucleicProtocol/GrokUsage.swift): included-credit
+  utilization for the billing period, its reset date, and the optional on-demand overage bucket
+  (rendered only when the account actually has on-demand billing enabled).
+- **Leniency.** The endpoint is grok-internal and unversioned, so `fromBillingResponse` accepts
+  camelCase *and* snake_case, wrapped *and* bare payloads, numbers *and* numeric strings, derives
+  the percentage from raw amounts when the server omits it, and returns `nil` when nothing is
+  readable — a bad poll never displaces a good snapshot. `GrokUsageTests` locks each shape.
+- **Surfaces.** `AppStore.grokUsage` → `DashboardSnapshot.grokUsage` → the macOS `GrokUsageCard`
+  (dashboard + Settings ▸ Usage), the iOS `GrokQuotaCard`, the composer quota pill, and
+  `IntelligenceRouter.Limits` (a spent credit pool excludes the `.grok` lane until it resets).
+
+**Drift signal:** if the response shape changes, the card simply stops appearing rather than
+showing a wrong number — check `fromBillingResponse` against a fresh `curl` of the endpoint.
+
 ---
 
 ## 7. Effort & risk
@@ -312,7 +339,7 @@ fake-process contracts when Grok changes its native stream or hook schema.
   synchronous human decision, fall back to Tier B (`ApprovalPolicy.fixed`, like CodexExec) — still
   ships, lower fidelity.
 - **Suggested first PR:** Phases 0–3 + 6–7, host-only, behind the per-project backend picker.
-  Sandbox (Phase 4 container seeding) and quota (Phase 8) as follow-ups.
+  Sandbox (Phase 4 container seeding) as a follow-up; quota (Phase 8) has since shipped.
 
 ---
 

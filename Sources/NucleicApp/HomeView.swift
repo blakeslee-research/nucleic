@@ -141,17 +141,21 @@ struct HomeView: View {
         })
     }
 
-    /// The usage column beside the stats grid: the Claude quota card, plus the Codex card
-    /// stacked beneath once a Codex chat has reported usage (hidden for Claude-only users so the
-    /// dashboard stays uncluttered). The height-match to the stats grid applies only to a
-    /// lone Claude card shown side-by-side; when the Codex card joins, both size to their content.
+    /// The usage column beside the stats grid: the Claude quota card, plus the Codex and Grok
+    /// cards stacked beneath once each provider has reported usage (hidden for Claude-only users
+    /// so the dashboard stays uncluttered). The height-match to the stats grid applies only to a
+    /// lone Claude card shown side-by-side; when another card joins, all size to their content.
     @ViewBuilder
     private func usageColumn(stacked: Bool) -> some View {
         let hasCodex = store.codexUsage != nil
+        let hasGrok = store.grokUsage != nil
         VStack(spacing: 16) {
-            QuotaCard(matchHeight: (stacked || hasCodex) ? 0 : statsHeight)
+            QuotaCard(matchHeight: (stacked || hasCodex || hasGrok) ? 0 : statsHeight)
             if hasCodex {
                 CodexUsageCard()
+            }
+            if hasGrok {
+                GrokUsageCard()
             }
         }
     }
