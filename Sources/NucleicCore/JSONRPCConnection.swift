@@ -6,7 +6,7 @@ import Foundation
 ///  - **`codex app-server`** ([`CodexAppServerBackend`](Codex/CodexAppServerBackend.swift)) —
 ///    `includeVersionHeader: false`: codex omits the `"jsonrpc":"2.0"` header on the wire (its
 ///    source-confirmed dialect — it neither emits nor requires it), so we match that exactly.
-///  - **`grok agent stdio`** ([`GrokACPBackend`](Grok/GrokACPBackend.swift)) —
+///  - generic ACP agents ([`ACPBackend`](Grok/GrokACPBackend.swift)) —
 ///    `includeVersionHeader: true`: the Agent Client Protocol is *standards* JSON-RPC 2.0, so the
 ///    header is present on every message.
 ///

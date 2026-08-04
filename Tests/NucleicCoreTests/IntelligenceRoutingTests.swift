@@ -40,12 +40,10 @@ import Testing
         }
     }
 
-    /// In-session presentation follows matrix presence, not a backend-wide reasoning flag.
-    /// Grok is intentionally in `autoReasoningBackends` for the `grok-build` wrapper while
-    /// Grok 4.5 remains a routed lane, so treating those concepts as equivalent hides the rail
-    /// as soon as an Intelligence-routed Grok chat opens.
+    /// In-session presentation follows matrix presence. Grok is a graded, first-class backend;
+    /// only generic ACP wrappers remain auto-only.
     @Test func inSessionRoutingEligibilityMatchesMatrixLanes() {
-        #expect(EffortLadder.autoReasoningBackends.contains(.grok))
+        #expect(!EffortLadder.autoReasoningBackends.contains(.grok))
         for backend in routedLanes + [.codexExec] {
             #expect(
                 IntelligenceRouter.supportsInSessionRouting(on: backend),
@@ -298,13 +296,12 @@ import Testing
         }
     }
 
-    /// Grok 4.5 is the one ACP-backed SKU with a graded reasoning ladder; the wrapper SKUs
-    /// (including `grok-build`) keep the single "Auto" mode, so sessions started on them
-    /// aren't rewritten to an effort they never chose.
-    @Test func grokFourFiveExposesAGradedLadderAndTheWrappersDoNot() {
-        #expect(EffortLadder.efforts(for: "grok-4.5") == ["low", "medium", "high"])
-        #expect(EffortLadder.clampedEffort("xhigh", for: "grok-4.5") == "high")
-        for wrapper in ["grok-build", "opencode", "openclaw", "hermes", "cursor-agent", "acp-agent"] {
+    @Test func grokModelsExposeAGradedLadderAndACPWrappersDoNot() {
+        for grok in ["grok-4.5", "grok-build"] {
+            #expect(EffortLadder.efforts(for: grok) == ["low", "medium", "high"])
+            #expect(EffortLadder.clampedEffort("xhigh", for: grok) == "high")
+        }
+        for wrapper in ["opencode", "openclaw", "hermes", "cursor-agent", "acp-agent"] {
             #expect(
                 EffortLadder.efforts(for: wrapper) == ["auto"],
                 "\(wrapper) should still expose only Auto")

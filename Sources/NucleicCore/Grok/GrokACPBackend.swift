@@ -1,8 +1,8 @@
 import Foundation
 
-/// `AgentBackend` over xAI Grok's **ACP** mode — `grok agent stdio` (BACKEND_PROTOCOL §7).
-/// ACP (the Agent Client Protocol) is standards JSON-RPC 2.0 over the process's stdio, baked
-/// directly into the `grok` binary, so this backend is a near-twin of
+/// Generic `AgentBackend` for ACP wrapper agents.
+/// ACP (the Agent Client Protocol) is standards JSON-RPC 2.0 over the process's stdio, so this
+/// backend is a near-twin of
 /// [`CodexAppServerBackend`](../Codex/CodexAppServerBackend.swift): it speaks JSON-RPC via the
 /// shared [`JSONRPCConnection`](../JSONRPCConnection.swift) (with the `"jsonrpc"` header on, as
 /// ACP requires), normalizes `session/update` notifications into `AgentEvent`s
@@ -10,9 +10,8 @@ import Foundation
 /// sends as `session/request_permission` server→client *requests* — through the shared
 /// `ApprovalCoordinator`, the same suspension seam Claude's MCP bridge and Codex's JSON-RPC use.
 ///
-/// This **replaces** the previous `grok -p --output-format streaming-json` + generated-PreToolUse-
-/// hook design (and its `/grok-hook` HTTP bridge): ACP gives native streaming and a native
-/// permission request, so the inferred streaming-json vocab and the entire hook bridge are gone.
+/// Grok itself does not use this generic path; `GrokBuildBackend` owns its `grok -p` invocation,
+/// streaming JSON decoding, reasoning flag, resume arguments, and PreToolUse bridge.
 ///
 /// **Turn model (v1).** Per-turn process, like the Codex backends: `start` spawns the agent and
 /// opens a session; each follow-up `resume` spawns a fresh process and `session/load`s the same
@@ -23,9 +22,8 @@ import Foundation
 /// Codex-style in-process sandbox levels, which ACP doesn't expose — distinct from the container.)
 public actor ACPBackend: AgentBackend {
     /// Nominal protocol id (never read externally — the live backend identity travels on each
-    /// emitted `AgentEvent.backend`, taken from `configuration.agent.backend`). Defaults to Grok,
-    /// the original ACP agent.
-    public static let id = BackendID.grok
+    /// emitted `AgentEvent.backend`, taken from `configuration.agent.backend`).
+    public static let id = BackendID.acp
 
     public nonisolated let capabilities = BackendCapabilities(
         interactiveApprovals: true,                       // session/request_permission bridge
@@ -39,8 +37,7 @@ public actor ACPBackend: AgentBackend {
         followUpWhileRunning: false)                      // single-shot per turn; resume next turn
 
     public struct Configuration: Sendable {
-        /// Which ACP agent this backend drives (invocation, auth, seeding). Defaults to Grok, the
-        /// original ACP agent, so existing Grok call sites/tests are unchanged.
+        /// Which ACP wrapper this backend drives (invocation, auth, seeding).
         public var agent: ACPAgent
         /// Executable name (resolved via PATH) or absolute path. Defaults to `agent.executable`;
         /// tests override it to point at a fake stub (OBSERVABILITY B.4).
@@ -50,7 +47,7 @@ public actor ACPBackend: AgentBackend {
         public var now: @Sendable () -> Date
 
         public init(
-            agent: ACPAgent = .grok,
+            agent: ACPAgent = .opencode,
             executable: String? = nil,
             clientName: String = "Nucleic",
             clientVersion: String = "0.1",
@@ -64,14 +61,14 @@ public actor ACPBackend: AgentBackend {
         }
     }
 
-    /// ACP protocol version we negotiate (`grok agent stdio` speaks v1).
+    /// ACP protocol version negotiated with wrapper agents.
     static let protocolVersion = 1
 
     private let configuration: Configuration
     private let processHost: ProcessHost
     public let approvals: ApprovalCoordinator
     /// Optional conflict coordinator. When set, edit-class permission requests are arbitrated so
-    /// Grok sessions join the lock system + Nucleic Control autoship, exactly like Claude.
+    /// ACP sessions join the lock system + Nucleic Control autoship, exactly like Claude.
     private let conflictCoordinator: ConflictCoordinator?
     /// Optional sandbox orchestrator. When set and a run carries a vsock control container, the
     /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
@@ -188,7 +185,7 @@ public actor ACPBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
-        // Every ACP profile (Grok, OpenCode, OpenClaw, Hermes, Cursor, and custom agents) shares
+        // Every ACP profile (OpenCode, OpenClaw, Hermes, Cursor, and custom agents) shares
         // this provider-neutral tool runtime. Reap host commands it launched just as Claude does.
         await nucleicToolRuntime.interruptPlatformToolProcesses()
         await cancelCurrentSession()
@@ -243,10 +240,11 @@ public actor ACPBackend: AgentBackend {
 
         let stderrTail = ACPStderrTail()
         do {
-            // 1. Spawn `grok agent stdio` — inside the shared control container (stdio over vsock)
+            // 1. Spawn the configured ACP command — inside the shared control container (stdio
+            // over vsock)
             // when this run carries a vsock control socket, else on the host. The container path is
             // gated on that signal (vsock control plane on + a shared control container), so default
-            // behavior is unchanged. (Requires `grok` + its auth in the sandbox image.)
+            // behavior is unchanged. (Requires the configured agent + its auth in the image.)
             // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
             // run's lifetime (shredded when this `do` block exits — after the agent process ends). A
             // containerized run gets the key via `provision` (cspec.env). No-op when unset.
@@ -819,10 +817,6 @@ public actor ACPBackend: AgentBackend {
                 kind: kind))
     }
 }
-
-/// Backward-compatible name for the generic ACP backend, kept so existing Grok call sites and
-/// tests (`GrokACPBackend(...)`) keep compiling; new agents construct `ACPBackend` with a profile.
-public typealias GrokACPBackend = ACPBackend
 
 /// Ring of recent stderr lines, kept for the synthesized error message on an abnormal exit.
 private final class ACPStderrTail: @unchecked Sendable {

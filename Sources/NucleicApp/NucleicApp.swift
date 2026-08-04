@@ -137,8 +137,15 @@ struct NucleicApp: App {
                         // A host-run turn authenticates with the login the user signed into through
                         // Nucleic (refreshed on demand), not `claude`'s own credential store.
                         oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() })
-                case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-                    // ACP agents (`grok agent stdio`, `opencode acp`, `openclaw acp`, `hermes acp`,
+                case .grok:
+                    // Grok is a first-class headless provider: `grok -p` with native NDJSON,
+                    // native resume, and explicit `--reasoning-effort`.
+                    return GrokBuildBackend(
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        approvalServerRegistry: approvalServerRegistry)
+                case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
+                    // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
                     // `cursor-agent acp`): standards JSON-RPC over stdio with a native
                     // `session/request_permission` approval request, suspending on the same
                     // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4, ADAPTERS §5). One
@@ -146,7 +153,7 @@ struct NucleicApp: App {
                     // The conflict coordinator joins these sessions to the lock system + autoship;
                     // on the vsock control-plane path they exec in their control container with the
                     // interceptor wired. A non-ACP backend here is unreachable (compiler-checked).
-                    let agent = ACPAgent.forBackend(session.backend) ?? .grok
+                    let agent = ACPAgent.forBackend(session.backend) ?? .opencode
                     return ACPBackend(
                         configuration: .init(agent: agent),
                         conflictCoordinator: conflictCoordinator,

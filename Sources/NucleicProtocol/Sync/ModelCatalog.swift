@@ -2,7 +2,7 @@ import Foundation
 
 /// The model/effort catalog, projected over the wire so the phone's composer and session
 /// header can offer the *same* model and reasoning choices the Mac does — with the same
-/// per-backend effort caps (Codex tops out at `xhigh`, Grok exposes only `auto`) and the
+/// per-backend effort caps (Codex tops out at `xhigh`, Grok at `high`) and the
 /// same context-window sizes — without re-deriving any backend rules on-device.
 ///
 /// The host builds this from its `ModelCatalog` (a single source of truth) and sends it once

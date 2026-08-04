@@ -6,8 +6,8 @@ import Foundation
 /// JSON-RPC 2.0 over stdio with native `session/request_permission` approvals, so above the
 /// process spawn they are identical (ADAPTERS §5); only these fields vary.
 ///
-/// **Confidence:** Grok is validated against the shipped `grok agent stdio`; the four wrapper
-/// agents (OpenCode/OpenClaw/Hermes/Cursor) are pinned from each vendor's ACP docs (the `<bin> acp`
+/// The four wrapper agents (OpenCode/OpenClaw/Hermes/Cursor) are pinned from each vendor's ACP
+/// docs (the `<bin> acp`
 /// invocation is confirmed) but their auth env-var names / on-disk credential paths are
 /// best-effort and marked 🔴 — re-pin from a live capture, exactly as Grok was (GROK_ADAPTER §6).
 public struct ACPAgent: Sendable, Equatable {
@@ -61,14 +61,6 @@ public struct ACPAgent: Sendable, Equatable {
     public static let genericExecutableEnvironmentKey = "NUCLEIC_ACP_EXECUTABLE"
     public static let genericArgumentsEnvironmentKey = "NUCLEIC_ACP_ARGUMENTS"
 
-    /// xAI Grok Build — `grok agent stdio` (validated; GROK_ADAPTER).
-    public static let grok = ACPAgent(
-        backend: .grok, displayName: "Grok Build", executable: "grok",
-        launchArgs: ["agent", "stdio"], sku: "grok-build",
-        containerHomeDirs: [".grok"],
-        authEnvVars: ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
-        credentialFile: ".grok/config.toml", supportsContainerizedRuns: true)
-
     /// SST OpenCode — `opencode acp` (opencode.ai/docs/acp). Stores auth under
     /// `~/.local/share/opencode`; also honors provider keys (already forwarded).
     public static let opencode = ACPAgent(
@@ -111,7 +103,7 @@ public struct ACPAgent: Sendable, Equatable {
         credentialFile: ".openclaw/gateway.token")
 
     /// Built-in ACP profiles, in display order.
-    public static let all: [ACPAgent] = [grok, opencode, openclaw, hermes, cursorAgent]
+    public static let all: [ACPAgent] = [opencode, openclaw, hermes, cursorAgent]
 
     /// The user's catch-all ACP profile. Environment variables take precedence so the headless
     /// runner can be configured without macOS defaults. Arguments use ordinary shell-style

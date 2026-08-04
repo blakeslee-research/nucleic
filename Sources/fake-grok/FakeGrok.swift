@@ -1,13 +1,17 @@
 import Foundation
 import NucleicCore
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
-/// Tier-2 contract-test stub (OBSERVABILITY B.4), the Grok analog of `fake-claude`: speaks Grok's
-/// real **ACP** wire protocol (`grok agent stdio`) — standards JSON-RPC 2.0 over stdio — off a
-/// recorded fixture. It answers the client's `initialize`/`session/new`/`session/load` handshake,
+/// Tier-2 contract-test stub. Its primary mode replays Grok's `-p` streaming-json contract;
+/// it retains a secondary ACP mode for the generic ACP backend's protocol tests. ACP mode answers
+/// the client's `initialize`/`session/new`/`session/load` handshake,
 /// then on `session/prompt` plays a scripted turn: emits `session/update` notifications and issues
 /// `session/request_permission` *requests*, asserting the client's reply matches the fixture's
 /// expectation, before answering the prompt with a `stopReason`. Runs through the production
-/// `ProcessHost` + `GrokACPBackend` with no `grok` installed and no cost.
+/// `ProcessHost` + `GrokBuildBackend` with no `grok` installed and no cost. The legacy ACP mode
+/// remains available for generic ACP transport tests.
 ///
 /// Fixture (FAKE_GROK_FIXTURE → one JSON object):
 ///   {
@@ -28,6 +32,9 @@ struct FakeGrok {
     static let peer = ACPPeer()
 
     static func main() async {
+        if ProcessInfo.processInfo.environment["FAKE_GROK_HEADLESS"] == "1" {
+            await runHeadlessFixture()
+        }
         guard let fixturePath = ProcessInfo.processInfo.environment["FAKE_GROK_FIXTURE"] else {
             die(5, "FAKE_GROK_FIXTURE not set")
         }
@@ -56,6 +63,75 @@ struct FakeGrok {
             die(5, "stdin read failed: \(error)")
         }
         exit(0)  // client closed stdin (teardown) → clean exit
+    }
+
+    // MARK: - Headless `grok -p` fixture mode
+
+    static func runHeadlessFixture() async -> Never {
+        guard let fixturePath = ProcessInfo.processInfo.environment["FAKE_GROK_FIXTURE"],
+            let fixture = try? String(contentsOfFile: fixturePath, encoding: .utf8)
+        else { die(5, "cannot read headless fixture") }
+
+        for rawLine in fixture.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = String(rawLine)
+            guard let value = try? JSONValue(parsing: Data(line.utf8)),
+                let directive = value["__fake__"]?.stringValue
+            else {
+                FileHandle.standardOutput.write(Data((line + "\n").utf8))
+                continue
+            }
+            switch directive {
+            case "sleep":
+                try? await Task.sleep(for: .milliseconds(value["ms"]?.intValue ?? 10))
+            case "approval":
+                await performHeadlessApproval(value)
+            default:
+                die(5, "unknown headless directive \(directive)")
+            }
+        }
+        exit(0)
+    }
+
+    static func performHeadlessApproval(_ directive: JSONValue) async {
+        guard let configPath = ProcessInfo.processInfo.environment["NUCLEIC_GROK_HOOK_CONFIG"] else {
+            die(5, "NUCLEIC_GROK_HOOK_CONFIG not set")
+        }
+        let scriptPath = URL(fileURLWithPath: configPath).deletingPathExtension()
+            .appendingPathExtension("py").path
+        guard let script = try? String(contentsOfFile: scriptPath, encoding: .utf8),
+            let urlText = pythonLiteral(named: "URL", in: script),
+            let authorization = pythonLiteral(named: "AUTHORIZATION", in: script),
+            let url = URL(string: urlText)
+        else { die(5, "could not discover headless hook bridge") }
+
+        var body: [String: JSONValue] = [
+            "tool_name": directive["tool_name"] ?? .string("unknown"),
+            "tool_input": directive["input"] ?? .object([:]),
+        ]
+        if let id = directive["tool_call_id"] { body["tool_use_id"] = id }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
+        request.httpBody = try? JSONValue.object(body).encodedData()
+        request.timeoutInterval = 60
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+            let http = response as? HTTPURLResponse, http.statusCode == 200,
+            let reply = try? JSONValue(parsing: data),
+            let decision = reply["decision"]?.stringValue
+        else { die(4, "approval hook did not return a decision") }
+        if let expected = directive["expect"]?.stringValue, decision != expected {
+            die(4, "expected \(expected), got \(decision)")
+        }
+    }
+
+    static func pythonLiteral(named name: String, in script: String) -> String? {
+        for line in script.split(separator: "\n") {
+            let line = line.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("\(name) = ") else { continue }
+            return (try? JSONValue(parsing: Data(line.dropFirst(name.count + 3).utf8)))?.stringValue
+        }
+        return nil
     }
 
     // MARK: - Request handling

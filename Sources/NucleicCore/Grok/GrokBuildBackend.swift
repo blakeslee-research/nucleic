@@ -1,0 +1,485 @@
+import Foundation
+
+/// First-class xAI Grok backend. Each turn runs the documented headless CLI surface:
+/// `grok -p <prompt> --output-format streaming-json --reasoning-effort <level>`.
+/// Follow-ups use `--resume`; tool decisions are bridged through Grok's blocking `PreToolUse`
+/// hook into Nucleic's ordinary approval coordinator.
+public actor GrokBuildBackend: AgentBackend {
+    public static let id = BackendID.grok
+
+    public nonisolated let capabilities = BackendCapabilities(
+        interactiveApprovals: true,
+        allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],
+        canModifyToolInput: false,
+        partialMessageStreaming: true,
+        emitsThinking: true,
+        emitsFileChangeEvents: false,
+        nativeResume: true,
+        sandboxModes: [],
+        followUpWhileRunning: false)
+
+    public struct Configuration: Sendable {
+        public var executable: String
+        public var permissionMode: String
+        public var now: @Sendable () -> Date
+
+        public init(
+            executable: String = "grok",
+            permissionMode: String = "bypassPermissions",
+            now: @escaping @Sendable () -> Date = { Date() }
+        ) {
+            self.executable = executable
+            self.permissionMode = permissionMode
+            self.now = now
+        }
+    }
+
+    private let configuration: Configuration
+    private let processHost: ProcessHost
+    private let approvalServer: MCPApprovalServer
+    public let approvals: ApprovalCoordinator
+    private let conflictCoordinator: ConflictCoordinator?
+    private let containerManager: ContainerManager?
+    private let approvalServerRegistry: ApprovalServerRegistry?
+
+    private var handle: (any ProcessHandle)?
+    private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
+    private var sessionID: SessionID?
+    private var agentWorkdir: String?
+    private var hookConfig: GrokHookConfig?
+    private var activeServer: MCPApprovalServer?
+    private var serverToken: String?
+    private var activeContainerName: String?
+    private var provisionalSeq: UInt64 = 0
+    private var interruptRequested = false
+    private var terminating = false
+    private var sawRunFinished = false
+    private var autoApprove = false
+    public private(set) var backendSessionID: String?
+
+    public init(
+        configuration: Configuration = Configuration(),
+        processHost: ProcessHost = ProcessHost(),
+        approvalServer: MCPApprovalServer = MCPApprovalServer(),
+        approvals: ApprovalCoordinator = ApprovalCoordinator(),
+        conflictCoordinator: ConflictCoordinator? = nil,
+        containerManager: ContainerManager? = nil,
+        approvalServerRegistry: ApprovalServerRegistry? = nil
+    ) {
+        self.configuration = configuration
+        self.processHost = processHost
+        self.approvalServer = approvalServer
+        self.approvals = approvals
+        self.conflictCoordinator = conflictCoordinator
+        self.containerManager = containerManager
+        self.approvalServerRegistry = approvalServerRegistry
+    }
+
+    public nonisolated func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        makeStream(run: run, resumeSessionID: nil, fork: false)
+    }
+
+    public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        makeStream(
+            run: Self.runSpec(resuming: resume), resumeSessionID: resume.backendSessionID,
+            fork: resume.fork)
+    }
+
+    nonisolated static func runSpec(resuming resume: ResumeSpec) -> RunSpec {
+        RunSpec(
+            sessionID: resume.sessionID, worktree: resume.worktree,
+            prompt: resume.prompt ?? AgentInput(parts: []), model: resume.model,
+            effort: resume.effort, autoApprove: resume.autoApprove,
+            container: resume.container, allowHostExec: resume.allowHostExec,
+            allowMacVMExec: resume.allowMacVMExec,
+            allowMacVMComputer: resume.allowMacVMComputer,
+            allowLinuxVMExec: resume.allowLinuxVMExec,
+            allowLinuxVMComputer: resume.allowLinuxVMComputer,
+            allowAgentContainers: resume.allowAgentContainers,
+            orchestraActive: resume.orchestraActive,
+            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
+            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraPlanHandler: resume.orchestraPlanHandler,
+            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
+            meshMessaging: resume.meshMessaging, monitorEventSink: resume.monitorEventSink,
+            appendSystemPrompt: resume.appendSystemPrompt)
+    }
+
+    public func send(_ input: AgentInput) async throws {
+        throw BackendError.unsupported("grok -p is single-shot; follow-ups resume a new turn")
+    }
+
+    public func respond(
+        to approvalID: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws {
+        let outcome = await approvals.resolve(approvalID, decision, by: responder)
+        if outcome == .unknownID {
+            throw BackendError.protocolViolation("No outstanding approval \(approvalID)")
+        }
+    }
+
+    public func interrupt() async {
+        interruptRequested = true
+        handle?.interruptThenKill()
+    }
+
+    public func shutdown() async {
+        terminating = true
+        await approvals.cancelOutstanding(reason: "Session terminated")
+        await handle?.terminate()
+        await teardownTurn()
+    }
+
+    private nonisolated func makeStream(
+        run: RunSpec, resumeSessionID: String?, fork: Bool
+    ) -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                await self.runLoop(
+                    run: run, resumeSessionID: resumeSessionID, fork: fork,
+                    continuation: continuation)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func runLoop(
+        run: RunSpec, resumeSessionID: String?, fork: Bool,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async {
+        self.continuation = continuation
+        sessionID = run.sessionID
+        agentWorkdir = run.container?.workdir ?? run.worktree
+        interruptRequested = false
+        terminating = false
+        sawRunFinished = false
+        autoApprove = run.autoApprove
+
+        let prompt = Self.promptText(run.prompt, systemPrompt: run.appendSystemPrompt)
+        if prompt.isEmpty {
+            backendSessionID = resumeSessionID
+            finishRun(.completed)
+            continuation.finish()
+            return
+        }
+
+        let stderrTail = GrokStderrTail()
+        do {
+            let token = UUID().uuidString
+            serverToken = token
+            let isContainerized = containerManager != nil
+                && run.container?.controlSocketHostPath != nil
+            let server: MCPApprovalServer
+            let hookURL: String
+            var launchEnvironment = run.extraEnv
+
+            if isContainerized, let containerManager, let container = run.container {
+                if let approvalServerRegistry {
+                    server = await approvalServerRegistry.server(for: container.name)
+                } else {
+                    server = approvalServer
+                }
+                let ready = try await ContainerControlPlane.bringUp(
+                    spec: container, manager: containerManager, server: server)
+                activeContainerName = ready.containerName
+                hookURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)"
+                    + MCPApprovalServer.preToolUsePath
+                launchEnvironment = container.env.merging(run.extraEnv) { _, new in new }
+                launchEnvironment.merge(CommandInterceptor.hookEnv(
+                    host: "127.0.0.1", port: ContainerSpec.controlBridgePort, token: token,
+                    sessionID: run.sessionID,
+                    commandTracing: ContainerServiceSettings.commandTracingEnabled
+                )) { _, new in new }
+            } else {
+                server = approvalServer
+                let port = try await server.start(host: "127.0.0.1")
+                hookURL = "http://127.0.0.1:\(port)" + MCPApprovalServer.preToolUsePath
+            }
+            activeServer = server
+            await server.registerPreToolUse(token: token) { [weak self] call in
+                guard let self else { return .deny(reason: "Session ended") }
+                return await self.handlePreToolUse(call)
+            }
+
+            let hook = try GrokHookConfig.generate(
+                inWorktree: run.worktree, serverURL: hookURL, token: token)
+            hookConfig = hook
+            launchEnvironment.merge(hook.environment) { _, new in new }
+
+            let args = Self.commandArguments(
+                prompt: prompt, model: run.model, effort: run.effort,
+                permissionMode: configuration.permissionMode,
+                resumeSessionID: resumeSessionID, fork: fork, extraArgs: run.extraArgs)
+
+            let isHostRun = !isContainerized
+            var hostManagedGitEnvironment: [String: String] = [:]
+            let hostManagedGitCleanup: @Sendable () -> Void
+            if isHostRun {
+                let (environment, cleanup) = GitHubCredentialProvisioner.provisionHost()
+                hostManagedGitEnvironment = environment
+                hostManagedGitEnvironment.removeValue(forKey: "GH_CONFIG_DIR")
+                hostManagedGitCleanup = cleanup
+            } else {
+                hostManagedGitCleanup = {}
+            }
+            defer { hostManagedGitCleanup() }
+
+            let handle: any ProcessHandle
+            if isContainerized, let containerManager, let container = run.container {
+                handle = try await containerManager.exec(
+                    name: activeContainerName ?? container.name, workdir: container.workdir,
+                    env: launchEnvironment,
+                    argv: [configuration.executable] + args,
+                    uid: container.runAsUID, gid: container.runAsGID)
+            } else {
+                let spec = ProcessSpec(
+                    executable: configuration.executable, args: args, cwd: run.worktree,
+                    env: launchEnvironment.merging(hostManagedGitEnvironment) { _, new in new },
+                    stdinMode: .closed)
+                handle = try await processHost.launch(spec)
+            }
+            self.handle = handle
+
+            let stderrTask = Task {
+                for try await line in handle.stderrLines {
+                    stderrTail.append(String(decoding: line, as: UTF8.self))
+                }
+            }
+            let decoder = GrokStreamDecoder(
+                fallbackModel: run.model ?? "", fallbackCWD: run.worktree)
+            for try await line in handle.stdoutLines {
+                for decoded in decoder.decode(line: line) {
+                    if case .sessionStarted(let started) = decoded.kind,
+                        !started.backendSessionID.isEmpty
+                    {
+                        backendSessionID = started.backendSessionID
+                    }
+                    var kind = decoded.kind
+                    if case .runFinished(let finished) = kind {
+                        sawRunFinished = true
+                        if interruptRequested {
+                            kind = .runFinished(RunFinished(
+                                outcome: .interrupted, finalText: finished.finalText,
+                                totalUsage: finished.totalUsage,
+                                durationMs: finished.durationMs))
+                        }
+                    }
+                    emit(kind, nativeType: decoded.nativeType)
+                }
+            }
+
+            let exitCode = await handle.wait()
+            stderrTask.cancel()
+            if !sawRunFinished {
+                if exitCode != 0 && !interruptRequested && !terminating {
+                    emit(.error(AgentError(
+                        recoverable: false,
+                        message: BackendDiagnostics.abnormalExitMessage(
+                            tool: "grok", exitCode: exitCode,
+                            stderrTail: stderrTail.joined(),
+                            containerized: isContainerized))), nativeType: nil)
+                }
+                finishRun(
+                    interruptRequested ? .interrupted
+                        : (terminating || exitCode == 0) ? .completed : .errored)
+            }
+            await approvals.cancelOutstanding(reason: "Run ended")
+            await teardownTurn()
+            continuation.finish()
+        } catch {
+            await approvals.cancelOutstanding(reason: "Run failed")
+            if interruptRequested || terminating {
+                finishRun(interruptRequested ? .interrupted : .completed)
+                await teardownTurn()
+                continuation.finish()
+            } else {
+                await teardownTurn()
+                continuation.finish(throwing: error)
+            }
+        }
+    }
+
+    private func handlePreToolUse(
+        _ call: MCPApprovalServer.PreToolUseCall
+    ) async -> MCPApprovalServer.PreToolUseDecision {
+        let normalized = Self.normalizedTool(call.toolName, input: call.input)
+        let toolName = normalized.name
+        let input = normalized.input
+
+        if toolName == "Bash", let command = input["command"]?.stringValue {
+            let clearance: ShellWriteClearance
+            if let conflictCoordinator {
+                clearance = await conflictCoordinator.arbitrateShellWrites(
+                    sessionID: sessionID ?? SessionID(rawValue: "unknown"), command: command,
+                    workdir: call.cwd ?? agentWorkdir, toolUseID: call.toolUseID)
+            } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
+                clearance = .deny(reason)
+            } else {
+                clearance = .clear
+            }
+            if case .deny(let reason) = clearance { return .deny(reason: reason) }
+        }
+
+        let paths = RiskClassifier.editedPaths(toolName: toolName, input: input)
+        if let conflictCoordinator, !paths.isEmpty {
+            let result = await conflictCoordinator.arbitrate(
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "",
+                files: paths, toolUseID: call.toolUseID)
+            switch result.resolution {
+            case .deferred:
+                return .deny(reason: "This edit conflicts with another active Nucleic agent.")
+            case .cancelled:
+                return .deny(reason: "The conflicting edit was cancelled by the user.")
+            case .proceed, .noConflict:
+                if let notice = result.refreshNotice { return .deny(reason: notice) }
+            }
+        }
+
+        if let cached = await approvals.cachedDecision(toolName: toolName, input: input) {
+            return Self.hookDecision(cached.decision)
+        }
+        let risk = RiskClassifier.classify(toolName: toolName, input: input)
+        if risk == .readOnly { return .allow }
+        if NucleicApprovalPolicy.shouldAutoApprove(autoApprove: autoApprove, risk: risk) {
+            return .allow
+        }
+
+        let request = ApprovalRequest(
+            id: .generate(), sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: call.toolUseID, toolName: toolName, input: input,
+            title: RiskClassifier.title(toolName: toolName, input: input), risk: risk,
+            createdAt: configuration.now())
+        emit(.approvalRequested(request), nativeType: "grok/pre_tool_use")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+        if case .cancelRun = resolved.decision {
+            interruptRequested = true
+            handle?.interruptThenKill()
+        }
+        return Self.hookDecision(resolved.decision)
+    }
+
+    private func teardownTurn() async {
+        if let token = serverToken {
+            await activeServer?.unregister(token: token)
+        }
+        serverToken = nil
+        activeServer = nil
+        hookConfig?.cleanup()
+        hookConfig = nil
+        if let handle { await handle.terminate() }
+        self.handle = nil
+        if let name = activeContainerName {
+            await containerManager?.finished(name: name)
+        }
+        activeContainerName = nil
+    }
+
+    private func finishRun(_ outcome: RunFinished.Outcome) {
+        guard !sawRunFinished else { return }
+        sawRunFinished = true
+        emit(.runFinished(RunFinished(outcome: outcome)), nativeType: nil)
+    }
+
+    private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
+        provisionalSeq += 1
+        continuation?.yield(AgentEvent(
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"), seq: provisionalSeq,
+            at: configuration.now(), backend: .grok, nativeType: nativeType, kind: kind))
+    }
+
+    static func reasoningEffort(_ effort: String?) -> String? {
+        guard let effort, !effort.isEmpty else { return nil }
+        if effort == "auto" { return "high" }
+        if OrchestrationMode.isOrchestra(effort) { return "high" }
+        return effort
+    }
+
+    static func commandArguments(
+        prompt: String, model: String?, effort: String?, permissionMode: String,
+        resumeSessionID: String?, fork: Bool, extraArgs: [String]
+    ) -> [String] {
+        var args = [
+            "-p", prompt,
+            "--output-format", "streaming-json",
+            "--permission-mode", permissionMode,
+        ]
+        if let model, !model.isEmpty { args += ["--model", model] }
+        if let effort = reasoningEffort(effort) {
+            args += ["--reasoning-effort", effort]
+        }
+        if let resumeSessionID, !resumeSessionID.isEmpty {
+            args += ["--resume", resumeSessionID]
+            if fork { args.append("--fork-session") }
+        }
+        args += extraArgs
+        return args
+    }
+
+    static func promptText(_ input: AgentInput, systemPrompt: String?) -> String {
+        var pieces: [String] = []
+        if let systemPrompt, !systemPrompt.isEmpty {
+            pieces.append("[Nucleic environment instructions]\n" + systemPrompt)
+        }
+        for part in input.parts {
+            switch part {
+            case .text(let text): pieces.append(text)
+            case .context(let label, let body): pieces.append("[\(label)]\n\(body)")
+            case .attachment(let attachment):
+                pieces.append("[Attached file: \(attachment.filename)]")
+            }
+        }
+        return pieces.joined(separator: "\n\n")
+    }
+
+    static func normalizedTool(_ rawName: String, input: JSONValue) -> (name: String, input: JSONValue) {
+        let name: String
+        switch rawName {
+        case "run_terminal_command", "run_terminal_cmd", "Bash": name = "Bash"
+        case "read_file", "Read": name = "Read"
+        case "search_replace", "edit_file", "Edit", "MultiEdit": name = "Edit"
+        case "write_file", "Write": name = "Write"
+        case "grep", "Grep": name = "Grep"
+        case "list_dir", "Glob", "LS": name = "LS"
+        case "web_fetch", "WebFetch": name = "WebFetch"
+        case "web_search", "WebSearch": name = "WebSearch"
+        case "spawn_subagent", "Agent", "Task": name = "Agent"
+        default: name = rawName
+        }
+        var fields = input.objectValue ?? [:]
+        if ["Edit", "Write", "Read"].contains(name), fields["file_path"] == nil,
+            let path = fields["path"]?.stringValue
+        {
+            fields["file_path"] = .string(path)
+        }
+        return (name, .object(fields))
+    }
+
+    static func hookDecision(_ decision: Decision) -> MCPApprovalServer.PreToolUseDecision {
+        switch decision {
+        case .allow, .allowAlways: return .allow
+        case .deny(let reason): return .deny(reason: reason ?? "Denied in Nucleic")
+        case .cancelRun: return .deny(reason: "Run cancelled in Nucleic")
+        }
+    }
+}
+
+private final class GrokStderrTail: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func append(_ line: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        lines.append(line)
+        if lines.count > 50 { lines.removeFirst(lines.count - 50) }
+    }
+
+    func joined() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines.suffix(10).joined(separator: "\n")
+    }
+}

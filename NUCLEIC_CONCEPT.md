@@ -136,8 +136,8 @@ Nucleic wraps three genuinely different CLI agents behind one normalized backend
   permission server.
 - **Codex** — two backends against the same contract: `codex app-server` (the default; interactive
   approvals over JSON-RPC) and `codex exec` (an unattended, fail-closed fallback).
-- **Grok** — xAI's agent over ACP (the Agent Client Protocol; standard JSON-RPC over
-  `grok agent stdio`), with native interactive approvals.
+- **Grok** — xAI's agent through its first-class headless CLI (`grok -p`), with streaming JSON,
+  `--reasoning-effort`, resumable sessions, and interactive approvals bridged through PreToolUse.
 
 They have genuinely different approval models, output formats, and session semantics — Nucleic
 normalizes all of it into a single event stream and a single approval flow. Pick the backend per
