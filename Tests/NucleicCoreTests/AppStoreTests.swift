@@ -209,6 +209,28 @@ struct AppStoreTests {
         #expect(scratch.ephemeral)
     }
 
+    @Test func remoteIntelligenceStartPreservesDisplayedConcretePair() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        try await store.startChat(StartChatRequest(
+            projectID: project.id,
+            message: "Review the authentication flow",
+            model: "gpt-5.6-terra",
+            effort: "high",
+            intelligence: IntelligenceLevel.deep.rawValue))
+
+        let summary = try #require(store.summaries.first { $0.projectID == project.id })
+        let snapshot = try #require(await store.liveSnapshot(summary.id))
+        #expect(snapshot.session.model == "gpt-5.6-terra")
+        #expect(snapshot.session.effort == "high")
+        #expect(snapshot.session.routedLevel == IntelligenceLevel.deep.rawValue)
+        #expect(snapshot.session.routedReason?.contains("Remote Intelligence preview") == true)
+    }
+
     /// Async analogue of `waitFor`, for conditions that must hop to an actor (e.g. the
     /// `lockQueueSnapshot()` accessor) and so can't run in `waitFor`'s synchronous closure.
     private func waitForAsync(_ condition: @escaping () async -> Bool, timeoutMs: Int = 3000) async {

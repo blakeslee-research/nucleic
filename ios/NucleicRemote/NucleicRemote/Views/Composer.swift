@@ -287,7 +287,7 @@ struct StartChatComposer: View {
                     orchestraAvailable: store.intelligenceCatalog.orchestraAvailable,
                     composerText: draft,
                     routeDescription: store.intelligenceRouteDescription(
-                        for: draft, level: previewLevel),
+                        for: routingPrompt, level: previewLevel),
                     unavailableReason: store.canControl ? nil : "This device is view-only.",
                     onPreviewChanged: { intelligencePreview = $0 })
                 IntelligenceRouteLine(
@@ -317,27 +317,47 @@ struct StartChatComposer: View {
     private var previewLevel: Int { intelligencePreview ?? intelligence }
 
     private var previewRoute: WireIntelligenceCatalog.Route? {
-        store.intelligenceRoute(for: draft, level: previewLevel)
+        store.intelligenceRoute(for: routingPrompt, level: previewLevel)
+    }
+
+    /// The route at the committed stop, distinct from the under-finger preview. This exact pair is
+    /// copied into the start request so the host cannot classify again and run something other
+    /// than the model and effort named by the route line.
+    private var committedRoute: WireIntelligenceCatalog.Route? {
+        store.intelligenceRoute(for: routingPrompt, level: intelligence)
+    }
+
+    /// Attachment-only starts still need a visible concrete route. The host ultimately adds file
+    /// references to the opening prompt; filenames give the shared classifier equivalent context
+    /// before launch and, critically, are used by both the route line and the committed request.
+    private var routingPrompt: String {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.isEmpty, !attachments.isEmpty else { return draft }
+        return "Work with the attached files: " + attachments.map(\.filename).joined(separator: ", ")
     }
 
     private var orchestraActive: Bool { orchestra || MobileEfforts.isOrchestra(effort) }
 
     private var canStart: Bool {
-        selected != nil && store.canControl
-            && !(draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty)
+        guard selected != nil, store.canControl,
+              !(draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty)
+        else { return false }
+        guard store.routesIntelligence, !orchestra else { return true }
+        return committedRoute?.isAvailable == true
     }
 
-    /// Start the chat. When the rail is driving, the request carries the **stop** and no model:
-    /// the host classifies the real prompt with its own stack and picks the pair, so the phone
-    /// never pins a worse model than the Mac would have (see `RemoteIntelligence`). A host that
-    /// doesn't route sends the concrete values from its manual menus instead.
+    /// Start the chat. When the rail is driving, the request carries both its stop and the exact
+    /// concrete pair shown on screen. The stop preserves the rail position; the pair is the launch
+    /// authority, preventing a second host-side classification from contradicting the route line.
     private func start() {
         guard let project = selected else { return }
         let routed = store.routesIntelligence && !orchestra
-        let sentModel = routed ? nil : model
+        let route = routed ? committedRoute : nil
+        guard !routed || route?.isAvailable == true else { return }
+        let sentModel = routed ? route?.model : model
         let sentEffort = orchestra
             ? store.modelCatalog.orchestraSentinelOrFallback
-            : (routed ? nil : effort)
+            : (routed ? route?.effort : effort)
         let sentLevel = store.routesIntelligence ? intelligence : nil
 
         if runOnMesh && meshAvailable {

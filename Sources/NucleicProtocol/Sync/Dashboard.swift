@@ -212,13 +212,12 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// unmanaged.
     public let covalenceOriginDeviceID: String?
     /// The Intelligence rail's stop (`IntelligenceLevel.rawValue`) the remote composer was set to.
-    /// Non-nil means "route this for me": the host classifies the opening message with its own
-    /// full classifier stack and picks the (model, effort) — so `model`/`effort` are left nil and
-    /// the phone never pins a concrete pair it lacks the matrix to choose well. A manual pick made
-    /// on the phone sends `model`/`effort` instead and leaves this nil; sending both is resolved in
-    /// the host's favor of the explicit pair. Orchestra rides the existing `effort` sentinel (with
-    /// `intelligence` at Max), so it needs no field of its own. Optional/additive: a host that
-    /// predates the field ignores it and starts the chat on its defaults.
+    /// Current clients also send the concrete `model`/`effort` from the host-projected route they
+    /// displayed: the explicit pair is launch authority, while this value preserves the rail's
+    /// position and routing provenance. Older clients may leave the pair nil and ask the host to
+    /// resolve the stop. Orchestra rides the existing `effort` sentinel (with `intelligence` at
+    /// Max), so it needs no field of its own. Optional/additive: a host that predates the field
+    /// ignores it and starts the chat on its defaults.
     public let intelligence: Int?
 
     public init(

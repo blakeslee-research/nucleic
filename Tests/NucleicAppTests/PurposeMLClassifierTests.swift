@@ -183,6 +183,28 @@ struct PurposeMLClassifierTests {
         #expect(service.previewState == .pending)
     }
 
+    @Test @MainActor func newChatLaunchUsesOnlyTheResolvedDisplayedPair() throws {
+        let verdict = PurposeVerdict(
+            purpose: .review, confidence: .high, source: .heuristic,
+            reason: "review request")
+        let displayed = IntelligenceRouter.Resolution(
+            model: "claude-opus-5", effort: "high", purpose: .review,
+            level: .deep, reason: "Review · Deep")
+
+        // A stale verdict may remain while a changed draft is being classified. The route line
+        // is a placeholder then, so there is no concrete selection Send is allowed to launch.
+        #expect(NewChatStartSelection.automatic(
+            previewState: .pending, verdict: verdict, resolution: displayed) == nil)
+
+        let captured = try #require(NewChatStartSelection.automatic(
+            previewState: .resolved, verdict: verdict, resolution: displayed))
+        #expect(captured.model == displayed.model)
+        #expect(captured.effort == displayed.effort)
+        #expect(captured.routing?.purpose == .review)
+        #expect(captured.routing?.level == .deep)
+        #expect(captured.routing?.reason.contains("review request") == true)
+    }
+
     @Test func bundledW8A8ModelLoadsAndPredicts() async {
         let defaults = UserDefaults.standard
         let oldEnabled = defaults.object(forKey: PurposeMLClassifier.enabledKey)
