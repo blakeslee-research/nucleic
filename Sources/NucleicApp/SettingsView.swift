@@ -2568,12 +2568,20 @@ private struct ChatSettingsTab: View {
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
+    @AppStorage(SessionDataRetentionPolicy.storageKey) private var dataRetentionRaw = SessionDataRetentionPolicy.fallback.rawValue
     @AppStorage(EphemeralChatPolicy.savedByDefaultKey) private var scratchSavedByDefault = true
+    @AppStorage(CarbonSettings.storageModeKey) private var carbonStorageModeRaw = CarbonStorageMode.optimize.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
     private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
     private var worktreeCleanupPolicy: ArchivedWorktreeCleanupPolicy {
         ArchivedWorktreeCleanupPolicy(rawValue: worktreeCleanupRaw) ?? .fallback
+    }
+    private var dataRetentionPolicy: SessionDataRetentionPolicy {
+        SessionDataRetentionPolicy(rawValue: dataRetentionRaw) ?? .fallback
+    }
+    private var carbonStorageMode: CarbonStorageMode {
+        CarbonStorageMode(rawValue: carbonStorageModeRaw) ?? .optimize
     }
 
     var body: some View {
@@ -2598,6 +2606,27 @@ private struct ChatSettingsTab: View {
                 Picker("Delete archived chat worktrees", selection: $worktreeCleanupRaw) {
                     ForEach(ArchivedWorktreeCleanupPolicy.allCases) { Text($0.label).tag($0.rawValue) }
                 }
+                if worktreeCleanupPolicy != .never {
+                    Text("Applies only to chats whose work is Done. A chat archived "
+                        + "mid-conversation keeps its worktree; either way the branch (with any "
+                        + "uncommitted work saved first) is kept, so unarchiving restores the "
+                        + "chat exactly.")
+                        .settingsCaption()
+                }
+
+                Picker("Reclaim archived chat data", selection: $dataRetentionRaw) {
+                    ForEach(SessionDataRetentionPolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                if dataRetentionPolicy != .never {
+                    Text(carbonStorageMode == .all
+                        ? "With Carbon keeping All Copies on this Mac, a chat archived this long "
+                            + "has its data compressed — never deleted — and unpacks instantly "
+                            + "the next time you open it."
+                        : "A chat archived this long is permanently deleted, along with its "
+                            + "branch and transcript. Set Carbon to \u{201C}All Copies\u{201D} in "
+                            + "Settings \u{2192} Carbon to compress instead of delete.")
+                        .settingsCaption()
+                }
             }
 
             Section("Scratch chats") {
@@ -2613,11 +2642,15 @@ private struct ChatSettingsTab: View {
         .onAppear { pushDefaults() }
         .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
         .onChange(of: worktreeCleanupRaw) { _, _ in pushDefaults() }
+        .onChange(of: dataRetentionRaw) { _, _ in pushDefaults() }
+        .onChange(of: carbonStorageModeRaw) { _, _ in pushDefaults() }
     }
 
     private func pushDefaults() {
         store.autoArchiveIdleInterval = autoArchivePolicy.interval
         store.archivedWorktreeCleanupInterval = worktreeCleanupPolicy.interval
+        store.sessionDataRetentionInterval = dataRetentionPolicy.interval
+        store.carbonFullStorageEnabled = carbonStorageMode == .all
     }
 }
 
@@ -3184,9 +3217,15 @@ private struct CarbonSettingsTab: View {
     @AppStorage(CarbonSettings.snapshotSecondsKey) private var snapshotSeconds = CarbonSettings.snapshotSecondsDefault
     @AppStorage(CarbonSettings.relayAllowedKey) private var relayAllowed = CarbonSettings.relayAllowedDefault
     @AppStorage(CarbonSettings.paranoidModeKey) private var paranoidMode = CarbonSettings.paranoidModeDefault
+    @AppStorage(SessionStorageCompressionPolicy.storageKey)
+    private var compressionRaw = SessionStorageCompressionPolicy.fallback.rawValue
 
     private var storageMode: CarbonStorageMode {
         CarbonStorageMode(rawValue: storageModeRaw) ?? .optimize
+    }
+
+    private var compressionPolicy: SessionStorageCompressionPolicy {
+        SessionStorageCompressionPolicy(rawValue: compressionRaw) ?? .fallback
     }
 
     var body: some View {
@@ -3227,6 +3266,23 @@ private struct CarbonSettingsTab: View {
                             + "stops taking on new Copies for the least-needed projects and marks "
                             + "them \u{201C}not protected\u{201D} rather than dropping data you might "
                             + "still roll back to.")
+                            .settingsCaption()
+                    }
+
+                    if storageMode == .all {
+                        Picker("Compress idle chat storage", selection: $compressionRaw) {
+                            ForEach(SessionStorageCompressionPolicy.allCases) {
+                                Text($0.label).tag($0.rawValue)
+                            }
+                        }
+                        Text(compressionPolicy == .never
+                            ? "Every chat keeps its full session data — transcript and agent "
+                                + "state — uncompressed on disk. With hundreds of chats that can "
+                                + "run to many gigabytes on an All-Copies Mac."
+                            : "A chat idle longer than \(compressionPolicy.durationPhrase) has "
+                                + "its session data — transcript and agent state — compressed on "
+                                + "disk (roughly a tenth the size). Opening the chat, or serving "
+                                + "it to your mesh, unpacks it seamlessly.")
                             .settingsCaption()
                     }
                 }
@@ -3277,6 +3333,20 @@ private struct CarbonSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { pushCompressionPolicy() }
+        .onChange(of: storageModeRaw) { _, _ in pushCompressionPolicy() }
+        .onChange(of: compressionRaw) { _, _ in pushCompressionPolicy() }
+    }
+
+    /// Resolve the storage role into the store's live knobs — the `pushDefaults()` pattern the
+    /// Chats tab uses, so flipping either the role or the age takes effect without a relaunch.
+    /// Unlike the other `nucleic.carbon.*` knobs (parked until the data layer lands), these are
+    /// live today: the role gates the idle-chat compression sweep and picks the retention
+    /// sweep's compress-vs-delete branch (`AppStore.sweepExpiredSessionData`).
+    private func pushCompressionPolicy() {
+        store.sessionStorageCompressionInterval =
+            SessionStorageCompressionPolicy.resolvedInterval(mode: storageMode)
+        store.carbonFullStorageEnabled = storageMode == .all
     }
 }
 

@@ -1196,6 +1196,9 @@ struct AppStoreTests {
 
         #expect(store.archivedWorktreeCleanupInterval
             == AppStore.defaultArchivedWorktreeCleanupInterval)
+        // The scripted turn emits no assistant prose, so classification leaves the disposition
+        // nil — hand-mark the chat Done first, since the sweep only reclaims Done chats.
+        await store.markSessionDone(sessionID)
         await store.setSessionArchived(sessionID, true)
 
         // Just archived (archivedAt == now): under the threshold, so the worktree stays.
@@ -1217,6 +1220,37 @@ struct AppStoreTests {
             atPath: (wtPath as NSString).appendingPathComponent("made.txt")))
     }
 
+    @Test func archivedWorktreeCleanupSparesChatsWhoseWorkIsNotDone() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "unfinished", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/unfinished")
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        // Archived while its work is NOT done (the scripted turn emits no prose, so the
+        // disposition never classified `.completed`): even far past the threshold, the sweep
+        // leaves the checkout alone — reclaim-and-WIP-commit is reserved for Done chats.
+        await store.setSessionArchived(sessionID, true)
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval * 3))
+        await store.sweepArchivedWorktrees()
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+
+        // Marking the chat Done makes it eligible — the next sweep reclaims it.
+        await store.markSessionDone(sessionID)
+        await store.sweepArchivedWorktrees()
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+    }
+
     @Test func archivedWorktreeCleanupDisabledByNeverSetting() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -1234,6 +1268,227 @@ struct AppStoreTests {
         await store.sweepArchivedWorktrees()
 
         #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
+    }
+
+    /// End-to-end idle-chat storage compression (the Carbon "All Copies" role): the sweep packs
+    /// a long-idle chat's `sessions/<id>/` into `sessions/<id>.tar.gz`, the sidebar row
+    /// survives, and opening the chat unpacks everything byte-identically. Both gates hold it
+    /// off: a live controller (however idle the chat), and the nil-interval default the
+    /// Optimized-storage role leaves in place.
+    @Test func sessionStorageCompressionPacksIdleChatsAndOpenRestores() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let worktrees = GitWorktreeManager(now: { clock.get() })
+        // Text-only turn: no file writes, so the chat carries no diff and stays out of the
+        // launch eager-recovery set — the lazy path a genuinely week-idle chat takes.
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: session.worktreePath ?? "",
+                    toolNames: [])))
+                e.emit(.assistantText(TextChunk(messageID: "a",
+                    text: "Fixed the bug and added a test. All tests pass.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let sessionID: SessionID
+        let db = try GRDBMetadataStore(path: dbPath)
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees,
+                transcriptsDir: transcriptsDir, now: { clock.get() }, backendFactory: makeBackend)
+            let project = await store.addProject(
+                name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            sessionID = try await store.createSession(in: project, title: "old-chat", prompt: "go")
+            await waitFor { store.summaries.first { $0.id == sessionID }?.status == .awaitingInput }
+            // Let the turn's async classification land before touching the clock — its
+            // `setDisposition` bumps `updatedAt`, and a bump stamped after the jump below
+            // would make the chat look freshly active to the idle cutoff.
+            await waitFor {
+                store.summaries.first { $0.id == sessionID }?.disposition == .completed
+            }
+
+            // A chat with a live controller is never compressed, however idle it looks.
+            store.sessionStorageCompressionInterval = 7 * 86_400
+            clock.set(t0.addingTimeInterval(8 * 86_400))
+            await store.sweepCompressibleSessionStorage()
+            try? await Task.sleep(for: .milliseconds(300))
+            #expect(FileManager.default.fileExists(
+                atPath: transcriptsDir.appendingPathComponent(sessionID.rawValue).path))
+        }
+
+        // Pin the idle stamp: whatever housekeeping the first store's teardown may still have
+        // written, the relaunch phase must see a chat that's been idle since t0.
+        var stored = try #require(await db.loadSession(id: sessionID))
+        stored.updatedAt = t0
+        try await db.saveSession(stored)
+
+        // Relaunch: the row loads lightweight (no controller), the idle chat now eligible.
+        let store2 = AppStore(
+            database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
+            transcriptsDir: transcriptsDir, now: { clock.get() }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+        #expect(!store2.hasControllerForTesting(sessionID))
+
+        let dir = transcriptsDir.appendingPathComponent(sessionID.rawValue, isDirectory: true)
+        let archive = URL(fileURLWithPath: dir.path + ".tar.gz")
+        let originalTranscript = try Data(
+            contentsOf: dir.appendingPathComponent("transcript.jsonl"))
+
+        // With no interval pushed (the Optimized-storage default), the sweep is a no-op.
+        await store2.sweepCompressibleSessionStorage()
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(FileManager.default.fileExists(atPath: dir.path))
+        #expect(!FileManager.default.fileExists(atPath: archive.path))
+
+        // The "All Copies" role pushes an interval → the idle chat packs away.
+        store2.sessionStorageCompressionInterval = 7 * 86_400
+        await store2.sweepCompressibleSessionStorage()
+        await waitFor({
+            FileManager.default.fileExists(atPath: archive.path)
+                && !FileManager.default.fileExists(atPath: dir.path)
+        }, timeoutMs: 8000)
+        #expect(FileManager.default.fileExists(atPath: archive.path))
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+        // Only the file storage moved — the sidebar row is untouched.
+        #expect(store2.summaries.contains { $0.id == sessionID })
+
+        // Opening the chat unpacks it transparently: the directory returns byte-identical,
+        // the archive is consumed, and the controller hydrates from the restored transcript.
+        store2.openSessionID = sessionID
+        await waitFor({ store2.openTranscriptReadySessionID == sessionID }, timeoutMs: 8000)
+        #expect(FileManager.default.fileExists(atPath: dir.path))
+        #expect(!FileManager.default.fileExists(atPath: archive.path))
+        #expect(try Data(contentsOf: dir.appendingPathComponent("transcript.jsonl"))
+            == originalTranscript)
+        #expect(store2.hasControllerForTesting(sessionID))
+    }
+
+    @Test func deleteSessionPurgesTranscriptStorage() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "gone", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == sessionID }?.status == .awaitingInput }
+
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let dir = transcriptsDir.appendingPathComponent(sessionID.rawValue, isDirectory: true)
+        #expect(FileManager.default.fileExists(atPath: dir.path))
+
+        // Delete is permanent: the DB row goes AND the transcript directory goes with it —
+        // the old behavior left `sessions/<id>/` orphaned on disk forever.
+        await store.deleteSession(sessionID)
+        #expect(!store.summaries.contains { $0.id == sessionID })
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    /// Retention (`sweepExpiredSessionData`) on an Optimized-storage Mac: an archived chat past
+    /// the window is deleted outright — while favorites, recently-archived chats, and the
+    /// "Never" default are all spared.
+    @Test func retentionDeletesExpiredArchivedChatsOnOptimizedStorage() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        let expired = try await store.createSession(in: project, title: "expired", prompt: "go")
+        let pinned = try await store.createSession(in: project, title: "pinned", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == expired }?.status == .awaitingInput
+                && store.summaries.first { $0.id == pinned }?.status == .awaitingInput
+        }
+        await store.setSessionFavorite(pinned, true)
+        await store.setSessionArchived(expired, true)
+        await store.setSessionArchived(pinned, true)
+
+        // Way past any window, but with the "Never" default the sweep is a no-op.
+        clock.set(t0.addingTimeInterval(90 * 86_400))
+        await store.sweepExpiredSessionData()
+        #expect(store.summaries.contains { $0.id == expired })
+
+        // Opted in at one month (Optimized storage — `carbonFullStorageEnabled` false default):
+        // the expired chat is deleted outright; the favorite is spared however old it gets.
+        store.sessionDataRetentionInterval = 30 * 86_400
+        await store.sweepExpiredSessionData()
+        #expect(!store.summaries.contains { $0.id == expired })
+        #expect(store.summaries.contains { $0.id == pinned })
+
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        #expect(!FileManager.default.fileExists(
+            atPath: transcriptsDir.appendingPathComponent(expired.rawValue).path))
+    }
+
+    /// Retention on a full-storage ("All Copies") Mac: the same expired archived chat is
+    /// compressed in place instead of deleted — the row survives, the data stays recoverable.
+    @Test func retentionCompressesInsteadOfDeletingOnFullStorage() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let worktrees = GitWorktreeManager(now: { clock.get() })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: session.worktreePath ?? "",
+                    toolNames: [])))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let sessionID: SessionID
+        do {
+            let store = AppStore(
+                database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
+                transcriptsDir: transcriptsDir, now: { clock.get() }, backendFactory: makeBackend)
+            let project = try #require(await store.addProject(
+                name: "demo", rootPath: repo.root, defaultBranch: "main"))
+            sessionID = try await store.createSession(in: project, title: "kept", prompt: "go")
+            await waitFor { store.summaries.first { $0.id == sessionID }?.status == .awaitingInput }
+            await store.setSessionArchived(sessionID, true)
+        }
+
+        // Relaunch far past the window: no controller, retention on, full storage on.
+        clock.set(t0.addingTimeInterval(45 * 86_400))
+        let store2 = AppStore(
+            database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
+            transcriptsDir: transcriptsDir, now: { clock.get() }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+        #expect(!store2.hasControllerForTesting(sessionID))
+
+        store2.sessionDataRetentionInterval = 30 * 86_400
+        store2.carbonFullStorageEnabled = true
+        await store2.sweepExpiredSessionData()
+
+        let dir = transcriptsDir.appendingPathComponent(sessionID.rawValue, isDirectory: true)
+        let archive = URL(fileURLWithPath: dir.path + ".tar.gz")
+        await waitFor({
+            FileManager.default.fileExists(atPath: archive.path)
+                && !FileManager.default.fileExists(atPath: dir.path)
+        }, timeoutMs: 8000)
+        #expect(FileManager.default.fileExists(atPath: archive.path))
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+        // Compressed, never deleted: the chat itself is still there to reopen.
+        #expect(store2.summaries.contains { $0.id == sessionID })
     }
 
     // MARK: - Orchestra worker lifecycle (cascade + orphan sweep)
