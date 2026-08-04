@@ -428,6 +428,20 @@ public enum IntelligenceRouter {
         Set(matrix.values.flatMap { $0.values }.flatMap { $0 }.map(\.sku))
     }
 
+    private static let routedBackendLanes = Set(routedModels.compactMap { sku -> BackendID? in
+        guard let backend = BackendID.forModel(sku) else { return nil }
+        return backend == .codexExec ? .codex : backend
+    })
+
+    /// Whether an open chat on `backend` can keep using the Intelligence rail. This is derived
+    /// from the routing matrix rather than the backend's general reasoning capability: Grok is
+    /// an auto-reasoning ACP backend for `grok-build`, but its `grok-4.5` lane is still present in
+    /// every matrix cell. `codexExec` shares Codex's model lane.
+    public static func supportsInSessionRouting(on backend: BackendID) -> Bool {
+        let normalized = backend == .codexExec ? BackendID.codex : backend
+        return routedBackendLanes.contains(normalized)
+    }
+
     /// The requested cell is the primary ranking. If quota removes all of its usable
     /// candidates, walk lower levels of the same purpose from nearest to cheapest before
     /// considering higher levels. This preserves the user budget whenever possible while

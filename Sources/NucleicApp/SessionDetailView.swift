@@ -813,11 +813,12 @@ struct SessionDetailView: View {
 
     // MARK: - Intelligence routing (in-session)
 
-    /// Whether this chat's backend can be routed at all: the matrix only covers the Claude
-    /// and Codex lanes — the ACP wrappers' "reasoning" is cosmetic, so they keep menus.
+    /// Whether this chat's backend has a lane in the routing matrix. Ask the router rather than
+    /// inferring from reasoning capability: Grok's backend also hosts the auto-only `grok-build`
+    /// wrapper, but Grok 4.5 is a full Intelligence lane and must retain the rail in-session.
     private var backendSupportsRouting: Bool {
         guard let backend = session?.backend else { return false }
-        return !ModelCatalog.autoReasoningBackends.contains(backend)
+        return IntelligenceRouter.supportsInSessionRouting(on: backend)
     }
 
     /// The Intelligence slider replaces the classic model/reasoning pair in every in-session

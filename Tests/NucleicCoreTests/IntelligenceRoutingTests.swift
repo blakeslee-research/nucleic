@@ -40,6 +40,26 @@ import Testing
         }
     }
 
+    /// In-session presentation follows matrix presence, not a backend-wide reasoning flag.
+    /// Grok is intentionally in `autoReasoningBackends` for the `grok-build` wrapper while
+    /// Grok 4.5 remains a routed lane, so treating those concepts as equivalent hides the rail
+    /// as soon as an Intelligence-routed Grok chat opens.
+    @Test func inSessionRoutingEligibilityMatchesMatrixLanes() {
+        #expect(EffortLadder.autoReasoningBackends.contains(.grok))
+        for backend in routedLanes + [.codexExec] {
+            #expect(
+                IntelligenceRouter.supportsInSessionRouting(on: backend),
+                "\(backend) should retain the Intelligence rail")
+        }
+        for backend in [
+            BackendID.opencode, .openclaw, .hermes, .cursorAgent, .acp,
+        ] {
+            #expect(
+                !IntelligenceRouter.supportsInSessionRouting(on: backend),
+                "\(backend) has no Intelligence routing lane")
+        }
+    }
+
     /// Every lane resolves inside its own cell, so no single-provider user is pushed into a
     /// neighbouring level to find a model they can run.
     @Test func everyCellResolvesOnEveryLaneAtItsOwnLevel() {
