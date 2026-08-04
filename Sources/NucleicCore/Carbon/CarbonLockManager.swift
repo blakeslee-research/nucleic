@@ -467,14 +467,22 @@ public actor CarbonLockManager {
     /// mutated mid-iteration.)
     private func grantReadyWaiters(in domain: LockDomain) -> [Waiter] {
         guard let q = queues[domain], !q.isEmpty else { return [] }
-        var reserved = Set<String>()
+        // Paths granted earlier in this pass, keyed by their new owner. Two concurrent edit gates
+        // from the same session may be queued for the same path; once the first is granted, the
+        // second is a re-entrant acquisition and must drain in this pass too. A flat path set made
+        // that second waiter conflict with itself, briefly leaving the session both holding and
+        // waiting for the exact same lock until the next backstop poll.
+        var reservedBySession: [SessionID: Set<String>] = [:]
         var granted: [Waiter] = []
         var remaining: [Waiter] = []
         for w in q {
-            if isFree(w.delta, in: domain, for: w.session, alsoBlockedBy: reserved) {
+            let reservedByOthers = reservedBySession.reduce(into: Set<String>()) { result, entry in
+                if entry.key != w.session { result.formUnion(entry.value) }
+            }
+            if isFree(w.delta, in: domain, for: w.session, alsoBlockedBy: reservedByOthers) {
                 grant(w.delta, to: w.session, in: domain)
                 appendLedger(.acquired, domain: domain, session: w.session, paths: w.delta.sorted())
-                reserved.formUnion(w.delta)
+                reservedBySession[w.session, default: []].formUnion(w.delta)
                 granted.append(w)
             } else {
                 remaining.append(w)

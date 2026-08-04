@@ -135,7 +135,7 @@ struct NewChatComposer: View {
             // 700 ms of quiet. The service filters punctuation/typo-sized edits after a
             // verdict, avoiding repeated AFM/escalation work on changes that cannot affect routing.
             .task(id: purposeClassificationTaskID) {
-                let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+                let prompt = routingPrompt
                 guard intelligenceRoutingActive, !orchestraSelected,
                       !hasRoutedManualSelection,
                       let purposeService,
@@ -763,7 +763,7 @@ struct NewChatComposer: View {
     /// Include mode in the debounce identity so returning from a manual override or Orchestra
     /// classifies an already-typed draft without requiring one more keystroke.
     private var purposeClassificationTaskID: String {
-        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        let prompt = routingPrompt
         let overrideID = composerModelOverride.map {
             "\($0.selection.model):\($0.selection.effort)"
         } ?? "automatic"
@@ -829,8 +829,18 @@ struct NewChatComposer: View {
     /// space doesn't count as a prompt — it matches `PromptPurposeService`, which normalizes the
     /// same draft to empty and leaves its preview state idle.
     private var draftIsBlank: Bool {
-        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
-        return prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        routingPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Text used to classify the opening turn. An attachment-only start still needs a concrete,
+    /// visible route before Send becomes available, so its filenames stand in for the references
+    /// Core will add to the materialized prompt. Both preview and launch use this exact string.
+    private var routingPrompt: String {
+        let text = composerModelOverride?.promptText(in: draft) ?? draft
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !attachments.isEmpty
+        else { return text }
+        return "Work with the attached files: " + attachments.map(\.filename).joined(separator: ", ")
     }
 
     private var routedPreviewPending: Bool {
@@ -1058,39 +1068,34 @@ struct NewChatComposer: View {
         }
     }
 
-    /// The concrete (model, effort) the chat starts with, plus the routing note when the
-    /// Intelligence router made the pick. Routed sends resolve against the *final* draft —
-    /// a cached verdict answers instantly; an in-flight classification gets a short grace
-    /// wait; otherwise the deterministic heuristic answers (never a visible stall).
-    private func resolveStartSelection(
-        for text: String,
+    /// The concrete selection currently committed on screen. This is the launch source of truth:
+    /// automatic routing is startable only after the route line has resolved, and Send captures
+    /// this value before clearing/dismissing the composer. It must never classify or route again
+    /// after the user has seen the pair.
+    private func displayedStartSelection(
         composerOverride: ComposerModelOverride.Selection? = nil
-    ) async -> (model: String, effort: String, routing: RoutingNote?) {
+    ) -> NewChatStartSelection? {
+        // A provisional drag can display a different stop from the committed binding. It is not a
+        // launchable state (normally the pointer is still down anyway), which also keeps keyboard
+        // submission from racing the gesture's final commit.
+        guard intelligenceLevelPreview == nil, orchestraPreviewActive == nil else { return nil }
         if let composerOverride {
-            return (composerOverride.model, composerOverride.effort, nil)
+            return NewChatStartSelection(
+                model: composerOverride.model, effort: composerOverride.effort, routing: nil)
         }
         if !orchestraSelected, let routedManualModel, let routedManualEffort {
-            return (routedManualModel, routedManualEffort, nil)
+            return NewChatStartSelection(
+                model: routedManualModel, effort: routedManualEffort, routing: nil)
         }
-        guard intelligenceRoutingActive, !orchestraSelected, let service = purposeService else {
-            return (effectiveModel, effectiveEffort, nil)
+        guard intelligenceRoutingActive, !orchestraSelected else {
+            return NewChatStartSelection(
+                model: effectiveModel, effort: effectiveEffort, routing: nil)
         }
-        let verdict = await service.resolveForSend(text)
-        let resolution = IntelligenceRouter.route(
-            purpose: verdict.purpose,
-            level: intelligenceLevel,
-            connected: store.connectedProviders,
-            pinned: pinnedProvider,
-            degraded: degradedProviders,
-            limits: store.intelligenceRoutingLimits,
-            codexPro: store.isCodexPro,
-            fallback: (defaultModel, defaultEffort))
-        let classification = verdict.routingClassificationDescription
-        let routing = RoutingNote(
-            purpose: resolution.purpose,
-            level: resolution.level,
-            reason: "\(resolution.reason). \(classification)")
-        return (resolution.model, resolution.effort, routing)
+        guard let service = purposeService else { return nil }
+        return NewChatStartSelection.automatic(
+            previewState: service.previewState,
+            verdict: service.verdict,
+            resolution: routedResolution)
     }
 
     /// Auto-approve mode for the chat about to be started; defaults to the app-wide setting
@@ -1220,6 +1225,8 @@ struct NewChatComposer: View {
     /// the thing that lights the send button.
     private var canStart: Bool {
         guard routedRouteAvailable else { return false }
+        guard displayedStartSelection(composerOverride: composerModelOverride?.selection) != nil
+        else { return false }
         let prompt = composerModelOverride?.promptText(in: draft) ?? draft
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // An ephemeral chat has no project and no attachments — text is the only requirement.
@@ -1355,6 +1362,8 @@ struct NewChatComposer: View {
             return
         }
         let typedOverride = composerModelOverride
+        guard let picked = displayedStartSelection(composerOverride: typedOverride?.selection)
+        else { return }
         let trimmed = (typedOverride?.promptText(in: draft) ?? draft)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // Ephemeral, out-of-project (Scratch) chat: no project/branch/worktree/ship — it runs the
@@ -1367,8 +1376,6 @@ struct NewChatComposer: View {
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
-                let picked = await resolveStartSelection(
-                    for: trimmed, composerOverride: typedOverride?.selection)
                 if let id = await store.startEphemeralChat(
                     message: text, model: picked.model, effort: picked.effort,
                     routing: picked.routing, auto: auto) {
@@ -1397,8 +1404,6 @@ struct NewChatComposer: View {
             Task {
                 // The wire start carries only the concrete strings; the routing note stays
                 // local (the owner records its own if it routes).
-                let picked = await resolveStartSelection(
-                    for: trimmed, composerOverride: typedOverride?.selection)
                 await store.startRemoteChat(
                     in: summary, message: text, model: picked.model, effort: picked.effort,
                     auto: auto)
@@ -1420,8 +1425,6 @@ struct NewChatComposer: View {
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
-                let picked = await resolveStartSelection(
-                    for: trimmed, composerOverride: typedOverride?.selection)
                 await store.dispatchChatToMesh(
                     project: project, message: text, model: picked.model,
                     effort: picked.effort, auto: auto)
@@ -1445,8 +1448,6 @@ struct NewChatComposer: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
-            let picked = await resolveStartSelection(
-                for: trimmed, composerOverride: typedOverride?.selection)
             await store.startChat(
                 in: project, message: text, model: picked.model, effort: picked.effort,
                 routing: picked.routing,
@@ -1463,6 +1464,30 @@ extension PurposeVerdict {
     var routingClassificationDescription: String {
         let source = self.source == .custom ? "" : " \(self.source.rawValue)"
         return "Classified by\(source): \(reason)"
+    }
+}
+
+/// Immutable handoff from the route line to session creation. Keeping this as a value makes it
+/// impossible for a later classifier completion, provider-status update, or composer dismissal to
+/// change the model after Send captured what the user saw.
+struct NewChatStartSelection: Sendable, Equatable {
+    var model: String
+    var effort: String
+    var routing: RoutingNote?
+
+    static func automatic(
+        previewState: PromptPurposeService.PreviewState,
+        verdict: PurposeVerdict?,
+        resolution: IntelligenceRouter.Resolution
+    ) -> Self? {
+        guard previewState == .resolved, let verdict else { return nil }
+        return Self(
+            model: resolution.model,
+            effort: resolution.effort,
+            routing: RoutingNote(
+                purpose: resolution.purpose,
+                level: resolution.level,
+                reason: "\(resolution.reason). \(verdict.routingClassificationDescription)"))
     }
 }
 

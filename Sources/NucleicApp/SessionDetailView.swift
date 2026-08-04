@@ -813,11 +813,12 @@ struct SessionDetailView: View {
 
     // MARK: - Intelligence routing (in-session)
 
-    /// Whether this chat's backend can be routed at all: the matrix only covers the Claude
-    /// and Codex lanes — the ACP wrappers' "reasoning" is cosmetic, so they keep menus.
+    /// Whether this chat's backend has a lane in the routing matrix. Ask the router rather than
+    /// inferring from reasoning capability: Grok's backend also hosts the auto-only `grok-build`
+    /// wrapper, but Grok 4.5 is a full Intelligence lane and must retain the rail in-session.
     private var backendSupportsRouting: Bool {
         guard let backend = session?.backend else { return false }
-        return !ModelCatalog.autoReasoningBackends.contains(backend)
+        return IntelligenceRouter.supportsInSessionRouting(on: backend)
     }
 
     /// The Intelligence slider replaces the classic model/reasoning pair in every in-session
@@ -1256,12 +1257,14 @@ struct SessionDetailView: View {
     }
 
     /// Optical trim on the Intelligence stack. The rail's 28pt frame carries dead space above the
-    /// track as well as below it, so a small negative top inset closes the gap to the text field —
-    /// small, because taking all of that space made the rail crowd the field — while the caption
-    /// is handed a little room beneath, where it would otherwise sit nearly on the card's bottom
-    /// edge. Two values because the ends want different amounts; both are applied to the reserved
-    /// footprint as well, so its invariant height stays exact.
-    private static let intelligenceStackLift: CGFloat = 1
+    /// track as well as below it; a negative top inset pulls the rail *and* its route caption up as
+    /// one aggregate so the pair sits vertically centered under the text field (the eye reads the
+    /// track top and caption bottom as the bounds — not the empty frame chrome). Taking the full
+    /// ~10pt of upper dead space crowds the field, so this only closes enough of it to equalize
+    /// the air above the track with the caption's room beneath. The caption still gets a little
+    /// dedicated inset under it, where it would otherwise sit nearly on the card's bottom edge.
+    /// Both values are applied to the reserved footprint as well, so its invariant height stays exact.
+    private static let intelligenceStackLift: CGFloat = 5
     private static let intelligenceCaptionBottomInset: CGFloat = 3
 
     /// Gap between the Intelligence rail and the model·effort caption it resolves to. Negative on
@@ -3933,7 +3936,7 @@ actor TranscriptProjectionWorker {
         }
         var result = projector.update(events: projectionEvents, worktreeRoot: worktreeRoot)
         guard !Task.isCancelled else { return nil }
-        if !showDebug { result.items = result.items.filter { !$0.isDebug } }
+        if !showDebug { result.items = TranscriptProjection.hidingAdvancedDetail(in: result.items) }
         if !showLock { result.items = result.items.filter { !$0.isLockEvent } }
         result.items = TranscriptRow.hidingResolvedAuthArtifacts(result.items)
         guard !Task.isCancelled else { return nil }

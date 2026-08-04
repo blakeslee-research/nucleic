@@ -506,7 +506,7 @@ fixtures/codex-exec/<version>/        01-turn.jsonl    02-file-change.jsonl   # 
 
 ## 5. Generic ACP agents
 
-The Grok transport is shared by `ACPBackend`: any command that implements Agent Client Protocol over newline-delimited JSON-RPC stdio can use the same session, streaming, cancellation, resume, and permission bridge. Built-in profiles cover Grok, OpenCode, OpenClaw, Hermes, and Cursor Agent. Settings → Agents → Custom ACP agent adds a catch-all profile with an executable and shell-style argument field; arguments are split by Nucleic and passed directly, never evaluated by a shell.
+`ACPBackend` drives commands that implement Agent Client Protocol over newline-delimited JSON-RPC stdio. Built-in profiles cover OpenCode, OpenClaw, Hermes, and Cursor Agent. Grok is deliberately separate: its first-class `GrokBuildBackend` uses `grok -p` and streaming JSON so Nucleic can pass `--reasoning-effort` directly. Settings → Agents → Custom ACP agent adds a catch-all profile with an executable and shell-style argument field; arguments are split by Nucleic and passed directly, never evaluated by a shell.
 
 OpenClaw is the one built-in profile that is not a self-contained harness. `openclaw acp` is a *bridge*: it speaks ACP over stdio but forwards each prompt over WebSocket to a running OpenClaw Gateway, which owns the model and the tools. Two consequences. First, a reachable Gateway is a prerequisite, and the Settings connection dot cannot see it — the probe only checks that `openclaw` is on `PATH` and that a Gateway token is present, so a green dot with a down Gateway still fails on the first turn. Second, the bridge never calls the client-side `fs/read_text_file`, `fs/write_text_file`, or `terminal/*` methods, so OpenClaw touches the working tree through its own tools rather than through Nucleic.
 
@@ -518,20 +518,17 @@ Headless runners configure the same profile with `NUCLEIC_ACP_EXECUTABLE` and `N
 
 Despite wildly different wire formats, everything converges by design:
 
-| Concern | Claude | Codex app-server | Grok (ACP) | Above the adapter |
+| Concern | Claude | Codex app-server | Grok (`-p`) | Above the adapter |
 | --- | --- | --- | --- | --- |
-| Transport | NDJSON stdout + HTTP-MCP callback | JSON-RPC stdio (duplex) | JSON-RPC stdio (duplex) | — |
-| Approval trigger | MCP `tools/call(approve)` | `…/requestApproval` request | `session/request_permission` request | `ApprovalCoordinator.await` |
-| Edit gate (lock acquire) | `canUseTool` on every `Edit`/`Write`/`Bash` | `PreToolUse` hook on every `apply_patch`/`Bash` (§2.7) | `session/request_permission` on edit-class calls | `ConflictCoordinator.arbitrate` |
-| Approval reply | `{behavior,…}` text | `{decision}` result | `{outcome:{selected,optionId}}` result | one `Decision` |
-| Events | message/stream_event | thread/turn/item | `session/update` notifications | one `AgentEvent` stream |
-| Interrupt | SIGINT | `turn/interrupt {threadId,turnId}` | `session/cancel {sessionId}` | `interrupt()` |
-| Resume | `--resume <id>` | `thread/resume {threadId}` | `session/load {sessionId}` | `ResumeSpec` |
+| Transport | NDJSON stdout + HTTP-MCP callback | JSON-RPC stdio (duplex) | streaming-json stdout + HTTP hook | — |
+| Approval trigger | MCP `tools/call(approve)` | `…/requestApproval` request | `PreToolUse` hook | `ApprovalCoordinator.await` |
+| Edit gate (lock acquire) | `canUseTool` on every `Edit`/`Write`/`Bash` | `PreToolUse` hook on every `apply_patch`/`Bash` (§2.7) | `PreToolUse` on edit-class calls | `ConflictCoordinator.arbitrate` |
+| Approval reply | `{behavior,…}` text | `{decision}` result | `{decision: allow\|deny}` hook output | one `Decision` |
+| Events | message/stream_event | thread/turn/item | thought/text/tool/usage/end | one `AgentEvent` stream |
+| Interrupt | SIGINT | `turn/interrupt {threadId,turnId}` | SIGINT | `interrupt()` |
+| Resume | `--resume <id>` | `thread/resume {threadId}` | `--resume <id>` | `ResumeSpec` |
 
-All cells above are now source-confirmed (Claude via SDK docs/`.d.ts`; Codex via repo source at
-`7a19b14`; Grok via the published Agent Client Protocol schema + xAI's `grok agent stdio` docs).
+All cells above are source-confirmed (Claude via SDK docs/`.d.ts`; Codex via repo source at
+`7a19b14`; Grok via the installed CLI's headless and hook documentation).
 The `ApprovalCoordinator.await(...) -> Decision` suspension point is the single seam that makes
-these completely different approval mechanisms look identical to the rest of the app — and Grok,
-like Codex, is a JSON-RPC backend whose approvals arrive as server→client *requests*, so both
-share the [`JSONRPCConnection`](../Sources/NucleicCore/JSONRPCConnection.swift) transport (Codex
-omits the `"jsonrpc"` header per its confirmed dialect; ACP includes it).
+these completely different approval mechanisms look identical to the rest of the app.

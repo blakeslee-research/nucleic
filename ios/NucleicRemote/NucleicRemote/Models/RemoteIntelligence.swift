@@ -6,18 +6,16 @@ import NucleicProtocol
 /// The division of labor with the Mac is deliberate and worth stating once here, because it's
 /// what makes a rail on a thin remote client honest:
 ///
-/// - **The host routes.** The matrix, the connected providers, the Settings pin, live quota and
-///   provider incidents live on the Mac. A send carries the rail's *stop*, never a concrete pair
-///   (`StartChatRequest.intelligence`, `ClientMsg.setSessionIntelligence`), and the host resolves
-///   it with its own classifier. So the phone can never pin a worse model than the Mac would.
+/// - **The host publishes the routes.** The matrix, connected providers, Settings pin, live quota,
+///   and provider incidents live on the Mac. The phone only chooses among the concrete routes in
+///   that projection; it does not recreate the matrix.
 /// - **The phone previews.** It runs the shared `HeuristicPurposeClassifier` — the same code the
 ///   host runs, moved into NucleicProtocol precisely so both sides classify identically — over
 ///   the draft, and looks the answer up in the host's projected route table. Sub-millisecond, no
 ///   round trip, so the route line can follow every keystroke on a cellular link.
-/// - **The preview can be wrong, and says so by being a preview.** The host's send-time
-///   classification runs a fuller stack; when the two disagree, the transcript's routing note
-///   records what actually ran. That's the same relationship the Mac's own pre-send preview has
-///   with its send-time resolve.
+/// - **The displayed pair is the launch authority.** A new-chat send carries the stop *and* the
+///   projected model/effort pair. The host preserves that explicit pair rather than classifying a
+///   second time, so the session cannot start on a model the route line never showed.
 extension RemoteStore {
 
     /// Whether the context host offers the rail at all. False keeps the composers on their manual

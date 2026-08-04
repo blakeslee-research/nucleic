@@ -49,9 +49,8 @@ public enum BackendID: String, Sendable, Codable {
     case claudeCode
     case codex
     case codexExec
-    /// xAI's Grok coding agent over **ACP** (`grok agent stdio`) — standards JSON-RPC 2.0 over
-    /// stdio, baked into the binary. A sibling of `codex`: interactive approvals arrive as native
-    /// `session/request_permission` requests (GROK_ADAPTER §3–4). Host-only in v1.
+    /// xAI's Grok coding agent through the first-class headless CLI (`grok -p`), with native
+    /// streaming JSON, resumable sessions, and explicit reasoning effort.
     case grok
     /// SST's **OpenCode** over ACP (`opencode acp`). A model-agnostic coding agent that speaks
     /// standards JSON-RPC 2.0 over stdio — a sibling of `grok`, driven by the same generic

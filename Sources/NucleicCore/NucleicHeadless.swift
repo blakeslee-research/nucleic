@@ -119,8 +119,13 @@ public enum NucleicHeadless {
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry,
                     oauthTokenProvider: claudeOAuthTokenProvider)
-            case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-                let agent = ACPAgent.forBackend(session.backend) ?? .grok
+            case .grok:
+                return GrokBuildBackend(
+                    conflictCoordinator: conflictCoordinator,
+                    containerManager: containerManager,
+                    approvalServerRegistry: approvalServerRegistry)
+            case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
+                let agent = ACPAgent.forBackend(session.backend) ?? .opencode
                 return ACPBackend(
                     configuration: .init(agent: agent),
                     conflictCoordinator: conflictCoordinator,

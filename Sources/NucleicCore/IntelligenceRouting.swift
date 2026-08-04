@@ -23,20 +23,12 @@ public enum EffortLadder {
     /// agents, which don't take a `reasoning_effort`-style flag. Individual SKUs on those
     /// backends can still opt into a graded ladder (see `gradedReasoningModels`).
     public static let autoReasoningBackends: Set<BackendID> = [
-        .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp,
+        .opencode, .openclaw, .hermes, .cursorAgent, .acp,
     ]
 
-    /// SKUs that expose a graded reasoning ladder even though their backend is otherwise an
-    /// auto-reasoning ACP wrapper. Grok 4.5 is the routed xAI SKU — the Intelligence matrix
-    /// ranks it per effort level, so it needs real levels rather than the wrapper's single
-    /// "Auto". The wrapper SKU (`grok-build`) is deliberately *not* listed: it stays on
-    /// "Auto", so sessions started before this SKU existed keep the effort they stored.
-    ///
-    /// - Note: `GrokACPBackend` sends neither model nor reasoning level on `session/new`
-    ///   (ACP has no standard field for either), so the selected level is currently stored,
-    ///   routed on, and displayed — but not yet transmitted to the agent. Wiring it through
-    ///   needs an xAI-side ACP extension; see docs/GROK_ADAPTER.md.
-    public static let gradedReasoningModels: Set<String> = ["grok-4.5"]
+    /// SKUs that expose a graded reasoning ladder. Both Grok entries use the first-class
+    /// headless backend, which passes the selected level through `--reasoning-effort`.
+    public static let gradedReasoningModels: Set<String> = ["grok-4.5", "grok-build"]
 
     /// The effort levels `sku` actually supports for this account. ACP wrappers expose only
     /// "Auto" (except `gradedReasoningModels`); GPT-5.6 models support "max"; a ChatGPT Pro
@@ -62,7 +54,7 @@ public enum EffortLadder {
         if sku.hasPrefix("gpt-5.6-") { return "max" }
         // Grok 4.5's ladder stops at "high" — the ceiling the routing matrix uses for the
         // lane, and past which xAI exposes no deeper reasoning mode.
-        if gradedReasoningModels.contains(sku) { return "high" }
+        if BackendID.forModel(sku) == .grok { return "high" }
         return BackendID.forModel(sku) == .codex ? "xhigh" : nil
     }
 
@@ -426,6 +418,20 @@ public enum IntelligenceRouter {
     /// exclusions automatically cover new cells without a second catalog to maintain.
     static var routedModels: Set<String> {
         Set(matrix.values.flatMap { $0.values }.flatMap { $0 }.map(\.sku))
+    }
+
+    private static let routedBackendLanes = Set(routedModels.compactMap { sku -> BackendID? in
+        guard let backend = BackendID.forModel(sku) else { return nil }
+        return backend == .codexExec ? .codex : backend
+    })
+
+    /// Whether an open chat on `backend` can keep using the Intelligence rail. This is derived
+    /// from the routing matrix rather than the backend's general reasoning capability: Grok is
+    /// an auto-reasoning ACP backend for `grok-build`, but its `grok-4.5` lane is still present in
+    /// every matrix cell. `codexExec` shares Codex's model lane.
+    public static func supportsInSessionRouting(on backend: BackendID) -> Bool {
+        let normalized = backend == .codexExec ? BackendID.codex : backend
+        return routedBackendLanes.contains(normalized)
     }
 
     /// The requested cell is the primary ranking. If quota removes all of its usable

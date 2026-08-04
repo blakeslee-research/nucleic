@@ -155,7 +155,7 @@ and binds are `#if !os(Windows)`; `start(unixSocketPath:)` throws on Windows;
 `bringUp(spec:manager:server:)` encodes the per-platform ORDER (macOS: `ensureRunning` →
 `start(unixSocketPath:)` → listening guard; Windows: `sessionHostGateway()` →
 `start(host: gateway)` → `spec.withEnvironment(merging:)` the endpoint → `ensureRunning`),
-and all four backends (Claude, Codex app-server, Codex exec, Grok ACP) are rewired onto it.
+and all four backends (Claude, Codex app-server, Codex exec, Grok headless) are rewired onto it.
 Supporting seams: `ContainerSpec.withEnvironment(merging:)`; `SandboxEngine.sessionHostGateway()`
 (wslc engine ensures the session and returns the gateway; nil on macOS). Accepted gap: the
 `linux_container` scratch-container auxiliary listener (ClaudeCodeBackend, `try? start(unixSocketPath:)`)
@@ -766,7 +766,7 @@ Steps (this lands **Darwin-first** and is verified by the existing macOS test su
 any Windows code exists):
 1. Add the protocol; conform the Apple `ContainerEngine` (mechanical).
 2. Retype `ContainerManager`'s engine reference (and the few direct engine references in
-   `ClaudeCodeBackend` / `CodexAppServerBackend` / `CodexExecBackend` / `GrokACPBackend`)
+   `ClaudeCodeBackend` / `CodexAppServerBackend` / `CodexExecBackend` / `GrokBuildBackend`)
    to `any SandboxEngine`.
 3. Keep `LinuxSupport.swift` stubs compiling (Linux/nucleicd behavior unchanged — the
    stub `ContainerManager` remains the Linux story).

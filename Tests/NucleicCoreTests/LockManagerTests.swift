@@ -52,6 +52,29 @@ struct LockManagerTests {
         #expect(await lm.heldPaths(sid("b")) == ["x"])
     }
 
+    /// Two concurrent edit gates from one chat can park on the same held path. When it frees,
+    /// both requests are re-entrant acquisitions by the same eventual owner and must drain in the
+    /// same scheduling pass. Leaving the second queued produces the contradictory UI state where
+    /// one session is shown as both holding and waiting for the exact same lock.
+    @Test func duplicateSameSessionWaitersDrainTogether() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["x"]) == .granted)
+        let first = Task { await lm.acquire(sid("worker"), domain: dev, files: ["x"]) }
+        let second = Task { await lm.acquire(sid("worker"), domain: dev, files: ["x"]) }
+        await waitUntil { await lm.state(in: dev).waiters.count == 2 }
+
+        await lm.release(sid("holder"), paths: ["x"])
+        let afterRelease = await lm.state(in: dev)
+        #expect(afterRelease.holders == [.init(session: sid("worker"), paths: ["x"])])
+        #expect(afterRelease.waiters.isEmpty)
+
+        // Keep a regression bounded and clean up the second continuation if it was incorrectly
+        // stranded for a later backstop poll.
+        if !afterRelease.waiters.isEmpty { await lm.poll(dev) }
+        #expect(await first.value == .granted)
+        #expect(await second.value == .granted)
+    }
+
     /// A fresh session needing {a, b} where b is held holds **neither** while queued — so it
     /// never blocks another session from the free file `a`.
     @Test func freshAcquisitionIsAllOrNothing() async {

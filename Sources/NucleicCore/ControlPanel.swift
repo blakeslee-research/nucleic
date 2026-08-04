@@ -139,7 +139,7 @@ public struct AutoshipEntry: Identifiable, Sendable, Equatable {
 /// the header rollup. Resources come from settings; `running`/`exists` are a best-effort probe of
 /// the `container` runtime; the session/project counts come from `AppStore`'s own state.
 /// One shared control container as shown in the Control panel: its friendly **type** (the heading —
-/// "Shared" / "Claude" / "Codex" / "xAI") and its **actual** container name (opaque, randomized per
+/// "Shared" / "Claude" / "Codex" / "Grok") and its **actual** container name (opaque, randomized per
 /// creation so an agent can't recognize or target a sibling sandbox), shown as subtext.
 public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
     public let typeLabel: String

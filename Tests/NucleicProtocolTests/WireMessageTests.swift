@@ -625,7 +625,8 @@ import Testing
                 efforts: ["low", "medium", "high", "xhigh", "max"], effortNoun: "Effort")],
             [WireModelCatalog.Model(
                 sku: "grok-build", displayName: "Grok Build", backend: .grok,
-                contextBadge: nil, contextWindow: 256_000, efforts: ["auto"], effortNoun: "Reasoning")],
+                contextBadge: nil, contextWindow: 256_000,
+                efforts: ["low", "medium", "high"], effortNoun: "Reasoning")],
         ],
         effortDisplayNames: ["auto": "Auto", "orchestra": "Orchestra"],
         orchestraSentinel: "orchestra", orchestraRequiresControlNote: "Requires Nucleic Control",
@@ -635,7 +636,7 @@ import Testing
         #expect(try roundTrip(catalog) == catalog)
         // The phone reads everything it needs straight off the projection — no backend logic.
         #expect(catalog.models(for: .grok).map(\.sku) == ["grok-build"])
-        #expect(catalog.efforts(forModel: "grok-build") == ["auto"])
+        #expect(catalog.efforts(forModel: "grok-build") == ["low", "medium", "high"])
         #expect(catalog.efforts(forModel: "claude-opus-4-8").last == "max")
         #expect(catalog.contextWindow("claude-opus-4-8") == 256_000)
         #expect(catalog.effortNoun(forModel: "grok-build") == "Reasoning")

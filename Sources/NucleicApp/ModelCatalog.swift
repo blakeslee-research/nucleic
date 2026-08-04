@@ -7,7 +7,7 @@ import NucleicCore
 enum ModelCatalog {
     /// Full model SKUs the picker offers (not friendly aliases). The chosen SKU also selects
     /// the backend (`BackendID.forModel`): the Claude SKUs run on Claude Code, the `gpt-*` SKUs
-    /// on Codex (`codex app-server`), and the `grok-*` SKUs on Grok over ACP (`grok agent stdio`).
+    /// on Codex (`codex app-server`), and the `grok-*` SKUs on the first-class `grok -p` backend.
     static let models: [String] = [
         "claude-opus-5",
         "claude-fable-5",
@@ -39,7 +39,7 @@ enum ModelCatalog {
     /// reasoning level “Pro”; Codex names the underlying supported effort `ultra`.
     static let proEffort = EffortLadder.proEffort
 
-    /// The single **"Auto"** reasoning mode used by the ACP wrapper agents (Grok/OpenCode/OpenClaw/
+    /// The single **"Auto"** reasoning mode used by the ACP wrapper agents (OpenCode/OpenClaw/
     /// Hermes/Cursor): the agent picks the thinking depth itself, so the only API-level choice is `auto` —
     /// presented under the "Reasoning" noun (see `effortNoun`) and rendered "Auto"
     /// (`effortDisplayName`). The backend never passes a reasoning flag; the selection is cosmetic.
@@ -53,12 +53,12 @@ enum ModelCatalog {
 
     /// The effort levels `sku` actually supports for this account (see `EffortLadder`).
     static func efforts(for sku: String, codexPro: Bool = false) -> [String] {
-        EffortLadder.efforts(for: sku, codexPro: codexPro)
+        return EffortLadder.efforts(for: sku, codexPro: codexPro)
     }
 
     /// Clamp `effort` to what `sku` supports (see `EffortLadder.clampedEffort`).
     static func clampedEffort(_ effort: String, for sku: String, codexPro: Bool = false) -> String {
-        EffortLadder.clampedEffort(effort, for: sku, codexPro: codexPro)
+        return EffortLadder.clampedEffort(effort, for: sku, codexPro: codexPro)
     }
 
     /// The reasoning control's noun in the composer: Codex and Grok call it "Reasoning" (both
@@ -279,7 +279,7 @@ enum ModelCatalog {
     static let providerDefaults: [(backend: BackendID, model: String, effort: String)] = [
         (.claudeCode, "claude-opus-5", "high"),
         (.codex, "gpt-5.5", "medium"),
-        (.grok, "grok-build", "auto"),
+        (.grok, "grok-build", "high"),
         (.opencode, "opencode", "auto"),
         (.openclaw, "openclaw", "auto"),
         (.hermes, "hermes", "auto"),

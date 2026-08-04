@@ -1,9 +1,7 @@
-# Nucleic — Grok Build Adapter (Implementation Plan, v0)
+# Nucleic — Grok Build Adapter
 
-Plan for adding **Grok Build** (xAI's terminal coding agent) as a third `AgentBackend`
-alongside Claude Code and the (stubbed) Codex adapters. This is a planning doc, not a shipped
-adapter; it follows the same structure and rigor as [ADAPTERS](ADAPTERS.md) and is meant to be
-the spec the implementation works against.
+Implementation notes for **Grok Build** (xAI's terminal coding agent) as a first-class
+`AgentBackend` alongside Claude Code and Codex.
 
 **Confidence key:** ✅ documented/stable · 🟡 observed/SDK-derived, pin before shipping ·
 🔴 inferred, **a live-capture spike must record a real sample** (the M0 methodology —
@@ -11,27 +9,19 @@ see [M0_RESULTS](M0_RESULTS.md)). Treat 🔴/🟡 as the validation backlog, not
 
 ---
 
-> ## ⚑ Update (2026-06-21): shipped on ACP, not streaming-json + hooks
+> ## ⚑ Update (2026-08-04): first-class headless backend
 >
-> This doc was written for `grok -p --output-format streaming-json` with a generated **PreToolUse
-> hook** bridging approvals over HTTP (Tier A, below). **That design has been replaced.** Grok now
-> ships [`agent` mode — `grok agent stdio` — which is **ACP** (the Agent Client Protocol): standards
-> JSON-RPC 2.0 over stdio, baked into the binary]. So the Grok backend is now a near-twin of the
-> **Codex app-server** adapter, not of Claude:
+> Grok now uses its dedicated headless interface:
 >
-> - Transport: the shared [`JSONRPCConnection`](../Sources/NucleicCore/JSONRPCConnection.swift)
->   (the same one Codex uses; ACP sets `includeVersionHeader: true`). No more streaming-json decoder.
-> - Approvals: native `session/request_permission` server→client *requests* — **the entire
->   `/grok-hook` HTTP bridge, the generated `.grok/` PreToolUse script, and the inferred
->   streaming-json event vocab are gone.** No more 🔴-inferred wire format here; ACP is a published
->   schema.
-> - Implemented in [`Sources/NucleicCore/Grok/`](../Sources/NucleicCore/Grok): `GrokACPBackend`,
->   `GrokACPDecoder` (`session/update` → `AgentEvent`), `GrokACPDecisionMapping` (`Decision` → ACP
->   permission outcome). Tests: `GrokACPDecoderTests`, `FakeGrokContractTests` (a full ACP
->   round-trip against the `fake-grok` stub); fixtures under `fixtures/grok/acp/`.
+> - Invocation: `grok -p <prompt> --output-format streaming-json`.
+> - Reasoning: the selected level is sent as `--reasoning-effort <level>`.
+> - Resume: later turns use `--resume <session-id>` (and `--fork-session` when requested).
+> - Approvals: a generated, per-turn `PreToolUse` hook blocks on Nucleic's ordinary approval
+>   coordinator, preserving the same policy, conflict-locking, and UI flow as other backends.
+> - Routing: `BackendID.grok` is constructed directly as `GrokBuildBackend`; Grok is no longer an
+>   `ACPAgent` profile or routed through the generic `ACPBackend`.
 >
-> The §3 mapping table, §4 approval tier, and §6.1 status below are updated to ACP; the rest of the
-> doc is retained as historical context for the original streaming-json plan.
+> Older ACP notes below are retained as historical context; this update is authoritative.
 
 ---
 
@@ -117,25 +107,18 @@ a §6 addendum here that retags each item ✅ with verbatim samples, plus the Ti
 ## 3. Architecture mapping
 
 Everything converges on the same `AgentBackend` → `AgentEvent` stream →
-`ApprovalCoordinator.await` seam. **As shipped (ACP), the Grok adapter is a sibling of
-`CodexAppServerBackend`** (both are JSON-RPC stdio backends whose approvals arrive as
-server→client requests):
+`ApprovalCoordinator.await` seam. Grok has its own `GrokBuildBackend`:
 
-| Concern | Codex app-server (today) | Grok ACP (shipped) |
+| Concern | Codex app-server | Grok Build |
 | --- | --- | --- |
-| Invocation | `codex app-server` | `grok agent stdio` |
-| Transport | `JSONRPCConnection` (header omitted) | `JSONRPCConnection` (`includeVersionHeader: true`) |
-| Stream decode | `CodexAppServerDecoder` (thread/turn/item) | **new** `GrokACPDecoder` (`session/update` variants) → same `AgentEvent` kinds |
-| Approval bridge | `…/requestApproval` request → `ApprovalCoordinator` | `session/request_permission` request → same `ApprovalCoordinator` |
-| Approval reply | `{decision}` | `{outcome:{selected,optionId}}` (`GrokACPDecisionMapping`) |
-| Resume | `thread/resume {threadId}` | `session/load {sessionId}` (iff `agentCapabilities.loadSession`) |
-| Interrupt | `turn/interrupt {threadId,turnId}` | `session/cancel {sessionId}` |
-| Auth | inherited | `authenticate {methodId}` if `authMethods` non-empty; else `grok` login (`~/.grok`) / `XAI_API_KEY` |
-
-> _Historical (original plan): Grok was to be a sibling of `ClaudeCodeBackend` —
-> `grok -p --output-format streaming-json --permission-mode default` decoded by a
-> `GrokStreamDecoder`, with a generated PreToolUse hook POSTing to the in-process MCP server.
-> ACP superseded this; see the update note at the top._
+| Invocation | `codex app-server` | `grok -p <prompt> --output-format streaming-json` |
+| Transport | `JSONRPCConnection` | NDJSON stdout + local HTTP hook |
+| Stream decode | `CodexAppServerDecoder` | `GrokStreamDecoder` → the same `AgentEvent` kinds |
+| Approval bridge | `…/requestApproval` request | `PreToolUse` → `ApprovalCoordinator` |
+| Approval reply | `{decision}` | `{decision:"allow"}` / `{decision:"deny",reason}` |
+| Resume | `thread/resume {threadId}` | `--resume <session-id>` |
+| Interrupt | `turn/interrupt {threadId,turnId}` | SIGINT, then kill if needed |
+| Auth | inherited | `~/.grok` login or `XAI_API_KEY` / `GROK_CODE_XAI_API_KEY` |
 
 **Reused unchanged:** [`ProcessHost`](../Sources/NucleicCore/ProcessHost.swift),
 [`ApprovalCoordinator`](../Sources/NucleicCore/ApprovalCoordinator.swift), the HTTP host inside
@@ -149,12 +132,10 @@ approval-callback endpoint, and the catalog/UI/factory glue.
 
 ## 4. The pivotal decision — approval tier
 
-> **Shipped resolution (ACP): neither tier — native permission requests.** The hook-vs-fixed-policy
-> tradeoff below was moot once Grok shipped ACP: approvals arrive as native
-> `session/request_permission` server→client *requests*, answered with a `{outcome:{selected,
-> optionId}}` result (`GrokACPDecisionMapping`) — full interactive approvals
-> (`interactiveApprovals: true`) with no hook and no HTTP bridge. `canModifyToolInput` is `false`
-> (ACP's permission outcome can't rewrite tool input). The tier analysis below is historical.
+> **Shipped resolution: Tier A.** A generated, per-turn PreToolUse hook sends each tool decision
+> to Nucleic's bearer-token-protected local endpoint and blocks until the ordinary approval
+> coordinator resolves it. `bypassPermissions` avoids a second CLI prompt, while Grok continues
+> to enforce deny rules and hooks.
 
 This determines scope. **Target the interactive hook bridge (Tier A), with a non-interactive
 fallback (Tier B) for v1 if the spike forces it.**
@@ -213,9 +194,8 @@ samples. **Settle Tier A vs B here.**
     `sandboxModes` likely `[]` initially).
   - `Configuration` with `executable: "grok"`, read-only tool pre-allow, single-shot-per-turn
     stdin handling (the model Claude already uses).
-  - Build args: `-p --output-format streaming-json --permission-mode default` (no `--model` or
-    `--reasoning-effort` — Grok Build is one model with Auto reasoning), generated hook/MCP config
-    path, resume via `--resume <id>`. Reuse the same `ProcessHost`,
+  - Build args: `-p <prompt> --output-format streaming-json --permission-mode bypassPermissions`,
+    plus `--model`, `--reasoning-effort`, and `--resume <id>` when selected. Reuse the same `ProcessHost`,
     stderr-tail, optional raw capture, and exit-synthesis logic.
   - **Approval endpoint (Tier A):** add a hook handler to `MCPApprovalServer` that accepts Grok's
     hook POST and returns its allow/deny JSON, suspending on `ApprovalCoordinator` exactly like
@@ -276,49 +256,34 @@ samples. **Settle Tier A vs B here.**
 
 ---
 
-## 6. Spike findings (to be filled in by Phase 0)
+## 6. Validated implementation
 
-_Placeholder. After the live capture, retag each §2 item ✅ here with verbatim native samples and
-record the Tier A/B decision, exactly as [M0_RESULTS](M0_RESULTS.md) did for Claude._
+### 6.1 Implementation status
 
-### 6.1 Implementation status — adapter landed ahead of the spike (🟡/🔴 pending validation)
-
-> **Superseded by the ACP migration (2026-06-21).** Everything in this subsection describes the
-> original streaming-json + PreToolUse-hook adapter, which has been **replaced** by the ACP backend
-> (`GrokACPBackend`/`GrokACPDecoder`/`GrokACPDecisionMapping`; see the update note at the top of
-> this doc and §3/§4). The 🔴-inferred streaming-json/hook unknowns below no longer apply — ACP is a
-> published schema and the wire shapes are pinned to it. Retained as historical context.
-
-The Tier-A adapter is implemented against the inferred schemas so the wiring, decoder, approval
-bridge, and tests exist and pass hermetically; the §2 unknowns remain the validation backlog and
-are **centralized so a real capture is a local re-pin**, not a rewrite:
+The Tier-A adapter is implemented against Grok 0.2.117's documented headless and hook surfaces;
+the wiring, decoder, approval bridge, and tests are hermetic:
 
 - **Phase 1 — identifiers.** `BackendID.grok` added (`forModel("grok-*") → .grok`); persistence,
   sync wire, and `StatusFeed`/`xAI` failover route it automatically.
 - **Phase 2 — decoder.** [`GrokStreamDecoder`](../Sources/NucleicCore/Grok/GrokStreamDecoder.swift)
-  maps the inferred `session.*`/`model.*`/`tool.*` vocab → `AgentEvent`s, lenient (`.raw` on
-  drift). Golden fixtures under `fixtures/grok/0.1.0/`; unit tests in
-  `Tests/NucleicCoreTests/GrokStreamDecoderTests.swift`. **🔴 the per-event field names are
-  inferred** — re-record from a live capture and re-assert.
+  maps native `thought`/`text`/`tool_call`/`tool_call_update`/`usage`/`end` records to
+  `AgentEvent`s and preserves unknown records as `.raw`. Tests live in
+  `Tests/NucleicCoreTests/GrokStreamDecoderTests.swift`.
 - **Phase 3 — backend.** [`GrokBuildBackend`](../Sources/NucleicCore/Grok/GrokBuildBackend.swift),
   an actor mirroring `ClaudeCodeBackend`. **Tier A** approvals: a generated PreToolUse hook
   ([`GrokHookConfig`](../Sources/NucleicCore/Grok/GrokHookConfig.swift)) POSTs to the new
-  `MCPApprovalServer` `/grok-hook` route, which suspends on the same `ApprovalCoordinator`. Joins
+  `MCPApprovalServer` `/pre-tool-use` route, which suspends on the same `ApprovalCoordinator`. Joins
   the conflict-lock system like Claude. **Discovery is project-local `.grok/`** (✅ §1) — written
   into the worktree, git-excluded, restored/removed at teardown — NOT a CLI flag (an earlier
   `--hooks-config` guess made `grok` exit 2) and NOT a config-dir env (would relocate `~/.grok`
-  and break auth). **🔴 the hook stdin/stdout contract remains inferred** (Claude-Code-compatible);
-  re-pin after the spike.
+  and break auth).
 - **Phase 4 — auth.** Blank-`XAI_API_KEY` purge added to `NucleicApp` init (host-only v1).
-- **Phase 5 — catalog & effort.** A single `grok-build` SKU ("Grok Build") is offered; the picker
-  doubles as the backend selector. **Grok Build is one model with a single "Auto" reasoning mode**,
-  so the "Reasoning" menu offers only **Auto** (plus Orchestra below the divider, an orchestration
-  mode rather than a Grok level). The backend passes neither `--model` nor `--reasoning-effort` —
-  the SKU/effort the UI carries are cosmetic for Grok. *(Superseded the earlier plan to drive
-  `--reasoning-effort none|low|medium|high`, which xAI has since collapsed to Auto.)*
+- **Phase 5 — catalog & effort.** `grok-4.5` and `grok-build` expose low/medium/high reasoning.
+  The selected value is passed directly as `--reasoning-effort`; legacy Auto and Orchestra values
+  resolve to high for CLI compatibility.
 - **Phase 6 — wiring.** Factory dispatches `.grok → GrokBuildBackend`; Settings names Grok Build.
 - **Phase 7 — tests.** `fake-grok` stub replays a streaming-json fixture and performs the real
-  `/grok-hook` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
+  `/pre-tool-use` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
 
 **Resolved against the real CLI (`grok --help`, captured 2026-06-21):**
 - **Invocation** — headless is `grok -p/--single "<prompt>"` (prints to stdout and exits);
@@ -326,20 +291,14 @@ are **centralized so a real capture is a local re-pin**, not a rewrite:
 - **Resume** — `-r/--resume [<id>]` ✅ (the `--session` guess was wrong and would have been
   rejected; fixed).
 - **Permission mode** — `--permission-mode` accepts `default|acceptEdits|auto|dontAsk|
-  bypassPermissions|plan` ✅; v1 uses `dontAsk` (headless auto-approve; the PreToolUse hook,
-  which runs first in the gating order, stays the human gate).
-- **Effort** — Grok Build is a single model with one **"Auto"** reasoning mode (xAI picks the
-  depth itself), so the adapter passes no reasoning flag at all (and no `--model`). The "Reasoning"
-  menu offers only Auto; Orchestra is still offered as an orchestration mode. *(Earlier captures
-  showed `--effort`/`--reasoning-effort` flags; xAI has since collapsed Grok Build to Auto.)*
+  bypassPermissions|plan` ✅; Nucleic uses `bypassPermissions`, with PreToolUse remaining the
+  human gate.
+- **Effort** — `--reasoning-effort <effort>` is the canonical flag (with `--effort` retained by
+  Grok as an alias). Nucleic always uses the canonical spelling.
 - **Hook discovery** — project-local `.grok/` (no flag); verify with `grok inspect`.
 
-**Still open (a streaming-json capture settles these):** the exact `session.*`/`model.*`/`tool.*`
-field names and the PreToolUse hook stdin/stdout contract (both decoded/emitted speculatively);
-whether `dontAsk` actually lets the hook gate (the Tier-A assumption); the headless background
-wait (`--background-wait-timeout` defaults to 600s — a turn that leaves a persistent monitor can
-appear to hang; `--no-wait-for-background` is the escape hatch); real model IDs (`grok models`);
-and sandbox auth seeding (deferred — host-only).
+**Upgrade discipline:** record the installed CLI version with fixtures and re-run decoder plus
+fake-process contracts when Grok changes its native stream or hook schema.
 
 ---
 

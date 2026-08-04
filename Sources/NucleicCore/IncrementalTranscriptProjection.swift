@@ -29,8 +29,8 @@ import Foundation
 ///    only falls where the last folded *top-level* item is a hard separator — a visible non-tool
 ///    row that a future tool call can't merge across. Subagent-owned events create nothing at the
 ///    top level, so they neither open nor close a run there (partitioning routes them into their
-///    Task card's `children`); debug rows and empty redacted-thinking rows are transparent to runs
-///    and therefore to this rule too. A *foldable lock note* is treated as run-continuing rather
+///    Task card's `children`); thought traces and other advanced-detail rows are transparent to
+///    runs and therefore to this rule too. A *foldable lock note* is treated as run-continuing rather
 ///    than transparent: it can fold onto a card that comes after it (rule 5), so it must not be
 ///    sealed away from one — and forbidding a seam only ever removes candidates, never adds one.
 /// 4. **No thinking-tokens meter is split.** `flatItems` coalesces a run of
@@ -410,14 +410,10 @@ public final class IncrementalTranscriptProjection {
         case separator
         /// A `.tool` row a future adjacent call could merge with.
         case tool
-        /// A thinking row: a separator iff its final text is non-empty (an empty redacted block
-        /// is dropped by `flatItems`, transparent to run coalescing, so it must be transparent
-        /// to the seam rule too).
-        case thinking(String)
-        /// A row that draws nothing (debug rows: usage, rate limit, turn marker, raw, the
-        /// thinking-tokens meter) or that may fold away (a lock note with paths). Dropping or
-        /// holding it aside can fuse the runs around it, so it counts as nothing — the seam just
-        /// waits for the next hard separator.
+        /// A row held aside from the conversation (thought traces and other advanced-detail
+        /// rows) or one that may fold away (a lock note with paths). Dropping or holding it
+        /// aside can fuse the runs around it, so it counts as nothing — the seam just waits for
+        /// the next hard separator.
         case transparent
     }
 
@@ -554,9 +550,7 @@ public final class IncrementalTranscriptProjection {
 
         var spans: [String: IDSpan] = [:]
         var creations: [Creation?] = Array(repeating: nil, count: n)
-        var thinkingText: [String: String] = [:]
         var seenMessageItem = Set<String>()   // top-level assistant messageIDs with a row
-        var seenThinkingItem = Set<String>()  // top-level thinking messageIDs with a row
         var seenToolItem = Set<String>()      // top-level toolCallIDs with a card
         var lastChunkInScope: [String: String] = [:]
         var lastBoundary = -1  // region index of the latest turnCompleted/runFinished
@@ -623,13 +617,7 @@ public final class IncrementalTranscriptProjection {
                 }
             case .thinking(let c):
                 trackChunk(c, in: &spans, lastChunkInScope: &lastChunkInScope)
-                if owner == nil {
-                    let existing = thinkingText[c.messageID] ?? ""
-                    thinkingText[c.messageID] = c.isPartial ? existing + c.text : c.text
-                    if seenThinkingItem.insert(c.messageID).inserted {
-                        creations[r] = .thinking(c.messageID)
-                    }
-                }
+                if owner == nil { creations[r] = .transparent }
             case .toolCallStarted(let c), .toolCallCompleted(let c):
                 if owner == nil, seenToolItem.insert(c.toolCallID).inserted { creations[r] = .tool }
             case .toolResult(let result):
@@ -698,20 +686,13 @@ public final class IncrementalTranscriptProjection {
         }
 
         // Run-split rule (3): replay top-level creations in item order; a seam is placeable after
-        // event r only while the last solid (visible, surviving) item is a hard separator. The
-        // replay resolves each thinking row against its *final* region text, which is exactly
-        // what the sealed fold will contain (open ids were already excluded by `cap`).
+        // event r only while the last solid (visible, surviving) item is a hard separator.
         var separatorOK = [Bool](repeating: false, count: n)
         var lastSolidIsSeparator = true  // sealed prefix is empty or ends with a separator (invariant)
         for r in 0..<n {
             switch creations[r] {
             case .separator: lastSolidIsSeparator = true
             case .tool: lastSolidIsSeparator = false
-            case .thinking(let id):
-                let text = thinkingText[id] ?? ""
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    lastSolidIsSeparator = true
-                }
             case .transparent, nil: break
             }
             separatorOK[r] = lastSolidIsSeparator
@@ -1073,7 +1054,6 @@ final class ScopeChildProjection {
     private enum Creation {
         case separator
         case tool
-        case thinking(String)
         case transparent
     }
 
@@ -1100,9 +1080,7 @@ final class ScopeChildProjection {
 
         var spans: [String: IDSpan] = [:]
         var creations: [Creation?] = Array(repeating: nil, count: n)
-        var thinkingText: [String: String] = [:]
         var seenMessageItem = Set<String>()
-        var seenThinkingItem = Set<String>()
         var seenToolItem = Set<String>()
         var lastChunkID: String?
 
@@ -1124,11 +1102,7 @@ final class ScopeChildProjection {
                 if seenMessageItem.insert(c.messageID).inserted { creations[r] = .separator }
             case .thinking(let c):
                 trackChunk(c.messageID, spans: &spans, lastChunkID: &lastChunkID)
-                let existing = thinkingText[c.messageID] ?? ""
-                thinkingText[c.messageID] = c.isPartial ? existing + c.text : c.text
-                if seenThinkingItem.insert(c.messageID).inserted {
-                    creations[r] = .thinking(c.messageID)
-                }
+                creations[r] = .transparent
             case .toolCallStarted(let c), .toolCallCompleted(let c):
                 if seenToolItem.insert(c.toolCallID).inserted { creations[r] = .tool }
             case .toolResult(let result):
@@ -1164,11 +1138,6 @@ final class ScopeChildProjection {
             switch creations[r] {
             case .separator: lastSolidIsSeparator = true
             case .tool: lastSolidIsSeparator = false
-            case .thinking(let id):
-                let text = thinkingText[id] ?? ""
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    lastSolidIsSeparator = true
-                }
             case .transparent, nil: break
             }
             separatorOK[r] = lastSolidIsSeparator

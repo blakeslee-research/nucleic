@@ -174,12 +174,12 @@ The container infra is backend-agnostic (registry keyed by name, the `nucleic-co
 `controlSocketHostPath`), so the per-family control containers were a backend-side gap, not an infra
 gap. Done this pass:
 
-- **`GrokACPBackend` / `CodexAppServerBackend`** gained a container-exec path: when a run carries a
+- **`GrokBuildBackend` / `CodexAppServerBackend`** have a container-exec path: when a run carries a
   vsock control socket (now: every containerized run) and a `ContainerManager` is present,
   the agent execs **inside the shared control container** (stdio over vsock) instead of on the host —
   i.e. each agent family runs isolated in its own box ("agenticide" separation). Gated on that one
-  signal, so default behavior is unchanged. Both backends' approvals are native over their own stdio
-  (already vsock when containerized), so they need **no host control server**.
+  signal, so default behavior is unchanged. Codex approvals use its stdio protocol; Grok's generated
+  PreToolUse hook reaches the shared control server through the guest bridge.
 - **`CommandInterceptor.hookEnv(...)`** centralizes the interceptor endpoint env so every
   containerized backend wires it identically; `ClaudeCodeBackend` now uses it.
 - Wired through `NucleicApp` (the shared `ContainerManager` is handed to the Grok + Codex backends).
@@ -198,11 +198,9 @@ gap. Done this pass:
   writable home — and since the container's `$HOME` is that dir, the agents find `$HOME/.codex` /
   `$HOME/.grok` automatically (no config-dir env needed). API-key users are covered by forwarding
   `OPENAI_API_KEY` / `XAI_API_KEY` / `GROK_CODE_XAI_API_KEY` (non-blank) into the exec env.
-- **Grok interceptor observation:** `GrokACPBackend` now resolves the shared per-container server,
-  starts it on the relayed socket, registers the git/gh/command report handlers (→ its
-  `conflictCoordinator`), and injects `CommandInterceptor.hookEnv` — so a Grok control session gets the
-  same git/gh/command observation (locks + autoship) as Claude. Its approvals stay native ACP (no MCP),
-  so only the report routes are registered.
+- **Grok approval gate:** `GrokBuildBackend` resolves the shared per-container server and injects
+  the control endpoint into its generated PreToolUse hook, so edits and shell writes join the same
+  approval and conflict-arbitration flow as host runs.
 - **Codex conflict/lock integration:** `CodexAppServerBackend` now joins the lock/arbitration system.
   *Acquire:* a `item/fileChange/requestApproval` arbitrates on the edited paths before the patch
   applies (deny on deferred/cancelled/re-ground, ahead of the always-rule cache) — the approval carries

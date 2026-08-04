@@ -80,7 +80,7 @@ import Testing
         ])
         #expect(overridden.executable == "env-agent")
         #expect(overridden.launchArgs == ["acp", "--profile", "work profile"])
-        #expect(ACPAgent.grok.supportsContainerizedRuns)
+        #expect(ACPAgent.forBackend(.grok) == nil)
     }
 
     @Test func unknownModelIsUnclassified() {

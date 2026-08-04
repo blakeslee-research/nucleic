@@ -144,9 +144,9 @@ struct SettingsView: View {
                 } header: {
                     Text("Transcript")
                 } footer: {
-                    Text("Advanced detail surfaces per-turn token counts, rate-limit notices, turn "
-                         + "markers, and raw events. Hidden by default so consecutive tool calls "
-                         + "read as one group.")
+                    Text("Advanced detail surfaces model thought traces, per-turn token counts, "
+                         + "rate-limit notices, turn markers, and raw events. Hidden by default "
+                         + "so conversations stay focused and consecutive tool calls read as one group.")
                 }
 
                 Section {

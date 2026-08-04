@@ -2741,10 +2741,10 @@ final class RemoteStore: ObservableObject {
 
     // MARK: - Control intents (control scope; the same actions the Mac can take)
 
-    /// Start a chat on the owning Mac. `intelligence` is the rail's stop: pass it and leave
-    /// `model` nil to have the host classify the opening message and route it (the composer's
-    /// normal path); pass a concrete `model`/`effort` instead when the user pinned one. Sending
-    /// both leaves the explicit pair in charge — see `AppStore.remoteStartSelection`.
+    /// Start a chat on the owning Mac. The routed composer passes `intelligence` together with
+    /// the concrete model/effort displayed from the host's projected route table: the stop keeps
+    /// the rail positioned, while the explicit pair guarantees the session runs what was shown.
+    /// Older clients may still pass only the stop and let the host resolve it.
     func startChat(in projectID: ProjectID, message: String, model: String? = nil,
                    effort: String? = nil, baseBranch: String? = nil,
                    useWorktree: Bool = true, auto: Bool? = nil,

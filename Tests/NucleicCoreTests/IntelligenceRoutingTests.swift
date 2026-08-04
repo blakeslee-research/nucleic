@@ -40,6 +40,24 @@ import Testing
         }
     }
 
+    /// In-session presentation follows matrix presence. Grok is a graded, first-class backend;
+    /// only generic ACP wrappers remain auto-only.
+    @Test func inSessionRoutingEligibilityMatchesMatrixLanes() {
+        #expect(!EffortLadder.autoReasoningBackends.contains(.grok))
+        for backend in routedLanes + [.codexExec] {
+            #expect(
+                IntelligenceRouter.supportsInSessionRouting(on: backend),
+                "\(backend) should retain the Intelligence rail")
+        }
+        for backend in [
+            BackendID.opencode, .openclaw, .hermes, .cursorAgent, .acp,
+        ] {
+            #expect(
+                !IntelligenceRouter.supportsInSessionRouting(on: backend),
+                "\(backend) has no Intelligence routing lane")
+        }
+    }
+
     /// Every lane resolves inside its own cell, so no single-provider user is pushed into a
     /// neighbouring level to find a model they can run.
     @Test func everyCellResolvesOnEveryLaneAtItsOwnLevel() {
@@ -278,13 +296,12 @@ import Testing
         }
     }
 
-    /// Grok 4.5 is the one ACP-backed SKU with a graded reasoning ladder; the wrapper SKUs
-    /// (including `grok-build`) keep the single "Auto" mode, so sessions started on them
-    /// aren't rewritten to an effort they never chose.
-    @Test func grokFourFiveExposesAGradedLadderAndTheWrappersDoNot() {
-        #expect(EffortLadder.efforts(for: "grok-4.5") == ["low", "medium", "high"])
-        #expect(EffortLadder.clampedEffort("xhigh", for: "grok-4.5") == "high")
-        for wrapper in ["grok-build", "opencode", "openclaw", "hermes", "cursor-agent", "acp-agent"] {
+    @Test func grokModelsExposeAGradedLadderAndACPWrappersDoNot() {
+        for grok in ["grok-4.5", "grok-build"] {
+            #expect(EffortLadder.efforts(for: grok) == ["low", "medium", "high"])
+            #expect(EffortLadder.clampedEffort("xhigh", for: grok) == "high")
+        }
+        for wrapper in ["opencode", "openclaw", "hermes", "cursor-agent", "acp-agent"] {
             #expect(
                 EffortLadder.efforts(for: wrapper) == ["auto"],
                 "\(wrapper) should still expose only Auto")

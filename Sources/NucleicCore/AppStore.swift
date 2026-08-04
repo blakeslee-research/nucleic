@@ -14074,16 +14074,35 @@ extension AppStore: SyncHostBridge {
         await pushDashboard()
     }
 
-    /// Resolve what a remote-originated `startChat` actually runs. A request whose composer had
-    /// the Intelligence rail on names a **stop** and leaves `model` nil; this host then classifies
-    /// the opening message and routes it (`routedRemoteSelection`), so the phone never pins a pair
-    /// it lacks the matrix to choose well. An explicit `model` — a manual pick, or a request from
-    /// a peer Mac that already routed — always wins: it's a deliberate choice, and re-routing over
-    /// it would silently discard it. Orchestra rides the effort sentinel, which routing must not
-    /// overwrite either.
+    /// Resolve what a remote-originated `startChat` actually runs. Current remotes send both the
+    /// Intelligence stop and the concrete pair displayed from this host's projected route table;
+    /// that pair always wins, so a second classification cannot make the launched model contradict
+    /// the UI. The stop is retained as routing provenance for the new session's rail. Older remotes
+    /// leave `model` nil and still use the host-resolution fallback below. Orchestra rides the
+    /// effort sentinel, which routing must not overwrite either.
     private func remoteStartSelection(
         _ request: StartChatRequest
     ) async -> (model: String?, effort: String?, routing: RoutingNote?) {
+        if let model = request.model,
+           let effort = request.effort,
+           let rawLevel = request.intelligence,
+           let level = IntelligenceLevel(rawValue: rawLevel),
+           intelligenceRoutingEnabled,
+           !OrchestrationMode.isOrchestra(effort)
+        {
+            let text = request.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Work with the attached files: "
+                    + request.attachments.map(\.filename).joined(separator: ", ")
+                : request.message
+            let verdict = HeuristicPurposeClassifier.classify(text)
+            return (
+                model, effort,
+                RoutingNote(
+                    purpose: verdict.purpose,
+                    level: level,
+                    reason: "Remote Intelligence preview selected \(model) · \(effort). "
+                        + "Classified by \(verdict.source.rawValue): \(verdict.reason)"))
+        }
         guard request.model == nil,
               !OrchestrationMode.isOrchestra(request.effort),
               let level = request.intelligence,
@@ -14113,9 +14132,9 @@ extension AppStore: SyncHostBridge {
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
-        // Mesh dispatch routes on the host that ACCEPTS the work, not the one that sent it: the
-        // rail's stop travels with the request and the accepting host resolves it against its own
-        // providers and quota, which are the ones the chat will actually run on.
+        // A current remote sends the concrete route it displayed, so the accepting host preserves
+        // that pair. Legacy stop-only requests are still resolved here against the accepting host's
+        // own providers and quota.
         let selection = await remoteStartSelection(request)
         guard let sessionID = await startChat(
             in: project, message: request.message,

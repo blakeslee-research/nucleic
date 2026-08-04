@@ -50,4 +50,7 @@ windows/**/bin/
 # agent sandbox has no root and the mount can't host GNU tar's delayed symlinks. Never tracked.
 .linux-verify/
 
+# Purpose-classifier training scratch: the local virtualenv and the corpora it trains on.
+# Neither is a deliverable — the model ships, the inputs and interpreter do not.
 ml/purpose-classifier/venv/
+ml/purpose-classifier/data/*

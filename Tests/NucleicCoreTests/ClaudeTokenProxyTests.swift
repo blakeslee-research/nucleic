@@ -152,7 +152,11 @@ struct ClaudeTokenProxyTests {
         let stub = UpstreamStub { _ in
             Self.response(
                 status: 200,
-                headers: [("content-type", "text/event-stream"), ("content-length", "999")],
+                headers: [
+                    ("content-type", "text/event-stream"),
+                    ("content-encoding", "gzip"),
+                    ("content-length", "999"),
+                ],
                 chunks: ["event: a\ndata: 1\n\n", "event: b\ndata: 2\n\n"])
         }
         let proxy = ClaudeTokenProxy(tokenProvider: { "t" }, upstream: stub.upstream())
@@ -167,6 +171,8 @@ struct ClaudeTokenProxyTests {
         #expect(out.contains("Connection: close"))
         // We stream + close, so the upstream framing headers are dropped (they'd mislead the client).
         #expect(!out.lowercased().contains("content-length: 999"))
+        // URLSession has already decoded the body; advertising gzip makes fetch double-decode it.
+        #expect(!out.lowercased().contains("content-encoding"))
         #expect(out.contains("event: a\ndata: 1\n\n"))
         #expect(out.contains("event: b\ndata: 2\n\n"))
     }
@@ -208,7 +214,12 @@ struct ClaudeTokenProxyTests {
     #if canImport(Network) || os(Linux)
     @Test func loopbackListenerInjectsTokenEndToEnd() async throws {
         let stub = UpstreamStub { _ in
-            Self.response(status: 200, headers: [("content-type", "text/plain")], chunks: ["ok"])
+            // Model URLSession's decoded bytes plus the stale upstream gzip header that caused
+            // Claude/undici to throw ZlibError before the proxy normalized response metadata.
+            Self.response(
+                status: 200,
+                headers: [("content-type", "text/plain"), ("content-encoding", "gzip")],
+                chunks: ["ok"])
         }
         let proxy = ClaudeTokenProxy(tokenProvider: { "fresh" }, upstream: stub.upstream())
         let port = try await proxy.start()

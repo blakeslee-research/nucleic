@@ -774,8 +774,13 @@ public actor SessionController {
                 let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
                 CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
             }
-        case .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-            // ACP wrapper agents store auth as plain files under `$HOME` (like Codex/Grok). Seed
+        case .grok:
+            var skipped: Set<String> = ["sessions", "logs"]
+            if external.contains(.skills) == false { skipped.insert("skills") }
+            if external.contains(.plugins) == false { skipped.insert("plugins") }
+            Self.seedAgentHome(hostDir: ".grok", skipping: skipped, into: writableHost)
+        case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
+            // ACP wrapper agents store auth as plain files under `$HOME`. Seed
             // each of the agent's known home dirs so a sandboxed run authenticates as the user.
             // Host-only in v1, so this path is exercised only if containers are enabled for them.
             if let agent = ACPAgent.forBackend(session.backend) {
@@ -800,7 +805,7 @@ public actor SessionController {
         // mediated login — and, never having been captured/sealed, it can't be reproduced on the
         // machines the mesh transfers credentials to. Managed keys flow through `CredentialProvider`.
         //
-        // The ACP wrapper agents (Grok/OpenCode/Cursor/Hermes) still authenticate only via their own
+        // Grok and the ACP wrapper agents still authenticate only via their own
         // env keys today (no in-Nucleic store yet), so those remain forwarded — outside the
         // Claude/Codex OAuth policy.
         for key in [
