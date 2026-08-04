@@ -64,15 +64,14 @@ struct TranscriptItem: Identifiable, Equatable {
         return false
     }
 
-    /// Diagnostic, debug-level rows: per-turn token tallies, rate-limit notices, turn markers, and
-    /// unrecognized raw passthrough events. Hidden by default to keep the transcript clean — they're
-    /// the "token counts and other lines between tool calls" that fragmented a run of cards — and
-    /// surfaced only when "advanced detail" (`showRaw`) is on. Prose, thinking, tool calls,
-    /// session-start, approvals, run outcome, and errors are never debug. Mirrors the Mac's
-    /// `TranscriptItem.isDebug`.
+    /// Advanced-detail rows: model thought traces, per-turn token tallies, rate-limit notices,
+    /// turn markers, and unrecognized raw passthrough events. Hidden by default to keep the
+    /// transcript focused on the conversation, and surfaced only when "advanced detail"
+    /// (`showRaw`) is on. Prose, tool calls, session-start, approvals, run outcome, and errors
+    /// are never debug. Mirrors the Mac's `TranscriptItem.isDebug`.
     var isDebug: Bool {
         switch kind {
-        case .usage, .rateLimit, .turnBoundary, .raw: return true
+        case .thinking, .usage, .rateLimit, .turnBoundary, .raw: return true
         default: return false
         }
     }
@@ -416,8 +415,9 @@ enum TranscriptProjection {
         showRaw: Bool, showLockEvents: Bool
     ) -> [TranscriptItem] {
         let items = coalesceToolRuns(flatItems(events, showRaw: showRaw, showLockEvents: showLockEvents))
-        guard depth < maxSubagentDepth else { return items }
-        return items.map {
+        let visible = showRaw ? items : items.filter { !$0.isDebug }
+        guard depth < maxSubagentDepth else { return visible }
+        return visible.map {
             attachSubagentChildren($0, byParent: byParent, depth: depth,
                                    showRaw: showRaw, showLockEvents: showLockEvents)
         }
@@ -462,8 +462,9 @@ enum TranscriptProjection {
     /// followed by the agent's own `Bash` calls yields a fan-out card *and* a tool block, not one
     /// generic block titled by the first `Task` that would swallow the fan-out.
     ///
-    /// `flatItems` already drops the only kind the phone has (empty redacted thinking), so the
-    /// hold path is a guard for a caller passing unfiltered items — not a live case.
+    /// Advanced-detail rows, including non-empty thought traces, take the hold path in the live
+    /// projection. They are re-emitted after the block when detail is enabled and filtered out
+    /// otherwise.
     static func coalesceToolRuns(_ flat: [TranscriptItem]) -> [TranscriptItem] {
         var out: [TranscriptItem] = []
         var run: [TranscriptItem] = []          // consecutive `.tool` items

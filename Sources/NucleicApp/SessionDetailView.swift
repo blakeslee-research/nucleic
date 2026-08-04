@@ -3936,7 +3936,7 @@ actor TranscriptProjectionWorker {
         }
         var result = projector.update(events: projectionEvents, worktreeRoot: worktreeRoot)
         guard !Task.isCancelled else { return nil }
-        if !showDebug { result.items = result.items.filter { !$0.isDebug } }
+        if !showDebug { result.items = TranscriptProjection.hidingAdvancedDetail(in: result.items) }
         if !showLock { result.items = result.items.filter { !$0.isLockEvent } }
         result.items = TranscriptRow.hidingResolvedAuthArtifacts(result.items)
         guard !Task.isCancelled else { return nil }

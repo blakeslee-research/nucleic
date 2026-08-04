@@ -72,6 +72,7 @@ final class EphemeralChatModel {
 /// `SessionDetailView` — no worktree/git/build chrome, since a scratch chat has no project.
 struct EphemeralChatWindowView: View {
     @Environment(AppStore.self) private var store
+    @AppStorage(TranscriptDisplay.showDebugKey) private var showDebugLines = false
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
 
     let sessionID: SessionID
@@ -155,12 +156,14 @@ struct EphemeralChatWindowView: View {
     }
 
     private var transcript: some View {
-        ScrollViewReader { proxy in
+        let projected = TranscriptProjection.items(
+            model.events, worktreeRoot: model.session?.worktreePath).items
+        let visible = showDebugLines
+            ? projected : TranscriptProjection.hidingAdvancedDetail(in: projected)
+        return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(TranscriptRow.hidingResolvedAuthArtifacts(
-                        TranscriptProjection.items(
-                            model.events, worktreeRoot: model.session?.worktreePath).items)) { item in
+                    ForEach(TranscriptRow.hidingResolvedAuthArtifacts(visible)) { item in
                         TranscriptRow(item: item, onLogin: {
                             let backend = model.session?.backend ?? .claudeCode
                             Task { await store.login(forBackend: backend) }

@@ -384,8 +384,8 @@ import Testing
     }
 
     @Test func streamingThinkingSurvivesItsEmptyFirstDelta() {
-        // The drop is judged on accumulated text, not the first (empty) delta — otherwise a
-        // thinking block would vanish for a frame and pop back in as its text streams.
+        // The canonical advanced-detail projection judges the row on accumulated text, not the
+        // first empty delta. The ordinary conversation then filters the completed thought trace.
         let items = TranscriptProjection.items([
             makeEvent(seq: 0, kind: .thinking(TextChunk(messageID: "m1", text: "", isPartial: true))),
             makeEvent(seq: 1, kind: .thinking(TextChunk(messageID: "m1", text: "pondering", isPartial: true))),
@@ -395,16 +395,25 @@ import Testing
             Issue.record("a thinking block that streamed real text must survive"); return
         }
         #expect(text == "pondering")
+        #expect(items[0].isDebug)
+        #expect(TranscriptProjection.hidingAdvancedDetail(in: items).isEmpty)
     }
 
-    @Test func nonEmptyThinkingStillBreaksTheRun() {
-        // A thinking block with real text is a visible row, so it should split the run.
+    @Test func thoughtTraceDoesNotBreakAToolGroup() {
+        // Thought traces are advanced-only, so they must not split the ordinary conversation's
+        // consecutive tool calls. The canonical projection retains the trace after the group.
         let items = TranscriptProjection.items([
             toolEvent(0, "t1", "Read", "A.swift"),
             makeEvent(seq: 1, kind: .thinking(TextChunk(messageID: "m1", text: "pondering", isPartial: false))),
             toolEvent(2, "t2", "Read", "B.swift"),
         ])
-        #expect(!items.contains { if case .toolGroup = $0 { return true } else { return false } })
+        guard case .toolGroup(_, _, let calls) = items[0] else {
+            Issue.record("a thought trace between tool calls must not break the group"); return
+        }
+        #expect(calls.count == 2)
+        #expect(items.count == 2)
+        #expect(items[1].isDebug)
+        #expect(TranscriptProjection.hidingAdvancedDetail(in: items).count == 1)
     }
 
     // MARK: - Thinking-tokens meter (advanced detail)
@@ -761,6 +770,18 @@ import Testing
             Issue.record("expected the subagent's prose to nest second"); return
         }
         #expect(prose == "Found it.")
+
+        // Default conversation rendering strips nested traces too; advanced detail keeps the
+        // canonical children above intact.
+        let visible = TranscriptProjection.hidingAdvancedDetail(in: items)
+        guard case .tool(_, _, _, _, let visibleChildren) = visible[0] else {
+            Issue.record("expected the Task spawn after filtering"); return
+        }
+        #expect(visibleChildren.count == 1)
+        guard case .assistant(_, let visibleProse, _) = visibleChildren[0] else {
+            Issue.record("expected only the subagent prose without advanced detail"); return
+        }
+        #expect(visibleProse == "Found it.")
     }
 
     @Test func editFileChangesDoNotBreakAToolGroup() {

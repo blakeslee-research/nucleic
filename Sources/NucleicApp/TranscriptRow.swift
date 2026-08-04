@@ -157,7 +157,8 @@ struct TruncatedOutputNote: View {
 }
 
 /// One transcript item rendered. Collapses tool calls/results to a compact line;
-/// assistant text reads as prose; thinking shows muted/italic (UX_MACOS "Session detail").
+/// assistant text reads as prose; advanced-detail thinking shows muted/italic
+/// (UX_MACOS "Session detail").
 struct TranscriptRow: View, Equatable {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store

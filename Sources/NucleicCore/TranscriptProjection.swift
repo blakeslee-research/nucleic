@@ -40,15 +40,15 @@ public enum TranscriptItem: Identifiable, Sendable {
         }
     }
 
-    /// Diagnostic, debug-level rows: rate-limit notices, token-usage tallies, turn
-    /// markers, and unrecognized raw passthrough events. Hidden by default to keep
-    /// the transcript clean; shown when "advanced detail" is enabled. Prose,
-    /// thinking, tool calls, results, file changes, approvals, and errors are never
-    /// treated as debug.
+    /// Advanced-detail rows: model thought traces, rate-limit notices, token-usage
+    /// tallies, turn markers, and unrecognized raw passthrough events. Hidden by
+    /// default to keep the transcript focused on the conversation; shown when
+    /// "advanced detail" is enabled. Prose, tool calls, results, file changes,
+    /// approvals, and errors are never treated as debug.
     public var isDebug: Bool {
         switch self {
-        // The thinking-tokens meter is a diagnostic tally, surfaced only with advanced detail.
-        case .thinkingTokens: return true
+        // Thought traces and their token meter are surfaced only with advanced detail.
+        case .thinking, .thinkingTokens: return true
         case .event(let event):
             switch event.kind {
             case .usage, .rateLimit, .codexUsage, .turnCompleted, .raw: return true
@@ -83,7 +83,8 @@ public enum TranscriptItem: Identifiable, Sendable {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Items that draw no visible row: hidden debug events, and an empty `.thinking` block.
+    /// Items that draw no visible row in the default conversation: advanced-detail events and
+    /// an empty `.thinking` block.
     /// These must not break a run of tool calls when coalescing: an invisible row
     /// sitting between two calls would otherwise split them into two cards with a gap.
     var rendersNothing: Bool { isDebug || isEmptyThinking }
@@ -203,6 +204,33 @@ public enum TranscriptProjection {
     {
         let fold = buildSegment(events[...], worktreeRoot: worktreeRoot, priorEdits: [])
         return (fold.items, fold.lockLines)
+    }
+
+    /// Removes every advanced-detail row from a display projection, including thought traces
+    /// nested inside subagent cards. The canonical projection remains intact so enabling the
+    /// toggle can reveal the exact same content without re-decoding the transcript.
+    public static func hidingAdvancedDetail(in items: [TranscriptItem]) -> [TranscriptItem] {
+        items.compactMap { item in
+            guard !item.isDebug else { return nil }
+            switch item {
+            case .tool(let id, let call, let result, let finished, let children):
+                return .tool(
+                    id: id, call: call, result: result, finished: finished,
+                    children: hidingAdvancedDetail(in: children))
+            case .toolGroup(let id, let signature, let calls):
+                let filtered: [ToolEntry] = calls.map { entry in
+                    (
+                        call: entry.call,
+                        result: entry.result,
+                        finished: entry.finished,
+                        children: hidingAdvancedDetail(in: entry.children)
+                    )
+                }
+                return .toolGroup(id: id, signature: signature, calls: filtered)
+            default:
+                return item
+            }
+        }
     }
 
     /// An edit-class tool call folded in an *earlier* segment, carried forward so a later

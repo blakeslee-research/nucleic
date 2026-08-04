@@ -192,6 +192,15 @@ import NucleicProtocol
         s.textFinal("m2", "ok")
         s.turn()
         assertEquivalent(s.events)
+        assertEquivalent(s.events, showRaw: true)
+
+        let ordinary = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        let ordinaryChildren = Self.subagentChildren(ordinary, cardID: "task1")
+        #expect(!ordinaryChildren.contains { if case .thinking = $0.kind { return true } else { return false } })
+
+        let advanced = TranscriptProjection.build(s.events, showRaw: true, showLockEvents: true)
+        let advancedChildren = Self.subagentChildren(advanced, cardID: "task1")
+        #expect(advancedChildren.contains { if case .thinking = $0.kind { return true } else { return false } })
     }
 
     @Test func fanOutBlockOfTasks() {
@@ -651,19 +660,24 @@ import NucleicProtocol
     }
 
     @Test func streamingThinkingSurvivesItsEmptyFirstDelta() {
-        // The drop is judged on accumulated text, not the first (empty) delta — otherwise a
-        // thinking block would vanish for a frame and pop back in as its text streams.
+        // The advanced-detail row is judged on accumulated text, not the first empty delta.
+        // Ordinary conversation rendering hides it; enabling the toggle reveals it intact.
         let s = Stream()
         s.started()
         s.thinkingDelta("m1", "")
         s.thinkingDelta("m1", "pondering")
-        let items = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
-        #expect(items.count == 2)
-        guard case .thinking(let text) = items[1].kind else {
+        let ordinary = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        #expect(ordinary.count == 1)
+        #expect(!ordinary.contains { if case .thinking = $0.kind { return true } else { return false } })
+
+        let advanced = TranscriptProjection.build(s.events, showRaw: true, showLockEvents: true)
+        #expect(advanced.count == 2)
+        guard case .thinking(let text) = advanced[1].kind else {
             Issue.record("a thinking block that streamed real text must survive"); return
         }
         #expect(text == "pondering")
         assertEquivalent(s.events, expectSealing: false)
+        assertEquivalent(s.events, showRaw: true, expectSealing: false)
     }
 }
 
