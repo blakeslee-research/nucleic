@@ -460,6 +460,79 @@ public enum HeuristicSummary {
         return turn
     }
 
+    /// Language-only inputs for Context Switch's settled-turn watcher. The request remains the
+    /// user's authored prompt; the reply is derived solely from final assistant prose, so tool
+    /// payload events never enter it, then fenced code is removed and the result is tail-biased to
+    /// the place agents normally state what comes next. A question-ending reply is marked so
+    /// "Should I also update the UI?" is not mistaken for work the agent has actually drifted into.
+    public struct ContextSwitchTurnText: Sendable, Equatable {
+        public var request: String
+        public var replyProse: String?
+        public var replyEndsInQuestion: Bool
+
+        public init(request: String, replyProse: String?, replyEndsInQuestion: Bool) {
+            self.request = request
+            self.replyProse = replyProse
+            self.replyEndsInQuestion = replyEndsInQuestion
+        }
+    }
+
+    public static func contextSwitchTurnText(
+        _ events: [AgentEvent], replyCharacterLimit: Int = 1_200
+    ) -> ContextSwitchTurnText? {
+        let turn = lastTurn(events)
+        guard let request = turn.request?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !request.isEmpty
+        else { return nil }
+        let prose = turn.reply.flatMap {
+            contextSwitchReplyProse($0, characterLimit: replyCharacterLimit)
+        }
+        return ContextSwitchTurnText(
+            request: request,
+            replyProse: prose,
+            replyEndsInQuestion: prose?.hasSuffix("?") == true)
+    }
+
+    /// Strip Markdown fenced blocks before purpose classification. This intentionally removes an
+    /// unclosed trailing fence too: half-streamed code is code, not evidence that the chat changed
+    /// purpose. Outside-fence prose keeps its line structure so sentence boundaries survive.
+    public static func contextSwitchReplyProse(
+        _ reply: String, characterLimit: Int = 1_200
+    ) -> String? {
+        guard characterLimit > 0 else { return nil }
+        var fence: Character?
+        var proseLines: [Substring] = []
+        for line in reply.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            let marker: Character? =
+                trimmed.hasPrefix("```") ? "`" : (trimmed.hasPrefix("~~~") ? "~" : nil)
+            if let active = fence {
+                if marker == active { fence = nil }
+                continue
+            }
+            if let marker {
+                fence = marker
+                continue
+            }
+            proseLines.append(line)
+        }
+
+        let prose = proseLines.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prose.isEmpty else { return nil }
+        guard prose.count > characterLimit else { return prose }
+
+        var tail = prose.suffix(characterLimit)
+        // Prefer a whole-word start when the bounded suffix cut through one. If there is no
+        // whitespace at all, retain the hard suffix rather than returning an empty signal.
+        if let boundary = tail.firstIndex(where: { $0.isWhitespace }) {
+            let afterBoundary = tail.index(after: boundary)
+            if afterBoundary < tail.endIndex { tail = tail[afterBoundary...] }
+        }
+        let bounded = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return bounded.isEmpty ? nil : bounded
+    }
+
     /// Short, action-first description of a completed tool call.
     public static func actionDescription(_ call: ToolCall) -> String? {
         func path(_ key: String) -> String? { call.input[key]?.stringValue }

@@ -1,8 +1,9 @@
 # CONTEXT_SWITCH — mid-chat model handover when the work's domain shifts
 
-> **Status:** implementation in progress, 2026-08-04. Work item 1 (core mutability,
-> persisted per-chat mute, in-place engine swap/fresh switched turn, and revert seam) is
-> implemented with focused tests; work item 2 is next. This document remains the
+> **Status:** implementation in progress, 2026-08-04. Work items 1–3 are implemented with
+> focused tests: the mutable engine/switch seam, persisted per-chat mute, offer policy and
+> throttle, and the local-only turn-end drift watcher. Work item 4 (draft-time watcher) is
+> next. This document remains the
 > self-contained specification. Sibling of docs/PURPOSE_CLASSIFIER.md (whose layered
 > classifier stack and Intelligence-routing matrix this feature rides) and
 > docs/DONE_CLASSIFIER.md (whose turn-end hook discipline it mirrors). An agent picking up
@@ -168,9 +169,9 @@ Context Switch does not reopen that decision; it is the sanctioned escape hatch:
   manual picks cleared the note and are exempt).
 - `!OrchestrationMode.isOrchestra(session.effort)` and `session.spawnedBySessionID == nil`
   (no Orchestra supervisors/workers, no subagent children).
-- Session idle: status `awaitingInput`/`finished`, `runTask == nil` equivalent at the
-  store level — offers never surface mid-turn (turn-end evaluation runs as the turn
-  settles, surfacing into the idle state it produces).
+- Session idle: status `awaitingInput`, with the controller in its safe between-turn window —
+  offers never surface mid-turn. A `.finished` session is terminal in `SessionController` and
+  cannot enter the switch seam, so it is deliberately excluded even though no turn is in flight.
 - No pending approval for the session (`store.openApprovals` empty for it — the reveal
   slot is theirs; see §4 ordering).
 - Not muted (`session.contextSwitchMuted`, §3.4) and not inside a decline cooldown.

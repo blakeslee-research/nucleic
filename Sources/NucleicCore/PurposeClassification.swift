@@ -84,3 +84,16 @@ public enum LayeredPurposeClassifier {
         return local.confidence >= .medium || local.purpose == heuristic.purpose
     }
 }
+
+/// Context Switch's zero-network classifier lane: deterministic heuristic plus the bundled local
+/// model, and nothing else. Reusing the shared layering preserves its short-prompt and calibration
+/// rules while nil AFM/escalation/cloud arguments make the no-network/no-CLI contract explicit.
+public enum ContextSwitchPurposeClassifier {
+    public static func classify(
+        _ text: String, modelClassifier: (any PurposeModelClassifying)?
+    ) async -> PurposeVerdict {
+        await LayeredPurposeClassifier.classify(
+            text, modelClassifier: modelClassifier, cloud: nil,
+            intelligence: nil, escalation: nil)
+    }
+}

@@ -541,6 +541,8 @@ public final class AppStore: ConflictArbiter {
                     await self?.streamRemoteSession(id, on: remote.deviceID)
                 }
             }
+            openContextSwitchOffer = openHostID == nil
+                ? openSessionID.flatMap { contextSwitchOffers[$0] } : nil
             if let id = openSessionID, controllers[id] == nil,
                let previewSession = persistedSessionRecords[id]
             {
@@ -608,6 +610,9 @@ public final class AppStore: ConflictArbiter {
     /// never resurrects one, and a peer-owned (`openHostID`) chat has none (its commands run on the
     /// owner, where the alert surfaces). The transcript still carries both notes as the record.
     public private(set) var openStalls: [ProcessStallNote] = []
+    /// Context Switch offer for the selected local chat. Background sessions retain theirs in the
+    /// registry and project it here when opened; peer-owned sessions never originate a v1 offer.
+    public private(set) var openContextSwitchOffer: ContextSwitchOffer?
     /// Approvals the user has answered here but whose authoritative `approvalResolved` hasn't come
     /// back yet. Answering travels a long way — main actor → controller → backend → the approval
     /// coordinator → the blocked tool handler → back through the run stream → ingest → projector →
@@ -800,6 +805,12 @@ public final class AppStore: ConflictArbiter {
     @ObservationIgnored private var startupHydrationNormalized: Set<SessionID> = []
     @ObservationIgnored private var startupHydrationGeneration: UUID?
     private var classifyTask: Task<Void, Never>?
+    /// Latest settled-turn drift evaluation per session. Replacing one coalesces duplicate terminal
+    /// notifications without making background chats fight over a single global task slot.
+    private var contextSwitchTasks: [SessionID: Task<Void, Never>] = [:]
+    /// Offers live per session so switching chats does not discard background detection.
+    private var contextSwitchOffers: [SessionID: ContextSwitchOffer] = [:]
+    private var contextSwitchThrottle = ContextSwitchThrottle()
     private var summaryTask: Task<Void, Never>?
     /// Most recently issued tool-group summary task (one of possibly several per
     /// transcript update); drained by the settle helper alongside the others.
@@ -850,6 +861,9 @@ public final class AppStore: ConflictArbiter {
     /// `WireIntelligenceCatalog`, so a paired phone falls back to its own manual pickers rather
     /// than showing a rail whose sends the host would ignore.
     public var intelligenceRoutingEnabled = true
+    /// Context Switch rollout gate. Dark by default; the app layer pushes the Settings value.
+    /// Preflight runs before local classification, so an ordinary disabled build spends no work.
+    public var contextSwitchEnabled = false
     /// Restrict routing to one provider (the Settings pin; nil = any connected). Honored for
     /// remote-originated routing exactly as the Mac's composers honor it for their own.
     public var intelligencePinnedProvider: BackendID?
@@ -8782,6 +8796,10 @@ public final class AppStore: ConflictArbiter {
         observers[id] = nil
         projectors[id] = nil
         controllers[id] = nil
+        contextSwitchTasks.removeValue(forKey: id)?.cancel()
+        contextSwitchOffers[id] = nil
+        contextSwitchThrottle.removeSession(id)
+        if openSessionID == id { openContextSwitchOffer = nil }
         persistedSessionRecords[id] = nil
         persistedPendingApprovals[id] = nil
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
@@ -9478,6 +9496,9 @@ public final class AppStore: ConflictArbiter {
                 // Covalence: a turn just ended — the between-turn window where a managed session may
                 // move to a strictly better host. Debounced; no-ops when nothing here is managed.
                 scheduleCovalenceRebalanceSweep()
+                if !finished.waitingOnBackground {
+                    scheduleContextSwitchTurnEnd(sessionID, controller, seq: event.seq)
+                }
             }
             // A finished turn is the first point where the agent's actions can sharpen a
             // weak first-message title; attempt the one-time post-run rename.
@@ -10271,6 +10292,9 @@ public final class AppStore: ConflictArbiter {
             await openDisplayCatchUpTask?.value
             await reloadTask?.value
             await classifyTask?.value
+            if let sessionID = openSessionID {
+                await contextSwitchTasks[sessionID]?.value
+            }
             await summaryTask?.value
             await toolGroupTask?.value
         }
@@ -10837,6 +10861,109 @@ public final class AppStore: ConflictArbiter {
         finish the remaining work now and give your final result. Do not end your turn expecting to \
         be resumed automatically.
         """
+
+    /// The retained offer for any local session, including one detected while it was in the
+    /// background. The selected-session mirror is `openContextSwitchOffer`.
+    public func contextSwitchOffer(for sessionID: SessionID) -> ContextSwitchOffer? {
+        contextSwitchOffers[sessionID]
+    }
+
+    private func setContextSwitchOffer(
+        _ offer: ContextSwitchOffer?, for sessionID: SessionID
+    ) {
+        contextSwitchOffers[sessionID] = offer
+        if openSessionID == sessionID, openHostID == nil {
+            openContextSwitchOffer = offer
+        }
+    }
+
+    /// Classify one settled turn on Context Switch's local-only L0/L1 lane. Joining the source
+    /// run first closes the terminal-event/stream-unwind gap; the second snapshot plus turn-count
+    /// check discards a stale answer if a queued or newly typed follow-up started meanwhile.
+    private func scheduleContextSwitchTurnEnd(
+        _ sessionID: SessionID, _ controller: SessionController, seq: UInt64
+    ) {
+        contextSwitchTasks[sessionID]?.cancel()
+        intelligenceWorkSeq += 1
+        contextSwitchTasks[sessionID] = Task { [weak self] in
+            guard let self else { return }
+            await controller.join()
+            guard !Task.isCancelled else { return }
+
+            let initial = await controller.snapshot
+            guard ContextSwitchEvaluator.preflight(
+                session: initial.session,
+                enabled: self.contextSwitchEnabled,
+                controllerIsIdle: initial.isBetweenTurns,
+                hasPendingApproval: !initial.pendingApprovals.isEmpty) == nil,
+                let rawPurpose = initial.session.routedPurpose,
+                let routedPurpose = PromptPurpose(rawValue: rawPurpose),
+                let text = HeuristicSummary.contextSwitchTurnText(
+                    await controller.transcriptSoFar())
+            else {
+                self.setContextSwitchOffer(nil, for: sessionID)
+                return
+            }
+
+            let modelClassifier = self.purposeModelClassifier
+            let classified = await Task.detached(priority: .background) {
+                let prompt = await ContextSwitchPurposeClassifier.classify(
+                    text.request, modelClassifier: modelClassifier)
+                let reply: PurposeVerdict?
+                if let prose = text.replyProse {
+                    reply = await ContextSwitchPurposeClassifier.classify(
+                        prose, modelClassifier: modelClassifier)
+                } else {
+                    reply = nil
+                }
+                return (prompt, reply)
+            }.value
+            guard !Task.isCancelled else { return }
+
+            guard let selected = ContextSwitchTurnVerdict.select(
+                prompt: classified.0,
+                reply: classified.1,
+                routedPurpose: routedPurpose,
+                replyEndsInQuestion: text.replyEndsInQuestion)
+            else {
+                self.setContextSwitchOffer(nil, for: sessionID)
+                return
+            }
+
+            let current = await controller.snapshot
+            guard current.userTurnCount == initial.userTurnCount else { return }
+            let fallbackModel = self.defaultModel
+                ?? OrchestrationMode.intelligentWorkerFallbackModel
+            let fallbackEffort = self.defaultEffort ?? EffortLadder.fallbackEffort
+            let routing = ContextSwitchRoutingContext(
+                connected: self.connectedProviders,
+                pinned: self.intelligencePinnedProvider,
+                degraded: self.degradedRoutingProviders,
+                limits: self.intelligenceRoutingLimits,
+                codexPro: self.isCodexPro,
+                fallbackModel: fallbackModel,
+                fallbackEffort: fallbackEffort)
+            switch ContextSwitchEvaluator.evaluate(
+                session: current.session,
+                verdict: selected,
+                trigger: .turnEnd(seq: seq),
+                routing: routing,
+                throttle: self.contextSwitchThrottle,
+                currentUserTurn: current.userTurnCount,
+                now: self.now(),
+                enabled: self.contextSwitchEnabled,
+                controllerIsIdle: current.isBetweenTurns,
+                hasPendingApproval: !current.pendingApprovals.isEmpty)
+            {
+            case .offer(let offer):
+                if self.contextSwitchOffers[sessionID]?.identity != offer.identity {
+                    self.setContextSwitchOffer(offer, for: sessionID)
+                }
+            case .ineligible:
+                self.setContextSwitchOffer(nil, for: sessionID)
+            }
+        }
+    }
 
     private func classifyDisposition(
         _ sessionID: SessionID, _ controller: SessionController, outcome: RunFinished.Outcome

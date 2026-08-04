@@ -159,15 +159,26 @@ public actor SessionController {
         public let pendingApprovals: [ApprovalRequest]
         /// Live host-command hang alerts awaiting a Kill / Keep-waiting answer, oldest first.
         public let activeStalls: [ProcessStallNote]
+        /// True only in the controller's safe between-turn window. `Session.status` alone is not
+        /// enough: a terminal event sets `awaitingInput` while the backend stream can still be
+        /// unwinding, or a queued follow-up can already be preparing its next run.
+        public let isBetweenTurns: Bool
+        /// Canonical visible user turns ingested so far. Context Switch cooldowns count these
+        /// rather than transcript seqs (which include agent/tool events and can reset on revert).
+        public let userTurnCount: UInt64
 
         public init(
             session: Session,
             pendingApprovals: [ApprovalRequest],
-            activeStalls: [ProcessStallNote] = []
+            activeStalls: [ProcessStallNote] = [],
+            isBetweenTurns: Bool = false,
+            userTurnCount: UInt64 = 0
         ) {
             self.session = session
             self.pendingApprovals = pendingApprovals
             self.activeStalls = activeStalls
+            self.isBetweenTurns = isBetweenTurns
+            self.userTurnCount = userTurnCount
         }
     }
 
@@ -188,7 +199,10 @@ public actor SessionController {
         Snapshot(
             session: session,
             pendingApprovals: pendingApprovals.values.sorted { $0.createdAt < $1.createdAt },
-            activeStalls: activeStalls)
+            activeStalls: activeStalls,
+            isBetweenTurns: runTask == nil && !preparingTurn && !switchingEngine
+                && pendingQueue.isEmpty,
+            userTurnCount: UInt64(max(0, userTurnCount)))
     }
 
     /// Canonical events appended so far — replayed into a newly opened transcript
