@@ -764,8 +764,12 @@ struct TranscriptRow: View, Equatable {
             } else {
                 switch finished.outcome {
                 case .interrupted:
-                    // A deliberate manual stop, not a failure: stop-sign octagon in amber.
-                    label("octagon", "Run stopped", palette.logAttention)
+                    if finished.interruptionReason == .sendQueuedMessages {
+                        label("hand.raised.circle", "Run interrupted", palette.logAttention)
+                    } else {
+                        // A deliberate manual stop, not a failure: stop-sign octagon in amber.
+                        label("octagon", "Run stopped", palette.logAttention)
+                    }
                 case .errored:
                     label("exclamationmark.triangle", "Run errored", palette.logDanger)
                 case .completed:

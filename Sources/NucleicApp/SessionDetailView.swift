@@ -3180,6 +3180,17 @@ struct SessionDetailView: View {
                     ForEach(queued) { message in
                         queuedMessageBar(message)
                     }
+                    if store.openHostID == nil {
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button("Interrupt") {
+                                Task { await store.interruptOpenSessionAndSendQueue() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Interrupt the current run and send the queued messages now")
+                        }
+                    }
                 }
                 .padding(.trailing, sendButtonWidth + 8)
             }

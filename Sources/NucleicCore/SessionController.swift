@@ -76,6 +76,13 @@ public actor SessionController {
     /// queued message individually. `input` is the agent-facing text (attachment paths already
     /// folded in); `display` is the original text + attachments for the composer's indicator.
     private var pendingQueue: [(input: AgentInput, display: QueuedMessage, silent: Bool)] = []
+    /// True once this run's terminal event has arrived, even if its stream is still closing. A
+    /// queue appearing in that close window needs no interruption — it is already about to drain.
+    private var currentRunFinished = false
+    /// Set while the queue's Interrupt action is stopping the current turn. The backend still
+    /// reports the ordinary `.interrupted` lifecycle outcome; the controller annotates that one
+    /// terminal event so transcript surfaces can distinguish this intent from the standalone Stop.
+    private var interruptingToSendQueuedMessages = false
 
     public init(
         session: Session,
@@ -1230,6 +1237,7 @@ public actor SessionController {
         // attaching from here on gets a live stream rather than the closed one a preceding
         // one-shot run left behind.
         fanoutFinished = false
+        currentRunFinished = false
         runTask = Task {
             if let userChunk {
                 await ingest(synthetic(.userText(userChunk)))
@@ -1633,6 +1641,15 @@ public actor SessionController {
     }
 
     public func interrupt() async {
+        await backend.interrupt()
+    }
+
+    /// Stop the current turn so its queued user follow-ups can run immediately. `finishRun` owns
+    /// the actual queue drain; this method only records the distinct user intent and interrupts the
+    /// backend, keeping message ordering identical to an ordinary naturally-finished turn.
+    public func interruptAndSendQueuedMessages() async {
+        guard runTask != nil, !currentRunFinished, !pendingQueue.isEmpty else { return }
+        interruptingToSendQueuedMessages = true
         await backend.interrupt()
     }
 
@@ -2066,7 +2083,8 @@ public actor SessionController {
         }
     }
 
-    private func ingest(_ event: AgentEvent) async {
+    private func ingest(_ incoming: AgentEvent) async {
+        let event = eventMarkingQueuedInterruption(incoming)
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
         let canonical: AgentEvent
         do {
@@ -2111,6 +2129,8 @@ public actor SessionController {
             pendingApprovals[request.id] = request
         case .approvalResolved(let resolved):
             pendingApprovals[resolved.id] = nil
+        case .runFinished:
+            currentRunFinished = true
         default:
             break
         }
@@ -2147,6 +2167,25 @@ public actor SessionController {
         }
     }
 
+    /// Attach the queue-specific reason to the backend's terminal interrupt before it is made
+    /// canonical. Any other terminal result wins a completion race and clears the pending marker,
+    /// so it can never leak onto a later turn.
+    private func eventMarkingQueuedInterruption(_ event: AgentEvent) -> AgentEvent {
+        guard interruptingToSendQueuedMessages,
+              case .runFinished(let finished) = event.kind
+        else { return event }
+        interruptingToSendQueuedMessages = false
+        guard finished.outcome == .interrupted else { return event }
+        return AgentEvent(
+            sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+            nativeType: event.nativeType,
+            kind: .runFinished(RunFinished(
+                outcome: finished.outcome, finalText: finished.finalText,
+                totalUsage: finished.totalUsage, durationMs: finished.durationMs,
+                waitingOnBackground: finished.waitingOnBackground,
+                interruptionReason: .sendQueuedMessages)))
+    }
+
     /// Resolve every approval still pending now that the run has ended. With the backend
     /// stream closed there is no live waiter left to answer — the request cards are orphaned
     /// (their Allow/Deny buttons would call into a coordinator that no longer holds the
@@ -2175,6 +2214,13 @@ public actor SessionController {
 
     private func finishRun() async {
         runTask = nil
+        // A backend stream should carry its terminal event, but if an interrupted process exits
+        // without one, preserve both lifecycle settlement and the queue-specific transcript label.
+        if interruptingToSendQueuedMessages {
+            interruptingToSendQueuedMessages = false
+            await ingest(synthetic(.runFinished(RunFinished(
+                outcome: .interrupted, interruptionReason: .sendQueuedMessages))))
+        }
         // Dismiss any approval cards orphaned by this run ending — the single choke point
         // every run passes through, so a lost/raced `approvalResolved` can never leave a
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn

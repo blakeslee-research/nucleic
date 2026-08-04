@@ -8395,6 +8395,18 @@ public final class AppStore: ConflictArbiter {
         await controller.interrupt()
     }
 
+    /// The queued-message action: stop the active turn, then let the controller's ordinary
+    /// turn-finalization path drain the queue. Local-only until the sync protocol grows a matching
+    /// reason-bearing interrupt command; the composer hides this action for peer-owned sessions.
+    public func interruptOpenSessionAndSendQueue() async {
+        guard openHostID == nil,
+              let sessionID = openSessionID, let controller = controllers[sessionID]
+        else { return }
+        meshMessageWaiters.removeValue(forKey: sessionID)?
+            .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
+        await controller.interruptAndSendQueuedMessages()
+    }
+
     /// Abandon a single stuck tool call in the open session (the user tapped **Skip** on a running
     /// host/VM exec card) so the agent stops blocking on it and continues the turn. Local sessions
     /// only — the button is not surfaced for a peer-owned session (its exec runs on the owner, and
