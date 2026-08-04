@@ -336,11 +336,14 @@ rather than a hard lock.
 
 ```
 poll(D):
-    reserved = {}                                    # files granted earlier in THIS pass
+    reservedBySession = {}                           # same-owner re-entrant grants may overlap
     for w in queues[D]  (in order):
-        free = { p ∈ w.delta : held[(D,p)].holder ∈ {nil} and p ∉ reserved }
+        reservedByOthers = ⋃ { paths : (owner, paths) ∈ reservedBySession, owner ≠ w.session }
+        free = { p ∈ w.delta : held[(D,p)].holder ∈ {nil, w.session}
+                                  and p overlaps nothing in reservedByOthers }
         if free == w.delta:                          # readiness, not position, gates the grant
-            for p in w.delta: held[(D,p)] = (w.session, now); reserved ∪= w.delta
+            for p in w.delta: held[(D,p)] = (w.session, now)
+            reservedBySession[w.session] ∪= w.delta
             remove w; grant(w.session)               # → §4.5, resume .granted
         else if w is the head and still blocked:
             rotate w back one place                  # "demote by a place" (user's rule)
