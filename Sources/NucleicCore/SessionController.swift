@@ -145,9 +145,18 @@ public actor SessionController {
 
     /// A live fan-out of canonical events. Multiple subscribers are independent;
     /// each gets every event appended after it subscribes.
+    ///
+    /// Subscribing after the fan-out has already ended hands back an **already-finished**
+    /// stream rather than a live one. Once `finishSubscribers()` has run, no further event
+    /// will ever be yielded here — a stream left open in that state is not "quiet", it is a
+    /// permanent park: `for await` on it never yields and never returns, so whatever consumes
+    /// it (the UI projector, a mirror) hangs for the life of the process. Finishing up front
+    /// gives a late subscriber the same ending an early one got.
     public func subscribe() -> AsyncStream<AgentEvent> {
         let id = UUID()
+        let ended = fanoutFinished
         return AsyncStream { continuation in
+            guard !ended else { return continuation.finish() }
             subscribers[id] = continuation
             continuation.onTermination = { [weak self] _ in
                 Task { await self?.removeSubscriber(id) }
@@ -1217,6 +1226,10 @@ public actor SessionController {
     private func consume(
         _ stream: AsyncThrowingStream<AgentEvent, Error>, injectingUserChunk userChunk: TextChunk?
     ) {
+        // A new run reopens the fan-out: events are about to flow again, so a subscriber
+        // attaching from here on gets a live stream rather than the closed one a preceding
+        // one-shot run left behind.
+        fanoutFinished = false
         runTask = Task {
             if let userChunk {
                 await ingest(synthetic(.userText(userChunk)))
@@ -2224,7 +2237,13 @@ public actor SessionController {
     private func finishSubscribers() {
         for continuation in subscribers.values { continuation.finish() }
         subscribers.removeAll()
+        fanoutFinished = true
     }
+
+    /// Whether `finishSubscribers()` has closed the fan-out with no run since. Read by
+    /// `subscribe()` so a stream handed out after the end is born finished rather than
+    /// parked forever; cleared by `consume` when a new run reopens the fan-out.
+    private var fanoutFinished = false
 
     /// Builds a synthetic event the adapter never produced (errors, lifecycle
     /// markers). Provisional seq is 0 — `TranscriptWriter` assigns the canonical one.

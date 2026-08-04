@@ -124,6 +124,28 @@ struct SessionControllerTests {
         #expect(snap.pendingApprovals.isEmpty)
     }
 
+    /// Subscribing after a one-shot run has already ended must hand back a stream that
+    /// *finishes*, not one that parks forever. `finishSubscribers()` closes the fan-out at the
+    /// end of a one-shot run and nothing reopens it until the next run, so a stream created
+    /// after that point can never yield an event and — before this — could never terminate
+    /// either: `for await` on it simply never came back. That is how a lost subscribe race in
+    /// `AppStore.observe` left a UI projector wedged, and `swift test` with it, for nine hours.
+    /// The time limit is the backstop: a regression here hangs rather than fails.
+    @Test(.timeLimit(.minutes(1))) func subscribingAfterTheRunEndedGetsAFinishedStream() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(backend: backend)
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "hi"))
+        await controller.join()
+        #expect(await controller.snapshot.session.status == .finished)
+
+        // The late subscriber sees no events (it missed them all) but the loop still ends.
+        var late: [AgentEvent] = []
+        for await event in await controller.subscribe() { late.append(event) }
+        #expect(late.isEmpty)
+    }
+
     /// Streaming deltas advance `lastSeq` without restamping `updatedAt` (plan item 3):
     /// the sidebar, Recents, and dashboard key off `updatedAt`, so a token burst must not
     /// rewrite the session record every event — only real activity (here, the turn

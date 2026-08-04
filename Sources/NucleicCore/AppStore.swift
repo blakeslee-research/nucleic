@@ -2447,7 +2447,7 @@ public final class AppStore: ConflictArbiter {
         persistedSessionRecords[session.id] = session
         namedSessions.insert(session.id)
         if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
-        observe(controller, session.id)
+        await observe(controller, session.id)
         if changed || !approvals.isEmpty {
             upsertSummary(SessionSummary(session, pendingApprovals: approvals))
         }
@@ -5553,18 +5553,28 @@ public final class AppStore: ConflictArbiter {
     /// (agent/user-merge) release and leaked until a mediated merge or manual release. Liveness now
     /// keys off the LockManager's authoritative `isIdle()`, so the driver cannot stop while a lock
     /// is held; `reconcileSignals()` (coalesced) wakes it the instant a new lock is acquired.
+    ///
+    /// `self` is re-acquired weakly on every pass rather than hoisted once: this loop only ever
+    /// exits by cancellation or by the lock table going idle *and* staying idle, so hoisting it
+    /// made the driver hold the store alive for the lifetime of the process. In the app that is
+    /// invisible (the store is the root object), but a test bundle builds a store per test and
+    /// leaves each one's locks held — so every finished test left an immortal driver polling a
+    /// worktree the test had since moved or deleted, spawning a `git` that failed instantly, every
+    /// interval, forever. A dropped store must take its driver with it.
     private func startLockReconcileIfNeeded() {
         guard lockReconcileTask == nil else { return }
+        let locks = lockManager  // held by the driver; `self` deliberately is not
         lockReconcileTask = Task { [weak self] in
-            guard let self else { return }
-            var signals = await self.lockManager.reconcileSignals().makeAsyncIterator()
+            var signals = await locks.reconcileSignals().makeAsyncIterator()
             while !Task.isCancelled {
                 // Drain on the backstop cadence until the table is idle. Runs immediately on
                 // start, so a lock already held when the driver (re)starts is covered even though
                 // the grant that signaled it predated this subscription.
-                while await !self.lockManager.isIdle() {
-                    try? await Task.sleep(for: self.lockReconcileInterval)
+                while await !locks.isIdle() {
+                    guard let interval = self?.lockReconcileInterval else { return }
+                    try? await Task.sleep(for: interval)
                     if Task.isCancelled { return }
+                    guard let self else { return }
                     await self.reconcileLocks()
                 }
                 // Idle — park until the next acquire signals activity. A signal raised between the
@@ -7684,7 +7694,7 @@ public final class AppStore: ConflictArbiter {
             broadcast(.sessionUpdated(wireSummary(for: session)))
         }
 
-        observe(controller, sessionID)
+        await observe(controller, sessionID)
         // `startRun: false` creates the session and its controller but leaves the opening turn
         // unstarted — the caller drives `controller.start` itself later. Orchestra worker spawns use
         // this so `nucleic_subagent` can return a `worker_id` immediately while the worker's run is
@@ -9079,7 +9089,19 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Observation bridge (controller → @Observable state)
 
-    private func observe(_ controller: SessionController, _ sessionID: SessionID) {
+    /// Async on purpose: the subscription must be **established before this returns**, because
+    /// every caller starts (or resumes) the controller's run right afterwards. Subscribing inside
+    /// the observer task instead — `Task { let stream = await controller.subscribe() }` — left the
+    /// attach racing the run. `SessionController.ingest` bumps `session.lastSeq` and fans out to
+    /// whoever is subscribed *at that instant*, and `subscribe()` never replays, so every event the
+    /// run emitted before that task got a slot was invisible to the UI. A short run could finish
+    /// outright — `finishSubscribers()` and all — before the task ran at all, leaving the projector
+    /// parked on a stream that would never yield an event nor ever finish. That is what hung
+    /// `swift test` for nine hours: `awaitOpenSessionSettled` waited forever on an ingest watermark
+    /// the lost events had already moved past. `AsyncStream`'s default buffering is unbounded, so
+    /// the stream holds everything from the moment `subscribe()` returns until the projector task
+    /// gets around to draining it — the *attach* is what has to be ordered, not the drain.
+    private func observe(_ controller: SessionController, _ sessionID: SessionID) async {
         observers[sessionID]?.cancel()
         // Reduce the raw event stream OFF the main actor (docs/MAIN_THREAD_PERFORMANCE_PLAN.md
         // item 2): the projector actor consumes the controller's stream, delivers semantic
@@ -9093,8 +9115,8 @@ public final class AppStore: ConflictArbiter {
             await self?.ingestUI(sessionID, batch)
         }
         projectors[sessionID] = projector
+        let stream = await controller.subscribe()
         observers[sessionID] = Task {
-            let stream = await controller.subscribe()
             await projector.run(stream)
         }
     }
@@ -9921,16 +9943,33 @@ public final class AppStore: ConflictArbiter {
     /// classification). Once the observer has caught up, every follow-on task has been
     /// *issued*; the final loop drains them, re-checking `intelligenceWorkSeq` because
     /// they chain (a reload or a classification each spawns a summary) until none remain.
+    ///
+    /// Both convergence loops are **deadline-bounded**, and that bound is not decoration.
+    /// The ingest wait used to be a bare `while … { await Task.yield() }`, on the reasoning
+    /// that draining an already-emitted stream is finite work. It is — but only if the
+    /// observer is actually attached to the stream carrying those events. When `observe`
+    /// subscribed asynchronously (see its note) a lost attach race made the watermark
+    /// unreachable, and this loop spun a core at 100% for **nine hours** inside `swift test`,
+    /// with no output, until it was killed by hand. A hook whose contract is "wait for work
+    /// that has already been issued" must fail like a bad assertion, not like a hung machine:
+    /// on expiry these return so the caller's real assertions run (and fail informatively)
+    /// instead of wedging the whole test binary. `Task.sleep` rather than `Task.yield` for the
+    /// same reason — a yield-spin starves the very executor it is waiting on and pins a CPU.
     func awaitOpenSessionSettled() async {
+        let deadline = ContinuousClock.now + Self.settleTimeout
         if let sessionID = openSessionID, let controller = controllers[sessionID] {
             await controller.join()  // run done at the source: all events fanned out
             let finalSeq = await controller.snapshot.session.lastSeq
-            // The observer drains a buffered stream; yield until it has ingested the
-            // terminal event (finite work, so this completes — it is not a timed wait).
-            while (lastIngestedSeq[sessionID] ?? 0) < finalSeq { await Task.yield() }
+            // The observer drains a buffered stream; wait until it has ingested the terminal
+            // event. Ordinarily one or two hops — the sleep only matters when it never lands.
+            while (lastIngestedSeq[sessionID] ?? 0) < finalSeq {
+                if ContinuousClock.now >= deadline { return }
+                try? await Task.sleep(for: .milliseconds(1))
+            }
         }
         var seq = intelligenceWorkSeq &- 1
         while seq != intelligenceWorkSeq {
+            if ContinuousClock.now >= deadline { return }
             seq = intelligenceWorkSeq
             // The coalesced display flush first: it's what fills `openTranscript` and issues
             // the tool-group/summary work the tasks below drain (an event that landed inside
@@ -9942,6 +9981,16 @@ public final class AppStore: ConflictArbiter {
             await toolGroupTask?.value
         }
     }
+
+    /// How long `awaitOpenSessionSettled` waits for the pipelines behind the open session to
+    /// quiesce before giving up. Generous next to the milliseconds a settle actually takes —
+    /// this is the "something is broken" bound, not a tuning knob.
+    private static let settleTimeout: Duration = .seconds(30)
+
+    /// Test hook: how far the UI observer has drained this session's canonical event stream.
+    /// Equal to the controller's `lastSeq` once observation has caught up; a permanent shortfall
+    /// means events were fanned out before the observer attached (see `observe`).
+    func observedSeq(_ sessionID: SessionID) -> UInt64 { lastIngestedSeq[sessionID] ?? 0 }
 
     /// The live merged Bash line for a block, keyed by the block's stable id (its first
     /// Bash call's `toolCallID`), or nil while the first merge is pending — the view shows a
@@ -13087,7 +13136,7 @@ extension AppStore: SyncHostBridge {
         guard let controller = reconstructController(for: session, in: project, events: events) else { return }
         controllers[session.id] = controller
         namedSessions.insert(session.id)
-        observe(controller, session.id)
+        await observe(controller, session.id)
         let summary = SessionSummary(session, pendingApprovalCount: 0)
         upsertSummary(summary)
         broadcast(.sessionUpdated(wireSummary(for: session)))
@@ -13216,10 +13265,10 @@ extension AppStore: SyncHostBridge {
         controllers[id] = nil
         summaries.removeAll { $0.id == id }
         if wasOpen { openSessionID = nil }
-        func restore() {
+        func restore() async {
             transferringSessions.remove(id)
             controllers[id] = controller
-            observe(controller, id)
+            await observe(controller, id)
             if let removedSummary { upsertSummary(removedSummary) }
             if wasOpen { openSessionID = id }  // a failed move returns the user to the open chat
             // Mid-transfer the session is hidden from the wire list; a viewer that refreshed
@@ -13229,7 +13278,7 @@ extension AppStore: SyncHostBridge {
 
         let session = await controller.snapshot.session
         guard let project = projectsByID[session.projectID] else {
-            restore(); throw SessionTransferError.rejected(.internalError, message: "Project not found.")
+            await restore(); throw SessionTransferError.rejected(.internalError, message: "Project not found.")
         }
 
         // Classify: session-level first, then repo shape (a git probe). An in-flight turn started
@@ -13237,25 +13286,25 @@ extension AppStore: SyncHostBridge {
         let isParent = await isParentOfLiveChild(id)
         if let reason = TransferClassifier.sessionReject(
             session: session, project: project, isParentOfLiveChild: isParent) {
-            restore(); throw SessionTransferError.rejected(reason, message: reason.message)
+            await restore(); throw SessionTransferError.rejected(reason, message: reason.message)
         }
         let probe = TransferGitProbe()
         if let reason = (try? await probe.repoShape(rootPath: project.rootPath))?.rejectReason {
-            restore(); throw SessionTransferError.rejected(reason, message: reason.message)
+            await restore(); throw SessionTransferError.rejected(reason, message: reason.message)
         }
 
         // Only send transfer verbs to a peer that advertised it can receive them (the locked
         // capability-gating invariant) and is a connected mac.
         guard let peerClient, await peerClient.canTransfer(to: peerDeviceID) else {
-            restore(); throw SessionTransferError.disconnected("The other Mac isn't connected or can't receive transfers.")
+            await restore(); throw SessionTransferError.disconnected("The other Mac isn't connected or can't receive transfers.")
         }
         guard let channel = await peerClient.openTransferChannel(to: peerDeviceID) else {
-            restore(); throw SessionTransferError.disconnected("The other Mac isn't connected.")
+            await restore(); throw SessionTransferError.disconnected("The other Mac isn't connected.")
         }
         func close() async { await peerClient.closeTransferChannel(to: peerDeviceID) }
 
         guard let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA else {
-            await close(); restore()
+            await close(); await restore()
             throw SessionTransferError.rejected(.noWorktree, message: TransferRejectReason.noWorktree.message)
         }
         let worktree = Worktree(sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
@@ -13282,7 +13331,7 @@ extension AppStore: SyncHostBridge {
                 transcriptHeaderVersion: SessionHeader.currentVersion,
                 stagingRoot: stagingRoot, worktrees: worktrees)
         } catch {
-            await close(); restore()  // pre-tombstone failure — the session lives here again
+            await close(); await restore()  // pre-tombstone failure — the session lives here again
             throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
         }
 
@@ -13308,7 +13357,7 @@ extension AppStore: SyncHostBridge {
             meshDiag(.transfer, level: .error,
                 "transfer out: \"\(session.title)\" failed pre-tombstone — session stays",
                 detail: "\(error)")
-            await close(); restore()  // pre-tombstone failure — the session lives here again
+            await close(); await restore()  // pre-tombstone failure — the session lives here again
             throw error
         }
         meshDiag(.transfer,

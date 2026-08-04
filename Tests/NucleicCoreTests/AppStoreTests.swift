@@ -377,6 +377,36 @@ struct AppStoreTests {
         #expect(store.openApprovals.isEmpty)
     }
 
+    /// The observer must be attached to the controller's fan-out *before* the opening turn
+    /// starts. `createSession` calls `observe` and then `controller.start`, and `subscribe()`
+    /// never replays — so when the attach happened asynchronously, a run that finished first
+    /// (a scripted backend finishes in microseconds) took its events with it: `lastSeq` had
+    /// moved but nothing was ever ingested, and `awaitOpenSessionSettled` waited on a
+    /// watermark that could not arrive. Repeated because the failure was a lost race, not a
+    /// certainty — one pass proves little, ten on a loaded machine proves the ordering.
+    /// The time limit is the backstop for the wedged case.
+    @Test(.timeLimit(.minutes(3))) func everyEventOfAnInstantRunIsObserved() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+
+        for attempt in 1...10 {
+            let store = makeStore(repo: repo)
+            let project = await store.addProject(
+                name: "demo-\(attempt)", rootPath: repo.root, defaultBranch: "main")
+            let projectID = try #require(project?.id)
+            let sessionID = try await store.createSession(
+                in: store.project(projectID)!, title: "instant", prompt: "go")
+            store.openSessionID = sessionID
+            await store.awaitOpenSessionSettled()
+
+            // The settle helper is deadline-bounded now, so a missed attach no longer hangs —
+            // it returns early and this assertion names the failure instead.
+            let lastSeq = try #require(await store.liveSnapshot(sessionID)?.session.lastSeq)
+            #expect(store.observedSeq(sessionID) == lastSeq, "attempt \(attempt) lost events")
+            #expect(!store.openTranscript.isEmpty, "attempt \(attempt) ingested no transcript")
+        }
+    }
+
     @Test func createSessionRunsAndSummarizes() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
