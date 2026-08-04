@@ -112,14 +112,28 @@ public actor CarbonSnapshotter {
                 command: "git write-tree", status: wtResult.status, stderr: wtResult.stderr)
         }
 
-        // 3. Worktree tree via a throwaway index — never touch the session's real index.
+        // 3. Worktree tree via a scratch index — never touch the session's real index. The
+        //    scratch index is PERSISTENT (one file per session, in the worktree's own git dir,
+        //    so `git worktree remove` reclaims it): a throwaway index re-seeded from `branchTip`
+        //    each tick had no stat cache, so `add -A` re-read and re-hashed every tracked and
+        //    untracked byte of the worktree — minutes of CPU/disk per tick on a multi-GB
+        //    checkout, which blew GitRunner's wall-clock bound under load and turned the
+        //    cadence into a kill/retry storm (2026-08-03 canary). Reusing the index makes each
+        //    tick incremental: only files whose stat changed since the last tick are re-hashed.
+        //    Correctness is unchanged — `add -A` converges the index to the worktree's current
+        //    contents (including deletions) no matter what state the index starts in, so the
+        //    `branchTip` seed is only needed once, when the file doesn't exist yet.
         let branchTip = try await git.checked(
             ["rev-parse", "refs/heads/\(context.branch)"], in: wt)
-        let tmpIndex = FileManager.default.temporaryDirectory
-            .appendingPathComponent("carbon-index-\(UUID().uuidString)").path
-        defer { try? FileManager.default.removeItem(atPath: tmpIndex) }
-        let scratchEnv = ["GIT_INDEX_FILE": tmpIndex]
-        try await git.checked(["read-tree", branchTip], in: wt, env: scratchEnv)
+        let scratchIndex = try await scratchIndexPath(worktree: wt)
+        // This actor is the scratch index's only writer and ticks are serial, so a lock file
+        // present now is a leftover from a killed tick (git removes it on SIGTERM, but not
+        // SIGKILL) — swept here so one killed tick can't wedge every later one.
+        try? FileManager.default.removeItem(atPath: scratchIndex + ".lock")
+        let scratchEnv = ["GIT_INDEX_FILE": scratchIndex]
+        if !FileManager.default.fileExists(atPath: scratchIndex) {
+            try await git.checked(["read-tree", branchTip], in: wt, env: scratchEnv)
+        }
         try await git.checked(["add", "-A"], in: wt, env: scratchEnv)
         let worktreeTree = try await git.checked(["write-tree"], in: wt, env: scratchEnv)
 
@@ -280,15 +294,28 @@ public actor CarbonSnapshotter {
     // MARK: - Producer-side GC hook (§7.3 rule 6)
 
     /// On session archive, drop the hidden anchor refs so the repo's own `git gc` can reclaim
-    /// snapshot objects.
+    /// snapshot objects, and the session's persistent scratch index (its worktree usually goes
+    /// with the session, but `repoPath` may outlive it).
     public func dropAnchorRefs(sessionID: String, repoPath: String) async {
         for leaf in ["wt", "idx"] {
             _ = try? await git.run(
                 ["update-ref", "-d", "refs/nucleic/carbon/\(sessionID)/\(leaf)"], in: repoPath)
         }
+        if let scratch = try? await scratchIndexPath(worktree: repoPath) {
+            try? FileManager.default.removeItem(atPath: scratch)
+        }
     }
 
     // MARK: - Plumbing
+
+    /// Where the persistent scratch index for `worktree` lives: inside that worktree's own git
+    /// dir (`.git/worktrees/<name>/` for a linked worktree), so it is per-session, invisible to
+    /// porcelain (the §16 producer invariant), and reclaimed by `git worktree remove`. Losing
+    /// the file is harmless — the next tick re-seeds and pays one full re-hash.
+    private func scratchIndexPath(worktree: String) async throws -> String {
+        let gitDir = try await git.checked(["rev-parse", "--absolute-git-dir"], in: worktree)
+        return (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+    }
 
     private func packObjects(revs: [String], in repoPath: String) async throws -> Data {
         let tmpDir = FileManager.default.temporaryDirectory
