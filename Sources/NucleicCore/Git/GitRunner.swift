@@ -73,21 +73,28 @@ public struct GitRunner: Sendable {
         process.arguments = target.arguments
     }
 
-    /// Wall-clock bound for one invocation. Generous — every local git op finishes orders of
-    /// magnitude faster — because it exists to catch the *pathological* hang (a blocking hook, a
-    /// wedged credential helper), not to police slow-but-honest work. Network ops (clone/fetch/
-    /// push) pass a larger explicit `timeout` at their call sites.
-    public static let defaultTimeout: TimeInterval = 120
+    /// Wall-clock bound for one invocation. Generous because it exists to catch the
+    /// *pathological* hang (a blocking hook, a wedged credential helper), not to police
+    /// slow-but-honest work — killing honest work is strictly worse than waiting, since the
+    /// killed op (a worktree checkout, a ship's `add -A`) fails the whole flow it serves.
+    /// 10 minutes clears the heaviest local ops on a real checkout (a `worktree add` of a
+    /// multi-GB tree, a full-tree re-hash) even on a machine saturated by session builds —
+    /// at 120s those honest ops were regularly killed (2026-08-03 canary). Network ops
+    /// (clone/fetch/push) pass a larger explicit `timeout` at their call sites.
+    public static let defaultTimeout: TimeInterval = 600
 
     @discardableResult
     public func run(
         _ args: [String], in cwd: String, env: [String: String] = [:],
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
+        // Deliberately NOT QoS-clamped (unlike ProcessHost's agent/build children): a git child
+        // here runs under `run`'s hard wall-clock bound, and it is usually work a user or a
+        // control loop is blocked on (worktree creation, ship's `add -A`, the landed-check
+        // diff). A `.utility` clamp confined these to efficiency cores and deprioritized their
+        // I/O; under a session build/test storm that pushed honest multi-GB operations past
+        // the deadline, and every git op in the app died `timedOut` (2026-08-03 canary).
         let process = Process()
-        #if canImport(Darwin)
-        process.qualityOfService = .utility
-        #endif
         try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
@@ -211,10 +218,8 @@ public struct GitRunner: Sendable {
         stdinFile: URL? = nil, stdoutFile: URL? = nil,
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
+        // Not QoS-clamped, for the same reason as `run` (see the comment there).
         let process = Process()
-        #if canImport(Darwin)
-        process.qualityOfService = .utility
-        #endif
         try pointAtExecutable(process, args: args, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
