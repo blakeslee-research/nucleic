@@ -3265,7 +3265,7 @@ struct SessionDetailView: View {
                 }
             }
             .onPreferenceChange(ComposerActionColumnHeightKey.self) { composerActionColumnHeight = $0 }
-            HStack(spacing: 8) {
+            HStack(alignment: .composerControlBar, spacing: 8) {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
@@ -3287,7 +3287,11 @@ struct SessionDetailView: View {
                 // backend metadata is unavailable. The fallback Model/Effort menus are shorter;
                 // without this invariant footprint the composer begins one caption-line lower
                 // and pops up as soon as a routable session finishes loading.
-                ZStack(alignment: .trailing) {
+                // Vertical is pinned to the custom `.composerControlBar` guide (not the default
+                // `.center`) so this ZStack passes the rail's own center through to the outer row
+                // instead of falling back to its own bounding-box center — see the guide's doc
+                // comment for why that distinction matters here.
+                ZStack(alignment: Alignment(horizontal: .trailing, vertical: .composerControlBar)) {
                     composerIntelligenceControlsFootprint
                     if intelligenceRoutingActive {
                         VStack(alignment: .leading, spacing: Self.intelligenceCaptionSpacing) {
@@ -3309,6 +3313,7 @@ struct SessionDetailView: View {
                                     }
                                 },
                                 onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
+                                .alignmentGuide(.composerControlBar) { $0[VerticalAlignment.center] }
                             sessionRouteSelectionPreview
                         }
                         .padding(.top, -Self.intelligenceStackLift)
@@ -3451,6 +3456,7 @@ struct SessionDetailView: View {
             Color.clear.frame(
                 width: IntelligenceSlider.preferredWidth,
                 height: IntelligenceSlider.preferredHeight)
+                .alignmentGuide(.composerControlBar) { $0[VerticalAlignment.center] }
             IntelligenceRoutePreview(model: nil, effort: nil, isPending: false)
         }
         .padding(.top, -Self.intelligenceStackLift)
@@ -4764,6 +4770,19 @@ private struct ComposerActionColumnHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
     }
+}
+
+/// Shared vertical alignment for the composer's control row (Auto/Ship/Attach, the Intelligence
+/// rail, the stash box). Every item but the rail falls back to its own center — SwiftUI's default
+/// for an unmarked view — which is what we want for single-line controls. The rail opts out of
+/// that default (see its `.alignmentGuide` below) so the row aligns on the rail's own center
+/// rather than the center of the taller rail+caption stack; without it, Auto/Ship/Attach drift
+/// down to split the difference with the caption line beneath the rail.
+private extension VerticalAlignment {
+    private struct ComposerControlBarAlignment: AlignmentID {
+        static func defaultValue(in context: ViewDimensions) -> CGFloat { context[VerticalAlignment.center] }
+    }
+    static let composerControlBar = VerticalAlignment(ComposerControlBarAlignment.self)
 }
 
 /// Answer UI for the built-in `AskUserQuestion` tool. Unlike a permission gate,
