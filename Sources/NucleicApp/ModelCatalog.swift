@@ -637,3 +637,46 @@ enum SessionStorageCompressionPolicy: Int, CaseIterable, Identifiable {
         mode == .all ? stored.interval : nil
     }
 }
+
+/// How long a chat may stay *archived* before Nucleic reclaims its session data outright,
+/// bounding disk use across thousands of accumulated chats. Unlike `ArchivedWorktreeCleanupPolicy`
+/// (which only reclaims the git checkout and always keeps the branch) this is a destructive
+/// action by default: with Carbon set to "Optimized" storage the chat, its branch, and its
+/// transcript are deleted outright; with Carbon set to "All Copies" (full-storage) the chat's
+/// storage is compressed in place instead (see `AppStore.sweepExpiredSessionData`) — nothing is
+/// deleted, since full-storage means the user wants everything kept and recoverable. `.never`
+/// (0) turns this off; that's the fallback, since reclaiming worktrees is already
+/// non-destructive and safe to default on, but discarding chat data must be an explicit opt-in.
+enum SessionDataRetentionPolicy: Int, CaseIterable, Identifiable {
+    case never = 0
+    case afterMonth = 2_592_000
+    case after3Months = 7_776_000
+    case after6Months = 15_552_000
+    case afterYear = 31_536_000
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: "Never"
+        case .afterMonth: "After 1 month"
+        case .after3Months: "After 3 months"
+        case .after6Months: "After 6 months"
+        case .afterYear: "After 1 year"
+        }
+    }
+
+    /// Threshold in seconds the `AppStore` sweeps against, or nil to disable.
+    var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
+
+    static let storageKey = "nucleic.sessionDataRetentionPolicy"
+    /// Off by default — reclaiming chat data (deleting it, or even just compressing it) is an
+    /// opt-in choice the user makes in Settings, not a silent background default.
+    static let fallback = SessionDataRetentionPolicy.never
+
+    static var stored: SessionDataRetentionPolicy {
+        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
+        return SessionDataRetentionPolicy(
+            rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+}

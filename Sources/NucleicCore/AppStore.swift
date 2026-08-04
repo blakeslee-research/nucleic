@@ -904,6 +904,21 @@ public final class AppStore: ConflictArbiter {
     /// a mesh transcript request, a transfer — unpacks them transparently.
     public var sessionStorageCompressionInterval: TimeInterval?
 
+    /// How long a chat may stay archived before its session data is reclaimed outright, in
+    /// seconds (set by the app from Settings — `SessionDataRetentionPolicy`). `nil` — the
+    /// "Never" choice — disables the sweep; left `nil` by default (unlike the worktree-cleanup
+    /// interval) because reclaiming a chat's data is destructive-by-default and must be an
+    /// explicit opt-in, not a silent background default for an unconfigured store. What
+    /// "reclaimed" means depends on `carbonFullStorageEnabled` — see `sweepExpiredSessionData`.
+    public var sessionDataRetentionInterval: TimeInterval?
+
+    /// Whether this Mac's Carbon storage role is "All Copies" (full-storage), set by the app
+    /// from the Carbon settings (`CarbonStorageMode`). Governs how `sweepExpiredSessionData`
+    /// reclaims an expired chat: compressed in place when true (full-storage means keep
+    /// everything, recoverable), deleted outright when false (optimized/default — this Mac
+    /// isn't trying to hold everything anyway).
+    public var carbonFullStorageEnabled: Bool = false
+
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
     /// plainly, so the AFM summary work for tool-call groups is skipped entirely.
@@ -3464,6 +3479,15 @@ public final class AppStore: ConflictArbiter {
                 try? await worktrees.discard(worktree, in: project, force: true)
             }
             try? await database.deleteSession(id: session.id)
+            // Deleting the project is permanent for its chats too — drop each one's transcript
+            // files (and compressed archive, if the storage sweep packed it away) plus any
+            // local Carbon-mirror copy, same as a direct `deleteSession`.
+            let sessionDir = transcriptsDir.appendingPathComponent(
+                session.id.rawValue, isDirectory: true)
+            try? FileManager.default.removeItem(at: sessionDir)
+            try? FileManager.default.removeItem(
+                at: SessionStorageArchiver.archiveURL(forSessionDir: sessionDir))
+            await mirrorStore.remove(session.id)
             summaries.removeAll { $0.id == session.id }
             updateAlarm(clearing: session.id)  // the chat is gone — stop ringing for it
             if openSessionID == session.id { openSessionID = nil }
@@ -4003,16 +4027,13 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Tear down an ephemeral chat and reclaim its scratch dir. Reuses the standard `deleteSession`
-    /// teardown (controller discard is a no-op for a worktree-less session), then removes the
-    /// per-session scratch directory. Never broadcasts — ephemeral chats were never shared.
+    /// teardown (controller discard is a no-op for a worktree-less session, and it already removes
+    /// the transcript files), then removes the per-session scratch directory too. Never
+    /// broadcasts — ephemeral chats were never shared.
     public func deleteEphemeralSession(_ id: SessionID) async {
         ephemeralPersistedSessions.remove(id)
         await deleteSession(id)
         EphemeralScratch.remove(base: ephemeralScratchBase, session: id)
-        // deleteSession removes the DB row but leaves the transcript on disk; a discarded scratch
-        // chat leaves nothing behind, so drop its transcript directory too.
-        try? FileManager.default.removeItem(
-            at: transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true))
     }
 
     // MARK: - Session-scoped drivers (for the ephemeral popup window)
@@ -8726,6 +8747,17 @@ public final class AppStore: ConflictArbiter {
         nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         try? await database.deleteSession(id: id)
+        // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
+        // the compressed archive if the storage sweep packed them away, and any Carbon-mirror
+        // copy this Mac cached from a peer; none is reachable once the DB row is gone. (An
+        // in-flight compression of this very session is waited out first so tar can't re-create
+        // the archive after the removal below.)
+        if let compression = sessionCompressionTasks[id] { await compression.value }
+        let sessionDir = transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true)
+        try? FileManager.default.removeItem(at: sessionDir)
+        try? FileManager.default.removeItem(
+            at: SessionStorageArchiver.archiveURL(forSessionDir: sessionDir))
+        await mirrorStore.remove(id)
         summaries.removeAll { $0.id == id }
         updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
@@ -9005,8 +9037,10 @@ public final class AppStore: ConflictArbiter {
                 // granularity is plenty and avoids a second timer.
                 await self?.sweepArchivedWorktrees()
                 // As does compressing long-idle chats' session storage (a day at the
-                // shortest, and off entirely unless the app pushed an interval).
+                // shortest, and off entirely unless the app pushed an interval)…
                 await self?.sweepCompressibleSessionStorage()
+                // …and retention over archived chats' data (a month at the shortest, opt-in).
+                await self?.sweepExpiredSessionData()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -9072,20 +9106,28 @@ public final class AppStore: ConflictArbiter {
     /// — see `setSessionArchived(_:false)`. Worktree-less chats (no `baseSHA` — they ran in the
     /// main checkout) have nothing to remove and are skipped, as is anything whose directory is
     /// already gone. Each reclaim is best-effort; a transient git failure is retried next pass.
+    ///
+    /// Candidates come from `database.loadAllSessions()` — not `persistedSessionRecords`, which
+    /// only holds *active* projects' sessions (`loadSessions` filters on `activeProjectIDs`). A
+    /// session whose project has since been archived (and the app relaunched) would otherwise
+    /// drop out of that map entirely and become permanently unreachable here, silently leaking
+    /// its worktree checkout forever. `projectsByID` resolves archived projects too, so the
+    /// reclaim itself works for them.
     func sweepArchivedWorktrees() async {
         guard let interval = archivedWorktreeCleanupInterval else { return }
         let cutoff = now().addingTimeInterval(-interval)
         // A session mid-transfer must never have its worktree reclaimed/committed-WIP under it
         // (mesh P5) — the transfer owns the worktree until it discards it post-commit.
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
-        for session in persistedSessionRecords.values {
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        for session in allSessions {
             guard !transferring.contains(session.id),
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   session.isCompleted || session.movedToDeviceID != nil,
                   let path = session.worktreePath, let branch = session.branch,
                   let baseSHA = session.baseSHA,
                   FileManager.default.fileExists(atPath: path),
-                  let project = project(session.projectID)
+                  let project = projectsByID[session.projectID]
             else { continue }
             let worktree = Worktree(
                 sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,
@@ -9122,36 +9164,98 @@ public final class AppStore: ConflictArbiter {
         let cutoff = now().addingTimeInterval(-interval)
         // A transferring session's files belong to the transfer until it commits (mesh P5).
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        // All persisted sessions, not `persistedSessionRecords`: that map only holds active
+        // projects' sessions, and an archived project's chats are exactly the long-idle bulk
+        // this sweep exists to shrink (same sourcing rationale as `sweepArchivedWorktrees`).
+        let allSessions = (try? await database.loadAllSessions()) ?? []
         var started = 0
-        for session in persistedSessionRecords.values {
+        for session in allSessions {
             guard started < Self.maxCompressionsPerSweep else { break }
-            let id = session.id
-            guard session.updatedAt <= cutoff,
-                  id != openSessionID,
-                  controllers[id] == nil,
-                  controllerHydrationTasks[id] == nil,
-                  startupHydrationSessions[id] == nil,
-                  sessionCompressionTasks[id] == nil,
-                  !storagePinnedSessions.contains(id),
-                  !transferring.contains(id),
-                  session.projectID != Self.ephemeralProjectID
+            guard session.updatedAt <= cutoff else { continue }
+            if beginSessionStorageCompression(session, transferring: transferring) {
+                started += 1
+            }
+        }
+    }
+
+    /// Start one session's storage compression if every safety guard passes; returns whether a
+    /// tar was actually launched. The guard set is what lets tar run unsupervised: never the
+    /// open chat, never one with a live controller (a turn, a writer, the Carbon producer),
+    /// never one whose hydration is in flight or queued (startup pool), never one an
+    /// out-of-funnel reader has pinned (mesh serving / dashboard repair), never mid-transfer,
+    /// never a scratch chat (their discard-on-close lifecycle owns those files), and only the
+    /// canonical `sessions/<id>/` layout — anything else is left alone rather than guessed at.
+    /// Everything that can *start* reading registers its interest on this same actor first, so
+    /// these checks can't go stale mid-pass. The tar itself runs detached at background
+    /// priority; its main-actor map entry is what `ensureController` (and `deleteSession`)
+    /// await before touching the same files.
+    @discardableResult
+    private func beginSessionStorageCompression(
+        _ session: Session, transferring: Set<SessionID>
+    ) -> Bool {
+        let id = session.id
+        guard id != openSessionID,
+              controllers[id] == nil,
+              controllerHydrationTasks[id] == nil,
+              startupHydrationSessions[id] == nil,
+              sessionCompressionTasks[id] == nil,
+              !storagePinnedSessions.contains(id),
+              !transferring.contains(id),
+              session.projectID != Self.ephemeralProjectID
+        else { return false }
+        let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+        guard dir.lastPathComponent == id.rawValue,
+              FileManager.default.fileExists(atPath: dir.path)
+        else { return false }
+        sessionCompressionTasks[id] = Task { [weak self] in
+            // Best-effort: a failed tar leaves the directory authoritative and the next
+            // pass retries. Detached so neither the archive I/O nor gzip runs a single
+            // cycle on the main actor.
+            await Task.detached(priority: .background) {
+                try? SessionStorageArchiver.compress(sessionDir: dir)
+            }.value
+            self?.sessionCompressionTasks[id] = nil
+        }
+        return true
+    }
+
+    /// The most retention deletions one sweep pass performs. Each is a full `deleteSession`
+    /// (worktree + branch discard, container/VM teardown, DB row) — heavyweight enough that
+    /// the first pass after enabling the policy, facing a months-deep backlog, should drain
+    /// across passes rather than run hundreds of git operations in one gulp.
+    private static let maxRetentionDeletionsPerSweep = 8
+
+    /// One session-data-retention pass (rides the auto-archive loop), bounding how long an
+    /// archived chat's data can sit on disk once `sessionDataRetentionInterval` is set — it's
+    /// opt-in, "Never" by default (see that property's doc). A favorited or currently-open
+    /// chat is always spared, as is anything mid-transfer. What happens to an eligible chat
+    /// depends on the Mac's Carbon storage role (`carbonFullStorageEnabled`):
+    ///   • full-storage ("All Copies") — the chat's storage is compressed in place through the
+    ///     same guarded path the idle-compression sweep uses; nothing is ever deleted, since
+    ///     full-storage means the user wants everything kept and recoverable. (On these Macs
+    ///     the idle sweep has usually packed the chat long before retention comes due — this
+    ///     branch is the backstop for chats that dodged it.)
+    ///   • optimized (default) — the chat is deleted outright via `deleteSession`, which also
+    ///     removes its transcript files, compressed archive, and any local Carbon-mirror copy.
+    ///     This is the literal "delete archived chats after N" the setting promises.
+    /// Candidates come from `database.loadAllSessions()` for the same reason the other storage
+    /// sweeps' do: archived projects' chats must stay reachable here.
+    func sweepExpiredSessionData() async {
+        guard let interval = sessionDataRetentionInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        var deleted = 0
+        for session in allSessions {
+            guard !transferring.contains(session.id), session.id != openSessionID,
+                  session.archived, !session.favorite,
+                  let archivedAt = session.archivedAt, archivedAt <= cutoff
             else { continue }
-            let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
-            // Only the canonical `sessions/<id>/` layout compresses — a transcript that lives
-            // anywhere else (a future layout, a test fixture) is left alone rather than
-            // guessed at with tar.
-            guard dir.lastPathComponent == id.rawValue,
-                  FileManager.default.fileExists(atPath: dir.path)
-            else { continue }
-            started += 1
-            sessionCompressionTasks[id] = Task { [weak self] in
-                // Best-effort: a failed tar leaves the directory authoritative and the next
-                // pass retries. Detached so neither the archive I/O nor gzip runs a single
-                // cycle on the main actor.
-                await Task.detached(priority: .background) {
-                    try? SessionStorageArchiver.compress(sessionDir: dir)
-                }.value
-                self?.sessionCompressionTasks[id] = nil
+            if carbonFullStorageEnabled {
+                beginSessionStorageCompression(session, transferring: transferring)
+            } else if deleted < Self.maxRetentionDeletionsPerSweep {
+                await deleteSession(session.id)
+                deleted += 1
             }
         }
     }

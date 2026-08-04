@@ -203,6 +203,10 @@ struct NucleicApp: App {
             // the role that concentrates the mesh's storage burden (Settings ▸ Carbon).
             store.sessionStorageCompressionInterval =
                 SessionStorageCompressionPolicy.resolvedInterval(mode: CarbonSettings.storedStorageMode)
+            // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
+            // Mac, compresses on an All-Copies one — the role rides along for that branch.
+            store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval
+            store.carbonFullStorageEnabled = CarbonSettings.storedStorageMode == .all
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.

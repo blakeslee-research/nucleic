@@ -118,6 +118,15 @@ public enum SessionStorageArchiver {
             try? fm.removeItem(at: partial)
             throw ArchiveError.emptyArchive(partial.path)
         }
+        // Data-integrity gate: the directory is only removed below if the just-written archive
+        // proves *listable* — a truncated or corrupt gzip stream fails `tar -tzf` here rather
+        // than being discovered at restore time, when the directory is long gone.
+        do {
+            try runTar(["-tzf", partial.path])
+        } catch {
+            try? fm.removeItem(at: partial)
+            throw error
+        }
         // The agent home inside can carry credential material (`.nucleic-git-credentials`),
         // so the archive keeps it owner-only like the directory it replaces.
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partial.path)
