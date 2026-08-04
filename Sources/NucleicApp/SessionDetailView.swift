@@ -1264,7 +1264,7 @@ struct SessionDetailView: View {
     /// the air above the track with the caption's room beneath. The caption still gets a little
     /// dedicated inset under it, where it would otherwise sit nearly on the card's bottom edge.
     /// Both values are applied to the reserved footprint as well, so its invariant height stays exact.
-    private static let intelligenceStackLift: CGFloat = 5
+    private static let intelligenceStackLift: CGFloat = 7
     private static let intelligenceCaptionBottomInset: CGFloat = 3
 
     /// Gap between the Intelligence rail and the model·effort caption it resolves to. Negative on
