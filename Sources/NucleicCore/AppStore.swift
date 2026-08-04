@@ -5287,11 +5287,6 @@ public final class AppStore: ConflictArbiter {
         _ sessionID: SessionID, controller: SessionController, held: Set<String>
     ) async throws -> HeldPathDisposition {
         let unmerged = Set(try await controller.unmergedFiles())
-        var materialized = materializedLockWork[sessionID] ?? [:]
-        defer {
-            materialized = materialized.filter { held.contains($0.key) }  // prune to the live set
-            materializedLockWork[sessionID] = materialized.isEmpty ? nil : materialized
-        }
         // Does a held path still have unmerged work under (or at) it? Matched by directory-aware
         // OVERLAP, not string equality, because the two sides speak different vocabularies:
         //
@@ -5304,12 +5299,20 @@ public final class AppStore: ConflictArbiter {
         //
         // `pathsOverlap` is componentwise, so `src` still never matches `src2/x` (Conflict.swift).
         //
-        // Computed ONCE as a set, not as a `held × unmerged` scan per query: this method runs on
-        // the MainActor every reconcile pass (3s cadence while any lock is held) and used to ask
-        // the overlap question three times per held path — on a heavily diverged trunk that pinned
-        // the main thread for tens of seconds per pass, freezing transcripts and starving the
-        // spawn path into its 60s no-output watchdog (hang-reports 2026-07-28).
-        let divergent = Self.divergentHeldPaths(held: held, unmerged: unmerged)
+        // Computed ONCE, and OFF the MainActor. `unmerged` is the session's ENTIRE divergence from
+        // its parent, so this scales with the repo rather than with the lock table — unbounded pure
+        // CPU that the 3s poll must never spend on the main thread, however cheap the per-path work
+        // gets (hang-reports 2026-07-28 and 2026-08-03). Placed immediately after the
+        // `unmergedFiles` await deliberately: the suspension it adds is adjacent to one already
+        // there, so it opens no new interleaving window against `materializedLockWork` below.
+        let divergent = await Task.detached(priority: .utility) {
+            Self.divergentHeldPaths(held: held, unmerged: unmerged)
+        }.value
+        var materialized = materializedLockWork[sessionID] ?? [:]
+        defer {
+            materialized = materialized.filter { held.contains($0.key) }  // prune to the live set
+            materializedLockWork[sessionID] = materialized.isEmpty ? nil : materialized
+        }
         func diverges(_ heldPath: String) -> Bool { divergent.contains(heldPath) }
         // Arm: any held path observed diverging now, stamped with the parent's blob at this moment.
         let newlyDiffering = held.filter { materialized[$0] == nil && diverges($0) }
@@ -5341,58 +5344,42 @@ public final class AppStore: ConflictArbiter {
         return result
     }
 
-    /// The subset of `held` overlapping some unmerged path — same componentwise semantics as
-    /// `ConflictDetector.pathsOverlap` (a held path diverges when unmerged work sits at it, under
-    /// it, or at a path above it, e.g. a submodule gitlink), but computed in
-    /// O((held + unmerged) · depth) with two hash sets instead of the `held × unmerged`
-    /// cross-product the reconcile poll used to burn the main thread on.
+    /// The subset of `held` overlapping some unmerged path — a held path diverges when unmerged
+    /// work sits at it, under it (a held DIRECTORY), or at a path above it (a file inside a
+    /// submodule, which git reports only as its gitlink). Componentwise via
+    /// `ConflictDetector.pathsOverlap`, so `src` still never matches `src2/x` (Conflict.swift).
+    ///
+    /// **Sized for the poll, not for elegance.** `unmerged` is the holder's whole divergence from
+    /// its parent — thousands of paths on a busy trunk — while `held` is the lock table's handful.
+    /// So the work here must stay proportional to `held`:
+    ///
+    /// - The hash lookup answers the overwhelmingly common case (a held FILE that git reported
+    ///   verbatim) without examining `unmerged` at all.
+    /// - Only what's left — held directories, gitlinks, non-canonical spellings — falls through to
+    ///   the componentwise scan, which `pathsOverlap` runs allocation-free over UTF-8 in place and
+    ///   which short-circuits at the first overlapping path.
+    ///
+    /// The predecessor inverted that budget: it canonicalized and indexed every ancestor of every
+    /// *unmerged* path, so the per-path cost — a `String.contains("//")` that binds to
+    /// **Foundation**'s locale-aware `range(of:options:range:locale:)`, plus a fresh `String` per
+    /// component — was paid thousands of times per pass instead of tens. The 2026-08-03T11:29 hang
+    /// report caught that pinning the main thread with 321 of its 436 samples inside this one
+    /// function (137 in Foundation's `contains` alone), stalling the sidebar and the new-session
+    /// path behind a poll that re-fires every 3s.
     nonisolated static func divergentHeldPaths(
         held: Set<String>, unmerged: Set<String>
     ) -> Set<String> {
         guard !held.isEmpty, !unmerged.isEmpty else { return [] }
-        // The form `pathsOverlap` effectively compares: components joined by single slashes.
-        // Paths from git and the lock table are already canonical; only allocate when not.
-        func canonical(_ p: String) -> String {
-            if !p.hasPrefix("/") && !p.hasSuffix("/") && !p.contains("//") { return p }
-            return p.split(separator: "/").joined(separator: "/")
-        }
-        var unmergedCanon = Set<String>(minimumCapacity: unmerged.count)
-        var unmergedAncestors = Set<String>()  // every proper component-prefix of an unmerged path
-        // An all-slash path has zero components, which `pathsOverlap` treats as a universal prefix.
-        var unmergedMatchesAll = false
-        for u in unmerged {
-            guard !u.isEmpty else { continue }
-            let cu = canonical(u)
-            guard !cu.isEmpty else {
-                unmergedMatchesAll = true
-                continue
-            }
-            unmergedCanon.insert(cu)
-            var searchFrom = cu.startIndex
-            while let slashIdx = cu[searchFrom...].firstIndex(of: "/") {
-                unmergedAncestors.insert(String(cu[..<slashIdx]))
-                searchFrom = cu.index(after: slashIdx)
-            }
-        }
         var result: Set<String> = []
+        var needsScan: [String] = []
         for h in held {
-            guard !h.isEmpty else { continue }
-            let ch = canonical(h)
-            if unmergedMatchesAll || ch.isEmpty  // zero-component held path: universal prefix
-                || unmergedCanon.contains(ch)  // exact file/gitlink match
-                || unmergedAncestors.contains(ch) {  // held DIRECTORY with unmerged work under it
-                result.insert(h)
-                continue
-            }
-            // Held path INSIDE a path git reported (a file within a submodule's gitlink).
-            var searchFrom = ch.startIndex
-            while let slashIdx = ch[searchFrom...].firstIndex(of: "/") {
-                if unmergedCanon.contains(String(ch[..<slashIdx])) {
-                    result.insert(h)
-                    break
-                }
-                searchFrom = ch.index(after: slashIdx)
-            }
+            // A non-empty held path git reported verbatim overlaps itself — no scan needed.
+            // The emptiness guard matters: `pathsOverlap("", "")` is false, so an empty held
+            // path must NOT be resolved by an empty unmerged entry it happens to equal.
+            if !h.isEmpty, unmerged.contains(h) { result.insert(h) } else { needsScan.append(h) }
+        }
+        for h in needsScan where unmerged.contains(where: { ConflictDetector.pathsOverlap(h, $0) }) {
+            result.insert(h)
         }
         return result
     }
