@@ -179,14 +179,16 @@ private struct NPClientConfiguration: Decodable {
 private struct NPLocalRendezvous: Decodable {
     let host: String
     let port: Int
+    let hostID: String?
     let secret: Data
 
-    private enum CodingKeys: String, CodingKey { case host, port, psk, localPSK }
+    private enum CodingKeys: String, CodingKey { case host, port, hostID, psk, localPSK }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? "127.0.0.1"
         port = try c.decode(Int.self, forKey: .port)
+        hostID = try c.decodeIfPresent(String.self, forKey: .hostID)
         let encoded = try c.decodeIfPresent(String.self, forKey: .psk)
             ?? c.decode(String.self, forKey: .localPSK)
         guard let secret = Data(base64Encoded: encoded), secret.count == 32 else {
@@ -321,10 +323,17 @@ private final class NPClientHandle: @unchecked Sendable {
             emitFailure("rendezvous port is out of range")
             return npInvalidArgument
         }
+        // The rendezvous PSK bootstraps the first launch. Once pairing succeeds the host
+        // consumes that one-time secret, so later renderer launches MUST use IK reconnect with
+        // the host key the DLL persisted. `hostID` selects the right pin in a multi-host app;
+        // an older rendezvous without it retains the original first-pair behavior.
+        let pinnedKey = rendezvous.hostID.flatMap { hostID in
+            lock.withLock { pins[hostID] }
+        }
         return begin(NPConnectionSpec(
             endpoint: .tcp(host: rendezvous.host, port: rendezvous.port),
-            transport: .lan, hostStaticKey: Data(),
-            mode: .pair(secret: rendezvous.secret)))
+            transport: .lan, hostStaticKey: pinnedKey ?? Data(),
+            mode: pinnedKey == nil ? .pair(secret: rendezvous.secret) : .reconnect))
     }
 
     func connectRemote(_ endpoint: NPRemoteEndpoint) -> Int32 {

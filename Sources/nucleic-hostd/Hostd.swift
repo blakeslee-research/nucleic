@@ -9,10 +9,7 @@ import WinSDK
 // client. Shares its bring-up with nucleicd via `NucleicHeadless`; everything below is the
 // hostd personality — single-instance guard, broker/engine wiring, console-signal shutdown.
 //
-// Still to land here (per §11, with their work items): the local renderer loopback listener +
-// rendezvous file with owner-only DACL (items 10–11 — needs the renderer protocol DLL's local
-// pairing path), DNS-SD advertise over dnsapi (item 13), and the post-reattach
-// `ContainerManager.reconcile` sweep.
+// Still to land here (per §11, with their work items): DNS-SD advertise over dnsapi (item 13).
 @main
 @MainActor
 struct Hostd {
@@ -79,12 +76,18 @@ struct Hostd {
             // Windows; "PC" is the last-resort label.
             store.syncHostName = env["COMPUTERNAME"] ?? "PC"
         }
+        store.meshSelfKind = PeerKind(rawValue: "windows")
 
         await NucleicHeadless.loadPersistentState(store)
 
         // Unlike nucleicd's relay-only default, a desktop host serves its own LAN first (§11).
         if env["NUCLEIC_SYNC_TRANSPORTS"] == nil { setenv("NUCLEIC_SYNC_TRANSPORTS", "lan,relay", 1) }
-        await store.startSyncServer()
+        // The WinUI process is a renderer, not an authority. It enters the SAME SyncHost as
+        // remote clients over a loopback-only NIO listener, then uses the ordinary Noise/CBOR
+        // path through NucleicProtocolC.dll. The listener is supplemental because Windows has
+        // no Network.framework LAN listener yet; relay can still come up independently.
+        let localRendererListener = NIOLocalSyncListener()
+        await store.startSyncServer(additionalListeners: [localRendererListener])
         for (transport, failure) in store.syncTransportHealth.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             log("transport \(transport.rawValue) failed: \(failure)")
         }
@@ -92,9 +95,27 @@ struct Hostd {
             fail("sync server failed to start — no transport could listen")
         }
 
+        guard let localPort = localRendererListener.assignedPort,
+              let localPSK = await store.beginLocalRendererPairing(port: localPort),
+              let hostID = store.syncHostID else {
+            fail("local renderer listener failed to publish a rendezvous endpoint")
+        }
+        let rendezvousURL = NucleicPaths.runDirectory.appendingPathComponent("hostd.json")
+        do {
+            try SecretFile.createDirectory(at: NucleicPaths.runDirectory)
+            let rendezvous = HostdRendezvous(
+                pid: ProcessInfo.processInfo.processIdentifier,
+                host: "127.0.0.1", port: localPort,
+                localPSK: localPSK.base64EncodedString(), hostID: hostID)
+            try SecretFile.write(try JSONEncoder().encode(rendezvous), to: rendezvousURL)
+        } catch {
+            fail("could not publish owner-only renderer rendezvous: \(error)")
+        }
+
         log("nucleic-hostd up — host \(store.syncHostID ?? "?") (\(store.syncHostName))")
         log("listening on: \(store.syncActiveTransports.map(\.rawValue).sorted().joined(separator: ", "))")
         log("data dir: \(support.path)")
+        log("renderer rendezvous: \(rendezvousURL.path) (127.0.0.1:\(localPort))")
 
         // Console-signal shutdown (§2.4): CTRL_CLOSE/LOGOFF/SHUTDOWN route into the same
         // graceful path nucleicd drives from SIGTERM — transcripts flush, the relay socket
@@ -103,6 +124,7 @@ struct Hostd {
             Task { @MainActor in
                 log("shutting down")
                 PowerBlocker.release()
+                removeRendezvous(rendezvousURL)
                 await store.stopSyncServer()
                 await broker.shutdown()
                 exit(0)
@@ -151,10 +173,27 @@ struct Hostd {
         FileHandle.standardError.write(Data("nucleic-hostd: \(message)\n".utf8))
     }
 
+    private static func removeRendezvous(_ url: URL) {
+        // Only unlink a file that still names this process. The named mutex prevents a normal
+        // successor overlap, but the identity check also tolerates a manually replaced file.
+        guard let data = try? Data(contentsOf: url),
+              let record = try? JSONDecoder().decode(HostdRendezvous.self, from: data),
+              record.pid == ProcessInfo.processInfo.processIdentifier else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     private static func fail(_ message: String) -> Never {
         FileHandle.standardError.write(Data("nucleic-hostd: FATAL \(message)\n".utf8))
         exit(1)
     }
+}
+
+private struct HostdRendezvous: Codable {
+    let pid: Int32
+    let host: String
+    let port: UInt16
+    let localPSK: String
+    let hostID: String
 }
 
 /// The engine reference the broker's event closures need before the engine exists (the client

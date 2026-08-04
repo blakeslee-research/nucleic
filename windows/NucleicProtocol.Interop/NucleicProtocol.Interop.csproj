@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Managed ownership/lifetime layer over NucleicProtocolC.dll (WINDOWS_PORT §6/§7).
+       Kept free of WinUI so its ABI and golden-fixture tests run on Linux too. -->
+  <PropertyGroup>
+    <RootNamespace>NucleicProtocol.Interop</RootNamespace>
+    <AssemblyName>NucleicProtocol.Interop</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+</Project>

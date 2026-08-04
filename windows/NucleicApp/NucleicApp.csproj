@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Cross-platform-testable renderer/application core for item 11. The WinUI executable and
+       XAML screens layer onto this project in item 12; no canonical host state lives here. -->
+  <PropertyGroup>
+    <RootNamespace>NucleicApp</RootNamespace>
+    <AssemblyName>NucleicApp.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../NucleicProtocol.Interop/NucleicProtocol.Interop.csproj" />
+  </ItemGroup>
+
+</Project>

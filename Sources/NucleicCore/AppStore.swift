@@ -11184,7 +11184,7 @@ public final class AppStore: ConflictArbiter {
     /// listen does the start fail. Idempotent; single-flight (the tailnet path awaits a
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
-    public func startSyncServer() async {
+    public func startSyncServer(additionalListeners: [any SyncListener] = []) async {
         guard syncHost == nil, !syncStartInFlight else {
             // A follow-up start while one is already in flight supersedes any stop that raced
             // in between (restartIfRunning's stop→start pair landing mid-start): the in-flight
@@ -11279,7 +11279,7 @@ public final class AppStore: ConflictArbiter {
                 children.append((.relay, relayListener))
                 if let initialFailure { health[.relay] = initialFailure }
             }
-            guard !children.isEmpty else {
+            guard !children.isEmpty || !additionalListeners.isEmpty else {
                 syncTransportHealth = health
                 lastError = "Couldn't start remote access: "
                     + (health.values.first ?? "no connection methods are enabled.")
@@ -11291,10 +11291,15 @@ public final class AppStore: ConflictArbiter {
             // sync host's executor mid-`start`, so it records into a locked box the commit
             // point below reads — not directly into observable state (ordering race).
             let transports = children.map(\.transport)
+            let listeners = children.map(\.listener) + additionalListeners
             let startFailures = TransportFailureBox()
-            let listener: any SyncListener = children.count == 1
-                ? children[0].listener
-                : CompositeSyncListener(children.map(\.listener)) { index, error in
+            let listener: any SyncListener = listeners.count == 1
+                ? listeners[0]
+                : CompositeSyncListener(listeners) { index, error in
+                    // Supplemental listeners (currently hostd's loopback renderer endpoint) are
+                    // not user-selectable remote transports, so they have no Settings health row.
+                    // Their owner checks their published endpoint after this start completes.
+                    guard index < transports.count else { return }
                     startFailures.record(transports[index], "\(error.localizedDescription)")
                 }
 
@@ -12546,6 +12551,19 @@ public final class AppStore: ConflictArbiter {
             tailnetPort: tailnetActive ? syncTailnetListener?.port : nil,
             relay: relay)
         pairingQR = try? payload.qrString()
+    }
+
+    /// Arm the one-time PSK used by hostd's owner-only local rendezvous file.
+    ///
+    /// A renderer that has already paired reconnects by its persisted host pin and ignores this
+    /// PSK. A fresh renderer uses it for XXpsk0, after which the ordinary `SyncHost` pairing
+    /// lifecycle consumes it. Keeping this on the same host (rather than standing up a second
+    /// sync authority) gives local and remote renderers one roster and one broadcast stream.
+    public func beginLocalRendererPairing(port: UInt16) async -> Data? {
+        guard let syncHost else { return nil }
+        let payload = await syncHost.beginPairing(
+            lanHost: "127.0.0.1", lanPort: port, transport: .lan)
+        return payload.pairingSecret
     }
 
     public func endPairing() async {
