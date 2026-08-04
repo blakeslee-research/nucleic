@@ -10247,7 +10247,15 @@ public final class AppStore: ConflictArbiter {
         Session(
             id: s.sessionID, projectID: ProjectID(rawValue: s.projectID), backend: s.backend,
             title: s.title, status: s.status, worktreePath: nil, branch: s.branch,
-            model: s.model, effort: s.effort, lastSeq: s.lastSeq, transcriptPath: "",
+            model: s.model, effort: s.effort,
+            // Carry the owner's routing provenance too. `model`/`effort` are only the *result*
+            // of a route; the composer's Intelligence rail seeds from the level and purpose that
+            // produced them. Dropping them here made a mirrored chat's rail guess its stop by
+            // matching the pair back through the route table — many stops share a model, so it
+            // guessed wrong — and made every remote chat read as a manual pin (`routedPurpose`
+            // nil), which is exactly the "the bar doesn't match the model" the summary describes.
+            routedPurpose: s.routedPurpose, routedLevel: s.routedLevel,
+            lastSeq: s.lastSeq, transcriptPath: "",
             diffStat: s.diffStat,
             // Carry the owner's automation truth — the header renders these, and a default
             // `auto: false` here made the detail view's control-project reconcile fire a

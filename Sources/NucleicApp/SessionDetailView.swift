@@ -182,6 +182,11 @@ struct SessionDetailView: View {
     /// stashing, and the “automatic routing” menu state do not mistake latency for a manual pin.
     @State private var sliderRoutedModel: String?
     @State private var sliderRoutedEffort: String?
+    /// The chat the composer last set itself up for — distinct from the *seed*, which reruns
+    /// whenever this chat's record arrives (see `railSeedIdentity`). The once-per-chat work
+    /// (orchestra glow, Context Switch's watcher) keys off this so a late-arriving record
+    /// re-derives the rail without also restarting them.
+    @State private var railSetupSession: SessionID?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
 
@@ -384,34 +389,26 @@ struct SessionDetailView: View {
                 withAnimation { summaryExpanded = true }
             }
         }
-        // Re-arm the composer's orchestra glow for whichever chat is on screen — a fresh chat (or a
-        // switch back to one that already ran an orchestra turn) starts the announcement over.
-        .onChange(of: store.openSessionID, initial: true) { _, id in
-            orchestraGlowSession = id
-            orchestraTurnStarted = false
-            orchestraTurnElapsed = false
-            let purpose = session?.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
-            lockedRoutedPurpose = purpose
-            if let raw = session?.routedLevel, let recorded = IntelligenceLevel(rawValue: raw) {
-                sliderIntelligenceLevel = recorded
-            } else {
-                sliderIntelligenceLevel = closestSessionIntelligenceLevel(
-                    toModel: effectiveModel,
-                    effort: effectiveEffort,
-                    purpose: purpose)
+        // Point the composer at whichever chat is on screen: seed the Intelligence rail from that
+        // chat's own routing facts, re-arm the orchestra glow (a fresh chat — or a switch back to
+        // one that already ran an orchestra turn — starts the announcement over), and give Context
+        // Switch a watcher scoped to it. Keyed on `railSeedIdentity` rather than the open id alone
+        // so the seed also runs when the chat's record lands after the open; the glow and the
+        // watcher belong to the chat itself, so they stay behind the `railSetupSession` gate.
+        .onChange(of: railSeedIdentity, initial: true) { _, _ in
+            // Once per chat: re-arm the orchestra glow and hand Context Switch a fresh watcher.
+            if railSetupSession != store.openSessionID {
+                railSetupSession = store.openSessionID
+                orchestraGlowSession = store.openSessionID
+                orchestraTurnStarted = false
+                orchestraTurnElapsed = false
+                contextSwitchPurposeService = PromptPurposeService(
+                    intelligence: store.intelligence,
+                    modelClassifier: store.purposeModelClassifier,
+                    escalation: nil,
+                    classificationScope: .localOnly)
             }
-            sliderIntelligenceLevelPreview = nil
-            sliderOrchestraSelected = isOrchestra
-            sliderOrchestraPreview = nil
-            clearSessionManualSelection()
-            clearSessionRoutedSelection()
-            preComposerOverrideIntelligenceLevel = nil
-            preComposerOverrideOrchestraSelected = nil
-            contextSwitchPurposeService = PromptPurposeService(
-                intelligence: store.intelligence,
-                modelClassifier: store.purposeModelClassifier,
-                escalation: nil,
-                classificationScope: .localOnly)
+            seedIntelligenceRail()
         }
         // Context Switch classifies only after the session/controller eligibility gate passes.
         // The id-keyed task is cancelled and restarted across edits, chat changes, status changes,
@@ -1264,6 +1261,47 @@ struct SessionDetailView: View {
         }
     }
 
+    /// The two halves the Intelligence rail seeds from: the chat that's open, and the record we
+    /// actually hold for it. Keyed as a pair because the record can land a beat *after* the open —
+    /// a mesh chat projected from a peer's summary, a chat opened before it's persisted, a cold
+    /// open. Until it does there is nothing to route against (`routedResolution` resolves nothing
+    /// for every level), so a seed that ran only on the open edge left the rail parked wherever the
+    /// *previous* chat had it, naming a model this chat doesn't run. Watching both makes the seed
+    /// re-run the moment the record arrives — and only then, since a reload that replaces the
+    /// record with the same id leaves the pair unchanged.
+    private var railSeedIdentity: String {
+        (store.openSessionID?.rawValue ?? "none") + "|" + (session?.id.rawValue ?? "pending")
+    }
+
+    /// Point the rail — and the model · effort caption under it — at the chat that is actually on
+    /// screen. Everything it touches is per-chat state, so it is safe to repeat: re-running it
+    /// re-derives the same stop from the same facts.
+    private func seedIntelligenceRail() {
+        let purpose = session?.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+        lockedRoutedPurpose = purpose
+        if let raw = session?.routedLevel, let recorded = IntelligenceLevel(rawValue: raw) {
+            sliderIntelligenceLevel = recorded
+        } else {
+            // No recorded stop (a chat started before routing, or with a model pinned by hand), so
+            // the position is inferred from the pair. Anchor that inference on the app-wide default
+            // rather than the rail's current value: the rail is still showing the chat we are
+            // leaving, and letting it break ties made a chat's stop depend on what was open before
+            // it — the same chat landing on different stops on different visits.
+            sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+                toModel: effectiveModel,
+                effort: effectiveEffort,
+                purpose: purpose,
+                anchoredAt: ModelCatalog.storedDefaultIntelligenceLevel)
+        }
+        sliderIntelligenceLevelPreview = nil
+        sliderOrchestraSelected = isOrchestra
+        sliderOrchestraPreview = nil
+        clearSessionManualSelection()
+        clearSessionRoutedSelection()
+        preComposerOverrideIntelligenceLevel = nil
+        preComposerOverrideOrchestraSelected = nil
+    }
+
     private func closestSessionSupportedEffort(to effort: String, for model: String) -> String {
         let supported = ModelCatalog.efforts(for: model, codexPro: store.isCodexPro)
         if supported.contains(effort) { return effort }
@@ -1276,13 +1314,25 @@ struct SessionDetailView: View {
         } ?? ModelCatalog.clampedEffort(effort, for: model, codexPro: store.isCodexPro)
     }
 
+    /// The rail stop whose route best reproduces a concrete `model`/`effort` pair.
+    ///
+    /// `anchor` breaks ties between stops that score identically on the pair itself (several stops
+    /// legitimately resolve to the same model), and is also what's returned when nothing resolves
+    /// at all — before the chat's record has arrived, there is no backend to route against and
+    /// every candidate is skipped. It defaults to the rail's current position, which is right when
+    /// the user is nudging the chat they're already looking at (a manual pick, a typed
+    /// `/override:`). It is *wrong* when seeding a chat that just opened: the rail still holds the
+    /// outgoing chat's stop, so anchoring there leaks the previous chat's position into this one.
+    /// `seedIntelligenceRail` therefore passes a session-independent anchor.
     private func closestSessionIntelligenceLevel(
         toModel model: String,
         effort: String,
-        purpose: PromptPurpose
+        purpose: PromptPurpose,
+        anchoredAt anchor: IntelligenceLevel? = nil
     ) -> IntelligenceLevel {
         let requestedBackend = BackendID.forModel(model)
-        var closest = sliderIntelligenceLevel
+        let anchor = anchor ?? sliderIntelligenceLevel
+        var closest = anchor
         var closestScore: [Int]?
 
         for level in IntelligenceLevel.allCases {
@@ -1293,7 +1343,7 @@ struct SessionDetailView: View {
                 abs(IntelligenceRouter.costTier(of: candidate.model)
                     - IntelligenceRouter.costTier(of: model)),
                 abs(sessionEffortRank(candidate.effort) - sessionEffortRank(effort)),
-                abs(level.rawValue - sliderIntelligenceLevel.rawValue),
+                abs(level.rawValue - anchor.rawValue),
             ]
             if closestScore == nil || score.lexicographicallyPrecedes(closestScore!) {
                 closest = level
