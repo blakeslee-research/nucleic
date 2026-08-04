@@ -559,7 +559,7 @@ private struct DownloadBar: View {
 /// blink. Animations are keyed to `fraction`/`tint` (not the view identity), so a meter appearing
 /// for the first time — when its first probe lands — renders at its true value instead of sweeping
 /// up from zero.
-private struct ResourceMeter: View {
+struct ResourceMeter: View {
     @Environment(\.appPalette) private var palette
     let label: String
     let percent: Double
@@ -622,6 +622,9 @@ struct MacVMRow: View {
     @State private var stopping = false
     /// Flipped once `stopping` begins to kick off the icon's continuous rotation.
     @State private var spinning = false
+    /// Toggled by tapping the identity row; gates the CPU/RAM meters below so they read as a
+    /// deliberate disclosure rather than always-on chrome.
+    @State private var expanded = false
 
     /// The row's subtext: the guest OS ("macOS"/"Linux"), with an activity note (a system-managed
     /// VM's "Installing apps…") or the lifecycle status folded in so that state isn't lost when the dot
@@ -672,6 +675,11 @@ struct MacVMRow: View {
                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
+                if case .running = vm.status, vm.usage != nil {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
                 if vm.sessionID != nil {
                     Button("Observe", systemImage: "display") { onObserve() }
                         .buttonStyle(.borderless).font(.caption).controlSize(.small)
@@ -702,19 +710,27 @@ struct MacVMRow: View {
                     .help("Stop this VM now to free its memory. Its chat reboots it on the next turn.")
                 }
             }
-            // Live meters for a running guest; a "Resuming…" indicator while thawing — where the CPU is
-            // stopped and a live meter would be stale. Suspended and booting show neither: the paused-circle
-            // glyph + "Suspended" subtext (or the dot + "Booting…" subtext) already carry those states.
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard case .running = vm.status, vm.usage != nil else { return }
+                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+            }
+            // Live meters for a running guest, revealed by tapping the row above; a "Resuming…"
+            // indicator while thawing — where the CPU is stopped and a live meter would be stale.
+            // Suspended and booting show neither: the paused-circle glyph + "Suspended" subtext (or
+            // the dot + "Booting…" subtext) already carry those states.
             switch vm.status {
             case .running:
-                // Meters appear once the first background probe lands (nil until then, so no all-zero bars).
-                if let usage = vm.usage {
+                // Meters appear once the first background probe lands (nil until then, so no all-zero
+                // bars) AND the row has been tapped open.
+                if expanded, let usage = vm.usage {
                     VStack(spacing: 4) {
                         ResourceMeter(label: "CPU", percent: usage.cpuPercent)
                         ResourceMeter(
                             label: "RAM", percent: usage.memoryPercent,
                             detail: Self.memoryDetail(usage))
                     }
+                    .padding(.leading, 14)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             case .resuming:
@@ -728,6 +744,7 @@ struct MacVMRow: View {
         }
         .animation(.easeInOut(duration: 0.28), value: vm.status)
         .animation(.easeInOut(duration: 0.28), value: vm.usage != nil)
+        .animation(.easeInOut(duration: 0.28), value: expanded)
         .help(vm.name)
     }
 
