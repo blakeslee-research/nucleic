@@ -79,7 +79,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// MCP timeouts for the spawned CLI. Two knobs with deliberately different values:
     ///
     /// * `MCP_TOOL_TIMEOUT` — per *tool call*. Our gated calls (`approve`, `AskUserQuestion`,
-    ///   `check_conflict`, `host_exec`) SUSPEND until a human responds, which may be many minutes
+    ///   `host_exec`) SUSPEND until a human responds, which may be many minutes
     ///   if they step away. The CLI's default would abandon the suspended call and let the model
     ///   proceed *without* an answer (observed as questions/approvals "timing out"), so this stays
     ///   pinned to Node's max delay (~24.8 days, the largest `setTimeout` accepts before it wraps).
@@ -193,8 +193,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// tool is exposed so the agent runs Mac-only work in this session's own isolated macOS VM (see
     /// docs/MACOS_VM.md). `nil` (tests / no service) → the tool is never advertised.
     private let macVMManager: MacVMManager?
-    /// Optional conflict coordinator. When set, the `check_conflict` MCP tool is exposed and
-    /// the agent is instructed to consult it before editing (internal project management).
+    /// Optional conflict coordinator used by the edit gate (internal project management).
     private let conflictCoordinator: ConflictCoordinator?
     /// Optional provider for Nucleic's mediated Claude subscription access token, refreshed on
     /// demand. A HOST-run turn (no container) would otherwise let `claude` read its OWN credential
@@ -553,14 +552,6 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     /// Register every agent-callable Nucleic tool whose semantics are provider-neutral.
     func registerNucleicTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
-        if let conflictCoordinator {
-            let sid = run.sessionID
-            await server.registerConflict(token: token) { call in
-                let outcome = await conflictCoordinator.arbitrate(
-                    sessionID: sid, task: call.task, files: call.files)
-                return MCPApprovalServer.ConflictReply(resolution: outcome.resolution)
-            }
-        }
         await registerPlatformTools(on: server, token: token, run: run)
         // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
         // provider-native background tasks, so Nucleic enforces the configured worker model and
@@ -1014,12 +1005,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             if let settings = configuration.settings {
                 args += ["--settings", settings]
             }
-            // Pre-allow `check_conflict` so an agent that consults it directly never
-            // round-trips through the approval prompt (it's a query, not a gated action).
             var allowedTools = configuration.allowedTools
-            if conflictCoordinator != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedConflictToolName)
-            }
             // Pre-allow `host_exec` so the call reaches our handler directly instead of
             // Claude's permission path — our handler is the sole gate, so `auto` mode can
             // never auto-approve it (HOST_EXEC).
@@ -3933,7 +3919,7 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     /// Forward a ground-truth git op reported by the in-container interceptor shim (hopped onto
     /// this actor from the fire-and-forget `/git-event` handler) to the host via the shared
-    /// `ConflictCoordinator` — the same seam `check_conflict` uses. `AppStore` owns the
+    /// `ConflictCoordinator`. `AppStore` owns the
     /// semantics: releasing file locks the moment a merge lands ([[git-event]] → the lock
     /// system) and recording an agent-performed merge as an autoship ship. Best-effort: dropped
     /// when there's no coordinator (pipeline tests).

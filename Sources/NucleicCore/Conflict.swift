@@ -4,11 +4,10 @@ import Foundation
 //
 // Nucleic runs agents in parallel, each isolated in its own worktree, so edits
 // never physically collide — but two agents working the same files (or area)
-// produce work that fights at integration time. Before an agent starts a distinct
-// task it asks Nucleic (via the `check_conflict` MCP tool) whether the task overlaps
-// another *currently active* agent's work; if so, the user gets a Defer / Cancel /
-// Override prompt. This file holds the pure, model-free detector and the seam
-// (`ConflictArbiter`) the backend calls into.
+// produce work that fights at integration time. The edit gate checks each write
+// against other *currently active* agents' work; if it overlaps, the user gets a
+// Defer / Cancel / Override prompt. This file holds the pure, model-free detector
+// and the seam (`ConflictArbiter`) the backend calls into.
 
 /// The task an agent is about to start: a one-line description plus the
 /// repo-relative paths/areas it expects to touch (its best guess up front).
@@ -196,11 +195,11 @@ public struct LockQueueSnapshot: Sendable, Equatable {
     public var isEmpty: Bool { files.isEmpty && waiters.isEmpty && releasing.isEmpty }
 }
 
-/// The seam the backend's `check_conflict` handler calls. `AppStore` (which alone
-/// knows every session) conforms; the shared `ConflictCoordinator` forwards to it.
+/// The seam the backend's edit gate calls. `AppStore` (which alone knows every
+/// session) conforms; the shared `ConflictCoordinator` forwards to it.
 public protocol ConflictArbiter: AnyObject, Sendable {
     /// `toolUseID` is the id of the edit tool call requesting these files, when the backend knows
-    /// it (the real edit gate; `nil` for the pre-edit `check_conflict` probe). It lets the arbiter
+    /// it (the real edit gate; `nil` when no tool call is being attributed). It lets the arbiter
     /// attribute the lock-lifecycle notes it emits to that edit, so a subagent's lock notes nest in
     /// its transcript card rather than leaking into the main transcript.
     @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String], toolUseID: String?) async -> ArbitrationOutcome

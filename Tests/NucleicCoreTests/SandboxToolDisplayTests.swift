@@ -56,7 +56,6 @@ struct SandboxToolDisplayTests {
     @Test func gateLabelNamesEveryToolWithoutInventing() {
         #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__mac_vm_exec") == "macOS VM")
         #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__host_exec") == "host_exec")
-        #expect(SandboxToolDisplay.gateLabel(for: "mcp__nucleic__check_conflict") == "check_conflict")
         #expect(SandboxToolDisplay.gateLabel(for: "Read") == "Read")
     }
 

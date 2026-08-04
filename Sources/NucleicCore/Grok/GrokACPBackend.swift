@@ -463,7 +463,7 @@ public actor ACPBackend: AgentBackend {
     /// Open the ACP session: `session/load` by id when resuming an agent that supports it, else a
     /// fresh `session/new` (a resume against an agent without `loadSession` degrades to a new
     /// session — its new id becomes the resumable handle). `mcpServers` carries Nucleic's own MCP
-    /// server (`check_conflict` + the capability tools) over the in-guest control bridge; grok's
+    /// server (the capability tools) over the in-guest control bridge; grok's
     /// file/command approvals still ride ACP's native permission request.
     private func openSession(
         rpc: JSONRPCConnection, run: RunSpec, resumeSessionID: String?, supportsLoad: Bool

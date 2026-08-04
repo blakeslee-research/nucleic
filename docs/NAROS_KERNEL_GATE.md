@@ -24,7 +24,6 @@ Every enforcement point Nucleic has today is **user-space and cooperative**:
 | Layer | Where | What it stops |
 | --- | --- | --- |
 | PreToolUse edit gate | `ClaudeCodeBackend.swift:1471-1503` → `AppStore.arbitrate` (`AppStore.swift:4202`) | `Edit`/`Write`/`MultiEdit`/`NotebookEdit` on locked paths — the only *hard* gate |
-| `check_conflict` MCP tool | `MCPApprovalServer.swift:1330` | Nothing — advisory probe the agent calls voluntarily |
 | WorktreeMutationGuard | `WorktreeMutationGuard.swift:24` | A known list of raw-shell mutators (`sed -i`, `tee`, `dd of=`, redirects, …) — deliberately conservative heuristic |
 | nash `Gate` | `third_party/brush/brush-core/src/gate.rs:99` | Nothing yet — verdict-shaped but allow-all (`nash-observe/src/lib.rs:367`); `/shell-gate` reserved, unbuilt (NASH.md §4.2) |
 
@@ -140,7 +139,7 @@ Flip watched entries from report to **enforce**. Semantics, mapped onto LOCKING.
 - Non-holder write to a locked path → **`EPERM` immediately** + an event. No in-kernel
   parking/queueing: the fair waiter queue, deadlock detection, and arbitration stay in
   `LockManager` where they are; a denied agent gets a normal permission error plus (via
-  the event → feed → nash/`check_conflict` guidance) an explanation and the existing
+  the event → feed → nash guidance) an explanation and the existing
   park-and-retry path. Deny-fast avoids wedging builds on a kernel-held sleep and keeps
   kernel policy stateless.
 - Reads ungated for locks (locks never restricted reads) — but the mode mask means

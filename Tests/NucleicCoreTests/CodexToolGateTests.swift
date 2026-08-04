@@ -45,8 +45,6 @@ import Testing
         #expect(CodexToolGate.classify(toolName: "web_search", input: ["query": "x"]) == .ignore)
         #expect(CodexToolGate.classify(toolName: "update_plan", input: [:]) == .ignore)
         #expect(CodexToolGate.classify(toolName: "view_image", input: ["path": "a.png"]) == .ignore)
-        #expect(
-            CodexToolGate.classify(toolName: "mcp__nucleic__check_conflict", input: [:]) == .ignore)
         // Right tool, unreadable input → ignore rather than a spurious denial.
         #expect(CodexToolGate.classify(toolName: "apply_patch", input: [:]) == .ignore)
         #expect(CodexToolGate.classify(toolName: "Bash", input: [:]) == .ignore)

@@ -2381,7 +2381,7 @@ struct AppStoreTests {
         }
         #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
 
-        // The asker's check_conflict auto-queues: made.txt is held by the doer.
+        // The asker's lock request auto-queues: made.txt is held by the doer.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
         #expect(store.sessionsWaitingForAccess.contains(asker))
@@ -2417,7 +2417,7 @@ struct AppStoreTests {
         }
         #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
 
-        // The asker's check_conflict auto-queues behind the held lock.
+        // The asker's lock request auto-queues behind the held lock.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
@@ -2488,7 +2488,7 @@ struct AppStoreTests {
         }
         #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
 
-        // The asker's check_conflict auto-queues behind the held lock.
+        // The asker's lock request auto-queues behind the held lock.
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
@@ -2995,7 +2995,7 @@ struct AppStoreTests {
     }
 
     /// The reported leak (LOCKING §4.4): a *completed* chat (awaitingInput + disposition
-    /// `.completed`, so not terminal/archived) kept locks on files it declared via `check_conflict`
+    /// `.completed`, so not terminal/archived) kept locks on files it acquired through the edit gate
     /// but whose work had already landed — they released only via the background poll or a manual
     /// click. Completion now releases the landed ones immediately, while in-flight unmerged work
     /// stays locked until it merges. The poll is disabled here so this exercises *only* the

@@ -428,7 +428,7 @@ A lock releases when its file's work has **landed in the parent**, by any path:
    compared held paths to `git --name-only` output by exact string, and the two speak different
    vocabularies:
 
-   - A held path may be a **directory** — `check_conflict` invites "files/areas" — and git never
+   - A held path may be a **directory** — and git never
      emits a directory, so an area lock was always classified as nothing-to-protect and freed
      while files under it were unmerged.
    - Git reports a **submodule** as its gitlink (`sub`), never `sub/foo.txt`, so a lock on a file
@@ -469,7 +469,7 @@ A lock releases when its file's work has **landed in the parent**, by any path:
 
 5. **Turn end (`releaseCompletedSessionLocks`).** A fifth path this doc previously omitted. On
    every classified turn end it frees the held paths with no unmerged divergence — work that
-   landed, plus edit-gate/`check_conflict` declarations the agent never actually wrote (which
+   landed, plus edit-gate locks the agent never actually wrote (which
    would otherwise pin a file until relaunch). Content-verified and fail-closed on a git error,
    exactly like (2).
 
@@ -571,10 +571,9 @@ grant(S, files):                        # `files` = the edit's locked set
   follow-up agent turn) resolves it. This satisfies "once a session receives the lock, update
   its worktree to capture/propagate changes," with a safe failure mode.
 
-### 4.6 Backward-compatible agent surface
+### 4.6 Edit-gate surface
 
-The agent-facing contract is unchanged. `AppStore.arbitrate(sessionID:task:files:)` — invoked
-by the `check_conflict` MCP tool and by edit interception — becomes a thin wrapper:
+`AppStore.arbitrate(sessionID:task:files:)`, invoked by edit interception, is a thin wrapper:
 
 ```swift
 public func arbitrate(sessionID:task:files:) async -> ConflictResolution {

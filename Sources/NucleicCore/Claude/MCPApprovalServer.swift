@@ -93,52 +93,6 @@ public actor MCPApprovalServer {
         }
     }
 
-    /// A `check_conflict` tool call: the agent's task and the files/areas it expects to
-    /// touch. The handler suspends (like `approve`) until Nucleic decides + the user
-    /// answers, then returns a `ConflictReply` the agent reads to know how to proceed.
-    public struct ConflictCall: Sendable {
-        public let task: String
-        public let files: [String]
-    }
-
-    public struct ConflictReply: Sendable {
-        public let resolution: ConflictResolution
-
-        public init(resolution: ConflictResolution) { self.resolution = resolution }
-
-        /// Text-block JSON the agent reads. `conflict` is true unless there was no
-        /// overlap; `action` + `message` tell it exactly what to do.
-        public func wireJSON() -> String {
-            switch resolution {
-            case .noConflict:
-                return JSONValue.object(["conflict": .bool(false)]).canonicalString()
-            case .deferred:
-                return conflictJSON(
-                    "deferred",
-                    "This task was added to the Nucleic to-do list because it conflicts with "
-                        + "another active agent. Stop now and do NOT work on it.")
-            case .cancelled:
-                return conflictJSON(
-                    "cancelled",
-                    "The user cancelled this task because it conflicts with another active "
-                        + "agent. Stop now and do NOT work on it.")
-            case .proceed:
-                return conflictJSON(
-                    "proceed",
-                    "This task conflicts with another active agent, but the user chose to "
-                        + "proceed. You may continue.")
-            }
-        }
-
-        private func conflictJSON(_ action: String, _ message: String) -> String {
-            JSONValue.object([
-                "conflict": .bool(true),
-                "action": .string(action),
-                "message": .string(message),
-            ]).canonicalString()
-        }
-    }
-
     /// A `host_exec` tool call: the agent asks to run a shell command on the *host* machine,
     /// outside the sandbox container (e.g. to build/run a macOS binary the Linux container
     /// can't). The handler suspends (like `approve`) until the user approves and the host
@@ -792,7 +746,6 @@ public actor MCPApprovalServer {
     }
 
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
-    public typealias ConflictHandler = @Sendable (ConflictCall) async -> ConflictReply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
@@ -893,9 +846,6 @@ public actor MCPApprovalServer {
     public static let toolName = "approve"
     /// Fully-qualified name passed to `--permission-prompt-tool`.
     public static let qualifiedToolName = "mcp__nucleic__approve"
-    public static let conflictToolName = "check_conflict"
-    /// Fully-qualified name — pre-allowed so the agent calls it without an approval round-trip.
-    public static let qualifiedConflictToolName = "mcp__nucleic__check_conflict"
     public static let hostExecToolName = "host_exec"
     /// Fully-qualified name — pre-allowed via `--allowedTools` so the call reaches our handler
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
@@ -1016,7 +966,6 @@ public actor MCPApprovalServer {
     /// instead of returning a port the child can never reach. Internal (not private) for tests.
     private(set) var boundTCPHost: String?
     private var handlers: [String: Handler] = [:]
-    private var conflictHandlers: [String: ConflictHandler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
@@ -1560,7 +1509,6 @@ public actor MCPApprovalServer {
         handlerTasks.removeAll()
         handlerTaskIDsByToken.removeAll()
         handlers.removeAll()
-        conflictHandlers.removeAll()
         preToolUseHandlers.removeAll()
         hostExecHandlers.removeAll()
         macVMExecHandlers.removeAll()
@@ -1593,11 +1541,6 @@ public actor MCPApprovalServer {
 
     public func register(token: String, handler: @escaping Handler) {
         handlers[token] = handler
-    }
-
-    /// Register the per-session `check_conflict` handler under the same bearer token.
-    public func registerConflict(token: String, handler: @escaping ConflictHandler) {
-        conflictHandlers[token] = handler
     }
 
     /// Register the per-session `host_exec` handler. Registering it both advertises the tool
@@ -1827,7 +1770,6 @@ public actor MCPApprovalServer {
         // sessions' traffic — so token unregistration, not connection close, is this signal.
         cancelHandlerTasks(token: token)
         handlers.removeValue(forKey: token)
-        conflictHandlers.removeValue(forKey: token)
         preToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
@@ -2123,12 +2065,10 @@ public actor MCPApprovalServer {
     // MARK: - MCP / JSON-RPC dispatch
 
     /// Whether `token` has any agent-callable MCP tool registered (ignoring the passive git/gh/
-    /// command report routes, which aren't tools). Gates the `/mcp` endpoint: Claude registers
-    /// `approve`; Codex/Grok register `check_conflict` (and the capability tools) but not `approve`,
-    /// so authorizing on `approve` alone would lock them out. Each tool is still individually gated
-    /// on its own handler in `tools/list` + `tools/call`, so a token only sees what it registered.
+    /// command report routes, which aren't tools). Each tool is individually gated on its own
+    /// handler in `tools/list` + `tools/call`, so a token only sees what it registered.
     private func hasRegisteredMCPTool(_ token: String) -> Bool {
-        handlers[token] != nil || conflictHandlers[token] != nil || hostExecHandlers[token] != nil
+        handlers[token] != nil || hostExecHandlers[token] != nil
             || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
             || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
@@ -2227,32 +2167,6 @@ public actor MCPApprovalServer {
                                 "tool_use_id": .object(["type": .string("string")]),
                             ]),
                             "required": .array([.string("tool_name"), .string("input")]),
-                        ]),
-                    ]))
-            }
-            // `check_conflict` — any backend that registered the conflict handler (Claude, Codex,
-            // Grok), so every agent can proactively avoid colliding with another active session.
-            if conflictHandlers[token] != nil {
-                tools.append(
-                    .object([
-                        "name": .string(Self.conflictToolName),
-                        "description": .string(
-                            "Before starting a distinct task that edits files, check whether it "
-                                + "conflicts with another currently-active Nucleic agent. Pass a "
-                                + "one-line task description and the repo-relative files/areas you "
-                                + "expect to change. If the result says the task was deferred or "
-                                + "cancelled, STOP and do not edit; if it says proceed (or there is "
-                                + "no conflict), continue."),
-                        "inputSchema": .object([
-                            "type": .string("object"),
-                            "properties": .object([
-                                "task": .object(["type": .string("string")]),
-                                "files": .object([
-                                    "type": .string("array"),
-                                    "items": .object(["type": .string("string")]),
-                                ]),
-                            ]),
-                            "required": .array([.string("task")]),
                         ]),
                     ]))
             }
@@ -3299,17 +3213,6 @@ public actor MCPApprovalServer {
                 // This await is the bridge: it suspends the HTTP response until the
                 // human answers (ApprovalCoordinator), then returns the mapped reply.
                 let reply = await handler(call)
-                return toolResult(id: id, text: reply.wireJSON())
-
-            case Self.conflictToolName:
-                let files = (arguments?["files"]?.arrayValue ?? []).compactMap { $0.stringValue }
-                let call = ConflictCall(
-                    task: arguments?["task"]?.stringValue ?? "", files: files)
-                // No handler registered (shouldn't happen) → fail open: no conflict.
-                guard let conflictHandler = conflictHandlers[token] else {
-                    return toolResult(id: id, text: ConflictReply(resolution: .noConflict).wireJSON())
-                }
-                let reply = await conflictHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.hostExecToolName:

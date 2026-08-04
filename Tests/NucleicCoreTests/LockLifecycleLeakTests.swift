@@ -317,7 +317,7 @@ struct LockLifecycleLeakTests {
 
     /// Regression: a lock on a DIRECTORY must be held while unmerged work sits under it.
     ///
-    /// `check_conflict` invites "files/areas", and the lock table blocks siblings on a directory
+    /// The lock table blocks siblings on a directory
     /// via `pathsOverlap` — but `git --name-only` never emits a directory, so the release side's
     /// exact-string subtraction always classified it as nothing-to-protect and freed it, while the
     /// files beneath it were still unmerged.

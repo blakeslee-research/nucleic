@@ -1894,8 +1894,8 @@ public actor SessionController {
     }
 
     /// Repo-relative files this session has changed that aren't yet merged into its parent
-    /// (`parentRef`, LOCKING §3.3; falls back to the project default) — its `check_conflict`
-    /// footprint. Empties once the work lands. Returns `[]` for a worktree-less session.
+    /// (`parentRef`, LOCKING §3.3; falls back to the project default) — its lock footprint.
+    /// Empties once the work lands. Returns `[]` for a worktree-less session.
     public func unmergedFiles() async throws -> [String] {
         guard let worktreeManager, let worktree, let project else { return [] }
         return try await worktreeManager.unmergedFiles(of: worktree, into: parentTarget(project))

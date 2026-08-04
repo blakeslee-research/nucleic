@@ -295,7 +295,7 @@ public actor CodexAppServerBackend: AgentBackend {
                 // shared per-container approval server (over the relayed socket, via the in-guest
                 // bridge), which forwards them to the conflict coordinator (release + activity feed),
                 // exactly as Claude/Grok. Codex's file/command approvals stay native; the same server
-                // also exposes Nucleic's MCP tools (starting with `check_conflict`) at `/mcp`.
+                // also exposes Nucleic's MCP tools at `/mcp`.
                 if let server = controlServer {
                     let token = UUID().uuidString
                     interceptorServer = server

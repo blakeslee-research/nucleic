@@ -5107,7 +5107,7 @@ public final class AppStore: ConflictArbiter {
         // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
         // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
         // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
-        // tool-use id; the pre-edit `check_conflict` probe passes nil and leaves the map untouched.
+        // tool-use id; calls without one leave the map untouched.
         if let toolUseID, !toolUseID.isEmpty {
             for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
         }
@@ -5331,8 +5331,8 @@ public final class AppStore: ConflictArbiter {
         /// sibling that file is the divergence the lock exists to prevent), while the turn-end
         /// sweep **reaps** them (the turn is over, so a discarded edit shouldn't pin the file).
         var settledWithoutLanding: Set<String> = []
-        /// Held paths never observed to differ from the parent: declarations the edit gate or
-        /// `check_conflict` took that the agent never actually wrote. The poll holds these (the
+        /// Held paths never observed to differ from the parent: locks the edit gate took that the
+        /// agent never actually wrote. The poll holds these (the
         /// write may still be coming); the turn-end sweep reaps them.
         var neverWritten: Set<String> = []
     }
@@ -5350,7 +5350,7 @@ public final class AppStore: ConflictArbiter {
         // Does a held path still have unmerged work under (or at) it? Matched by directory-aware
         // OVERLAP, not string equality, because the two sides speak different vocabularies:
         //
-        // - A held path can be a DIRECTORY (`check_conflict` invites "files/areas"), and the lock
+        // - A held path can be a DIRECTORY, and the lock
         //   table blocks siblings on it via the same overlap rule — but `git --name-only` never
         //   emits a directory, so exact subtraction always classified it as nothing-to-protect and
         //   freed it while files under it were unmerged.
@@ -6726,7 +6726,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Force-release every file lock a session is holding: clear its conflict footprint so
     /// it stops blocking other agents. A session's unmerged files act as an implicit lock
-    /// (other sessions' `check_conflict` calls and queued "Wait for Access" waiters see them
+    /// (other sessions' edit gates and queued "Wait for Access" waiters see them
     /// via `gatherActiveWork`); when that work stalls without merging, the lock persists and
     /// can block others indefinitely. This is the manual escape hatch. The release lasts until
     /// the footprint genuinely empties or the session ends, then re-arms automatically. Any

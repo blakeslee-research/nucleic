@@ -8,7 +8,7 @@ import Foundation
 /// Its JSONL surface is a distinct snake_case schema decoded by `CodexExecDecoder`.
 ///
 /// A containerized run still exposes Nucleic's own MCP platform tools (`host_exec`, the VM tools,
-/// `linux_container`, `check_conflict`, …) at parity with the app-server backend — those are gated
+/// `linux_container`, …) at parity with the app-server backend — those are gated
 /// through Nucleic's `ApprovalCoordinator` (Nucleic is the interactive channel) and resolved via
 /// `respond`, independent of Codex's absent native seam. Nested containers are unsupported, so
 /// `linux_container` is how a run gets a fresh sandbox.
@@ -311,7 +311,7 @@ public actor CodexExecBackend: AgentBackend {
                         return await self.gatePreToolUse(call)
                     }
                     // Nucleic platform + owned MCP tools (`host_exec`, the VM tools, `linux_container`,
-                    // `check_conflict`, …) at full parity with the app-server backend. Nested containers
+                    // …) at full parity with the app-server backend. Nested containers
                     // are unsupported, so `linux_container` is how this run gets a *fresh* sandbox. The
                     // tools are gated by Nucleic's approval system, which resolves through `respond`
                     // even though codex exec has no native approval channel.

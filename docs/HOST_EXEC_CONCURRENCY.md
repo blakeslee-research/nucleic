@@ -47,7 +47,7 @@ another session; if so, say **which** session, and offer an **override** in chat
 [SessionID: RunningHostCommand]` (`HostCommandConflict.swift`). Each entry is one session's
 currently-running host command (`command` + captured `title` + `startedAt`). Reached from the
 per-session backend through the shared `ConflictCoordinator` / `ConflictArbiter` seam — the **same
-seam** `check_conflict` (file locks) uses, so there's no new AppStore↔backend coupling.
+seam** the file-lock edit gate uses, so there's no new AppStore↔backend coupling.
 
 **Atomic claim.** `beginHostCommand` does prune → conflict-check → register with **no `await`
 between the read and the write**, so two sessions racing into it are serialized on the MainActor:

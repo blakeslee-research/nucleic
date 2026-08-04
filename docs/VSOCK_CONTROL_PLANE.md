@@ -29,7 +29,7 @@ Egress (the agent's outbound internet — Anthropic API, `git`, `npm`, `gh`) sta
 - **Approval MCP server** — `MCPApprovalServer` (`Sources/NucleicCore/Claude/MCPApprovalServer.swift`)
   bound an `NWListener` to `0.0.0.0` when sandboxed; the agent got `--mcp-config` →
   `http://<gateway>:<port>/mcp` + `Authorization: Bearer <per-session-token>`. Routes: `/mcp`
-  (JSON-RPC: `approve`, `check_conflict`, `host_exec`).
+  (JSON-RPC: `approve`, `host_exec`).
 - **Interceptor hooks** — in-container `git`/`gh`/command shims `POST` to
   `http://<gateway>:<port>/{git,gh,command}-event`; endpoint URLs + token injected as env
   (`NUCLEIC_GIT_HOOK_URL` …) wherever a backend launches an agent in a container.

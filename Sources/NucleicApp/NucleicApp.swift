@@ -92,7 +92,7 @@ struct NucleicApp: App {
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 })
             let macVMManager = MacVMManager()
-            // Shared conflict coordinator: every backend consults it from the `check_conflict`
+            // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
             let store = AppStore(
