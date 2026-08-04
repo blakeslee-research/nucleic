@@ -156,6 +156,9 @@ struct NucleicApp: App {
                 }
             }
             store.intelligence = AppleIntelligenceProvider()
+            // The bundled purpose classifier, so a chat started from a paired phone is labeled by
+            // the same model this Mac's composer routes on (see `RemoteIntelligence`).
+            store.purposeModelClassifier = PurposeMLClassifier.shared
             // Offer this Mac as a mesh intelligence executor (COVALENCE_RUNNER §5): a runner
             // peer's AFM queue may place delegated work here. Desktop class — eligible for
             // every priority tier — with the chip name driving the queue's power bias. Only

@@ -725,6 +725,11 @@ public final class AppStore: ConflictArbiter {
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
     public var intelligence: any IntelligenceProviding = HeuristicIntelligence()
+    /// The bundled task-specific purpose classifier (Core ML lives in the app layer, which
+    /// installs it at launch). Used by the *remote* send path, so a chat started from a phone is
+    /// labeled by the same model the Mac's own composer routes on rather than by keywords alone.
+    /// Nil in tests/headless — the ladder simply drops that rung.
+    public var purposeModelClassifier: (any PurposeModelClassifying)?
     /// Installed by NucleicApp to play a macOS system sound the moment a chat's
     /// displayed status settles to "Done" (`.done`) or "needs you" (`.blocked`).
     /// Called on the main actor; the per-cue on/off switches live in the app layer.
@@ -13810,7 +13815,7 @@ extension AppStore: SyncHostBridge {
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
-        let selection = remoteStartSelection(request)
+        let selection = await remoteStartSelection(request)
         _ = await startChat(
             in: project, message: request.message,
             model: selection.model, effort: selection.effort, routing: selection.routing,
@@ -13829,11 +13834,11 @@ extension AppStore: SyncHostBridge {
     /// overwrite either.
     private func remoteStartSelection(
         _ request: StartChatRequest
-    ) -> (model: String?, effort: String?, routing: RoutingNote?) {
+    ) async -> (model: String?, effort: String?, routing: RoutingNote?) {
         guard request.model == nil,
               !OrchestrationMode.isOrchestra(request.effort),
               let level = request.intelligence,
-              let routed = routedRemoteSelection(prompt: request.message, level: level)
+              let routed = await routedRemoteSelection(prompt: request.message, level: level)
         else { return (request.model, request.effort, nil) }
         return (routed.model, routed.effort, routed.routing)
     }
@@ -13862,7 +13867,7 @@ extension AppStore: SyncHostBridge {
         // Mesh dispatch routes on the host that ACCEPTS the work, not the one that sent it: the
         // rail's stop travels with the request and the accepting host resolves it against its own
         // providers and quota, which are the ones the chat will actually run on.
-        let selection = remoteStartSelection(request)
+        let selection = await remoteStartSelection(request)
         guard let sessionID = await startChat(
             in: project, message: request.message,
             model: selection.model, effort: selection.effort, routing: selection.routing,

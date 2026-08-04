@@ -143,6 +143,10 @@ struct NewChatComposer: View {
                 else { return }
                 try? await Task.sleep(for: .milliseconds(700))
                 guard !Task.isCancelled else { return }
+                // The cloud classification lane only runs on a provider this Mac is signed in to,
+                // and which SKU it picks depends on which. Refreshed here rather than at mount, so
+                // a login (or logout) since then applies to the very next classification.
+                purposeService.connectedProviders = store.connectedProviders
                 await purposeService.draftChanged(prompt)
             }
             .onChange(of: composerModelOverride?.selection) { old, selection in

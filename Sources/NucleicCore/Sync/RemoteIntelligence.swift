@@ -17,8 +17,9 @@ import NucleicProtocol
 //     as the user types, with no per-keystroke round trip.
 //   • `routedRemoteSelection` is the authoritative resolve at send time. It classifies the real
 //     prompt here (`HeuristicPurposeClassifier` — deterministic and sub-millisecond, the same
-//     synchronous path `orchestraWorkerSelection` already routes fan-out workers through) and
-//     runs the router with this host's live inputs.
+//     synchronous path `orchestraWorkerSelection` already routes fan-out workers through, or the
+//     bounded model ladder when the user has enabled the cloud lane) and runs the router with
+//     this host's live inputs.
 //   • `setSessionIntelligence` is the in-session rail: re-route inside the chat's fixed backend
 //     lane and apply the result, mirroring the Mac's `applySessionIntelligenceLevel`.
 extension AppStore {
@@ -153,13 +154,18 @@ extension AppStore {
     /// composer awaits: this runs on the connection's own turn, with a phone waiting on the other
     /// end of a possibly-cellular link, and the heuristic answers in well under a millisecond.
     /// It's the same trade `orchestraWorkerSelection` makes for fan-out workers.
+    ///
+    /// Turning the cloud lane on is the user overriding that trade: they've said a better label is
+    /// worth a real model, and a phone's send deserves the same routing quality the Mac's composer
+    /// gets. So the ladder runs here too — bounded, and falling back to the heuristic on the
+    /// deadline, so a slow or wedged CLI can never hold a remote send open.
     func routedRemoteSelection(
         prompt: String, level rawLevel: Int, backendLock: BackendID? = nil
-    ) -> (model: String, effort: String, routing: RoutingNote)? {
+    ) async -> (model: String, effort: String, routing: RoutingNote)? {
         guard intelligenceRoutingEnabled, let level = IntelligenceLevel(rawValue: rawLevel) else {
             return nil
         }
-        let verdict = HeuristicPurposeClassifier.classify(prompt)
+        let verdict = await remotePurpose(of: prompt)
         let resolution = routeRemote(
             purpose: verdict.purpose, level: level, backendLock: backendLock)
         return (
@@ -168,6 +174,29 @@ extension AppStore {
                 purpose: resolution.purpose, level: resolution.level,
                 reason: "\(resolution.reason). Classified by "
                     + "\(verdict.source.rawValue): \(verdict.reason)"))
+    }
+
+    /// How long a remote send may spend classifying before the heuristic answers instead. Sized
+    /// for one cold CLI start (the cloud lane's own deadline is longer, so this is the binding
+    /// one) against a person watching a spinner on a phone.
+    private static let remoteClassificationDeadline: TimeInterval = 12
+
+    /// The purpose a remote-originated prompt routes on. With the cloud lane off this is exactly
+    /// what it has always been — the sub-millisecond heuristic. With it on, the same ladder the
+    /// Mac's composer uses runs here: the bundled model first, the cloud model for what it can't
+    /// call confidently. AFM and the agent-CLI escalation are deliberately not in this ladder —
+    /// they are the *composer's* patience, spent against a debounce timer, not a waiting phone.
+    private func remotePurpose(of prompt: String) async -> PurposeVerdict {
+        guard let cloud = CloudPurposeClassifier.resolved(connected: connectedProviders) else {
+            return HeuristicPurposeClassifier.classify(prompt)
+        }
+        let modelClassifier = purposeModelClassifier
+        let classified = await withTimeout(Self.remoteClassificationDeadline) {
+            await LayeredPurposeClassifier.classify(
+                prompt, modelClassifier: modelClassifier, cloud: cloud,
+                intelligence: nil, escalation: nil)
+        }
+        return classified ?? HeuristicPurposeClassifier.classify(prompt)
     }
 
     /// Move an existing chat's rail (`ClientMsg.setSessionIntelligence`). Re-routes inside the

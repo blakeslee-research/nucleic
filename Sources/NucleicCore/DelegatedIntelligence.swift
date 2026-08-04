@@ -94,6 +94,89 @@ public struct AgentCLIIntelligenceBackend: IntelligenceGenerationBackend {
     }
 }
 
+/// The GPT twin of `AgentCLIIntelligenceBackend`: ONE unattended `codex exec` turn on a small
+/// GPT SKU. Same discipline — a private one-slot queue so a burst of soft-AI jobs can't fork a
+/// pile of CLI processes, and a SIGKILL at the deadline so a hung run can't wedge that queue.
+///
+/// The turn is deliberately declawed for a job that is pure text classification: read-only
+/// sandbox, no approvals, no MCP servers, and a temporary directory as its cwd, so nothing about
+/// answering "what is this prompt for" can touch a working tree.
+public struct CodexCLIIntelligenceBackend: IntelligenceGenerationBackend {
+    public let executable: String
+    public let model: String
+    private let queue: AFMRequestQueue
+
+    public init(executable: String = "codex", model: String = "gpt-5.6-luna") {
+        self.executable = executable
+        self.model = model
+        self.queue = AFMRequestQueue(maxConcurrent: 1)
+    }
+
+    public func run(_ request: WireIntelligenceRequest) async -> WireIntelligenceResult? {
+        guard let job = IntelligenceDelegate.job(for: request) else {
+            return WireIntelligenceResult(
+                id: request.id, error: "unsupported kind: \(request.kind.rawValue)")
+        }
+        let deadline = request.deadlineSeconds ?? 60
+        let executable = self.executable
+        let model = self.model
+        let text = await queue.run(
+            priority: AFMRequestQueue.Priority(wire: request.priority),
+            label: "Codex \(request.kind.rawValue)", detail: job.prompt,
+            resultText: { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        ) {
+            await Self.oneShot(executable: executable, model: model, job: job, deadline: deadline)
+        }
+        guard let text else { return nil }
+        return WireIntelligenceResult(id: request.id, outputs: [text])
+    }
+
+    /// One `codex exec` turn, read back through the same decoder the unattended backend uses.
+    /// Any failure (CLI missing, non-zero exit, no assistant message) is nil — the caller's
+    /// fallback covers it.
+    private static func oneShot(
+        executable: String, model: String, job: IntelligenceDelegate.Job, deadline: Double
+    ) async -> String? {
+        let spec = ProcessSpec(
+            executable: executable,
+            // Global `codex` options precede the subcommand; `exec`'s own flags follow it.
+            args: ["-c", "mcp_servers={}"]
+                + [
+                    "exec", "--json", "--skip-git-repo-check",
+                    "--sandbox", SandboxMode.readOnly.rawValue,
+                    "--ask-for-approval", "never",
+                    "-m", model,
+                    "\(job.instructions)\n\n\(job.prompt)",
+                ],
+            cwd: NSTemporaryDirectory(), stdinMode: .closed)
+        guard let handle = try? await ProcessHost().launch(spec) else { return nil }
+        let killer = Task {
+            try? await Task.sleep(for: .seconds(deadline))
+            guard !Task.isCancelled else { return }
+            handle.sendSignal(SIGKILL)
+        }
+        defer { killer.cancel() }
+        let decoder = CodexExecDecoder()
+        var messages: [String] = []
+        do {
+            for try await line in handle.stdoutLines {
+                for decoded in decoder.decode(line: line) {
+                    guard case .assistantText(let chunk) = decoded.kind, !chunk.isPartial else {
+                        continue
+                    }
+                    messages.append(chunk.text)
+                }
+            }
+        } catch {}
+        guard await handle.wait() == 0 else { return nil }
+        // The final assistant message is the answer; anything before it is preamble.
+        let text = messages.reversed()
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        return text
+    }
+}
+
 extension AFMRequestQueue.Priority {
     /// The local-queue slot for a wire priority tier; unknown/omitted tiers run as background.
     public init(wire: IntelligencePriority?) {
@@ -360,6 +443,26 @@ public struct DelegatedIntelligenceProvider: IntelligenceProviding {
             }
         }
         return heuristic
+    }
+
+    /// Purpose classification for the Intelligence rail's opt-in **cloud lane**.
+    ///
+    /// Deliberately not `classifyPromptPurpose`: that method short-circuits on a HIGH keyword
+    /// verdict and falls back to the heuristic, which is exactly what the cloud lane exists to
+    /// replace (`LayeredPurposeClassifier`). This one always asks the model and answers nil when
+    /// it can't or won't, leaving both decisions to the caller — which knows whether a local
+    /// layer already had a better answer. `sku` is folded into the reason so the routing note and
+    /// the purpose diagnostics say *which* cloud model labeled the prompt.
+    public func cloudClassifyPromptPurpose(prompt: String, sku: String) async -> PurposeVerdict? {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let head = String(trimmed.prefix(600))
+        guard let raw = await generate(
+            .classifyPromptPurpose, inputs: [head], priority: .interactive),
+            var verdict = PurposeVerdict.fromModelLine(raw, source: .cloud)
+        else { return nil }
+        verdict.reason = verdict.reason.isEmpty ? sku : "\(sku): \(verdict.reason)"
+        return verdict
     }
 
     public func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit {

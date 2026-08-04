@@ -2634,6 +2634,8 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultIntelligenceLevelKey) private var defaultIntelligenceLevel =
         IntelligenceLevel.fallback.rawValue
     @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var intelligencePinnedProvider = ""
+    @AppStorage(CloudPurposeClassifierMode.storageKey)
+    private var cloudClassifier = CloudPurposeClassifierMode.off.rawValue
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
     @AppStorage(StatusIndicatorVisibility.chatIncidentOverrideKey) private var showStatusInChatOnIncident = true
     @AppStorage(ExternalAgentIntegration.mcp.defaultsKey)
@@ -2662,6 +2664,25 @@ private struct AgentsSettingsTab: View {
         if p.isConnected { return "Connected" }
         if p.installed { return "Unauthenticated" }
         return "Not Connected"
+    }
+
+    /// What the cloud classification choice actually means, ending in the SKU it resolves to right
+    /// now — the setting is only as good as the provider behind it, and "Automatic" says nothing
+    /// on its own about which of the two lanes a given Mac will use.
+    private var cloudClassifierBlurb: String {
+        let mode = CloudPurposeClassifierMode(rawValue: cloudClassifier) ?? .off
+        guard mode != .off else {
+            return "Every layer runs on this Mac: keyword matching, the bundled purpose "
+                + "classifier, then Apple Intelligence. Nothing about your prompt leaves the "
+                + "machine to be classified."
+        }
+        let resolved = mode.resolvedModel(connected: store.connectedProviders)
+        let lane = resolved.map { "Currently classifying with \(ModelCatalog.displayName($0.sku))." }
+            ?? "No provider for this choice is connected, so classification stays on this Mac "
+                + "until you sign in to one."
+        return "The bundled on-device classifier still decides every prompt it's sure of. "
+            + "Anything it isn't goes to the cloud model instead of the keyword heuristic, "
+            + "Apple Intelligence, and the small-model escalation. \(lane)"
     }
 
     /// Providers Nucleic can sign in for via its mediated OAuth — Claude and Codex. Others own their
@@ -2698,6 +2719,17 @@ private struct AgentsSettingsTab: View {
                     .help("Restrict routing to one provider's models — e.g. to keep every "
                         + "chat on the subscription you prefer. \"Any connected\" picks the "
                         + "best lane across every provider you're signed in to.")
+                    Picker("Classify with a cloud model", selection: $cloudClassifier) {
+                        ForEach(CloudPurposeClassifierMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
+                        }
+                    }
+                    .help("Which model decides what a prompt is for. Off keeps every layer on "
+                        + "this Mac. Any other choice sends the first 600 characters of a "
+                        + "prompt to that model — on a provider you're already signed in to — "
+                        + "whenever the on-device classifier isn't confident.")
+                    Text(cloudClassifierBlurb)
+                        .settingsCaption()
                 }
             }
 
