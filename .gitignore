@@ -49,3 +49,5 @@ windows/**/bin/
 # a user-space Swift toolchain + SwiftPM scratch + shim libs staged in-worktree because the
 # agent sandbox has no root and the mount can't host GNU tar's delayed symlinks. Never tracked.
 .linux-verify/
+
+ml/purpose-classifier/data/*
