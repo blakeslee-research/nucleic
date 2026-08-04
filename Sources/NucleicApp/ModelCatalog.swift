@@ -22,6 +22,7 @@ enum ModelCatalog {
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
+        "grok-4.5",
         "grok-build",
         "opencode",
         "openclaw",
@@ -171,6 +172,7 @@ enum ModelCatalog {
         case "gpt-5.5": return "GPT-5.5"
         case "gpt-5.4": return "GPT-5.4"
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
+        case "grok-4.5": return "Grok 4.5"
         case "grok-build": return "Grok Build"
         case "opencode": return "OpenCode"
         case "openclaw": return "OpenClaw"

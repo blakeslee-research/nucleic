@@ -18,54 +18,45 @@ import Testing
     private let allLevels = IntelligenceLevel.allCases
     private let allPurposes = PromptPurpose.allCases
     private let fallback = (model: "claude-opus-5", effort: "high")
+    private let routedLanes: [BackendID] = [.claudeCode, .codex, .grok]
     private let connectedCombos: [Set<BackendID>] = [
-        [], [.claudeCode], [.codex], [.claudeCode, .codex],
+        [], [.claudeCode], [.codex], [.grok],
+        [.claudeCode, .codex], [.claudeCode, .grok], [.codex, .grok],
+        [.claudeCode, .codex, .grok],
     ]
 
     // MARK: Matrix shape
 
-    /// Cells that deliberately rank two models from the SAME lane. A single-provider user
-    /// still resolves — `rankedCandidates` walks the lower levels of the same purpose — but
-    /// they resolve out of a neighbouring cell rather than this one, so each exception is
-    /// listed explicitly and checked below.
-    private let singleLaneCells: [(purpose: PromptPurpose, level: IntelligenceLevel, lane: BackendID)] = [
-        (.frontendImpl, .balanced, .claudeCode),
-    ]
-
-    @Test func everyCellCoversBothLanes() {
+    @Test func everyCellCoversEveryLane() {
         for purpose in allPurposes {
             for level in allLevels {
                 let cell = IntelligenceRouter.matrix[purpose]?[level]
                 #expect(cell != nil, "missing cell \(purpose)/\(level)")
                 let backends = Set((cell ?? []).compactMap { BackendID.forModel($0.sku) })
-                guard
-                    let exception = singleLaneCells.first(
-                        where: { $0.purpose == purpose && $0.level == level })
-                else {
-                    #expect(
-                        backends.isSuperset(of: [.claudeCode, .codex]),
-                        "\(purpose)/\(level) must offer a Claude and a GPT lane")
-                    continue
-                }
                 #expect(
-                    backends == [exception.lane],
-                    "\(purpose)/\(level) is allowlisted as \(exception.lane)-only; it now spans \(backends)")
+                    backends.isSuperset(of: Set(routedLanes)),
+                    "\(purpose)/\(level) must offer a candidate on every routed lane")
             }
         }
     }
 
-    /// The promise the allowlist above must not break: even on a single-lane cell, a user
-    /// connected to only the *other* provider still gets a route on their own lane.
-    @Test func singleLaneCellsStillResolveOnTheMissingLane() {
-        for exception in singleLaneCells {
-            for lane in [BackendID.claudeCode, .codex] where lane != exception.lane {
-                let resolution = IntelligenceRouter.route(
-                    purpose: exception.purpose, level: exception.level,
-                    connected: [lane], fallback: fallback)
-                #expect(
-                    BackendID.forModel(resolution.model) == lane,
-                    "\(exception.purpose)/\(exception.level) left \(lane) without a route")
-                #expect(resolution.isAvailable)
+    /// Every lane resolves inside its own cell, so no single-provider user is pushed into a
+    /// neighbouring level to find a model they can run.
+    @Test func everyCellResolvesOnEveryLaneAtItsOwnLevel() {
+        for purpose in allPurposes {
+            for level in allLevels {
+                for lane in routedLanes {
+                    let resolution = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: [lane], fallback: fallback)
+                    #expect(
+                        BackendID.forModel(resolution.model) == lane,
+                        "\(purpose)/\(level) left \(lane) without a route")
+                    #expect(resolution.isAvailable)
+                    #expect(
+                        IntelligenceRouter.matrix[purpose]?[level]?
+                            .contains(where: { $0.sku == resolution.model }) == true,
+                        "\(purpose)/\(level) on \(lane) resolved out of a different cell")
+                }
             }
         }
     }
@@ -114,7 +105,7 @@ import Testing
     /// single-provider user only ever sees one lane.
     @Test func costTierIsMonotonicInLevel() {
         for purpose in allPurposes {
-            for lane in [Set<BackendID>([.claudeCode]), Set<BackendID>([.codex])] {
+            for lane in routedLanes.map({ Set<BackendID>([$0]) }) {
                 var previous = -1
                 for level in allLevels {
                     let r = IntelligenceRouter.route(
@@ -219,6 +210,86 @@ import Testing
     }
 
     // MARK: Constraints
+
+    // MARK: Competence
+
+    /// The guarantee the whole competence signal exists to make: whatever quota, cost, pin, or
+    /// incident pressure applies, the resolved model is never more than `marginalCompetenceBand`
+    /// points off what the cell would have picked with no pressure at all. A route can be
+    /// rebalanced; it can't be downgraded.
+    @Test func noRouteLandsOutsideTheMarginalBand() {
+        let pressures: [IntelligenceRouter.Limits] = [
+            .init(),
+            .init(providerUtilization: [.claudeCode: 99, .codex: 0]),
+            .init(providerUtilization: [.claudeCode: 0, .codex: 99]),
+            .init(providerUtilization: [.claudeCode: 50, .codex: 50]),
+            .init(modelUtilization: ["claude-opus-5": 99, "claude-fable-5": 99]),
+        ]
+        for purpose in allPurposes {
+            for level in allLevels {
+                guard let cell = IntelligenceRouter.matrix[purpose]?[level],
+                    let preferred = cell.first
+                else {
+                    Issue.record("missing cell \(purpose)/\(level)")
+                    continue
+                }
+                for limits in pressures {
+                    let r = IntelligenceRouter.route(
+                        purpose: purpose, level: level,
+                        connected: [.claudeCode, .codex, .grok], limits: limits,
+                        fallback: fallback)
+                    // A route that fell through to a *lower* cell (its whole level was
+                    // quota-blocked) is the documented fallback path, not a band violation.
+                    guard let competence = r.competence,
+                        cell.contains(where: { $0.sku == r.model })
+                    else { continue }
+                    #expect(
+                        abs(competence - preferred.competence)
+                            <= IntelligenceRouter.marginalCompetenceBand,
+                        """
+                        \(purpose)/\(level) resolved to \(r.model) (\(competence)) vs preferred \
+                        \(preferred.sku) (\(preferred.competence)) — outside the band
+                        """)
+                }
+            }
+        }
+    }
+
+    /// Competence is a within-cell judgement, so the *same* SKU is allowed to carry different
+    /// numbers in different rows — but never two different numbers for the same (sku, effort)
+    /// in the same cell, which would make the band ambiguous.
+    @Test func competenceIsConsistentWithinEachCell() {
+        for (purpose, row) in IntelligenceRouter.matrix {
+            for (level, cell) in row {
+                var byPair: [String: Int] = [:]
+                for candidate in cell {
+                    let key = "\(candidate.sku)|\(candidate.effort)"
+                    if let existing = byPair[key] {
+                        #expect(
+                            existing == candidate.competence,
+                            "\(purpose)/\(level): \(key) has two competence values")
+                    }
+                    byPair[key] = candidate.competence
+                    #expect(
+                        (0...100).contains(candidate.competence),
+                        "\(purpose)/\(level): \(key) competence out of range")
+                }
+            }
+        }
+    }
+
+    /// Grok 4.5 is the one ACP-backed SKU with a graded reasoning ladder; the wrapper SKUs
+    /// (including `grok-build`) keep the single "Auto" mode, so sessions started on them
+    /// aren't rewritten to an effort they never chose.
+    @Test func grokFourFiveExposesAGradedLadderAndTheWrappersDoNot() {
+        #expect(EffortLadder.efforts(for: "grok-4.5") == ["low", "medium", "high"])
+        #expect(EffortLadder.clampedEffort("xhigh", for: "grok-4.5") == "high")
+        for wrapper in ["grok-build", "opencode", "openclaw", "hermes", "cursor-agent", "acp-agent"] {
+            #expect(
+                EffortLadder.efforts(for: wrapper) == ["auto"],
+                "\(wrapper) should still expose only Auto")
+        }
+    }
 
     @Test func gpt56ExposesMaxIndependentOfProPlan() {
         for sku in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
@@ -381,8 +452,10 @@ import Testing
         #expect(limits.modelUtilization["claude-fable-5"] == 80)
     }
 
-    @Test func performanceKeepsCloseCallUntilCapacityGapIsMaterial() {
-        // A modest quota difference should not overturn the task's preferred model.
+    /// Balancing is live at any utilization for an in-band pair — it is not gated behind a
+    /// "nearly exhausted" threshold. Sol (91) and Opus at medium (88) are 3 points apart, so
+    /// a plain 40/60 split is enough to move the route to the cooler provider.
+    @Test func inBandPairsBalanceEvenAtModerateUtilization() {
         let limits = IntelligenceRouter.Limits(
             providerUtilization: [.claudeCode: 40, .codex: 60])
         let resolution = IntelligenceRouter.route(
@@ -390,22 +463,49 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.reason.contains("more available quota"))
+    }
+
+    /// The other half of the cost/benefit rule: a *significant* competence gap keeps the
+    /// preferred model no matter how lopsided the quota picture is. Balanced writing ranks
+    /// Opus at 88 against Terra at 79 and Grok at 80 — both far outside the band — so a Claude
+    /// account at 99% still routes to Opus rather than downgrading the work.
+    @Test func significantCompetenceGapResistsEvenExtremeQuotaPressure() {
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 99, .codex: 0])
+        let resolution = IntelligenceRouter.route(
+            purpose: .writing, level: .balanced,
+            connected: [.claudeCode, .codex, .grok], limits: limits,
+            fallback: fallback)
+
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.competence == 88)
         #expect(!resolution.reason.contains("more available quota"))
     }
 
-    @Test func specialistPerformanceWinsDespiteLowProviderCapacity() {
-        // Max planning is a deliberately decisive Fable cell. Even a large quota imbalance
-        // must not turn the capacity signal into a quality downgrade.
+    /// The specialist cells are no exception once the gap is genuinely marginal: Fable at 98
+    /// and Sol at 94 sit exactly on the band edge, so a nearly-exhausted Claude window is a
+    /// real reason to take the equivalent route on the idle provider. Grok, 15 points back,
+    /// is never in that conversation.
+    @Test func marginalSpecialistGapYieldsToAnExhaustedProvider() {
         let limits = IntelligenceRouter.Limits(
             providerUtilization: [.claudeCode: 95, .codex: 0])
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .max,
-            connected: [.claudeCode, .codex], limits: limits,
+            connected: [.claudeCode, .codex, .grok], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "claude-fable-5")
-        #expect(!resolution.reason.contains("more available quota"))
+        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.reason.contains("more available quota"))
+
+        // With both providers fresh, the specialist cell still holds its rank.
+        let rested = IntelligenceRouter.route(
+            purpose: .planning, level: .max,
+            connected: [.claudeCode, .codex, .grok],
+            limits: .init(providerUtilization: [.claudeCode: 0, .codex: 0]),
+            fallback: fallback)
+        #expect(rested.model == "claude-fable-5")
     }
 
     @Test func familyCapacityContributesToModelWorthwhileScore() {
