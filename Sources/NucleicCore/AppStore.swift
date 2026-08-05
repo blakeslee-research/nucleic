@@ -746,8 +746,9 @@ public final class AppStore: ConflictArbiter {
     /// labeled by the same model the Mac's own composer routes on rather than by keywords alone.
     /// Nil in tests/headless — the ladder simply drops that rung.
     public var purposeModelClassifier: (any PurposeModelClassifying)?
-    /// Installed by NucleicApp to play a macOS system sound the moment a chat's
-    /// displayed status settles to "Done" (`.done`) or "needs you" (`.blocked`).
+    /// Installed by NucleicApp to play a macOS system sound the moment a normal chat's
+    /// displayed status settles to "Done" (`.done`) or any chat "needs you" (`.blocked`).
+    /// Subagent completion is intentionally silent because its parent owns the user-facing run.
     /// Called on the main actor; the per-cue on/off switches live in the app layer.
     /// Left `nil` in tests/headless, where firing is a no-op.
     public var chatStatusSoundHook: (@MainActor (ChatStatusSound) -> Void)?
@@ -12141,10 +12142,17 @@ public final class AppStore: ConflictArbiter {
         }
 
         switch new {
-        case .done: chatStatusSoundHook?(.done)
+        case .done:
+            if Self.shouldPlayDoneSound(for: s) { chatStatusSoundHook?(.done) }
         case .blocked: chatStatusSoundHook?(.blocked)
         case .quiet, .pending: break
         }
+    }
+
+    /// A subagent's parent owns the user-facing completion cue. Muting only this edge avoids a
+    /// burst of sounds as a fan-out settles while preserving a worker's blocked/approval cue.
+    nonisolated static func shouldPlayDoneSound(for summary: SessionSummary) -> Bool {
+        !summary.isSubagent
     }
 
     /// Classify the just-finished turn (asking vs. done) from the agent's last reply

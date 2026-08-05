@@ -4388,6 +4388,23 @@ struct AppStoreTests {
         #expect(!summary(.provisioning).isCompleted)
     }
 
+    @Test func subagentCompletionSoundIsMuted() {
+        func summary(spawnedBySessionID: SessionID?) -> SessionSummary {
+            let session = Session(
+                id: .generate(), projectID: .generate(), backend: .claudeCode,
+                title: "t", status: .finished,
+                spawnedBySessionID: spawnedBySessionID,
+                rootSpawnedBySessionID: spawnedBySessionID,
+                transcriptPath: "/tmp/t",
+                createdAt: Date(timeIntervalSince1970: 0),
+                updatedAt: Date(timeIntervalSince1970: 0))
+            return SessionSummary(session, pendingApprovalCount: 0)
+        }
+
+        #expect(AppStore.shouldPlayDoneSound(for: summary(spawnedBySessionID: nil)))
+        #expect(!AppStore.shouldPlayDoneSound(for: summary(spawnedBySessionID: .generate())))
+    }
+
     @Test func needsAttentionFlagsChatsBlockedOnTheUser() {
         func summary(_ status: SessionStatus, disposition: TurnDisposition? = nil,
                      approvals: Int = 0, autoShipFailed: Bool = false,
