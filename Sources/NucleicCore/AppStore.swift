@@ -1796,6 +1796,295 @@ public final class AppStore: ConflictArbiter {
     /// Bounded by the files a live session has touched; cleared wholesale in `forgetShipState`.
     private var editToolUseByPath: [SessionID: [String: String]] = [:]
 
+    // MARK: - GitHub
+    //
+    // Everything between this marker and the `- GitHub end` marker below is the GitHub integration's
+    // store surface: the injected read model, the published per-project snapshots, the poll, and the
+    // mutation intents. Kept in one block, with every symbol `github`-prefixed, so it stays legible
+    // (and mergeable) next to the rest of a 16k-line file.
+
+    /// The GitHub read model (see ``GitHubService``), or `nil` in a build/test that doesn't wire
+    /// one — in which case every intent below is a no-op and the poll never starts.
+    @ObservationIgnored private let githubService: GitHubService?
+
+    /// The latest GitHub picture per project checkout root — the key every GitHub read and intent
+    /// is addressed by, because a project *is* its root path and that's the only thing both the
+    /// store and the service agree on without threading a `ProjectID` through the network layer.
+    ///
+    /// Published on change only: ``GitHubProjectSnapshot`` is `Equatable`, and most poll passes find
+    /// nothing new (a repo doesn't change every minute), so an unconditional assignment would
+    /// invalidate every observing view once a minute for nothing.
+    public private(set) var githubSnapshots: [String: GitHubProjectSnapshot] = [:]
+
+    @ObservationIgnored private var githubPollTask: Task<Void, Never>?
+    /// In-flight on-demand refreshes, keyed by root — a second `refreshGitHub(root:)` for a root
+    /// already being fetched joins the first rather than doubling the request cost.
+    @ObservationIgnored private var githubRefreshTasks: [String: Task<Void, Never>] = [:]
+
+    /// Poll cadence. A minute rather than the status feeds' 30s: these are authenticated,
+    /// rate-limited API calls (up to ~30 per project per pass) against a 5,000/hour budget, and a
+    /// PR's checks don't move fast enough to notice the difference. On-demand refreshes
+    /// (``refreshGitHub(root:)``) cover the cases where latency matters.
+    static let githubPollInterval: TimeInterval = 60
+
+    /// Begin polling every project's GitHub state into `githubSnapshots` (idempotent — the app
+    /// calls it once at launch, next to `startStatusPolling`). Mirrors that quartet: fetch
+    /// immediately, fan out over projects concurrently, keep each project's last good value when its
+    /// refresh fails, and publish only on change. No-op without an injected service.
+    public func startGitHubPolling() {
+        guard githubPollTask == nil, githubService != nil else { return }
+        githubPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshGitHubSnapshots()
+                try? await Task.sleep(for: .seconds(AppStore.githubPollInterval))
+            }
+        }
+    }
+
+    /// Stop the poll (sign-out, teardown). Safe to call when it never started.
+    public func stopGitHubPolling() {
+        githubPollTask?.cancel()
+        githubPollTask = nil
+    }
+
+    /// One poll pass: refresh every non-archived project concurrently and publish the result.
+    ///
+    /// Signed out, this costs no network at all — the roots are still resolved (a local git probe,
+    /// memoized by the service) so the UI knows *which* projects are GitHub projects and can offer
+    /// sign-in on them, but nothing is fetched.
+    public func refreshGitHubSnapshots() async {
+        guard let service = githubService else { return }
+        let roots = githubPollRoots()
+        guard !roots.isEmpty else {
+            if !githubSnapshots.isEmpty { githubSnapshots = [:] }
+            return
+        }
+        guard githubHasToken else {
+            await githubMarkNotAuthenticated(roots: roots)
+            return
+        }
+        var fetched: [String: GitHubProjectSnapshot] = [:]
+        await withTaskGroup(of: (String, GitHubProjectSnapshot?).self) { group in
+            for root in roots {
+                group.addTask { (root, await service.refreshSnapshot(root: root)) }
+            }
+            for await (root, snapshot) in group {
+                if let snapshot { fetched[root] = snapshot }
+            }
+        }
+        githubPublish(fetched, roots: roots)
+    }
+
+    /// Refresh one project on demand — pull-to-refresh, and the post-mutation catch-up. Coalesced
+    /// per root, so a burst of taps costs one round of requests.
+    public func refreshGitHub(root: String) async {
+        guard let service = githubService else { return }
+        if let inFlight = githubRefreshTasks[root] {
+            await inFlight.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            guard self.githubHasToken else {
+                await self.githubMarkNotAuthenticated(roots: [root])
+                return
+            }
+            if let snapshot = await service.refreshSnapshot(root: root) {
+                self.githubSetSnapshot(snapshot, for: root)
+            }
+        }
+        githubRefreshTasks[root] = task
+        await task.value
+        githubRefreshTasks[root] = nil
+    }
+
+    /// The open PR whose head branch is `branch`, if the last snapshot for `root` saw one.
+    ///
+    /// This is the seam that lights a session's branch up as a pull request without `Session` (or
+    /// the ship flow) knowing GitHub exists: the caller already has a branch and a project root.
+    public func githubPullRequest(forBranch branch: String, root: String) -> GitHubPullRequest? {
+        githubSnapshots[root]?.pullRequest(forBranch: branch)
+    }
+
+    /// The last GitHub snapshot for a project, if it has one.
+    public func githubSnapshot(root: String) -> GitHubProjectSnapshot? { githubSnapshots[root] }
+
+    /// Whether `root`'s repo resolved to a GitHub remote at all — false for a project with no
+    /// origin, a GitLab origin, or a GitHub Enterprise one.
+    public func githubIsAvailable(root: String) -> Bool { githubSnapshots[root] != nil }
+
+    // MARK: GitHub intents
+
+    public func githubMergePullRequest(
+        root: String, number: Int, method: GitHubMergeMethod = .squash
+    ) async {
+        await githubMutate(root: root, argv: ["pr", "merge", String(number)]) { service in
+            _ = try await service.mergePullRequest(root: root, number: number, method: method)
+        }
+    }
+
+    public func githubClosePullRequest(root: String, number: Int) async {
+        await githubMutate(root: root, argv: ["pr", "close", String(number)]) { service in
+            _ = try await service.closePullRequest(root: root, number: number)
+        }
+    }
+
+    public func githubReopenPullRequest(root: String, number: Int) async {
+        await githubMutate(root: root, argv: ["pr", "reopen", String(number)]) { service in
+            _ = try await service.reopenPullRequest(root: root, number: number)
+        }
+    }
+
+    public func githubDispatchWorkflow(root: String, workflowID: String, ref: String) async {
+        await githubMutate(root: root, argv: ["workflow", "run", workflowID]) { service in
+            try await service.dispatchWorkflow(root: root, workflowID: workflowID, ref: ref)
+        }
+    }
+
+    public func githubRerunWorkflowRun(root: String, runID: Int) async {
+        await githubMutate(root: root, argv: ["run", "rerun", String(runID)]) { service in
+            try await service.rerunWorkflowRun(root: root, runID: runID)
+        }
+    }
+
+    public func githubCancelWorkflowRun(root: String, runID: Int) async {
+        await githubMutate(root: root, argv: ["run", "cancel", String(runID)]) { service in
+            try await service.cancelWorkflowRun(root: root, runID: runID)
+        }
+    }
+
+    /// The workflows a project's repo defines — for a "run workflow" picker. Not polled (a
+    /// workflow list changes only when someone edits `.github/workflows`).
+    public func githubWorkflows(root: String) async -> [GitHubWorkflow] {
+        guard let service = githubService else { return [] }
+        do {
+            return try await service.listWorkflows(root: root)
+        } catch {
+            lastError = AppStore.githubErrorMessage(error)
+            return []
+        }
+    }
+
+    /// The stored GitHub token was saved, replaced, or deleted (Settings ▸ GitHub). Drops every
+    /// snapshot and the client's conditional-request cache — a body fetched under the old token
+    /// must never be served under the new one — then re-polls if polling had started.
+    ///
+    /// Settings owns the keychain write, so it must call this after one; the store has no way to
+    /// observe a keychain mutation.
+    public func githubCredentialsDidChange() {
+        githubSnapshots = [:]
+        let service = githubService
+        let wasPolling = githubPollTask != nil
+        Task { [weak self] in
+            await service?.clearCaches()
+            if wasPolling { await self?.refreshGitHubSnapshots() }
+        }
+    }
+
+    // MARK: GitHub internals
+
+    /// True when a GitHub token is stored. Read per pass rather than cached: Settings can add or
+    /// revoke one at any moment, and the read is a keychain hit, not a network one.
+    private var githubHasToken: Bool {
+        guard let token = GitHubCredentialStore.loadToken() else { return false }
+        return !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The checkout roots worth polling: every active project, de-duplicated (two projects can
+    /// legitimately point at one repo).
+    private func githubPollRoots() -> [String] {
+        var seen: Set<String> = []
+        return projects.filter { !$0.isArchived }.compactMap { project in
+            seen.insert(project.rootPath).inserted ? project.rootPath : nil
+        }
+    }
+
+    /// Signed-out bookkeeping: mark each GitHub-backed root `notAuthenticated` without a single
+    /// request, keeping whatever the last signed-in pass saw so the panel shows history behind the
+    /// sign-in prompt rather than going blank.
+    private func githubMarkNotAuthenticated(roots: [String]) async {
+        guard let service = githubService else { return }
+        var next = githubSnapshots
+        for root in roots {
+            guard let id = await service.repoID(root: root) else {
+                next.removeValue(forKey: root)
+                continue
+            }
+            next[root] = GitHubProjectSnapshot(
+                repoID: id, previous: next[root], fetchedAt: now(), availability: .notAuthenticated)
+        }
+        next = next.filter { roots.contains($0.key) }
+        if next != githubSnapshots { githubSnapshots = next }
+    }
+
+    /// Publish a poll pass: this round's successes, each failed root's previous value, and nothing
+    /// for a project that has gone away. Change-gated.
+    private func githubPublish(_ fetched: [String: GitHubProjectSnapshot], roots: [String]) {
+        var next: [String: GitHubProjectSnapshot] = [:]
+        for root in roots {
+            if let snapshot = fetched[root] ?? githubSnapshots[root] { next[root] = snapshot }
+        }
+        if next != githubSnapshots { githubSnapshots = next }
+    }
+
+    private func githubSetSnapshot(_ snapshot: GitHubProjectSnapshot, for root: String) {
+        if githubSnapshots[root] != snapshot { githubSnapshots[root] = snapshot }
+    }
+
+    /// Run one GitHub mutation: perform it, surface any failure on `lastError`, record it in the
+    /// Control activity feed, and publish the refreshed snapshot the service produced.
+    ///
+    /// `argv` is the equivalent `gh` command line, classified through ``GhCommandSummary`` rather
+    /// than hand-labeled — so an API-driven merge lands in the feed with exactly the kind, label,
+    /// glyph and `isMerge` flag the interceptor would have given `gh pr merge`, and the feed stays
+    /// one vocabulary instead of two. Failures are recorded too (non-zero exit), matching
+    /// `observeGhOp`: an attempted merge that GitHub refused is worth seeing.
+    private func githubMutate(
+        root: String, argv: [String], _ body: (GitHubService) async throws -> Void
+    ) async {
+        guard let service = githubService else {
+            lastError = "GitHub isn't configured in this build."
+            return
+        }
+        var exitCode = 0
+        do {
+            try await body(service)
+        } catch {
+            exitCode = 1
+            lastError = AppStore.githubErrorMessage(error)
+        }
+        githubRecordInterceptorEvent(root: root, argv: argv, exitCode: exitCode)
+        // The service refreshes the affected snapshot itself on success; on failure this is the
+        // last good one, which is still what should be on screen.
+        if let snapshot = await service.lastGood(root: root) {
+            githubSetSnapshot(snapshot, for: root)
+        }
+    }
+
+    /// Record an API-driven GitHub mutation in the same Control activity feed the `gh` interceptor
+    /// writes to. Attributed to the project's most relevant chat when it has one — these actions are
+    /// user-initiated from a project panel, not from inside a session, so a synthetic per-project id
+    /// stands in when the project has no live chat; the feed row still names the project.
+    private func githubRecordInterceptorEvent(root: String, argv: [String], exitCode: Int) {
+        guard let op = GhCommandSummary.classify(argv: argv) else { return }
+        let project = projects.first { $0.rootPath == root }
+        let session = project.flatMap { summaries(for: $0.id).first }
+        let sessionID = session?.id
+            ?? SessionID(rawValue: "github:\(project?.id.rawValue ?? root)")
+        appendInterceptorEvent(GitInterceptorEvent(
+            sessionID: sessionID,
+            sessionTitle: session?.title ?? project?.name ?? "GitHub",
+            tool: .gh, kind: op.kind, label: op.label, symbol: op.symbol,
+            isMerge: op.isMerge, exitCode: exitCode, at: now()))
+    }
+
+    /// GitHub's own wording where it had any — the error text is nearly always the actionable part.
+    private static func githubErrorMessage(_ error: any Error) -> String {
+        (error as? GitHubAPIError)?.description ?? String(describing: error)
+    }
+
+    // MARK: - GitHub end
+
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
@@ -1806,6 +2095,7 @@ public final class AppStore: ConflictArbiter {
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         nashEventLog: NashEventLog? = nil,
+        githubService: GitHubService? = nil,
         codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
             CodexAuthFile.currentSubscriptionPlanType()
         },
@@ -1824,6 +2114,7 @@ public final class AppStore: ConflictArbiter {
         self.codexCredentialBroker = codexCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
+        self.githubService = githubService
         self.codexSubscriptionPlanProvider = codexSubscriptionPlanProvider
         self.codexSubscriptionPlan = codexSubscriptionPlanProvider()
         self.now = now
