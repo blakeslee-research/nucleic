@@ -67,7 +67,9 @@ struct ApprovalCardView: View {
             // A destructive action (rm, force-push, reset --hard, …) offers no remembered
             // allow: every one must be a deliberate, one-off approval, never granted in a
             // way that lets the next one through unseen. Mirrors the Mac.
-            if approval.risk != .destructive, !store.capabilities.allowAlwaysScopes.isEmpty {
+            if approval.risk != .destructive,
+               approval.toolName != "mcp__nucleic__copy_artifact",
+               !store.capabilities.allowAlwaysScopes.isEmpty {
                 Menu("Allow always…") {
                     ForEach(store.capabilities.allowAlwaysScopes, id: \.self) { scope in
                         Button(alwaysLabel(scope)) {

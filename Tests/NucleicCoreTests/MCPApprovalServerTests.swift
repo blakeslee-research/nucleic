@@ -749,9 +749,48 @@ import Testing
         let names = Set((listed.body?["result"]?["tools"]?.arrayValue ?? [])
             .compactMap { $0["name"]?.stringValue })
         #expect(names.isSuperset(of: [
-            "host_exec", "mac_vm_exec", "mac_vm_computer", "mac_vm_control",
+            "copy_artifact", "host_exec", "mac_vm_exec", "mac_vm_computer", "mac_vm_control",
             "linux_vm_exec", "linux_vm_computer", "linux_vm_control", "linux_container",
         ]))
+    }
+
+    @Test func advertisesAndServesCopyArtifactOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("copy_artifact"))
+
+        await server.registerCopyArtifact(token: "copy") { call in
+            #expect(call.source == "/tmp/output.xcresult")
+            #expect(call.destination == "artifacts/output.xcresult")
+            return .copied(
+                source: call.source, destination: "/repo/\(call.destination)", byteCount: 42)
+        }
+        let listed = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "copy")
+        let names = (listed.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(names.contains("copy_artifact"))
+
+        let response = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "copy_artifact",
+                    "arguments": [
+                        "source": "/tmp/output.xcresult",
+                        "destination": "artifacts/output.xcresult",
+                    ],
+                ],
+            ], port: port, token: "copy")
+        #expect(response.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"bytes":42,"destination":"/repo/artifacts/output.xcresult","ok":true,"source":"/tmp/output.xcresult"}"#)
     }
 
     @Test func everyMacVMToolTellsTheAgentToFreeTheVMWhenIdle() async throws {

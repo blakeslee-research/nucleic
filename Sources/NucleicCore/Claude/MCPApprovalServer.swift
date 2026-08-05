@@ -135,6 +135,43 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A dedicated host-file import. Unlike `host_exec`, this cannot execute a command or write
+    /// anywhere except the run's worktree; unlike an in-container `cp`, it can reach a source file
+    /// that is not mounted into the agent environment.
+    public struct CopyArtifactCall: Sendable {
+        public let source: String
+        public let destination: String
+        public init(source: String, destination: String) {
+            self.source = source
+            self.destination = destination
+        }
+    }
+
+    public enum CopyArtifactReply: Sendable {
+        case denied(message: String)
+        case failed(message: String)
+        case copied(source: String, destination: String, byteCount: Int64)
+
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .failed(let message):
+                JSONValue.object([
+                    "ok": .bool(false), "message": .string(message),
+                ]).canonicalString()
+            case .copied(let source, let destination, let byteCount):
+                JSONValue.object([
+                    "ok": .bool(true), "source": .string(source),
+                    "destination": .string(destination),
+                    "bytes": .number(Double(byteCount)),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A `mac_vm_exec` tool call: the agent asks to run a shell command inside its session's isolated
     /// **macOS guest VM** (Apple Virtualization framework) — for Mac-only work like `xcodebuild`, an
     /// `xcrun simctl` simulator run, or `codesign`. Unlike `host_exec` (which escapes onto the one
@@ -757,6 +794,7 @@ public actor MCPApprovalServer {
 
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
+    public typealias CopyArtifactHandler = @Sendable (CopyArtifactCall) async -> CopyArtifactReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     /// Runs an ordered batch of computer-use actions against the VM in one call (see
@@ -861,6 +899,8 @@ public actor MCPApprovalServer {
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
     /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
+    public static let copyArtifactToolName = "copy_artifact"
+    public static let qualifiedCopyArtifactToolName = "mcp__nucleic__copy_artifact"
     /// Appended to EVERY macOS-VM tool description. Concurrent macOS guests are hard-capped by macOS
     /// itself (``MacVMSettings/maxConcurrentVMs``), so one agent parking an idle VM starves every
     /// other agent's boot — that cap is why this notice rides on the tools that *use* the VM, not
@@ -1017,6 +1057,7 @@ public actor MCPApprovalServer {
     private(set) var boundTCPHost: String?
     private var handlers: [String: Handler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
+    private var copyArtifactHandlers: [String: CopyArtifactHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var macVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
@@ -1561,6 +1602,7 @@ public actor MCPApprovalServer {
         handlers.removeAll()
         preToolUseHandlers.removeAll()
         hostExecHandlers.removeAll()
+        copyArtifactHandlers.removeAll()
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
         macVMOperatorHandlers.removeAll()
@@ -1597,6 +1639,12 @@ public actor MCPApprovalServer {
     /// in `tools/list` for this token and routes calls to the host runner (HOST_EXEC).
     public func registerHostExec(token: String, handler: @escaping HostExecHandler) {
         hostExecHandlers[token] = handler
+    }
+
+    /// Register the per-session `copy_artifact` handler. The handler owns the explicit approval
+    /// and destination confinement; registration only advertises and routes the call.
+    public func registerCopyArtifact(token: String, handler: @escaping CopyArtifactHandler) {
+        copyArtifactHandlers[token] = handler
     }
 
     /// Register the per-session `mac_vm_exec` handler. Registering it both advertises the tool in
@@ -1822,6 +1870,7 @@ public actor MCPApprovalServer {
         handlers.removeValue(forKey: token)
         preToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
+        copyArtifactHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
         macVMComputerHandlers.removeValue(forKey: token)
         macVMClearNotificationsHandlers.removeValue(forKey: token)
@@ -2119,6 +2168,7 @@ public actor MCPApprovalServer {
     /// handler in `tools/list` + `tools/call`, so a token only sees what it registered.
     private func hasRegisteredMCPTool(_ token: String) -> Bool {
         handlers[token] != nil || hostExecHandlers[token] != nil
+            || copyArtifactHandlers[token] != nil
             || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
             || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
@@ -2274,6 +2324,38 @@ public actor MCPApprovalServer {
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            if copyArtifactHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.copyArtifactToolName),
+                        "description": .string(
+                            "Copy one file from an absolute path elsewhere on the host system into "
+                                + "this agent's environment. Use this when the source is not mounted "
+                                + "in the environment; do NOT request host_exec merely to run `cp`. "
+                                + "This tool runs no command. `source` must be an absolute path to a "
+                                + "regular file. `destination` must be a relative path inside the "
+                                + "current worktree; parent directories are created, symlink escapes "
+                                + "are rejected, and an existing destination is never overwritten. "
+                                + "Because the source may be any host path, every call requires an "
+                                + "explicit one-off user approval. Returns {ok, source, destination, "
+                                + "bytes} on success."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "source": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Absolute path of the host file to copy."),
+                                ]),
+                                "destination": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Destination file path relative to the current worktree."),
+                                ]),
+                            ]),
+                            "required": .array([.string("source"), .string("destination")]),
                         ]),
                     ]))
             }
@@ -3317,6 +3399,19 @@ public actor MCPApprovalServer {
                     name: toolName ?? Self.hostExecToolName, command: call.command,
                     work: { await hostExecHandler(call) },
                     skipped: HostExecReply.denied(message: Self.skippedReplyMessage))
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.copyArtifactToolName:
+                let call = CopyArtifactCall(
+                    source: arguments?["source"]?.stringValue ?? "",
+                    destination: arguments?["destination"]?.stringValue ?? "")
+                guard let copyArtifactHandler = copyArtifactHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: CopyArtifactReply.denied(
+                            message: "Artifact copying is not enabled in this session.").wireJSON())
+                }
+                let reply = await copyArtifactHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.macVMExecToolName:

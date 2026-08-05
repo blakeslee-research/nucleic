@@ -346,6 +346,7 @@ struct SandboxToolDisplayTests {
             MCPApprovalServer.qualifiedMeshSubscribeTopicToolName,
             MCPApprovalServer.qualifiedMeshWaitForMessageToolName,
             MCPApprovalServer.qualifiedMonitorToolName,
+            MCPApprovalServer.qualifiedCopyArtifactToolName,
         ]
         for tool in tools {
             #expect(SandboxToolDisplay.label(for: tool) != nil, "\(tool) has no label")
@@ -368,6 +369,7 @@ struct SandboxToolDisplayTests {
             "nucleic_reply_to_worker", "nucleic_ask_supervisor", "nucleic_ask_user",
             "nucleic_send_message", "nucleic_subscribe_topic", "nucleic_wait_for_message",
             "nucleic_monitor",
+            "copy_artifact",
         ].compactMap { SandboxToolDisplay.family(for: $0)?.key }
         #expect(Set(keys).count == keys.count)
     }

@@ -485,6 +485,12 @@ public actor SessionController {
             NOT have is Xcode or any Apple SDK: a target that imports SwiftUI, AppKit, UIKit or \
             another Apple framework — and anything needing `xcodebuild`, `xcrun` or `codesign` — \
             cannot be built here, however much Swift is installed.
+
+            A host file that is not mounted into this environment does not require a host shell. \
+            Use the dedicated `copy_artifact` tool with its absolute host `source` and a relative \
+            worktree `destination`; it copies that one reviewed file into the environment without \
+            running `cp` through `host_exec`. It never overwrites an existing destination, and each \
+            call asks the user to approve the exact source and destination.
             """
         // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
         // body below, so the agent learns it has an isolated Mac available for end-to-end work.

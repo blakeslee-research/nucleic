@@ -53,6 +53,7 @@ public enum SandboxToolDisplay {
         // The wire name is Claude Code's, but the shell behind it is nash.
         case "Bash":                                            "Nash"
         case "BashOutput":                                      "Nash output"
+        case MCPApprovalServer.copyArtifactToolName:             "Copy artifact"
         case MCPApprovalServer.macVMExecToolName:               "macOS VM"
         case MCPApprovalServer.macVMControlToolName:            "macOS VM"
         case MCPApprovalServer.macVMComputerToolName,
@@ -92,6 +93,7 @@ public enum SandboxToolDisplay {
     /// file doesn't speak for, so the caller keeps its own "Running <name>…" fallback.
     public static func gerund(for toolName: String) -> String? {
         switch bareName(toolName) {
+        case MCPApprovalServer.copyArtifactToolName:             "Copying an artifact…"
         case MCPApprovalServer.macVMExecToolName:               "Running on a macOS VM…"
         case MCPApprovalServer.linuxVMExecToolName:             "Running on a Linux VM…"
         case MCPApprovalServer.linuxContainerToolName:          "Running in a Linux container…"
@@ -127,6 +129,7 @@ public enum SandboxToolDisplay {
     /// the sandbox arm of `ConversationIntelligence.familyKind`. Nil leaves the family alone.
     public static func family(for toolName: String) -> (key: String, verb: String)? {
         switch bareName(toolName) {
+        case MCPApprovalServer.copyArtifactToolName:             ("copyartifact", "Copied an artifact")
         case MCPApprovalServer.macVMExecToolName:               ("macvmexec", "Ran on a macOS VM")
         case MCPApprovalServer.linuxVMExecToolName:             ("linuxvmexec", "Ran on a Linux VM")
         case MCPApprovalServer.linuxContainerToolName:          ("linuxcontainer", "Used a Linux container")
@@ -158,6 +161,7 @@ public enum SandboxToolDisplay {
     /// screen for computer-use, a box for a container, a power switch for a lifecycle op.
     public static func icon(for toolName: String) -> String? {
         switch bareName(toolName) {
+        case MCPApprovalServer.copyArtifactToolName:             "doc.on.doc"
         case MCPApprovalServer.macVMExecToolName:               "macwindow"
         case MCPApprovalServer.linuxVMExecToolName:             "server.rack"
         case MCPApprovalServer.linuxContainerToolName:          "shippingbox"
@@ -198,6 +202,16 @@ public enum SandboxToolDisplay {
             return trimmed.isEmpty ? nil : trimmed
         }
         switch bareName(toolName) {
+        case MCPApprovalServer.copyArtifactToolName:
+            let source = arg("source").map(singleLine)
+            let destination = arg("destination").map(singleLine)
+            switch (source, destination) {
+            case let (.some(source), .some(destination)): return "\(source) → \(destination)"
+            case let (.some(source), .none): return source
+            case let (.none, .some(destination)): return destination
+            case (.none, .none): return nil
+            }
+
         // The command itself, prompt-prefixed the way the host card renders it — a `$` reads as
         // "this is a shell line" without spending width on the word "command".
         case MCPApprovalServer.macVMExecToolName, MCPApprovalServer.linuxVMExecToolName:

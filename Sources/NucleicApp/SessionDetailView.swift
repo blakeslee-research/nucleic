@@ -5288,14 +5288,17 @@ struct ApprovalBar: View {
                 } else {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
                     Spacer()
-                    if request.risk == .hostExec {
+                    if request.risk == .hostExec,
+                       request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
                         // Host execution escapes the sandbox: the only "remember" option is a
                         // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
                         Button("Allow for Session") { respond(.allowAlways(.session)) }
-                    } else if request.risk != .destructive {
+                    } else if request.risk != .destructive,
+                              request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
                         // A destructive action (rm, force-push, reset --hard, …) offers no
                         // remembered allow: every one must be a deliberate, one-off approval,
-                        // never granted in a way that lets the next one through unseen.
+                        // never granted in a way that lets the next one through unseen. Host-file
+                        // imports follow the same one-off rule because each source path is distinct.
                         Button("Allow Always") { respond(.allowAlways(.toolName)) }
                     }
                     Button("Allow") { respond(.allow()) }
