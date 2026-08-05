@@ -150,7 +150,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             w.setContentSize(offScreenContentSize(for: w))
             applyGuestGeometry(e)
             w.setFrameOrigin(Self.offScreenOrigin)
-            w.orderFrontRegardless()
+            w.guardedOrderFrontRegardless()
         }
     }
 
@@ -255,7 +255,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         // backing scale.
         window.setContentSize(offScreenContentSize(for: window))
         window.setFrameOrigin(Self.offScreenOrigin)
-        window.orderFrontRegardless()
+        window.guardedOrderFrontRegardless()
         window.makeFirstResponder(view)
 
         let entry = Entry(window: window, container: container, view: view)
@@ -284,7 +284,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         guard let e = entries.removeValue(forKey: name) else { return }
         if e.window.isKeyWindow { e.window.resignKey() }
         e.view.virtualMachine = nil
-        e.window.orderOut(nil)
+        e.window.guardedOrderOut()
     }
 
     /// Advance this surface's idle deadline and ensure exactly one reaper is watching it. A live monitor
@@ -364,10 +364,10 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             w.center()
             applyGuestGeometry(e)
             if interactive {
-                w.makeKeyAndOrderFront(nil)
+                w.guardedMakeKeyAndOrderFront()
                 w.makeFirstResponder(e.view)
             } else {
-                w.orderFrontRegardless()
+                w.guardedOrderFrontRegardless()
             }
             NSApp.activate(ignoringOtherApps: true)
         } else {
@@ -407,7 +407,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             w.setFrameOrigin(.zero)
         }
         w.level = .floating
-        w.orderFrontRegardless()               // never makes it key (isKeyable == false)
+        w.guardedOrderFrontRegardless()        // never makes it key (isKeyable == false)
         w.makeFirstResponder(e.view)
         applyGuestGeometry(e)
         markUsed(name)
@@ -427,12 +427,12 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
         w.alphaValue = 1  // undo any headless-render transparency before re-parking
         w.level = .normal
         e.view.capturesSystemKeys = false
-        w.orderOut(nil)
+        w.guardedOrderOut()
         w.styleMask = [.borderless]
         w.setContentSize(offScreenContentSize(for: w))
         applyGuestGeometry(e)
         w.setFrameOrigin(Self.offScreenOrigin)
-        w.orderFrontRegardless()
+        w.guardedOrderFrontRegardless()
         markUsed(name)
     }
 

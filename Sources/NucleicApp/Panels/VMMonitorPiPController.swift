@@ -258,7 +258,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
             }
             updateStackHint()
             syncSnapshotCandidates()
-            if !panel.isVisible { panel.orderFrontRegardless() }
+            if !panel.isVisible { panel.guardedOrderFrontRegardless() }
             VMMonitorPiPState.shared.setVisibleSession(featured.id)
             return
         }
@@ -267,7 +267,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.contentView = featuredContainer(for: featured, store: store)
         Self.positionTopTrailing(panel)
-        panel.orderFrontRegardless()
+        panel.guardedOrderFrontRegardless()
         self.panel = panel
         self.shownSession = featured.id
         updateStackHint()
@@ -300,7 +300,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
     func hide() {
         collapseFan(animated: false)
         snapshotStore.clear()
-        panel?.orderOut(nil)
+        panel?.guardedOrderOut()
         shownSession = nil
         dismissedSession = nil
         VMMonitorPiPState.shared.setVisibleSession(nil)
@@ -437,7 +437,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         hoveredTokens = hoveredTokens.intersection([Self.featuredToken])
         guard !cards.isEmpty else { return }
         guard animated, panel != nil else {
-            for card in cards { card.orderOut(nil) }
+            for card in cards { card.guardedOrderOut() }
             return
         }
         let home = cardFrame()  // slide back behind the monitor region, not the tab-widened window
@@ -448,7 +448,7 @@ final class VMMonitorPiPController: NSObject, NSWindowDelegate {
         }, completionHandler: {
             // AppKit fires this on the main thread once the slide-back finishes; assert that isolation
             // so ordering the (main-actor) windows out doesn't trip Swift 6 concurrency checking.
-            MainActor.assumeIsolated { for card in cards { card.orderOut(nil) } }
+            MainActor.assumeIsolated { for card in cards { card.guardedOrderOut() } }
         })
     }
 

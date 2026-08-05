@@ -37,11 +37,19 @@ let (appProductName, channelDefine): (String, String) = {
 // Shipped channels drop the Swift 6 dynamic actor-isolation checks (SE-0423) from the app
 // target. These are diagnostic-only traps the compiler inserts where a `@MainActor` closure
 // crosses a nonisolated boundary (every SwiftUI `@ViewBuilder` closure); they change no
-// behavior when they pass. Canary build 889 crashed *inside* one of these checks
-// (RootView's NavigationSplitView sidebar closure → swift_task_isCurrentExecutorWithFlags →
-// swift_getObjectType, a pointer-auth trap on a corrupt executor ref handed over by the
-// macOS 27 beta runtime) — the check itself was the only casualty, so shipped builds skip
-// it rather than crash the user. Dev builds keep the checks: there they catch real
+// behavior when they pass. Canary build 889 crashed *inside* one of these checks (RootView's
+// NavigationSplitView sidebar closure → swift_task_isCurrentExecutorWithFlags →
+// swift_getObjectType, faulting on a garbage executor reference), so shipped builds skip them.
+//
+// Treat that as damage limitation, NOT as the fix — build 975 later showed what actually
+// corrupts the executor reference, and it isn't the checks. An ObjC exception (the macOS 27
+// beta's stale autofill NSRemoteView) unwinding out of an AppKit call inside a Swift async
+// function tears past `swift_job_run` without running its `ExecutorTrackingInfo` destructor,
+// leaving the main thread's current-executor thread-local pointing into dead stack; every
+// isolation check afterwards reads from there. That is fixed at the source in
+// `GuardedWindowOrdering.swift` — see its doc comment — which is what keeps the runtime intact.
+// This flag only removes *our* checks from the blast radius; the ones compiled into SwiftUI
+// stay, and build 975 died in one of those. Dev builds keep the checks: there they catch real
 // isolation bugs at the source instead of as heisencrashes later.
 let appDisableIsolationChecks: [SwiftSetting] =
     channelDefine == "NUCLEIC_DEV" ? [] : [.unsafeFlags(["-disable-dynamic-actor-isolation"])]

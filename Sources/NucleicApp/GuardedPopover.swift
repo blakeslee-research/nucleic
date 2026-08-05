@@ -11,8 +11,12 @@ import NucleicExceptionGuard
 /// 27 beta its window-order observer can outlive its panel — left observing every
 /// `windowWillOrderOnScreen` with a nil expected window. The next popover to open then trips
 /// ViewBridge's `NSRemoteView` assertion ("notified of <_NSPopoverWindow> but expected
-/// (null)"), an `NSInternalInconsistencyException`. SwiftUI's own `.popover` presents from
-/// inside the AppKit layout pass (`NSHostingView.layout` → `PopoverBridge` → `NSPopover.show`),
+/// (null)"), an `NSInternalInconsistencyException`. Popovers are only the most visible
+/// casualty — `windowWillOrderOnScreen` is posted for *any* window this process orders in, so
+/// plain window ordering is exposed the same way; see ``GuardedWindowOrdering``, which guards
+/// that side (and documents why an unguarded throw is worse than a crash).
+///
+/// SwiftUI's own `.popover` presents from inside the AppKit layout pass (`NSHostingView.layout` → `PopoverBridge` → `NSPopover.show`),
 /// where any exception is unconditionally fatal — `+[NSApplication _crashOnException:]`.
 ///
 /// So this presenter changes two things, either of which alone is not enough:
