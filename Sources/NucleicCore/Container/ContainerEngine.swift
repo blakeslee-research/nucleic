@@ -935,7 +935,13 @@ public actor ContainerEngine {
                 balloon.setTarget(entry.memoryCeilingBytes, hysteresis: 0)
                 continue
             }
-            let target = policy.target(workingSetBytes: used, ceilingBytes: ceiling)
+            // `used` is cgroup `memory.current`, which bills page cache to the container. Agents read
+            // the host repo over virtiofs, so that cache grows to whatever is free — left in the
+            // figure it masquerades as live footprint and the target sticks at the ceiling forever.
+            // Discount the cold half so the target tracks memory the guest can't give back.
+            let reclaimable = stats.memory?.inactiveFile ?? 0
+            let target = policy.target(
+                usageBytes: used, reclaimableBytes: reclaimable, ceilingBytes: ceiling)
             balloon.setTarget(target, hysteresis: policy.hysteresisBytes)
         }
         return max(1, policy.cadenceSeconds)

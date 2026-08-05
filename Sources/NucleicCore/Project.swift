@@ -305,10 +305,14 @@ public struct BalloonPolicy: Sendable, Equatable {
     public let headroom: Double
     /// Absolute bytes always kept available **on top of** the working set. The working set we measure
     /// is the per-*container* cgroup figure, but the target is applied to the *whole VM*, which also
-    /// holds the guest kernel, vminitd, the init, the virtio overhead and the virtiofs page cache —
-    /// none of which are in that cgroup. Reserving a fixed whole-VM margin keeps the balloon from
-    /// inflating below the guest's true footprint (the bug that drove a swapless guest into a
-    /// direct-reclaim CPU spin). Sized to comfortably cover the kernel + vminitd + overhead + cache.
+    /// holds the guest kernel, vminitd, the init and the virtio overhead — none of which are in that
+    /// cgroup. Reserving a fixed whole-VM margin keeps the balloon from inflating below the guest's
+    /// true footprint (the bug that drove a swapless guest into a direct-reclaim CPU spin).
+    ///
+    /// Note this reserve deliberately does *not* budget for the virtiofs page cache. That cache **is**
+    /// charged to the container's cgroup (page cache is billed to whichever cgroup first faults it
+    /// in), so it arrives inside the measured usage figure rather than outside it, and is discounted
+    /// by ``target(usageBytes:reclaimableBytes:ceilingBytes:)`` instead of covered here.
     public let reserveBytes: UInt64
     /// Never shrink the guest below this many bytes, however idle it looks — a floor against
     /// thrashing the page cache or starving the kernel.
@@ -343,6 +347,35 @@ public struct BalloonPolicy: Sendable, Equatable {
         let reserved = workingSetBytes.addingReportingOverflow(reserveBytes)
         let withReserve = reserved.overflow ? UInt64.max : reserved.partialValue
         return min(max(max(scaled, withReserve), floorBytes), ceilingBytes)
+    }
+
+    /// The live working set implied by a cgroup usage reading, discounting reclaimable page cache.
+    ///
+    /// cgroup v2 `memory.current` (what arrives as `usageBytes`) counts page cache alongside
+    /// anonymous memory, and on a host-backed virtiofs mount that cache is effectively unbounded —
+    /// a build streaming artifacts through it can charge tens of gigabytes to the cgroup. Feeding
+    /// that raw figure to ``target(workingSetBytes:ceilingBytes:)`` makes cold cache look like live
+    /// footprint, pins the target at the ceiling, and stops reclamation entirely — and because the
+    /// un-reclaimed memory is then free to fill with *more* cache, the condition is self-sustaining.
+    ///
+    /// `reclaimableBytes` should be the cgroup's `inactive_file`: cache the kernel has aged out and
+    /// would evict first under pressure. Active/mapped file pages are deliberately left in the
+    /// working set, so hot executables and libraries aren't squeezed out from under a running guest.
+    ///
+    /// Subtraction saturates at zero — the two figures come from one `memory.stat` read but describe
+    /// different counters, so a skewed sample must never underflow into a huge bogus working set.
+    public func workingSet(usageBytes: UInt64, reclaimableBytes: UInt64) -> UInt64 {
+        usageBytes > reclaimableBytes ? usageBytes - reclaimableBytes : 0
+    }
+
+    /// Desired balloon target computed straight from a cgroup usage reading, discounting reclaimable
+    /// cache first. Convenience over ``workingSet(usageBytes:reclaimableBytes:)`` +
+    /// ``target(workingSetBytes:ceilingBytes:)``; `floorBytes` still bounds the result from below, so
+    /// a guest that is *entirely* page cache is never targeted to nothing.
+    public func target(usageBytes: UInt64, reclaimableBytes: UInt64, ceilingBytes: UInt64) -> UInt64 {
+        target(
+            workingSetBytes: workingSet(usageBytes: usageBytes, reclaimableBytes: reclaimableBytes),
+            ceilingBytes: ceilingBytes)
     }
 }
 
