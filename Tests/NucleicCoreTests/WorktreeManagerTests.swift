@@ -697,7 +697,37 @@ struct WorktreeManagerTests {
         #expect(!branch.ok)  // branch gone
     }
 
-    // MARK: reclaim / restore
+    // MARK: inactive cleanup / reclaim / restore
+
+    @Test func cleanBuildArtifactsRemovesOnlyIgnoredGeneratedOutput() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        // Include an ignored secret beside the generated-output rules: the cleaner must not use a
+        // blanket `git clean -X`, which would erase it too.
+        try repo.write(".gitignore", ".build/\nnode_modules/\ndist/\n.env\n")
+        try await repo.run(["add", ".gitignore"])
+        try await repo.run(["commit", "-m", "ignore generated output"])
+
+        let manager = manager()
+        let wt = try await manager.create(
+            for: .generate(), in: repo.project(), base: "main", slug: "artifact-clean")
+        try repo.write(".build/debug/object.o", "object", in: wt.path)
+        try repo.write("packages/web/node_modules/pkg/index.js", "generated", in: wt.path)
+        try repo.write("packages/web/dist/bundle.js", "generated", in: wt.path)
+        try repo.write(".env", "TOKEN=keep-me\n", in: wt.path)
+        try repo.write("draft.swift", "let draft = true\n", in: wt.path)
+
+        try await manager.cleanBuildArtifacts(in: wt)
+
+        #expect(!FileManager.default.fileExists(
+            atPath: (wt.path as NSString).appendingPathComponent(".build")))
+        #expect(!FileManager.default.fileExists(
+            atPath: (wt.path as NSString).appendingPathComponent("packages/web/node_modules")))
+        #expect(!FileManager.default.fileExists(
+            atPath: (wt.path as NSString).appendingPathComponent("packages/web/dist")))
+        #expect(repo.read(".env", in: wt.path) == "TOKEN=keep-me\n")
+        #expect(repo.read("draft.swift", in: wt.path) == "let draft = true\n")
+    }
 
     @Test func reclaimRemovesCheckoutButKeepsBranchAndCommitsWIP() async throws {
         let repo = try await GitTestRepo()
