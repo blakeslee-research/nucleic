@@ -338,8 +338,12 @@ struct SidebarControlPanel: View {
             deadlockBanner
         }
         if !locks.files.isEmpty {
+            // Files with sessions queued behind them are the ones that need attention, so
+            // float them to the top; everything else keeps the snapshot's own order.
+            let queued = locks.files.filter { !$0.waiters.isEmpty }
+            let quiet = locks.files.filter { $0.waiters.isEmpty }
             section("File locks") {
-                ForEach(locks.files) { lock in
+                ForEach(queued + quiet) { lock in
                     FileLockCard(lock: lock, onOpen: open, onRelease: release)
                 }
             }
