@@ -1527,6 +1527,16 @@ struct SessionRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let summary: SessionSummary
     var isSelected: Bool = false
+    /// Whether a user-blocked session receives the sidebar's animated attention wash. Some
+    /// embedded surfaces have their own lifecycle and status treatment.
+    var showsAttention: Bool = true
+    /// Whether this surface treats a newly completed session as unread. The sidebar does; the
+    /// Subagents panel already reports completion inline and must stay visually quiet once a
+    /// worker stops.
+    var showsUnseenCompletion: Bool = true
+    /// A surface-specific status label. Subagents use their single-turn lifecycle here, where an
+    /// idle worker is Done rather than an interactive chat waiting for another prompt.
+    var statusLabel: String? = nil
     /// Blocked in the `LockManager` queue — the status dot becomes an hourglass so the
     /// sidebar reads "waiting" at a glance, matching the open session's "Waiting for
     /// access" label.
@@ -1583,7 +1593,8 @@ struct SessionRow: View {
                     Text(summary.title).lineLimit(1)
                         // A completed chat the user hasn't opened reads as "unread" —
                         // emphasize its title alongside the trailing dot below.
-                        .fontWeight(summary.unseenCompletion ? .semibold : .regular)
+                        .fontWeight(
+                            showsUnseenCompletion && summary.unseenCompletion ? .semibold : .regular)
                     // A session that arrived from another Mac (mesh P5) carries a subtle inbound
                     // marker; the source name rides its tooltip so it doesn't crowd the row.
                     if let arrivedFromName {
@@ -1612,7 +1623,7 @@ struct SessionRow: View {
                         Text("Moved to \(movedToName)")
                             .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
                     } else {
-                        Text(summary.statusLabel)
+                        Text(statusLabel ?? summary.statusLabel)
                             .font(.caption2).foregroundStyle(AppTheme.softText)
                     }
                     if movedToName == nil, let foldedHost = summary.foldedHostLabel {
@@ -1676,7 +1687,7 @@ struct SessionRow: View {
                 Text("+\(diff.added) −\(diff.removed)")
                     .font(.caption2.monospaced()).foregroundStyle(AppTheme.softText)
             }
-            if movedToName == nil, summary.unseenCompletion {
+            if movedToName == nil, showsUnseenCompletion, summary.unseenCompletion {
                 // Unread dot: the chat finished its work and the user hasn't opened it
                 // yet. Cleared the moment they do. It keeps the semantic accent on the soft
                 // light selection and switches to white on the deeper dark selection (the row
@@ -1709,9 +1720,9 @@ struct SessionRow: View {
                                          style: .continuous)
                             .fill(AppTheme.selection)
                     }
-                    if summary.needsAttention {
+                    if showsAttention && summary.needsAttention {
                         AttentionPulseFill()
-                    } else if summary.unseenCompletion {
+                    } else if showsUnseenCompletion, summary.unseenCompletion {
                         UnseenCompletionFill()
                     }
                 }

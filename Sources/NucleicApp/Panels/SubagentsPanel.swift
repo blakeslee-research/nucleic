@@ -170,7 +170,12 @@ private struct SubagentPanelRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                SessionRow(summary: summary, isSelected: isSelected)
+                SessionRow(
+                    summary: summary,
+                    isSelected: isSelected,
+                    showsAttention: state.isRunning,
+                    showsUnseenCompletion: false,
+                    statusLabel: state == .done ? state.label : nil)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: open)
                     .layoutPriority(1)
@@ -211,6 +216,7 @@ private struct SubagentPanelRow: View {
     /// A worker blocked on the user isn't "doing" anything — say so instead, since that line is
     /// the one that needs an answer.
     private var blockedLine: String? {
+        guard state.isRunning else { return nil }
         if (summary.pendingQuestionCount ?? 0) > 0 { return "Waiting on your answer" }
         if summary.pendingApprovalCount > 0 { return "Waiting for approval" }
         return nil
@@ -265,9 +271,9 @@ private struct SubagentPanelRow: View {
                     .foregroundStyle(palette.accent)
             }
             // "Needs you" first: it's the only line here that's asking for something.
-            if (summary.pendingQuestionCount ?? 0) > 0 {
+            if state.isRunning, (summary.pendingQuestionCount ?? 0) > 0 {
                 field("Blocked", "asked you a question")
-            } else if summary.pendingApprovalCount > 0 {
+            } else if state.isRunning, summary.pendingApprovalCount > 0 {
                 field("Blocked", "\(summary.pendingApprovalCount) approval"
                     + (summary.pendingApprovalCount == 1 ? "" : "s") + " pending")
             }

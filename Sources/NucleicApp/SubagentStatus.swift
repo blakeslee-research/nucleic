@@ -12,14 +12,13 @@ import SwiftUI
 enum SubagentRunState: Equatable {
     case running, done, failed
 
-    /// A worker session's lifecycle mapped onto the three states. A worker is archived the moment
-    /// it finishes, so "done" has to be read from the run's outcome rather than from the chat
-    /// still being active.
+    /// A worker session's lifecycle mapped onto the three states. Subagents run one turn: once
+    /// that turn stops at `.awaitingInput`, the worker is done rather than an interactive chat
+    /// waiting for another prompt.
     init(summary: SessionSummary) {
         switch summary.status {
         case .error, .interrupted: self = .failed
-        case .finished: self = .done
-        case .awaitingInput: self = summary.isCompleted ? .done : .running
+        case .finished, .awaitingInput: self = .done
         default: self = .running
         }
     }

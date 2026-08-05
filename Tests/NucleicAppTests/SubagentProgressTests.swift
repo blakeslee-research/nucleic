@@ -34,17 +34,18 @@ struct SubagentProgressTests {
     }
 
     /// A worker is archived the moment it finishes, so "done" comes from the run's outcome:
-    /// `.finished`, or an `.awaitingInput` turn classified `.completed`. Everything else is still
-    /// working, and an errored or interrupted run failed.
+    /// `.finished`, or any `.awaitingInput` stop. A subagent owns one turn, so it never waits for
+    /// a follow-up prompt after that turn stops. Everything else is working, and an errored or
+    /// interrupted run failed.
     @Test func stateReadsTheRunOutcome() {
         #expect(SubagentRunState(summary: worker("a", status: .finished, createdAt: 0)) == .done)
         #expect(
             SubagentRunState(
                 summary: worker("b", status: .awaitingInput, disposition: .completed, createdAt: 0))
                 == .done)
-        // Awaiting input *unclassified* is a worker mid-flight, not one that's done.
+        // An unclassified stop is still Done: subagents do not become interactive chats.
         #expect(
-            SubagentRunState(summary: worker("c", status: .awaitingInput, createdAt: 0)) == .running)
+            SubagentRunState(summary: worker("c", status: .awaitingInput, createdAt: 0)) == .done)
         #expect(SubagentRunState(summary: worker("d", status: .running, createdAt: 0)) == .running)
         #expect(SubagentRunState(summary: worker("e", status: .error, createdAt: 0)) == .failed)
         #expect(SubagentRunState(summary: worker("f", status: .interrupted, createdAt: 0)) == .failed)
