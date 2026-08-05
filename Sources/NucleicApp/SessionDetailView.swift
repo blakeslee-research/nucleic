@@ -3395,10 +3395,28 @@ struct SessionDetailView: View {
                 // A per-session branch name only makes sense on the classic worktree path. nvrsion
                 // sessions share one workspace, so instead of leaking that internal name we show a
                 // simple "nvrsion is on" badge in the same spot.
-                if nvrsionActive {
-                    nvrsionLabel
-                } else {
-                    branchLabel
+                //
+                // This label sits in the same glass as the reveal slot above it, so switching into a
+                // chat that already has a request open swaps the label in the very update that grows
+                // the card. Inheriting that spring made the label resolve the card's in-flight
+                // geometry on its own — it launched up from below, in its own compositing layer, over
+                // the pills it shares the row with. `geometryGroup` stops it reading the growing
+                // card's interpolated geometry, and the local transaction replaces whatever spring
+                // the slot is running with a short crossfade in place: the label settles on its own
+                // while the request runs its reveal.
+                Group {
+                    if nvrsionActive {
+                        nvrsionLabel
+                    } else {
+                        branchLabel
+                    }
+                }
+                .transition(.opacity)
+                .geometryGroup()
+                .transaction { txn in
+                    txn.animation = transcriptSettling
+                        ? nil
+                        : .easeInOut(duration: reduceMotion ? 0.1 : 0.15)
                 }
                 Spacer()
                 // Provider status + context window + subscription quota, sitting just above
