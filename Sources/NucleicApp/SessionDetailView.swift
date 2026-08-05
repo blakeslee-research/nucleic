@@ -3601,7 +3601,10 @@ struct SessionDetailView: View {
                 // into it. It takes the place of this row's trailing inset rather than adding
                 // height beside the text field. Archived chats disable the whole row, the box
                 // with it — there's no live composer to pull a prompt into.
-                PromptStashBox(accent: composerAccent, onPull: pull)
+                // `appliesSettings: false`: an existing chat keeps its own project, branch and
+                // intelligence — a pull here restores the words, not the setup they were
+                // written under (see `pull`).
+                PromptStashBox(accent: composerAccent, appliesSettings: false, onPull: pull)
                     .frame(width: sendButtonWidth)
             }
             // Pulls this row up closer to the field above it — the outer VStack's 5pt spacing
@@ -3912,35 +3915,16 @@ struct SessionDetailView: View {
             ship: session?.autoShip)
     }
 
-    /// Load a prompt pulled out of the stash back into this composer, media and all, and put
-    /// this chat on the intelligence setting the prompt was written for. Project, branch and
-    /// worktree are fixed for an existing chat, and Auto/Ship are its own standing policy
-    /// rather than one prompt's — so those are shown in the viewer but not applied here.
+    /// Load a prompt pulled out of the stash back into this composer, media and all — and
+    /// nothing else. A stashed prompt's recorded setup (project, branch, worktree, intelligence,
+    /// model/effort, Auto/Ship, Covalence) belongs to the composer it was written in; an
+    /// existing chat already has its own, and quietly re-pointing a live chat's branch or model
+    /// because of where a sentence was typed is not what pulling text back should mean. Those
+    /// settings still travel with the entry and are still shown in the viewer — they're restored
+    /// when the prompt is pulled into a new-chat composer, which has no setup of its own yet.
     private func pull(_ prompt: StashedPrompt) {
         appendPulledPrompt(prompt.text, to: &draft)
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
-        guard let settings = prompt.settings, !isArchived else { return }
-        if settings.orchestra == true, isControlProject {
-            clearSessionManualSelection()
-            clearSessionRoutedSelection()
-            sliderOrchestraSelected = true
-            sliderIntelligenceLevel = .max
-            Task { await activateSessionOrchestra() }
-        } else if let level = settings.intelligence, intelligenceRoutingActive {
-            clearSessionManualSelection()
-            setOptimisticSessionRoute(for: level)
-            sliderOrchestraSelected = false
-            sliderIntelligenceLevel = level
-            Task { await applySessionIntelligenceLevel(level) }
-        } else {
-            // A manual pair travels together so its labels and nearest detent update atomically.
-            if let model = settings.model, let effort = settings.effort {
-                applySessionManualSelection(model: model, effort: effort)
-            } else {
-                if let model = settings.model { Task { await store.setOpenSessionModel(model) } }
-                if let effort = settings.effort { Task { await store.setOpenSessionEffort(effort) } }
-            }
-        }
     }
 
     private func send() {

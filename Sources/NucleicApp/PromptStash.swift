@@ -349,6 +349,10 @@ struct PromptStashBox: View {
     /// Whether the host composer can take attachments back. False for the scratch-chat window,
     /// which has no attachment support — prompts with media stay in the stash there.
     var acceptsAttachments = true
+    /// Whether pulling here also restores the composer settings the prompt was written under.
+    /// False for an existing chat's composer, where the project, branch and intelligence are the
+    /// chat's own standing setup rather than one prompt's — only the words come back.
+    var appliesSettings = true
     /// A prompt pulled back out, for the host to load into its composer.
     var onPull: (StashedPrompt) -> Void
 
@@ -397,7 +401,10 @@ struct PromptStashBox: View {
         // SwiftUI's `.popover`: opening this popover is what crashed canary 968 when a stale
         // autofill remote view was watching window-order notifications (see GuardedPopover).
         .guardedPopover(isPresented: $showingViewer, arrowEdge: .top) {
-            PromptStashViewer(accent: accent, acceptsAttachments: acceptsAttachments) { prompt in
+            PromptStashViewer(
+                accent: accent, acceptsAttachments: acceptsAttachments,
+                appliesSettings: appliesSettings
+            ) { prompt in
                 showingViewer = false
                 onPull(prompt)
             }
@@ -417,6 +424,8 @@ struct PromptStashBox: View {
 struct PromptStashViewer: View {
     var accent: Color
     var acceptsAttachments: Bool
+    /// Whether a pull restores the recorded settings as well as the words — see `PromptStashBox`.
+    var appliesSettings = true
     var onPull: (StashedPrompt) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -447,6 +456,7 @@ struct PromptStashViewer: View {
                             PromptStashRow(
                                 prompt: prompt, accent: accent,
                                 acceptsAttachments: acceptsAttachments,
+                                appliesSettings: appliesSettings,
                                 isExpanded: expanded.contains(prompt.id),
                                 onToggle: { toggle(prompt.id) },
                                 onPull: { pull(prompt) },
@@ -542,6 +552,10 @@ private struct PromptStashRow: View {
     let prompt: StashedPrompt
     var accent: Color
     var acceptsAttachments: Bool
+    /// Whether a pull restores the recorded settings as well as the words. When false the chips
+    /// still show what the prompt was written under — that's context worth reading — but they're
+    /// a record of its origin rather than a preview of what the pull will change.
+    var appliesSettings: Bool
     var isExpanded: Bool
     var onToggle: () -> Void
     var onPull: () -> Void
@@ -582,9 +596,7 @@ private struct PromptStashRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(prompt.settings == nil
-                    ? "Pull this prompt into the composer"
-                    : "Pull this prompt — and the settings it was written under — into the composer")
+                .help(pullHelp)
 
                 if prompt.hasDetail {
                     Button(action: onToggle) {
@@ -628,9 +640,17 @@ private struct PromptStashRow: View {
         }
     }
 
+    private var pullHelp: String {
+        guard prompt.settings != nil else { return "Pull this prompt into the composer" }
+        return appliesSettings
+            ? "Pull this prompt — and the settings it was written under — into the composer"
+            : "Pull this prompt's text into the composer — this chat keeps its own project, branch and intelligence"
+    }
+
     /// The composer setup the prompt was written under, as a row of small chips — what a pull
-    /// will put back. Scrolls sideways rather than wrapping, so a fully-specified prompt
-    /// (project, branch, level, Auto, Ship, Covalence) never makes the row two lines taller.
+    /// will put back, or (in a chat that keeps its own setup) simply where the prompt came from.
+    /// Scrolls sideways rather than wrapping, so a fully-specified prompt (project, branch,
+    /// level, Auto, Ship, Covalence) never makes the row two lines taller.
     private func settingsChips(_ settings: StashedComposerSettings) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
@@ -655,6 +675,9 @@ private struct PromptStashRow: View {
             }
             .padding(.vertical, 1)
         }
+        .help(appliesSettings
+            ? "The composer setup this prompt was written under — a pull restores it."
+            : "The composer setup this prompt was written under. Pulling it here brings the text only; this chat keeps its own setup.")
     }
 
     private func chip(_ symbol: String, _ text: String) -> some View {
