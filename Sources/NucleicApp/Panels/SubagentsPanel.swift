@@ -153,6 +153,9 @@ struct SubagentsPanel: View {
 /// a disclosure chevron, and — when open — the detail a one-line row can't carry.
 private struct SubagentPanelRow: View {
     @Environment(\.appPalette) private var palette
+    @Environment(AppStore.self) private var store
+    @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
+    @State private var lockEvents: [NoteLock] = []
     let summary: SessionSummary
     /// What this worker is doing right now, if it's mid-turn — the whole point of the row's
     /// second line. Nil between turns and for a finished worker.
@@ -196,7 +199,11 @@ private struct SubagentPanelRow: View {
             // have to open the worker's transcript to learn. Expanded, it moves into the detail
             // block below (as "Doing"), where it gets the width for a long command.
             if !isExpanded { liveLine }
+            if showLockEvents, !lockEvents.isEmpty { lockEventList }
             if isExpanded { detail }
+        }
+        .task(id: summary.updatedAt) {
+            lockEvents = await store.subagentLockEvents(for: summary.id)
         }
     }
 
@@ -238,6 +245,20 @@ private struct SubagentPanelRow: View {
         .padding(.leading, 12)
         .padding(.trailing, 8)
         .padding(.bottom, 5)
+    }
+
+    /// The lock trail caused by this worker. The supervisor owns the actual locks, but attribution
+    /// is retained per worker so parallel edits remain legible in the panel instead of appearing as
+    /// anonymous standalone lines in the parent transcript.
+    private var lockEventList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(lockEvents.enumerated()), id: \.offset) { _, lock in
+                LockLineRow(lock: lock)
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.bottom, 6)
     }
 
     /// The glyph for a live reading: the tool's own icon when it's in a tool call, and a phase

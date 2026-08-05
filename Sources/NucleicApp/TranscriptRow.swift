@@ -97,7 +97,7 @@ enum LockLineStyle {
 
 /// One folded lock line on a tool card: a small muted glyph + status, matching the card's
 /// secondary detail styling. Hidden by the caller when the "Show lock events" setting is off.
-private struct LockLineRow: View {
+struct LockLineRow: View {
     let lock: NoteLock
 
     var body: some View {

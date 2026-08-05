@@ -1788,13 +1788,19 @@ public final class AppStore: ConflictArbiter {
     /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
     private var agentMergeShippedSessions: Set<SessionID> = []
 
-    /// Per session, the id of the edit tool call that most recently arbitrated each (normalized,
-    /// repo-relative) path. `recordLockEvent` reads it to tag a lock-acquire/wait note with the
-    /// edit it brackets, so a subagent's lock notes route into its transcript card (via the
-    /// projection's tool-call→parent map) instead of the main transcript. Keyed by exactly the
-    /// `ConflictDetector.normalize`d path the `LockManager` reports back, so lookup is exact.
+    private struct LockEditAttribution: Hashable {
+        let requesterID: SessionID
+        let toolUseID: String
+    }
+
+    /// Per lock HOLDER, the worker/edit that most recently arbitrated each (normalized,
+    /// repo-relative) path. For an ordinary chat holder == requester. For Orchestra, the holder is
+    /// the supervisor and requester is the worker; `recordLockEvent` uses that split to keep the
+    /// supervisor's lock note under its supervision card while arbitration mirrors the structured
+    /// lifecycle into the associated worker's persisted transcript for the Subagents panel.
+    /// Keyed by exactly the `ConflictDetector.normalize`d path the `LockManager` reports back.
     /// Bounded by the files a live session has touched; cleared wholesale in `forgetShipState`.
-    private var editToolUseByPath: [SessionID: [String: String]] = [:]
+    private var editToolUseByPath: [SessionID: [String: LockEditAttribution]] = [:]
 
     // MARK: - GitHub
     //
@@ -5575,14 +5581,44 @@ public final class AppStore: ConflictArbiter {
         // standalone row — which, anchored after the tool-use start, otherwise always renders
         // after the call. The plain text/icon remain the fallback for an unfoldable note.
         //
-        // `waiting`/`acquired` are also tagged with the edit that acquired the lock (looked up by
-        // path), so a subagent's contention notes nest in its transcript card rather than leaking
-        // to the main transcript. `released` is left untagged: it fires at land/turn-end — after
-        // the editing subagent has returned — so it is a session-level moment, and tagging a note
-        // emitted outside its subagent's live scope would also risk the incremental projector
-        // diverging across a seal seam.
+        // For Orchestra the event is emitted against the supervisor (the holder), but the path
+        // attribution remembers which worker requested it. The supervisor receives one canonical
+        // note (the projection folds an unmatched worker lock under `nucleic_supervise`). A release
+        // is also relayed to each associated worker; waiting/acquired are recorded synchronously in
+        // `arbitrate`, where the requester is unambiguous (the lock-manager callback is deliberately
+        // asynchronous and a sibling could otherwise replace same-path attribution first).
         let owner = editToolUseByPath[sessionID]
-        func editOf(_ paths: [String]) -> String? { paths.lazy.compactMap { owner?[$0] }.first }
+        func editOf(_ paths: [String]) -> String? {
+            paths.lazy.compactMap { owner?[$0]?.toolUseID }.first
+        }
+        func relayToWorkers(_ state: NoteLock.State, paths: [String], icon: String) async {
+            var groups: [(attribution: LockEditAttribution, paths: [String])] = []
+            var index: [LockEditAttribution: Int] = [:]
+            for path in paths {
+                guard let attribution = owner?[path], attribution.requesterID != sessionID else { continue }
+                if let i = index[attribution] { groups[i].paths.append(path) }
+                else {
+                    index[attribution] = groups.count
+                    groups.append((attribution, [path]))
+                }
+            }
+            for group in groups {
+                guard let worker = controllers[group.attribution.requesterID] else { continue }
+                let text: String
+                switch state {
+                case .waiting:
+                    text = "Waiting for a lock on \(Self.lockPathList(group.paths))…"
+                case .acquired:
+                    text = "Lock acquired on \(Self.lockPathList(group.paths))."
+                case .released:
+                    text = "Lock released on \(Self.lockPathList(group.paths))."
+                }
+                await worker.note(
+                    text, icon: icon, lockEvent: true,
+                    lock: NoteLock(state: state, paths: group.paths),
+                    toolCallID: group.attribution.toolUseID)
+            }
+        }
         switch event {
         case .waiting(let paths):
             await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass",
@@ -5595,6 +5631,7 @@ public final class AppStore: ConflictArbiter {
         case .released(let paths):
             await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open",
                                   lockEvent: true, lock: NoteLock(state: .released, paths: paths))
+            await relayToWorkers(.released, paths: paths, icon: "lock.open")
         }
     }
 
@@ -5706,14 +5743,14 @@ public final class AppStore: ConflictArbiter {
             return ArbitrationOutcome(.cancelled, denialNotice: denial)
         }
 
-        // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
-        // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
-        // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
-        // tool-use id; calls without one leave the map untouched. Skipped when the holder isn't the
-        // requester: the notes land in the SUPERVISOR's transcript, where a worker's tool-use id
-        // names no card, so they stay standalone rows there.
-        if let toolUseID, !toolUseID.isEmpty, holderID == sessionID {
-            for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
+        // Remember both the edit and its requester under the HOLDER. This is what preserves worker
+        // attribution after Orchestra deliberately changes the lock-manager session id to the
+        // supervisor. Calls without a real tool-use id leave the last useful attribution intact.
+        if let toolUseID, !toolUseID.isEmpty {
+            let attribution = LockEditAttribution(requesterID: sessionID, toolUseID: toolUseID)
+            for path in candidateFiles {
+                editToolUseByPath[holderID, default: [:]][path] = attribution
+            }
         }
 
         // Carbon Locks (§17.3/§17.5): when another host authored this project's lock ledger,
@@ -5726,7 +5763,8 @@ public final class AppStore: ConflictArbiter {
         {
             return await proxyArbitrate(
                 sessionID: holderID, controller: holder, projectUUID: input.uuid,
-                domain: domain, files: candidateFiles, authority: authority)
+                domain: domain, files: candidateFiles, authority: authority,
+                requesterID: sessionID, requester: requester, toolUseID: toolUseID)
         }
 
         let willWait = await lockManager.wouldBlock(holderID, domain: domain, files: candidateFiles)
@@ -5752,6 +5790,15 @@ public final class AppStore: ConflictArbiter {
                         + "the Control panel's File Locks section can release it manually.",
                     icon: "hourglass")
             }
+            // The holder-level callback writes the supervisor's card. Persist the worker's own
+            // structured copy here, while requester + tool id are still exact, for its panel row.
+            if holderID != sessionID, let toolUseID, !toolUseID.isEmpty {
+                await requester.note(
+                    "Waiting for a lock on \(Self.lockPathList(candidateFiles))…",
+                    icon: "hourglass", lockEvent: true,
+                    lock: NoteLock(state: .waiting, paths: candidateFiles),
+                    toolCallID: toolUseID)
+            }
         }
         startLockReconcileIfNeeded()
         // The wait is unbounded by design — contention lasts as long as the holder's work takes
@@ -5774,6 +5821,13 @@ public final class AppStore: ConflictArbiter {
         // differ) seeds nothing and is still held until it's written, exactly as before.
         if case .cancelled = outcome {} else {
             await seedMaterializedLockWork(holderID, controller: holder, candidates: candidateFiles)
+            if holderID != sessionID, let toolUseID, !toolUseID.isEmpty {
+                await requester.note(
+                    "Lock acquired on \(Self.lockPathList(candidateFiles)).",
+                    icon: "lock.fill", lockEvent: true,
+                    lock: NoteLock(state: .acquired, paths: candidateFiles),
+                    toolCallID: toolUseID)
+            }
         }
         switch outcome {
         case .granted:
@@ -5811,7 +5865,8 @@ public final class AppStore: ConflictArbiter {
     /// could not have been granted without holding the landed content).
     private func proxyArbitrate(
         sessionID: SessionID, controller: SessionController, projectUUID: UUID,
-        domain: LockDomain, files: [String], authority: String
+        domain: LockDomain, files: [String], authority: String,
+        requesterID: SessionID, requester: SessionController, toolUseID: String?
     ) async -> ArbitrationOutcome {
         var notedUnreachable = false
         defer {
@@ -5835,6 +5890,12 @@ public final class AppStore: ConflictArbiter {
                 })
             switch outcome {
             case .granted:
+                if requesterID != sessionID, let toolUseID, !toolUseID.isEmpty {
+                    await requester.note(
+                        "Lock acquired on \(Self.lockPathList(files)).",
+                        icon: "lock.fill", lockEvent: true,
+                        lock: NoteLock(state: .acquired, paths: files), toolCallID: toolUseID)
+                }
                 switch await runUpdateOnGrant(sessionID, files: files) {
                 case .clean:
                     return ArbitrationOutcome(.proceed)
@@ -8133,6 +8194,20 @@ public final class AppStore: ConflictArbiter {
         summaries
             .filter { $0.rootSpawnedBySessionID == sessionID || $0.spawnedBySessionID == sessionID }
             .sorted { $0.createdAt < $1.createdAt }
+    }
+
+    /// The persisted lock lifecycle attributed to one Orchestra worker, for its row in the
+    /// Subagents panel. Worker copies are persisted by arbitration/release handling even though the
+    /// supervisor owns the actual lock; reading the transcript here means the list survives panel
+    /// closes and app relaunches instead of depending on ephemeral UI bookkeeping.
+    public func subagentLockEvents(for sessionID: SessionID) async -> [NoteLock] {
+        guard summaries.first(where: { $0.id == sessionID })?.spawnedBySessionID != nil,
+              let controller = await ensureController(for: sessionID, prioritizing: false)
+        else { return [] }
+        return await controller.transcriptSoFar().compactMap { event in
+            guard case .note(let note) = event.kind else { return nil }
+            return note.lock
+        }
     }
 
     /// The session whose workers a chat's Subagents panel should list: its own id for an ordinary

@@ -39,6 +39,7 @@ enum SandboxToolDisplay {
         case "linux_vm_exec", "linux_vm_control":           "Linux VM"
         case "linux_vm_computer", "linux_vm_computer_batch": "Linux VM screen"
         case "linux_container":                             "Linux container"
+        case "nucleic_supervise":                           "Supervising subagents"
         default:                                             nil
         }
     }
@@ -67,6 +68,7 @@ enum SandboxToolDisplay {
         case "mac_vm_request_operator":        "Waiting for you to drive the VM…"
         case "mac_vm_control":                 "Managing the macOS VM…"
         case "linux_vm_control":               "Managing the Linux VM…"
+        case "nucleic_supervise":               "Waiting on subagents…"
         default:                                nil
         }
     }
@@ -84,6 +86,7 @@ enum SandboxToolDisplay {
         case "mac_vm_clear_notifications":     "bell.slash"
         case "mac_vm_request_operator":        "hand.raised"
         case "mac_vm_control", "linux_vm_control": "power"
+        case "nucleic_supervise":               "eye"
         default:                                nil
         }
     }

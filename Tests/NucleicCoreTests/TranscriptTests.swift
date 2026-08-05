@@ -841,6 +841,24 @@ import Testing
         }
     }
 
+    /// Orchestra workers edit in separate session transcripts while their supervisor owns the
+    /// lock. With no worker edit card to path-match in the parent chat, the lifecycle belongs to
+    /// the supervisor's drain card rather than becoming an anonymous standalone line.
+    @Test func orchestraWorkerLockFoldsOntoSupervisingCard() {
+        let (items, lockLines) = TranscriptProjection.items([
+            toolEvent(
+                0, "supervise-1", MCPApprovalServer.qualifiedOrchestraSuperviseToolName, ""),
+            lockNote(1, .waiting, ["Worker.swift"]),
+            lockNote(2, .acquired, ["Worker.swift"]),
+        ], worktreeRoot: nil)
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _, _) = items[0] else {
+            Issue.record("expected only the supervising card to remain"); return
+        }
+        #expect(call.toolCallID == "supervise-1")
+        #expect(lockLines["supervise-1"]?.map(\.state) == [.waiting, .acquired])
+    }
+
     /// A tool call's `file_path` is often absolute; the note's paths are repo-relative. Stripping
     /// the worktree root makes them comparable, so the fold still finds the card.
     @Test func lockNoteMatchesAbsoluteEditPathViaWorktreeRoot() {

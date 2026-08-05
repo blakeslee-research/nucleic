@@ -388,6 +388,33 @@ import Testing
         #expect(lockLines["e1"]?.map(\.state) == [.acquired, .released])
     }
 
+    /// A supervisor card can seal before a late holder-level release arrives. Its sentinel entry in
+    /// the prior-edit registry must keep that release off the transcript and on the same card.
+    @Test func orchestraLockAfterSealedSupervisingCard() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "fan out")
+        s.toolStart("supervise", MCPApprovalServer.qualifiedOrchestraSuperviseToolName)
+        s.toolComplete("supervise", MCPApprovalServer.qualifiedOrchestraSuperviseToolName)
+        s.result("supervise")
+        s.textFinal("m0", "workers finished")
+        s.turn()
+        for t in 1...2 {
+            s.user("u\(t)", "follow-up")
+            s.textFinal("m\(t)", "done")
+            s.turn()
+        }
+        s.note("Lock released on Worker.swift.", lockEvent: true,
+               lock: NoteLock(state: .released, paths: ["Worker.swift"]))
+        s.textFinal("m9", "landed")
+        s.turn()
+
+        let projector = assertEquivalent(s.events)
+        let (items, lockLines) = projector.update(events: s.events, worktreeRoot: Self.root)
+        #expect(!items.contains(where: { $0.isLockEvent }))
+        #expect(lockLines["supervise"]?.map(\.state) == [.released])
+    }
+
     /// Codex's shape: writes arrive as bare `fileChange` events (no tool lifecycle), and the edit
     /// gate takes their lock *before* the patch applies — so `waiting`/`acquired` precede the cards
     /// they fold onto. That forward fold is the one place the seam could split a note from its

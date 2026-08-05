@@ -282,6 +282,37 @@ import NucleicProtocol
         #expect(!cardNotes.contains { $0.hasPrefix("Lock released") })
     }
 
+    /// The phone mirrors the Mac's Orchestra holder presentation: unmatched worker locks belong to
+    /// the supervisor drain card, including when that card has already crossed the seal seam.
+    @Test func orchestraLocksFoldOntoSupervisingCard() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "fan out")
+        s.toolStart("supervise", ToolGroup.orchestraSuperviseToolName)
+        s.toolComplete("supervise", ToolGroup.orchestraSuperviseToolName)
+        s.result("supervise")
+        s.textFinal("m0", "workers done")
+        s.turn()
+        for t in 1...2 {
+            s.user("u\(t)", "follow-up")
+            s.textFinal("m\(t)", "done")
+            s.turn()
+        }
+        s.note("Lock released on Worker.swift.", lockEvent: true,
+               lock: NoteLock(state: .released, paths: ["Worker.swift"]))
+        s.textFinal("m9", "landed")
+        s.turn()
+
+        assertEquivalent(s.events)
+        let items = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        #expect(Self.noteTexts(items).isEmpty)
+        let card = items.compactMap { item -> ToolGroup? in
+            if case .tool(let group) = item.kind, group.toolCallID == "supervise" { return group }
+            return nil
+        }.first
+        #expect(card?.lockLines == [NoteLock(state: .released, paths: ["Worker.swift"])])
+    }
+
     /// Note texts directly in `items` (not descending into subagent children).
     private static func noteTexts(_ items: [TranscriptItem]) -> [String] {
         items.compactMap { if case .note(let text, _, _, _, _) = $0.kind { return text } else { return nil } }

@@ -111,6 +111,9 @@ struct ToolGroup: Equatable {
     /// Unlike a `Task` subagent, a worker runs as its own observed session, so it carries no
     /// nested `children` here; its card shows the final output it returned instead.
     static let orchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
+    /// The supervisor's blocking worker-event drain. Holder-level Orchestra lock notes that have
+    /// no edit card in the parent transcript fold onto this card.
+    static let orchestraSuperviseToolName = "mcp__nucleic__nucleic_supervise"
 
     /// Subagent orchestration — a `Task`/`Agent` spawn or a `nucleic_subagent` worker — gets the
     /// gold card treatment, like the Mac.
@@ -157,6 +160,7 @@ enum TranscriptProjection {
     struct PriorEdit: Equatable {
         let toolCallID: String
         /// Repo-relative, normalized paths this call writes (`editedPaths` ∘ `normalizeForLock`).
+        /// Empty marks a `nucleic_supervise` card for unmatched Orchestra worker locks.
         let paths: [String]
     }
 
@@ -204,6 +208,9 @@ enum TranscriptProjection {
         let items = showRaw ? coalesced : coalesced.filter { !$0.isDebug }
         let edits = flat.compactMap { item -> PriorEdit? in
             guard case .tool(let group) = item.kind else { return nil }
+            if isOrchestraSupervise(group) {
+                return PriorEdit(toolCallID: group.toolCallID, paths: [])
+            }
             let paths = editedPaths(toolName: group.name, input: group.input)
                 .map { normalizeForLock($0, worktreeRoot: root) }
                 .filter { !$0.isEmpty }
@@ -243,14 +250,17 @@ enum TranscriptProjection {
     ) -> [TranscriptItem] {
         // Each tool item's repo-relative edited paths (only edit-class tools have any), by index.
         var editsByIndex: [Int: (id: String, paths: [String])] = [:]
+        var superviseByIndex: [Int: String] = [:]
         for (i, item) in flat.enumerated() {
             guard case .tool(let group) = item.kind else { continue }
+            if isOrchestraSupervise(group) { superviseByIndex[i] = group.toolCallID }
             let paths = editedPaths(toolName: group.name, input: group.input)
                 .map { normalizeForLock($0, worktreeRoot: worktreeRoot) }
                 .filter { !$0.isEmpty }
             if !paths.isEmpty { editsByIndex[i] = (group.toolCallID, paths) }
         }
-        guard !editsByIndex.isEmpty || !priorEdits.isEmpty else { return flat }
+        guard !editsByIndex.isEmpty || !superviseByIndex.isEmpty || !priorEdits.isEmpty
+        else { return flat }
         let priorIDs = Set(priorEdits.map(\.toolCallID))
 
         var locksByCall: [String: [NoteLock]] = [:]
@@ -277,6 +287,19 @@ enum TranscriptProjection {
                     where prior.paths.contains(where: { pathsOverlap($0, path) }) {
                         hitID = prior.toolCallID
                         break
+                    }
+                }
+                if hitID == nil {
+                    for j in stride(from: i - 1, through: 0, by: -1) {
+                        if let supervise = superviseByIndex[j] { hitID = supervise; break }
+                    }
+                    if hitID == nil {
+                        for j in (i + 1)..<flat.count {
+                            if let supervise = superviseByIndex[j] { hitID = supervise; break }
+                        }
+                    }
+                    if hitID == nil {
+                        hitID = priorEdits.reversed().first(where: { $0.paths.isEmpty })?.toolCallID
                     }
                 }
                 guard let hitID else { matchedAll = false; break }
@@ -314,6 +337,10 @@ enum TranscriptProjection {
         default:
             return []
         }
+    }
+
+    private static func isOrchestraSupervise(_ group: ToolGroup) -> Bool {
+        group.name == ToolGroup.orchestraSuperviseToolName || group.name == "nucleic_supervise"
     }
 
     /// Make a raw tool-call path comparable to a lock note's repo-relative path: strip the worktree
