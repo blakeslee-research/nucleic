@@ -328,9 +328,13 @@ public actor GrokBuildBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "",
                 files: paths, toolUseID: call.toolUseID)
             switch result.resolution {
+            // A refusal with its own notice (an Orchestra worker outside its file scope,
+            // LOCKING §11.3) states the real reason; prefer it over the contention wording.
             case .deferred:
+                if let notice = result.denialNotice { return .deny(reason: notice) }
                 return .deny(reason: "This edit conflicts with another active Nucleic agent.")
             case .cancelled:
+                if let notice = result.denialNotice { return .deny(reason: notice) }
                 return .deny(reason: "The conflicting edit was cancelled by the user.")
             case .proceed, .noConflict:
                 if let notice = result.refreshNotice { return .deny(reason: notice) }

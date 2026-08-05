@@ -411,10 +411,16 @@ public actor MCPApprovalServer {
         /// Optional batch this worker joins, so the supervisor can wait on the group with
         /// `nucleic_supervise`'s `batch` argument.
         public let batch: String?
-        public init(task: String, prompt: String, batch: String? = nil) {
+        /// The files (and the region of each) the supervisor is allowing this worker to modify.
+        /// Empty = unscoped. Supervisor-only: the blocking subagent shape never advertises it.
+        public let files: [OrchestraFileScope]
+        public init(
+            task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = []
+        ) {
             self.task = task
             self.prompt = prompt
             self.batch = batch
+            self.files = files
         }
     }
 
@@ -913,6 +919,46 @@ public actor MCPApprovalServer {
     /// Submit a whole batched delegation plan in one call; Nucleic spawns a worker per task.
     public static let orchestraPlanToolName = "nucleic_delegate_plan"
     public static let qualifiedOrchestraPlanToolName = "mcp__nucleic__nucleic_delegate_plan"
+
+    /// JSON Schema for a delegated task's `files` write scope, shared by `nucleic_delegate_plan`'s
+    /// per-task object and the supervisor's `nucleic_subagent` (LOCKING §11.2). Orchestra file locks
+    /// belong to the supervisor, so sibling workers never block each other — this list is what keeps
+    /// two of them off the same lines, and `path` is enforced at the worker's edit gate.
+    static let fileScopeSchema: JSONValue = .object([
+        "type": .string("array"),
+        "description": .string(
+            "The files this worker may modify, and what in each it owns. Orchestra file locks are "
+                + "held by THIS chat, not by the worker, so two workers you scope to the same file "
+                + "can edit it at the same time — which means the scopes you write here are the "
+                + "only thing keeping them off each other's lines. Give every worker that will "
+                + "write code an explicit scope, and make same-file scopes disjoint (different "
+                + "functions, types, or sections). A worker is refused any edit outside its "
+                + "`path` list and must ask you to widen it, so list every file it will need, "
+                + "including tests and docs. Omit only for a read-only worker (explore, research, "
+                + "review), which is then free to read anything and write nothing it wasn't scoped."),
+        "items": .object([
+            "type": .string("object"),
+            "properties": .object([
+                "path": .object([
+                    "type": .string("string"),
+                    "description": .string(
+                        "Repo-relative path of a file this worker may modify, e.g. "
+                            + "\"Sources/App/Store.swift\"."),
+                ]),
+                "region": .object([
+                    "type": .string("string"),
+                    "description": .string(
+                        "What in that file this worker owns, in your words — \"the `arbitrate` "
+                            + "function\", \"the CLI-flags section\", \"the new "
+                            + "OrchestraFileScope type only\". Handed to the worker verbatim as "
+                            + "its instruction for that file. Required in practice whenever "
+                            + "another worker is scoped to the same file; omit only when this "
+                            + "worker owns the whole file."),
+                ]),
+            ]),
+            "required": .array([.string("path")]),
+        ]),
+    ])
     /// Provider-neutral counterpart to Claude Code's built-in `AskUserQuestion`: ask the human a
     /// multiple-choice question and block for their answer. Available on every provider, so an
     /// orchestrator can clarify intent regardless of which model is driving.
@@ -2697,7 +2743,10 @@ public actor MCPApprovalServer {
                         + "worker starts, with a `worker_id` to track it — it does NOT wait "
                         + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
                         + "the complete self-contained instructions the worker should execute; "
-                        + "optionally `batch` to group it with siblings you want to wait on "
+                        + "`files`: the write scope it is allowed (required for any worker that "
+                        + "will edit code — this chat holds its locks, so the scope is what keeps "
+                        + "concurrent workers in one file apart); optionally `batch` to group it "
+                        + "with siblings you want to wait on "
                         + "together. For independent subtasks, issue multiple calls in one message "
                         + "to fan out (bounded by the user's worker cap). After dispatching, call "
                         + "`nucleic_supervise` to receive worker questions and results, and "
@@ -2715,6 +2764,29 @@ public actor MCPApprovalServer {
                         + "subtasks, issue multiple calls in one message to run them in parallel. "
                         + "Returns {ok, worker_id, status:\"completed\", title, model, output} or "
                         + "{denied:true, message}.")
+                // The write-scope argument is a supervisor-only contract: an Orchestra supervisor
+                // holds its workers' file locks, so it must say what each worker may touch
+                // (LOCKING §11). The blocking subagent shape locks under its own session as before,
+                // so it doesn't advertise `files`.
+                var subagentProperties: [String: JSONValue] = [
+                    "task": .object([
+                        "type": .string("string"),
+                        "description": .string("Short label for the worker session."),
+                    ]),
+                    "prompt": .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Complete, self-contained instructions for the worker."),
+                    ]),
+                    "batch": .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Optional group name. Workers sharing a batch can be awaited "
+                                + "together with `nucleic_supervise` {batch}, so you act "
+                                + "on the group's results while other batches run."),
+                    ]),
+                ]
+                if isSupervisor { subagentProperties["files"] = Self.fileScopeSchema }
                 tools.append(
                     .object([
                         "name": .string(Self.orchestraSubagentToolName),
@@ -2732,24 +2804,7 @@ public actor MCPApprovalServer {
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
                             "type": .string("object"),
-                            "properties": .object([
-                                "task": .object([
-                                    "type": .string("string"),
-                                    "description": .string("Short label for the worker session."),
-                                ]),
-                                "prompt": .object([
-                                    "type": .string("string"),
-                                    "description": .string(
-                                        "Complete, self-contained instructions for the worker."),
-                                ]),
-                                "batch": .object([
-                                    "type": .string("string"),
-                                    "description": .string(
-                                        "Optional group name. Workers sharing a batch can be awaited "
-                                            + "together with `nucleic_supervise` {batch}, so you act "
-                                            + "on the group's results while other batches run."),
-                                ]),
-                            ]),
+                            "properties": .object(subagentProperties),
                             "required": .array([.string("task"), .string("prompt")]),
                         ]),
                     ]))
@@ -2766,7 +2821,7 @@ public actor MCPApprovalServer {
                             "Submit your delegation plan and dispatch it in one call — the primary way "
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
                                 + "to the user) and `batches`: an ordered list of {name, purpose, "
-                                + "tasks:[{task, prompt}]}. Nucleic spawns a worker session for EVERY "
+                                + "tasks:[{task, prompt, files}]}. Nucleic spawns a worker session for EVERY "
                                 + "task immediately (the user's worker cap queues the excess, so "
                                 + "nothing is dropped) and returns {ok, total_spawned, batches:[{batch, "
                                 + "spawned, workers:[{worker_id, task}], rejected}]}. NON-BLOCKING. "
@@ -2776,7 +2831,10 @@ public actor MCPApprovalServer {
                                 + "you are woken when that whole group has reported, while the other "
                                 + "batches keep running, and you may then submit another plan (or call "
                                 + "`nucleic_subagent`) based on what it found. Each `prompt` must be "
-                                + "complete and self-contained — the worker sees only that text. "
+                                + "complete and self-contained — the worker sees only that text — and "
+                                + "each writing task needs a `files` write scope, since this chat "
+                                + "holds the file locks on its workers' behalf and the scope is what "
+                                + "keeps two workers in one file off each other's lines. "
                                 + "Returns {denied:true, message} if the plan carries no usable tasks."),
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
@@ -2827,6 +2885,7 @@ public actor MCPApprovalServer {
                                                                 "Complete, self-contained instructions "
                                                                     + "for this worker."),
                                                         ]),
+                                                        "files": Self.fileScopeSchema,
                                                     ]),
                                                     "required": .array([
                                                         .string("task"), .string("prompt"),
@@ -3395,7 +3454,8 @@ public actor MCPApprovalServer {
                 let call = OrchestraSubagentCall(
                     task: arguments?["task"]?.stringValue ?? "",
                     prompt: arguments?["prompt"]?.stringValue ?? "",
-                    batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue))
+                    batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
+                    files: Self.parseFileScopes(arguments?["files"]))
                 guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
                     return toolResult(
                         id: id,
@@ -4051,7 +4111,8 @@ public actor MCPApprovalServer {
             let tasks = (raw["tasks"]?.arrayValue ?? []).compactMap { element -> OrchestraPlanTask? in
                 guard let prompt = trimmedNonEmpty(element["prompt"]?.stringValue) else { return nil }
                 let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
-                return OrchestraPlanTask(task: label, prompt: prompt)
+                return OrchestraPlanTask(
+                    task: label, prompt: prompt, files: parseFileScopes(element["files"]))
             }
             guard !tasks.isEmpty else { continue }
             batches.append(
@@ -4062,6 +4123,22 @@ public actor MCPApprovalServer {
         }
         return OrchestraPlanCall(
             plan: arguments?["plan"]?.stringValue ?? "", batches: batches)
+    }
+
+    /// Parse a task's `files` write scope (LOCKING §11.2). Tolerant like the rest of the plan parse:
+    /// a bare string element (`"Sources/App/Store.swift"`) is accepted as a whole-file scope, an
+    /// object element takes `{path, region}`, and an entry with no usable `path` is dropped rather
+    /// than failing the task — a scope Nucleic can't read must not silently become an *empty* scope
+    /// for some other file. Absent/empty `files` yields `[]`, which means "unscoped".
+    static func parseFileScopes(_ raw: JSONValue?) -> [OrchestraFileScope] {
+        (raw?.arrayValue ?? []).compactMap { element in
+            if let path = trimmedNonEmpty(element.stringValue) {
+                return OrchestraFileScope(path: path, region: nil)
+            }
+            guard let path = trimmedNonEmpty(element["path"]?.stringValue) else { return nil }
+            return OrchestraFileScope(
+                path: path, region: trimmedNonEmpty(element["region"]?.stringValue))
+        }
     }
 
     private func toolResult(id: JSONValue, text: String) -> HTTPResponse {

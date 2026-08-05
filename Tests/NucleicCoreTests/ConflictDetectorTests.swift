@@ -230,6 +230,24 @@ struct ConflictCoordinatorTests {
         #expect(reason.contains("deferred"))
     }
 
+    @Test @MainActor func shellWritePrefersTheScopeNoticeOverTheContentionText() async {
+        // An Orchestra worker writing outside its assigned files is refused for a reason that has
+        // nothing to do with contention (LOCKING §11.3), and the notice says what it may touch and
+        // how to ask for more. Relaying the generic "conflicts with another active Nucleic agent"
+        // here would send it looking for a holder that doesn't exist — so the notice wins whenever
+        // the outcome carries one, on both refusal shapes.
+        for resolution in [ConflictResolution.deferred, .cancelled] {
+            let coordinator = ConflictCoordinator()
+            let arbiter = StubArbiter(  // held weakly — keep it alive here
+                resolution: resolution, denialNotice: "Out of scope: you own only Bar.swift.")
+            await coordinator.setArbiter(arbiter)
+            let clearance = await coordinator.arbitrateShellWrites(
+                sessionID: SessionID(rawValue: "s"), command: "echo x > Foo.swift",
+                workdir: "/w/repo", toolUseID: nil)
+            #expect(clearance == .deny("Out of scope: you own only Bar.swift."))
+        }
+    }
+
     @Test @MainActor func shellWriteRelaysTheRegroundNotice() async {
         // Update-on-grant pulled a parent change into the file this command overwrites: block the
         // command once with the notice, exactly as the edit gate does (LOCKING §4.5).
@@ -305,15 +323,17 @@ struct ConflictCoordinatorTests {
 private final class StubArbiter: ConflictArbiter {
     let resolution: ConflictResolution
     let refreshNotice: String?
+    let denialNotice: String?
     /// Every path set handed to `arbitrate`, so a caller's path derivation can be asserted.
     private(set) var arbitrated: [[String]] = []
-    init(resolution: ConflictResolution, refreshNotice: String? = nil) {
+    init(resolution: ConflictResolution, refreshNotice: String? = nil, denialNotice: String? = nil) {
         self.resolution = resolution
         self.refreshNotice = refreshNotice
+        self.denialNotice = denialNotice
     }
     func arbitrate(sessionID: SessionID, task: String, files: [String], toolUseID: String?) async -> ArbitrationOutcome {
         arbitrated.append(files)
-        return ArbitrationOutcome(resolution, refreshNotice: refreshNotice)
+        return ArbitrationOutcome(resolution, refreshNotice: refreshNotice, denialNotice: denialNotice)
     }
     func observeGitOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}
     func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {}

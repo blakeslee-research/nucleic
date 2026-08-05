@@ -749,7 +749,10 @@ public actor CodexAppServerBackend: AgentBackend {
                 toolUseID: itemId)
             switch outcome.resolution {
             case .deferred, .cancelled:
-                try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: nil)))
+                // A scope refusal (LOCKING §11.3) carries text the agent needs to read, so pass it
+                // as the denial reason instead of the bare deny used for ordinary contention.
+                try? await rpc.reply(
+                    to: request.id, result: reply(for: .deny(reason: outcome.denialNotice)))
                 return
             case .proceed, .noConflict:
                 if outcome.refreshNotice != nil {

@@ -71,12 +71,21 @@ public enum ConflictResolution: String, Sendable, Equatable {
 /// view is stale (it read the file before the lock). The backend blocks this one edit with the notice
 /// (the scoped diff + a re-issue instruction) so the agent re-grounds; the lock is held, so its retry
 /// proceeds. Riding alongside `.proceed` keeps the existing `ConflictResolution` contract intact.
+///
+/// `denialNotice` is the mirror image: set alongside `.cancelled`/`.deferred` when the arbiter
+/// refused for a reason the agent needs stated precisely rather than as the generic "another agent
+/// holds this" text — today, an Orchestra worker editing outside the file scope its supervisor
+/// assigned it (LOCKING §11.3). Every edit gate prefers it over its own default denial message.
 public struct ArbitrationOutcome: Sendable, Equatable {
     public let resolution: ConflictResolution
     public let refreshNotice: String?
-    public init(_ resolution: ConflictResolution, refreshNotice: String? = nil) {
+    public let denialNotice: String?
+    public init(
+        _ resolution: ConflictResolution, refreshNotice: String? = nil, denialNotice: String? = nil
+    ) {
         self.resolution = resolution
         self.refreshNotice = refreshNotice
+        self.denialNotice = denialNotice
     }
 }
 
