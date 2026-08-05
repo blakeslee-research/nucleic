@@ -5448,31 +5448,63 @@ public final class AppStore: ConflictArbiter {
     /// Acquire their locks in the session's root-tree domain — granted instantly if free, else the
     /// call parks in the queue (all-or-nothing + demotion) until every file is free, then resumes.
     /// No prompt (automatic). Fail-open on any gap so a coordination miss never blocks an agent.
+    ///
+    /// **Orchestra (LOCKING §11):** an Orchestra worker doesn't lock as itself — every lock in a
+    /// fan-out is taken, held, and released by the SUPERVISOR chat (`orchestraLockOwner`). That is
+    /// what routes a worker's edits "through the orchestra chat": the domain, the worktree the paths
+    /// are resolved against, the ledger entry, and every release path are the supervisor's. Two
+    /// consequences, both intended — sibling workers never block each other (so several can work one
+    /// file at once, kept apart by the plan's `files` scopes, enforced just below), and the lock
+    /// survives the worker's own archival at the end of its run, releasing only when the
+    /// supervisor's tree lands in the parent.
     public func arbitrate(
         sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
     ) async -> ArbitrationOutcome {
-        guard let controller = controllers[sessionID] else { return ArbitrationOutcome(.noConflict) }
-        let session = await controller.snapshot.session
+        guard let requester = controllers[sessionID] else { return ArbitrationOutcome(.noConflict) }
+        let requesterSession = await requester.snapshot.session
+        // Orchestra: the supervisor is the holder of record; everything below acts as it. `holder`
+        // is the same session as `sessionID` for every non-Orchestra caller, so the ordinary path is
+        // untouched.
+        let holderID = orchestraLockOwner(of: sessionID) ?? sessionID
+        let holder = controllers[holderID] ?? requester
+        let session = holderID == sessionID ? requesterSession : await holder.snapshot.session
         guard let domain = lockDomain(for: session) else { return ArbitrationOutcome(.noConflict) }
         // The agent is editing again — new work that can land and ship anew. Re-arm the
         // agent-merge ship note so a later landing of this fresh work is reported (a no-op
-        // sync-merge with no new edits stays deduped).
-        agentMergeShippedSessions.remove(sessionID)
+        // sync-merge with no new edits stays deduped). Keyed on the HOLDER: its worktree is the one
+        // the edit lands in, so its ship state is what this edit invalidates.
+        agentMergeShippedSessions.remove(holderID)
         // New, not-yet-landed edits supersede the last ship: drop a settled "Shipped"/"Nothing to
         // ship" status so the Control panel + header revert to "Armed" for this fresh work. It
         // re-records `.merged` when the new work ships (handleShipUpdate / markShippedIfLanded).
         // This is what reverts a shipped row to armed — replacing the old poll-derived demotion.
-        if isBenignTerminal(shipStatuses[sessionID]) { setShipStatus(sessionID, nil) }
+        if isBenignTerminal(shipStatuses[holderID]) { setShipStatus(holderID, nil) }
+        // Resolve against BOTH trees: a worker shares the supervisor's checkout, so its absolute
+        // paths carry the holder's worktree prefix — but strip its own too, so a worker that somehow
+        // reports from a tree of its own still yields a repo-relative path rather than an absolute
+        // one git can't resolve.
         let candidateFiles = files
             .map { stripWorktreePrefix($0, session.worktreePath) }
+            .map { stripWorktreePrefix($0, requesterSession.worktreePath) }
             .map(ConflictDetector.normalize).filter { !$0.isEmpty }
         guard !candidateFiles.isEmpty else { return ArbitrationOutcome(.noConflict) }  // nothing predicted to lock yet
+
+        // Orchestra write scope (LOCKING §11.3): the supervisor's lock covers the whole fan-out, so
+        // it can't be what keeps two workers in one file apart — the plan's per-worker `files` list
+        // is. Refuse an out-of-scope edit BEFORE acquiring anything: locking a path this worker may
+        // not write would hand the supervisor a lock nobody asked for and stall the worker that owns
+        // the file. Unscoped workers (and every non-Orchestra caller) fall straight through.
+        if let denial = orchestraScopeDenial(sessionID, files: candidateFiles) {
+            return ArbitrationOutcome(.cancelled, denialNotice: denial)
+        }
 
         // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
         // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
         // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
-        // tool-use id; calls without one leave the map untouched.
-        if let toolUseID, !toolUseID.isEmpty {
+        // tool-use id; calls without one leave the map untouched. Skipped when the holder isn't the
+        // requester: the notes land in the SUPERVISOR's transcript, where a worker's tool-use id
+        // names no card, so they stay standalone rows there.
+        if let toolUseID, !toolUseID.isEmpty, holderID == sessionID {
             for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
         }
 
@@ -5485,26 +5517,28 @@ public final class AppStore: ConflictArbiter {
             let authority = await remoteLockAuthority(projectUUID: input.uuid)
         {
             return await proxyArbitrate(
-                sessionID: sessionID, controller: controller, projectUUID: input.uuid,
+                sessionID: holderID, controller: holder, projectUUID: input.uuid,
                 domain: domain, files: candidateFiles, authority: authority)
         }
 
-        let willWait = await lockManager.wouldBlock(sessionID, domain: domain, files: candidateFiles)
+        let willWait = await lockManager.wouldBlock(holderID, domain: domain, files: candidateFiles)
         if willWait {
+            // The waiting *indicator* belongs to the chat that is actually stalled — the worker —
+            // even though the lock it's waiting for will be recorded under its supervisor.
             sessionsWaitingForAccess.insert(sessionID)
             deadlockedSessions = await lockManager.deadlockedSessions()
             // Record what this chat is now blocked on (files + holders) for the in-chat
             // contention banner, and say so in the transcript as a VISIBLE line — deliberately
             // not a `lockEvent` note, which the transcript filters out by default. A silent park
             // here is exactly the "chat froze on its last status message with no error" stall.
-            let holders = await contendedHolders(domain: domain, files: candidateFiles, excluding: sessionID)
+            let holders = await contendedHolders(domain: domain, files: candidateFiles, excluding: holderID)
             lockWaits[sessionID] = LockWaitInfo(
                 files: candidateFiles.sorted(), holders: holders, since: now())
             let signature = (candidateFiles.sorted() + holders.map(\.sessionID.rawValue))
                 .joined(separator: "|")
             if contentionNoteSignatures[sessionID] != signature {
                 contentionNoteSignatures[sessionID] = signature
-                await controller.note(
+                await requester.note(
                     "Waiting for access to \(Self.lockPathList(candidateFiles)) — held by "
                         + "\(Self.holderList(holders)). Resumes automatically when that work lands; "
                         + "the Control panel's File Locks section can release it manually.",
@@ -5515,7 +5549,7 @@ public final class AppStore: ConflictArbiter {
         // The wait is unbounded by design — contention lasts as long as the holder's work takes
         // to land, which can be an hour. Liveness comes from the visible note + banner above
         // (the user can force-release the holder) and the dead-waiter reap, not from a clock.
-        let outcome = await lockManager.acquire(sessionID, domain: domain, files: candidateFiles)
+        let outcome = await lockManager.acquire(holderID, domain: domain, files: candidateFiles)
         sessionsWaitingForAccess.remove(sessionID)
         lockWaits[sessionID] = nil
         deadlockedSessions = await lockManager.deadlockedSessions()
@@ -5531,7 +5565,7 @@ public final class AppStore: ConflictArbiter {
         // detectable on the very next pass. A genuine pre-write acquisition (the file doesn't yet
         // differ) seeds nothing and is still held until it's written, exactly as before.
         if case .cancelled = outcome {} else {
-            await seedMaterializedLockWork(sessionID, controller: controller, candidates: candidateFiles)
+            await seedMaterializedLockWork(holderID, controller: holder, candidates: candidateFiles)
         }
         switch outcome {
         case .granted:
@@ -5542,7 +5576,8 @@ public final class AppStore: ConflictArbiter {
             // The lock was granted and the worktree refreshed, but the parent moved a file this edit
             // targets — the agent's in-context view is stale (LOCKING §4.5). Block this one edit and
             // hand the agent the diff so it re-grounds; the lock is held, so its retry proceeds.
-            await controller.note(
+            // Noted in the REQUESTER's chat: it's the agent being asked to re-issue.
+            await requester.note(
                 "Re-grounding on \(Self.lockPathList(files)): the parent advanced while acquiring the "
                     + "lock; the worktree is updated — re-issue your edit.",
                 icon: "arrow.triangle.2.circlepath", lockEvent: true)
@@ -5553,7 +5588,7 @@ public final class AppStore: ConflictArbiter {
             // session keeps its lock and pauses for resolution (LOCKING §4.5). Stop this edit.
             contentionNoteSignatures[sessionID] = nil
             let list = paths.prefix(3).joined(separator: ", ")
-            await controller.note(
+            await requester.note(
                 "Lock granted, but updating from the parent conflicted in \(list) — "
                     + "resolve in the worktree and retry.",
                 icon: "exclamationmark.triangle")
@@ -5686,7 +5721,7 @@ public final class AppStore: ConflictArbiter {
     private struct HeldPathDisposition {
         /// Materialized work that no longer differs from the parent **and** whose parent-side blob
         /// moved to get there — a genuine landing (merge, squash, rebase, or the accepted
-        /// coincidental-identical-parent case, LOCKING §12.2).
+        /// coincidental-identical-parent case, LOCKING §13.2).
         var landed: Set<String> = []
         /// Materialized work that no longer differs from the parent, but the parent never moved —
         /// so nothing landed. The agent reset/restored/stashed it, or edited and reverted. These
@@ -7033,6 +7068,18 @@ public final class AppStore: ConflictArbiter {
             lockLog.notice("LOCKTRACE completion skip(turn-in-flight) session=\(sessionID.rawValue, privacy: .public)")
             return
         }
+        // Fail CLOSED for an Orchestra supervisor whose workers are still running (LOCKING §11.1).
+        // Its locks are held on THEIR behalf, and a supervisor turn routinely ends while the fan-out
+        // works on (the automatic-continuation nudge starts the next one). The turn-in-flight guard
+        // above can't see that: the supervisor is genuinely idle between turns while a worker is
+        // mid-write on a path the gate pre-acquired but nothing has written yet — exactly the
+        // "never-written declaration" this sweep reaps, and reaping it hands a sibling chat a file
+        // another agent is writing. The supervisor's own final turn end (workers drained, run tasks
+        // gone) sweeps normally, and the landed poll and manual release still apply throughout.
+        if hasLiveOrchestraWorkers(sessionID) {
+            lockLog.notice("LOCKTRACE completion skip(orchestra-workers-live) session=\(sessionID.rawValue, privacy: .public) held=\(held.joined(separator: ","), privacy: .public)")
+            return
+        }
         if await controller.hasWorktree {
             // Mid-rebase/merge/cherry-pick the working tree is transient and matches the parent for
             // everything — never sweep on that (see the poll's identical guard). Fail closed.
@@ -7943,13 +7990,20 @@ public final class AppStore: ConflictArbiter {
     /// Create a worktree, open a transcript, spawn a (conversational) controller, and
     /// persist. If `prompt` is non-empty the first turn starts immediately; otherwise
     /// the session waits for the user's first message (PLAN M1).
+    ///
+    /// `inheritWorktreeFrom` makes the new session share an existing session's checkout instead of
+    /// cutting one of its own: same `worktreePath`, same `branch`, same `parentRef`/`rootRef`, and
+    /// no `baseSHA` of its own (it has no fork point — the donor's is the only one). Orchestra uses
+    /// this for workers (LOCKING §11.1): the supervisor holds every lock, so the workers must write
+    /// into the *supervisor's* tree for "has this work landed in the parent?" to have an answer.
     @discardableResult
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, routing: RoutingNote? = nil,
         useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
-        spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil
+        spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil,
+        inheritWorktreeFrom: Session? = nil
     ) async throws -> SessionID {
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
         // must never run against not-yet-rebuilt lock state. Free once the gate completes.
@@ -7996,10 +8050,16 @@ public final class AppStore: ConflictArbiter {
         // With a worktree (the default), the chat runs on its own isolated branch.
         // Without one, it runs directly in the project's main checkout on the chosen
         // branch — no isolation, so merges/discards have nothing to remove.
-        let worktree: Worktree? = (useWorktree && nvrsionTrunkPath == nil && !ephemeral)
+        // An inheriting session (an Orchestra worker) takes the donor's checkout as-is and cuts
+        // nothing — creating a worktree here would defeat the point, since its edits have to land
+        // in the tree whose locks are being held on its behalf.
+        let worktree: Worktree? =
+            (useWorktree && nvrsionTrunkPath == nil && !ephemeral && inheritWorktreeFrom == nil)
             ? try await worktrees.create(for: sessionID, in: project, base: resolvedBase, slug: title)
             : nil
-        let worktreePath = ephemeralScratchPath ?? nvrsionTrunkPath ?? worktree?.path ?? project.rootPath
+        let worktreePath =
+            inheritWorktreeFrom?.worktreePath ?? ephemeralScratchPath ?? nvrsionTrunkPath
+            ?? worktree?.path ?? project.rootPath
 
         let transcriptURL = transcriptsDir
             .appendingPathComponent(sessionID.rawValue)
@@ -8044,11 +8104,18 @@ public final class AppStore: ConflictArbiter {
         let session = Session(
             id: sessionID, projectID: project.id, backend: backendID,
             title: title, status: trimmedPrompt.isEmpty ? .awaitingInput : .running,
-            worktreePath: worktreePath, branch: nvrsionBranch ?? worktree?.branch ?? resolvedBase.value,
-            baseSHA: worktree?.baseSHA,
-            parentRef: nvrsionBranch ?? resolvedBase.value,
-            rootRef: nvrsionBranch ?? parentSession?.rootRef ?? resolvedBase.value,
-            parentSessionID: nvrsionBranch != nil ? nil : parentSession?.id,
+            worktreePath: worktreePath,
+            branch: inheritWorktreeFrom?.branch ?? nvrsionBranch ?? worktree?.branch
+                ?? resolvedBase.value,
+            // An inheriting session has no fork point of its own: the donor already owns the
+            // branch's `baseSHA`, and claiming a second one would make two sessions disagree about
+            // where the branch began.
+            baseSHA: inheritWorktreeFrom == nil ? worktree?.baseSHA : nil,
+            parentRef: inheritWorktreeFrom?.parentRef ?? nvrsionBranch ?? resolvedBase.value,
+            rootRef: inheritWorktreeFrom?.rootRef ?? nvrsionBranch ?? parentSession?.rootRef
+                ?? resolvedBase.value,
+            parentSessionID: inheritWorktreeFrom?.parentSessionID
+                ?? (nvrsionBranch != nil ? nil : parentSession?.id),
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
             model: resolvedModel, effort: resolvedEffort ?? defaultEffort,
@@ -8251,6 +8318,95 @@ public final class AppStore: ConflictArbiter {
         return created
     }
 
+    // MARK: Orchestra file scope + supervisor-held locks (LOCKING §11)
+
+    /// The write scope each live Orchestra worker was dispatched with, keyed by WORKER session id
+    /// (LOCKING §11.2). Set at spawn from the supervisor's plan, consulted by `arbitrate` on every
+    /// edit the worker attempts, and dropped when the worker's run task finishes. A worker absent
+    /// from this map (or present with an empty list) is unscoped and may write anything its
+    /// supervisor's locks cover — the pre-scope behavior, kept so a supervisor that names no `files`
+    /// still gets working workers rather than paralyzed ones.
+    private var orchestraWorkerScopes: [SessionID: [OrchestraFileScope]] = [:]
+
+    /// The session that OWNS the file locks for edits made by `sessionID` (LOCKING §11.1).
+    ///
+    /// For an Orchestra worker that is the supervisor at the root of its spawn lineage: the whole
+    /// fan-out locks as one holder, so sibling workers never contend with each other (which is what
+    /// lets several of them edit one file at once — the plan's `files` scopes, not the lock, keep
+    /// them apart) while chats *outside* the fan-out are excluded exactly as before. It also keeps
+    /// release sound: the workers write into the supervisor's worktree, so the supervisor is the
+    /// session whose divergence-from-parent actually answers "has this work landed?".
+    ///
+    /// `nil` for anything else — a top-level chat, a blocking (non-Orchestra) subagent, or a worker
+    /// whose root supervisor is gone — and the caller locks under its own id, unchanged.
+    /// Whether `supervisor` still has Orchestra workers with a live run task — spawned and not yet
+    /// finished, including ones parked for a concurrency slot. Any of them may be about to write
+    /// into the supervisor's tree under a lock the supervisor holds for it, so the turn-end sweep
+    /// leaves that supervisor's locks alone while this is true.
+    func hasLiveOrchestraWorkers(_ supervisor: SessionID) -> Bool {
+        orchestraWorkerRunTasks.keys.contains { orchestraLockOwner(of: $0) == supervisor }
+    }
+
+    func orchestraLockOwner(of sessionID: SessionID) -> SessionID? {
+        guard let root = summaries.first(where: { $0.id == sessionID })?.rootSpawnedBySessionID,
+            root != sessionID,
+            let rootSummary = summaries.first(where: { $0.id == root }),
+            orchestraActive(rootSummary), controllers[root] != nil
+        else { return nil }
+        return root
+    }
+
+    /// Reject an Orchestra worker's edit that falls outside the scope its supervisor gave it, with
+    /// text the worker can act on: what it may touch, and how to get more (LOCKING §11.3). `nil`
+    /// when the edit is in scope, when the worker is unscoped, or when this isn't a scoped worker
+    /// at all — every one of which means "let the ordinary lock path decide".
+    ///
+    /// Only `path` is enforced. The plan's `region` is prose ("the `arbitrate` function"), which no
+    /// static check can verify, so it is *communicated* instead — in the worker's opening prompt and
+    /// again here — and the supervisor's disjoint-region discipline is what keeps two workers in one
+    /// file apart. That is the deliberate trade for letting them share the file at all.
+    private func orchestraScopeDenial(_ sessionID: SessionID, files: [String]) -> String? {
+        let scope = orchestraWorkerScopes[sessionID] ?? []
+        guard !scope.isEmpty else { return nil }
+        let allowed = scope.map { ConflictDetector.normalize($0.path) }
+        let outside = files.filter { candidate in
+            !allowed.contains { ConflictDetector.pathsOverlap($0, candidate) }
+        }
+        guard !outside.isEmpty else { return nil }
+        return """
+            Out of scope: this worker may not modify \(Self.lockPathList(outside)). Your supervisor \
+            holds the file locks for this fan-out and assigned you exactly these files:
+
+            \(scope.map(\.briefingLine).joined(separator: "\n"))
+
+            Stay inside them, and inside the region named for each — a sibling worker may be editing \
+            another part of the same file right now. If the task genuinely needs a file that isn't \
+            listed, call `nucleic_ask_supervisor` to ask for it rather than editing anyway; the \
+            supervisor can widen your scope or hand that work to the worker who owns the file.
+            """
+    }
+
+    /// The scope block prepended to a scoped worker's opening prompt (LOCKING §11.2) — the user's
+    /// "tell the subagent which files it may modify and what in each" made concrete, in-context,
+    /// before the worker's first tool call rather than only as a denial after it. Empty for an
+    /// unscoped worker, whose prompt is passed through untouched.
+    static func orchestraScopeBriefing(_ scope: [OrchestraFileScope]) -> String {
+        guard !scope.isEmpty else { return "" }
+        return """
+            Write scope for this task — you may modify ONLY these files, and in each only the part \
+            named:
+
+            \(scope.map(\.briefingLine).joined(separator: "\n"))
+
+            Read anything you need. But sibling workers are editing other regions of these same \
+            files at the same time, so keep every edit inside your named region and leave the rest \
+            of each file exactly as you found it — do not reformat, reorder, or "tidy" code that \
+            isn't yours. Edits outside this list are refused by Nucleic; if the task genuinely \
+            needs another file, ask for it with `nucleic_ask_supervisor` instead of working around \
+            the refusal.
+            """
+    }
+
     /// The model + effort one worker should run at, and the routing provenance when the Intelligence
     /// router chose them.
     ///
@@ -8305,6 +8461,13 @@ public final class AppStore: ConflictArbiter {
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
         }
+        // The supervisor's write scope for this task rides in front of the instructions, so the
+        // worker knows which files it owns — and which parts of them — before it reads the work
+        // (LOCKING §11.2). Nucleic enforces the file list at the edit gate regardless; the briefing
+        // is what stops the worker from *trying*, and it's the only statement of the region split
+        // that keeps two workers in one file off each other's lines.
+        let briefing = Self.orchestraScopeBriefing(request.files)
+        let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
         let selection = orchestraWorkerSelection(
             task: request.task, prompt: prompt, parent: parent,
             fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
@@ -8316,19 +8479,28 @@ public final class AppStore: ConflictArbiter {
             // Create the worker session but DON'T start its run yet — its turn begins in the detached
             // task below, only once it holds a concurrency slot. This is what lets the spawn return
             // immediately with a real `worker_id`.
+            // `inheritWorktreeFrom: parent` is what makes the supervisor the lock holder work
+            // (LOCKING §11.1): the worker edits the supervisor's checkout, so its writes are the
+            // supervisor's divergence from the parent ref — which is what release detection reads.
+            // A worker with its own worktree would leave the supervisor's tree looking untouched
+            // (locks would release under live work) and would turn "two workers in one file" into
+            // two copies that collide at merge.
             workerID = try await createSession(
-                in: project, title: title, prompt: prompt,
+                in: project, title: title, prompt: briefedPrompt,
                 model: workerModel,
                 effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
                 routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
-                spawnedBy: parent.id, startRun: false)
+                spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent)
         } catch {
             return .denied(message: "Worker session could not be created: \(error)")
         }
         guard let controller = controllers[workerID] else {
             return .denied(message: "Worker session was created but its controller is unavailable.")
         }
+        // Record the scope before the worker's turn can start (`startRun: false` above), so its very
+        // first edit is already arbitrated against it.
+        orchestraWorkerScopes[workerID] = request.files
         await coordinator.register(
             workerID: workerID, task: request.task, batch: request.batch)
         // Drive the worker on its own task so this spawn call returns now. Cancelling this task (at
@@ -8337,7 +8509,7 @@ public final class AppStore: ConflictArbiter {
             guard let self else { return }
             await self.runOrchestraWorker(
                 workerID: workerID, controller: controller, coordinator: coordinator,
-                task: request.task, prompt: prompt)
+                task: request.task, prompt: briefedPrompt)
         }
         orchestraWorkerRunTasks[workerID] = runTask
         return .spawned(workerID: workerID, title: title, model: workerModel)
@@ -8367,7 +8539,7 @@ public final class AppStore: ConflictArbiter {
             for task in batch.tasks {
                 let result = await spawnOrchestraSubagent(
                     OrchestraSubagentRequest(
-                        task: task.task, prompt: task.prompt, batch: batch.name),
+                        task: task.task, prompt: task.prompt, batch: batch.name, files: task.files),
                     parent: parent, project: project)
                 switch result {
                 case .spawned(let workerID, _, _):
@@ -8402,7 +8574,12 @@ public final class AppStore: ConflictArbiter {
         workerID: SessionID, controller: SessionController,
         coordinator: OrchestraWorkerCoordinator, task: String, prompt: String
     ) async {
-        defer { orchestraWorkerRunTasks[workerID] = nil }
+        defer {
+            orchestraWorkerRunTasks[workerID] = nil
+            // The scope outlives nothing: once the worker's run is over it can't edit again, and a
+            // stale entry would only refuse edits for a session id that no longer writes.
+            orchestraWorkerScopes[workerID] = nil
+        }
         // Park for a slot. Cancelled while queued (supervisor's run ended) → never start the worker.
         guard await acquireOrchestraWorkerSlot() else {
             await coordinator.fail(

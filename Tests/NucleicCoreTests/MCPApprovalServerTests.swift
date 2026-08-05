@@ -368,6 +368,112 @@ import Testing
         #expect(text?.contains(#""worker_id":"w3""#) == true)
     }
 
+    /// The write scope is the *only* thing separating two Orchestra workers editing one file (their
+    /// locks are the supervisor's, LOCKING §11), so it has to survive the wire: declared on both
+    /// dispatch tools, parsed per task, and tolerant of the bare-string form a model will inevitably
+    /// send. It stays off the blocking subagent shape, which locks under its own session.
+    @Test func orchestraDispatchToolsCarryPerWorkerFileScopes() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // A supervisor run: subagent + plan + supervise registered together (a `supervise` handler
+        // is what marks the token as the supervisor rather than the blocking-subagent shape).
+        let spawnedScopes = LockedBox<[OrchestraFileScope]>([])
+        let plannedScopes = LockedBox<[[OrchestraFileScope]]>([])
+        await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSupervise(token: "orchestra") { _ in
+            OrchestraSuperviseResult(events: [], remainingRunning: 0)
+        }
+        await server.registerOrchestraSubagent(token: "orchestra") { call in
+            spawnedScopes.set(call.files)
+            return .spawned(workerID: SessionID(rawValue: "w1"), title: "scan", model: "m")
+        }
+        await server.registerOrchestraPlan(token: "orchestra") { call in
+            plannedScopes.set(call.batches.flatMap { $0.tasks.map(\.files) })
+            return .dispatched(batches: [
+                OrchestraDispatchedBatch(
+                    name: "implement",
+                    workers: [
+                        OrchestraDispatchedWorker(workerID: SessionID(rawValue: "w1"), task: "header")
+                    ])
+            ])
+        }
+
+        let tools = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
+            .body?["result"]?["tools"]?.arrayValue ?? [])
+        // Declared on the single-spawn tool…
+        let subagentTool = tools.first { $0["name"]?.stringValue == "nucleic_subagent" }
+        let subagentProps = subagentTool?["inputSchema"]?["properties"]
+        #expect(subagentProps?["files"]?["type"]?.stringValue == "array")
+        #expect(subagentProps?["files"]?["items"]?["properties"]?["region"] != nil)
+        // …and on every task of the plan tool, which is the primary dispatch path.
+        let planTool = tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }
+        let batchItems = planTool?["inputSchema"]?["properties"]?["batches"]?["items"]
+        let taskItems = batchItems?["properties"]?["tasks"]?["items"]
+        #expect(taskItems?["properties"]?["files"]?["items"]?["properties"]?["path"] != nil)
+
+        // Object form on the spawn tool: path + region both reach the handler.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_subagent",
+                    "arguments": [
+                        "task": "scan", "prompt": "check it",
+                        "files": [["path": "app.css", "region": "the header rules"]],
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(spawnedScopes.get() == [OrchestraFileScope(path: "app.css", region: "the header rules")])
+
+        // Bare-string form, per task, on the plan tool: a model that writes `"files": ["a.swift"]`
+        // gets a whole-file scope rather than a dropped one.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_delegate_plan",
+                    "arguments": [
+                        "plan": "split the file",
+                        "batches": [
+                            [
+                                "name": "implement",
+                                "tasks": [
+                                    [
+                                        "task": "header", "prompt": "write the header",
+                                        "files": [["path": "app.css", "region": "the header rules"]],
+                                    ],
+                                    ["task": "footer", "prompt": "write the footer", "files": ["app.css"]],
+                                    ["task": "quiet", "prompt": "read only"],
+                                ],
+                            ]
+                        ],
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(plannedScopes.get() == [
+            [OrchestraFileScope(path: "app.css", region: "the header rules")],
+            [OrchestraFileScope(path: "app.css")],  // bare string → the whole file
+            [],  // no scope named → unrestricted, as before
+        ])
+
+        // The blocking (Task-drop-in) subagent has no supervisor holding its locks, so it must not
+        // advertise a scope it can't be held to.
+        await server.register(token: "blocking") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSubagent(token: "blocking") { _ in
+            .spawned(workerID: SessionID(rawValue: "b1"), title: "t", model: "m")
+        }
+        let blockingTools = (try await post(
+            ["jsonrpc": "2.0", "id": 4, "method": "tools/list"], port: port, token: "blocking")
+            .body?["result"]?["tools"]?.arrayValue ?? [])
+        let blockingTool = blockingTools.first { $0["name"]?.stringValue == "nucleic_subagent" }
+        let blockingProps = blockingTool?["inputSchema"]?["properties"]
+        #expect(blockingProps?["prompt"] != nil)
+        #expect(blockingProps?["files"] == nil)
+    }
+
     /// `nucleic_ask_user` is Nucleic's cross-provider `AskUserQuestion`. It must be advertised whenever
     /// a run can reach the user, and — the load-bearing part — a payload with no usable questions must
     /// come back as a readable "unavailable" rather than parking the agent on a card nobody can answer.

@@ -559,7 +559,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
             await server.registerOrchestraSubagent(token: token) { call in
                 let request = OrchestraSubagentRequest(
-                    task: call.task, prompt: call.prompt, batch: call.batch)
+                    task: call.task, prompt: call.prompt, batch: call.batch, files: call.files)
                 return await spawner(request)
             }
         }
@@ -1633,11 +1633,17 @@ public actor ClaudeCodeBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
                 toolUseID: call.toolUseID)
             switch outcome.resolution {
+            // A refusal that carries its own notice states a specific reason (today: an Orchestra
+            // worker reaching outside its assigned file scope, LOCKING §11.3) — prefer it over the
+            // generic contention text, which would send the agent looking for a conflict that
+            // isn't there.
             case .deferred:
+                if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and was added to the "
                         + "to-do list. Stop now and do not edit — tell the user it was deferred.")
             case .cancelled:
+                if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and the user cancelled "
                         + "it. Stop now and do not edit.")

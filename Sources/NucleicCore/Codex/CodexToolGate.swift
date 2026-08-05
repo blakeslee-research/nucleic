@@ -260,11 +260,15 @@ public enum CodexToolGate {
             let outcome = await coordinator.arbitrate(
                 sessionID: sessionID, task: "", files: paths, toolUseID: call.toolUseID)
             switch outcome.resolution {
+            // A refusal carrying its own notice has a specific reason to give (an Orchestra worker
+            // outside its assigned file scope, LOCKING §11.3); it beats the generic contention text.
             case .deferred:
+                if let notice = outcome.denialNotice { return .deny(reason: notice) }
                 return .deny(reason:
                     "This edit conflicts with another active Nucleic agent and was added to the "
                         + "to-do list. Stop now and do not edit — tell the user it was deferred.")
             case .cancelled:
+                if let notice = outcome.denialNotice { return .deny(reason: notice) }
                 return .deny(reason:
                     "This edit conflicts with another active Nucleic agent and the user cancelled "
                         + "it. Stop now and do not edit.")

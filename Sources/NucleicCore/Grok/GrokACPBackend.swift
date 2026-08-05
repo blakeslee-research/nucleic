@@ -684,7 +684,10 @@ public actor ACPBackend: AgentBackend {
                 toolUseID: toolCallID)
             switch outcome.resolution {
             case .deferred, .cancelled:
-                await reply(.deny(reason: nil))  // blocked: another active Nucleic agent owns these files
+                // Blocked: another active Nucleic agent owns these files — or, when the outcome
+                // carries a notice, this Orchestra worker was told not to touch them at all
+                // (LOCKING §11.3), which is worth spelling out rather than denying bare.
+                await reply(.deny(reason: outcome.denialNotice))
                 return
             case .proceed, .noConflict:
                 // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a

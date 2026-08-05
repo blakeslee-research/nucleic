@@ -49,12 +49,17 @@ public actor ConflictCoordinator {
         let outcome = await arbiter.arbitrate(
             sessionID: sessionID, task: "", files: writes, toolUseID: toolUseID)
         switch outcome.resolution {
+        // A refusal that came with its own notice explains itself precisely (an Orchestra worker
+        // writing outside its assigned file scope, LOCKING §11.3) — use it instead of the generic
+        // contention wording, which would misdescribe why the command was stopped.
         case .deferred:
+            if let notice = outcome.denialNotice { return .deny(notice) }
             return .deny(
                 "This command writes \(Self.pathList(writes)), which conflicts with another active "
                     + "Nucleic agent; the work was added to the to-do list. Stop now and do not "
                     + "retry — tell the user it was deferred.")
         case .cancelled:
+            if let notice = outcome.denialNotice { return .deny(notice) }
             return .deny(
                 "This command writes \(Self.pathList(writes)), which conflicts with another active "
                     + "Nucleic agent, and the user cancelled it. Stop now and do not retry.")
