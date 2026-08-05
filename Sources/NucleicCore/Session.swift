@@ -46,7 +46,11 @@ extension SessionStatus {
 public struct Session: Identifiable, Sendable, Codable, Equatable {
     public let id: SessionID
     public let projectID: ProjectID
-    public let backend: BackendID
+    /// The backend currently driving this chat. Chats normally keep their creation-time backend,
+    /// but an accepted Context Switch replaces it between turns. The setter stays private so the
+    /// controller remains the session's single writer; ``setBackendFromController(_:)`` is the
+    /// deliberately narrow mutation seam used by `SessionController.switchEngine`.
+    public private(set) var backend: BackendID
     public var backendSessionID: String?
     public var title: String
     public var status: SessionStatus
@@ -95,6 +99,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     public var routedLevel: Int?
     /// The router's human-readable one-liner ("Backend implementation · Deep — …").
     public var routedReason: String?
+    /// Per-chat opt-out for Context Switch offers. Unlike an identity-specific decline cooldown,
+    /// this is durable and suppresses every future offer for the chat until explicitly cleared.
+    public var contextSwitchMuted: Bool
     public var lastSeq: UInt64
     /// Monotonic count of transcript reverts (undo) this session has performed. Bumped by
     /// `SessionController.revert` alongside the seq-counter reset and stamped into the
@@ -175,6 +182,16 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// the agent's own merge, observed in-container) or when the user re-arms autoship. Drives
     /// the same sidebar "needs attention" icon as `autoShipFailed`, but never implies "off".
     public var autoShipConflict: Bool
+    /// The GitHub pull request opened for this session's work, if any (`AppStore.openPullRequest`).
+    /// Set once the PR is created; never cleared automatically (a merged/closed PR still shows its
+    /// link). `nil` for a session that hasn't opened a PR.
+    public var pullRequestURL: String?
+    /// The opened PR's number, when known. `nil` on a `gh`-CLI fallback create (no structured
+    /// response) even though `pullRequestURL` is set.
+    public var pullRequestNumber: Int?
+    /// The base branch the PR targets, recorded alongside the URL so the UI can show it without
+    /// re-deriving `shipDestination(in:)` (which may have since changed).
+    public var pullRequestBase: String?
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?
     /// Cached search keywords for the session index — the chat's title distilled into a
@@ -229,6 +246,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         routedPurpose: String? = nil,
         routedLevel: Int? = nil,
         routedReason: String? = nil,
+        contextSwitchMuted: Bool = false,
         lastSeq: UInt64 = 0,
         revertEpoch: UInt64 = 0,
         transcriptPath: String,
@@ -251,6 +269,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
         autoShipConflict: Bool = false,
+        pullRequestURL: String? = nil,
+        pullRequestNumber: Int? = nil,
+        pullRequestBase: String? = nil,
         summary: String? = nil,
         keywords: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
@@ -279,6 +300,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.routedPurpose = routedPurpose
         self.routedLevel = routedLevel
         self.routedReason = routedReason
+        self.contextSwitchMuted = contextSwitchMuted
         self.lastSeq = lastSeq
         self.revertEpoch = revertEpoch
         self.transcriptPath = transcriptPath
@@ -301,6 +323,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed
         self.autoShipConflict = autoShipConflict
+        self.pullRequestURL = pullRequestURL
+        self.pullRequestNumber = pullRequestNumber
+        self.pullRequestBase = pullRequestBase
         self.summary = summary
         self.keywords = keywords
         self.lastTurnDisposition = lastTurnDisposition
@@ -309,6 +334,15 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.lastUserMessageAt = lastUserMessageAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+}
+
+extension Session {
+    /// Controller-only backend mutation seam. Internal rather than public so callers outside
+    /// NucleicCore cannot change a live chat's harness without the controller's shutdown/reset
+    /// protocol.
+    mutating func setBackendFromController(_ backend: BackendID) {
+        self.backend = backend
     }
 }
 

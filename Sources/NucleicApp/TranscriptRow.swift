@@ -181,10 +181,6 @@ struct TranscriptRow: View, Equatable {
     /// give up on the (apparently stuck) call. `nil` hides the button (e.g. archived or peer-owned
     /// sessions). Only a running host/VM exec tool row surfaces it.
     var onSkip: ((ToolCall) -> Void)? = nil
-    /// Invoked with a stall alert's id and whether to kill (true) or dismiss (false) when the user
-    /// acts on a "host command looks hung" alert row. `nil` hides the buttons (archived / peer-owned
-    /// sessions). Only the stall-alert note surfaces it.
-    var onResolveStall: ((String, Bool) -> Void)? = nil
     /// Invoked when the orchestration card's "view all subagents" button is tapped — reveals the
     /// Subagents panel, where a plan's whole fan-out is listed. `nil` hides the button (a surface
     /// with no panels around it, like the ephemeral chat window). Only the plan card uses it.
@@ -208,7 +204,6 @@ struct TranscriptRow: View, Equatable {
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
                 && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-                && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
                 && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
         }
     }
@@ -631,31 +626,18 @@ struct TranscriptRow: View, Equatable {
 
     /// The single most informative argument of a tool call, for the compact row. File
     /// paths render relative to `root` (the project working directory) when given.
+    ///
+    /// The per-tool parsing lives in `SessionActivity.detail(forTool:input:relativeTo:)` — the
+    /// same vocabulary the Subagents panel's live line uses — so a worker's row and its transcript
+    /// name the call the same way. Only the last-resort JSON compaction is app-side: it's a
+    /// rendering convenience for a row, not part of what a tool call *is*.
     nonisolated static func toolDetail(
         _ call: ToolCall, relativeTo root: String? = nil
     ) -> String? {
-        func arg(_ key: String) -> String? { call.input[key]?.stringValue }
-        let detail: String? = switch call.name {
-        case "Bash": arg("command")
-        case "Read", "Edit", "MultiEdit", "Write": arg("file_path").map { HeuristicSummary.displayPath($0, relativeTo: root) }
-        case "NotebookEdit": arg("notebook_path").map { HeuristicSummary.displayPath($0, relativeTo: root) }
-        case "Grep", "Glob": arg("pattern")
-        case "WebFetch": arg("url")
-        case "WebSearch": arg("query")
-        case "Task", "Agent": arg("description")
-        // A `nucleic_subagent` worker's short label, so a per-call worker row in a mixed group
-        // reads as its task rather than the raw `{"task": …, "prompt": …}` JSON fallback.
-        case MCPApprovalServer.qualifiedOrchestraSubagentToolName: arg("task")
-        // The host command itself, so a per-call host_exec row (e.g. inside an expanded group)
-        // shows "$ command" rather than the raw `{"command": …}` JSON the fallback would print.
-        case MCPApprovalServer.qualifiedHostExecToolName: arg("command")
-        // The VM/container tools parse their own arguments — a shell line as `$ command`, a
-        // computer-use step as "left click (120, 400)" — instead of the raw JSON fallback.
-        default: SandboxToolDisplay.detail(for: call.name, input: call.input)
+        if let detail = SessionActivity.detail(
+            forTool: call.name, input: call.input, relativeTo: root) {
+            return detail
         }
-        // Trim any worktree path mentioned anywhere in the detail (commands, patterns,
-        // the JSON fallback), not just the dedicated file-path argument.
-        if let detail { return HeuristicSummary.relativizePaths(detail, relativeTo: root) }
         let compacted = compact(call.input)
         return compacted.isEmpty ? nil : HeuristicSummary.relativizePaths(compacted, relativeTo: root)
     }
@@ -793,16 +775,11 @@ struct TranscriptRow: View, Equatable {
             // chat, rather than a plain log line — the VM-side sibling of the auth-error "Log in" row.
             VMMonitorNoteRow(text: note.text, icon: note.icon ?? "display", onOpen: onOpenVMMonitor)
         case .note(let note) where note.processStall.map({ $0.resolution == nil }) ?? false:
-            // A live "host command looks hung" alert: a distinct amber row with a Kill button (reaps
-            // the whole process tree) and a Keep-waiting dismiss — unless it was already resolved (its
-            // resolution note flipped `store.resolvedStalls`), in which case it reads as a plain line.
-            let stall = note.processStall!
-            ProcessStallRow(
-                text: note.text,
-                pidCount: stall.pidCount,
-                resolved: store.resolvedStalls.contains(stall.id),
-                onKill: onResolveStall.map { act in { act(stall.id, true) } },
-                onDismiss: onResolveStall.map { act in { act(stall.id, false) } })
+            // A "host command looks hung" alert. The decision lives in the composer's glass
+            // (`ProcessStallBar`), beside the send button and out of the scroll — this row is the
+            // record of it having been raised, in amber so it still reads as the notable moment it
+            // was. Its resolution note follows as an ordinary line.
+            label("exclamationmark.triangle.fill", note.text, palette.attention)
         case .note(let note):
             label(note.icon ?? "arrow.triangle.branch", note.text, .secondary)
         case .raw(let raw):
@@ -1003,49 +980,6 @@ private struct VMMonitorNoteRow: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(palette.accent)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-/// The in-chat rendering for a live "host command looks hung" alert — the harness raised it when a
-/// running `host_exec` command went silent with near-zero CPU (see `ProcessStallMonitor`). It reads
-/// as an amber warning row with **Kill** (tears down the command's whole process tree) and **Keep
-/// waiting** (dismiss the alert; the command runs on). Once resolved — killed, dismissed, or the
-/// command ended on its own — the buttons give way to a muted "resolved" note, and the follow-up
-/// resolution line explains how it ended. Buttons are absent (`onKill == nil`) for archived or
-/// peer-owned sessions, degrading to a plain warning line.
-private struct ProcessStallRow: View {
-    @Environment(\.appPalette) private var palette
-    let text: String
-    let pidCount: Int
-    let resolved: Bool
-    let onKill: (() -> Void)?
-    let onDismiss: (() -> Void)?
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(palette.attention).frame(width: 16)
-            Text(text)
-                .font(.callout).foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            if resolved {
-                Text("resolved").font(.caption).foregroundStyle(.secondary)
-            } else if let onKill, let onDismiss {
-                Button(action: onKill) {
-                    Label(
-                        pidCount > 1 ? "Kill (\(pidCount) processes)" : "Kill",
-                        systemImage: "xmark.octagon")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(palette.danger)
-                Button("Keep waiting", action: onDismiss)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
             }
             Spacer(minLength: 0)
         }
@@ -2347,11 +2281,11 @@ private struct NonResponsePadding: ViewModifier {
 // (`ToolCall.parentToolCallID` already links a subagent's inner calls to its parent), so
 // no protocol or projection changes are needed.
 
-/// The lifecycle state of a spawned subagent, read from its `Task` tool result: no result
-/// yet → still working; an error result → failed; otherwise → done.
-private enum SubagentRunState {
-    case running, done, failed
-
+/// The lifecycle state of a spawned subagent (defined in `SubagentStatus.swift`, which the
+/// panel and the composer's working bar share), read from its `Task` tool result: no result
+/// yet → still working; an error result → failed; otherwise → done. This initializer stays
+/// here because it reads the envelope shapes `Subagent` knows about, which are this file's.
+extension SubagentRunState {
     init(result: ToolResult?) {
         guard let result else { self = .running; return }
         // A `Task` subagent surfaces failure as an error result. A `nucleic_subagent` worker
@@ -2359,24 +2293,6 @@ private enum SubagentRunState {
         // `{"denied": true}`) in-band, so read that too — otherwise a failed worker would read
         // as "Done".
         self = (result.isError || Subagent.workerFailed(result)) ? .failed : .done
-    }
-
-    var label: String {
-        switch self {
-        case .running: "Working"
-        case .done: "Done"
-        case .failed: "Failed"
-        }
-    }
-
-    /// Status tint: done/failed reuse the shared palette so they match the rest of the app;
-    /// a still-running subagent glows in the orchestra gold.
-    func color(_ palette: AppPalette) -> Color {
-        switch self {
-        case .running: AppTheme.orchestra
-        case .done: palette.success
-        case .failed: palette.danger
-        }
     }
 }
 
@@ -2558,41 +2474,8 @@ private enum DelegatedPlan {
     }
 }
 
-/// A small leading status glyph for a subagent — a gold spinner while it works, a green
-/// check or red cross once it settles.
-private struct SubagentStatusGlyph: View {
-    @Environment(\.appPalette) private var palette
-    let state: SubagentRunState
-
-    var body: some View {
-        Group {
-            switch state {
-            case .running: ProgressView().controlSize(.mini).tint(AppTheme.orchestra)
-            case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.success)
-            case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(palette.danger)
-            }
-        }
-        .font(.caption)
-        .frame(width: 16)
-    }
-}
-
-/// A status pill (spinner / check / cross + word) for the header of a subagent card.
-private struct SubagentStatusChip: View {
-    @Environment(\.appPalette) private var palette
-    let state: SubagentRunState
-
-    var body: some View {
-        HStack(spacing: 4) {
-            SubagentStatusGlyph(state: state).frame(width: 14)
-            Text(state.label)
-        }
-        .font(.caption2.weight(.medium))
-        .foregroundStyle(state.color(palette))
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(state.color(palette).opacity(0.14), in: Capsule())
-    }
-}
+// `SubagentStatusGlyph` and `SubagentStatusChip` live in `SubagentStatus.swift` — the panel and
+// the composer's working bar show the same spinner/check/cross for the same worker.
 
 /// One delegated subagent (`Task`), as a gold card: its type and the task it was given, a
 /// live Working / Done / Failed status, and — once it reports back — its findings, collapsed
@@ -2973,21 +2856,9 @@ private struct OrchestrationPlanCard: View {
         guard !wanted.isEmpty else { return [:] }
         var out: [SessionID: SubagentRunState] = [:]
         for summary in store.summaries where wanted.contains(summary.id) {
-            out[summary.id] = Self.state(of: summary)
+            out[summary.id] = SubagentRunState(summary: summary)
         }
         return out
-    }
-
-    /// A worker session's lifecycle mapped onto the card's three states. A worker is archived the
-    /// moment it finishes, so "done" has to be read from the run's outcome rather than from the
-    /// chat still being active.
-    private static func state(of summary: SessionSummary) -> SubagentRunState {
-        switch summary.status {
-        case .error, .interrupted: return .failed
-        case .finished: return .done
-        case .awaitingInput: return summary.isCompleted ? .done : .running
-        default: return .running
-        }
     }
 
     /// Overall status: a denial or any failed/unspawnable worker fails the card; any worker still

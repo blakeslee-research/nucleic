@@ -25,12 +25,19 @@ import Testing
         let verdict: PurposeVerdict?
         private let lock = NSLock()
         private var _calls = 0
+        private var _replyCalls = 0
         var calls: Int { lock.withLock { _calls } }
+        var replyCalls: Int { lock.withLock { _replyCalls } }
 
         init(verdict: PurposeVerdict?) { self.verdict = verdict }
 
         func classify(prompt: String) async -> PurposeVerdict? {
             lock.withLock { _calls += 1 }
+            return verdict
+        }
+
+        func classifyReply(prose: String) async -> PurposeVerdict? {
+            lock.withLock { _replyCalls += 1 }
             return verdict
         }
     }

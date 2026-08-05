@@ -132,6 +132,41 @@ public enum IntegrationResult: Sendable, Equatable {
     case conflicted([ConflictedPath])
 }
 
+// MARK: - Pull requests (WORKTREE_MANAGER §6.3)
+
+/// What to open a pull request with.
+public struct PullRequestDraft: Sendable, Equatable {
+    public var title: String
+    public var body: String
+    public var base: GitRef
+    public var draft: Bool
+
+    public init(title: String, body: String, base: GitRef, draft: Bool = false) {
+        self.title = title
+        self.body = body
+        self.base = base
+        self.draft = draft
+    }
+}
+
+/// The PR `openPullRequest` opened — via the GitHub API when a token is configured (`number` and
+/// `apiModel` populated from the structured response), or via `gh pr create` otherwise (`number`
+/// best-effort parsed from the returned URL, `apiModel` nil — the CLI gives no structured body).
+public struct OpenedPullRequest: Sendable, Equatable {
+    public let url: URL
+    /// `nil` only on the `gh`-CLI fallback, if the created URL's trailing path segment isn't a
+    /// parseable PR number.
+    public let number: Int?
+    /// `nil` on the `gh`-CLI fallback (no structured API response to carry).
+    public let apiModel: GitHubPullRequest?
+
+    public init(url: URL, number: Int?, apiModel: GitHubPullRequest?) {
+        self.url = url
+        self.number = number
+        self.apiModel = apiModel
+    }
+}
+
 /// A divergence between the DB's expected worktrees and `git worktree list`
 /// (WORKTREE_MANAGER §8).
 public struct Orphan: Sendable, Equatable {
@@ -155,7 +190,7 @@ public struct Orphan: Sendable, Equatable {
 // MARK: - Protocol (Swift surface, WORKTREE_MANAGER §7)
 //
 // Deviates from the doc's signature in one way: methods that act on the *repo*
-// rather than the worktree (`integrate`, `discard`, `createPR`, `reconcile`) take
+// rather than the worktree (`integrate`, `discard`, `openPullRequest`, `reconcile`) take
 // the owning `Project` so the manager stays repo-agnostic and never has to guess
 // the main checkout's path. `reconcile` also takes the DB's expected worktrees
 // (the GRDB store is built later in M1).
@@ -174,7 +209,7 @@ public protocol WorktreeManaging: Sendable {
     func updateFromParent(_ worktree: Worktree, parentRef: GitRef, requestedFiles: [String]) async throws -> ParentUpdate
     func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?, onSigned: (@Sendable (String) async -> Void)?) async throws -> IntegrationResult
-    func createPR(_ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String) async throws -> URL
+    func openPullRequest(_ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient?) async throws -> OpenedPullRequest
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
     func reclaim(_ worktree: Worktree, in project: Project) async throws
@@ -853,9 +888,15 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     // MARK: PR
 
-    public func createPR(
-        _ worktree: Worktree, in project: Project, base: GitRef, title: String, body: String
-    ) async throws -> URL {
+    /// Pushes `worktree.branch` and opens a pull request for it. Structured (GitHub API) when a
+    /// Managed Git token is configured — idempotent, returns `number`/`apiModel` from the response
+    /// — else falls back to `gh pr create` (URL only; `number` best-effort parsed from it).
+    ///
+    /// `githubClient` lets tests inject a fake transport; production callers pass `nil` to get a
+    /// live `GitHubAPIClient()`.
+    public func openPullRequest(
+        _ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient? = nil
+    ) async throws -> OpenedPullRequest {
         // Pin the push to the app's configured Managed Git credential (e.g. the Nucleic-managed key)
         // so the host's ssh uses it instead of falling back to — or prompting the keychain for — the
         // user's personal ~/.ssh keys. Applied to **every** origin, not just github.com: Managed Git
@@ -865,7 +906,27 @@ public actor GitWorktreeManager: WorktreeManaging {
         // Network push: allow honest slowness (large pack, slow link) beyond the local-op bound.
         try await git.checked(
             ["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv, timeout: 600)
-        let gh = GitRunner(executable: "gh")
+
+        let remoteURL = (try? await git.checked(["remote", "get-url", "origin"], in: worktree.path, env: pushEnv))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let repoID = GitHubRepoID.from(remoteURL: remoteURL) else {
+            // Neither the structured API (needs an owner/name) nor `gh pr create` (GitHub-only) can
+            // do anything useful with a non-GitHub or unresolvable remote — fail fast and typed
+            // rather than letting `gh` produce an opaque shell error.
+            throw GitHubAPIError.invalidRepoRemote(remoteURL)
+        }
+
+        if GitHubCredentialStore.loadToken() != nil {
+            let client = githubClient ?? GitHubAPIClient()
+            let pr = try await client.createPullRequest(
+                repoID, head: worktree.branch, base: draft.base.value,
+                title: draft.title, body: draft.body, draft: draft.draft)
+            guard let url = pr.htmlURL.flatMap(URL.init(string:)) ?? repoID.htmlURL?.appendingPathComponent("pull/\(pr.number)") else {
+                throw GitHubAPIError.decoding("pull request \(pr.number) has no usable URL")
+            }
+            return OpenedPullRequest(url: url, number: pr.number, apiModel: pr)
+        }
+
         // `gh pr create` runs its own git/SSH against the remote (it can re-push the head, and queries
         // the remote), so it must inherit the same managed-credential env as the push above. Without
         // it, gh falls back to the host's ssh — the user's ssh-agent / personal `~/.ssh` keys — which
@@ -875,16 +936,17 @@ public actor GitWorktreeManager: WorktreeManaging {
         // forcing it would break gh's *API* auth when no token is configured (gh resolves auth from
         // `GH_TOKEN` or the host gh login instead) — the remote is already SSH, so pr-create needs
         // nothing from it. `pushEnv` is empty when no Managed Git credential is set, so this no-ops then.
+        let gh = GitRunner(executable: "gh")
         var ghEnv = pushEnv
         ghEnv.removeValue(forKey: "GH_CONFIG_DIR")
-        let out = try await gh.checked(
-            ["pr", "create", "--base", base.value, "--head", worktree.branch,
-             "--title", title, "--body", body],
-            in: worktree.path, env: ghEnv)
+        var args = ["pr", "create", "--base", draft.base.value, "--head", worktree.branch,
+                    "--title", draft.title, "--body", draft.body]
+        if draft.draft { args.append("--draft") }
+        let out = try await gh.checked(args, in: worktree.path, env: ghEnv)
         guard let url = out.split(separator: "\n").compactMap({ URL(string: String($0)) }).last else {
             throw GitError.commandFailed(command: "gh pr create", status: 0, stderr: "no URL in gh output: \(out)")
         }
-        return url
+        return OpenedPullRequest(url: url, number: Int(url.lastPathComponent), apiModel: nil)
     }
 
     /// Cap a re-ground diff: skip the inline patch above this many files…

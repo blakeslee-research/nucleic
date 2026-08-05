@@ -269,7 +269,7 @@ struct ContainerSandboxTests {
 
     /// The balloon target leaves headroom over the working set, never drops below the working set
     /// (inflating below resident memory would force guest reclaim/OOM), keeps a fixed whole-VM
-    /// reserve on top so the guest kernel/page-cache aren't squeezed, respects the floor, and never
+    /// reserve on top so the guest kernel/vminitd aren't squeezed, respects the floor, and never
     /// exceeds the configured ceiling.
     @Test func balloonTargetStaysWithinBounds() {
         let gib: UInt64 = 1_073_741_824
@@ -283,7 +283,7 @@ struct ContainerSandboxTests {
 
         // Tiny working set: the additive whole-VM reserve dominates the multiplier (and clears the
         // floor), so the target is used + reserve — never squeezed down toward the floor where the
-        // guest's non-cgroup footprint (kernel, vminitd, page cache) would be starved.
+        // guest's non-cgroup footprint (kernel, vminitd, virtio overhead) would be starved.
         let small: UInt64 = 100 * 1_048_576
         let t2 = p.target(workingSetBytes: small, ceilingBytes: 64 * gib)
         #expect(t2 == small + p.reserveBytes)
@@ -292,6 +292,58 @@ struct ContainerSandboxTests {
         // Used near the ceiling → target clamps to the ceiling (can't exceed configured memory).
         let t3 = p.target(workingSetBytes: 60 * gib, ceilingBytes: 64 * gib)
         #expect(t3 == 64 * gib)
+    }
+
+    /// Reclaimable page cache is discounted before the target is computed. cgroup `memory.current`
+    /// bills page cache to the container, and agents stream the host repo over virtiofs, so that
+    /// cache grows to fill whatever is free. Counted as working set it pins the target at the
+    /// ceiling — and the memory that then goes unreclaimed fills with yet more cache, so the stall
+    /// sustains itself. Regression for a 32 GiB guest observed sitting at its ceiling with ~29 GiB
+    /// of cold virtiofs cache and only ~2.8 GiB of real anonymous footprint.
+    @Test func balloonTargetDiscountsReclaimableCache() {
+        let gib: UInt64 = 1_073_741_824
+        let p = MemoryManagementLevel.conservative.policy  // headroom 2.0, reserve 1.5 GiB
+        let ceiling = 32 * gib
+
+        // The observed pathology: 31.8 GiB charged to the cgroup, but 29 GiB of it is cold cache.
+        let used: UInt64 = 31_800 * 1_048_576
+        let coldCache = 29 * gib
+
+        // Before: the raw usage figure clamps to the ceiling, so the balloon never inflates.
+        #expect(p.target(workingSetBytes: used, ceilingBytes: ceiling) == ceiling)
+
+        // After: the target tracks the ~2.8 GiB that is genuinely resident, freeing the rest. This
+        // matches what the live guest actually did once its cache was dropped.
+        let corrected = p.target(usageBytes: used, reclaimableBytes: coldCache, ceilingBytes: ceiling)
+        #expect(corrected == p.workingSet(usageBytes: used, reclaimableBytes: coldCache) * 2)
+        #expect(corrected < 7 * gib)
+        #expect(corrected < ceiling)
+
+        // Discounting must not push the guest below its own floor, even if it looks like pure cache.
+        let allCache = p.target(usageBytes: coldCache, reclaimableBytes: coldCache, ceilingBytes: ceiling)
+        #expect(allCache == p.floorBytes)
+
+        // No cache to discount → identical to the plain working-set form (no behaviour change for
+        // workloads that aren't cache-heavy).
+        #expect(
+            p.target(usageBytes: 4 * gib, reclaimableBytes: 0, ceilingBytes: ceiling)
+                == p.target(workingSetBytes: 4 * gib, ceilingBytes: ceiling))
+    }
+
+    /// The two counters come from one `memory.stat` read but track different things, so a skewed
+    /// sample can report more reclaimable cache than total usage. That must saturate at zero rather
+    /// than underflowing into a huge working set, which would slam the target to the ceiling.
+    @Test func balloonWorkingSetSaturatesRatherThanUnderflowing() {
+        let gib: UInt64 = 1_073_741_824
+        let p = MemoryManagementLevel.balanced.policy
+
+        #expect(p.workingSet(usageBytes: gib, reclaimableBytes: 4 * gib) == 0)
+        #expect(p.workingSet(usageBytes: 4 * gib, reclaimableBytes: 4 * gib) == 0)
+        #expect(p.workingSet(usageBytes: 4 * gib, reclaimableBytes: gib) == 3 * gib)
+
+        // A fully-underflowing sample still yields the floor, never the ceiling.
+        #expect(p.target(usageBytes: gib, reclaimableBytes: 4 * gib, ceilingBytes: 64 * gib)
+            == p.floorBytes)
     }
 
     /// The setting defaults to Conservative (ballooning on out of the box — see the note on

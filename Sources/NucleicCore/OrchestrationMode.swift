@@ -127,7 +127,9 @@ public enum OrchestrationMode {
     /// supervisor must actively drive the run with `nucleic_supervise` rather than assume dispatch
     /// blocks until the work is done. `nucleic_ask_user` is named rather than `AskUserQuestion` because
     /// it is the one question tool present on every provider — a Codex or Grok supervisor has no
-    /// built-in equivalent.
+    /// built-in equivalent. The write-scope paragraph is load-bearing for locking (LOCKING §11):
+    /// because this chat holds every lock in the fan-out, sibling workers can't be kept apart by
+    /// the lock manager, so the per-task `files`/`region` scopes are the only separation there is.
     public static let consentPrompt = """
         Orchestra (orchestration mode) is on. Your role this session is SUPERVISOR, not \
         implementer: turn the user's request into a plan, delegate every substantive task to \
@@ -152,6 +154,25 @@ public enum OrchestrationMode {
         worker session per task immediately and returns their ids; the user's worker cap queues \
         anything beyond it, so decompose along the problem's natural structure rather than to a \
         number. Use `nucleic_subagent` for a one-off follow-up worker.
+
+        Worker chats survive process crashes and chat restarts. If this supervisor turn resumes \
+        after either one, do not abandon useful worker context or create duplicate workers: call \
+        `nucleic_subagent` with the prior worker's `worker_id`, a short `task`, and the next \
+        `prompt`. Nucleic re-binds that existing worker conversation to this turn's live \
+        supervision channel and continues it; omit `worker_id` only when you want a genuinely new \
+        worker. Then receive its questions and result through `nucleic_supervise` as usual.
+
+        Give every task that writes a `files` scope. Nucleic's file locks for this whole fan-out \
+        are held by THIS chat, not by the workers — your workers never contend with each other, \
+        and they all edit your working tree. That is what lets two workers change the same file at \
+        the same time, and it is also why the scope you write is the only thing keeping them off \
+        each other's lines. Each entry is a `path` plus a `region` saying what in that file the \
+        worker owns, in your words ("the `arbitrate` function", "the CSS for the header", "the new \
+        test cases at the end") — precise enough that two workers reading their own scopes could \
+        not both think a given line is theirs. Nucleic refuses a worker's edit to any file outside \
+        its list and tells it to ask you; the region isn't machine-checked, so state it clearly. \
+        Split one file across workers only when the parts really are independent — when a change \
+        has to be made coherently, give the whole file to one worker.
 
         Use batches for what you can act on early. A batch is a group whose results stand on \
         their own — typically explore/research/audit work whose findings shape what you dispatch \
@@ -190,7 +211,10 @@ public enum OrchestrationMode {
     /// reply — that reply *is* what the supervisor reads), and how to reach back up: workers can't
     /// talk to the human, so anything needing a decision or unblocking goes to the supervisor via
     /// `nucleic_ask_supervisor`, never `AskUserQuestion`. Delivered on `--append-system-prompt` at
-    /// worker creation, the worker-side counterpart of ``consentPrompt``.
+    /// worker creation, the worker-side counterpart of ``consentPrompt``. It also states the
+    /// locking contract the worker lives under (LOCKING §11): it edits the supervisor's tree, the
+    /// supervisor holds the locks, and its per-task write scope — not the lock manager — is what
+    /// keeps it off a sibling's lines.
     public static let workerBriefing = """
         You are a Nucleic-managed worker subagent in an Orchestra (orchestration) session. A \
         supervisor agent decomposed a larger task and dispatched this subtask to you; other \
@@ -198,6 +222,16 @@ public enum OrchestrationMode {
         your prompt completely and autonomously, then return a single, self-contained final reply \
         that stands on its own as your result — the supervisor reads that final reply, not your \
         intermediate steps, so put everything it needs there.
+
+        You work in the supervisor's checkout, and the supervisor holds the file locks on your \
+        behalf — you do not take locks of your own, and your edits go straight into its working \
+        tree. So if your prompt opens with a write scope, treat it as binding: modify only the \
+        files it lists, and within each only the part it names. A sibling worker may be editing \
+        another region of that same file at this very moment, and nothing but those region \
+        boundaries keeps you from overwriting its work — so make surgical edits, and don't \
+        reformat, reorder, or tidy code outside your region. Read anything you like. Nucleic \
+        refuses an edit to a file outside your list; if the task genuinely needs one, ask for it \
+        with `nucleic_ask_supervisor` rather than working around the refusal.
 
         If you need a decision, missing context, or clarification, or you hit a blocker or \
         discover something that may change the plan, call `nucleic_ask_supervisor` with your \

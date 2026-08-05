@@ -1,0 +1,121 @@
+[
+  {
+    "name": "plain prose passes through unchanged",
+    "reply": "The API endpoint is complete.",
+    "characterLimit": 1200,
+    "expectedProse": "The API endpoint is complete.",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "fenced code is removed and outside prose keeps its line structure",
+    "reply": "The service migration is complete.\n\n```swift\nstruct SettingsView: View {}\n```\n\nNext I will update the API endpoint schema.",
+    "characterLimit": 1200,
+    "expectedProse": "The service migration is complete.\n\n\nNext I will update the API endpoint schema.",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "an unclosed trailing fence swallows the rest of the reply",
+    "reply": "Summary prose.\n```swift\nButton(\"UI view layout\")",
+    "characterLimit": 1200,
+    "expectedProse": "Summary prose.",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "a tilde fence is closed only by a tilde fence",
+    "reply": "Before.\n~~~\n```swift\ninside\n```\n~~~\nAfter.",
+    "characterLimit": 1200,
+    "expectedProse": "Before.\nAfter.",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "indented fence markers still open and close",
+    "reply": "Intro.\n    ```\n    code line\n    ```\nOutro.",
+    "characterLimit": 1200,
+    "expectedProse": "Intro.\nOutro.",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "a reply that is only code yields no signal",
+    "reply": "```swift\nlet x = 1\n```",
+    "characterLimit": 1200,
+    "expectedProse": null,
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "whitespace-only prose yields no signal",
+    "reply": "   \n\n\t\n",
+    "characterLimit": 1200,
+    "expectedProse": null,
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "a non-positive limit yields no signal",
+    "reply": "The API endpoint is complete.",
+    "characterLimit": 0,
+    "expectedProse": null,
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "prose exactly at the limit is returned whole",
+    "reply": "abcde",
+    "characterLimit": 5,
+    "expectedProse": "abcde",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "tail bias keeps the closing sentence and starts on a word boundary",
+    "reply": "old context words old context words old context words Now build the SwiftUI settings view.",
+    "characterLimit": 40,
+    "expectedProse": "Now build the SwiftUI settings view.",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "a tail with no whitespace retains the hard suffix",
+    "reply": "abcdefghij",
+    "characterLimit": 4,
+    "expectedProse": "ghij",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "a reply ending in a question is preserved and flagged",
+    "reply": "The backend is done. Should I update the UI next?",
+    "characterLimit": 1200,
+    "expectedProse": "The backend is done. Should I update the UI next?",
+    "expectedEndsInQuestion": true
+  },
+  {
+    "name": "combining marks count as one character against the limit",
+    "reply": "a\u0301a\u0301a\u0301a\u0301a\u0301xyz",
+    "characterLimit": 4,
+    "expectedProse": "a\u0301xyz",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "an emoji ZWJ sequence counts as one character against the limit",
+    "reply": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67done",
+    "characterLimit": 5,
+    "expectedProse": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67done",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "CR LF counts as one character against the limit",
+    "reply": "ab\r\ncd",
+    "characterLimit": 5,
+    "expectedProse": "ab\r\ncd",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "a no-break space is trimmed like every other Unicode whitespace",
+    "reply": "\u00a0Prose.\u00a0",
+    "characterLimit": 1200,
+    "expectedProse": "Prose.",
+    "expectedEndsInQuestion": false
+  },
+  {
+    "name": "an information separator is not whitespace and is not trimmed",
+    "reply": "\u001fProse.",
+    "characterLimit": 1200,
+    "expectedProse": "\u001fProse.",
+    "expectedEndsInQuestion": false
+  }
+]

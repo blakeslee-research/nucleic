@@ -28,7 +28,7 @@ final class EphemeralChatWindowController: NSObject, NSWindowDelegate {
     /// Open (or refocus) the window for a scratch session.
     func open(sessionID: SessionID, store: AppStore) {
         if let entry = entries[sessionID] {
-            entry.window.makeKeyAndOrderFront(nil)
+            entry.window.guardedMakeKeyAndOrderFront()
             return
         }
         let content = EphemeralChatWindowView(sessionID: sessionID)
@@ -47,7 +47,7 @@ final class EphemeralChatWindowController: NSObject, NSWindowDelegate {
         // Cascade so several scratch windows don't stack exactly on top of each other.
         window.setFrameOrigin(NSPoint(x: window.frame.origin.x + CGFloat(entries.count) * 28,
                                       y: window.frame.origin.y - CGFloat(entries.count) * 28))
-        window.makeKeyAndOrderFront(nil)
+        window.guardedMakeKeyAndOrderFront()
         entries[sessionID] = Entry(window: window, store: store)
     }
 

@@ -1,0 +1,208 @@
+import Foundation
+import Testing
+
+@testable import NucleicCore
+
+/// A restarted supervisor must be able to attach its persisted worker conversations to a fresh
+/// in-memory coordinator. These tests exercise both restart boundaries: a new supervisor turn in
+/// one process and reconstruction from the database in a new AppStore.
+@MainActor
+@Suite("Orchestra worker chat rebinding", .serialized, .isolatedContainerSettings)
+struct OrchestraRebindTests {
+    private let now: @Sendable () -> Date = {
+        Date(timeIntervalSince1970: 1_700_000_000)
+    }
+
+    nonisolated private static func backend(
+        for session: Session, turns: LockedBox<[SessionID: Int]>
+    ) -> ScriptedBackend {
+        ScriptedBackend { emitter, _ in
+            var counts = turns.get()
+            let turn = counts[session.id, default: 0] + 1
+            counts[session.id] = turn
+            turns.set(counts)
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "backend-\(session.id.rawValue)", model: "worker-model",
+                cwd: session.worktreePath ?? "", toolNames: [])))
+            emitter.emit(.assistantText(TextChunk(
+                messageID: "reply-\(turn)", text: "worker reply \(turn)", isPartial: false)))
+            emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+    }
+
+    private func waitFor(_ condition: @escaping () -> Bool, timeoutMs: Int = 5_000) async {
+        var elapsed = 0
+        while !condition(), elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+    }
+
+    @Test func rebindContinuesTheSameWorkerChatAfterSupervisorTurnRestart() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let turns = LockedBox<[SessionID: Int]>([:])
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
+            transcriptsDir: URL(fileURLWithPath: repo.container).appendingPathComponent("transcripts"),
+            now: now, backendFactory: { Self.backend(for: $0, turns: turns) })
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let supervisorID = try await store.createSession(
+            in: project, title: "supervisor", effort: OrchestrationMode.effortSentinel)
+        let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
+
+        let first = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "inspect", prompt: "first pass"),
+            parent: supervisor, project: project)
+        guard case .spawned(let workerID, _, _) = first else {
+            Issue.record("expected initial worker spawn, got \(first)")
+            return
+        }
+        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        await waitFor { !store.hasLiveOrchestraWorkers(supervisorID) }
+        #expect(turns.get()[workerID] == 1)
+
+        // A supervisor turn ending destroys the live coordinator. The worker chat itself remains.
+        await store.teardownOrchestra(supervisor: supervisorID)
+        let rebound = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(
+                task: "inspect", prompt: "continue from your prior findings",
+                rebindWorkerID: workerID),
+            parent: supervisor, project: project)
+        guard case .spawned(let reboundID, _, _) = rebound else {
+            Issue.record("expected rebound worker, got \(rebound)")
+            return
+        }
+        #expect(reboundID == workerID)
+
+        let result = await store.superviseOrchestra(supervisor: supervisorID)
+        guard case .completed(let completedID, _, _, _, let output) = result.events.last else {
+            Issue.record("expected rebound completion, got \(result.events)")
+            return
+        }
+        #expect(completedID == workerID)
+        #expect(output == "worker reply 2")
+        #expect(turns.get()[workerID] == 2)
+        #expect(store.subagentSummaries(for: supervisorID).map(\.id) == [workerID])
+    }
+
+    @Test func relaunchedStoreRestoresSupervisorToolsAndCanRebindPersistedWorker() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcripts = URL(fileURLWithPath: repo.container).appendingPathComponent("transcripts")
+        let turns = LockedBox<[SessionID: Int]>([:])
+        let supervisorID: SessionID
+        let workerID: SessionID
+
+        do {
+            let store = AppStore(
+                database: try GRDBMetadataStore(path: dbPath),
+                worktrees: GitWorktreeManager(now: now), transcriptsDir: transcripts, now: now,
+                backendFactory: { Self.backend(for: $0, turns: turns) })
+            let project = try #require(await store.addProject(
+                name: "demo", rootPath: repo.root, defaultBranch: "main"))
+            supervisorID = try await store.createSession(
+                in: project, title: "supervisor", prompt: "plan",
+                effort: OrchestrationMode.effortSentinel)
+            await waitFor {
+                store.summaries.first { $0.id == supervisorID }?.status == .awaitingInput
+            }
+            let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
+            let spawned = await store.spawnOrchestraSubagent(
+                OrchestraSubagentRequest(task: "inspect", prompt: "first pass"),
+                parent: supervisor, project: project)
+            guard case .spawned(let id, _, _) = spawned else {
+                Issue.record("expected initial worker spawn, got \(spawned)")
+                return
+            }
+            workerID = id
+            await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        }
+
+        let restoredBackends = LockedBox<[SessionID: ScriptedBackend]>([:])
+        let restored = AppStore(
+            database: try GRDBMetadataStore(path: dbPath),
+            worktrees: GitWorktreeManager(now: now), transcriptsDir: transcripts, now: now,
+            backendFactory: { session in
+                let backend = Self.backend(for: session, turns: turns)
+                var values = restoredBackends.get()
+                values[session.id] = backend
+                restoredBackends.set(values)
+                return backend
+            })
+        await restored.loadProjects()
+        await restored.loadSessions()
+        let project = try #require(restored.projects.first)
+
+        // Hydrating and continuing the supervisor proves reconstructed controllers receive every
+        // Orchestra handler, not only their persisted effort marker.
+        try await restored.sendInput(supervisorID, AgentInput(text: "continue supervising"))
+        await waitFor {
+            restored.summaries.first { $0.id == supervisorID }?.status == .awaitingInput
+        }
+        let supervisorResume = try #require(restoredBackends.get()[supervisorID]?.lastResume)
+        #expect(supervisorResume.orchestraSubagentSpawner != nil)
+        #expect(supervisorResume.orchestraPlanHandler != nil)
+        #expect(supervisorResume.orchestraSuperviseHandler != nil)
+        #expect(supervisorResume.orchestraReplyToWorkerHandler != nil)
+
+        let supervisor = try #require(await restored.liveSnapshot(supervisorID)).session
+        let rebound = await restored.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(
+                task: "inspect", prompt: "recover after the host crash",
+                rebindWorkerID: workerID),
+            parent: supervisor, project: project)
+        guard case .spawned(let reboundID, _, _) = rebound else {
+            Issue.record("expected persisted worker to rebind, got \(rebound)")
+            return
+        }
+        #expect(reboundID == workerID)
+        let result = await restored.superviseOrchestra(supervisor: supervisorID)
+        #expect(result.events.contains { event in
+            if case .completed(let id, _, _, _, let output) = event {
+                return id == workerID && output == "worker reply 2"
+            }
+            return false
+        })
+        let workerResume = try #require(restoredBackends.get()[workerID]?.lastResume)
+        #expect(workerResume.orchestraAskSupervisorHandler != nil)
+    }
+
+    @Test func supervisorCannotRebindAnotherChatsWorker() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let turns = LockedBox<[SessionID: Int]>([:])
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
+            transcriptsDir: URL(fileURLWithPath: repo.container).appendingPathComponent("transcripts"),
+            now: now, backendFactory: { Self.backend(for: $0, turns: turns) })
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let ownerID = try await store.createSession(
+            in: project, title: "owner", effort: OrchestrationMode.effortSentinel)
+        let strangerID = try await store.createSession(
+            in: project, title: "stranger", effort: OrchestrationMode.effortSentinel)
+        let owner = try #require(await store.liveSnapshot(ownerID)).session
+        let stranger = try #require(await store.liveSnapshot(strangerID)).session
+        let spawned = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "private", prompt: "work"),
+            parent: owner, project: project)
+        guard case .spawned(let workerID, _, _) = spawned else { return }
+        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        await waitFor { !store.hasLiveOrchestraWorkers(ownerID) }
+
+        let result = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(
+                task: "steal", prompt: "continue", rebindWorkerID: workerID),
+            parent: stranger, project: project)
+        guard case .denied(let message) = result else {
+            Issue.record("expected cross-supervisor rebind denial, got \(result)")
+            return
+        }
+        #expect(message.contains("was not spawned by this supervisor"))
+        #expect(turns.get()[workerID] == 1)
+    }
+}

@@ -151,7 +151,9 @@ struct GitHubOAuthTests {
 
         // The device-code request carries the client id and the scopes Managed Git needs.
         #expect(fake.requests[0].url == GitHubOAuth.deviceCodeEndpoint)
-        #expect(fake.requests[0].body == "client_id=Ov23liTEST&scope=repo%20workflow%20read%3Aorg")
+        #expect(
+            fake.requests[0].body
+                == "client_id=Ov23liTEST&scope=repo%20workflow%20read%3Aorg%20read%3Apackages")
         // Every poll re-submits the device code against the token endpoint with the device grant.
         #expect(fake.requests.count == 4)
         for request in fake.requests.dropFirst() {

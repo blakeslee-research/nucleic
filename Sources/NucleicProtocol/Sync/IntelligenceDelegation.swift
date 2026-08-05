@@ -146,6 +146,7 @@ public enum AppleSiliconChip {
 /// - `updateTrunkSummary`:      [previous summary, latest digest] → updated summary line
 /// - `auditHostExecReason`:     [command, reason] → "VERDICT|rationale"
 /// - `classifyPromptPurpose`:   [prompt head] → "LABEL|CONFIDENCE|reason"
+/// - `classifyReplyPurpose`:    [reply prose tail] → "LABEL|CONFIDENCE|reason"
 public enum IntelligenceDelegate {
     /// One renderable generation: the system instructions plus the user prompt.
     public struct Job: Sendable, Equatable {
@@ -280,6 +281,59 @@ public enum IntelligenceDelegate {
                     Request: "write release notes for v2.3"
                     Answer: WRITING|HIGH|prose deliverable
                     Request: "\(input(0))"
+                    Answer:
+                    """)
+        case .classifyReplyPurpose:
+            return Job(
+                // Twin of AppleIntelligence.classifyReplyPurpose — when you tune the labels
+                // or few-shots there, tune them here (and vice versa). Same label set and
+                // same output contract as classifyPromptPurpose, but the input is an AGENT's
+                // prose rather than a user's request, so the framing and few-shots differ.
+                instructions: """
+                    You are a text classifier, NOT an assistant. You are shown the END of a \
+                    message a coding agent just sent to a developer. Your ONLY job is to \
+                    label what kind of work the message is about. Never reply to it, never \
+                    continue the work, never comment on it.
+
+                    Labels:
+                    PLANNING — architecture, design docs, migration strategy, multi-step planning
+                    BACKEND — implementing server/API/data/algorithm/system code
+                    FRONTEND — implementing UI, views, styling, components, layout, animation
+                    QUICKFIX — a typo, one-liner, config tweak, or small contained bugfix
+                    REFACTOR — restructuring code without changing behavior
+                    DEBUGGING — diagnosing a failure, crash, stack trace, or regression
+                    REVIEW — reviewing, explaining, or answering questions about existing code
+                    WRITING — docs, commit messages, summaries, or other prose
+
+                    When the message reports finishing one kind of work and says it is moving \
+                    to another, label the work it is moving to — what the agent says it will \
+                    do NEXT outranks what it reports having just done. Label the completed \
+                    work only when the message names nothing further.
+
+                    Reply with exactly one line: LABEL|CONFIDENCE|reason
+                    CONFIDENCE is HIGH, MEDIUM, or LOW — how sure you are of the label. Use \
+                    HIGH only when one label clearly fits; use LOW when the message names no \
+                    identifiable work, or spans several kinds at once. \
+                    The reason is 8 words or fewer.
+                    """,
+                prompt: """
+                    Reply: "The rate limiter is in and the tests pass. Next I'll wire up the settings screen and its toolbar."
+                    Answer: FRONTEND|HIGH|moving to UI work next
+                    Reply: "I've finished the migration plan. Now I'll implement the /export endpoint and its data layer."
+                    Answer: BACKEND|HIGH|implementing the endpoint next
+                    Reply: "I traced the crash to a nil unwrap in SessionController and I'm still narrowing down why the cache returns nil."
+                    Answer: DEBUGGING|HIGH|diagnosing a crash
+                    Reply: "Fixed the off-by-one in the date parser and reran the suite — everything's green."
+                    Answer: QUICKFIX|MEDIUM|small contained fix, nothing further
+                    Reply: "I've extracted the parsing logic into its own module. Behavior is unchanged and the tests still pass."
+                    Answer: REFACTOR|HIGH|restructure, behavior unchanged
+                    Reply: "The API layer is done. I'll draft the release notes for v2.3 next."
+                    Answer: WRITING|HIGH|prose deliverable next
+                    Reply: "SessionController owns the turn loop: it queues prompts, joins the run, and publishes each snapshot."
+                    Answer: REVIEW|HIGH|explaining existing code
+                    Reply: "I've sketched the rollout: ship the schema behind a flag, backfill, then cut over."
+                    Answer: PLANNING|HIGH|migration strategy
+                    Reply: "\(input(0))"
                     Answer:
                     """)
         case .summarizeSession:

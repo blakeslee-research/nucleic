@@ -35,7 +35,7 @@ final class CovalenceMeshViewerWindowController: NSObject, NSWindowDelegate {
     /// doesn't come back clipped.
     func open(store: AppStore) {
         if let window {
-            window.makeKeyAndOrderFront(nil)
+            window.guardedMakeKeyAndOrderFront()
             return
         }
         let content = CovalenceMeshViewerView()
@@ -52,7 +52,7 @@ final class CovalenceMeshViewerWindowController: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
-        window.makeKeyAndOrderFront(nil)
+        window.guardedMakeKeyAndOrderFront()
         self.window = window
     }
 

@@ -136,9 +136,14 @@ conflict back to an agent as a new turn), then continue; or (b) abort
 
 ### 6.3 PR flow (alternative to local integration)
 
-`git push -u <remote> nucleic/<slug>` then `gh pr create --base <target> --head nucleic/<slug>
---title … --body …`. Returns the PR URL. Requires a configured remote + `gh` auth; the local
-branch/worktree can then be cleaned or kept.
+`git push -u <remote> nucleic/<slug>`, then resolve the repo's owner/name from the origin
+remote. With a Managed Git token configured, open the PR through the GitHub API
+(`GitHubAPIClient.createPullRequest`) — idempotent (a 422 "already exists" resolves to the
+existing PR), returns the structured `GitHubPullRequest` and its number. Without a token, fall
+back to `gh pr create --base <target> --head nucleic/<slug> --title … --body …` — URL only,
+`number` best-effort parsed from it. A remote that isn't resolvable to a GitHub owner/name (not
+GitHub, or no `origin`) fails fast with a typed `GitHubAPIError.invalidRepoRemote`, since neither
+path can do anything with it. The local branch/worktree can then be cleaned or kept.
 
 ### 6.4 Discard
 
@@ -156,7 +161,7 @@ protocol WorktreeManager: Sendable {
     func diff(of w: Worktree, _ opts: DiffOptions) async throws -> Diff
     func finalize(_ w: Worktree, commit: CommitOption) async throws
     func integrate(_ w: Worktree, into target: GitRef, strategy: IntegrationStrategy) async throws -> IntegrationResult
-    func createPR(_ w: Worktree, base: GitRef, title: String, body: String) async throws -> URL
+    func openPullRequest(_ w: Worktree, draft: PullRequestDraft) async throws -> OpenedPullRequest
     func discard(_ w: Worktree, force: Bool) async throws
     func reconcile(_ p: Project) async throws -> [Orphan]   // startup cleanup (§8)
 }

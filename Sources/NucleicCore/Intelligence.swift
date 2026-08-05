@@ -85,6 +85,18 @@ public protocol IntelligenceProviding: Sendable {
     /// model-backed provider overrides it with guided generation over the same fixed label
     /// set, escalating to a one-shot agent CLI call when the on-device model is unsure.
     func classifyPromptPurpose(prompt: String) async -> PurposeVerdict
+    /// Classifies what an *agent's* reply prose is about, over the same fixed label set — the
+    /// signal Context Switch's turn-end watcher reads for drift the user hasn't typed yet
+    /// (CONTEXT_SWITCH §3.2). `reply` is already code-stripped and tail-biased by
+    /// `HeuristicSummary.contextSwitchReplyProse`; pass it whole rather than re-truncating from
+    /// the front, because the drift lives in the closing "next I'd tackle…" clause.
+    ///
+    /// Optional, and that is the point: unlike `classifyPromptPurpose` there is deliberately no
+    /// heuristic default to collapse to. Reply prose is keyword-dense *about work just
+    /// finished*, so a keyword verdict here reads as HIGH-confidence drift almost every turn —
+    /// exactly the wrong trigger. Nil means "no reply-side signal", which
+    /// `ContextSwitchTurnVerdict.select` already handles by falling back to the prompt.
+    func classifyReplyPurpose(reply: String) async -> PurposeVerdict?
     /// Run one raw text generation on this provider's model — the primitive a mesh-delegated
     /// intelligence request executes through (docs/COVALENCE_RUNNER.md §5): the delegating host
     /// ships a pre-rendered `IntelligenceDelegate` template and this device just generates.
@@ -182,6 +194,10 @@ extension IntelligenceProviding {
     public func classifyPromptPurpose(prompt: String) async -> PurposeVerdict {
         HeuristicPurposeClassifier.classify(prompt)
     }
+
+    /// Default: nil — no model, so no verdict. Deliberately *not* the keyword heuristic; see
+    /// the requirement's comment for why a keyword read of agent prose is worse than silence.
+    public func classifyReplyPurpose(reply: String) async -> PurposeVerdict? { nil }
 
     /// Default: no model to generate with — the delegated-intelligence executor answers with an
     /// error result and the delegating host falls back to its own heuristics (see
@@ -458,6 +474,79 @@ public enum HeuristicSummary {
             }
         }
         return turn
+    }
+
+    /// Language-only inputs for Context Switch's settled-turn watcher. The request remains the
+    /// user's authored prompt; the reply is derived solely from final assistant prose, so tool
+    /// payload events never enter it, then fenced code is removed and the result is tail-biased to
+    /// the place agents normally state what comes next. A question-ending reply is marked so
+    /// "Should I also update the UI?" is not mistaken for work the agent has actually drifted into.
+    public struct ContextSwitchTurnText: Sendable, Equatable {
+        public var request: String
+        public var replyProse: String?
+        public var replyEndsInQuestion: Bool
+
+        public init(request: String, replyProse: String?, replyEndsInQuestion: Bool) {
+            self.request = request
+            self.replyProse = replyProse
+            self.replyEndsInQuestion = replyEndsInQuestion
+        }
+    }
+
+    public static func contextSwitchTurnText(
+        _ events: [AgentEvent], replyCharacterLimit: Int = 1_200
+    ) -> ContextSwitchTurnText? {
+        let turn = lastTurn(events)
+        guard let request = turn.request?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !request.isEmpty
+        else { return nil }
+        let prose = turn.reply.flatMap {
+            contextSwitchReplyProse($0, characterLimit: replyCharacterLimit)
+        }
+        return ContextSwitchTurnText(
+            request: request,
+            replyProse: prose,
+            replyEndsInQuestion: prose?.hasSuffix("?") == true)
+    }
+
+    /// Strip Markdown fenced blocks before purpose classification. This intentionally removes an
+    /// unclosed trailing fence too: half-streamed code is code, not evidence that the chat changed
+    /// purpose. Outside-fence prose keeps its line structure so sentence boundaries survive.
+    public static func contextSwitchReplyProse(
+        _ reply: String, characterLimit: Int = 1_200
+    ) -> String? {
+        guard characterLimit > 0 else { return nil }
+        var fence: Character?
+        var proseLines: [Substring] = []
+        for line in reply.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            let marker: Character? =
+                trimmed.hasPrefix("```") ? "`" : (trimmed.hasPrefix("~~~") ? "~" : nil)
+            if let active = fence {
+                if marker == active { fence = nil }
+                continue
+            }
+            if let marker {
+                fence = marker
+                continue
+            }
+            proseLines.append(line)
+        }
+
+        let prose = proseLines.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prose.isEmpty else { return nil }
+        guard prose.count > characterLimit else { return prose }
+
+        var tail = prose.suffix(characterLimit)
+        // Prefer a whole-word start when the bounded suffix cut through one. If there is no
+        // whitespace at all, retain the hard suffix rather than returning an empty signal.
+        if let boundary = tail.firstIndex(where: { $0.isWhitespace }) {
+            let afterBoundary = tail.index(after: boundary)
+            if afterBoundary < tail.endIndex { tail = tail[afterBoundary...] }
+        }
+        let bounded = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return bounded.isEmpty ? nil : bounded
     }
 
     /// Short, action-first description of a completed tool call.

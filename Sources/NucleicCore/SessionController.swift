@@ -8,7 +8,7 @@ import Foundation
 /// UI never touches the backend or git directly — it sends intents here
 /// (`sendInput`, `respondToApproval`, `integrate`) and observes `snapshot`.
 public actor SessionController {
-    private let backend: any AgentBackend
+    private var backend: any AgentBackend
     private let transcript: TranscriptWriter
     private let now: @Sendable () -> Date
     /// Conversational (chat) mode: each turn is its own single-shot run (the first
@@ -60,6 +60,16 @@ public actor SessionController {
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
+    /// Live "host command looks hung" alerts, oldest first — raised by a stall note and retired by
+    /// its resolution note (see `ProcessStallNote`). Surfaced through ``Snapshot`` so the composer
+    /// can present the alert as a popup beside the send button, exactly like a permission request,
+    /// rather than as a button buried in the transcript.
+    ///
+    /// Deliberately fed only from live ``ingest`` — never from `initialHistory`. A stall belongs to
+    /// a process in *this* process's flight; replaying a resumed session's transcript would
+    /// otherwise resurrect an alert whose command died with the app that ran it, leaving a popup
+    /// whose Kill button has nothing to reap.
+    private var activeStalls: [ProcessStallNote] = []
     private var history: [AgentEvent] = []
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
@@ -67,6 +77,10 @@ public actor SessionController {
     /// Actor reentrancy means a second message can arrive during that await; it joins the ordinary
     /// pending queue instead of starting a second process with stale credentials.
     private var preparingTurn = false
+    /// Holds the controller quiescent across an old backend's asynchronous shutdown and the
+    /// session-field rewrite. AppStore stashes composer sends during this interval; direct sends
+    /// are rejected rather than leaking into `pendingQueue` and reaching the wrong harness.
+    private var switchingEngine = false
     private var userTurnCount = 0
     /// Conversational follow-ups that arrived while the previous turn's run was still
     /// closing (its terminal event already flipped us to `awaitingInput`, but the backend
@@ -83,6 +97,9 @@ public actor SessionController {
     /// reports the ordinary `.interrupted` lifecycle outcome; the controller annotates that one
     /// terminal event so transcript surfaces can distinguish this intent from the standalone Stop.
     private var interruptingToSendQueuedMessages = false
+    /// Latest in-place engine-swap divider in the canonical transcript. Native resume state after
+    /// this point belongs to the current backend, so undo may retain the divider but not cross it.
+    private var latestContextSwitchDividerSeq: UInt64?
 
     public init(
         session: Session,
@@ -124,6 +141,8 @@ public actor SessionController {
         self.monitorEventSink = monitorEventSink
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
+        self.latestContextSwitchDividerSeq = initialHistory.last(
+            where: Self.isContextSwitchDivider)?.seq
         self.userTurnCount = initialHistory.reduce(into: 0) { count, event in
             if case .userText = event.kind { count += 1 }
         }
@@ -138,12 +157,52 @@ public actor SessionController {
     public struct Snapshot: Sendable, Equatable {
         public let session: Session
         public let pendingApprovals: [ApprovalRequest]
+        /// Live host-command hang alerts awaiting a Kill / Keep-waiting answer, oldest first.
+        public let activeStalls: [ProcessStallNote]
+        /// True only in the controller's safe between-turn window. `Session.status` alone is not
+        /// enough: a terminal event sets `awaitingInput` while the backend stream can still be
+        /// unwinding, or a queued follow-up can already be preparing its next run.
+        public let isBetweenTurns: Bool
+        /// Canonical visible user turns ingested so far. Context Switch cooldowns count these
+        /// rather than transcript seqs (which include agent/tool events and can reset on revert).
+        public let userTurnCount: UInt64
+
+        public init(
+            session: Session,
+            pendingApprovals: [ApprovalRequest],
+            activeStalls: [ProcessStallNote] = [],
+            isBetweenTurns: Bool = false,
+            userTurnCount: UInt64 = 0
+        ) {
+            self.session = session
+            self.pendingApprovals = pendingApprovals
+            self.activeStalls = activeStalls
+            self.isBetweenTurns = isBetweenTurns
+            self.userTurnCount = userTurnCount
+        }
+    }
+
+    /// A rejected in-place engine transition. Explicit cases keep the between-turn contract
+    /// testable and give the eventual offer UI stable failure reasons.
+    public enum EngineSwitchError: Error, Sendable, Equatable {
+        case runInFlight
+        case turnPreparationInProgress
+        case queuedInput
+        case pendingApproval
+        case terminalSession
+        case engineSwitchInProgress
+        case notConversational
+        case nativeSessionStillAttached
     }
 
     public var snapshot: Snapshot {
         Snapshot(
             session: session,
-            pendingApprovals: pendingApprovals.values.sorted { $0.createdAt < $1.createdAt })
+            pendingApprovals: pendingApprovals.values.sorted { $0.createdAt < $1.createdAt },
+            activeStalls: activeStalls,
+            isBetweenTurns: runTask == nil && !preparingTurn && !switchingEngine
+                && pendingQueue.isEmpty,
+            userTurnCount: UInt64(max(0, userTurnCount)))
     }
 
     /// Canonical events appended so far — replayed into a newly opened transcript
@@ -163,6 +222,25 @@ public actor SessionController {
         let id = UUID()
         let ended = fanoutFinished
         return AsyncStream { continuation in
+            guard !ended else { return continuation.finish() }
+            subscribers[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeSubscriber(id) }
+            }
+        }
+    }
+
+    /// Replay events appended after a caller's captured history count, then stay attached for new
+    /// events if the controller is still live. This closes the otherwise unavoidable race between
+    /// starting a machine-injected turn and attaching a monitor: a very fast backend may finish
+    /// before the second actor hop, but its complete turn is still replayed here.
+    public func subscribe(afterHistoryCount count: Int) -> AsyncStream<AgentEvent> {
+        let id = UUID()
+        let start = min(max(0, count), history.count)
+        let replay = Array(history.dropFirst(start))
+        let ended = fanoutFinished
+        return AsyncStream { continuation in
+            for event in replay { continuation.yield(event) }
             guard !ended else { return continuation.finish() }
             subscribers[id] = continuation
             continuation.onTermination = { [weak self] _ in
@@ -407,6 +485,12 @@ public actor SessionController {
             NOT have is Xcode or any Apple SDK: a target that imports SwiftUI, AppKit, UIKit or \
             another Apple framework — and anything needing `xcodebuild`, `xcrun` or `codesign` — \
             cannot be built here, however much Swift is installed.
+
+            A host file that is not mounted into this environment does not require a host shell. \
+            Use the dedicated `copy_artifact` tool with its absolute host `source` and a relative \
+            worktree `destination`; it copies that one reviewed file into the environment without \
+            running `cp` through `host_exec`. It never overwrites an existing destination, and each \
+            call asks the user to approve the exact source and destination.
             """
         // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
         // body below, so the agent learns it has an isolated Mac available for end-to-end work.
@@ -1156,7 +1240,7 @@ public actor SessionController {
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
     public func start(prompt: AgentInput) async {
-        guard runTask == nil, !preparingTurn else { return }
+        guard runTask == nil, !preparingTurn, !switchingEngine else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
         session.status = .running
@@ -1200,7 +1284,7 @@ public actor SessionController {
 
     /// Reattach to the backend's native session and continue from `lastSeq + 1`.
     public func resume() async {
-        guard runTask == nil, !preparingTurn,
+        guard runTask == nil, !preparingTurn, !switchingEngine,
               let backendSessionID = session.backendSessionID else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
@@ -1280,6 +1364,7 @@ public actor SessionController {
     public func sendInput(
         _ input: AgentInput, display: QueuedMessage? = nil, echoToTranscript: Bool = true
     ) async throws {
+        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
         // `ingest(.userText)` clears the latest-autoship marker, so snapshot it before echoing the
         // follow-up. The next run uses this to refresh a distinct session branch from its parent.
         let restartingAfterAutoship = session.lastEventWasAutoship
@@ -1438,6 +1523,93 @@ public actor SessionController {
         }
     }
 
+    // MARK: - In-place engine switch
+
+    /// Replace this chat's backend between turns while preserving its canonical transcript and
+    /// worktree. The old native conversation is deliberately detached: the next turn must use
+    /// `start`, never `resume`, so a foreign harness receives only the portable handover brief.
+    public func switchEngine(
+        to model: String, effort: String?,
+        backendID: BackendID, backend newBackend: any AgentBackend,
+        routingNote: RoutingNote, dividerText: String
+    ) async throws {
+        guard runTask == nil else { throw EngineSwitchError.runInFlight }
+        guard !preparingTurn else { throw EngineSwitchError.turnPreparationInProgress }
+        guard pendingQueue.isEmpty else { throw EngineSwitchError.queuedInput }
+        guard pendingApprovals.isEmpty else { throw EngineSwitchError.pendingApproval }
+        guard !session.status.isTerminal else { throw EngineSwitchError.terminalSession }
+        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
+
+        switchingEngine = true
+        defer { switchingEngine = false }
+
+        await backend.shutdown()
+        backend = newBackend
+        session.setBackendFromController(backendID)
+        session.backendSessionID = nil
+        session.nativeTranscriptPath = nil
+        session.model = model
+        let requestedEffort = effort ?? EffortLadder.fallbackEffort
+        // `ultra` can only arrive from a Pro-aware router resolution. Preserve it when supplied;
+        // every other value is defensively clamped against the model's ordinary capability ladder.
+        session.effort = EffortLadder.clampedEffort(
+            requestedEffort, for: model,
+            codexPro: requestedEffort == EffortLadder.proEffort)
+        session.routedPurpose = routingNote.purpose.rawValue
+        session.routedLevel = routingNote.level.rawValue
+        session.routedReason = routingNote.reason
+        session.lastTurnDisposition = nil
+        session.updatedAt = now()
+
+        await note(dividerText, icon: Self.contextSwitchDividerIcon)
+        latestContextSwitchDividerSeq = history.last?.seq
+        try? await transcript.sync()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Start the first turn on a newly-swapped backend. Only the user's pending draft is echoed to
+    /// the transcript; the backend receives that text wrapped with the outgoing agent's handover.
+    /// Since `switchEngine` cleared `backendSessionID`, this takes the fresh `RunSpec` path. Later
+    /// ordinary sends resume the new native session as usual.
+    public func beginSwitchedTurn(handover: String, userText: String?) async throws {
+        guard conversational else { throw EngineSwitchError.notConversational }
+        guard runTask == nil else { throw EngineSwitchError.runInFlight }
+        guard !preparingTurn else { throw EngineSwitchError.turnPreparationInProgress }
+        guard pendingQueue.isEmpty else { throw EngineSwitchError.queuedInput }
+        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
+        guard !session.status.isTerminal else { throw EngineSwitchError.terminalSession }
+        guard session.backendSessionID == nil else {
+            throw EngineSwitchError.nativeSessionStillAttached
+        }
+
+        let draft = userText.flatMap { $0.isEmpty ? nil : $0 }
+        let restartingAfterAutoship = session.lastEventWasAutoship
+        session.lastTurnDisposition = nil
+        if let draft {
+            session.lastUserMessageAt = now()
+            await ingest(synthetic(.userText(makeUserChunk(draft))))
+        }
+        await startConversationalTurn(
+            AgentInput(text: Self.switchedTurnPrompt(handover: handover, userText: draft)),
+            restartingAfterAutoship: restartingAfterAutoship)
+    }
+
+    static func switchedTurnPrompt(handover: String, userText: String?) -> String {
+        let nextRequest = userText.map { "The user's next request:\n\($0)" }
+            ?? "Continue with the next steps in the brief."
+        return """
+            You are taking over work in progress in this repository. A previous agent worked on
+            it; its handover brief follows. Trust the brief, verify against the code, and do not
+            redo completed work.
+
+            --- HANDOVER BRIEF ---
+            \(handover)
+            --- END BRIEF ---
+
+            \(nextRequest)
+            """
+    }
+
     private func makeUserChunk(_ text: String) -> TextChunk {
         // Purpose classification and automatic model selection happen only when the chat is
         // created. The routed fields remain on the session so its fixed backend can be explained,
@@ -1476,6 +1648,10 @@ public actor SessionController {
     /// turn is currently in flight (a transcript rewrite must never race a live run).
     public func revert(toSeq seq: UInt64) async -> String? {
         guard runTask == nil else { return nil }
+        // The live backend owns only the native conversation created after the latest switch.
+        // Reject an old user bubble rather than visually crossing the seam while leaving the new
+        // harness attached to unrelated native state.
+        if let seam = latestContextSwitchDividerSeq, seq <= seam { return nil }
         guard let target = history.first(where: { $0.seq == seq }),
             case .userText(let chunk) = target.kind
         else { return nil }
@@ -1484,17 +1660,42 @@ public actor SessionController {
         let retainedUserTurns = retained.reduce(into: 0) { count, event in
             if case .userText = event.kind { count += 1 }
         }
+        let nativeHistory = retained.filter { event in
+            guard let seam = latestContextSwitchDividerSeq else { return true }
+            return event.seq > seam
+        }
+        var retainedNativeUserTurns = nativeHistory.reduce(into: 0) { count, event in
+            if case .userText = event.kind { count += 1 }
+        }
+        // Accepting without a draft starts one machine-authored "continue from the brief" turn
+        // with no userText event. Its first sessionStarted appears before any visible post-seam
+        // user bubble; count that native prompt so later reverts retain the handover context.
+        if let seam = latestContextSwitchDividerSeq,
+           let firstStart = retained.first(where: { event in
+               guard event.seq > seam else { return false }
+               if case .sessionStarted = event.kind { return true }
+               return false
+           }),
+           !retained.contains(where: { event in
+               guard event.seq > seam, event.seq < firstStart.seq else { return false }
+               if case .userText = event.kind { return true }
+               return false
+           })
+        {
+            retainedNativeUserTurns += 1
+        }
 
         // Best-effort native rewind so the agent truly forgets the reverted turns. If the
         // session file can't be located or its prompt count doesn't line up, we keep the
         // native session as-is: the visual revert + edit still work; only the agent's memory
         // of the reverted turns survives.
-        if retainedUserTurns == 0 {
+        if retainedNativeUserTurns == 0 {
             // Reverting the very first message: nothing to keep — let the next turn start a
             // fresh native session instead of resuming an emptied one.
             session.backendSessionID = nil
         } else if let nativePath = locateNativeTranscript() {
-            _ = Self.truncateNativeTranscript(at: nativePath, keepingRealUserPrompts: retainedUserTurns)
+            _ = Self.truncateNativeTranscript(
+                at: nativePath, keepingRealUserPrompts: retainedNativeUserTurns)
         }
 
         // Bump the revert epoch before the rewrite: the seq counter resets below, so the seqs
@@ -1516,6 +1717,7 @@ public actor SessionController {
         history = retained
         userTurnCount = retainedUserTurns
         pendingApprovals.removeAll()
+        activeStalls.removeAll()
         session.lastSeq = retained.last?.seq ?? 0
         session.lastTurnDisposition = nil
         session.status = .awaitingInput
@@ -1681,7 +1883,16 @@ public actor SessionController {
     }
 
     /// Set the model (alias or full id; nil = CLI default) for the next turn.
+    ///
+    /// Refused while this chat is running Orchestra: a supervisor's model is a mode-wide setting
+    /// (Settings › Agents › supervisor), not a per-chat pick, and `enterOrchestra` is its only
+    /// writer. Enforced here rather than in each composer because every surface that can move a
+    /// chat's model funnels through this one method — the Mac's Intelligence rail and its fallback
+    /// menus, a typed `/override:`, a paired phone's rail, a peer Mac holding the session — so a
+    /// gate here is one a surface can't forget. Without it, a chat opened at the supervisor model
+    /// silently drifted onto whatever the rail resolved on its next turn.
     public func setModel(_ model: String?) async {
+        guard !orchestraActive else { return }
         session.model = model
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
@@ -1689,15 +1900,41 @@ public actor SessionController {
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     ///
-    /// Orchestra can be switched for the next turn, but only on a Nucleic Control project.
-    /// The current model becomes its supervisor, which is what makes the slider's resisted
-    /// overrun read as "this Max agent, plus managed subagents." Leaving Orchestra simply
-    /// restores an ordinary effort. Enforced here so local and remote surfaces share the gate.
+    /// Orchestra is entered through `enterOrchestra` (which applies the configured supervisor
+    /// model and this sentinel together) and, once entered, is fixed for the life of the chat:
+    /// its workers, worktree scopes and consent were all granted for a fan-out, so dropping back
+    /// to a plain effort mid-conversation would leave that arrangement behind. An ordinary effort
+    /// aimed at an Orchestra chat is therefore ignored, as is the sentinel on a project that
+    /// isn't Nucleic Control (the fan-out's hardened path). Enforced here so local and remote
+    /// surfaces share the gate.
     public func setEffort(_ effort: String?) async {
         if OrchestrationMode.isOrchestra(effort), project?.isNucleicControlled != true {
             return
         }
+        if orchestraActive, !OrchestrationMode.isOrchestra(effort) { return }
         session.effort = effort
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Put this chat into Orchestra at the host's configured supervisor selection — model and
+    /// sentinel applied together, in one save.
+    ///
+    /// The single writer of a supervisor's model: `setModel` refuses while Orchestra is on, so
+    /// this is the only way the Settings choice reaches the session. Callers resolve that choice
+    /// once (`AppStore.orchestraSupervisorSelection`) and both entry points — a chat created in
+    /// Orchestra and a chat switched into it later — pass through the same pair, which is what
+    /// keeps the model the composer shows equal to the model the supervisor runs.
+    ///
+    /// `model: nil` leaves the current model in place (a store that never received Settings has
+    /// no supervisor to apply). `effortSentinel` is normalized so a caller can't park a
+    /// non-Orchestra effort here and end up with a chat that claims the mode without being in it.
+    /// Control-gated exactly like `setEffort`.
+    public func enterOrchestra(model: String?, effortSentinel: String) async {
+        guard project?.isNucleicControlled == true else { return }
+        if let model { session.model = model }
+        session.effort = OrchestrationMode.isOrchestra(effortSentinel)
+            ? effortSentinel : OrchestrationMode.effortSentinel
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -1713,6 +1950,14 @@ public actor SessionController {
         session.routedPurpose = note?.purpose.rawValue
         session.routedLevel = note?.level.rawValue
         session.routedReason = note?.reason
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Persist the per-chat Context Switch opt-out. This is view preference state, so changing it
+    /// does not reorder the chat in the sidebar.
+    public func setContextSwitchMuted(_ muted: Bool) async {
+        guard session.contextSwitchMuted != muted else { return }
+        session.contextSwitchMuted = muted
         try? await metadataStore?.saveSession(session)
     }
 
@@ -1785,6 +2030,15 @@ public actor SessionController {
     public func setShipBranch(_ branch: String?) async {
         let cleaned = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
         session.shipBranch = (cleaned?.isEmpty ?? true) ? nil : cleaned
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Records the pull request `AppStore.openPullRequest` opened for this session's work.
+    public func setPullRequestInfo(url: String, number: Int?, base: String?) async {
+        session.pullRequestURL = url
+        session.pullRequestNumber = number
+        session.pullRequestBase = base
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -2134,8 +2388,25 @@ public actor SessionController {
             pendingApprovals[request.id] = request
         case .approvalResolved(let resolved):
             pendingApprovals[resolved.id] = nil
+        case .note(let note):
+            // A hang alert opens (`resolution == nil`) or closes out. Both notes stay in the
+            // transcript as the historical record; this set is what the composer presents live.
+            if let stall = note.processStall {
+                if stall.resolution == nil {
+                    if !activeStalls.contains(where: { $0.id == stall.id }) {
+                        activeStalls.append(stall)
+                    }
+                } else {
+                    activeStalls.removeAll { $0.id == stall.id }
+                }
+            }
         case .runFinished:
             currentRunFinished = true
+            // Nothing the agent launched this turn is still in flight, so any alert still open has
+            // no process left to kill (its closing note can be lost if the monitor's cancel races
+            // the process exit). Retire them with the turn rather than leaving a dead popup pinned
+            // over the composer — the transcript keeps the alert either way.
+            activeStalls.removeAll()
         default:
             break
         }
@@ -2167,6 +2438,9 @@ public actor SessionController {
 
         // 4. Fan-out to in-process subscribers.
         history.append(canonical)
+        if Self.isContextSwitchDivider(canonical) {
+            latestContextSwitchDividerSeq = canonical.seq
+        }
         for continuation in subscribers.values {
             continuation.yield(canonical)
         }
@@ -2302,5 +2576,14 @@ public actor SessionController {
         AgentEvent(
             sessionID: session.id, seq: 0, at: now(),
             backend: session.backend, nativeType: nil, kind: kind)
+    }
+
+    private static let contextSwitchDividerIcon = "arrow.triangle.2.circlepath"
+    private static let contextSwitchDividerPrefix = "⇄ Context switched"
+
+    private static func isContextSwitchDivider(_ event: AgentEvent) -> Bool {
+        guard case .note(let note) = event.kind else { return false }
+        return note.icon == contextSwitchDividerIcon
+            && note.text.hasPrefix(contextSwitchDividerPrefix)
     }
 }

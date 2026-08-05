@@ -135,6 +135,43 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A dedicated host-file import. Unlike `host_exec`, this cannot execute a command or write
+    /// anywhere except the run's worktree; unlike an in-container `cp`, it can reach a source file
+    /// that is not mounted into the agent environment.
+    public struct CopyArtifactCall: Sendable {
+        public let source: String
+        public let destination: String
+        public init(source: String, destination: String) {
+            self.source = source
+            self.destination = destination
+        }
+    }
+
+    public enum CopyArtifactReply: Sendable {
+        case denied(message: String)
+        case failed(message: String)
+        case copied(source: String, destination: String, byteCount: Int64)
+
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .failed(let message):
+                JSONValue.object([
+                    "ok": .bool(false), "message": .string(message),
+                ]).canonicalString()
+            case .copied(let source, let destination, let byteCount):
+                JSONValue.object([
+                    "ok": .bool(true), "source": .string(source),
+                    "destination": .string(destination),
+                    "bytes": .number(Double(byteCount)),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A `mac_vm_exec` tool call: the agent asks to run a shell command inside its session's isolated
     /// **macOS guest VM** (Apple Virtualization framework) — for Mac-only work like `xcodebuild`, an
     /// `xcrun simctl` simulator run, or `codesign`. Unlike `host_exec` (which escapes onto the one
@@ -411,10 +448,20 @@ public actor MCPApprovalServer {
         /// Optional batch this worker joins, so the supervisor can wait on the group with
         /// `nucleic_supervise`'s `batch` argument.
         public let batch: String?
-        public init(task: String, prompt: String, batch: String? = nil) {
+        /// The files (and the region of each) the supervisor is allowing this worker to modify.
+        /// Empty = unscoped. Supervisor-only: the blocking subagent shape never advertises it.
+        public let files: [OrchestraFileScope]
+        /// Existing worker chat to continue after a crash/restart. Nil creates a fresh worker.
+        public let rebindWorkerID: String?
+        public init(
+            task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+            rebindWorkerID: String? = nil
+        ) {
             self.task = task
             self.prompt = prompt
             self.batch = batch
+            self.files = files
+            self.rebindWorkerID = rebindWorkerID
         }
     }
 
@@ -747,6 +794,7 @@ public actor MCPApprovalServer {
 
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
+    public typealias CopyArtifactHandler = @Sendable (CopyArtifactCall) async -> CopyArtifactReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     /// Runs an ordered batch of computer-use actions against the VM in one call (see
@@ -851,6 +899,8 @@ public actor MCPApprovalServer {
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
     /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
+    public static let copyArtifactToolName = "copy_artifact"
+    public static let qualifiedCopyArtifactToolName = "mcp__nucleic__copy_artifact"
     /// Appended to EVERY macOS-VM tool description. Concurrent macOS guests are hard-capped by macOS
     /// itself (``MacVMSettings/maxConcurrentVMs``), so one agent parking an idle VM starves every
     /// other agent's boot — that cap is why this notice rides on the tools that *use* the VM, not
@@ -913,6 +963,46 @@ public actor MCPApprovalServer {
     /// Submit a whole batched delegation plan in one call; Nucleic spawns a worker per task.
     public static let orchestraPlanToolName = "nucleic_delegate_plan"
     public static let qualifiedOrchestraPlanToolName = "mcp__nucleic__nucleic_delegate_plan"
+
+    /// JSON Schema for a delegated task's `files` write scope, shared by `nucleic_delegate_plan`'s
+    /// per-task object and the supervisor's `nucleic_subagent` (LOCKING §11.2). Orchestra file locks
+    /// belong to the supervisor, so sibling workers never block each other — this list is what keeps
+    /// two of them off the same lines, and `path` is enforced at the worker's edit gate.
+    static let fileScopeSchema: JSONValue = .object([
+        "type": .string("array"),
+        "description": .string(
+            "The files this worker may modify, and what in each it owns. Orchestra file locks are "
+                + "held by THIS chat, not by the worker, so two workers you scope to the same file "
+                + "can edit it at the same time — which means the scopes you write here are the "
+                + "only thing keeping them off each other's lines. Give every worker that will "
+                + "write code an explicit scope, and make same-file scopes disjoint (different "
+                + "functions, types, or sections). A worker is refused any edit outside its "
+                + "`path` list and must ask you to widen it, so list every file it will need, "
+                + "including tests and docs. Omit only for a read-only worker (explore, research, "
+                + "review), which is then free to read anything and write nothing it wasn't scoped."),
+        "items": .object([
+            "type": .string("object"),
+            "properties": .object([
+                "path": .object([
+                    "type": .string("string"),
+                    "description": .string(
+                        "Repo-relative path of a file this worker may modify, e.g. "
+                            + "\"Sources/App/Store.swift\"."),
+                ]),
+                "region": .object([
+                    "type": .string("string"),
+                    "description": .string(
+                        "What in that file this worker owns, in your words — \"the `arbitrate` "
+                            + "function\", \"the CLI-flags section\", \"the new "
+                            + "OrchestraFileScope type only\". Handed to the worker verbatim as "
+                            + "its instruction for that file. Required in practice whenever "
+                            + "another worker is scoped to the same file; omit only when this "
+                            + "worker owns the whole file."),
+                ]),
+            ]),
+            "required": .array([.string("path")]),
+        ]),
+    ])
     /// Provider-neutral counterpart to Claude Code's built-in `AskUserQuestion`: ask the human a
     /// multiple-choice question and block for their answer. Available on every provider, so an
     /// orchestrator can clarify intent regardless of which model is driving.
@@ -967,6 +1057,7 @@ public actor MCPApprovalServer {
     private(set) var boundTCPHost: String?
     private var handlers: [String: Handler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
+    private var copyArtifactHandlers: [String: CopyArtifactHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var macVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
@@ -1511,6 +1602,7 @@ public actor MCPApprovalServer {
         handlers.removeAll()
         preToolUseHandlers.removeAll()
         hostExecHandlers.removeAll()
+        copyArtifactHandlers.removeAll()
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
         macVMOperatorHandlers.removeAll()
@@ -1547,6 +1639,12 @@ public actor MCPApprovalServer {
     /// in `tools/list` for this token and routes calls to the host runner (HOST_EXEC).
     public func registerHostExec(token: String, handler: @escaping HostExecHandler) {
         hostExecHandlers[token] = handler
+    }
+
+    /// Register the per-session `copy_artifact` handler. The handler owns the explicit approval
+    /// and destination confinement; registration only advertises and routes the call.
+    public func registerCopyArtifact(token: String, handler: @escaping CopyArtifactHandler) {
+        copyArtifactHandlers[token] = handler
     }
 
     /// Register the per-session `mac_vm_exec` handler. Registering it both advertises the tool in
@@ -1772,6 +1870,7 @@ public actor MCPApprovalServer {
         handlers.removeValue(forKey: token)
         preToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
+        copyArtifactHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
         macVMComputerHandlers.removeValue(forKey: token)
         macVMClearNotificationsHandlers.removeValue(forKey: token)
@@ -2069,6 +2168,7 @@ public actor MCPApprovalServer {
     /// handler in `tools/list` + `tools/call`, so a token only sees what it registered.
     private func hasRegisteredMCPTool(_ token: String) -> Bool {
         handlers[token] != nil || hostExecHandlers[token] != nil
+            || copyArtifactHandlers[token] != nil
             || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
             || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
@@ -2224,6 +2324,38 @@ public actor MCPApprovalServer {
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            if copyArtifactHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.copyArtifactToolName),
+                        "description": .string(
+                            "Copy one file from an absolute path elsewhere on the host system into "
+                                + "this agent's environment. Use this when the source is not mounted "
+                                + "in the environment; do NOT request host_exec merely to run `cp`. "
+                                + "This tool runs no command. `source` must be an absolute path to a "
+                                + "regular file. `destination` must be a relative path inside the "
+                                + "current worktree; parent directories are created, symlink escapes "
+                                + "are rejected, and an existing destination is never overwritten. "
+                                + "Because the source may be any host path, every call requires an "
+                                + "explicit one-off user approval. Returns {ok, source, destination, "
+                                + "bytes} on success."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "source": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Absolute path of the host file to copy."),
+                                ]),
+                                "destination": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Destination file path relative to the current worktree."),
+                                ]),
+                            ]),
+                            "required": .array([.string("source"), .string("destination")]),
                         ]),
                     ]))
             }
@@ -2695,9 +2827,17 @@ public actor MCPApprovalServer {
                         + "worker model, and routes it through Nucleic Control/sandboxing, tracking "
                         + "its transcript and approvals. NON-BLOCKING: it returns as soon as the "
                         + "worker starts, with a `worker_id` to track it — it does NOT wait "
-                        + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
+                        + "for the worker to finish. To continue one of THIS supervisor chat's "
+                        + "existing worker conversations after a system crash or chat restart, pass "
+                        + "its prior `worker_id`; Nucleic re-binds that chat to the new live "
+                        + "supervision channel and sends `prompt` as its next turn instead of "
+                        + "creating a blank worker. Otherwise omit `worker_id`. Pass `task`: a short "
+                        + "label, and `prompt`: "
                         + "the complete self-contained instructions the worker should execute; "
-                        + "optionally `batch` to group it with siblings you want to wait on "
+                        + "`files`: the write scope it is allowed (required for any worker that "
+                        + "will edit code — this chat holds its locks, so the scope is what keeps "
+                        + "concurrent workers in one file apart); optionally `batch` to group it "
+                        + "with siblings you want to wait on "
                         + "together. For independent subtasks, issue multiple calls in one message "
                         + "to fan out (bounded by the user's worker cap). After dispatching, call "
                         + "`nucleic_supervise` to receive worker questions and results, and "
@@ -2713,8 +2853,46 @@ public actor MCPApprovalServer {
                         + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
                         + "self-contained instructions the worker should execute. For independent "
                         + "subtasks, issue multiple calls in one message to run them in parallel. "
+                        + "The worker edits in a checkout of its own, forked from THIS chat's "
+                        + "branch, and Nucleic merges its edits back into this chat when it "
+                        + "finishes — so its work is in your working tree by the time this call "
+                        + "returns, and `output` says where it landed or, if the merge hit a "
+                        + "conflict, which files clash and that its branch is left intact. "
                         + "Returns {ok, worker_id, status:\"completed\", title, model, output} or "
                         + "{denied:true, message}.")
+                // The write-scope argument is a supervisor-only contract: an Orchestra supervisor
+                // holds its workers' file locks, so it must say what each worker may touch
+                // (LOCKING §11). The blocking subagent shape locks under its own session as before,
+                // so it doesn't advertise `files`.
+                var subagentProperties: [String: JSONValue] = [
+                    "task": .object([
+                        "type": .string("string"),
+                        "description": .string("Short label for the worker session."),
+                    ]),
+                    "prompt": .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Complete, self-contained instructions for the worker."),
+                    ]),
+                    "batch": .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Optional group name. Workers sharing a batch can be awaited "
+                                + "together with `nucleic_supervise` {batch}, so you act "
+                                + "on the group's results while other batches run."),
+                    ]),
+                ]
+                if isSupervisor {
+                    subagentProperties["files"] = Self.fileScopeSchema
+                    subagentProperties["worker_id"] = .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Optional id of an existing worker chat spawned by this supervisor. "
+                                + "Pass it after a crash/restart to continue that worker's existing "
+                                + "conversation and re-bind it to this supervision loop; omit to "
+                                + "create a new worker."),
+                    ])
+                }
                 tools.append(
                     .object([
                         "name": .string(Self.orchestraSubagentToolName),
@@ -2732,24 +2910,7 @@ public actor MCPApprovalServer {
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
                             "type": .string("object"),
-                            "properties": .object([
-                                "task": .object([
-                                    "type": .string("string"),
-                                    "description": .string("Short label for the worker session."),
-                                ]),
-                                "prompt": .object([
-                                    "type": .string("string"),
-                                    "description": .string(
-                                        "Complete, self-contained instructions for the worker."),
-                                ]),
-                                "batch": .object([
-                                    "type": .string("string"),
-                                    "description": .string(
-                                        "Optional group name. Workers sharing a batch can be awaited "
-                                            + "together with `nucleic_supervise` {batch}, so you act "
-                                            + "on the group's results while other batches run."),
-                                ]),
-                            ]),
+                            "properties": .object(subagentProperties),
                             "required": .array([.string("task"), .string("prompt")]),
                         ]),
                     ]))
@@ -2766,7 +2927,7 @@ public actor MCPApprovalServer {
                             "Submit your delegation plan and dispatch it in one call — the primary way "
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
                                 + "to the user) and `batches`: an ordered list of {name, purpose, "
-                                + "tasks:[{task, prompt}]}. Nucleic spawns a worker session for EVERY "
+                                + "tasks:[{task, prompt, files}]}. Nucleic spawns a worker session for EVERY "
                                 + "task immediately (the user's worker cap queues the excess, so "
                                 + "nothing is dropped) and returns {ok, total_spawned, batches:[{batch, "
                                 + "spawned, workers:[{worker_id, task}], rejected}]}. NON-BLOCKING. "
@@ -2776,7 +2937,10 @@ public actor MCPApprovalServer {
                                 + "you are woken when that whole group has reported, while the other "
                                 + "batches keep running, and you may then submit another plan (or call "
                                 + "`nucleic_subagent`) based on what it found. Each `prompt` must be "
-                                + "complete and self-contained — the worker sees only that text. "
+                                + "complete and self-contained — the worker sees only that text — and "
+                                + "each writing task needs a `files` write scope, since this chat "
+                                + "holds the file locks on its workers' behalf and the scope is what "
+                                + "keeps two workers in one file off each other's lines. "
                                 + "Returns {denied:true, message} if the plan carries no usable tasks."),
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
@@ -2827,6 +2991,7 @@ public actor MCPApprovalServer {
                                                                 "Complete, self-contained instructions "
                                                                     + "for this worker."),
                                                         ]),
+                                                        "files": Self.fileScopeSchema,
                                                     ]),
                                                     "required": .array([
                                                         .string("task"), .string("prompt"),
@@ -3236,6 +3401,19 @@ public actor MCPApprovalServer {
                     skipped: HostExecReply.denied(message: Self.skippedReplyMessage))
                 return toolResult(id: id, text: reply.wireJSON())
 
+            case Self.copyArtifactToolName:
+                let call = CopyArtifactCall(
+                    source: arguments?["source"]?.stringValue ?? "",
+                    destination: arguments?["destination"]?.stringValue ?? "")
+                guard let copyArtifactHandler = copyArtifactHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: CopyArtifactReply.denied(
+                            message: "Artifact copying is not enabled in this session.").wireJSON())
+                }
+                let reply = await copyArtifactHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
             case Self.macVMExecToolName:
                 let call = MacVMExecCall(
                     command: arguments?["command"]?.stringValue ?? "",
@@ -3395,7 +3573,9 @@ public actor MCPApprovalServer {
                 let call = OrchestraSubagentCall(
                     task: arguments?["task"]?.stringValue ?? "",
                     prompt: arguments?["prompt"]?.stringValue ?? "",
-                    batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue))
+                    batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
+                    files: Self.parseFileScopes(arguments?["files"]),
+                    rebindWorkerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue))
                 guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
                     return toolResult(
                         id: id,
@@ -4051,7 +4231,8 @@ public actor MCPApprovalServer {
             let tasks = (raw["tasks"]?.arrayValue ?? []).compactMap { element -> OrchestraPlanTask? in
                 guard let prompt = trimmedNonEmpty(element["prompt"]?.stringValue) else { return nil }
                 let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
-                return OrchestraPlanTask(task: label, prompt: prompt)
+                return OrchestraPlanTask(
+                    task: label, prompt: prompt, files: parseFileScopes(element["files"]))
             }
             guard !tasks.isEmpty else { continue }
             batches.append(
@@ -4062,6 +4243,22 @@ public actor MCPApprovalServer {
         }
         return OrchestraPlanCall(
             plan: arguments?["plan"]?.stringValue ?? "", batches: batches)
+    }
+
+    /// Parse a task's `files` write scope (LOCKING §11.2). Tolerant like the rest of the plan parse:
+    /// a bare string element (`"Sources/App/Store.swift"`) is accepted as a whole-file scope, an
+    /// object element takes `{path, region}`, and an entry with no usable `path` is dropped rather
+    /// than failing the task — a scope Nucleic can't read must not silently become an *empty* scope
+    /// for some other file. Absent/empty `files` yields `[]`, which means "unscoped".
+    static func parseFileScopes(_ raw: JSONValue?) -> [OrchestraFileScope] {
+        (raw?.arrayValue ?? []).compactMap { element in
+            if let path = trimmedNonEmpty(element.stringValue) {
+                return OrchestraFileScope(path: path, region: nil)
+            }
+            guard let path = trimmedNonEmpty(element["path"]?.stringValue) else { return nil }
+            return OrchestraFileScope(
+                path: path, region: trimmedNonEmpty(element["region"]?.stringValue))
+        }
     }
 
     private func toolResult(id: JSONValue, text: String) -> HTTPResponse {

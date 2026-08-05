@@ -16,6 +16,9 @@ struct SessionDetailView: View {
     /// Panel layout for the session's side panels.
     @Environment(PanelLayoutStore.self) private var panels
     @State private var integrating = false
+    /// Presents `OpenPullRequestSheet` for the open session — the Git menu's "Open Pull
+    /// Request…" alternative to a direct merge (UX_MACOS Integration flow).
+    @State private var openingPullRequest = false
     /// In-flight flag for the nvrsion trunk promotion ("Integrate") action, mirroring
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
@@ -50,6 +53,10 @@ struct SessionDetailView: View {
     @State private var floatingComposerHeight: CGFloat = 0
     @State private var renaming = false
     @State private var renameDraft = ""
+    /// The chat whose in-flight subagent card the user has waved off. Keyed by session (rather
+    /// than a bool) so dismissing in one chat doesn't silence another's fan-out; cleared when the
+    /// wave settles, so the next one announces itself. See `visibleSubagentProgress`.
+    @State private var subagentBarDismissed: SessionID?
     @State private var summaryExpanded = false
     /// Which chat `summaryExpanded` currently describes. Lets the status handler tell a
     /// genuine live turn-transition (animate the card open) from the status delta of a chat
@@ -166,6 +173,10 @@ struct SessionDetailView: View {
     @State private var sliderOrchestraSelected = false
     @State private var sliderOrchestraPreview: Bool?
     @State private var lockedRoutedPurpose = PromptPurpose.general
+    /// Local-only purpose watcher for the live composer. It reuses the new-chat service's
+    /// debounce/cache machinery but is constrained to heuristic + bundled Core ML: Context Switch
+    /// never wakes AFM, a CLI, or the network merely because the user is typing.
+    @State private var contextSwitchPurposeService: PromptPurposeService?
     /// Optimistic pair chosen from the labels. It keeps both words instant while the session
     /// mutation crosses an actor or the mesh; the persisted session remains authoritative.
     @State private var sliderManualModel: String?
@@ -178,8 +189,36 @@ struct SessionDetailView: View {
     /// stashing, and the “automatic routing” menu state do not mistake latency for a manual pin.
     @State private var sliderRoutedModel: String?
     @State private var sliderRoutedEffort: String?
+    /// The chat the composer last set itself up for — distinct from the *seed*, which reruns
+    /// whenever this chat's record arrives (see `railSeedIdentity`). The once-per-chat work
+    /// (orchestra glow, Context Switch's watcher) keys off this so a late-arriving record
+    /// re-derives the rail without also restarting them.
+    @State private var railSetupSession: SessionID?
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
+
+    /// Include every eligibility edge in the debounce identity. That makes an already-typed draft
+    /// classify as soon as a turn becomes idle or an approval clears, and retracts a draft offer
+    /// immediately when provenance, status, or the kill switch moves the other way.
+    private var contextSwitchDraftClassificationTaskID: String {
+        let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+        let approval = store.openApprovals.first?.id.rawValue ?? "none"
+        let parts = [
+            session?.id.rawValue ?? "none",
+            String(PromptPurposeService.normalizedHash(prompt)),
+            session?.status.rawValue ?? "none",
+            session?.routedPurpose ?? "none",
+            session?.routedLevel.map(String.init) ?? "none",
+            String(session?.contextSwitchMuted ?? false),
+            String(store.contextSwitchEnabled),
+            approval,
+            store.openHostID ?? "local",
+            store.openTranscriptReadySessionID?.rawValue ?? "loading",
+            String(composerModelOverride != nil),
+            String(contextSwitchPurposeService != nil),
+        ]
+        return parts.joined(separator: ":")
+    }
 
     /// Width reserved for the send button, so the bottom controls row can be
     /// inset to line up with the text field's trailing edge.
@@ -357,29 +396,53 @@ struct SessionDetailView: View {
                 withAnimation { summaryExpanded = true }
             }
         }
-        // Re-arm the composer's orchestra glow for whichever chat is on screen — a fresh chat (or a
-        // switch back to one that already ran an orchestra turn) starts the announcement over.
-        .onChange(of: store.openSessionID, initial: true) { _, id in
-            orchestraGlowSession = id
-            orchestraTurnStarted = false
-            orchestraTurnElapsed = false
-            let purpose = session?.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
-            lockedRoutedPurpose = purpose
-            if let raw = session?.routedLevel, let recorded = IntelligenceLevel(rawValue: raw) {
-                sliderIntelligenceLevel = recorded
-            } else {
-                sliderIntelligenceLevel = closestSessionIntelligenceLevel(
-                    toModel: effectiveModel,
-                    effort: effectiveEffort,
-                    purpose: purpose)
+        // Point the composer at whichever chat is on screen: seed the Intelligence rail from that
+        // chat's own routing facts, re-arm the orchestra glow (a fresh chat — or a switch back to
+        // one that already ran an orchestra turn — starts the announcement over), and give Context
+        // Switch a watcher scoped to it. Keyed on `railSeedIdentity` rather than the open id alone
+        // so the seed also runs when the chat's record lands after the open; the glow and the
+        // watcher belong to the chat itself, so they stay behind the `railSetupSession` gate.
+        .onChange(of: railSeedIdentity, initial: true) { _, _ in
+            // Once per chat: re-arm the orchestra glow and hand Context Switch a fresh watcher.
+            if railSetupSession != store.openSessionID {
+                railSetupSession = store.openSessionID
+                orchestraGlowSession = store.openSessionID
+                orchestraTurnStarted = false
+                orchestraTurnElapsed = false
+                contextSwitchPurposeService = PromptPurposeService(
+                    intelligence: store.intelligence,
+                    modelClassifier: store.purposeModelClassifier,
+                    escalation: nil,
+                    classificationScope: .localOnly)
             }
-            sliderIntelligenceLevelPreview = nil
-            sliderOrchestraSelected = isOrchestra
-            sliderOrchestraPreview = nil
-            clearSessionManualSelection()
-            clearSessionRoutedSelection()
-            preComposerOverrideIntelligenceLevel = nil
-            preComposerOverrideOrchestraSelected = nil
+            seedIntelligenceRail()
+        }
+        // Context Switch classifies only after the session/controller eligibility gate passes.
+        // The id-keyed task is cancelled and restarted across edits, chat changes, status changes,
+        // approvals, routing provenance changes, and the rollout toggle. The service separately
+        // filters cosmetic edits, so punctuation fixes refresh the captured draft without paying
+        // for another classifier pass.
+        .task(id: contextSwitchDraftClassificationTaskID) {
+            guard let sessionID = session?.id,
+                  let service = contextSwitchPurposeService
+            else { return }
+            let prompt = composerModelOverride?.promptText(in: draft) ?? draft
+            guard composerModelOverride == nil else {
+                await store.contextSwitchDraftChanged("", verdict: nil, for: sessionID)
+                return
+            }
+            guard await store.contextSwitchDraftIsEligible(sessionID) else { return }
+
+            guard service.prepareDraftChange(prompt) else {
+                await store.contextSwitchDraftChanged(
+                    prompt, verdict: service.verdict, for: sessionID)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+            let verdict = await service.draftChanged(prompt)
+            guard !Task.isCancelled else { return }
+            await store.contextSwitchDraftChanged(prompt, verdict: verdict, for: sessionID)
         }
         .onChange(of: composerModelOverride?.selection) { old, selection in
             sliderIntelligenceLevelPreview = nil
@@ -612,6 +675,15 @@ struct SessionDetailView: View {
                         Button("Rebase & fast-forward") { Task { await integrate(.rebase) } }
                     }
                     Section {
+                        Button("Open Pull Request…", systemImage: "arrow.up.right.square") {
+                            openingPullRequest = true
+                        }
+                        .disabled(session == nil || (session?.status.hasTurnInFlight ?? true))
+                        .help((session?.status.hasTurnInFlight ?? false)
+                            ? "This chat's turn is still running — open a pull request once it finishes."
+                            : "Open a pull request on GitHub for this chat's branch instead of merging directly.")
+                    }
+                    Section {
                         Button("Open in Terminal", systemImage: "terminal") { openInTerminal() }
                         Button("Reveal in Finder", systemImage: "folder") { revealInFinder() }
                     }
@@ -650,6 +722,11 @@ struct SessionDetailView: View {
                     Label("Discard", systemImage: "trash")
                 }
                 .channelBannerHeader()
+            }
+        }
+        .sheet(isPresented: $openingPullRequest) {
+            if let session, let project = store.project(session.projectID) {
+                OpenPullRequestSheet(session: session, project: project)
             }
         }
         .alert("Rename chat", isPresented: $renaming) {
@@ -721,11 +798,22 @@ struct SessionDetailView: View {
         .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.composerStroke, lineWidth: 1))
         .fixedSize()
-        .help("Model for the next turn")
+        .disabled(isOrchestra)
+        .help(isOrchestra ? orchestraLockReason : "Model for the next turn")
     }
 
     /// Whether the next turn runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
+
+    /// Why the composer's Intelligence rail — and the fallback model/effort menus it replaces —
+    /// are inert during an Orchestra chat. A supervisor's model is a mode-wide setting rather than
+    /// a per-chat pick, and the chat's workers, worktree and write scopes were all granted for the
+    /// fan-out, so the controls lock instead of silently re-pointing the supervisor mid-chat.
+    /// Also spoken as the rail's unavailable reason, so dimming isn't the only thing carrying it.
+    private var orchestraLockReason: String {
+        "This chat runs Orchestra — its supervisor model is set in Settings › Agents and stays "
+            + "fixed for the life of the chat."
+    }
 
     /// The accent for the composer's controls: the project-type accent normally (teal, or the
     /// Nucleic Control lavender), swapped to the orchestra gold while orchestra is the active
@@ -764,9 +852,12 @@ struct SessionDetailView: View {
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
             // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
-            // Switching it affects the next turn and remains gated to Control projects.
+            // Switching it affects the next turn and remains gated to Control projects. It goes
+            // through the store's Orchestra verb rather than setting an effort, so entering the
+            // mode here applies the supervisor model from Settings — the same pair a chat created
+            // in Orchestra gets.
             Divider()
-            Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
+            Button { Task { await store.setOpenSessionOrchestra() } } label: {
                 orchestraMenuItem(available: isControlProject)
             }
             .disabled(!isControlProject)
@@ -792,7 +883,10 @@ struct SessionDetailView: View {
             isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(AppTheme.composerStroke),
             lineWidth: 1))
         .fixedSize()
-        .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the next turn")
+        // Locked once Orchestra is on: the mode holds for the chat's life, and its effort is the
+        // supervisor's, chosen in Settings alongside the supervisor model.
+        .disabled(isOrchestra)
+        .help(isOrchestra ? orchestraLockReason : "Reasoning effort for the next turn")
     }
 
     /// The Orchestra row in the effort menu: a sparkles glyph (checkmark when selected),
@@ -889,7 +983,10 @@ struct SessionDetailView: View {
                     purpose: routedPurpose)
             },
             set: { next in
-                guard composerModelOverride == nil else { return }
+                // An Orchestra chat's rail is locked (`orchestraLockReason`): the supervisor runs
+                // the model in Settings, not a rail stop. The slider is already disabled there;
+                // this keeps the binding honest for any other writer.
+                guard composerModelOverride == nil, !isOrchestra else { return }
                 clearSessionManualSelection()
                 setOptimisticSessionRoute(for: next)
                 sliderIntelligenceLevel = next
@@ -903,7 +1000,9 @@ struct SessionDetailView: View {
                 composerModelOverride == nil && sliderOrchestraSelected ? .orchestra : nil
             },
             set: { tier in
-                guard composerModelOverride == nil else { return }
+                // Inert once the chat is in Orchestra — the mode holds for its life, so there is
+                // no move off the node and no re-entry to make.
+                guard composerModelOverride == nil, !isOrchestra else { return }
                 clearSessionManualSelection()
                 clearSessionRoutedSelection()
                 sliderOrchestraSelected = tier != nil
@@ -915,9 +1014,12 @@ struct SessionDetailView: View {
 
     /// ⌘⌥↑/⌘⌥→ and ⌘⌥↓/⌘⌥← from the message field, moving the rail exactly as its own arrows do
     /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
-    /// Inert in an archived chat, matching the rail, which is disabled there.
+    /// Inert in an archived chat — and in an Orchestra one — matching the rail, which is disabled
+    /// in both.
     private func stepSessionIntelligence(_ delta: Int) {
-        guard session != nil, !isArchived, composerModelOverride == nil else { return }
+        guard session != nil, !isArchived, !isOrchestra, composerModelOverride == nil else {
+            return
+        }
         guard let next = IntelligenceRailStep.stepped(
             from: sliderIntelligenceLevel,
             orchestraTier: sliderOrchestraSelected ? .orchestra : nil,
@@ -950,20 +1052,23 @@ struct SessionDetailView: View {
         reconcileSessionSelections()
     }
 
+    /// Switch this chat into Orchestra from the rail's resisted overrun.
+    ///
+    /// The supervisor is the one configured in Settings › Agents — *not* whatever the rail's Max
+    /// stop happens to resolve to. Both facts the mode needs (model and effort) come from the
+    /// store's single supervisor resolver, so a chat switched into Orchestra here runs exactly
+    /// what a chat created in Orchestra runs; the rail then locks, since the model is no longer
+    /// a rail stop to move.
     private func activateSessionOrchestra() async {
-        guard isControlProject,
-              let resolution = routedResolution(for: .max)
-        else { return }
+        guard isControlProject else { return }
         clearSessionManualSelection()
         clearSessionRoutedSelection()
-        // Max supplies the supervisor; the resisted overrun adds managed subagents to it.
-        // Keep the session's backend lane fixed, just as every other in-session level does.
-        await store.setOpenSessionModel(resolution.model)
-        await store.setOpenSessionEffort(ModelCatalog.orchestraEffort)
+        await store.setOpenSessionOrchestra()
         await store.setOpenSessionRoutingNote(RoutingNote(
             purpose: routedPurpose,
             level: .max,
-            reason: "\(routedPurpose.displayName) · Orchestra — Max with managed subagents"))
+            reason: "\(routedPurpose.displayName) · Orchestra — the supervisor from Settings, "
+                + "with managed subagents"))
     }
 
     /// Whether the chat's own lane is inside a reached quota window right now — the
@@ -986,8 +1091,12 @@ struct SessionDetailView: View {
 
     /// Existing chats cannot switch provider/backend, so only directives naming a model from the
     /// chat's current backend are recognized. Invalid syntax remains ordinary prompt text.
+    ///
+    /// An Orchestra chat recognizes none of them: its supervisor model is fixed to the Settings
+    /// choice for the chat's life, so a directive here has nothing it could do — it stays ordinary
+    /// prompt text rather than silently taking over a rail that is locked for everyone else.
     private var composerModelOverride: ComposerModelOverride? {
-        guard let backend = session?.backend else { return nil }
+        guard let backend = session?.backend, !isOrchestra else { return nil }
         return modelOverrideCache.value(
             in: draft,
             codexPro: store.isCodexPro,
@@ -1024,7 +1133,13 @@ struct SessionDetailView: View {
             return model
         }
         if sessionPreviewOrchestraActive {
-            return routedResolution(for: .max)?.model ?? effectiveModel
+            // Orchestra's supervisor is the choice in Settings, never the rail's Max stop —
+            // showing the routed Max model here is what made the composer disagree with both
+            // Settings and the model the chat actually ran. Once the chat is really in the mode
+            // its stored model *is* that supervisor; while a drag is only previewing entry, show
+            // the model it would switch to (the same thing `NewChatComposer` previews).
+            if isOrchestra { return effectiveModel }
+            return store.defaultSupervisorModel ?? ModelCatalog.fallbackSupervisorModel
         }
         if sliderIntelligenceLevelPreview != nil {
             return sessionPreviewResolution?.model ?? effectiveModel
@@ -1044,7 +1159,11 @@ struct SessionDetailView: View {
         {
             return effort
         }
-        if sessionPreviewOrchestraActive { return ModelCatalog.orchestraEffort }
+        // A chat already in the mode carries the supervisor's qualified sentinel ("orchestra:max");
+        // a preview of entering it has only the bare one to show.
+        if sessionPreviewOrchestraActive {
+            return isOrchestra ? effectiveEffort : ModelCatalog.orchestraEffort
+        }
         if sliderIntelligenceLevelPreview != nil {
             return sessionPreviewResolution?.effort ?? effectiveEffort
         }
@@ -1153,6 +1272,10 @@ struct SessionDetailView: View {
     }
 
     private func applySessionManualSelection(model: String, effort: String) {
+        // The route-selection menu this comes from is already hidden while Orchestra is on, and
+        // the store refuses the write; the guard keeps the optimistic slider state from showing a
+        // pick that never lands.
+        guard !isOrchestra else { return }
         let supportedEffort = closestSessionSupportedEffort(to: effort, for: model)
         sliderIntelligenceLevelPreview = nil
         sliderOrchestraPreview = nil
@@ -1205,6 +1328,47 @@ struct SessionDetailView: View {
         }
     }
 
+    /// The two halves the Intelligence rail seeds from: the chat that's open, and the record we
+    /// actually hold for it. Keyed as a pair because the record can land a beat *after* the open —
+    /// a mesh chat projected from a peer's summary, a chat opened before it's persisted, a cold
+    /// open. Until it does there is nothing to route against (`routedResolution` resolves nothing
+    /// for every level), so a seed that ran only on the open edge left the rail parked wherever the
+    /// *previous* chat had it, naming a model this chat doesn't run. Watching both makes the seed
+    /// re-run the moment the record arrives — and only then, since a reload that replaces the
+    /// record with the same id leaves the pair unchanged.
+    private var railSeedIdentity: String {
+        (store.openSessionID?.rawValue ?? "none") + "|" + (session?.id.rawValue ?? "pending")
+    }
+
+    /// Point the rail — and the model · effort caption under it — at the chat that is actually on
+    /// screen. Everything it touches is per-chat state, so it is safe to repeat: re-running it
+    /// re-derives the same stop from the same facts.
+    private func seedIntelligenceRail() {
+        let purpose = session?.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+        lockedRoutedPurpose = purpose
+        if let raw = session?.routedLevel, let recorded = IntelligenceLevel(rawValue: raw) {
+            sliderIntelligenceLevel = recorded
+        } else {
+            // No recorded stop (a chat started before routing, or with a model pinned by hand), so
+            // the position is inferred from the pair. Anchor that inference on the app-wide default
+            // rather than the rail's current value: the rail is still showing the chat we are
+            // leaving, and letting it break ties made a chat's stop depend on what was open before
+            // it — the same chat landing on different stops on different visits.
+            sliderIntelligenceLevel = closestSessionIntelligenceLevel(
+                toModel: effectiveModel,
+                effort: effectiveEffort,
+                purpose: purpose,
+                anchoredAt: ModelCatalog.storedDefaultIntelligenceLevel)
+        }
+        sliderIntelligenceLevelPreview = nil
+        sliderOrchestraSelected = isOrchestra
+        sliderOrchestraPreview = nil
+        clearSessionManualSelection()
+        clearSessionRoutedSelection()
+        preComposerOverrideIntelligenceLevel = nil
+        preComposerOverrideOrchestraSelected = nil
+    }
+
     private func closestSessionSupportedEffort(to effort: String, for model: String) -> String {
         let supported = ModelCatalog.efforts(for: model, codexPro: store.isCodexPro)
         if supported.contains(effort) { return effort }
@@ -1217,13 +1381,25 @@ struct SessionDetailView: View {
         } ?? ModelCatalog.clampedEffort(effort, for: model, codexPro: store.isCodexPro)
     }
 
+    /// The rail stop whose route best reproduces a concrete `model`/`effort` pair.
+    ///
+    /// `anchor` breaks ties between stops that score identically on the pair itself (several stops
+    /// legitimately resolve to the same model), and is also what's returned when nothing resolves
+    /// at all — before the chat's record has arrived, there is no backend to route against and
+    /// every candidate is skipped. It defaults to the rail's current position, which is right when
+    /// the user is nudging the chat they're already looking at (a manual pick, a typed
+    /// `/override:`). It is *wrong* when seeding a chat that just opened: the rail still holds the
+    /// outgoing chat's stop, so anchoring there leaks the previous chat's position into this one.
+    /// `seedIntelligenceRail` therefore passes a session-independent anchor.
     private func closestSessionIntelligenceLevel(
         toModel model: String,
         effort: String,
-        purpose: PromptPurpose
+        purpose: PromptPurpose,
+        anchoredAt anchor: IntelligenceLevel? = nil
     ) -> IntelligenceLevel {
         let requestedBackend = BackendID.forModel(model)
-        var closest = sliderIntelligenceLevel
+        let anchor = anchor ?? sliderIntelligenceLevel
+        var closest = anchor
         var closestScore: [Int]?
 
         for level in IntelligenceLevel.allCases {
@@ -1234,7 +1410,7 @@ struct SessionDetailView: View {
                 abs(IntelligenceRouter.costTier(of: candidate.model)
                     - IntelligenceRouter.costTier(of: model)),
                 abs(sessionEffortRank(candidate.effort) - sessionEffortRank(effort)),
-                abs(level.rawValue - sliderIntelligenceLevel.rawValue),
+                abs(level.rawValue - anchor.rawValue),
             ]
             if closestScore == nil || score.lexicographicallyPrecedes(closestScore!) {
                 closest = level
@@ -1264,7 +1440,7 @@ struct SessionDetailView: View {
     /// the air above the track with the caption's room beneath. The caption still gets a little
     /// dedicated inset under it, where it would otherwise sit nearly on the card's bottom edge.
     /// Both values are applied to the reserved footprint as well, so its invariant height stays exact.
-    private static let intelligenceStackLift: CGFloat = 5
+    private static let intelligenceStackLift: CGFloat = 7
     private static let intelligenceCaptionBottomInset: CGFloat = 3
 
     /// Gap between the Intelligence rail and the model·effort caption it resolves to. Negative on
@@ -1448,6 +1624,14 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Compact "#N" pull-request chip in the header, once this chat has an open PR — see
+    /// `SessionPullRequestChip`.
+    @ViewBuilder private var pullRequestChip: some View {
+        if let session, let project = store.project(session.projectID) {
+            SessionPullRequestChip(session: session, project: project)
+        }
+    }
+
     /// Cumulative tokens (input + output) across every completed turn in the open
     /// session — a rough running tally of total token spend. `nil` until a turn
     /// reports usage. Summed from `turnCompleted` only (not `runFinished`, which would
@@ -1543,8 +1727,27 @@ struct SessionDetailView: View {
 
     private var header: some View {
         HStack {
+            // A worker chat is reached by clicking into it from its parent's Subagents panel, and
+            // it's hidden from the sidebar — so without this there is no way back out except
+            // finding the parent by hand. Sits where a navigation back button would.
+            if let parent = spawningParent {
+                Button { store.openSession(parent) } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(AppTheme.orchestra)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("[", modifiers: .command)
+                .help("Back to “\(parent.title)”")
+                .accessibilityLabel("Back to parent chat")
+            }
             VStack(alignment: .leading, spacing: 2) {
-                Text(session?.title ?? "Session").font(.headline)
+                HStack(spacing: 6) {
+                    Text(session?.title ?? "Session").font(.headline)
+                    if spawningParent != nil { subagentBadge }
+                }
                 if let s = session {
                     HStack(spacing: 6) {
                         Circle().fill(palette.status(s.status, disposition: s.lastTurnDisposition))
@@ -1559,6 +1762,7 @@ struct SessionDetailView: View {
                         }
                         shipStatusPill
                         waitingForAccessPill
+                        pullRequestChip
                     }
                 }
             }
@@ -1573,6 +1777,25 @@ struct SessionDetailView: View {
         }
         .padding(12)
         .background(DetailSurface(layer: .inner))
+    }
+
+    /// The chat that spawned this one, when the open session is an Orchestra worker
+    /// (`spawnedBySessionID`). Nil for a user-started chat — which is what hides the back button
+    /// and the badge everywhere else. Subagent lineage isn't carried on the wire, so this only
+    /// ever resolves for a local worker, exactly the one you can navigate to.
+    private var spawningParent: SessionSummary? {
+        guard let parent = session?.spawnedBySessionID else { return nil }
+        return store.summaries.first { $0.id == parent }
+    }
+
+    /// Names what this chat is, since a worker session otherwise looks like any other chat while
+    /// being invisible in the sidebar and owned by a parent turn.
+    private var subagentBadge: some View {
+        Text("Subagent")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(AppTheme.orchestra)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(AppTheme.orchestra.opacity(0.14), in: Capsule())
     }
 
     private func summaryCardView() -> some View {
@@ -2807,12 +3030,6 @@ struct SessionDetailView: View {
             onSkip: (isArchived || store.openHostID != nil)
                 ? nil
                 : { call in Task { await store.skipOpenSessionToolCall(call) } },
-            // Stall resolution likewise acts only on a local session's in-flight command.
-            onResolveStall: (isArchived || store.openHostID != nil)
-                ? nil
-                : { stallID, kill in
-                    Task { await store.resolveOpenSessionStall(stallID, kill: kill) }
-                },
             // A plan can dispatch more workers than its card lists inline.
             onOpenSubagents: { panels.revealSubagents() })
             .equatable()
@@ -2833,10 +3050,52 @@ struct SessionDetailView: View {
         return store.lockWaits[id]
     }
 
+    /// The live host-command hang alert the open chat should answer, when there is one. Archived
+    /// chats and peer-owned ones can't act on it (their commands don't run here), and the store only
+    /// tracks alerts for a local session's in-flight command, so this is the whole gate.
+    private var openStall: ProcessStallNote? {
+        guard !isArchived, store.openHostID == nil else { return nil }
+        return store.openStalls.first
+    }
+
+    /// Context Switch is the lowest-priority composer reveal. A permission, lock wait, or hung
+    /// command is an active blocker and temporarily hides the offer; the store retains it and
+    /// projects it again as soon as the blocker retires.
+    private var visibleContextSwitchOffer: ContextSwitchOffer? {
+        guard !isArchived, store.openHostID == nil,
+              store.openApprovals.first == nil, openLockWait == nil, openStall == nil,
+              let sessionID = session?.id,
+              let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
+        else { return nil }
+        return offer
+    }
+
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
-    /// a lock-contention card, or both.
+    /// a hang alert, a lock-contention card, a context-switch offer, a subagent fan-out in
+    /// flight, or any combination.
     private var hasComposerRevealContent: Bool {
-        store.openApprovals.first != nil || openLockWait != nil
+        store.openApprovals.first != nil || openStall != nil || openLockWait != nil
+            || visibleContextSwitchOffer != nil || visibleSubagentProgress != nil
+    }
+
+    /// This chat's in-flight Orchestra workers, or nil when none are running.
+    ///
+    /// Scoped to the *current wave* (see `SubagentProgress.currentWave`) so a long-lived chat
+    /// that has spawned workers all afternoon reports on the fan-out happening now. A peer-owned
+    /// chat is excluded: subagent lineage isn't carried on the wire, so a remote chat's workers
+    /// aren't ours to count or to open.
+    private var workingSubagents: SubagentProgress? {
+        guard !isArchived, store.openHostID == nil, let id = session?.id else { return nil }
+        let progress = SubagentProgress.currentWave(store.subagentSummaries(for: id))
+        return progress.isActive ? progress : nil
+    }
+
+    /// The same, minus a wave the user has waved off. Purely informational, so unlike the other
+    /// reveal cards it can be dismissed; the dismissal is keyed to the chat and cleared when the
+    /// wave settles, so the *next* fan-out announces itself again.
+    private var visibleSubagentProgress: SubagentProgress? {
+        guard subagentBarDismissed != session?.id else { return nil }
+        return workingSubagents
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -2918,25 +3177,12 @@ struct SessionDetailView: View {
     }
 
     /// Turns a tool name into a present-progressive status line — "Read" → "Reading…",
-    /// mirroring the past-tense families in `ConversationIntelligence`. Unknown tools
-    /// fall back to "Running <name>…" so we never guess a malformed gerund.
+    /// mirroring the past-tense families in `ConversationIntelligence`. The table lives in
+    /// `SessionActivity` because the Subagents panel's per-worker line needs the same words: the
+    /// chat you're looking at and the workers listed beside it should describe a `Bash` call
+    /// identically.
     private static func gerund(for name: String) -> String {
-        switch name {
-        case "Read":                                 return "Reading…"
-        case "Write":                                return "Writing…"
-        case "Edit", "MultiEdit", "NotebookEdit":    return "Editing…"
-        case "Bash", "BashOutput":                   return "Running…"
-        case "Grep", "Glob":                         return "Searching…"
-        case "WebFetch":                             return "Fetching…"
-        case "WebSearch":                            return "Searching the web…"
-        case "Task":                                 return "Delegating…"
-        case MCPApprovalServer.qualifiedHostExecToolName:
-                                                     return "Running a command on host…"
-        // The VM/container tools name where the work is happening ("Running on a macOS VM…")
-        // rather than echoing their `mcp__nucleic__…` wire name.
-        default:                                     return SandboxToolDisplay.gerund(for: name)
-                                                         ?? "Running \(name)…"
-        }
+        SessionActivity.verb(forTool: name) + "…"
     }
 
     private var isBusy: Bool {
@@ -3044,16 +3290,54 @@ struct SessionDetailView: View {
                 // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
                 // permission request grows the same glass instead of opening a second surface.
                 VStack(spacing: 8) {
+                    // Informational, so it sits furthest from the composer: anything below it in
+                    // this stack is something the turn is actually blocked on.
+                    if let progress = visibleSubagentProgress {
+                        SubagentsWorkingBar(
+                            progress: progress,
+                            onView: { panels.revealSubagents() },
+                            onDismiss: { subagentBarDismissed = session?.id })
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
+                    if let offer = visibleContextSwitchOffer {
+                        ContextSwitchBar(
+                            offer: offer,
+                            currentModel: effectiveModel,
+                            currentEffort: effectiveEffort,
+                            stashedDraft: store.contextSwitchStashedDraft(for: offer.sessionID),
+                            onSwitch: { acceptContextSwitch(offer) },
+                            onDecline: {
+                                Task {
+                                    await store.declineContextSwitch(
+                                        offer.id, for: offer.sessionID)
+                                }
+                            },
+                            onCancel: { cancelContextSwitch(offer) },
+                            onUseDigest: { useDigestForContextSwitch(offer) },
+                            onDismiss: { cancelContextSwitch(offer) },
+                            onMute: { muteContextSwitch(offer) })
+                            .id(offer.id)
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
                     if let wait = openLockWait, let id = session?.id {
                         LockContentionBanner(
                             wait: wait,
-                            deadlocked: store.deadlockedSessions.contains(id),
-                            onReleaseHolder: { holder in
-                                Task { await store.forceReleaseLocks(holder.sessionID) }
-                            })
+                            deadlocked: store.deadlockedSessions.contains(id))
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
+                    // A host command that looks wedged is the same shape of ask as a permission
+                    // request — the user has to answer it before the turn can move on — so it
+                    // surfaces the same way, in the composer's glass rather than as a button in
+                    // scrollback that scrolls away from the person who needs to press it.
+                    if let stall = openStall {
+                        ProcessStallBar(
+                            stall: stall,
+                            onKill: { Task { await store.resolveOpenSessionStall(stall.id, kill: true) } },
+                            onDismiss: { Task { await store.resolveOpenSessionStall(stall.id, kill: false) } })
+                            .id(stall.id)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let approval = store.openApprovals.first {
@@ -3110,9 +3394,31 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: openLockWait != nil)
+        // As does the hang alert, which can arrive and retire mid-turn on its own.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: openStall?.id)
+        // Context Switch is another app-originated reveal card; its identity changes when the
+        // detected situation changes, while its phase morphs in place during preparation.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openContextSwitchOffer?.id)
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openContextSwitchOffer?.phase)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
+        // The subagent card grows and retires the same glass as a wave starts and finishes; its
+        // counts change constantly while it's up, so the animation keys on presence, not content.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: visibleSubagentProgress != nil)
+        // A wave that has fully settled re-arms the card for the next fan-out — a dismissal is
+        // "not this one", not "never again in this chat".
+        .onChange(of: workingSubagents == nil) { _, quiet in
+            if quiet, subagentBarDismissed == session?.id { subagentBarDismissed = nil }
+        }
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
         // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
@@ -3158,10 +3464,28 @@ struct SessionDetailView: View {
                 // A per-session branch name only makes sense on the classic worktree path. nvrsion
                 // sessions share one workspace, so instead of leaking that internal name we show a
                 // simple "nvrsion is on" badge in the same spot.
-                if nvrsionActive {
-                    nvrsionLabel
-                } else {
-                    branchLabel
+                //
+                // This label sits in the same glass as the reveal slot above it, so switching into a
+                // chat that already has a request open swaps the label in the very update that grows
+                // the card. Inheriting that spring made the label resolve the card's in-flight
+                // geometry on its own — it launched up from below, in its own compositing layer, over
+                // the pills it shares the row with. `geometryGroup` stops it reading the growing
+                // card's interpolated geometry, and the local transaction replaces whatever spring
+                // the slot is running with a short crossfade in place: the label settles on its own
+                // while the request runs its reveal.
+                Group {
+                    if nvrsionActive {
+                        nvrsionLabel
+                    } else {
+                        branchLabel
+                    }
+                }
+                .transition(.opacity)
+                .geometryGroup()
+                .transaction { txn in
+                    txn.animation = transcriptSettling
+                        ? nil
+                        : .easeInOut(duration: reduceMotion ? 0.1 : 0.15)
                 }
                 Spacer()
                 // Provider status + context window + subscription quota, sitting just above
@@ -3179,23 +3503,26 @@ struct SessionDetailView: View {
             // instant the current turn finishes. Each is shown as its own pill (with its
             // attachments) and can be cancelled individually; they still send as one combined turn.
             if let queued = session?.queuedMessages, !queued.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(queued) { message in
-                        queuedMessageBar(message)
-                    }
-                    if store.openHostID == nil {
-                        HStack {
-                            Spacer(minLength: 0)
-                            Button("Interrupt") {
-                                Task { await store.interruptOpenSessionAndSendQueue() }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("Interrupt the current run and send the queued messages now")
+                ZStack(alignment: .bottomTrailing) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(queued) { message in
+                            queuedMessageBar(message)
                         }
                     }
+                    .padding(.trailing, sendButtonWidth + 8)
+                    // Rather than sitting in its own row inset by the same trailing padding as
+                    // the pills above, Interject overlaps the reserved send-button gutter next
+                    // to the bottom pill — nothing else lives there, so it can cut into it.
+                    if store.openHostID == nil {
+                        Button("Interject") {
+                            Task { await store.interruptOpenSessionAndSendQueue() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.red)
+                        .help("Interject: interrupt the current run and send the queued messages now")
+                    }
                 }
-                .padding(.trailing, sendButtonWidth + 8)
             }
             // Staged attachments (attach button / paste / drag), shown above the field. Hidden in
             // an archived chat, where the composer is inert.
@@ -3279,7 +3606,7 @@ struct SessionDetailView: View {
                 }
             }
             .onPreferenceChange(ComposerActionColumnHeightKey.self) { composerActionColumnHeight = $0 }
-            HStack(alignment: .composerControlBar, spacing: 8) {
+            HStack(alignment: .composerControlRow, spacing: 8) {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
@@ -3301,18 +3628,22 @@ struct SessionDetailView: View {
                 // backend metadata is unavailable. The fallback Model/Effort menus are shorter;
                 // without this invariant footprint the composer begins one caption-line lower
                 // and pops up as soon as a routable session finishes loading.
-                // Vertical is pinned to the custom `.composerControlBar` guide (not the default
-                // `.center`) so this ZStack passes the rail's own center through to the outer row
-                // instead of falling back to its own bounding-box center — see the guide's doc
-                // comment for why that distinction matters here.
-                ZStack(alignment: Alignment(horizontal: .trailing, vertical: .composerControlBar)) {
+                // Center the rail and route-preview caption as one aggregate against the buttons
+                // across from it. Aligning on the rail alone leaves the caption hanging below the
+                // row's midpoint and makes the whole stack read too low.
+                ZStack(alignment: Alignment(horizontal: .trailing, vertical: .center)) {
                     composerIntelligenceControlsFootprint
                     if intelligenceRoutingActive {
                         VStack(alignment: .leading, spacing: Self.intelligenceCaptionSpacing) {
                             IntelligenceSlider(
                                 level: sessionIntelligenceLevelBinding,
                                 orchestraTier: sessionOrchestraTierBinding,
-                                enabled: !isArchived && composerModelOverride == nil,
+                                // Locked once the chat runs Orchestra: from there the model is the
+                                // supervisor in Settings rather than a stop on this rail, and the
+                                // mode holds for the chat's life — so the rail has nothing left to
+                                // move. It stays visible (parked on the Orchestra node) so the
+                                // chat still reads as orchestrated.
+                                enabled: !isArchived && !isOrchestra && composerModelOverride == nil,
                                 orchestraAvailable: isControlProject,
                                 animationsSettled: !transcriptSettling,
                                 composerText: draft,
@@ -3320,14 +3651,13 @@ struct SessionDetailView: View {
                                 unavailableReason: composerOverrideLockReason
                                     ?? (isArchived
                                         ? "This chat is archived — its Intelligence level can't be changed."
-                                        : nil),
+                                        : isOrchestra ? orchestraLockReason : nil),
                                 onLevelPreviewChanged: { preview in
                                     if sliderIntelligenceLevelPreview != preview {
                                         sliderIntelligenceLevelPreview = preview
                                     }
                                 },
                                 onOrchestraPreviewChanged: { sliderOrchestraPreview = $0 })
-                                .alignmentGuide(.composerControlBar) { $0[VerticalAlignment.center] }
                             sessionRouteSelectionPreview
                         }
                         .padding(.top, -Self.intelligenceStackLift)
@@ -3339,11 +3669,17 @@ struct SessionDetailView: View {
                         }
                     }
                 }
+                // Keep the rail/caption aggregate in place while the single-line controls use
+                // the row alignment's small optical lift (see `.composerControlRow`).
+                .alignmentGuide(.composerControlRow) { $0[VerticalAlignment.center] }
                 // The stash box, in the send button's column so the ⬇︎ above drops straight
                 // into it. It takes the place of this row's trailing inset rather than adding
                 // height beside the text field. Archived chats disable the whole row, the box
                 // with it — there's no live composer to pull a prompt into.
-                PromptStashBox(accent: composerAccent, onPull: pull)
+                // `appliesSettings: false`: an existing chat keeps its own project, branch and
+                // intelligence — a pull here restores the words, not the setup they were
+                // written under (see `pull`).
+                PromptStashBox(accent: composerAccent, appliesSettings: false, onPull: pull)
                     .frame(width: sendButtonWidth)
             }
             // Pulls this row up closer to the field above it — the outer VStack's 5pt spacing
@@ -3470,7 +3806,6 @@ struct SessionDetailView: View {
             Color.clear.frame(
                 width: IntelligenceSlider.preferredWidth,
                 height: IntelligenceSlider.preferredHeight)
-                .alignmentGuide(.composerControlBar) { $0[VerticalAlignment.center] }
             IntelligenceRoutePreview(model: nil, effort: nil, isPending: false)
         }
         .padding(.top, -Self.intelligenceStackLift)
@@ -3654,35 +3989,16 @@ struct SessionDetailView: View {
             ship: session?.autoShip)
     }
 
-    /// Load a prompt pulled out of the stash back into this composer, media and all, and put
-    /// this chat on the intelligence setting the prompt was written for. Project, branch and
-    /// worktree are fixed for an existing chat, and Auto/Ship are its own standing policy
-    /// rather than one prompt's — so those are shown in the viewer but not applied here.
+    /// Load a prompt pulled out of the stash back into this composer, media and all — and
+    /// nothing else. A stashed prompt's recorded setup (project, branch, worktree, intelligence,
+    /// model/effort, Auto/Ship, Covalence) belongs to the composer it was written in; an
+    /// existing chat already has its own, and quietly re-pointing a live chat's branch or model
+    /// because of where a sentence was typed is not what pulling text back should mean. Those
+    /// settings still travel with the entry and are still shown in the viewer — they're restored
+    /// when the prompt is pulled into a new-chat composer, which has no setup of its own yet.
     private func pull(_ prompt: StashedPrompt) {
         appendPulledPrompt(prompt.text, to: &draft)
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
-        guard let settings = prompt.settings, !isArchived else { return }
-        if settings.orchestra == true, isControlProject {
-            clearSessionManualSelection()
-            clearSessionRoutedSelection()
-            sliderOrchestraSelected = true
-            sliderIntelligenceLevel = .max
-            Task { await activateSessionOrchestra() }
-        } else if let level = settings.intelligence, intelligenceRoutingActive {
-            clearSessionManualSelection()
-            setOptimisticSessionRoute(for: level)
-            sliderOrchestraSelected = false
-            sliderIntelligenceLevel = level
-            Task { await applySessionIntelligenceLevel(level) }
-        } else {
-            // A manual pair travels together so its labels and nearest detent update atomically.
-            if let model = settings.model, let effort = settings.effort {
-                applySessionManualSelection(model: model, effort: effort)
-            } else {
-                if let model = settings.model { Task { await store.setOpenSessionModel(model) } }
-                if let effort = settings.effort { Task { await store.setOpenSessionEffort(effort) } }
-            }
-        }
     }
 
     private func send() {
@@ -3735,6 +4051,42 @@ struct SessionDetailView: View {
             // The slider resolves on release, not on send. The quota hold at the top of
             // `send()` already refused a limited lane before the draft was cleared.
             await store.sendToOpenSession(text, attachments: pending)
+        }
+    }
+
+    /// Accept clears the text field immediately, but the store captures the same text before any
+    /// accept-time route check and owns it until the new engine starts. Attachments remain staged:
+    /// the v1 handover contract is text-only, so silently consuming media would be surprising.
+    private func acceptContextSwitch(_ offer: ContextSwitchOffer) {
+        let captured = draft
+        draft = ""
+        Task {
+            await store.acceptContextSwitch(
+                offer.id, for: offer.sessionID, pendingDraft: captured)
+        }
+    }
+
+    private func cancelContextSwitch(_ offer: ContextSwitchOffer) {
+        Task {
+            let restored = await store.cancelContextSwitchPreparation(
+                offer.id, for: offer.sessionID)
+            if let restored { appendPulledPrompt(restored, to: &draft) }
+        }
+    }
+
+    private func useDigestForContextSwitch(_ offer: ContextSwitchOffer) {
+        let captured = draft
+        draft = ""
+        Task {
+            await store.useDigestForContextSwitch(
+                offer.id, for: offer.sessionID, pendingDraft: captured)
+        }
+    }
+
+    private func muteContextSwitch(_ offer: ContextSwitchOffer) {
+        Task {
+            let restored = await store.muteContextSwitch(offer.id, for: offer.sessionID)
+            if let restored { appendPulledPrompt(restored, to: &draft) }
         }
     }
 
@@ -4218,7 +4570,6 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     var onLogin: (() -> Void)?
     var onOpenVMMonitor: (() -> Void)?
     var onSkip: ((ToolCall) -> Void)?
-    var onResolveStall: ((String, Bool) -> Void)?
     var onOpenSubagents: (() -> Void)?
 
     nonisolated static func == (
@@ -4236,7 +4587,6 @@ private struct TranscriptRenderSegmentView: View, Equatable {
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
                 && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-                && (lhs.onResolveStall == nil) == (rhs.onResolveStall == nil)
                 && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
         }
     }
@@ -4258,7 +4608,6 @@ private struct TranscriptRenderSegmentView: View, Equatable {
             onLogin: onLogin,
             onOpenVMMonitor: onOpenVMMonitor,
             onSkip: onSkip,
-            onResolveStall: onResolveStall,
             onOpenSubagents: onOpenSubagents)
             .equatable()
             .id(item.id)
@@ -4286,6 +4635,155 @@ private struct JumpToBottomButton: View {
     }
 }
 
+/// Composer-side offer to move an Intelligence-routed chat onto the lane that now fits its work.
+/// The card owns presentation only: detection, cooldowns, handover preparation, and the in-place
+/// engine swap remain AppStore/Core concerns. Its identity stays stable as it morphs through
+/// offered → preparing → failed, preventing a stack of transient banners in the reveal slot.
+struct ContextSwitchBar: View {
+    @Environment(\.appPalette) private var palette
+
+    let offer: ContextSwitchOffer
+    let currentModel: String
+    let currentEffort: String
+    let stashedDraft: String?
+    let onSwitch: () -> Void
+    let onDecline: () -> Void
+    let onCancel: () -> Void
+    let onUseDigest: () -> Void
+    let onDismiss: () -> Void
+    let onMute: () -> Void
+
+    private var targetName: String { ModelCatalog.displayName(offer.resolution.model) }
+    private var targetEffort: String {
+        ModelCatalog.effortDisplayName(offer.resolution.effort)
+    }
+    private var sourceDescription: String {
+        switch offer.trigger {
+        case .draft: return "The draft"
+        case .turnEnd: return "The last turn"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Context switch?", systemImage: "arrow.triangle.2.circlepath")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.accent)
+
+            switch offer.phase {
+            case .offered:
+                offeredContent
+            case .preparing:
+                preparingContent
+            case .failed(let message):
+                failedContent(message)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.accent.opacity(0.10), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(palette.accent.opacity(0.38), lineWidth: 1))
+    }
+
+    private var offeredContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(
+                "This chat was routed for \(offer.fromPurpose.displayName) "
+                    + "(\(ModelCatalog.displayName(currentModel)) · "
+                    + "\(ModelCatalog.effortDisplayName(currentEffort))). "
+                    + "\(sourceDescription) reads like \(offer.toPurpose.displayName).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("\(offer.level.displayName) level → \(targetName) · \(targetEffort) effort")
+                .font(.caption.weight(.medium))
+
+            HStack(spacing: 8) {
+                Menu {
+                    Button("Don't offer again for this chat", action: onMute)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 20, height: 16)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("More context switch options")
+                Spacer()
+                Button("Not now", action: onDecline)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Switch to \(targetName)", action: onSwitch)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var preparingContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(
+                    "Preparing handover — the current agent is writing a brief for "
+                        + "\(targetName)…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let queued = stashedDraft?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !queued.isEmpty
+            {
+                Label {
+                    Text(queued).lineLimit(2)
+                } icon: {
+                    Text("Queued").font(.caption2.weight(.semibold))
+                }
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func failedContent(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(palette.attention)
+                .fixedSize(horizontal: false, vertical: true)
+            if let queued = stashedDraft?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !queued.isEmpty
+            {
+                Text("Your pending draft is saved and will be restored if you dismiss.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Dismiss", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Use digest instead", action: onUseDigest)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(palette.accent)
+            }
+        }
+    }
+}
+
 /// Composer card for a chat parked in the file-lock queue (LOCKING §4): names the contended files
 /// and the chat(s) holding them, escalates to the attention style for a genuine deadlock, and
 /// offers the manual escape hatch — releasing the holders' locks. It rides in the composer's glass
@@ -4302,7 +4800,6 @@ struct LockContentionBanner: View {
     @Environment(\.appPalette) private var palette
     let wait: AppStore.LockWaitInfo
     let deadlocked: Bool
-    let onReleaseHolder: (AppStore.LockWaitInfo.Holder) -> Void
 
     private var fileList: String {
         let shown = wait.files.prefix(3).joined(separator: ", ")
@@ -4331,18 +4828,6 @@ struct LockContentionBanner: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if !wait.holders.isEmpty {
-                // One button for the whole escape hatch. The holder is named in the sentence
-                // above — and can change under this card as the queue advances — so baking a
-                // name into the label only risked it disagreeing with the text beside it.
-                Button("Release locks") { wait.holders.forEach(onReleaseHolder) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(
-                        "Force-release every file lock \(holderList) holds so this one can "
-                            + "proceed. Its unmerged work stays intact; the lock re-arms if it "
-                            + "keeps editing.")
-            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -4359,6 +4844,156 @@ struct LockContentionBanner: View {
                 .strokeBorder(
                     deadlocked ? palette.attention.opacity(0.5) : AppTheme.composerStroke,
                     lineWidth: 1))
+    }
+}
+
+/// The composer-side "this host command looks hung" alert: the harness watched a `host_exec`
+/// command go output-silent with near-zero CPU and disk I/O for long enough to be worth asking
+/// about (``ProcessStallMonitor``), and the user decides whether to reap it.
+///
+/// It sits in the composer's glass with the permission requests rather than in the transcript
+/// because it is the same kind of ask — a turn is parked until someone answers — and a button in
+/// scrollback scrolls away from the person who needs to press it. Both notes still land in the
+/// transcript as the record; only the decision moved here.
+///
+/// Nothing here touches the process: Kill routes to the backend's tree-reap, Keep waiting just
+/// closes the alert and lets the command run on. The alert also retires itself if the command
+/// starts producing output again or exits before the user answers.
+/// The composer's "your workers are out there" card: shown while this chat has Orchestra
+/// subagents in flight, in the same glass slot as a permission request.
+///
+/// A fan-out is the one kind of work whose progress is invisible from the chat it was launched
+/// from — the parent turn sits blocked in `nucleic_supervise` with nothing to say, while the real
+/// work happens in sessions hidden from the sidebar. This card is where that shows up: how many
+/// are working, how many have reported back, whether any of them is itself blocked on the user,
+/// and one button to go look at them.
+///
+/// Unlike the other reveal cards it asks for nothing — it's dismissible, and it retires by itself
+/// when the last worker settles.
+struct SubagentsWorkingBar: View {
+    @Environment(\.appPalette) private var palette
+    let progress: SubagentProgress
+    let onView: () -> Void
+    let onDismiss: () -> Void
+
+    private let accent = AppTheme.orchestra
+
+    private var headline: String {
+        progress.running == 1
+            ? "A subagent is working" : "\(progress.running) subagents are working in parallel"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill").foregroundStyle(accent)
+                Text(headline)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(accent)
+                Spacer(minLength: 8)
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AppTheme.softText)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Hide until the next fan-out")
+                .accessibilityLabel("Hide subagent progress")
+            }
+            Text(
+                "This turn is waiting for them to report back. "
+                    + (progress.blocked > 0
+                        ? "\(progress.blocked) of them \(progress.blocked == 1 ? "is" : "are") "
+                            + "blocked on you."
+                        : "You can watch their work while they run."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                // Determinate whenever the wave's size is known — "3 of 7" is the metric that
+                // actually says how far along a fan-out is, where a spinner says only "still".
+                if let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                        .tint(accent)
+                        .frame(maxWidth: 140)
+                }
+                Text(progress.summary)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(AppTheme.softText)
+                Spacer(minLength: 8)
+                Button(action: onView) {
+                    Label("View subagents", systemImage: "sidebar.right")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(accent)
+                .help("Open the Subagents panel and watch them work")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Same reasoning as the alert cards below: a tint tuned for the flat transcript washes
+        // out inside the composer's glass, so the gold needs more ink here to read as gold.
+        .background(accent.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10).strokeBorder(accent.opacity(0.5), lineWidth: 1))
+    }
+}
+
+struct ProcessStallBar: View {
+    @Environment(\.appPalette) private var palette
+    let stall: ProcessStallNote
+    let onKill: () -> Void
+    let onDismiss: () -> Void
+
+    /// "3 processes" / "1 process" — what a Kill would actually reap (the command plus the tree
+    /// its login shell forked), so the button's blast radius is stated before it's pressed.
+    private var processCount: String {
+        stall.pidCount == 1 ? "1 process" : "\(stall.pidCount) processes"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Host command looks hung", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.attention)
+            Text(
+                "“\(stall.label)” has produced no output for \(stall.idleSeconds)s and is using "
+                    + "almost no CPU or disk. It may be wedged — kill it, or keep waiting.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            HStack(spacing: 8) {
+                Button(action: onKill) {
+                    Label("Kill", systemImage: "xmark.octagon")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(palette.danger)
+                .help("Terminate the command's whole process tree (\(processCount)).")
+                Button("Keep waiting", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Dismiss this alert and let the command keep running.")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Same reasoning as `LockContentionBanner`'s deadlock wash: an amber tuned for the flat
+        // transcript background dilutes to a gray smudge inside the composer's tinted glass, so
+        // it needs more ink here to read as amber at all.
+        .background(palette.attention.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(palette.attention.opacity(0.5), lineWidth: 1))
     }
 }
 
@@ -4704,14 +5339,17 @@ struct ApprovalBar: View {
                 } else {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
                     Spacer()
-                    if request.risk == .hostExec {
+                    if request.risk == .hostExec,
+                       request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
                         // Host execution escapes the sandbox: the only "remember" option is a
                         // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
                         Button("Allow for Session") { respond(.allowAlways(.session)) }
-                    } else if request.risk != .destructive {
+                    } else if request.risk != .destructive,
+                              request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
                         // A destructive action (rm, force-push, reset --hard, …) offers no
                         // remembered allow: every one must be a deliberate, one-off approval,
-                        // never granted in a way that lets the next one through unseen.
+                        // never granted in a way that lets the next one through unseen. Host-file
+                        // imports follow the same one-off rule because each source path is distinct.
                         Button("Allow Always") { respond(.allowAlways(.toolName)) }
                     }
                     Button("Allow") { respond(.allow()) }
@@ -4794,17 +5432,17 @@ private struct ComposerActionColumnHeightKey: PreferenceKey {
     }
 }
 
-/// Shared vertical alignment for the composer's control row (Auto/Ship/Attach, the Intelligence
-/// rail, the stash box). Every item but the rail falls back to its own center — SwiftUI's default
-/// for an unmarked view — which is what we want for single-line controls. The rail opts out of
-/// that default (see its `.alignmentGuide` below) so the row aligns on the rail's own center
-/// rather than the center of the taller rail+caption stack; without it, Auto/Ship/Attach drift
-/// down to split the difference with the caption line beneath the rail.
+/// Optical vertical alignment for the in-session composer's lower control row. The Intelligence
+/// rail and model/effort caption expose their aggregate center explicitly; the surrounding
+/// single-line buttons sit a few points higher than geometric centering so their visible ink
+/// meets that aggregate midpoint instead of reading low beside the rail.
 private extension VerticalAlignment {
-    private struct ComposerControlBarAlignment: AlignmentID {
-        static func defaultValue(in context: ViewDimensions) -> CGFloat { context[VerticalAlignment.center] }
+    private struct ComposerControlRowAlignment: AlignmentID {
+        static func defaultValue(in context: ViewDimensions) -> CGFloat {
+            context[VerticalAlignment.center] + 4
+        }
     }
-    static let composerControlBar = VerticalAlignment(ComposerControlBarAlignment.self)
+    static let composerControlRow = VerticalAlignment(ComposerControlRowAlignment.self)
 }
 
 /// Answer UI for the built-in `AskUserQuestion` tool. Unlike a permission gate,

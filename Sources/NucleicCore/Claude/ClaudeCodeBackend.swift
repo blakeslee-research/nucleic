@@ -447,6 +447,12 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     /// Register the host, VM, computer-use, lifecycle, and disposable-container MCP tools.
     func registerPlatformTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
+        // Purpose-built host-file import. The handler is a one-off user gate and can only write
+        // below this run's worktree; it never grants the agent a host shell.
+        await server.registerCopyArtifact(token: token) { [weak self] call in
+            guard let self else { return .denied(message: "Session terminated") }
+            return await self.handleCopyArtifactCall(call, worktree: run.worktree)
+        }
         // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
         // tool. Its handler is the sole gate — every call surfaces an approval (never
         // auto-approved) and, once granted, runs on the host outside the container.
@@ -559,7 +565,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
             await server.registerOrchestraSubagent(token: token) { call in
                 let request = OrchestraSubagentRequest(
-                    task: call.task, prompt: call.prompt, batch: call.batch)
+                    task: call.task, prompt: call.prompt, batch: call.batch, files: call.files,
+                    rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)))
                 return await spawner(request)
             }
         }
@@ -675,6 +682,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraActive: resume.orchestraActive,
             orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
             blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
@@ -1006,6 +1014,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 args += ["--settings", settings]
             }
             var allowedTools = configuration.allowedTools
+            // The handler performs its own one-off host-file approval; Claude's native gate would
+            // only double-prompt before the call reached that handler.
+            allowedTools.append(MCPApprovalServer.qualifiedCopyArtifactToolName)
             // Pre-allow `host_exec` so the call reaches our handler directly instead of
             // Claude's permission path — our handler is the sole gate, so `auto` mode can
             // never auto-approve it (HOST_EXEC).
@@ -1633,11 +1644,17 @@ public actor ClaudeCodeBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
                 toolUseID: call.toolUseID)
             switch outcome.resolution {
+            // A refusal that carries its own notice states a specific reason (today: an Orchestra
+            // worker reaching outside its assigned file scope, LOCKING §11.3) — prefer it over the
+            // generic contention text, which would send the agent looking for a conflict that
+            // isn't there.
             case .deferred:
+                if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and was added to the "
                         + "to-do list. Stop now and do not edit — tell the user it was deferred.")
             case .cancelled:
+                if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
                     "This edit conflicts with another active Nucleic agent and the user cancelled "
                         + "it. Stop now and do not edit.")
@@ -2290,6 +2307,78 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     // MARK: - Host exec bridge (HOST_EXEC)
+
+    /// Review and import one host file into the agent worktree. This deliberately does not consult
+    /// Auto or remembered grants: an unrestricted source path is host access even though the write
+    /// side is confined, so the user sees the exact source and destination every time.
+    private func handleCopyArtifactCall(
+        _ call: MCPApprovalServer.CopyArtifactCall, worktree: String
+    ) async -> MCPApprovalServer.CopyArtifactReply {
+        let relativeDestination: String
+        do {
+            relativeDestination = try ArtifactCopier.relativeDestination(call.destination)
+        } catch {
+            return .failed(message: error.localizedDescription)
+        }
+        guard NSString(string: call.source).isAbsolutePath else {
+            return .failed(message: ArtifactCopier.CopyError.sourceMustBeAbsolute.localizedDescription)
+        }
+
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: nil,
+            toolName: MCPApprovalServer.qualifiedCopyArtifactToolName,
+            input: .object([
+                "source": .string(call.source),
+                "destination": .string(relativeDestination),
+            ]),
+            title: "Copy artifact: \((relativeDestination as NSString).lastPathComponent)",
+            // Reading an arbitrary host path crosses the same trust boundary as host_exec, even
+            // though this tool cannot execute and its destination is confined to the worktree.
+            risk: .hostExec,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .deny(let reason):
+            return .denied(message: reason ?? "The user declined to copy this artifact.")
+        case .cancelRun:
+            interruptRequested = true
+            handle?.sendSignal(SIGINT)
+            return .denied(message: "The user cancelled the run.")
+        case .allow, .allowAlways:
+            // Older clients may still offer a remembered grant. Treat it as approval for this call
+            // only; current Mac/iOS surfaces suppress that option for `copy_artifact`.
+            break
+        }
+
+        if let conflictCoordinator {
+            let outcome = await conflictCoordinator.arbitrate(
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "",
+                files: [relativeDestination], toolUseID: nil)
+            switch outcome.resolution {
+            case .deferred, .cancelled:
+                return .denied(message: outcome.denialNotice
+                    ?? "The artifact destination conflicts with another active agent.")
+            case .proceed, .noConflict:
+                if let notice = outcome.refreshNotice { return .denied(message: notice) }
+            }
+        }
+
+        do {
+            let result = try ArtifactCopier.copy(
+                source: call.source, destination: relativeDestination, worktree: worktree)
+            return .copied(
+                source: result.source, destination: result.destination,
+                byteCount: result.byteCount)
+        } catch {
+            return .failed(message: error.localizedDescription)
+        }
+    }
 
     /// Gate + run a `host_exec` call. This path NEVER consults the auto-approve blanket or
     /// the always-rule cache: it surfaces an explicit approval every time, unless the user
@@ -3683,7 +3772,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                     await self?.resolveHostStallInternal(stallID: stallID, resolution: resolution.rawValue)
                 })
             stallMonitor.start()
-            defer { stallMonitor.cancel() }
+            // Cancelling the monitor here races its own exit watcher, and whichever lands first
+            // suppresses the other — so a command that exits at the same moment this call returns
+            // can lose its `.exited` resolution. Close the alert out directly as well: the
+            // resolution is idempotent (it no-ops unless an alert is actually live), and an alert
+            // that never closes would leave its popup pinned over the composer.
+            defer {
+                stallMonitor.cancel()
+                resolveHostStallInternal(
+                    stallID: stallID, resolution: StallResolution.exited.rawValue)
+            }
 
             // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
             async let out = Self.collect(handle.stdoutLines)

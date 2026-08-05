@@ -257,6 +257,72 @@ locked by `PromptPurposeClassifierTests` extensions.
   frozen accuracy must not regress and the untouched real-session holdout must improve.
   Record label balance, repository/user concentration, the full filter funnel, review
   decisions, and hashes in `dataset-v2-manifest.json`.
+- **Assistant-prose slice — SWE-chat reply tails (tooling implemented; import and labeling
+  runs pending):** everything above trains the classifier on *user prompts*. Context Switch
+  (`docs/CONTEXT_SWITCH.md` §3.2) also asks it to classify the **agent's settled-turn reply
+  prose**, which is a different register — reports and sign-offs rather than requests — and
+  therefore out-of-domain for a prompt-only purpose-lite.
+
+  **What this slice buys is a lane back, not just accuracy.** Because purpose-lite can't
+  read that register today, Context Switch's reply half was moved *off* the local
+  classifier entirely and onto AFM, falling through to the opt-in cloud model only when
+  AFM is unsure (CONTEXT_SWITCH §3.2, work item 3a). That is a real cost — one AFM call per
+  settled turn in an eligible session — accepted deliberately and bounded by the
+  default-false kill switch. A purpose-lite trained on this slice goes back in front of
+  that call and retires the AFM dependency, returning the lane to free, local, and
+  private. So the slice's success criterion is not "a few points of accuracy" but
+  "confident enough on reply prose to answer without AFM behind it".
+
+  This slice supplies the missing
+  domain from the same pinned, gated SWE-chat snapshot, under the same source contract
+  (accepted immutable revision, ODC-By attribution, hashed manifest, full filter funnel,
+  raw text only under gitignored `.artifacts/`, removal lineage via source turn IDs and
+  content hashes).
+
+  **Extraction parity is the point of the slice.** Training on raw replies would train on
+  text the runtime never sees, so the student text is produced by `prose_extract.py`, a
+  port of `HeuristicSummary.contextSwitchReplyProse` (fenced-code stripping including an
+  unclosed trailing fence, tail-bias to ~1,200 characters on a word boundary). The port and
+  the runtime are pinned to one shared fixture,
+  `Tests/NucleicCoreTests/Fixtures/context-switch-prose.json`, asserted by both test
+  suites; it covers the two places the languages disagree by default — Swift counts
+  grapheme clusters where Python counts code points, and Swift's whitespace set is Unicode
+  `White_Space` where `str.strip()` also takes U+001C–U+001F.
+
+  **Mechanical extraction.** `export_swe_chat_prose.py` mirrors `export_swe_chat.py`, in two
+  streaming passes whose first deliberately projects no `content` column: turn-end structure
+  is decided from metadata alone and reply text is read only for surviving rows. It keeps
+  conversational, non-continuation `assistant_response` rows that **end a turn** — the next
+  conversational event is a user prompt or the session ends (DONE_CLASSIFIER §4.3), so a
+  multi-message assistant run contributes only its last message, matching what the watcher
+  sees. Replies with no prose after extraction (pure code) are dropped and counted. Dedupe
+  is on normalized prose, which matters more here than for prompts because sign-offs repeat;
+  caps apply per `repo_id`, `user_id`, and additionally per `session_id`.
+
+  **Reply-and-prompt teacher, prose-only student.** `label_swe_chat_prose.py` is the mirror
+  of `label_swe_chat_prompts.py` and shares its hardened Codex runner, canonical label
+  contract, and resumable state: the teacher sees the reply prose *and* the user message
+  that opened the turn, but only the prose reaches the record, in the unchanged seven-field
+  schema with the prose as `prompt`. `recoverableFromProse=false` — the label needed the
+  user message, the common case for pronoun-heavy replies — is retained as `vague-eval`
+  abstention evidence and never trained. Three slice-specific rules. When a reply reports
+  finishing one kind of work and announces another, the label is the work it is *moving
+  to* — the rule the AFM template carries verbatim, and the one thing keyword matching can
+  never learn, since "I built the settings screen" and "next I'll build the settings
+  screen" share every keyword and mean opposite things here. A model taught to label the
+  completed work instead would offer a switch into work the session has already left,
+  which is why this rule is pinned to the template it is meant to replace. Then: a reply
+  that merely *offers* work ("Should I start on the settings screen?") states no purpose and is
+  rejected, because training on it would teach the classifier to fire on exactly the replies
+  CONTEXT_SWITCH §4 requires it not fire on; and the runtime's `endsInQuestion` signal is
+  carried through to the audit so the rejection rate among question-ending replies can be
+  checked rather than assumed.
+
+  **Quality and splits.** Merge into the same dedupe, repository-split, and stratification
+  discipline as v2 — the prose records carry `repoID`/`userID`, so they split by repository
+  alongside the prompt records rather than as a separate corpus. Evaluate the slice's effect
+  on prompt accuracy explicitly: the frozen synthetic v1 and real-session v2 holdouts must
+  not regress, and a reply-prose holdout is what the slice is allowed to improve.
 - **Local feedback corpus (opt-in, local-only):** when a user overrides the resolved chip's
   routed pick, append (normalized-prompt-hash, predicted purpose, chosen model) to a local
   JSONL under Application Support. Never leaves the machine; harvested manually during

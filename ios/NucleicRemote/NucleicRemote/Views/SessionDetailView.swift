@@ -235,7 +235,7 @@ struct SessionDetailView: View {
     @ViewBuilder
     private var interruptShortcut: some View {
         if store.canControl, summary?.status == .running {
-            Button("Interrupt") { store.interrupt(sessionID) }
+            Button("Interject") { store.interrupt(sessionID) }
                 .keyboardShortcut(".", modifiers: .command)
                 .opacity(0)
                 .accessibilityHidden(true)
@@ -352,10 +352,13 @@ struct SessionDetailView: View {
     @ViewBuilder
     private func modelEffortMenu(_ summary: WireSessionSummary) -> some View {
         if !store.routesIntelligence {
-            // A session's backend is fixed at creation, so only same-backend models are offered.
+            // Context Switch can replace the backend between turns. The summary is the live source
+            // of truth, and the explicit identity rebuilds a native Menu that happened to be open
+            // across the update instead of retaining its old provider's snapshot.
             ModelMenu(model: modelBinding, catalog: store.modelCatalog, backend: summary.backend)
+                .id(summary.backend)
             EffortMenu(effort: effortBinding, catalog: store.modelCatalog,
-                       // No explicit model yet → use the session backend's default, so the menu
+                       // No explicit model yet → use the current backend's default, so the menu
                        // shows that backend's effort range rather than collapsing to one level.
                        modelSKU: summary.model ?? store.modelCatalog.models(for: summary.backend).first?.sku,
                        controlled: controlled,
@@ -368,7 +371,7 @@ struct SessionDetailView: View {
     // MARK: - The in-session Intelligence rail
 
     /// The stop this chat's rail sits at. The host owns it — moving the rail sends the stop and
-    /// the host re-routes within the chat's fixed backend lane, then broadcasts the resulting
+    /// the host re-routes within the chat's current backend lane, then broadcasts the resulting
     /// model/effort — so the committed value is *derived* from the summary rather than held here.
     /// `pendingIntelligence` covers only the round trip, and `intelligencePreview` the drag.
     private var sessionIntelligence: Int {
@@ -405,14 +408,24 @@ struct SessionDetailView: View {
                         // than being sent and silently ignored.
                         set: { on in if on { store.setSessionOrchestra(sessionID) } }),
                     catalog: store.intelligenceCatalog,
-                    enabled: store.connectivity.isLive && !summary.archived,
+                    // Locked once the chat is in Orchestra, matching the Mac's composer: from
+                    // there its model is the supervisor configured on the host, not a stop on
+                    // this rail, and the host refuses a level for it anyway
+                    // (`setSessionIntelligence`) — so the rail parks on the node rather than
+                    // offering moves that would bounce.
+                    enabled: store.connectivity.isLive && !summary.archived && !sessionOrchestra,
                     // Always offered — no Nucleic Control gate. See the new-chat composer.
                     orchestraAvailable: store.intelligenceCatalog.orchestraAvailable,
                     composerText: draft,
                     routeDescription: sessionRouteDescription,
                     unavailableReason: summary.archived
                         ? "This chat is archived."
-                        : (store.connectivity.isLive ? nil : "The Mac that owns this chat is offline."),
+                        : !store.connectivity.isLive
+                            ? "The Mac that owns this chat is offline."
+                            : (sessionOrchestra
+                                ? "This chat runs Orchestra — its supervisor model is set on the "
+                                    + "Mac and stays fixed for the life of the chat."
+                                : nil),
                     onPreviewChanged: { intelligencePreview = $0 })
                 IntelligenceRouteLine(
                     level: level,
@@ -433,6 +446,7 @@ struct SessionDetailView: View {
             .onChange(of: summary.routedLevel) { _, _ in pendingIntelligence = nil }
             .onChange(of: summary.model) { _, _ in pendingIntelligence = nil }
             .onChange(of: summary.effort) { _, _ in pendingIntelligence = nil }
+            .onChange(of: summary.backend) { _, _ in pendingIntelligence = nil }
             // A refused move — every candidate for that stop is inside a reached quota window —
             // changes nothing at all; the host answers with an error instead. Without this the
             // rail would stay parked on a stop the chat never reached, so it springs back here
@@ -530,7 +544,7 @@ struct SessionDetailView: View {
             }
         }
         if summary.status == .running {
-            Button { store.interrupt(sessionID) } label: { Label("Interrupt", systemImage: "stop.circle") }
+            Button { store.interrupt(sessionID) } label: { Label("Interject", systemImage: "stop.circle") }
         }
         Section {
             Button { showIntegrate = true } label: { Label("Integrate…", systemImage: "arrow.triangle.merge") }

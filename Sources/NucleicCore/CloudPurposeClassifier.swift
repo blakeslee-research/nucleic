@@ -93,13 +93,20 @@ public protocol CloudPurposeClassifying: Sendable {
     /// network, deadline, garbled answer). Nil is not "general" — the caller falls back through
     /// the local layers instead.
     func classify(prompt: String) async -> PurposeVerdict?
+    /// The same verdict over an *agent's* reply prose, for Context Switch's turn-end watcher
+    /// (CONTEXT_SWITCH §3.2). A separate method rather than a flag because it renders a
+    /// differently framed template — reply prose asked with the request-shaped prompt is the
+    /// domain mismatch this lane exists to avoid. `prose` arrives bounded and tail-biased from
+    /// `HeuristicSummary.contextSwitchReplyProse`; it is passed whole, never re-truncated.
+    func classifyReply(prose: String) async -> PurposeVerdict?
 }
 
 /// Runs one classification as a single non-interactive turn on a small cloud SKU.
 ///
-/// Both lanes go through `DelegatedIntelligenceProvider`, which renders the *same* prompt template
-/// the mesh and AFM layers use (`IntelligenceDelegate.classifyPromptPurpose`) — so switching lanes
-/// changes which model answers, never what it was asked.
+/// Both lanes go through `DelegatedIntelligenceProvider`, which renders the *same* prompt templates
+/// the mesh and AFM layers use (`IntelligenceDelegate.classifyPromptPurpose` for a draft,
+/// `.classifyReplyPurpose` for an agent's reply) — so switching lanes changes which model answers,
+/// never what it was asked.
 public struct CloudPurposeClassifier: CloudPurposeClassifying {
     public let model: CloudPurposeModel
     private let provider: DelegatedIntelligenceProvider
@@ -130,5 +137,9 @@ public struct CloudPurposeClassifier: CloudPurposeClassifying {
 
     public func classify(prompt: String) async -> PurposeVerdict? {
         await provider.cloudClassifyPromptPurpose(prompt: prompt, sku: model.sku)
+    }
+
+    public func classifyReply(prose: String) async -> PurposeVerdict? {
+        await provider.cloudClassifyReplyPurpose(reply: prose, sku: model.sku)
     }
 }

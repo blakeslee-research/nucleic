@@ -25,22 +25,15 @@ private enum QuotaFormat {
     static let fiveHourIcon = "clock"
     static let weeklyIcon = "calendar"
     static let contextIcon = "doc.text"
+    /// Grok bills a credit allowance rather than a time window, so its rows read as credits.
+    static let creditsIcon = "creditcard"
+    static let onDemandIcon = "plus.forwardslash.minus"
 
     static func percent(_ value: Double) -> String { "\(Int(value.rounded()))%" }
 
-    /// "6d 23h" / "2h 14m" / "14m" — rolls every 24h into days (the weekly window can
-    /// be hundreds of hours out), and drops the finest unit once days are shown since
-    /// minutes are noise at that scale. Coarse anyway: the views refresh every 30s.
-    static func duration(_ interval: TimeInterval) -> String {
-        let total = Int(interval)
-        let days = total / 86_400
-        let hours = (total % 86_400) / 3600
-        let minutes = (total % 3600) / 60
-        if days > 0 { return "\(days)d \(hours)h" }
-        if hours > 0 { return "\(hours)h \(minutes)m" }
-        if minutes > 0 { return "\(minutes)m" }
-        return "<1m"
-    }
+    /// "6d 23h" / "2h 14m" / "14m". Shared with the Intelligence routing notes, which have to
+    /// say when a quota-blocked lane frees up in the same words these cards do.
+    static func duration(_ interval: TimeInterval) -> String { QuotaDuration.short(interval) }
 
     static func resetCaption(_ window: UsageWindow, now: Date) -> String? {
         resetCaption(window.resetsAt, now: now)
@@ -158,7 +151,8 @@ private struct UsageWindowRow: View {
 /// (real Pro/Max utilization via the OAuth usage endpoint),
 /// falling back to the coarse `rate_limit_event` status; a Codex chat shows the ChatGPT weekly
 /// window from `AppStore.codexUsage` instead, so the pill never reports Claude's quota next to
-/// a GPT model. Providers that report no quota at all (Grok, the ACP wrappers) show only the
+/// a GPT model; a Grok chat shows the billing period's credit allowance from
+/// `AppStore.grokUsage`. Providers that report no quota at all (the ACP wrappers) show only the
 /// context window. Before a provider's data arrives it shows a muted "Usage" placeholder so
 /// it's never blank.
 struct QuotaIndicator: View {
@@ -183,13 +177,15 @@ struct QuotaIndicator: View {
     }
 
     /// Which subscription the account windows come from, resolved from `backend`: Claude's
-    /// polled OAuth windows, Codex's pushed weekly window, or none for the providers that
-    /// report no quota (Grok, the ACP wrapper agents) — there only the context window shows.
-    private enum QuotaSource { case claude, codex, none }
+    /// polled OAuth windows, Codex's pushed weekly window, Grok's polled credit allowance, or
+    /// none for the providers that report no quota (the ACP wrapper agents) — there only the
+    /// context window shows.
+    private enum QuotaSource { case claude, codex, grok, none }
 
     private var source: QuotaSource {
         guard let backend else { return .claude }
         if backend.isCodexFamily { return .codex }
+        if backend == .grok { return .grok }
         return backend == .claudeCode ? .claude : .none
     }
 
@@ -227,6 +223,7 @@ struct QuotaIndicator: View {
         switch source {
         case .claude: return "Checking Claude subscription usage…"
         case .codex: return "Codex usage appears once a Codex chat reports it."
+        case .grok: return "Checking Grok credit usage…"
         case .none: return nil
         }
     }
@@ -268,6 +265,15 @@ struct QuotaIndicator: View {
             // Codex enforces only the weekly window, and pushes it during a turn.
             if let weekly = store.codexUsage?.weekly {
                 append("codexWeekly", QuotaFormat.weeklyIcon, weekly.utilization(at: now))
+            }
+        case .grok:
+            // Grok bills one credit pool per period, plus an optional on-demand overage bucket
+            // most accounts never enable — that second metric shows only when it's in play.
+            if let usage = store.grokUsage {
+                append("grokCredits", QuotaFormat.creditsIcon, usage.utilization(at: now))
+                if let onDemand = usage.onDemandUtilization(at: now) {
+                    append("grokOnDemand", QuotaFormat.onDemandIcon, onDemand)
+                }
             }
         case .none:
             break
@@ -312,6 +318,14 @@ struct QuotaIndicator: View {
             if let weekly = store.codexUsage?.weekly {
                 lines.append("Codex subscription usage")
                 line(weekly.label ?? "Weekly", weekly.utilization(at: now), weekly.resetsAt)
+            }
+        case .grok:
+            if let usage = store.grokUsage {
+                lines.append("Grok subscription usage")
+                line(usage.cycleLabel, usage.utilization(at: now), usage.resetsAt)
+                if let onDemand = usage.onDemandUtilization(at: now) {
+                    line("On-demand", onDemand, usage.resetsAt)
+                }
             }
         case .none:
             break
@@ -454,6 +468,18 @@ struct CodexUsageCard: View {
     /// A dimmed, dataless mirror of `UsageWindowRow`: the label and an empty bar, with the
     /// percentage shown as "—" so the row's shape reads without implying a real value.
     private func placeholderRow(_ label: String, icon: String) -> some View {
+        QuotaPlaceholderRow(label: label, icon: icon)
+    }
+}
+
+/// A dimmed, dataless mirror of `UsageWindowRow`: the label and an empty bar, with the
+/// percentage shown as "—" so the row's shape reads without implying a real value. Shared by
+/// the provider cards that can sit on the dashboard before their first reading lands.
+private struct QuotaPlaceholderRow: View {
+    let label: String
+    let icon: String
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
@@ -464,6 +490,68 @@ struct CodexUsageCard: View {
                     .foregroundStyle(.secondary)
             }
             Capsule().fill(Color.secondary.opacity(0.18)).frame(height: 6)
+        }
+    }
+}
+
+// MARK: - Grok usage card
+
+/// The Grok (xAI-subscription) counterpart to `QuotaCard`: the same card chrome and labeled
+/// bars, reading `AppStore.grokUsage` — the billing period's included credit allowance that
+/// `GrokUsageFetcher` polls from grok's chat proxy, the same numbers `grok`'s own `/usage`
+/// screen shows. Grok bills credits rather than time windows, so the primary row is the
+/// period's allowance ("Weekly credits" / "Monthly credits"); the on-demand overage row joins
+/// it only for accounts that have on-demand billing enabled with a cap. Until the first poll
+/// finds a `grok login` there's nothing to show, so it falls back to a dimmed placeholder.
+struct GrokUsageCard: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.appPalette) private var palette
+    /// When > 0, stretch to at least this height (mirrors `QuotaCard.matchHeight`).
+    var matchHeight: CGFloat = 0
+    var title: String = "Grok"
+
+    var body: some View {
+        // Re-evaluate every 30s so the "resets in" countdown stays current, matching `QuotaCard`.
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    Image(systemName: "gauge.with.dots.needle.67percent").foregroundStyle(.secondary)
+                    Text(title).font(.headline)
+                }
+                content(now: context.date)
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(16)
+            .frame(minHeight: matchHeight > 0 ? matchHeight : nil, alignment: .top)
+            .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder
+    private func content(now: Date) -> some View {
+        if let usage = store.grokUsage {
+            VStack(alignment: .leading, spacing: 14) {
+                UsageWindowRow(
+                    label: usage.cycleLabel, icon: QuotaFormat.creditsIcon,
+                    utilization: usage.utilization(at: now),
+                    resetCaption: QuotaFormat.resetCaption(usage.resetsAt, now: now),
+                    palette: palette)
+                if let onDemand = usage.onDemandUtilization(at: now) {
+                    UsageWindowRow(
+                        label: "On-demand", icon: QuotaFormat.onDemandIcon,
+                        utilization: onDemand,
+                        resetCaption: QuotaFormat.resetCaption(usage.resetsAt, now: now),
+                        palette: palette)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                QuotaPlaceholderRow(label: "Credits", icon: QuotaFormat.creditsIcon)
+            }
+            .opacity(0.5)
+            Text("Grok usage appears once you've run `grok login`.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 }

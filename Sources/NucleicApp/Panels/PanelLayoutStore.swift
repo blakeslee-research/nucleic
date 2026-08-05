@@ -25,6 +25,8 @@ final class PanelLayoutStore {
         static let saved = "nucleic.panels.saved"
         static let defaultID = "nucleic.panels.defaultID"
         static let vmMonitorHome = "nucleic.panels.vmMonitorHome"
+        static let subagentsHome = "nucleic.panels.subagentsHome"
+        static let subagentsAutoHidden = "nucleic.panels.subagentsAutoHidden"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -35,6 +37,11 @@ final class PanelLayoutStore {
         self.defaultLayoutID = defaultID
         self.vmMonitorHome = Self.decode(
             PanelHome.self, from: defaults.data(forKey: Key.vmMonitorHome))
+        self.subagentsHome = Self.decode(
+            PanelHome.self, from: defaults.data(forKey: Key.subagentsHome))
+        // Persisted with the home: quitting while the panel is auto-hidden would otherwise save a
+        // working layout without it and lose the fact that it's owed back.
+        self.subagentsAutoHidden = defaults.bool(forKey: Key.subagentsAutoHidden)
 
         // Prefer the last live arrangement; otherwise fall back to the default layout,
         // otherwise an empty (chat-only) arrangement.
@@ -129,11 +136,83 @@ final class PanelLayoutStore {
     /// left where it is (it lists the open chat's workers on its own); otherwise a fresh one is docked
     /// in the right column, where a list of sessions reads like the sidebar it mirrors.
     func revealSubagents() {
-        let hasSubagents = PanelSlot.allCases.contains {
-            working.instances(in: $0).contains { $0.kind == .subagents }
+        // An explicit reveal settles the question: whatever the auto-hide driver was owed, the
+        // panel is open now because the user asked for it.
+        setSubagentsAutoHidden(false)
+        guard placedSubagents == nil else { return }
+        dockSubagents()
+    }
+
+    /// The placed Subagents panel, if one is in the arrangement.
+    private var placedSubagents: PanelInstance? {
+        PanelSlot.allCases.lazy
+            .compactMap { self.working.instances(in: $0).first { $0.kind == .subagents } }
+            .first
+    }
+
+    /// Where a Subagents panel should reappear when it's docked again — same reasoning as
+    /// ``vmMonitorHome``: the auto-hide driver retracts and re-docks this panel every time the user
+    /// clicks between a chat with workers and one without, and a panel dragged to the left column
+    /// or given most of its column's height must not lose that each time.
+    private var subagentsHome: PanelHome?
+
+    /// The driver closed the Subagents panel because the open chat had no workers, and owes it
+    /// back the moment one does again. False whenever the panel is closed for any *other* reason —
+    /// above all a hand-close, which must stay closed. This flag is the whole guarantee that the
+    /// panel is only ever re-opened, never opened.
+    private var subagentsAutoHidden: Bool
+
+    /// Place a Subagents panel back where the last one stood, defaulting to the right column,
+    /// where a list of sessions reads like the sidebar it mirrors.
+    private func dockSubagents() {
+        let home = subagentsHome
+        let slot = home?.slot ?? .right
+        let instance = PanelInstance(
+            kind: .subagents, weight: home?.weight ?? newPaneWeight(for: slot))
+        modify(slot) { items in
+            items.insert(instance, at: min(max(home?.index ?? items.count, 0), items.count))
         }
-        guard !hasSubagents else { return }
-        add(.subagents, to: .right)
+    }
+
+    /// Remember where the panel stood, just before it leaves the arrangement — for the driver's
+    /// retraction and a hand-close alike, since either way the next one belongs where the user
+    /// last put this one.
+    private func rememberSubagentsHome(_ instanceID: UUID) {
+        guard let slot = slot(of: instanceID),
+              let index = working.instances(in: slot).firstIndex(where: { $0.id == instanceID })
+        else { return }
+        let home = PanelHome(
+            slot: slot, index: index, weight: working.instances(in: slot)[index].weight)
+        subagentsHome = home
+        defaults.set(Self.encode(home), forKey: Key.subagentsHome)
+    }
+
+    private func setSubagentsAutoHidden(_ hidden: Bool) {
+        guard subagentsAutoHidden != hidden else { return }
+        subagentsAutoHidden = hidden
+        defaults.set(hidden, forKey: Key.subagentsAutoHidden)
+    }
+
+    /// Keep the Subagents panel in step with the chat the user is looking at: hide it while the
+    /// open chat has no workers to list, and put it back — in its own slot, at its own size — when
+    /// they return to one that does.
+    ///
+    /// Deliberately asymmetric. Hiding applies to *any* placed panel (an empty "No subagents yet"
+    /// pane is just a hole in the layout), but restoring applies only to a panel this driver itself
+    /// hid: a panel the user closed by hand, or never opened, stays closed however many workers a
+    /// chat has. See ``subagentsAutoHidden``.
+    func syncSubagents(hasSubagents: Bool) {
+        if hasSubagents {
+            guard subagentsAutoHidden else { return }
+            setSubagentsAutoHidden(false)
+            guard placedSubagents == nil else { return }
+            dockSubagents()
+        } else {
+            guard let instance = placedSubagents else { return }
+            rememberSubagentsHome(instance.id)
+            setSubagentsAutoHidden(true)
+            detach(instance.id)
+        }
     }
 
     /// Surface a VM Monitor panel — used by the Control panel's "Observe" action so the user can watch
@@ -226,13 +305,32 @@ final class PanelLayoutStore {
         // Closing a monitor by hand suppresses the auto-open driver until the condition that opened it
         // goes away — otherwise the panel reappears on the driver's next trigger. Its place in the
         // column is noted first, so whenever it comes back it comes back *here*.
-        if PanelSlot.allCases.contains(where: {
-            working.instances(in: $0).contains { $0.id == instanceID && $0.kind == .vmMonitor }
-        }) {
+        if isPlaced(instanceID, kind: .vmMonitor) {
             rememberVMMonitorHome(instanceID)
             vmMonitorDismissed = true
         }
+        // Same for the Subagents panel, with the opposite default: nothing marks it "owed back", so
+        // a hand-close simply stands. Clearing the flag matters when the user closes a panel the
+        // driver had *already* re-docked — without it, the next chat switch would bring it back.
+        if isPlaced(instanceID, kind: .subagents) {
+            rememberSubagentsHome(instanceID)
+            setSubagentsAutoHidden(false)
+        }
         if autoVMMonitorID == instanceID { autoVMMonitorID = nil }
+        detach(instanceID)
+    }
+
+    /// Whether `instanceID` is placed right now and is of `kind`.
+    private func isPlaced(_ instanceID: UUID, kind: PanelKind) -> Bool {
+        PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.id == instanceID && $0.kind == kind }
+        }
+    }
+
+    /// Pull a pane out of the arrangement, with none of ``remove(_:)``'s "the user meant this"
+    /// bookkeeping — for the auto-hide drivers, which retract a panel without it counting as a
+    /// dismissal.
+    private func detach(_ instanceID: UUID) {
         for slot in PanelSlot.allCases {
             modify(slot) { $0.removeAll { $0.id == instanceID } }
         }

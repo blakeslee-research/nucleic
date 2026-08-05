@@ -79,7 +79,7 @@ final class MacVMOperatorAssistController: NSObject, NSWindowDelegate {
         } else {
             panel.center()
         }
-        panel.orderFrontRegardless()
+        panel.guardedOrderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         self.popup = panel
     }
@@ -135,7 +135,7 @@ final class MacVMOperatorAssistController: NSObject, NSWindowDelegate {
     /// Close the popup without firing the decline path (clear the delegate first).
     private func teardownWindow() {
         popup?.delegate = nil
-        popup?.orderOut(nil)
+        popup?.guardedOrderOut()
         popup = nil
     }
 }

@@ -352,6 +352,9 @@ enum ModelCatalog {
     /// instead of the manual Model + Effort menus. On by default; the Settings toggle
     /// restores manual selection.
     static let intelligenceSliderEnabledKey = "nucleic.intelligenceSliderEnabled"
+    /// Whether Intelligence-routed chats may offer an in-place handover when their work drifts
+    /// to a purpose whose routing lane uses a different model. Dark-shipped off by default.
+    static let contextSwitchEnabledKey = "nucleic.contextSwitchEnabled"
     /// The Intelligence level new chats start on (raw `IntelligenceLevel` 1–5).
     static let defaultIntelligenceLevelKey = "nucleic.defaultIntelligenceLevel"
     /// Restrict Intelligence routing to a single provider (`BackendID` raw value; "" = any
@@ -388,6 +391,9 @@ enum ModelCatalog {
     /// reads as the enabled default rather than false.
     static var storedIntelligenceSliderEnabled: Bool {
         UserDefaults.standard.object(forKey: intelligenceSliderEnabledKey) as? Bool ?? true
+    }
+    static var storedContextSwitchEnabled: Bool {
+        UserDefaults.standard.object(forKey: contextSwitchEnabledKey) as? Bool ?? false
     }
     static var storedDefaultIntelligenceLevel: IntelligenceLevel {
         IntelligenceLevel(rawValue: UserDefaults.standard.integer(forKey: defaultIntelligenceLevelKey))

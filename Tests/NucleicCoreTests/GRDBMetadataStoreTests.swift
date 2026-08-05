@@ -140,6 +140,36 @@ struct GRDBMetadataStoreTests {
         #expect(reloaded?.shipDestination(in: project) == GitRef("staging"))
     }
 
+    @Test func pullRequestFieldsRoundTrip() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+
+        var session = makeSession(projectID: project.id)
+        #expect(session.pullRequestURL == nil)
+        #expect(session.pullRequestNumber == nil)
+        #expect(session.pullRequestBase == nil)
+
+        session.pullRequestURL = "https://github.com/acme/widgets/pull/42"
+        session.pullRequestNumber = 42
+        session.pullRequestBase = "main"
+        try await store.saveSession(session)
+        let loaded = try await store.loadSession(id: session.id)
+        #expect(loaded?.pullRequestURL == "https://github.com/acme/widgets/pull/42")
+        #expect(loaded?.pullRequestNumber == 42)
+        #expect(loaded?.pullRequestBase == "main")
+
+        // Clearing round-trips back to nil too.
+        session.pullRequestURL = nil
+        session.pullRequestNumber = nil
+        session.pullRequestBase = nil
+        try await store.saveSession(session)
+        let reloaded = try await store.loadSession(id: session.id)
+        #expect(reloaded?.pullRequestURL == nil)
+        #expect(reloaded?.pullRequestNumber == nil)
+        #expect(reloaded?.pullRequestBase == nil)
+    }
+
     @Test func sessionUpsertAndLoad() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()
@@ -157,6 +187,7 @@ struct GRDBMetadataStoreTests {
         #expect(loaded?.spawnedBySessionID == nil)  // v25 migration column, default null
         #expect(loaded?.rootSpawnedBySessionID == nil)  // v26 migration column, default null
         #expect(loaded?.keywords == nil)  // v31 migration column, default null
+        #expect(loaded?.contextSwitchMuted == false)  // v37 migration column, default false
 
         // Upsert: change status + lastSeq + diffstat + disposition + archive stamp.
         session.status = .finished
@@ -168,6 +199,7 @@ struct GRDBMetadataStoreTests {
         session.spawnedBySessionID = SessionID(rawValue: "supervisor-1")
         session.rootSpawnedBySessionID = SessionID(rawValue: "root-1")
         session.keywords = "auth, login, session"
+        session.contextSwitchMuted = true
         try await store.saveSession(session)
 
         let reloaded = try await store.loadSession(id: session.id)
@@ -179,6 +211,7 @@ struct GRDBMetadataStoreTests {
         #expect(reloaded?.archivedAt == now.addingTimeInterval(3600))  // v16 round-trip
         #expect(reloaded?.spawnedBySessionID == SessionID(rawValue: "supervisor-1"))  // v25 round-trip
         #expect(reloaded?.rootSpawnedBySessionID == SessionID(rawValue: "root-1"))  // v26 round-trip
+        #expect(reloaded?.contextSwitchMuted == true)  // v37 round-trip
         // Still a single row.
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }

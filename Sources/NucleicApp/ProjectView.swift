@@ -51,14 +51,18 @@ struct ProjectView: View {
         .sheet(isPresented: $showingSettings) { ProjectSettingsSheet(project: project) }
     }
 
-    /// The three sections, stacked in a single column: Needs-your-attention, the
-    /// to-do list, then Recent work.
+    /// The sections, stacked in a single column: Needs-your-attention, the to-do
+    /// list, Recent work, then GitHub — which appears only once polling has
+    /// resolved this project to a GitHub remote.
     @ViewBuilder
     private var columns: some View {
         VStack(alignment: .leading, spacing: 28) {
             if !needsAttention.isEmpty { attentionSection }
             ProjectTodoSection(projectID: project.id)
             recentSection
+            if store.githubSnapshot(root: project.rootPath) != nil {
+                GitHubProjectSection(root: project.rootPath)
+            }
         }
     }
 
@@ -523,7 +527,7 @@ private func inlineMarkdown(_ string: String) -> Text {
 
 /// A compact stat tile for the project overview, mirroring the home dashboard's
 /// `StatCard` look so the two pages feel of a piece.
-private struct ProjectStat: View {
+struct ProjectStat: View {
     let value: Int
     let label: String
     let icon: String

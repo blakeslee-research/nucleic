@@ -207,6 +207,11 @@ extension AppStore {
     /// A stop whose every candidate is quota-blocked is refused rather than applied: the phone's
     /// rail springs back and shows the router's reason, instead of silently parking the chat on a
     /// model that will reject its next turn.
+    ///
+    /// An Orchestra chat's rail is refused outright, exactly as the Mac's is locked: its model is
+    /// the supervisor from Settings rather than a rail stop, and its workers and write scopes were
+    /// granted for the mode — so a stop from a phone would have quietly dropped the fan-out and
+    /// changed the supervisor's model mid-conversation.
     public func setSessionIntelligence(_ id: SessionID, level rawLevel: Int) async throws {
         guard let controller = await remoteController(for: id) else {
             throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
@@ -215,6 +220,15 @@ extension AppStore {
         guard let level = IntelligenceLevel(rawValue: rawLevel) else {
             throw WireError(
                 code: .unsupported, message: "no such Intelligence level", sessionID: id)
+        }
+        let isOrchestra = OrchestrationMode.isOrchestra(snapshot.effort)
+            && projectSummary(snapshot.projectID)?.isNucleicControlled == true
+        guard !isOrchestra else {
+            throw WireError(
+                code: .unsupported,
+                message: "This chat runs Orchestra — its Intelligence level is fixed at the "
+                    + "supervisor configured in Settings.",
+                sessionID: id)
         }
         // Reuse the purpose the chat was routed under, exactly as the Mac's in-session rail does:
         // moving the rail changes the *budget*, not what the chat is for, so re-classifying here

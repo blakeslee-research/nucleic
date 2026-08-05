@@ -56,9 +56,18 @@ public struct CodexUsage: Sendable, Codable, Equatable {
     /// The weekly rolling window — the only limit Codex enforces now that the short
     /// (~5-hour) window has been retired.
     public let weekly: CodexUsageWindow?
+    /// The ChatGPT plan this snapshot was taken under, verbatim from the app-server's
+    /// `planType` (`plus`, `prolite`, `pro`, `team`, …); nil when the snapshot omits it.
+    ///
+    /// Worth having because it is the *only* place the two Pro tiers are distinguishable:
+    /// codex's `PlanType` enum spells the $100 tier `prolite` and the $200 tier `pro`. It
+    /// rides the rate-limits notification we already parse, so reading it costs no extra
+    /// network call. See `SubscriptionPlan.codex(_:)` for what each value is worth.
+    public let planType: String?
 
-    public init(weekly: CodexUsageWindow?) {
+    public init(weekly: CodexUsageWindow?, planType: String? = nil) {
         self.weekly = weekly
+        self.planType = planType
     }
 
     /// The headline utilization number.
@@ -93,7 +102,16 @@ extension CodexUsage {
             .max { ($0.windowMinutes ?? 0) < ($1.windowMinutes ?? 0) }
             ?? secondary
         guard let weekly else { return nil }
-        return CodexUsage(weekly: weekly)
+        // `planType` sits alongside `primary`/`secondary` in the snapshot, but captures have
+        // been seen with the snapshot both wrapped and bare, so check every level we looked
+        // for windows in.
+        let containers: [JSONValue?] = [root, params, byLimitID?["codex"]]
+        let planType = containers
+            .compactMap { $0 }
+            .lazy
+            .compactMap { ($0["planType"] ?? $0["plan_type"])?.stringValue }
+            .first { !$0.isEmpty }
+        return CodexUsage(weekly: weekly, planType: planType)
     }
 
     /// One window object → `CodexUsageWindow`; `nil` unless it carries a usable percentage.

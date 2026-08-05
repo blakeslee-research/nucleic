@@ -84,3 +84,56 @@ public enum LayeredPurposeClassifier {
         return local.confidence >= .medium || local.purpose == heuristic.purpose
     }
 }
+
+/// Context Switch's zero-network classifier lane for **user text** — the draft-time watcher and the
+/// user-prompt half of the turn-end watcher (CONTEXT_SWITCH §3.2). Deterministic heuristic plus the
+/// bundled local model, and nothing else. Reusing the shared layering preserves its short-prompt and
+/// calibration rules while nil AFM/escalation/cloud arguments make the no-network/no-CLI contract
+/// explicit.
+///
+/// Agent *reply* prose does not come through here — see `ContextSwitchReplyClassifier`.
+public enum ContextSwitchPurposeClassifier {
+    public static func classify(
+        _ text: String, modelClassifier: (any PurposeModelClassifying)?
+    ) async -> PurposeVerdict {
+        await LayeredPurposeClassifier.classify(
+            text, modelClassifier: modelClassifier, cloud: nil,
+            intelligence: nil, escalation: nil)
+    }
+}
+
+/// Context Switch's classifier lane for the **agent's reply prose** — the other half of the
+/// turn-end watcher, and a deliberately different ladder from the one above.
+///
+/// The bundled purpose-lite model is trained on short user prompts; reply prose is up to 1,200
+/// characters in an entirely different register, so it is not consulted here at all. Neither is the
+/// keyword heuristic: agent prose is thick with the vocabulary of the work it just *finished*, so a
+/// keyword read would return HIGH nearly every turn on precisely the wrong signal — and HIGH is the
+/// bar `ContextSwitchTurnVerdict.select` offers a switch on. Both come back once the assistant-prose
+/// dataset slice ships a purpose-lite that can read this register (PURPOSE_CLASSIFIER §4.1).
+///
+/// Until then: AFM answers, and only when AFM is unsure does the opt-in cloud model (Settings ›
+/// Agents › Intelligence › Classify with a cloud model) get asked. That ordering inverts
+/// `LayeredPurposeClassifier`'s — where opting into cloud *replaces* AFM — because this path fires
+/// on every settled turn rather than on a settled draft, and a CLI spawn per turn is a materially
+/// different cost than an ANE call. With neither lane available the answer is nil, which `select`
+/// already reads as "no reply-side signal"; prompt-triggered offers are unaffected.
+public enum ContextSwitchReplyClassifier {
+    /// Reply prose shorter than this can't carry drift worth a model call — "Done, tests pass."
+    /// names no next move. Well above `minModelLength`, which sizes a *draft*.
+    public static let minReplyLength = 80
+
+    public static func classify(
+        _ prose: String,
+        intelligence: (any IntelligenceProviding)?,
+        cloud: (any CloudPurposeClassifying)?
+    ) async -> PurposeVerdict? {
+        guard prose.count >= minReplyLength else { return nil }
+        let local = await intelligence?.classifyReplyPurpose(reply: prose)
+        if let local, local.confidence > .low { return local }
+        if let cloud, let verdict = await cloud.classifyReply(prose: prose) { return verdict }
+        // A LOW AFM verdict survives for the diagnostics trail rather than being flattened to
+        // nil; `select` requires HIGH, so it can't produce an offer either way.
+        return local
+    }
+}

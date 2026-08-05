@@ -1,0 +1,30 @@
+[
+  {
+    "name": "divergent user prompt wins",
+    "routedPurpose": "backendImpl",
+    "prompt": "Build the SwiftUI settings screen, toolbar, and view layout",
+    "reply": "I will also update the release notes, the documentation guide, and the changelog for this release.",
+    "expectedPurpose": "frontendImpl"
+  },
+  {
+    "name": "declarative reply tail detects agent drift",
+    "routedPurpose": "backendImpl",
+    "prompt": "Finish the API endpoint and database schema",
+    "reply": "The API endpoint is complete. Next I will build the SwiftUI settings screen, toolbar, and view layout.",
+    "expectedPurpose": "frontendImpl"
+  },
+  {
+    "name": "reply question is not committed drift",
+    "routedPurpose": "backendImpl",
+    "prompt": "Finish the API endpoint and database schema",
+    "reply": "The API endpoint is complete. Should I build the SwiftUI settings screen and toolbar next?",
+    "expectedPurpose": null
+  },
+  {
+    "name": "fenced code is not language evidence",
+    "routedPurpose": "backendImpl",
+    "prompt": "Finish the API endpoint and database schema",
+    "reply": "The API endpoint and database schema are complete.\n\n```swift\nstruct SettingsView: View {\n    var body: some View { Button(\"Toolbar\") {} }\n}\n```",
+    "expectedPurpose": null
+  }
+]

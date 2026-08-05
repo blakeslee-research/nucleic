@@ -16,6 +16,8 @@ struct SidebarSystemsPanel: View {
 
     @State private var control: ControlSnapshot?
     @State private var carbon: CarbonStoreSnapshot?
+    /// Containers whose resource meters the user has tapped open, keyed by `ControlContainerEntry.id`.
+    @State private var expandedContainerIDs: Set<String> = []
 
     var body: some View {
         SidebarPane(
@@ -218,22 +220,62 @@ struct SidebarSystemsPanel: View {
 
     private func containerRows(_ entries: [ControlContainerEntry]) -> some View {
         ForEach(entries) { entry in
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(entry.running ? palette.success : palette.attention)
-                    .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(entry.typeLabel).font(.callout).lineLimit(1)
-                    Text(entry.name)
+            let isExpanded = expandedContainerIDs.contains(entry.id)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(entry.running ? palette.success : palette.attention)
+                        .frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.typeLabel).font(.callout).lineLimit(1)
+                        Text(entry.name)
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 8)
+                    if entry.usage != nil {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2).foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    }
+                    Text(entry.running ? "Running" : "Stopped")
                         .font(.caption2).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
                 }
-                Spacer(minLength: 8)
-                Text(entry.running ? "Running" : "Stopped")
-                    .font(.caption2).foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard entry.usage != nil else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if isExpanded {
+                            expandedContainerIDs.remove(entry.id)
+                        } else {
+                            expandedContainerIDs.insert(entry.id)
+                        }
+                    }
+                }
+                // Same live CPU/RAM meters as the Control tab's container section, revealed by
+                // tapping the row rather than shown automatically once a probe lands.
+                if isExpanded, let usage = entry.usage {
+                    VStack(spacing: 4) {
+                        ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                        ResourceMeter(
+                            label: "RAM", percent: usage.memoryPercent,
+                            detail: Self.memoryDetail(usage))
+                    }
+                    .padding(.leading, 14)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             }
             .padding(.vertical, 5)
+            .animation(.easeInOut(duration: 0.28), value: isExpanded)
         }
+    }
+
+    /// "4.2 / 8.0 GB" — used vs. total for the RAM meter's tooltip (mirrors the Control tab's).
+    private static func memoryDetail(_ u: ContainerResourceSample) -> String {
+        func gb(_ bytes: UInt64) -> String {
+            String(format: "%.1f", Double(bytes) / 1_073_741_824)
+        }
+        return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
     }
 
     private func emptyRow(symbol: String, title: String) -> some View {

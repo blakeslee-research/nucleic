@@ -1,0 +1,664 @@
+import Foundation
+
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+// The typed surface of Nucleic's GitHub REST client: the repo identifier every call is addressed
+// by, the error vocabulary callers switch on, and the DTOs the endpoints decode into.
+//
+// Two rules hold throughout, both inherited from the rest of NucleicCore:
+//
+//   • **Explicit `CodingKeys`.** GitHub's JSON is snake_case; the repo does not use
+//     `.convertFromSnakeCase` (a decoder-wide strategy silently reshapes every key, including the
+//     ones that are already camelCase), so each DTO spells its mapping out.
+//   • **Everything non-essential is Optional.** These types are decoded from a service that adds
+//     and omits fields per endpoint — a PR in a list response carries no `mergeable`, a repo the
+//     token can't administer carries no `permissions`. A missing field must degrade the value, not
+//     fail the request.
+//
+// Field coverage is deliberately lean: what a PR list/detail view, a checks strip, and an Actions
+// runs list actually render. Anything else is a decode away when a caller needs it.
+
+// MARK: - Repo identity
+
+/// An `owner/name` pair on github.com — the address every ``GitHubAPIClient`` call takes.
+///
+/// Parsing lives in ``from(remoteURL:)`` rather than at each call site so a project's stored git
+/// remote (https, scp-style, or ssh) resolves to the same identity regardless of how it was cloned.
+public struct GitHubRepoID: Sendable, Equatable, Hashable, Codable {
+    public let owner: String
+    public let name: String
+
+    public init(owner: String, name: String) {
+        self.owner = owner
+        self.name = name
+    }
+
+    /// `owner/name`, the form GitHub's API paths and error messages use.
+    public var fullName: String { "\(owner)/\(name)" }
+
+    /// The repo's web URL — the thing to hand to `NSWorkspace.open` when the API hasn't been called
+    /// yet (a fetched ``GitHubRepository`` carries GitHub's own `html_url`).
+    public var htmlURL: URL? { URL(string: "https://github.com/\(owner)/\(name)") }
+
+    /// Resolve a git remote URL to a GitHub repo identity, or `nil` when it isn't one.
+    ///
+    /// Accepts every form a `git remote -v` can hold for github.com:
+    ///
+    ///     https://github.com/owner/repo(.git)(/)
+    ///     git@github.com:owner/repo.git            (scp-style)
+    ///     ssh://git@github.com/owner/repo(.git)
+    ///
+    /// The normalization mirrors ``TransferGitProbe/normalizeRemote(_:)`` — strip the scheme, any
+    /// `user@`, the `.git` suffix, and trailing slashes — with one deliberate difference: the
+    /// **owner and repo case are preserved**. `normalizeRemote` lowercases so two clones of one repo
+    /// compare equal, which is right for identity comparison but wrong here: these strings go back
+    /// out in API paths and user-visible labels, and GitHub echoes the canonical casing. Only the
+    /// *host* is compared case-insensitively; a non-github.com host (an enterprise instance, GitLab)
+    /// returns `nil` rather than being addressed against api.github.com.
+    public static func from(remoteURL: String) -> GitHubRepoID? {
+        var s = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+
+        // scp-like syntax: git@host:path → host/path. Guarded on the `@` preceding the `:` so a
+        // real URL's `https:` isn't mistaken for the scp separator.
+        if !s.contains("://"), let colon = s.firstIndex(of: ":"),
+           let at = s.firstIndex(of: "@"), at < colon {
+            let host = s[s.index(after: at)..<colon]
+            let path = s[s.index(after: colon)...]
+            s = "\(host)/\(path)"
+        } else {
+            if let range = s.range(of: "://") { s = String(s[range.upperBound...]) }
+            if let at = s.firstIndex(of: "@") { s = String(s[s.index(after: at)...]) }
+        }
+        // Drop any query/fragment a pasted browser URL might carry.
+        if let hash = s.firstIndex(of: "#") { s = String(s[s.startIndex..<hash]) }
+        if let query = s.firstIndex(of: "?") { s = String(s[s.startIndex..<query]) }
+        if s.hasSuffix(".git") { s = String(s.dropLast(4)) }
+        while s.hasSuffix("/") { s = String(s.dropLast()) }
+
+        let parts = s.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 3 else { return nil }
+        // Accept `www.github.com` alongside the canonical host; reject everything else, including
+        // GitHub Enterprise (whose API lives at a different base URL entirely).
+        let host = parts[0].lowercased()
+        guard host == "github.com" || host == "www.github.com" else { return nil }
+        let owner = parts[1], name = parts[2]
+        guard !owner.isEmpty, !name.isEmpty else { return nil }
+        return GitHubRepoID(owner: owner, name: name)
+    }
+}
+
+// MARK: - Errors
+
+/// Everything a ``GitHubAPIClient`` call can fail with. Typed rather than stringly so callers can
+/// react: `.notAuthenticated`/`.unauthorized` drive the "sign in" affordance, `.rateLimited` tells
+/// the polling layer when to come back, `.notMergeable` is a UI state rather than an error banner.
+public enum GitHubAPIError: Error, CustomStringConvertible, Equatable {
+    /// No token in ``GitHubCredentialStore`` — the caller should offer sign-in, not retry.
+    case notAuthenticated
+    /// A git remote that isn't a github.com repo, so there's nothing to address.
+    case invalidRepoRemote(String)
+    /// HTTP 401: GitHub rejected the token itself (revoked, expired, or from a deleted OAuth App).
+    /// Distinct from ``notAuthenticated`` — a token *was* sent — so a caller can clear the
+    /// signed-in flag and the stored credential instead of silently retrying with a dead token.
+    case unauthorized(String)
+    /// HTTP 404 — or a 403 on a private repo, which GitHub also reports as 404 to avoid confirming
+    /// the repo exists.
+    case notFound(String)
+    /// The token is valid but wasn't granted a scope this endpoint needs. `needed` comes from
+    /// GitHub's `x-accepted-oauth-scopes`, `granted` from `x-oauth-scopes`.
+    case insufficientScopes(needed: [String], granted: [String])
+    /// Primary or secondary rate limit hit. `resetAt` is when it lifts (from `x-ratelimit-reset` or
+    /// `retry-after`), `nil` when GitHub didn't say. The client never sleeps on this — the polling
+    /// layer owns the schedule.
+    case rateLimited(resetAt: Date?)
+    /// A merge GitHub refused (405 "not mergeable", 409 head-sha mismatch / conflict). A UI state,
+    /// not a failure: the button disables and explains, it doesn't retry.
+    case notMergeable(reason: String)
+    /// Any other non-2xx, with GitHub's own JSON `message` (plus its `errors[].message` detail)
+    /// extracted — that wording is nearly always the actionable part.
+    case http(status: Int, message: String)
+    /// The response was 2xx but didn't decode into the expected shape.
+    case decoding(String)
+    /// The request never completed (offline, TLS, DNS). Carries the underlying error's description
+    /// rather than the error itself, so this enum stays `Equatable` for tests and diffing.
+    case transport(String)
+
+    public var description: String {
+        switch self {
+        case .notAuthenticated:
+            return "Not signed in to GitHub."
+        case .invalidRepoRemote(let remote):
+            return "Not a GitHub repository: \(remote)"
+        case .unauthorized(let message):
+            return message.isEmpty
+                ? "GitHub rejected the stored token — sign in again." : message
+        case .notFound(let message):
+            return message.isEmpty ? "Not found on GitHub." : message
+        case .insufficientScopes(let needed, let granted):
+            return "The GitHub token is missing a required scope (needs \(needed.joined(separator: ", "))"
+                + "; has \(granted.isEmpty ? "none" : granted.joined(separator: ", ")))."
+        case .rateLimited(let resetAt):
+            guard let resetAt else { return "GitHub rate limit reached." }
+            return "GitHub rate limit reached; resets at \(resetAt)."
+        case .notMergeable(let reason):
+            return reason.isEmpty ? "This pull request can't be merged." : reason
+        case .http(let status, let message):
+            return message.isEmpty ? "GitHub returned HTTP \(status)" : "\(message) (HTTP \(status))"
+        case .decoding(let detail):
+            return "GitHub returned an unexpected response: \(detail)"
+        case .transport(let detail):
+            return "Network error: \(detail)"
+        }
+    }
+}
+
+// MARK: - Rate limit
+
+/// The latest rate-limit headers seen on any response, so the polling layer can slow itself down
+/// *before* it gets a 403 rather than after.
+public struct GitHubRateLimit: Sendable, Equatable {
+    /// `x-ratelimit-limit` — the ceiling for the window (5,000/hour for a user token).
+    public let limit: Int?
+    /// `x-ratelimit-remaining` — requests left in the window.
+    public let remaining: Int?
+    /// `x-ratelimit-reset` — when the window rolls over.
+    public let resetAt: Date?
+    /// When these numbers were read, so a stale snapshot is recognizable as one.
+    public let observedAt: Date
+
+    public init(limit: Int?, remaining: Int?, resetAt: Date?, observedAt: Date) {
+        self.limit = limit
+        self.remaining = remaining
+        self.resetAt = resetAt
+        self.observedAt = observedAt
+    }
+
+    /// True when the window is spent — the next request is a 403 waiting to happen.
+    public var isExhausted: Bool { (remaining ?? 1) <= 0 }
+}
+
+// MARK: - User
+
+public struct GitHubUser: Decodable, Sendable, Equatable, Hashable {
+    public let login: String
+    public let id: Int?
+    /// Display name; `null` for accounts that never set one.
+    public let name: String?
+    public let avatarURL: String?
+    public let htmlURL: String?
+
+    public init(
+        login: String, id: Int? = nil, name: String? = nil,
+        avatarURL: String? = nil, htmlURL: String? = nil
+    ) {
+        self.login = login
+        self.id = id
+        self.name = name
+        self.avatarURL = avatarURL
+        self.htmlURL = htmlURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case login, id, name
+        case avatarURL = "avatar_url"
+        case htmlURL = "html_url"
+    }
+}
+
+// MARK: - Repository
+
+/// What the token may do with a repo. Absent entirely for an unauthenticated read, and for some
+/// list responses — hence every field optional.
+public struct GitHubRepositoryPermissions: Decodable, Sendable, Equatable {
+    public let admin: Bool?
+    public let maintain: Bool?
+    public let push: Bool?
+    public let pull: Bool?
+
+    public init(admin: Bool? = nil, maintain: Bool? = nil, push: Bool? = nil, pull: Bool? = nil) {
+        self.admin = admin
+        self.maintain = maintain
+        self.push = push
+        self.pull = pull
+    }
+
+    /// Whether this token can push (and therefore open a PR from a branch in this repo rather than
+    /// needing a fork).
+    public var canPush: Bool { push == true || admin == true || maintain == true }
+}
+
+public struct GitHubRepository: Decodable, Sendable, Equatable {
+    public let id: Int?
+    public let name: String
+    public let fullName: String
+    public let owner: GitHubUser?
+    /// `private` in GitHub's JSON — renamed here because `private` is a Swift keyword and the
+    /// backticked form reads badly at every call site.
+    public let isPrivate: Bool?
+    public let defaultBranch: String?
+    public let htmlURL: String?
+    public let description: String?
+    public let permissions: GitHubRepositoryPermissions?
+    public let fork: Bool?
+    public let archived: Bool?
+    public let updatedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, owner, description, permissions, fork, archived
+        case fullName = "full_name"
+        case isPrivate = "private"
+        case defaultBranch = "default_branch"
+        case htmlURL = "html_url"
+        case updatedAt = "updated_at"
+    }
+
+    /// The identity this repo is addressed by. Prefers the structured `owner` object, falling back
+    /// to splitting `full_name` for the few responses that omit it.
+    public var repoID: GitHubRepoID? {
+        if let owner { return GitHubRepoID(owner: owner.login, name: name) }
+        let parts = fullName.split(separator: "/").map(String.init)
+        guard parts.count == 2 else { return nil }
+        return GitHubRepoID(owner: parts[0], name: parts[1])
+    }
+}
+
+/// A git ref inside a branch/PR payload — enough to check out or compare.
+public struct GitHubCommitRef: Decodable, Sendable, Equatable {
+    public let sha: String
+    public let url: String?
+}
+
+public struct GitHubBranch: Decodable, Sendable, Equatable {
+    public let name: String
+    public let commit: GitHubCommitRef?
+    public let protected: Bool?
+}
+
+// MARK: - Pull requests
+
+/// The `state` filter for a PR listing. `all` is GitHub's own spelling.
+public enum GitHubPullRequestListState: String, Sendable, CaseIterable {
+    case open, closed, all
+}
+
+/// The states a PR can be *set* to. GitHub has no "merged" state — a merged PR is `closed` with
+/// `merged: true`.
+public enum GitHubPullRequestState: String, Sendable, Codable, CaseIterable {
+    case open, closed
+}
+
+public enum GitHubMergeMethod: String, Sendable, CaseIterable {
+    case merge, squash, rebase
+}
+
+/// One side of a PR: the branch, its tip, and (for a fork PR) the repo it lives in.
+public struct GitHubPullRequestRef: Decodable, Sendable, Equatable {
+    /// The branch name, e.g. `nucleic/feature`.
+    public let ref: String
+    public let sha: String
+    /// `owner:branch` for a cross-repo PR, plain `branch` otherwise.
+    public let label: String?
+    /// Absent when the source repo has been deleted since the PR was opened.
+    public let repo: GitHubRepository?
+}
+
+public struct GitHubPullRequest: Decodable, Sendable, Equatable {
+    public let number: Int
+    public let id: Int?
+    public let title: String
+    public let body: String?
+    /// `open` or `closed`. Kept as a raw string so an unforeseen value can't fail the decode;
+    /// ``pullState`` gives the typed reading.
+    public let state: String
+    public let draft: Bool?
+    public let merged: Bool?
+    /// GitHub computes mergeability asynchronously: `null` means "ask again in a moment", not
+    /// "unmergeable". Only present on the single-PR endpoint, never in a list.
+    public let mergeable: Bool?
+    /// `clean`, `dirty`, `blocked`, `behind`, `unstable`, `draft`, `unknown`.
+    public let mergeableState: String?
+    public let htmlURL: String?
+    public let head: GitHubPullRequestRef
+    public let base: GitHubPullRequestRef
+    public let user: GitHubUser?
+    public let additions: Int?
+    public let deletions: Int?
+    public let changedFiles: Int?
+    public let createdAt: Date?
+    public let updatedAt: Date?
+    public let mergedAt: Date?
+    public let mergeCommitSHA: String?
+
+    enum CodingKeys: String, CodingKey {
+        case number, id, title, body, state, draft, merged, mergeable, head, base, user
+        case additions, deletions
+        case mergeableState = "mergeable_state"
+        case htmlURL = "html_url"
+        case changedFiles = "changed_files"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case mergedAt = "merged_at"
+        case mergeCommitSHA = "merge_commit_sha"
+    }
+
+    /// The typed `state`, or `nil` for a value GitHub hasn't documented.
+    public var pullState: GitHubPullRequestState? { GitHubPullRequestState(rawValue: state) }
+    public var isOpen: Bool { state == GitHubPullRequestState.open.rawValue }
+}
+
+/// The result of `PUT /pulls/{n}/merge`. A refused merge throws ``GitHubAPIError/notMergeable(reason:)``
+/// rather than arriving here with `merged: false`.
+public struct GitHubMergeResult: Decodable, Sendable, Equatable {
+    public let sha: String?
+    public let merged: Bool?
+    public let message: String?
+}
+
+// MARK: - Reviews
+
+public struct GitHubReview: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let user: GitHubUser?
+    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`, or `PENDING`.
+    public let state: String
+    public let body: String?
+    public let submittedAt: Date?
+    public let htmlURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, user, state, body
+        case submittedAt = "submitted_at"
+        case htmlURL = "html_url"
+    }
+}
+
+/// Reviews reduced to the three numbers a PR row shows.
+///
+/// GitHub returns *every* review event, so a reviewer who requested changes and then approved
+/// appears twice; counting raw states would show both a block and an approval for one person.
+/// ``from(reviews:)`` keeps only each user's latest verdict, which is what GitHub's own UI (and
+/// branch protection) counts.
+public struct GitHubReviewSummary: Sendable, Equatable {
+    public let approved: Int
+    public let changesRequested: Int
+    public let commented: Int
+
+    public init(approved: Int, changesRequested: Int, commented: Int) {
+        self.approved = approved
+        self.changesRequested = changesRequested
+        self.commented = commented
+    }
+
+    public static let empty = GitHubReviewSummary(approved: 0, changesRequested: 0, commented: 0)
+
+    /// True when someone is blocking the merge.
+    public var isBlocked: Bool { changesRequested > 0 }
+
+    /// Reduce a review list to latest-verdict-per-user counts.
+    ///
+    /// `PENDING` (an unsubmitted draft review, visible only to its author) and `DISMISSED` (a
+    /// verdict explicitly retracted) are dropped before the reduction — neither is a live verdict,
+    /// and letting a dismissal count as "the latest" would erase the earlier approval it replaced
+    /// without adding anything. Ordering is by `submitted_at`, with the review `id` as a tiebreak
+    /// so two reviews sharing a timestamp still reduce deterministically. A review with no `user`
+    /// (a deleted account) is counted individually rather than collapsed with the other nameless
+    /// ones.
+    public static func from(reviews: [GitHubReview]) -> GitHubReviewSummary {
+        let live = reviews.filter { review in
+            let state = review.state.uppercased()
+            return state == "APPROVED" || state == "CHANGES_REQUESTED" || state == "COMMENTED"
+        }
+        let ordered = live.sorted { lhs, rhs in
+            let l = lhs.submittedAt ?? .distantPast
+            let r = rhs.submittedAt ?? .distantPast
+            return l == r ? lhs.id < rhs.id : l < r
+        }
+        var latest: [String: String] = [:]
+        for review in ordered {
+            let key = review.user?.login ?? "\u{1}anonymous-\(review.id)"
+            latest[key] = review.state.uppercased()
+        }
+        var approved = 0, changesRequested = 0, commented = 0
+        for state in latest.values {
+            switch state {
+            case "APPROVED": approved += 1
+            case "CHANGES_REQUESTED": changesRequested += 1
+            default: commented += 1
+            }
+        }
+        return GitHubReviewSummary(
+            approved: approved, changesRequested: changesRequested, commented: commented)
+    }
+}
+
+// MARK: - Checks
+
+/// A legacy commit-status context (`GET /commits/{ref}/status`) — what Travis-era integrations and
+/// many bots still report through.
+public struct GitHubStatusContext: Decodable, Sendable, Equatable {
+    /// `pending`, `success`, `failure`, or `error`.
+    public let state: String
+    public let context: String
+    public let description: String?
+    public let targetURL: String?
+    public let updatedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case state, context, description
+        case targetURL = "target_url"
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct GitHubCombinedStatus: Decodable, Sendable, Equatable {
+    public let state: String
+    public let statuses: [GitHubStatusContext]
+    public let totalCount: Int?
+    public let sha: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state, statuses, sha
+        case totalCount = "total_count"
+    }
+}
+
+/// A GitHub Actions (or Checks API) run against a commit.
+public struct GitHubCheckRun: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let name: String
+    /// `queued`, `in_progress`, `completed`, or (newer) `waiting`/`requested`/`pending`.
+    public let status: String
+    /// `success`, `failure`, `neutral`, `cancelled`, `timed_out`, `action_required`, `skipped` —
+    /// `null` until `status` is `completed`.
+    public let conclusion: String?
+    public let detailsURL: String?
+    public let startedAt: Date?
+    public let completedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, status, conclusion
+        case detailsURL = "details_url"
+        case startedAt = "started_at"
+        case completedAt = "completed_at"
+    }
+}
+
+public struct GitHubCheckRunList: Decodable, Sendable, Equatable {
+    public let totalCount: Int?
+    public let checkRuns: [GitHubCheckRun]
+
+    enum CodingKeys: String, CodingKey {
+        case totalCount = "total_count"
+        case checkRuns = "check_runs"
+    }
+}
+
+/// CI verdict for a commit, rolled up from both of GitHub's check surfaces.
+public enum GitHubCheckState: String, Sendable, Equatable, CaseIterable {
+    /// Nothing reported against this commit — no CI, not "not yet". A distinct state because a UI
+    /// that renders it as "pending" leaves a spinner up forever on a repo without workflows.
+    case none
+    case pending
+    case failing
+    case passing
+}
+
+/// One row in a checks display, normalized across commit statuses and check runs.
+public struct GitHubCheckEntry: Sendable, Equatable {
+    public let name: String
+    /// `queued`, `in_progress`, `completed`, `pending` — check-run vocabulary, with a status
+    /// context's `pending` mapped straight through.
+    public let status: String
+    /// `success`, `failure`, `error`, `neutral`, `skipped`, `cancelled`, `timed_out`,
+    /// `action_required` — `nil` while still running.
+    public let conclusion: String?
+    public let detailsURL: String?
+
+    public init(name: String, status: String, conclusion: String?, detailsURL: String?) {
+        self.name = name
+        self.status = status
+        self.conclusion = conclusion
+        self.detailsURL = detailsURL
+    }
+
+    /// True once this entry has a verdict.
+    public var isComplete: Bool { status == "completed" || conclusion != nil }
+}
+
+/// The combined CI picture for a ref: an overall verdict plus the individual entries behind it.
+public struct GitHubCheckSummary: Sendable, Equatable {
+    public let state: GitHubCheckState
+    public let entries: [GitHubCheckEntry]
+
+    public init(state: GitHubCheckState, entries: [GitHubCheckEntry]) {
+        self.state = state
+        self.entries = entries
+    }
+
+    public static let none = GitHubCheckSummary(state: .none, entries: [])
+
+    public var passing: Bool { state == .passing }
+
+    /// The conclusions that count as a failure. `cancelled` and `timed_out` are included: a run
+    /// that didn't finish isn't a pass, and showing it green would be the worst kind of wrong.
+    /// `neutral` and `skipped` are not — GitHub's own merge gating treats them as satisfied.
+    public static let failingConclusions: Set<String> = [
+        "failure", "error", "timed_out", "action_required", "cancelled", "stale",
+    ]
+
+    /// Roll a commit's legacy statuses and its check runs into one verdict.
+    ///
+    /// Precedence follows GitHub's own: **pending beats failing beats passing** — while anything is
+    /// still running the answer is "not yet", even if another job already failed, because the final
+    /// picture isn't in. Both surfaces empty → ``GitHubCheckState/none``.
+    public static func from(
+        status: GitHubCombinedStatus?, checkRuns: [GitHubCheckRun]
+    ) -> GitHubCheckSummary {
+        var entries: [GitHubCheckEntry] = []
+
+        for context in status?.statuses ?? [] {
+            // A status context has no status/conclusion split: `pending` is in-flight, everything
+            // else is its own verdict.
+            let isPending = context.state.lowercased() == "pending"
+            entries.append(
+                GitHubCheckEntry(
+                    name: context.context,
+                    status: isPending ? "pending" : "completed",
+                    conclusion: isPending ? nil : context.state.lowercased(),
+                    detailsURL: context.targetURL))
+        }
+        for run in checkRuns {
+            entries.append(
+                GitHubCheckEntry(
+                    name: run.name,
+                    status: run.status.lowercased(),
+                    conclusion: run.conclusion?.lowercased(),
+                    detailsURL: run.detailsURL))
+        }
+
+        guard !entries.isEmpty else { return .none }
+        if entries.contains(where: { !$0.isComplete }) {
+            return GitHubCheckSummary(state: .pending, entries: entries)
+        }
+        if entries.contains(where: { failingConclusions.contains($0.conclusion ?? "") }) {
+            return GitHubCheckSummary(state: .failing, entries: entries)
+        }
+        return GitHubCheckSummary(state: .passing, entries: entries)
+    }
+}
+
+// MARK: - Actions
+
+public struct GitHubWorkflow: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let name: String
+    /// `.github/workflows/ci.yml` — also accepted in place of the numeric id when dispatching.
+    public let path: String
+    /// `active`, `disabled_manually`, `disabled_inactivity`.
+    public let state: String?
+    public let htmlURL: String?
+    public let badgeURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, path, state
+        case htmlURL = "html_url"
+        case badgeURL = "badge_url"
+    }
+
+    /// The file name a UI shows when `name` is absent or unhelpful.
+    public var fileName: String { (path as NSString).lastPathComponent }
+}
+
+public struct GitHubWorkflowList: Decodable, Sendable, Equatable {
+    public let totalCount: Int?
+    public let workflows: [GitHubWorkflow]
+
+    enum CodingKeys: String, CodingKey {
+        case workflows
+        case totalCount = "total_count"
+    }
+}
+
+public struct GitHubWorkflowRun: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let name: String?
+    public let headBranch: String?
+    public let headSHA: String?
+    /// `queued`, `in_progress`, `completed`, `waiting`, `requested`, `pending`.
+    public let status: String?
+    /// `success`, `failure`, `cancelled`, `skipped`, `timed_out`, `action_required`, `neutral` —
+    /// `nil` until completed.
+    public let conclusion: String?
+    public let htmlURL: String?
+    public let runNumber: Int?
+    public let event: String?
+    public let workflowID: Int?
+    public let createdAt: Date?
+    public let updatedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, status, conclusion, event
+        case headBranch = "head_branch"
+        case headSHA = "head_sha"
+        case htmlURL = "html_url"
+        case runNumber = "run_number"
+        case workflowID = "workflow_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public var isFinished: Bool { status == "completed" }
+}
+
+public struct GitHubWorkflowRunList: Decodable, Sendable, Equatable {
+    public let totalCount: Int?
+    public let workflowRuns: [GitHubWorkflowRun]
+
+    enum CodingKeys: String, CodingKey {
+        case totalCount = "total_count"
+        case workflowRuns = "workflow_runs"
+    }
+}

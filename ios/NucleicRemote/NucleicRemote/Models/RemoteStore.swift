@@ -3375,7 +3375,8 @@ final class RemoteStore: ObservableObject {
         dashboard = DashboardSnapshot(
             counts: dashboard.counts, activity: dashboard.activity, projects: dashboard.projects,
             todos: transform(dashboard.todos), usage: dashboard.usage,
-            codexUsage: dashboard.codexUsage, statusFeeds: dashboard.statusFeeds)
+            codexUsage: dashboard.codexUsage, grokUsage: dashboard.grokUsage,
+            statusFeeds: dashboard.statusFeeds)
     }
 
 
@@ -3458,6 +3459,7 @@ extension DashboardSnapshot {
 
         let usage = snaps.compactMap(\.usage).first
         let codexUsage = snaps.compactMap(\.codexUsage).first
+        let grokUsage = snaps.compactMap(\.grokUsage).first
 
         var seenProviders = Set<String>()
         var statusFeeds: [WireStatusFeed] = []
@@ -3469,7 +3471,8 @@ extension DashboardSnapshot {
 
         return DashboardSnapshot(
             counts: counts, activity: activity, projects: projects,
-            todos: todos, usage: usage, codexUsage: codexUsage, statusFeeds: statusFeeds)
+            todos: todos, usage: usage, codexUsage: codexUsage, grokUsage: grokUsage,
+            statusFeeds: statusFeeds)
     }
 }
 

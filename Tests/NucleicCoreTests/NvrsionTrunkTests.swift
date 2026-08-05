@@ -680,4 +680,89 @@ struct NvrsionTrunkTests {
             Issue.record("post-promote land failed"); return
         }
     }
+
+    // MARK: promoteSessionToBranch (PR ship path)
+
+    @Test func promoteSessionToBranchCreatesFreshBranchAndLeavesBaseAndTrunkUntouched() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+
+        try repo.write("a.txt", "from A\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: a, paths: ["a.txt"], message: "A")
+
+        let baseBefore = try await repo.revParse("refs/heads/main")
+        let trunkBefore = try await repo.revParse("refs/heads/\(trunkBranch)")
+
+        let result = await trunk.promoteSessionToBranch(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: a, branchName: "nucleic/promote-a", message: "promote A for PR")
+        guard case .promoted(let branch, let sha) = result else {
+            Issue.record("expected .promoted, got \(result)"); return
+        }
+        #expect(branch == "nucleic/promote-a")
+
+        // base and the trunk are both untouched — the new branch is the only thing that moved.
+        #expect(try await repo.revParse("refs/heads/main") == baseBefore)
+        #expect(try await repo.revParse("refs/heads/\(trunkBranch)") == trunkBefore)
+        #expect(repo.read("a.txt", in: repo.root) == nil)
+        #expect(try await repo.revParse("refs/heads/nucleic/promote-a") == sha)
+
+        // The new branch carries A's work, forked off base, tagged as a promote.
+        let names = try await repo.run(["show", "--name-only", "--format=", sha]).stdout
+        #expect(names.contains("a.txt"))
+        let body = try await repo.run(["log", "-1", "--format=%B", sha]).stdout
+        #expect(body.contains("Nucleic-Promote: 1"))
+        #expect(body.contains("Nucleic-Session: \(a.rawValue)"))
+        #expect(body.contains(NvrsionTrunk.coauthorTrailer))
+
+        // A's work is still on the trunk too — this is a copy onto a side branch, not a move.
+        #expect(repo.read("a.txt", in: trunkPath) == "from A\n")
+
+        // Re-running is safe (not a crash/hang): base still lacks a.txt (this only ever wrote to a
+        // side branch), so the retry resets `nucleic/promote-a` to base's tip and re-ships it fresh
+        // rather than accumulating branches or erroring on the stale local branch of that name.
+        guard case .promoted = await trunk.promoteSessionToBranch(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: a, branchName: "nucleic/promote-a", message: "promote A again") else {
+            Issue.record("expected a retried promote-to-branch to still succeed"); return
+        }
+    }
+
+    @Test func promoteSessionToBranchDeclinesWhenBaseDivergedOutsideTheTrunk() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let a = SessionID.generate()
+
+        try repo.write("f.txt", "L1\nfrom A\n", in: trunkPath)
+        _ = await trunk.land(trunkPath: trunkPath, session: a, paths: ["f.txt"], message: "A")
+
+        // A hand commit on base touches the same file A wants to ship — promoting to a branch must
+        // decline exactly like `promoteSession`'s conflict guard, rather than silently clobbering it.
+        try repo.write("f.txt", "L1\nhand edit on base\n")
+        try await repo.run(["add", "f.txt"])
+        try await repo.run(["-c", "commit.gpgsign=false", "commit", "-m", "hand edit"])
+        let baseBefore = try await repo.revParse("refs/heads/main")
+
+        let result = await trunk.promoteSessionToBranch(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: a, branchName: "nucleic/promote-a", message: "promote A for PR")
+        guard case .conflicted(let files) = result else {
+            Issue.record("expected .conflicted, got \(result)"); return
+        }
+        #expect(files == ["f.txt"])
+        // base is untouched, and no promote branch was left pointing at bad content.
+        #expect(try await repo.revParse("refs/heads/main") == baseBefore)
+        #expect(repo.read("f.txt", in: repo.root) == "L1\nhand edit on base\n")
+    }
+
+    @Test func promoteSessionToBranchIsNothingWhenChatHasNoTrunkWork() async throws {
+        let (repo, trunk, trunkPath) = try await makeTrunk()
+        defer { repo.cleanup() }
+        let idle = SessionID.generate()
+        #expect(await trunk.promoteSessionToBranch(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
+            session: idle, branchName: "nucleic/promote-idle", message: "promote idle")
+            == .nothingToPromote)
+    }
 }

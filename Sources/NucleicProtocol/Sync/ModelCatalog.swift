@@ -76,8 +76,9 @@ public struct WireModelCatalog: Sendable, Codable, Equatable {
         return allModels.first { $0.sku == sku }
     }
 
-    /// SKUs that run on `backend` — for the in-session model menu, where the backend is fixed
-    /// at creation. Returns the SKUs grouped contiguously by provider, flattened.
+    /// SKUs that run on `backend` — for the in-session model menu, keyed by the session summary's
+    /// current backend. (An accepted Context Switch can replace the creation-time backend.)
+    /// Returns the SKUs grouped contiguously by provider, flattened.
     public func models(for backend: BackendID) -> [Model] {
         allModels.filter { model in
             switch backend {

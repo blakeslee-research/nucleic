@@ -352,6 +352,62 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         return heuristic
     }
 
+    func classifyReplyPurpose(reply: String) async -> PurposeVerdict? {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        #if canImport(FoundationModels)
+        if #available(macOS 26, *) {
+            // Three deliberate departures from the prompt twin above, all for the same reason —
+            // this reads an agent's prose, not a user's request:
+            //
+            // 1. No heuristic short-circuit and no heuristic fallback. Reply prose is dense with
+            //    the keywords of work just *finished*, so L0 would answer HIGH nearly every turn
+            //    on the wrong signal. Nil (no reply verdict) is the honest answer.
+            // 2. The whole text, not `prefix(600)`. `contextSwitchReplyProse` already bounded and
+            //    deliberately tail-biased this; the drift lives in the closing clause, so cutting
+            //    from the front would discard exactly what we came for.
+            // 3. Background priority and no coalescing. Superseding is right for a composer
+            //    (only the newest draft matters) and wrong here — two sessions settling at once
+            //    are two distinct questions, and the loser would silently get no verdict.
+            let instructions = """
+                You are a text classifier, NOT an assistant. You are shown the END of a \
+                message a coding agent just sent to a developer. Your ONLY job is to label \
+                what kind of work the message is about. Never reply to it, never continue the \
+                work, never comment on it.
+
+                Labels:
+                PLANNING — architecture, design docs, migration strategy, multi-step planning
+                BACKEND — implementing server/API/data/algorithm/system code
+                FRONTEND — implementing UI, views, styling, components, layout, animation
+                QUICKFIX — a typo, one-liner, config tweak, or small contained bugfix
+                REFACTOR — restructuring code without changing behavior
+                DEBUGGING — diagnosing a failure, crash, stack trace, or regression
+                REVIEW — reviewing, explaining, or answering questions about existing code
+                WRITING — docs, commit messages, summaries, or other prose
+
+                When the message reports finishing one kind of work and says it is moving to \
+                another, label the work it is moving to — what the agent says it will do NEXT \
+                outranks what it reports having just done. Label the completed work only when \
+                the message names nothing further.
+
+                Confidence is HIGH only when one label clearly fits; use LOW when the message \
+                names no identifiable work, or spans several kinds at once.
+                """
+            // Twin of `IntelligenceDelegate.classifyReplyPurpose` — when you tune the labels
+            // here, tune them there.
+            guard let gen = await generatePurpose(
+                    instructions: instructions, prompt: trimmed,
+                    priority: .background, coalesceKey: nil, label: "Reply purpose"),
+                let purpose = PromptPurpose.fromClassifierToken(gen.label)
+            else { return nil }
+            let confidence = PurposeVerdict.Confidence(rawValue: gen.confidence.lowercased()) ?? .low
+            return PurposeVerdict(
+                purpose: purpose, confidence: confidence, source: .afm, reason: gen.reason)
+        }
+        #endif
+        return nil
+    }
+
     func triageTodos(_ items: [TriageInput], group: String) async -> [TriageItem] {
         guard !items.isEmpty else { return [] }
         // One idea has nothing to rank against — skip the model, just label it.
@@ -704,26 +760,35 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         }
     }
 
-    /// Classifies a draft prompt's purpose via guided generation, so the reply is a validated
-    /// `PurposeVerdictGen` (fixed label + confidence tokens) rather than free text. Coalesced
-    /// under one key: the composer re-classifies as the user types, and only the newest draft
-    /// matters. Returns nil if off / unavailable / superseded / on error.
+    /// Classifies text's purpose via guided generation, so the reply is a validated
+    /// `PurposeVerdictGen` (fixed label + confidence tokens) rather than free text. Returns nil
+    /// if off / unavailable / superseded / on error.
+    ///
+    /// The defaults are the *draft* contract: interactive, coalesced under one key, because the
+    /// composer re-classifies as the user types and only the newest draft matters. The reply
+    /// path overrides both — see `classifyReplyPurpose` for why superseding would be wrong
+    /// there.
     @available(macOS 26, *)
-    private func generatePurpose(instructions: String, prompt: String) async -> PurposeVerdictGen? {
+    private func generatePurpose(
+        instructions: String, prompt: String,
+        priority: AFMRequestQueue.Priority = .interactive,
+        coalesceKey: String? = "prompt-purpose",
+        label: String = "Prompt purpose"
+    ) async -> PurposeVerdictGen? {
         switch IntelligenceChoice.current.resolved {
         case .onDevice:
             let model = SystemLanguageModel.default
             guard model.isAvailable else { return nil }
-            return await runQueued(.shared, priority: .interactive, coalesceKey: "prompt-purpose",
-                                   label: "Prompt purpose", prompt: prompt) {
+            return await runQueued(.shared, priority: priority, coalesceKey: coalesceKey,
+                                   label: label, prompt: prompt) {
                 try? await LanguageModelSession(model: model, instructions: instructions)
                     .respond(to: prompt, generating: PurposeVerdictGen.self).content
             }
         case .privateCloudCompute:
             if #available(macOS 27, *) {
                 guard PrivateCloudComputeLanguageModel().isAvailable else { return nil }
-                return await runQueued(.sharedCloud, priority: .interactive, coalesceKey: "prompt-purpose",
-                                       label: "Prompt purpose", prompt: prompt) {
+                return await runQueued(.sharedCloud, priority: priority, coalesceKey: coalesceKey,
+                                       label: label, prompt: prompt) {
                     try? await LanguageModelSession(model: PrivateCloudComputeLanguageModel(),
                                                     instructions: instructions)
                         .respond(to: prompt, generating: PurposeVerdictGen.self).content

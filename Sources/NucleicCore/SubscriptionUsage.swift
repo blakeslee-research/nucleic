@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -70,6 +71,37 @@ public struct SubscriptionUsage: Sendable, Equatable {
     }
 }
 
+/// The account metadata `GET /api/oauth/usage` doesn't carry: which plan the subscription is
+/// on. Needed because a percentage consumed only means something against the size of the
+/// plan it's a percentage of — see `SubscriptionPlan`.
+///
+/// Sourced from the sibling `GET /api/oauth/profile` endpoint, reachable with the same
+/// subscription token (Nucleic's OAuth already requests the `user:profile` scope). Like the
+/// usage endpoint it is internal to Claude Code and unversioned, so both fields are optional
+/// and the parse is lenient.
+public struct ClaudeProfile: Sendable, Equatable {
+    /// `subscription_type` when present (`max_20x`, `pro`, …) — the more direct spelling.
+    public let subscriptionType: String?
+    /// `rate_limit_tier` (`default_claude_max_20x`, `default_claude_max_5x`, …) — present on
+    /// more accounts than `subscription_type`, so it's the reliable fallback.
+    public let rateLimitTier: String?
+
+    public init(subscriptionType: String?, rateLimitTier: String?) {
+        self.subscriptionType = subscriptionType
+        self.rateLimitTier = rateLimitTier
+    }
+
+    /// The plan tier, preferring the direct subscription label over the rate-limit tier.
+    /// Nil when the response carried neither, so plan weighting stays neutral rather than
+    /// guessing a tier.
+    public var plan: SubscriptionPlan? {
+        guard let identifier = [subscriptionType, rateLimitTier]
+            .compactMap({ $0 }).first(where: { !$0.isEmpty })
+        else { return nil }
+        return .claude(identifier)
+    }
+}
+
 public enum SubscriptionUsageError: Error, Sendable {
     /// No Claude Code OAuth token in the keychain (logged out, or using an API key).
     case noToken
@@ -81,6 +113,7 @@ public enum SubscriptionUsageError: Error, Sendable {
 /// and stateless: safe to call from the main actor — the network await runs off-main.
 public enum SubscriptionUsageFetcher {
     private static let endpoint = URL(string: "https://api.anthropic.com/api/oauth/usage")!
+    private static let profileEndpoint = URL(string: "https://api.anthropic.com/api/oauth/profile")!
     /// The OAuth beta the CLI sends on this endpoint (mirrors claude 2.1.x).
     private static let oauthBeta = "oauth-2025-04-20"
 
@@ -95,7 +128,27 @@ public enum SubscriptionUsageFetcher {
     /// returns after refreshing through Nucleic's own OAuth. Keeps usage polling self-sufficient:
     /// it no longer needs a session turn (or the external CLI) to rotate the keychain token first.
     public static func fetch(token: String) async throws -> SubscriptionUsage {
-        var request = URLRequest(url: endpoint)
+        try parse(try await get(endpoint, token: token))
+    }
+
+    /// Fetch the account's plan tier from the sibling profile endpoint, with the same token and
+    /// headers as ``fetch(token:)``. Polled beside usage (see `AppStore.startQuotaPolling`)
+    /// because the plan only changes when the subscription does — it's the *denominator* for
+    /// the usage percentages, not a second live gauge.
+    public static func fetchProfile(token: String) async throws -> ClaudeProfile {
+        try parseProfile(try await get(profileEndpoint, token: token))
+    }
+
+    /// Fetch the plan tier using whatever token is currently in the mediated store.
+    public static func fetchProfile() async throws -> ClaudeProfile {
+        guard let token = oauthToken() else { throw SubscriptionUsageError.noToken }
+        return try await fetchProfile(token: token)
+    }
+
+    /// One authenticated GET against an OAuth endpoint, shared by usage and profile so the two
+    /// can never drift apart on headers, timeout, or status handling.
+    private static func get(_ url: URL, token: String) async throws -> Data {
+        var request = URLRequest(url: url)
         request.timeoutInterval = 10
         request.httpMethod = "GET"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -106,7 +159,7 @@ public enum SubscriptionUsageFetcher {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw SubscriptionUsageError.badResponse }
         guard http.statusCode == 200 else { throw SubscriptionUsageError.http(http.statusCode) }
-        return try parse(data)
+        return data
     }
 
     /// Reads the access token from Nucleic's prompt-free credential store. On Linux the same
@@ -190,6 +243,28 @@ public enum SubscriptionUsageFetcher {
             sevenDayFable: scopedWindow(containing: "fable") ?? flatWindow("seven_day_fable"),
             sevenDayOpus: scopedWindow(containing: "opus") ?? flatWindow("seven_day_opus"),
             sevenDaySonnet: scopedWindow(containing: "sonnet") ?? flatWindow("seven_day_sonnet"))
+    }
+
+    /// Pull the plan tier out of the profile response. The tier has been seen both at the root
+    /// and nested under `account` / `organization`, so look through each in turn rather than
+    /// pinning one shape.
+    static func parseProfile(_ data: Data) throws -> ClaudeProfile {
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SubscriptionUsageError.badResponse
+        }
+        let containers = [json, json["account"] as? [String: Any], json["organization"] as? [String: Any]]
+            .compactMap { $0 }
+        func field(_ keys: String...) -> String? {
+            for container in containers {
+                for key in keys {
+                    if let value = container[key] as? String, !value.isEmpty { return value }
+                }
+            }
+            return nil
+        }
+        return ClaudeProfile(
+            subscriptionType: field("subscription_type", "subscriptionType"),
+            rateLimitTier: field("rate_limit_tier", "rateLimitTier"))
     }
 
     /// The endpoint stamps microsecond fractional seconds (`…851919+00:00`); try the

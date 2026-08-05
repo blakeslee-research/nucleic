@@ -69,10 +69,20 @@ public struct GitHubOAuth: Sendable {
     /// Where Nucleic polls for the access token once the user has approved.
     public static let tokenEndpoint = "https://github.com/login/oauth/access_token"
 
-    /// The scopes Nucleic asks for, matching what Managed Git actually does: `repo` (clone/push
-    /// private repos, open PRs), `workflow` (push commits that touch `.github/workflows`, which
-    /// GitHub rejects without it), and `read:org` (resolve org-owned repos and teams).
-    public static let scopes = ["repo", "workflow", "read:org"]
+    /// The scopes Nucleic asks for, matching what the app actually does with the token: `repo`
+    /// (clone/push private repos, open and merge PRs, read checks), `workflow` (push commits that
+    /// touch `.github/workflows`, which GitHub rejects without it, and dispatch/re-run/cancel
+    /// Actions runs), `read:org` (resolve org-owned repos and teams), and `read:packages` (pull
+    /// images from GHCR).
+    ///
+    /// `read:packages` is not optional in practice: this same token is what
+    /// ``ContainerEngine/registryAuth(for:)`` and ``OCIArtifact/resolve(_:)`` authenticate to
+    /// `ghcr.io` with, and a private/rate-limited GHCR pull without it fails with an
+    /// authentication error rather than a permission one (see `Project.swift:411`, which documents
+    /// the requirement, and the error wording in `ContainerEngine`/`OCIArtifact`). A user who signs
+    /// in and then can't pull the kernel image has no way to tell the two apart, so the scope is
+    /// requested up front at consent time — adding it later means a second trip through sign-in.
+    public static let scopes = ["repo", "workflow", "read:org", "read:packages"]
 
     // MARK: - Dependencies
 

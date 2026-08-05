@@ -39,7 +39,8 @@ enum np_result {
 np_handle*  np_client_create(const char* config_json);
 // Replacing/unregistering callbacks drains this handle's prior callback context first.
 void        np_client_set_callbacks(np_handle*, np_event_cb, np_state_cb, void* ctx);
-// rendezvous_json: {host?: "127.0.0.1", port, localPSK} (psk is accepted as an alias).
+// rendezvous_json: {host?: "127.0.0.1", port, localPSK, hostID?} (psk is accepted as an alias).
+// hostID selects a persisted host pin for IK reconnect; without a pin the PSK pairs the client.
 int         np_client_connect_local(np_handle*, const char* rendezvous_json);
 // endpoint_json:
 //   LAN/tailnet: {transport,host,port,hostID? or hostStaticKey?,psk?}

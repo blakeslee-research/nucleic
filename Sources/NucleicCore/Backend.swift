@@ -232,20 +232,64 @@ public struct ContainerSpec: Sendable, Equatable {
 
 // MARK: - Nucleic-managed Orchestra subagents
 
+/// One file an Orchestra worker is allowed to modify, and the part of it the supervisor's plan
+/// assigns to that worker (LOCKING §11).
+///
+/// Orchestra locks are held by the **supervisor**, not the worker, so sibling workers never contend
+/// with one another — which is precisely what makes it possible for several of them to edit one file
+/// at the same time. Nothing else keeps them off each other's lines, so the plan has to: `path` is
+/// the file (worktree-relative), and `region` is the supervisor's description of the worker's slice
+/// of it ("the `arbitrate` function", "the CLI-flags section", "imports only").
+///
+/// `path` is machine-enforced at the edit gate — a worker with a declared scope is denied any write
+/// outside it. `region` is prose, so it is *communicated* (it rides into the worker's opening prompt
+/// and back out in the denial text) rather than checked: no static rule can tell "the `arbitrate`
+/// function" from its neighbor, and inventing one would either be wrong or reject legal edits.
+public struct OrchestraFileScope: Sendable, Equatable {
+    /// Worktree-relative path the worker may modify.
+    public let path: String
+    /// What in that file this worker owns, in the supervisor's words. `nil` = the whole file.
+    public let region: String?
+
+    public init(path: String, region: String? = nil) {
+        self.path = path
+        self.region = region
+    }
+
+    /// One line of the scope block handed to the worker, e.g. `- Sources/App/Store.swift — the
+    /// `arbitrate` function only`.
+    public var briefingLine: String {
+        region.map { "- \(path) — \($0)" } ?? "- \(path) — the whole file"
+    }
+}
+
 /// A single Orchestra worker spawn, as requested by the agent's `nucleic_subagent` tool call.
 /// `task` is the short label shown in the UI; `prompt` is the full instruction for the worker.
 /// `batch` names the group this worker belongs to, so the supervisor can wait on — and act on — one
 /// group's results while the rest keep running (`nucleic_supervise`'s `batch` argument). `nil` for a
-/// worker dispatched outside any batch.
+/// worker dispatched outside any batch. `files` is the worker's write scope (see
+/// ``OrchestraFileScope``); empty means the supervisor named no scope, and the worker is trusted
+/// with the whole tree exactly as it was before scopes existed.
 public struct OrchestraSubagentRequest: Sendable, Equatable {
     public let task: String
     public let prompt: String
     public let batch: String?
+    public let files: [OrchestraFileScope]
+    /// An existing worker chat to continue instead of creating a new one. Orchestra supervisors use
+    /// this after a host crash or supervisor-chat restart: the worker keeps its native conversation
+    /// context and transcript, but is registered in the supervisor's new live coordinator before its
+    /// next turn starts. `nil` is the ordinary fresh-spawn path.
+    public let rebindWorkerID: SessionID?
 
-    public init(task: String, prompt: String, batch: String? = nil) {
+    public init(
+        task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+        rebindWorkerID: SessionID? = nil
+    ) {
         self.task = task
         self.prompt = prompt
         self.batch = batch
+        self.files = files
+        self.rebindWorkerID = rebindWorkerID
     }
 }
 
@@ -256,10 +300,14 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
 public struct OrchestraPlanTask: Sendable, Equatable {
     public let task: String
     public let prompt: String
+    /// The files (and the region of each) this task's worker may modify — see ``OrchestraFileScope``.
+    /// Empty when the supervisor named none.
+    public let files: [OrchestraFileScope]
 
-    public init(task: String, prompt: String) {
+    public init(task: String, prompt: String, files: [OrchestraFileScope] = []) {
         self.task = task
         self.prompt = prompt
+        self.files = files
     }
 }
 

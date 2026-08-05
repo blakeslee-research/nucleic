@@ -1,7 +1,11 @@
 # WINDOWS_PORT — Nucleic for Windows, full implementation plan
 
-> **Status:** In execution, 2026-07-31 — **§12 work items 1–10 implemented** (item 10's
-> Protocol DLL is Linux-verified and Windows x64 build/export/P/Invoke-verified),
+> **Status:** In execution, 2026-08-04 — **§12 work items 1–10 implemented** (item 10's
+> Protocol DLL is Linux-verified and Windows x64 build/export/P/Invoke-verified), **item 11's
+> portable interop/renderer core and hostd local rendezvous slice is implemented and
+> Linux/macOS-verified, with its native Windows integration gate still pending**,
+> **item 12's first portable presentation-model slice is implemented and Linux-verified,
+> with the actual WinUI project/XAML still pending**,
 > and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
 > passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
 > status" below for per-item state, and §13.1 for the wslc findings. This
@@ -17,7 +21,7 @@
 
 ---
 
-## Execution status (updated 2026-07-31)
+## Execution status (updated 2026-08-04)
 
 Work began in worktree `keen-river-gecko-yexx` and has continued in normal dev worktrees.
 Verification tiers used below:
@@ -71,7 +75,7 @@ default `ContainerEngine()` only where Containerization imports). Added beyond t
 `sessionHostGateway()` (default nil; see item 7) — the pre-container gateway the Windows
 flow needs.
 
-**Item 5 — C# broker. Done for the compat surface [Linux ✓ — 18/18 xUnit on .NET 9, AND the real
+**Item 5 — C# broker. Done for the compat surface [Linux ✓ — 21/21 xUnit on .NET 9, AND the real
 `WslcFacade.cs` now COMPILES against the real `Microsoft.WSL.Containers` 2.9.3]. D13's
 internal-COM arm has its **Tier 1 ("recover") half done and confirmed on hardware** —
 `Wslc/WslcInternal.cs` auto-clears a session orphaned by a dead broker instead of leaving the user
@@ -161,8 +165,9 @@ Supporting seams: `ContainerSpec.withEnvironment(merging:)`; `SandboxEngine.sess
 `linux_container` scratch-container auxiliary listener (ClaudeCodeBackend, `try? start(unixSocketPath:)`)
 degrades to no-control-plane on Windows — same behavior custom images already get.
 
-**Item 8 — hostd. Bring-up shared + main written [shared: macOS ✓/Linux ✓; Hostd.swift
-CI-pending].** `Sources/NucleicCore/NucleicHeadless.swift` factors the headless bring-up
+**Item 8 — hostd. Bring-up shared + main and local renderer endpoint written [shared:
+macOS ✓/Linux ✓; Windows hostd integration pending].**
+`Sources/NucleicCore/NucleicHeadless.swift` factors the headless bring-up
 out of nucleicd (`scrubBlankAPIKeys`, `makeStore(support:sandboxEngine:)` — Windows MUST
 inject the wslc engine, `loadPersistentState`); nucleicd is rewired onto it unchanged in
 behavior. `Sources/nucleic-hostd/Hostd.swift`: named-mutex single instance
@@ -170,10 +175,11 @@ behavior. `Sources/nucleic-hostd/Hostd.swift`: named-mutex single instance
 root, brokerd spawn + wslc session/gateway warm-up (best-effort — a missing WSL stack is an
 onboarding condition, not a dead host), engine wiring (pull progress → download-progress
 surface; reattach → gateway invalidation), `lan,relay` transport default,
-`SetConsoleCtrlHandler` → `stopSyncServer` + broker shutdown. Still open in hostd: the
-rendezvous file + local renderer loopback listener (the DLL client half is now present; hostd
-still needs to expose the local sync port and item 11 needs to consume it) and DNS-SD advertise
-(item 13).
+`SetConsoleCtrlHandler` → `stopSyncServer` + broker shutdown. The item-11 continuation adds a
+loopback-only NIO listener to the same `SyncHost`, publishes its ephemeral port + one-time PSK +
+canonical `hostID` through owner-only `run/hostd.json`, and removes that rendezvous on graceful
+shutdown. The DLL uses XXpsk0 for a fresh renderer identity and the persisted host pin for IK
+reconnects after the one-time PSK is consumed. Still open in hostd: DNS-SD advertise (item 13).
 
 **The post-reattach `ContainerManager.reconcile` sweep is NOT needed, and was removed from this
 list after being investigated (2026-07-30).** It was specified for a world where containers
@@ -297,24 +303,27 @@ path, and transcript projection entry points are present.
   non-conforming floats as `"Infinity"`/`"-Infinity"`/`"NaN"` rather than a throw; output
   `.sortedKeys` + `.withoutEscapingSlashes` so fixtures compare byte-for-byte.
 - `ProtocolJSON.tag(of:)` — the `"t"` discriminator as an **exhaustive** switch over both enums
-  (115 cases). Adding a message kind is now a compile error until it is named, and a test
+  (117 cases). Adding a message kind is now a compile error until it is named, and a test
   cross-checks every label against the `"t"` the encoder actually emits, so the switch cannot
   silently disagree with the wire. This is the surface a C# discriminator keys on.
-- `fixtures/protocol-abi/v1/{client,host}/` now holds 115 paired vectors: the exact canonical
-  `.json` bytes the C ABI exposes and the exact wire CBOR as `.cbor.hex` (64 client kinds + 51
+- `fixtures/protocol-abi/v1/{client,host}/` now holds 117 paired vectors: the exact canonical
+  `.json` bytes the C ABI exposes and the exact wire CBOR as `.cbor.hex` (65 client kinds + 52
   known host kinds; `HostMsg.unknown` is a forward-compat fallback, not a kind). The Swift test
   catalog constructs one representative of every case, asserts unique/complete tags, verifies
   both fixture bytes and both decode paths, rejects stale/extra files, and has an explicit
   `NUCLEIC_UPDATE_PROTOCOL_ABI=1` regeneration mode documented in the fixture README. It lives
   in `NucleicProtocolTests`, not a Windows-only `NucleicProtocolCTests` target, so the same gate
-  runs on every platform that builds the wire layer; the C# half joins in item 11 when that test
-  project exists. Building the full catalog exposed and fixed one real drift the old spot-check
+  runs on every platform that builds the wire layer; the item-11 C# test now enumerates the same
+  directories and verifies every filename against its JSON discriminator. Building the full
+  catalog exposed and fixed one real drift the old spot-check
   missed: Swift's case is `.transcriptFetchComplete`, but its frozen wire tag is
   `"transcriptComplete"`.
 - `NIOClientFrameChannel` is the Windows/Linux TCP leg: one shared NIO event-loop thread,
   the existing four-byte `WireFraming`/`FrameAccumulator`, and no changes to `SyncClient` or
-  Noise. `np_client_connect_local` accepts hostd's `{pid,port,localPSK}` rendezvous (also `psk`
-  as an alias); remote connect accepts pinned LAN/tailnet TCP and relay descriptors; pairing
+  Noise. `np_client_connect_local` accepts hostd's `{pid,host,port,localPSK,hostID}` rendezvous
+  (also `psk` as an alias); `hostID` selects the persisted pin on renderer relaunch, while a
+  fresh identity uses `localPSK`. Remote connect accepts pinned LAN/tailnet TCP and relay
+  descriptors; pairing
   consumes the existing `nucleic://pair?d=…` payload. `direct` is correctly rejected as a dial
   descriptor because it is a negotiated relay upgrade.
 - Client creation persists the 64-byte `DeviceIdentity`, stable device id, and a base64
@@ -346,7 +355,57 @@ path, and transcript projection entry points are present.
   302/303 on its first run; the only miss was the 16 MiB RUDP loopback reaching the old
   30-second test deadline. It failed identically in isolation, then passed with a larger timing
   probe; Linux measured completion at ~33.7 seconds, so the committed budget is 60 seconds.
-  This validates the DLL half of M1(c); its C# connect-pair-echo host round trip remains item 11.
+  This validates the DLL half of M1(c); its live C# connect-pair-echo host round trip remains a
+  Windows item-11 integration gate.
+
+**Item 11 — Interop + renderer core. Core slice implemented [Linux ✓: .NET 9 solution
+29/29, Release build 0 warnings; native façade 4/4; local NIO listener typecheck][macOS ✓:
+`NucleicCore` build +
+`AppStoreSyncBridgeTests`][Windows integration pending].** This lands the portable application
+core and closes the local host/renderer rendezvous gap without claiming the WinUI screens from
+item 12:
+- `windows/NucleicProtocol.Interop` declares all 11 `np_*` entry points behind an injectable
+  native interface. `ProtocolClient` owns the native handle, roots its callback context with a
+  `GCHandle`, and frees it only after `np_client_close`'s callback barrier. `ProtocolProjection`
+  owns and copies/frees projection output. Source-generated configuration/rendezvous JSON and
+  forward-compatible tagged message/state views keep the C# boundary small.
+- `windows/NucleicApp` is a portable renderer-core library: `HostConnection` owns one native
+  client per host, marshals callbacks through a dispatcher, reconnects with bounded backoff, and
+  requests sessions/dashboard/peers on readiness; `RendererStore` projects host messages into
+  read-only session, approval, settings, dashboard, peer and intelligence snapshots and delegates
+  transcript splices to the shared Swift projector. It invents no canonical session state.
+- `HostdLauncher` validates pid + loopback TCP liveness, observes the channel-matched host mutex,
+  launches hostd when necessary, and waits for a healthy rendezvous. `OnboardingService` wires
+  host launch through authenticated local readiness. Component installation and OAuth UI/actions
+  remain open with the actual WinUI shell rather than being simulated in the portable core.
+- `Sources/NucleicCore/Windows/NIOLocalSyncListener.swift`, `AppStore` supplemental-listener
+  support, and hostd's owner-only rendezvous writer put the renderer on the ordinary Noise/CBOR
+  `SyncHost` path. The rendezvous carries `hostID` because its PSK is deliberately one-time;
+  deleting the renderer identity while the same hostd stays alive therefore requires a hostd
+  restart to mint a fresh bootstrap PSK.
+- **Known lifecycle gap:** an in-process `AppStore.stopSyncServer()` / parameterless
+  `startSyncServer()` cycle currently drops supplemental listeners, including hostd's local
+  renderer endpoint, and leaves its rendezvous stale. Persist/reinstall the supplemental
+  listener (and rewrite/remove the rendezvous consistently) before any WinUI settings action
+  is allowed to bounce the sync server.
+- `windows/NucleicApp.Tests` covers all 117 current golden JSON discriminators, callback lifetime,
+  native projection ownership, typed intent shapes, renderer projections, ready-state bootstrap,
+  and hostd liveness discovery. The remaining gate is a real Windows hostd + DLL + managed
+  connect/pair/relaunch echo, followed by the `windows/build.ps1` core/protocol/broker gates.
+
+**Item 12 — Screens. First portable presentation slice implemented [Linux ✓: .NET 9 solution
+31/31, Release build 0 warnings][WinUI/XAML pending].** This is the renderer-facing logic for
+the first three screens, not a claim that a Windows UI has landed:
+- `ShellViewModel` owns navigation and session subscription lifetime; leaving a session sends
+  `unsubscribe` and releases its detail projection.
+- `HomeViewModel` derives greeting, dashboard counts, live/attention/in-progress sessions, and
+  open todos exclusively from `RendererStore` host projections.
+- `SessionDetailViewModel` exposes the selected session, transcript splices, composer send, and
+  typed allow/deny/always-allow/cancel-run approval intents. It filters transcript updates to the
+  selected session and invents no canonical state.
+- Focused fake-backed tests pin subscription/composer/approval JSON and view-model projection
+  behavior. The WinUI 3 application project, XAML views, virtualization, UI Automation peers,
+  Windows packaging, and real Windows UI-host integration remain open.
 
 **M1 spike (a), phase 1 — DONE and CONFIRMED ON HARDWARE, 2026-07-29.**
 `windows/spikes/WslcApiDump --probe` runs clean on Windows 11 amd64 with WSL 2.9.3: all 54
@@ -383,7 +442,9 @@ capability**. See §13.1 for the full comparison; the headline is that the SDK h
 enumeration, no per-container statistics, and no pty, and that the §5 gateway address does not
 come from the SDK at all.
 
-**Not started:** items 11–13, 15–16. **M1 is complete** — (a1) the API surface, (a2) the
+**Partially started:** item 12 (portable presentation models only). **Not started:** items 13,
+15–16; item 11's Windows integration/UI-host hookup remains.
+**M1 is complete** — (a1) the API surface, (a2) the
 live happy path, and (b) gateway reachability are all answered on hardware (§13.2, §13.3). The D13 internal-COM arm is
 unblocked and unwritten — §13.2 records its entry point (confirmed on hardware) and the one
 vtable check that should precede writing it.
@@ -413,7 +474,7 @@ invocation dies in `CultureInfo`'s static constructor with a stack trace that na
 and not the missing package. Then:
 
 ```bash
-dotnet test  windows/Nucleic.sln                                              # fake-backed, 18/18
+dotnet test  windows/Nucleic.sln                                              # fake-backed, 31/31
 dotnet build windows/NucleicBroker/NucleicBroker.csproj \
              -p:UseWslc=true -p:EnableWindowsTargeting=true                   # the REAL facade
 ```
@@ -716,8 +777,8 @@ Windows app in remote-cockpit mode (D12) ──► same transports ──► any
 
 - `Nucleic.exe` launches hostd at startup if not running. Single-instance guard: named
   mutex `Local\nucleic-hostd-<channel>` (hostd also self-guards).
-- hostd writes a rendezvous file `%LOCALAPPDATA%\Nucleic\<channel>\hostd.json` =
-  `{pid, port, localPSK}` with an **owner-only DACL**. The renderer (and `nucleic-smoke`)
+- hostd writes a rendezvous file `%APPDATA%\Nucleic<channelSuffix>\run\hostd.json` =
+  `{pid, host, port, localPSK, hostID}` with an **owner-only DACL**. The renderer (and `nucleic-smoke`)
   reads it to connect. Stale detection: pid liveness + connect probe.
 - hostd outlives the renderer window while any session is active or the Autoship queue is
   non-empty; the renderer exposes explicit "Quit host". Clean shutdown via
@@ -1018,7 +1079,7 @@ typedef void (*np_state_cb)(void* ctx, const char* state_json); // connect/disco
 
 np_handle*  np_client_create(const char* config_json);   // identity dir, host key pins
 void        np_client_set_callbacks(np_handle*, np_event_cb, np_state_cb, void* ctx);
-int         np_client_connect_local(np_handle*, const char* rendezvous_json); // {host,port,psk}
+int         np_client_connect_local(np_handle*, const char* rendezvous_json); // {host,port,localPSK,hostID}
 int         np_client_connect_remote(np_handle*, const char* endpoint_json);  // D12: LAN/relay/tailnet
 int         np_client_pair(np_handle*, const char* pairing_code);
 int         np_client_send_intent(np_handle*, const char* client_msg_json);
@@ -1060,8 +1121,9 @@ boundary (they are CBOR-coded on the wire). *Landed as `NucleicProtocol/Sync/Pro
 rather than in the DLL — see the item-10 note in the execution status for why, and for the list
 of coder decisions it pins.* Lock it with **golden fixtures**: `fixtures/protocol-abi/` holds paired CBOR↔JSON vectors for every
 message kind. Swift's `ProtocolABIFixtureTests` validates them on every wire-layer platform;
-`NucleicProtocolCTests` validates the actual C veneer on Linux. The C# half (xUnit in
-`windows/NucleicApp.Tests`) joins in item 11, so both language views then gate every change.
+`NucleicProtocolCTests` validates the actual C veneer on Linux. The item-11 C# half (xUnit in
+`windows/NucleicApp.Tests`) now validates the managed lifetime/ownership contract and all golden
+JSON discriminators, so both language views gate protocol changes.
 The envelope already carries protocol versioning — bump fixtures with it.
 
 ---
@@ -1279,10 +1341,11 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 `NucleicHeadless` helper used by both nucleicd and hostd. hostd-specific duties:
 
 - Single-instance mutex; rendezvous file write (owner-only DACL); `SetConsoleCtrlHandler`.
-- Start order: GRDB store → AppStore graph → broker spawn + `session.ensure` →
-  `startSyncServer()` → local renderer listener (loopback TCP, port 0, Noise XXpsk0 with
-  PSK auto-approval — the local analog of `meshAutoApprovePairing`, `Nucleicd.swift:101`)
-  → LAN listener + DNS-SD advertise → relay/tailnet transports per settings.
+- Start order: GRDB store → AppStore graph → broker spawn + `session.ensure` → construct the
+  local renderer listener (loopback TCP, port 0) → pass it into `startSyncServer` beside the
+  enabled remote listeners → arm Noise XXpsk0 and publish the owner-only rendezvous → DNS-SD
+  advertise (item 13). The local PSK auto-approves the first renderer identity; subsequent
+  launches use the host pin learned at readiness.
 - `PowerBlocker` held while sessions active. Windows Job Object on brokerd so it dies with
   hostd.
 - Transports env default: `NUCLEIC_SYNC_TRANSPORTS=lan,relay` (+`tailnet` when configured)
@@ -1293,11 +1356,15 @@ blank-API-key scrub, startup choreography ~lines 142-171) into an internal
 ## 12. Work breakdown
 
 > Progress: items **1–10 are implemented**; item **10** includes the JSON bridge, exhaustive tag
-> surface, all 115 golden CBOR↔JSON vectors, DLL entry points, NIO TCP channel, and shared
-> projection splice adapter. See
+> surface, all 117 golden CBOR↔JSON vectors, DLL entry points, NIO TCP channel, and shared
+> projection splice adapter. Item **11's portable core is implemented** (managed interop,
+> renderer store/connection/launcher/onboarding state, and hostd's local rendezvous), with its
+> live Windows integration gate still pending. Item **12** has its first portable
+> shell/home/session-detail/approval presentation-model slice, while the WinUI project and XAML
+> remain pending. See
 > "Execution status" at the top of this document for per-item verification state,
-> divergences, and known gaps. Items 11–16 remain (item 14 has build-script/CI design groundwork,
-> but the MSIX/release implementation is not done).
+> divergences, and known gaps. Items 13–16 remain after that integration gate (item 14 has
+> build-script/CI design groundwork, but the MSIX/release implementation is not done).
 
 Ordered; items 1–4 are **Darwin-first refactors** verifiable by the existing macOS suite
 and safe to start immediately on macOS hardware.
@@ -1311,7 +1378,7 @@ and safe to start immediately on macOS hardware.
 4. **SandboxEngine seam** — protocol + `ContainerEngine` conformance + retype
    `ContainerManager` and backend references (§3.1). macOS tests must stay green.
 5. **Broker** — `windows/NucleicBroker` full RPC surface (§3.3) + fake-`IWslc` tests. *Done for
-   the compat surface: RPC surface, tests (18/18), and `WslcFacade.cs` rewritten against the real
+   the compat surface: RPC surface, tests (21/21), and `WslcFacade.cs` rewritten against the real
    API and compiling against the real NuGet (§13.2). The D13 internal-COM arm is unwritten but
    unblocked — its entry point is confirmed on hardware (§13.2), and writing it (enumeration,
    reattach, pty) is the next task in the container subsystem, after one `--internal-call` vtable
@@ -1322,16 +1389,21 @@ and safe to start immediately on macOS hardware.
 7. **Control plane** — `NIOByteConn`, gateway plumbing through `ensureRunning`,
    `control-bridge.js` TCP branch (guest contract unchanged).
 8. **hostd** — `NucleicHeadless` factor-out; `Sources/nucleic-hostd/Hostd.swift` (§11);
-   NIO LAN transport + `WindowsDNSSD`.
+   loopback NIO renderer listener + owner-only rendezvous. Remote LAN `WindowsDNSSD` stays in
+   item 13.
 9. **Windows shims** — `WindowsSignals`, `ProcessTree` (+ Job Objects), `FilePermissions`
    (+ shared `SecretFile`), `WindowsEnvironment` (registry PATH, `setenv`), `WindowsFileIO`,
    `PowerBlocker`, `LoginShellEnv/PATH` legs, `NucleicPaths`. (`FileWatcher` turned out not to
    be needed — §4.3.)
 10. **Protocol DLL** — target + C header + JSON bridge + golden fixtures + Swift tests.
 11. **Interop + renderer core** — `NucleicProtocol.Interop`, `HostConnection.cs`,
-    `RendererStore.cs`, `HostdLauncher`, onboarding.
+    `RendererStore.cs`, `HostdLauncher`, onboarding. *Portable core + hostd local endpoint done;
+    real Windows hostd/DLL/managed pairing-relaunch gate and WinUI host hookup remain.*
 12. **Screens** — Home → SessionDetail/Transcript → Composer → Approvals → Projects/
     Settings → Panels (Terminal, Diff, Build&Run, Todos) → RemoteAccess/host picker.
+    *Portable Shell/Home/SessionDetail/approval presentation models and their focused tests are
+    done; the WinUI 3 project, XAML, transcript virtualization, accessibility peers, and all later
+    screens remain.*
 13. **Remote parity** — DNS-SD advertise + QR (reuse the `mintPairingCode()` path), relay
     (portable already), tailnet DLL + `NucleicTailnet` Windows leg.
 14. **Packaging/release** — MSIX projects, appinstaller templates,

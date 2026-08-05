@@ -90,7 +90,7 @@ final class CarbonViewerWindowController: NSObject, NSWindowDelegate {
     /// Open (or refocus) the viewer. One window per app — reopening brings it forward.
     func open(store: AppStore) {
         if let window {
-            window.makeKeyAndOrderFront(nil)
+            window.guardedMakeKeyAndOrderFront()
             return
         }
         let content = CarbonViewerView()
@@ -105,7 +105,7 @@ final class CarbonViewerWindowController: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
-        window.makeKeyAndOrderFront(nil)
+        window.guardedMakeKeyAndOrderFront()
         self.window = window
     }
 

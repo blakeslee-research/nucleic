@@ -68,10 +68,17 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
     /// the controller derived from the session (effort, appendSystemPrompt, …).
     private let runLock = NSLock()
     private var capturedRun: RunSpec?
+    private var capturedResume: ResumeSpec?
+    private let shutdownState = ShutdownState()
     var lastRun: RunSpec? {
         runLock.lock(); defer { runLock.unlock() }
         return capturedRun
     }
+    var lastResume: ResumeSpec? {
+        runLock.lock(); defer { runLock.unlock() }
+        return capturedResume
+    }
+    var shutdownCount: Int { shutdownState.count }
 
     convenience init(
         now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) },
@@ -108,7 +115,8 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
     }
 
     func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        AsyncThrowingStream { continuation in
+        runLock.lock(); capturedResume = resume; runLock.unlock()
+        return AsyncThrowingStream { continuation in
             let emitter = Emitter(
                 sessionID: resume.sessionID, backend: Self.id, continuation: continuation, now: now)
             let task = Task {
@@ -133,7 +141,22 @@ final class ScriptedBackend: AgentBackend, @unchecked Sendable {
 
     func interrupt() async {}
     func shutdown() async {
+        shutdownState.increment()
         inputContinuation.finish()
         await approvals.cancelOutstanding(reason: "shutdown")
+    }
+}
+
+private final class ShutdownState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    func increment() {
+        lock.lock(); value += 1; lock.unlock()
     }
 }

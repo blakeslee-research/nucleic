@@ -287,6 +287,12 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         func stopTrackingFocus() {
             focusObservers.forEach(NotificationCenter.default.removeObserver)
             focusObservers.removeAll()
+            // Hand the window back at the normal level. A window level is sticky — it stays
+            // wherever it was last set until someone sets it back — so tearing down while
+            // Settings is key would strand the window floating with no observer left to lower
+            // it, and SwiftUI reuses that same window on the next open. The user would see a
+            // Settings window that stays on top of everything and can't be sent behind.
+            window?.level = .normal
             window = nil
         }
     }
@@ -1686,6 +1692,7 @@ private func copyToPasteboard(_ value: String) {
 /// "which GitHub account is Nucleic acting as", that one is "which credential and transport does git
 /// use". A user who signs in should never need to open the second.
 private struct GitHubSignInSection: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     /// The GitHub OAuth App client id browser sign-in runs against, when the user supplies their own.
     /// Public (the device flow has no secret), so it's an ordinary preference — see `GitHubOAuth`.
@@ -1737,11 +1744,14 @@ private struct GitHubSignInSection: View {
         // Reconcile the flag against the store: a token cleared from under it (an applied credential
         // bundle, a Keychain reset) must not leave this claiming an account that isn't there.
         .onAppear { signedIn = GitHubOAuth.isSignedIn }
+        .task { if signedIn { await store.refreshGitHubViewer() } }
     }
 
     @ViewBuilder private var signedInRow: some View {
         HStack {
-            Label("Signed in to GitHub", systemImage: "checkmark.seal.fill")
+            Label(
+                store.githubViewerLogin.map { "Signed in as \($0)" } ?? "Signed in to GitHub",
+                systemImage: "checkmark.seal.fill")
                 .foregroundStyle(.green)
             Spacer()
             Button("Sign out", role: .destructive) { signOut() }
@@ -1836,6 +1846,7 @@ private struct GitHubSignInSection: View {
     /// SSH or Nucleic-managed key keeps that transport and just gains the API token `gh` wants.
     private func finishSignIn(token: String) {
         GitHubCredentialStore.saveToken(token)
+        store.githubCredentialsDidChange()
         if GitHubAuthMode(rawValue: modeRaw) ?? .none == .none {
             modeRaw = GitHubAuthMode.token.rawValue
         }
@@ -1847,6 +1858,7 @@ private struct GitHubSignInSection: View {
     private func signOut() {
         cancelSignIn()
         GitHubCredentialStore.deleteToken()
+        store.githubCredentialsDidChange()
         signedIn = false
         error = nil
     }
@@ -1890,6 +1902,7 @@ private struct ManagedGitSSHConfigSection: View {
 /// preferences. The Nucleic-managed key never surfaces its private half — only its public key can
 /// be copied or exported.
 private struct GitHubAccessSection: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
     @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
@@ -1978,12 +1991,14 @@ private struct GitHubAccessSection: View {
         } else if tokenStored {
             storedRow(label: "Token saved") {
                 GitHubCredentialStore.deleteToken()
+                store.githubCredentialsDidChange()
                 refreshStoredFlags()
             }
         } else {
             SecureField("Personal access token", text: $tokenDraft)
             Button("Save token") {
                 GitHubCredentialStore.saveToken(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                store.githubCredentialsDidChange()
                 // A hand-pasted token supersedes whatever sign-in left behind, so the GitHub section
                 // must stop claiming an account connection for it.
                 signedIn = false
@@ -2664,6 +2679,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultOrchestraMaxWorkersKey) private var defaultOrchestraMaxWorkers = ModelCatalog.fallbackOrchestraMaxWorkers
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
+    @AppStorage(ModelCatalog.contextSwitchEnabledKey) private var contextSwitchEnabled = false
     @AppStorage(ModelCatalog.defaultIntelligenceLevelKey) private var defaultIntelligenceLevel =
         IntelligenceLevel.fallback.rawValue
     @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var intelligencePinnedProvider = ""
@@ -2738,6 +2754,45 @@ private struct AgentsSettingsTab: View {
                         + "overpowered model for a simple task. Turn off to pick model and "
                         + "effort manually.")
                     .settingsCaption()
+                Toggle("Offer context switches", isOn: $contextSwitchEnabled)
+                Text(
+                    "When a chat's work drifts to a different kind of task, offer to hand the "
+                        + "chat over to the better-fit model.")
+                    .settingsCaption()
+                if !contextSwitchEnabled {
+                    DisclosureGroup(
+                        "Canary log (\(store.contextSwitchCanaryEvents.count) would-have-offered)")
+                    {
+                        if store.contextSwitchCanaryEvents.isEmpty {
+                            Text(
+                                "No would-have-offered events yet. Detection stays local and "
+                                    + "records no prompt or reply text.")
+                                .settingsCaption()
+                        } else {
+                            ForEach(store.contextSwitchCanaryEvents.suffix(5).reversed()) { event in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(
+                                        "\(contextSwitchPurposeName(event.fromPurpose)) → "
+                                            + "\(contextSwitchPurposeName(event.toPurpose)) · "
+                                            + "\(ModelCatalog.displayName(event.model)) · "
+                                            + ModelCatalog.effortDisplayName(event.effort))
+                                        .font(.caption.weight(.medium))
+                                    Text(
+                                        "\(event.trigger == .draft ? "Draft" : "Turn end") · "
+                                            + "\(event.confidence.uppercased()) via \(event.source): "
+                                            + event.reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        Text(ContextSwitchCanaryLog.logFileURL.path)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .textSelection(.enabled)
+                    }
+                }
                 if intelligenceSliderEnabled {
                     Picker("Default level", selection: $defaultIntelligenceLevel) {
                         ForEach(IntelligenceLevel.allCases) { level in
@@ -2880,6 +2935,7 @@ private struct AgentsSettingsTab: View {
         // from it), so these two have to push as well as persist — turning the slider off here
         // must retire the phone's rail too, not just this Mac's.
         .onChange(of: intelligenceSliderEnabled) { _, _ in pushDefaults() }
+        .onChange(of: contextSwitchEnabled) { _, _ in pushDefaults() }
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
         .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
     }
@@ -2962,6 +3018,7 @@ private struct AgentsSettingsTab: View {
         store.defaultIntelligenceLevel =
             IntelligenceLevel(rawValue: defaultIntelligenceLevel) ?? .fallback
         store.intelligenceRoutingEnabled = intelligenceSliderEnabled
+        store.contextSwitchEnabled = contextSwitchEnabled
         store.intelligencePinnedProvider =
             intelligencePinnedProvider.isEmpty
                 ? nil : BackendID(rawValue: intelligencePinnedProvider)
@@ -2969,6 +3026,10 @@ private struct AgentsSettingsTab: View {
         // The rail a paired phone renders is projected from exactly the values just pushed, so
         // re-resolve and fan it out now rather than waiting for the next provider/quota poll.
         store.refreshRemoteIntelligenceCatalogAfterSettingsChange()
+    }
+
+    private func contextSwitchPurposeName(_ rawValue: String) -> String {
+        PromptPurpose(rawValue: rawValue)?.displayName ?? rawValue
     }
 
     /// Toggle binding for one provider's status monitoring: reads/writes the live store set
@@ -2986,9 +3047,12 @@ private struct AgentsSettingsTab: View {
 }
 
 /// Usage: the subscription-limit gauges from the home dashboard, gathered into Settings so
-/// they're checkable without leaving the panel. Both are the same cards the home view shows:
-/// `QuotaCard` reads `AppStore.subscriptionUsage` (Claude) and `CodexUsageCard` reads
-/// `AppStore.codexUsage` (Codex), each falling back to its own placeholder before data lands.
+/// they're checkable without leaving the panel. All three are the same cards the home view
+/// shows: `QuotaCard` reads `AppStore.subscriptionUsage` (Claude), `CodexUsageCard` reads
+/// `AppStore.codexUsage` (Codex), and `GrokUsageCard` reads `AppStore.grokUsage` (Grok), each
+/// falling back to its own placeholder before data lands. Unlike the dashboard, which hides a
+/// provider's card until it reports, every card shows here — this is where you come to check
+/// whether a provider is reporting at all.
 /// Not a `Form`: the pane shows the dashboard cards verbatim so the two views stay identical.
 private struct UsageSettingsTab: View {
     var body: some View {
@@ -2999,6 +3063,7 @@ private struct UsageSettingsTab: View {
 
                 QuotaCard(title: "Claude")
                 CodexUsageCard()
+                GrokUsageCard()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
