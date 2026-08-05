@@ -235,7 +235,7 @@ struct SessionDetailView: View {
     @ViewBuilder
     private var interruptShortcut: some View {
         if store.canControl, summary?.status == .running {
-            Button("Interrupt") { store.interrupt(sessionID) }
+            Button("Interject") { store.interrupt(sessionID) }
                 .keyboardShortcut(".", modifiers: .command)
                 .opacity(0)
                 .accessibilityHidden(true)
@@ -534,7 +534,7 @@ struct SessionDetailView: View {
             }
         }
         if summary.status == .running {
-            Button { store.interrupt(sessionID) } label: { Label("Interrupt", systemImage: "stop.circle") }
+            Button { store.interrupt(sessionID) } label: { Label("Interject", systemImage: "stop.circle") }
         }
         Section {
             Button { showIntegrate = true } label: { Label("Integrate…", systemImage: "arrow.triangle.merge") }

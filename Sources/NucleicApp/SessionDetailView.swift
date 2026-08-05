@@ -3442,16 +3442,16 @@ struct SessionDetailView: View {
                     }
                     .padding(.trailing, sendButtonWidth + 8)
                     // Rather than sitting in its own row inset by the same trailing padding as
-                    // the pills above, Interrupt overlaps the reserved send-button gutter next
+                    // the pills above, Interject overlaps the reserved send-button gutter next
                     // to the bottom pill — nothing else lives there, so it can cut into it.
                     if store.openHostID == nil {
-                        Button("Interrupt") {
+                        Button("Interject") {
                             Task { await store.interruptOpenSessionAndSendQueue() }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .tint(.red)
-                        .help("Interrupt the current run and send the queued messages now")
+                        .help("Interject: interrupt the current run and send the queued messages now")
                     }
                 }
             }
