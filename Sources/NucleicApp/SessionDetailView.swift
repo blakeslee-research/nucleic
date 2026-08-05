@@ -50,6 +50,10 @@ struct SessionDetailView: View {
     @State private var floatingComposerHeight: CGFloat = 0
     @State private var renaming = false
     @State private var renameDraft = ""
+    /// The chat whose in-flight subagent card the user has waved off. Keyed by session (rather
+    /// than a bool) so dismissing in one chat doesn't silence another's fan-out; cleared when the
+    /// wave settles, so the next one announces itself. See `visibleSubagentProgress`.
+    @State private var subagentBarDismissed: SessionID?
     @State private var summaryExpanded = false
     /// Which chat `summaryExpanded` currently describes. Lets the status handler tell a
     /// genuine live turn-transition (animate the card open) from the status delta of a chat
@@ -1652,8 +1656,27 @@ struct SessionDetailView: View {
 
     private var header: some View {
         HStack {
+            // A worker chat is reached by clicking into it from its parent's Subagents panel, and
+            // it's hidden from the sidebar — so without this there is no way back out except
+            // finding the parent by hand. Sits where a navigation back button would.
+            if let parent = spawningParent {
+                Button { store.openSession(parent) } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(AppTheme.orchestra)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("[", modifiers: .command)
+                .help("Back to “\(parent.title)”")
+                .accessibilityLabel("Back to parent chat")
+            }
             VStack(alignment: .leading, spacing: 2) {
-                Text(session?.title ?? "Session").font(.headline)
+                HStack(spacing: 6) {
+                    Text(session?.title ?? "Session").font(.headline)
+                    if spawningParent != nil { subagentBadge }
+                }
                 if let s = session {
                     HStack(spacing: 6) {
                         Circle().fill(palette.status(s.status, disposition: s.lastTurnDisposition))
@@ -1682,6 +1705,25 @@ struct SessionDetailView: View {
         }
         .padding(12)
         .background(DetailSurface(layer: .inner))
+    }
+
+    /// The chat that spawned this one, when the open session is an Orchestra worker
+    /// (`spawnedBySessionID`). Nil for a user-started chat — which is what hides the back button
+    /// and the badge everywhere else. Subagent lineage isn't carried on the wire, so this only
+    /// ever resolves for a local worker, exactly the one you can navigate to.
+    private var spawningParent: SessionSummary? {
+        guard let parent = session?.spawnedBySessionID else { return nil }
+        return store.summaries.first { $0.id == parent }
+    }
+
+    /// Names what this chat is, since a worker session otherwise looks like any other chat while
+    /// being invisible in the sidebar and owned by a parent turn.
+    private var subagentBadge: some View {
+        Text("Subagent")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(AppTheme.orchestra)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(AppTheme.orchestra.opacity(0.14), in: Capsule())
     }
 
     private func summaryCardView() -> some View {
@@ -2957,10 +2999,31 @@ struct SessionDetailView: View {
     }
 
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
-    /// a hang alert, a lock-contention card, a context-switch offer, or any combination.
+    /// a hang alert, a lock-contention card, a context-switch offer, a subagent fan-out in
+    /// flight, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
-            || visibleContextSwitchOffer != nil
+            || visibleContextSwitchOffer != nil || visibleSubagentProgress != nil
+    }
+
+    /// This chat's in-flight Orchestra workers, or nil when none are running.
+    ///
+    /// Scoped to the *current wave* (see `SubagentProgress.currentWave`) so a long-lived chat
+    /// that has spawned workers all afternoon reports on the fan-out happening now. A peer-owned
+    /// chat is excluded: subagent lineage isn't carried on the wire, so a remote chat's workers
+    /// aren't ours to count or to open.
+    private var workingSubagents: SubagentProgress? {
+        guard !isArchived, store.openHostID == nil, let id = session?.id else { return nil }
+        let progress = SubagentProgress.currentWave(store.subagentSummaries(for: id))
+        return progress.isActive ? progress : nil
+    }
+
+    /// The same, minus a wave the user has waved off. Purely informational, so unlike the other
+    /// reveal cards it can be dismissed; the dismissal is keyed to the chat and cleared when the
+    /// wave settles, so the *next* fan-out announces itself again.
+    private var visibleSubagentProgress: SubagentProgress? {
+        guard subagentBarDismissed != session?.id else { return nil }
+        return workingSubagents
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3042,25 +3105,12 @@ struct SessionDetailView: View {
     }
 
     /// Turns a tool name into a present-progressive status line — "Read" → "Reading…",
-    /// mirroring the past-tense families in `ConversationIntelligence`. Unknown tools
-    /// fall back to "Running <name>…" so we never guess a malformed gerund.
+    /// mirroring the past-tense families in `ConversationIntelligence`. The table lives in
+    /// `SessionActivity` because the Subagents panel's per-worker line needs the same words: the
+    /// chat you're looking at and the workers listed beside it should describe a `Bash` call
+    /// identically.
     private static func gerund(for name: String) -> String {
-        switch name {
-        case "Read":                                 return "Reading…"
-        case "Write":                                return "Writing…"
-        case "Edit", "MultiEdit", "NotebookEdit":    return "Editing…"
-        case "Bash", "BashOutput":                   return "Running…"
-        case "Grep", "Glob":                         return "Searching…"
-        case "WebFetch":                             return "Fetching…"
-        case "WebSearch":                            return "Searching the web…"
-        case "Task":                                 return "Delegating…"
-        case MCPApprovalServer.qualifiedHostExecToolName:
-                                                     return "Running a command on host…"
-        // The VM/container tools name where the work is happening ("Running on a macOS VM…")
-        // rather than echoing their `mcp__nucleic__…` wire name.
-        default:                                     return SandboxToolDisplay.gerund(for: name)
-                                                         ?? "Running \(name)…"
-        }
+        SessionActivity.verb(forTool: name) + "…"
     }
 
     private var isBusy: Bool {
@@ -3168,6 +3218,15 @@ struct SessionDetailView: View {
                 // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
                 // permission request grows the same glass instead of opening a second surface.
                 VStack(spacing: 8) {
+                    // Informational, so it sits furthest from the composer: anything below it in
+                    // this stack is something the turn is actually blocked on.
+                    if let progress = visibleSubagentProgress {
+                        SubagentsWorkingBar(
+                            progress: progress,
+                            onView: { panels.revealSubagents() },
+                            onDismiss: { subagentBarDismissed = session?.id })
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     if let offer = visibleContextSwitchOffer {
                         ContextSwitchBar(
                             offer: offer,
@@ -3281,6 +3340,16 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
+        // The subagent card grows and retires the same glass as a wave starts and finishes; its
+        // counts change constantly while it's up, so the animation keys on presence, not content.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: visibleSubagentProgress != nil)
+        // A wave that has fully settled re-arms the card for the next fan-out — a dismissal is
+        // "not this one", not "never again in this chat".
+        .onChange(of: workingSubagents == nil) { _, quiet in
+            if quiet, subagentBarDismissed == session?.id { subagentBarDismissed = nil }
+        }
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
         // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
@@ -4727,6 +4796,93 @@ struct LockContentionBanner: View {
 /// Nothing here touches the process: Kill routes to the backend's tree-reap, Keep waiting just
 /// closes the alert and lets the command run on. The alert also retires itself if the command
 /// starts producing output again or exits before the user answers.
+/// The composer's "your workers are out there" card: shown while this chat has Orchestra
+/// subagents in flight, in the same glass slot as a permission request.
+///
+/// A fan-out is the one kind of work whose progress is invisible from the chat it was launched
+/// from — the parent turn sits blocked in `nucleic_supervise` with nothing to say, while the real
+/// work happens in sessions hidden from the sidebar. This card is where that shows up: how many
+/// are working, how many have reported back, whether any of them is itself blocked on the user,
+/// and one button to go look at them.
+///
+/// Unlike the other reveal cards it asks for nothing — it's dismissible, and it retires by itself
+/// when the last worker settles.
+struct SubagentsWorkingBar: View {
+    @Environment(\.appPalette) private var palette
+    let progress: SubagentProgress
+    let onView: () -> Void
+    let onDismiss: () -> Void
+
+    private let accent = AppTheme.orchestra
+
+    private var headline: String {
+        progress.running == 1
+            ? "A subagent is working" : "\(progress.running) subagents are working in parallel"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill").foregroundStyle(accent)
+                Text(headline)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(accent)
+                Spacer(minLength: 8)
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AppTheme.softText)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Hide until the next fan-out")
+                .accessibilityLabel("Hide subagent progress")
+            }
+            Text(
+                "This turn is waiting for them to report back. "
+                    + (progress.blocked > 0
+                        ? "\(progress.blocked) of them \(progress.blocked == 1 ? "is" : "are") "
+                            + "blocked on you."
+                        : "You can watch their work while they run."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                // Determinate whenever the wave's size is known — "3 of 7" is the metric that
+                // actually says how far along a fan-out is, where a spinner says only "still".
+                if let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                        .tint(accent)
+                        .frame(maxWidth: 140)
+                }
+                Text(progress.summary)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(AppTheme.softText)
+                Spacer(minLength: 8)
+                Button(action: onView) {
+                    Label("View subagents", systemImage: "sidebar.right")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(accent)
+                .help("Open the Subagents panel and watch them work")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Same reasoning as the alert cards below: a tint tuned for the flat transcript washes
+        // out inside the composer's glass, so the gold needs more ink here to read as gold.
+        .background(accent.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10).strokeBorder(accent.opacity(0.5), lineWidth: 1))
+    }
+}
+
 struct ProcessStallBar: View {
     @Environment(\.appPalette) private var palette
     let stall: ProcessStallNote

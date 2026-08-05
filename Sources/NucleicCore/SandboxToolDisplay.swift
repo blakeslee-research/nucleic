@@ -14,6 +14,14 @@ import NucleicProtocol
 /// tool-block summary lines — routes its label through here so the same call reads the same way
 /// everywhere, and so a new tool is named in exactly one place.
 ///
+/// The Orchestra tools (`nucleic_subagent`, `nucleic_delegate_plan`, `nucleic_supervise`, …) ride
+/// along for the same reason: they arrive over the same MCP prefix, and a status line reading
+/// "Running mcp__nucleic__nucleic_supervise…" says nothing about the fact that the session is
+/// blocked waiting on its workers. The same goes for the rest of Nucleic's own tool surface that
+/// arrives this way — asking the user a question, the mesh messaging trio, and `nucleic_monitor` —
+/// so that every tool advertised by ``MCPApprovalServer`` has a name here rather than only the
+/// ones that happen to escape the sandbox.
+///
 /// `host_exec` is deliberately absent: it already has bespoke phrasing and a structured card of
 /// its own (``HostExecToolCard``), and folding it in here would fight that.
 public enum SandboxToolDisplay {
@@ -56,6 +64,16 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.linuxVMComputerToolName,
              MCPApprovalServer.linuxVMComputerBatchToolName:    "Linux VM screen"
         case MCPApprovalServer.linuxContainerToolName:          "Linux container"
+        case MCPApprovalServer.orchestraSubagentToolName:       "Subagent"
+        case MCPApprovalServer.orchestraPlanToolName:           "Delegation plan"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising subagents"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to subagent"
+        case MCPApprovalServer.orchestraAskSupervisorToolName:  "Question for supervisor"
+        case MCPApprovalServer.askUserToolName:                 "Question for you"
+        case MCPApprovalServer.meshSendMessageToolName:         "Mesh message"
+        case MCPApprovalServer.meshSubscribeTopicToolName:      "Mesh topic"
+        case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message"
+        case MCPApprovalServer.monitorToolName:                 "Monitor"
         default:                                                 nil
         }
     }
@@ -85,6 +103,22 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.macVMOperatorToolName:           "Waiting for you to drive the VM…"
         case MCPApprovalServer.macVMControlToolName:            "Managing the macOS VM…"
         case MCPApprovalServer.linuxVMControlToolName:          "Managing the Linux VM…"
+        // The orchestra pair that *blocks* — spawning a worker and draining worker events — says
+        // so, since "waiting" is the whole reason the session looks idle while it runs.
+        case MCPApprovalServer.orchestraSubagentToolName:       "Delegating to a subagent…"
+        case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to subagents…"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on subagents…"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a subagent…"
+        case MCPApprovalServer.orchestraAskSupervisorToolName:  "Asking the supervisor…"
+        // Both of these park the session on a human, which is the one thing a "working" row that
+        // said "Running…" would hide: nothing is going to move until someone answers.
+        case MCPApprovalServer.askUserToolName:                 "Waiting on your answer…"
+        case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message…"
+        case MCPApprovalServer.meshSendMessageToolName:         "Sending a mesh message…"
+        case MCPApprovalServer.meshSubscribeTopicToolName:      "Subscribing to a topic…"
+        // Arming returns immediately — the watch itself runs outside the turn — so this is a
+        // moment, not a wait.
+        case MCPApprovalServer.monitorToolName:                 "Arming a monitor…"
         default:                                                 nil
         }
     }
@@ -104,6 +138,18 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.macVMOperatorToolName:           ("macvmoperator", "Asked you to drive the VM")
         case MCPApprovalServer.macVMControlToolName:            ("macvmcontrol", "Managed the macOS VM")
         case MCPApprovalServer.linuxVMControlToolName:          ("linuxvmcontrol", "Managed the Linux VM")
+        // Shares `Task`/`Agent`'s bucket and verb (see `ConversationIntelligence.familyKind`) so a
+        // turn that spawns workers both ways still reads as one run of subagents.
+        case MCPApprovalServer.orchestraSubagentToolName:       ("task", HeuristicSummary.subagentVerb)
+        case MCPApprovalServer.orchestraPlanToolName:           ("delegateplan", "Delegated a plan")
+        case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on subagents")
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a subagent")
+        case MCPApprovalServer.orchestraAskSupervisorToolName:  ("asksupervisor", "Asked the supervisor")
+        case MCPApprovalServer.askUserToolName:                 ("askuser", "Asked you")
+        case MCPApprovalServer.meshSendMessageToolName:         ("meshsend", "Sent a mesh message")
+        case MCPApprovalServer.meshSubscribeTopicToolName:      ("meshsubscribe", "Subscribed to a topic")
+        case MCPApprovalServer.meshWaitForMessageToolName:      ("meshwait", "Waited for a mesh message")
+        case MCPApprovalServer.monitorToolName:                 ("monitor", "Armed a monitor")
         default:                                                 nil
         }
     }
@@ -123,6 +169,17 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.macVMOperatorToolName:           "hand.raised"
         case MCPApprovalServer.macVMControlToolName,
              MCPApprovalServer.linuxVMControlToolName:          "power"
+        case MCPApprovalServer.orchestraSubagentToolName:       "person.2"
+        case MCPApprovalServer.orchestraPlanToolName:           "person.3.sequence"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "eye"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "arrowshape.turn.up.left"
+        case MCPApprovalServer.orchestraAskSupervisorToolName:  "questionmark.bubble"
+        // Distinct from the supervisor's bubble: this one is pointed at a person.
+        case MCPApprovalServer.askUserToolName:                 "person.crop.circle.badge.questionmark"
+        case MCPApprovalServer.meshSendMessageToolName:         "paperplane"
+        case MCPApprovalServer.meshSubscribeTopicToolName:      "dot.radiowaves.left.and.right"
+        case MCPApprovalServer.meshWaitForMessageToolName:      "tray.and.arrow.down"
+        case MCPApprovalServer.monitorToolName:                 "waveform.path.ecg"
         default:                                                 nil
         }
     }
@@ -167,6 +224,44 @@ public enum SandboxToolDisplay {
         // Takes no arguments: nothing to print beside the label.
         case MCPApprovalServer.macVMClearNotificationsToolName:
             return nil
+
+        // The task label is what the worker was sent off to do — the prompt is the card's body,
+        // not its headline.
+        case MCPApprovalServer.orchestraSubagentToolName:
+            return arg("task").map(singleLine)
+
+        case MCPApprovalServer.orchestraPlanToolName:
+            return planSummary(input)
+
+        // Scoped to one batch or draining every worker; either way the count isn't known until
+        // the call returns, so the scope is all there is to say up front.
+        case MCPApprovalServer.orchestraSuperviseToolName:
+            return arg("batch").map { "batch \(singleLine($0))" } ?? "all workers"
+
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:
+            return arg("reply").map(singleLine)
+
+        case MCPApprovalServer.orchestraAskSupervisorToolName:
+            return arg("question").map(singleLine)
+
+        // What's actually being asked, rather than "1 item" for the `questions` array a generic
+        // fallback would print.
+        case MCPApprovalServer.askUserToolName:
+            return questionSummary(input)
+
+        case MCPApprovalServer.meshSendMessageToolName:
+            return messageSummary(input)
+
+        case MCPApprovalServer.meshSubscribeTopicToolName:
+            return arg("topic").map { "#\(singleLine($0))" }
+
+        // A wait scoped to one topic is a different wait from a wait for anything addressed to this
+        // session, and the row is the only place that distinction shows.
+        case MCPApprovalServer.meshWaitForMessageToolName:
+            return arg("topic").map { "#\(singleLine($0))" } ?? "any message"
+
+        case MCPApprovalServer.monitorToolName:
+            return monitorSummary(input)
 
         default:
             return nil
@@ -267,6 +362,71 @@ public enum SandboxToolDisplay {
         }
         guard let subject else { return op }
         return "\(op) — \(subject)"
+    }
+
+    /// A delegation plan as "7 tasks in 3 batches", falling back to the plan prose when the call
+    /// carries no batches. The shape — how much work is fanning out, and in how many waves — is
+    /// what makes one plan call different from another; the prose is the card's body.
+    private static func planSummary(_ input: JSONValue) -> String? {
+        let batches = input["batches"]?.arrayValue ?? []
+        let tasks = batches.reduce(0) { $0 + ($1["tasks"]?.arrayValue?.count ?? 0) }
+        guard tasks > 0 else {
+            guard let plan = input["plan"]?.stringValue else { return nil }
+            let trimmed = plan.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : singleLine(trimmed)
+        }
+        let taskPhrase = "\(tasks) task\(tasks == 1 ? "" : "s")"
+        guard batches.count > 1 else { return taskPhrase }
+        return "\(taskPhrase) in \(batches.count) batches"
+    }
+
+    /// An `nucleic_ask_user` call as the question itself — the thing the user is about to be asked,
+    /// which is the whole content of the call. Several questions arrive as one prompt, so the first
+    /// one leads and the rest are counted rather than concatenated into an unreadable run-on.
+    private static func questionSummary(_ input: JSONValue) -> String? {
+        let questions = input["questions"]?.arrayValue ?? []
+        let texts = questions.compactMap {
+            $0["question"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        .filter { !$0.isEmpty }
+        guard let first = texts.first else { return nil }
+        guard texts.count > 1 else { return singleLine(first) }
+        return "\(singleLine(first)) (+\(texts.count - 1) more)"
+    }
+
+    /// A mesh send as "where — what": the destination (a `#topic` broadcast, or a host, or a
+    /// specific session on one) and the opening of the body. Which of the two destinations was used
+    /// is the first thing to know about the call, since broadcasting and addressing one session are
+    /// different acts.
+    private static func messageSummary(_ input: JSONValue) -> String? {
+        func arg(_ key: String) -> String? {
+            guard let value = input[key]?.stringValue else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let destination: String? = {
+            if let topic = arg("topic") { return "#\(topic)" }
+            guard let host = arg("to") else { return nil }
+            return arg("session").map { "\(host)/\($0)" } ?? host
+        }()
+        let body = arg("body").map { clip(singleLine($0), limit: 60) }
+        let parts = [destination, body].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " — ")
+    }
+
+    /// A monitor as what it's watching. The `description` is the label every delivered event carries,
+    /// so it's the name the user will see again later; the source (the shell pipeline, or the socket)
+    /// is the fallback when the call didn't bother with one.
+    private static func monitorSummary(_ input: JSONValue) -> String? {
+        func arg(_ key: String) -> String? {
+            guard let value = input[key]?.stringValue else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let description = arg("description") { return singleLine(description) }
+        if let command = arg("command") { return "$ \(singleLine(command))" }
+        if let url = input["ws"]?["url"]?.stringValue, !url.isEmpty { return url }
+        return nil
     }
 
     /// A VM lifecycle op as a phrase rather than a bare verb, so "suspend" reads as an action

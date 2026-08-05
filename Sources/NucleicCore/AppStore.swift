@@ -7880,6 +7880,38 @@ public final class AppStore: ConflictArbiter {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
+    /// The session whose workers a chat's Subagents panel should list: its own id for an ordinary
+    /// chat, and the *root* of the lineage for a worker — so drilling into a subagent keeps showing
+    /// the whole fan-out (its siblings included) rather than emptying the panel out.
+    public func subagentAnchor(for sessionID: SessionID) -> SessionID {
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else { return sessionID }
+        return summary.rootSpawnedBySessionID ?? summary.spawnedBySessionID ?? sessionID
+    }
+
+    /// Whether the open chat has a Subagents panel worth showing — it spawned workers, or it *is*
+    /// one (in which case the panel lists its lineage). Drives the panel's auto-hide/restore as the
+    /// user clicks between chats; see `PanelLayoutStore.syncSubagents(hasSubagents:)`.
+    public var openSessionHasSubagents: Bool {
+        guard let openSessionID else { return false }
+        let anchor = subagentAnchor(for: openSessionID)
+        return summaries.contains {
+            $0.rootSpawnedBySessionID == anchor || $0.spawnedBySessionID == anchor
+        }
+    }
+
+    /// What each *subagent* session is doing right now — the live line the Subagents panel shows
+    /// per worker, folded from the event batches already flowing through `ingestUI`. Only workers
+    /// are tracked: the open chat narrates itself through the transcript, and writing a value per
+    /// streamed chunk for every session would wake every observer of the store for lines nobody
+    /// reads. Cleared when a worker's turn ends (see `SessionActivity.advanced(from:by:)`).
+    public private(set) var sessionActivities: [SessionID: SessionActivity] = [:]
+
+    /// What `sessionID` is doing right now, if it's a worker mid-turn. Nil for an ordinary chat, a
+    /// worker between turns, and any session whose events predate this record.
+    public func activity(for sessionID: SessionID) -> SessionActivity? {
+        sessionActivities[sessionID]
+    }
+
     // MARK: - Session lifecycle
 
     /// Create a randomly-named chat under a project and open it. The session's
@@ -9148,6 +9180,7 @@ public final class AppStore: ConflictArbiter {
         if openSessionID == id { openContextSwitchOffer = nil }
         persistedSessionRecords[id] = nil
         persistedPendingApprovals[id] = nil
+        sessionActivities[id] = nil  // nothing left to be doing anything
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
         nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
@@ -9956,6 +9989,17 @@ public final class AppStore: ConflictArbiter {
         persistedSessionRecords[sessionID] = snapshot.session
         persistedPendingApprovals[sessionID] = snapshot.pendingApprovals
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        // The Subagents panel's live line: what this worker is doing *right now*, folded out of the
+        // batch we already have in hand. Workers only — a chat you're looking at narrates itself in
+        // the transcript, and a value written per streamed chunk for every session would wake every
+        // observer of the store for lines nobody reads. The fold keeps the existing value when the
+        // batch says the same thing, so a streaming turn writes here only when the reading changes.
+        if snapshot.session.spawnedBySessionID != nil {
+            let current = sessionActivities[sessionID]
+            let next = SessionActivity.advanced(
+                from: current, by: batch, relativeTo: snapshot.session.worktreePath)
+            if next != current { sessionActivities[sessionID] = next }
+        }
         // This batch may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
         // arms the countdown; a turn starting cancels it.

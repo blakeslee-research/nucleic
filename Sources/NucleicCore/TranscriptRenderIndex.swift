@@ -1261,6 +1261,14 @@ extension TranscriptRenderIndex.Record {
       case "Task", "Agent": ["description", "prompt"]
       case MCPApprovalServer.qualifiedHostExecToolName: ["command"]
       case MCPApprovalServer.qualifiedOrchestraSubagentToolName: ["task", "prompt"]
+      case MCPApprovalServer.qualifiedOrchestraPlanToolName: ["plan"]
+      case MCPApprovalServer.qualifiedOrchestraSuperviseToolName: ["batch"]
+      case MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName: ["reply", "worker_id"]
+      case MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName: ["question"]
+      case MCPApprovalServer.qualifiedMeshSendMessageToolName: ["topic", "to", "body"]
+      case MCPApprovalServer.qualifiedMeshSubscribeTopicToolName: ["topic"]
+      case MCPApprovalServer.qualifiedMeshWaitForMessageToolName: ["topic"]
+      case MCPApprovalServer.qualifiedMonitorToolName: ["description", "command"]
       default: ["command", "file_path", "path", "query", "pattern", "description", "task"]
       }
     for key in preferredKeys {
@@ -1294,6 +1302,14 @@ extension TranscriptRenderIndex.Record {
       case "Task", "Agent": "description"
       case MCPApprovalServer.qualifiedHostExecToolName: "command"
       case MCPApprovalServer.qualifiedOrchestraSubagentToolName: "task"
+      case MCPApprovalServer.qualifiedOrchestraPlanToolName: "plan"
+      case MCPApprovalServer.qualifiedOrchestraSuperviseToolName: "batch"
+      case MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName: "reply"
+      case MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName: "question"
+      case MCPApprovalServer.qualifiedMeshSendMessageToolName: "body"
+      case MCPApprovalServer.qualifiedMeshSubscribeTopicToolName,
+        MCPApprovalServer.qualifiedMeshWaitForMessageToolName: "topic"
+      case MCPApprovalServer.qualifiedMonitorToolName: "description"
       default: "detail"
       }
     return .object([key: .string(detail)])

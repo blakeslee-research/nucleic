@@ -1,0 +1,99 @@
+import Foundation
+import NucleicCore
+import Testing
+
+@testable import NucleicApp
+
+/// The counts behind the Subagents panel's header line and the composer's working card. Both
+/// surfaces read the same struct, so these pin the arithmetic once for both.
+@Suite("Subagent progress")
+struct SubagentProgressTests {
+
+    /// A worker session as the list projection sees it: only status/disposition/timing matter to
+    /// the tally.
+    private func worker(
+        _ name: String,
+        status: SessionStatus,
+        disposition: TurnDisposition? = nil,
+        pendingApprovals: Int = 0,
+        createdAt: TimeInterval
+    ) -> SessionSummary {
+        let session = Session(
+            id: SessionID(rawValue: name),
+            projectID: ProjectID(rawValue: "p"),
+            backend: .claudeCode,
+            title: name,
+            status: status,
+            spawnedBySessionID: SessionID(rawValue: "parent"),
+            rootSpawnedBySessionID: SessionID(rawValue: "parent"),
+            transcriptPath: "/tmp/\(name).jsonl",
+            lastTurnDisposition: disposition,
+            createdAt: Date(timeIntervalSince1970: createdAt),
+            updatedAt: Date(timeIntervalSince1970: createdAt))
+        return SessionSummary(session, pendingApprovalCount: pendingApprovals)
+    }
+
+    /// A worker is archived the moment it finishes, so "done" comes from the run's outcome:
+    /// `.finished`, or an `.awaitingInput` turn classified `.completed`. Everything else is still
+    /// working, and an errored or interrupted run failed.
+    @Test func stateReadsTheRunOutcome() {
+        #expect(SubagentRunState(summary: worker("a", status: .finished, createdAt: 0)) == .done)
+        #expect(
+            SubagentRunState(
+                summary: worker("b", status: .awaitingInput, disposition: .completed, createdAt: 0))
+                == .done)
+        // Awaiting input *unclassified* is a worker mid-flight, not one that's done.
+        #expect(
+            SubagentRunState(summary: worker("c", status: .awaitingInput, createdAt: 0)) == .running)
+        #expect(SubagentRunState(summary: worker("d", status: .running, createdAt: 0)) == .running)
+        #expect(SubagentRunState(summary: worker("e", status: .error, createdAt: 0)) == .failed)
+        #expect(SubagentRunState(summary: worker("f", status: .interrupted, createdAt: 0)) == .failed)
+    }
+
+    /// The tally counts each bucket and reports blocked workers as a subset of the running ones —
+    /// a worker waiting on an approval hasn't finished, it just won't move on its own.
+    @Test func tallyCountsEachBucket() {
+        let progress = SubagentProgress([
+            worker("run", status: .running, createdAt: 0),
+            worker("blocked", status: .awaitingApproval, pendingApprovals: 1, createdAt: 0),
+            worker("done", status: .finished, createdAt: 0),
+            worker("failed", status: .error, createdAt: 0),
+        ])
+        #expect(progress.running == 2)
+        #expect(progress.blocked == 1)
+        #expect(progress.done == 1)
+        #expect(progress.failed == 1)
+        #expect(progress.total == 4)
+        #expect(progress.isActive)
+        #expect(progress.fraction == 0.5)
+        #expect(progress.summary == "2 working · 1 done · 1 failed")
+    }
+
+    /// The card's whole claim is "this turn is waiting on workers", so with nothing running it
+    /// must report inactive rather than describing a wave that has already landed.
+    @Test func settledWorkIsInactive() {
+        let progress = SubagentProgress.currentWave([
+            worker("done", status: .finished, createdAt: 0),
+            worker("failed", status: .error, createdAt: 10),
+        ])
+        #expect(!progress.isActive)
+        #expect(progress.total == 0)
+        #expect(progress.summary == "no subagents")
+    }
+
+    /// The wave is what's happening *now*: workers from earlier fan-outs in the same long-lived
+    /// chat are excluded, so the card doesn't report "1 working · 40 done" for a wave of three.
+    @Test func waveExcludesEarlierFanOuts() {
+        let progress = SubagentProgress.currentWave([
+            worker("old-1", status: .finished, createdAt: 0),
+            worker("old-2", status: .finished, createdAt: 1),
+            worker("new-1", status: .running, createdAt: 100),
+            worker("new-2", status: .finished, createdAt: 101),
+            worker("new-3", status: .running, createdAt: 102),
+        ])
+        #expect(progress.total == 3)
+        #expect(progress.running == 2)
+        #expect(progress.done == 1)
+        #expect(progress.summary == "2 working · 1 done")
+    }
+}

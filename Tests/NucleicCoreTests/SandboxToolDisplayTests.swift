@@ -172,4 +172,215 @@ struct SandboxToolDisplayTests {
                      input: .object(["command": .string("swift test")])))
             == "ran on a macOS VM `swift test`")
     }
+
+    // MARK: - Orchestra
+
+    /// The orchestra tools are the ones a user is most likely to meet as raw wire names — a turn
+    /// that fans out spends most of its time inside them — so each gets a name and a line that
+    /// says what the session is doing, in both the qualified and bare forms.
+    @Test func orchestraToolsReadAsDelegation() {
+        #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_supervise")
+            == "Supervising subagents")
+        #expect(SandboxToolDisplay.label(for: "nucleic_delegate_plan") == "Delegation plan")
+        #expect(SandboxToolDisplay.label(for: "nucleic_subagent") == "Subagent")
+        #expect(SandboxToolDisplay.label(for: "nucleic_reply_to_worker") == "Reply to subagent")
+        #expect(SandboxToolDisplay.label(for: "nucleic_ask_supervisor") == "Question for supervisor")
+    }
+
+    /// The status line's whole job here is to explain a session that looks idle: it's blocked on
+    /// its workers, not stuck.
+    @Test func orchestraGerundsNameTheWait() {
+        #expect(SandboxToolDisplay.gerund(for: "mcp__nucleic__nucleic_supervise")
+            == "Waiting on subagents…")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_subagent") == "Delegating to a subagent…")
+        #expect(SandboxToolDisplay.gerund(for: "mcp__nucleic__nucleic_delegate_plan")
+            == "Delegating a plan to subagents…")
+    }
+
+    /// A spawn shows the worker's task label, not its (long) prompt; a supervise call names the
+    /// scope it's draining even when it has no arguments at all.
+    @Test func orchestraDetailsShowTheAssignment() {
+        let spawn = JSONValue.object([
+            "task": .string("Audit the parser"),
+            "prompt": .string("A very long prompt the card body owns"),
+        ])
+        #expect(SandboxToolDisplay.detail(for: "nucleic_subagent", input: spawn)
+            == "Audit the parser")
+        #expect(SandboxToolDisplay.detail(for: "nucleic_supervise", input: .object([:]))
+            == "all workers")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_supervise", input: .object(["batch": .string("api")]))
+            == "batch api")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_ask_supervisor",
+            input: .object(["question": .string("Which schema wins?")]))
+            == "Which schema wins?")
+    }
+
+    /// A plan's shape — how much work is fanning out, in how many waves — is what distinguishes
+    /// one plan call from another. The prose is the fallback for a plan that carries no batches.
+    @Test func planDetailCountsTheFanOut() {
+        func batch(_ name: String, _ tasks: Int) -> JSONValue {
+            .object([
+                "name": .string(name),
+                "tasks": .array((0..<tasks).map { _ in .object(["task": .string("t")]) }),
+            ])
+        }
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_delegate_plan",
+            input: .object(["plan": .string("Split the audit"),
+                            "batches": .array([batch("a", 4), batch("b", 3)])]))
+            == "7 tasks in 2 batches")
+        // One batch needs no wave count, and one task must not read as "1 tasks".
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_delegate_plan", input: .object(["batches": .array([batch("a", 1)])]))
+            == "1 task")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_delegate_plan", input: .object(["plan": .string("Split the audit")]))
+            == "Split the audit")
+    }
+
+    // MARK: - The rest of Nucleic's own tools
+
+    /// Asking the human is the other half of `nucleic_ask_supervisor` — a supervisor relays a
+    /// worker's question through it — and it parks the turn the same way, so it needs the same
+    /// "nothing is moving until someone answers" line rather than a generic "Running…".
+    @Test func askUserReadsAsAWaitOnTheHuman() {
+        #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_ask_user") == "Question for you")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_ask_user") == "Waiting on your answer…")
+        #expect(SandboxToolDisplay.family(for: "nucleic_ask_user")?.verb == "Asked you")
+    }
+
+    /// The question itself, dug out of the nested `questions` array a generic renderer would print
+    /// as "1 item". Several questions arrive as one prompt, so the first leads and the rest are
+    /// counted rather than run together.
+    @Test func askUserDetailShowsTheQuestion() {
+        func question(_ text: String) -> JSONValue {
+            .object(["question": .string(text), "header": .string("h")])
+        }
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_ask_user", input: .object(["questions": .array([question("Ship it?")])]))
+            == "Ship it?")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_ask_user",
+            input: .object(["questions": .array([question("Ship it?"), question("Which branch?")])]))
+            == "Ship it? (+1 more)")
+        #expect(SandboxToolDisplay.detail(for: "nucleic_ask_user", input: .object([:])) == nil)
+    }
+
+    /// Broadcasting on a topic and addressing one session on one host are different acts, so the
+    /// destination leads the line — with the body behind it, since "sent a mesh message" alone says
+    /// nothing about what was sent.
+    @Test func meshSendShowsDestinationThenBody() {
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_send_message",
+            input: .object(["topic": .string("deploys"), "body": .string("build green")]))
+            == "#deploys — build green")
+        #expect(SandboxToolDisplay.detail(
+            for: "mcp__nucleic__nucleic_send_message",
+            input: .object(["to": .string("studio"), "session": .string("s-1"),
+                            "body": .string("take over")]))
+            == "studio/s-1 — take over")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_send_message", input: .object(["body": .string("hello")])) == "hello")
+    }
+
+    /// A wait scoped to a topic is a different wait from one for anything addressed to this session,
+    /// and this line is the only place that distinction shows — an argumentless call must not go
+    /// blank and read as the scoped one.
+    @Test func meshWaitNamesItsScope() {
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_wait_for_message", input: .object(["topic": .string("deploys")]))
+            == "#deploys")
+        #expect(SandboxToolDisplay.detail(for: "nucleic_wait_for_message", input: .object([:]))
+            == "any message")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_subscribe_topic", input: .object(["topic": .string("deploys")]))
+            == "#deploys")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_wait_for_message")
+            == "Waiting for a mesh message…")
+    }
+
+    /// A monitor is named by the label its events will arrive under; the source is the fallback for
+    /// a call that didn't supply one, and a WebSocket watch has no `command` to fall back to at all.
+    @Test func monitorShowsWhatItWatches() {
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_monitor",
+            input: .object(["description": .string("errors in deploy.log"),
+                            "command": .string("tail -f deploy.log")]))
+            == "errors in deploy.log")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_monitor", input: .object(["command": .string("tail -f deploy.log")]))
+            == "$ tail -f deploy.log")
+        #expect(SandboxToolDisplay.detail(
+            for: "mcp__nucleic__nucleic_monitor",
+            input: .object(["ws": .object(["url": .string("wss://ci.example/stream")])]))
+            == "wss://ci.example/stream")
+        // Arming returns at once — the watch outlives the turn — so this is not phrased as a wait.
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_monitor") == "Arming a monitor…")
+    }
+
+    /// The backstop against a new tool shipping as a raw `mcp__nucleic__…` row: every tool the
+    /// approval server advertises must have all four presentations. `approve` is excluded (it is the
+    /// gate itself, never rendered as a call) and so is `host_exec`, which has its own card.
+    @Test func everyAdvertisedToolIsNamed() {
+        let tools = [
+            MCPApprovalServer.qualifiedMacVMExecToolName,
+            MCPApprovalServer.qualifiedMacVMControlToolName,
+            MCPApprovalServer.qualifiedMacVMComputerToolName,
+            MCPApprovalServer.qualifiedMacVMComputerBatchToolName,
+            MCPApprovalServer.qualifiedMacVMClearNotificationsToolName,
+            MCPApprovalServer.qualifiedMacVMOperatorToolName,
+            MCPApprovalServer.qualifiedLinuxVMExecToolName,
+            MCPApprovalServer.qualifiedLinuxVMControlToolName,
+            MCPApprovalServer.qualifiedLinuxVMComputerToolName,
+            MCPApprovalServer.qualifiedLinuxVMComputerBatchToolName,
+            MCPApprovalServer.qualifiedLinuxContainerToolName,
+            MCPApprovalServer.qualifiedOrchestraSubagentToolName,
+            MCPApprovalServer.qualifiedOrchestraPlanToolName,
+            MCPApprovalServer.qualifiedOrchestraSuperviseToolName,
+            MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName,
+            MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName,
+            MCPApprovalServer.qualifiedAskUserToolName,
+            MCPApprovalServer.qualifiedMeshSendMessageToolName,
+            MCPApprovalServer.qualifiedMeshSubscribeTopicToolName,
+            MCPApprovalServer.qualifiedMeshWaitForMessageToolName,
+            MCPApprovalServer.qualifiedMonitorToolName,
+        ]
+        for tool in tools {
+            #expect(SandboxToolDisplay.label(for: tool) != nil, "\(tool) has no label")
+            #expect(SandboxToolDisplay.gerund(for: tool) != nil, "\(tool) has no gerund")
+            #expect(SandboxToolDisplay.family(for: tool) != nil, "\(tool) has no summary verb")
+            #expect(SandboxToolDisplay.icon(for: tool) != nil, "\(tool) has no icon")
+            // And the bare form resolves too, since backends differ in which they record.
+            #expect(SandboxToolDisplay.handles(SandboxToolDisplay.bareName(tool)))
+        }
+    }
+
+    /// Family keys are what group a run of calls into one headline — two tools sharing a key by
+    /// accident would silently merge unrelated work under one verb. (`nucleic_subagent` shares
+    /// `Task`'s bucket on purpose; that pairing is pinned by its own test below.)
+    @Test func familyKeysAreDistinct() {
+        let keys = [
+            "mac_vm_exec", "mac_vm_control", "mac_vm_computer", "mac_vm_clear_notifications",
+            "mac_vm_request_operator", "linux_vm_exec", "linux_vm_control", "linux_vm_computer",
+            "linux_container", "nucleic_delegate_plan", "nucleic_supervise",
+            "nucleic_reply_to_worker", "nucleic_ask_supervisor", "nucleic_ask_user",
+            "nucleic_send_message", "nucleic_subscribe_topic", "nucleic_wait_for_message",
+            "nucleic_monitor",
+        ].compactMap { SandboxToolDisplay.family(for: $0)?.key }
+        #expect(Set(keys).count == keys.count)
+    }
+
+    /// A spawn shares `Task`'s summary bucket and verb, so a turn that delegates both ways still
+    /// reads as one run of subagents rather than two unrelated families.
+    @Test func spawnSharesTheSubagentFamily() {
+        #expect(SandboxToolDisplay.family(for: "nucleic_subagent")?.key == "task")
+        #expect(SandboxToolDisplay.family(for: "nucleic_subagent")?.verb
+            == HeuristicSummary.subagentVerb)
+        #expect(HeuristicSummary.actionDescription(
+            ToolCall(toolCallID: "1", name: "mcp__nucleic__nucleic_subagent",
+                     input: .object(["task": .string("Audit the parser")])))
+            == "ran a subagent `Audit the parser`")
+    }
 }

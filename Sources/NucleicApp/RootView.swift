@@ -321,6 +321,13 @@ struct RootView: View {
             syncPictureInPictureMonitor()
             Task { await applyAutoVMMonitor(running: lastKnownRunningVMs) }
         }
+        // The Subagents panel follows the chat: hidden while the open one has no workers to list,
+        // put back when the user returns to one that does. Keyed on the *predicate* rather than on
+        // the session id so it also covers a fan-out starting in the chat you're already in, and
+        // stays put when both chats have workers.
+        .onChange(of: store.openSessionHasSubagents, initial: true) { _, hasSubagents in
+            panels.syncSubagents(hasSubagents: hasSubagents)
+        }
         .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
