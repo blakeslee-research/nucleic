@@ -3279,10 +3279,7 @@ struct SessionDetailView: View {
                     if let wait = openLockWait, let id = session?.id {
                         LockContentionBanner(
                             wait: wait,
-                            deadlocked: store.deadlockedSessions.contains(id),
-                            onReleaseHolder: { holder in
-                                Task { await store.forceReleaseLocks(holder.sessionID) }
-                            })
+                            deadlocked: store.deadlockedSessions.contains(id))
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A host command that looks wedged is the same shape of ask as a permission
@@ -4752,7 +4749,6 @@ struct LockContentionBanner: View {
     @Environment(\.appPalette) private var palette
     let wait: AppStore.LockWaitInfo
     let deadlocked: Bool
-    let onReleaseHolder: (AppStore.LockWaitInfo.Holder) -> Void
 
     private var fileList: String {
         let shown = wait.files.prefix(3).joined(separator: ", ")
@@ -4781,18 +4777,6 @@ struct LockContentionBanner: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if !wait.holders.isEmpty {
-                // One button for the whole escape hatch. The holder is named in the sentence
-                // above — and can change under this card as the queue advances — so baking a
-                // name into the label only risked it disagreeing with the text beside it.
-                Button("Release locks") { wait.holders.forEach(onReleaseHolder) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(
-                        "Force-release every file lock \(holderList) holds so this one can "
-                            + "proceed. Its unmerged work stays intact; the lock re-arms if it "
-                            + "keeps editing.")
-            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
