@@ -286,6 +286,29 @@ public actor GitHubService {
         return id
     }
 
+    // MARK: - Repos (picker / publish)
+
+    /// The signed-in user's repositories, most recently updated first — for a "browse GitHub" repo
+    /// picker. A thin passthrough: the API already sorts by `updated`, so no re-sort is needed here.
+    public func listUserRepositories() async throws -> [GitHubRepository] {
+        try await client.listUserRepositories()
+    }
+
+    /// Create a new repository under the signed-in user's account — the first step of "publish this
+    /// project to GitHub". Does not touch `root`'s git state; the caller wires the local checkout to
+    /// the result.
+    public func createRepository(
+        name: String, isPrivate: Bool = true, description: String? = nil
+    ) async throws -> GitHubRepository {
+        try await client.createRepository(name: name, isPrivate: isPrivate, description: description)
+    }
+
+    /// Whether `root`'s origin already resolves to a GitHub repo — the publish-safety probe: a
+    /// project that already has a GitHub origin must not be silently re-pointed at a new one.
+    public func hasGitHubOrigin(root: String) async -> Bool {
+        await repoID(root: root) != nil
+    }
+
     // MARK: - Pure helpers
     //
     // Side-effect free and `static`, so the decisions that shape a refresh (what degrades to which

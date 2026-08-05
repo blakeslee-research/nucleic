@@ -467,4 +467,65 @@ struct GitHubServiceTests {
         var isSet: Bool { lock.withLock { value } }
         func set() { lock.withLock { value = true } }
     }
+
+    // MARK: - Repos (picker / publish)
+
+    @Test("listUserRepositories fetches /user/repos and decodes the page")
+    func listUserRepositoriesFetchesUserRepos() async throws {
+        let recorder = Recorder()
+        let service = Self.service(recorder, { url in
+            url.contains("/user/repos") ? Reply(body: "[\(Self.repoJSON)]") : Reply(body: "[]")
+        })
+
+        let repos = try await service.listUserRepositories()
+
+        #expect(repos.map(\.fullName) == ["o/r"])
+        #expect(recorder.count(containing: "/user/repos") == 1)
+    }
+
+    @Test("listUserRepositories throws notAuthenticated without a token, spending no request")
+    func listUserRepositoriesRequiresToken() async {
+        let recorder = Recorder()
+        let service = Self.service(recorder, token: nil, { _ in Reply(body: "[]") })
+
+        await #expect(throws: GitHubAPIError.notAuthenticated) {
+            _ = try await service.listUserRepositories()
+        }
+        #expect(recorder.count == 0)
+    }
+
+    @Test("createRepository POSTs to /user/repos and returns the created repo")
+    func createRepositoryPostsToUserRepos() async throws {
+        let recorder = Recorder()
+        let service = Self.service(recorder, { url in
+            url.contains("/user/repos") ? Reply(body: Self.repoJSON) : Reply(body: "{}")
+        })
+
+        let repo = try await service.createRepository(name: "r", isPrivate: true)
+
+        #expect(repo.fullName == "o/r")
+        #expect(recorder.count(containing: "/user/repos") == 1)
+    }
+
+    @Test("hasGitHubOrigin is true only when the origin resolves to a github.com repo")
+    func hasGitHubOriginReflectsRemoteResolution() async {
+        let recorder = Recorder()
+        let githubService = Self.service(recorder, remote: "github.com/o/r", Self.router(pulls: "[]"))
+        #expect(await githubService.hasGitHubOrigin(root: "/tmp/proj"))
+
+        let noOriginService = Self.service(recorder, remote: nil, Self.router(pulls: "[]"))
+        #expect(await noOriginService.hasGitHubOrigin(root: "/tmp/proj") == false)
+
+        let nonGitHubService = Self.service(recorder, remote: "gitlab.com/o/r", Self.router(pulls: "[]"))
+        #expect(await nonGitHubService.hasGitHubOrigin(root: "/tmp/proj") == false)
+    }
+
+    @Test("A publish's repo-create argv classifies into the activity-feed event AppStore emits")
+    func repoCreateArgvClassifiesForActivityFeed() throws {
+        let op = try #require(GhCommandSummary.classify(argv: ["repo", "create", "my-project"]))
+
+        #expect(op.kind == "repo.create")
+        #expect(op.label == "Create repository my-project")
+        #expect(op.isMerge == false)
+    }
 }

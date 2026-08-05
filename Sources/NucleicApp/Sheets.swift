@@ -26,6 +26,7 @@ struct AddProjectSheet: View {
     @State private var path = ""
     @State private var gitURL = ""
     @State private var defaultBranch = "main"
+    @State private var showingRepoPicker = false
 
     /// Preview of where a controlled project lands: the URL's repo name when cloning, else a
     /// slug of the typed name.
@@ -67,6 +68,13 @@ struct AddProjectSheet: View {
         }
         .padding(20)
         .frame(width: 460)
+        .sheet(isPresented: $showingRepoPicker) {
+            GitHubRepoPickerSheet { repository in
+                gitURL = repository.repoID.flatMap { $0.htmlURL.map { "\($0.absoluteString).git" } }
+                    ?? gitURL
+                if name.isEmpty { name = repository.name }
+            }
+        }
     }
 
     // MARK: Mode field groups
@@ -92,7 +100,10 @@ struct AddProjectSheet: View {
 
     @ViewBuilder private var cloneFields: some View {
         VStack(alignment: .leading, spacing: 4) {
-            TextField("Git URL to clone", text: $gitURL)
+            HStack {
+                TextField("Git URL to clone", text: $gitURL)
+                Button("Browse GitHub…") { showingRepoPicker = true }
+            }
             hint("Nucleic clones the repository for you.")
         }
 
@@ -205,6 +216,8 @@ struct ProjectSettingsSheet: View {
     /// Drives the "Convert to Nucleic Control" confirmation popup (the conversion is permanent —
     /// a Control project can't be released — so it always asks first).
     @State private var confirmingConvert = false
+    @State private var canPublishToGitHub = false
+    @State private var showingPublish = false
 
     /// App-wide kill switch (Settings → Sandbox): when off, `host_exec` is never offered to any
     /// agent, so the per-project "Allow host build/run" toggle below has no effect and is disabled.
@@ -449,6 +462,10 @@ struct ProjectSettingsSheet: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
+                    if canPublishToGitHub {
+                        Button("Publish to GitHub…") { showingPublish = true }
+                            .fixedSize()
+                    }
                     // A Nucleic Control repo can't be moved or converted — both are permanent
                     // once a project is under Nucleic Control, so these only show off-control.
                     if !project.isNucleicControlled {
@@ -480,7 +497,11 @@ struct ProjectSettingsSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+        .task { canPublishToGitHub = !(await store.githubHasOrigin(root: project.rootPath)) }
         .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
+        .sheet(isPresented: $showingPublish) {
+            PublishToGitHubSheet(project: project) { canPublishToGitHub = false }
+        }
         .confirmationDialog(
             "Convert “\(project.name)” to Nucleic Control?",
             isPresented: $confirmingConvert, titleVisibility: .visible

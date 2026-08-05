@@ -2085,6 +2085,96 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - GitHub end
 
+    // MARK: - GitHub repos
+
+    /// The signed-in user's repositories, most recently updated first — for the "Browse GitHub…"
+    /// picker in the clone flow. `nil` on failure, including when no token is stored (`lastError`
+    /// is left unset in that case so the UI can show a "sign in" state instead of an error banner).
+    public func githubListRepositories() async -> [GitHubRepository]? {
+        guard let service = githubService else {
+            lastError = "GitHub isn't configured in this build."
+            return nil
+        }
+        do {
+            return try await service.listUserRepositories()
+        } catch GitHubAPIError.notAuthenticated {
+            return nil
+        } catch {
+            lastError = AppStore.githubErrorMessage(error)
+            return nil
+        }
+    }
+
+    /// Whether `root` already has a GitHub origin — the "can this project be published?" probe a
+    /// view uses to decide whether to offer "Publish to GitHub…". `false` (not an error) when
+    /// GitHub isn't configured in this build, same as an unresolvable origin.
+    public func githubHasOrigin(root: String) async -> Bool {
+        guard let service = githubService else { return false }
+        return await service.hasGitHubOrigin(root: root)
+    }
+
+    /// Create a new GitHub repository for an existing local project and wire it up as `origin`:
+    /// create the repo, point (or add) `origin` at its HTTPS clone URL, and push the checkout's
+    /// current branch. Refuses — via `lastError` — when `root` already has a GitHub origin, so this
+    /// never silently re-points a project someone already published.
+    public func githubPublishProject(
+        root: String, name: String, isPrivate: Bool = true
+    ) async -> GitHubRepository? {
+        guard let service = githubService else {
+            lastError = "GitHub isn't configured in this build."
+            return nil
+        }
+        if await service.hasGitHubOrigin(root: root) {
+            lastError = "This project already has a GitHub origin."
+            return nil
+        }
+
+        let repository: GitHubRepository
+        do {
+            repository = try await service.createRepository(name: name, isPrivate: isPrivate)
+        } catch {
+            lastError = AppStore.githubErrorMessage(error)
+            return nil
+        }
+        guard let id = repository.repoID, let cloneURL = id.htmlURL.map({ "\($0.absoluteString).git" }) else {
+            lastError = "GitHub returned a repository with no usable clone URL."
+            return nil
+        }
+
+        let git = GitRunner()
+        let branch = (try? await git.checked(
+            ["rev-parse", "--abbrev-ref", "HEAD"], in: root, timeout: 30))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let branchName = (branch?.isEmpty == false ? branch! : nil) ?? "main"
+
+        let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
+        defer { cleanup() }
+        do {
+            let hasOrigin = (try? await git.checked(
+                ["remote", "get-url", "origin"], in: root, timeout: 30)) != nil
+            if hasOrigin {
+                try await git.checked(["remote", "set-url", "origin", cloneURL], in: root, env: env, timeout: 30)
+            } else {
+                try await git.checked(["remote", "add", "origin", cloneURL], in: root, env: env, timeout: 30)
+            }
+            try await git.checked(
+                ["push", "-u", "origin", branchName], in: root, env: env, timeout: 600)
+        } catch {
+            githubRecordInterceptorEvent(root: root, argv: ["repo", "create", name], exitCode: 1)
+            lastError = "Push failed: \(error)"
+            return nil
+        }
+
+        githubRecordInterceptorEvent(root: root, argv: ["repo", "create", name], exitCode: 0)
+        await service.forget(root: root)
+        if let snapshot = await service.refreshSnapshot(root: root) {
+            githubSetSnapshot(snapshot, for: root)
+        }
+        return repository
+    }
+
+    // MARK: - GitHub repos end
+
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,
