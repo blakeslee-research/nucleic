@@ -57,11 +57,6 @@ struct SessionDetailView: View {
     /// than a bool) so dismissing in one chat doesn't silence another's fan-out; cleared when the
     /// wave settles, so the next one announces itself. See `visibleSubagentProgress`.
     @State private var subagentBarDismissed: SessionID?
-    @State private var summaryExpanded = false
-    /// Which chat `summaryExpanded` currently describes. Lets the status handler tell a
-    /// genuine live turn-transition (animate the card open) from the status delta of a chat
-    /// switch (snap, no animated slide of the transcript) without depending on onChange order.
-    @State private var summaryStatusSession: SessionID?
     /// Drives the composer's orchestra glow, which announces the mode when you switch a chat into
     /// orchestra and then retires once you've actually run a turn under it — a permanent halo
     /// would just be noise. `orchestraGlowSession` ties the flags to the open chat so switching
@@ -226,8 +221,7 @@ struct SessionDetailView: View {
 
     /// Horizontal breathing room between transcript text and the column edges, and
     /// the base prose size — chat is for reading, so it gets generous margins and a
-    /// larger default than the macOS 13pt body. The floating summary card is inset
-    /// by the same amount so it lines up with the transcript's trailing edge.
+    /// larger default than the macOS 13pt body.
     private let transcriptInset: CGFloat = 28
     private let transcriptFontSize: CGFloat = 15
     /// Room beneath the last response, before the composer / approval bar. Rendered
@@ -255,24 +249,6 @@ struct SessionDetailView: View {
     /// viewport, so prose lines stay a comfortable length on wide windows instead of
     /// running edge to edge.
     private let contentMaxWidth: CGFloat = 720
-
-    /// The summary card's expanded width — the breakpoint below uses this (not the
-    /// live width) so the card doesn't hop between margin and overlay as it grows.
-    private let summaryCardMaxWidth: CGFloat = 240
-    /// Clearance kept between the transcript column and a margin-docked card — both the
-    /// gap the card leaves beside the prose and the slack in the fit test below.
-    private let summaryCardColumnGap: CGFloat = 12
-
-    /// Whether the side margin beside the centered column is wide enough to hold the
-    /// (expanded) summary card — at which point the card moves out of the transcript
-    /// into the right margin instead of floating over the prose. The card docks flush
-    /// against the column edge (not the window edge), so the margin only needs to fit
-    /// the card itself plus one gap — no window inset — which keeps the switch from
-    /// demanding excessive width.
-    private func summaryCardFitsInMargin(width: CGFloat) -> Bool {
-        let sideMargin = (width - contentMaxWidth) / 2
-        return sideMargin >= summaryCardMaxWidth + summaryCardColumnGap
-    }
 
     private var session: Session? { store.openSession }
 
@@ -361,16 +337,6 @@ struct SessionDetailView: View {
         // transcript during a horizontal window resize — keeping them horizontally locked
         // instead of snapping ahead while the transcript's eased reflow trails behind.
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
-        // The summary card auto-expands to show a finished turn's recap (idle, awaiting input)
-        // or its live "Working…" progress (running). On a *live* transition within the chat
-        // you're already viewing, that expand animates — a nice cue. But on a chat *switch* the
-        // status also "changes" (the previous chat's status → this one's), and animating the
-        // expand then grew the card's hidden space-twin inside the transcript, sliding all the
-        // prose down for the length of the animation. That slow slide — text composited (thin
-        // and fuzzy) while it moves — is what read as the transcript jittering on load. So snap
-        // to the resting state on open with no animation, and reserve the animation for genuine
-        // live transitions. `summaryStatusSession` records which chat the expand state belongs
-        // to, making the live-vs-open decision independent of onChange firing order.
         .onChange(of: store.openSessionID) { _, id in
             transcriptSettling = true
             transcriptRevealed = false
@@ -387,14 +353,6 @@ struct SessionDetailView: View {
             projectionCache.resetProjection()
             projectionCache.resetChunkHydration()
             transcriptMarkdownReadyHydrationToken = nil
-            summaryStatusSession = id
-            summaryExpanded = summaryShouldRestExpanded
-        }
-        .onChange(of: session?.status) { _, newStatus in
-            guard summaryStatusSession == store.openSessionID else { return }
-            if newStatus == .awaitingInput || newStatus == .running {
-                withAnimation { summaryExpanded = true }
-            }
         }
         // Point the composer at whichever chat is on screen: seed the Intelligence rail from that
         // chat's own routing facts, re-arm the orchestra glow (a fresh chat — or a switch back to
@@ -1798,32 +1756,6 @@ struct SessionDetailView: View {
             .background(AppTheme.orchestra.opacity(0.14), in: Capsule())
     }
 
-    private func summaryCardView() -> some View {
-        ConversationSummaryCard(
-            text: store.openSummary,
-            summarizing: store.summarizing,
-            completed: store.openSession?.lastTurnDisposition == .completed,
-            working: isBusy || summarySettling,
-            isExpanded: $summaryExpanded,
-            onRefresh: { store.regenerateOpenSummary() })
-    }
-
-    /// The unsettled gap between a turn ending and its disposition being classified: the
-    /// session has already dropped to `.awaitingInput` (so `isBusy` is false) but the async
-    /// classifier hasn't yet resolved the turn to `.completed` ("Done") or a real question
-    /// ("Summary"). Without this the card would flash its neutral "Summary" header for the
-    /// fraction of a second it takes classification to land, then snap to "Done" — so hold
-    /// the "Working…" state across the gap and let it resolve straight to the final header.
-    /// Bounded by `summarizing` (spun up alongside the classifier at turn-end) so a turn that
-    /// leaves the disposition `nil` for good — e.g. one that ended with no prose to classify —
-    /// still settles onto "Summary" rather than sticking on "Working…". Mirrors the
-    /// `ChatCueState.pending` window the sidebar sound cues already defer on.
-    private var summarySettling: Bool {
-        session?.status == .awaitingInput
-            && session?.lastTurnDisposition == nil
-            && store.summarizing
-    }
-
     /// The immutable projection most recently delivered by `TranscriptProjectionWorker`.
     ///
     /// Returning this cache is intentionally O(1). In particular, a body evaluation must never
@@ -2095,27 +2027,6 @@ struct SessionDetailView: View {
         }
     }
 
-    /// True once the agent's first turn has completed. The summary card stays hidden
-    /// until then — before the first response there's nothing to summarize (and the
-    /// summary itself is only generated on turn completion).
-    private var hasResponse: Bool {
-        projectionCache.value.metadata.hasResponse
-    }
-
-    /// Whether the floating summary card is shown: once there's a turn to recap, or
-    /// while the agent is working (the card then shows live "Working…" progress, which
-    /// is worth seeing even during the very first turn).
-    private var showSummaryCard: Bool { hasResponse || isBusy }
-
-    /// Whether the summary card should rest expanded for the open chat: once a turn has a
-    /// recap to show (idle, awaiting input) or while one is running (live progress). Used to
-    /// snap the card into its open-time state without the animated expand that slid the
-    /// transcript (see the `openSessionID`/`status` handlers in `body`).
-    private var summaryShouldRestExpanded: Bool {
-        let status = session?.status
-        return status == .awaitingInput || status == .running
-    }
-
     /// True once the selected session has displayable canonical history, that exact revision has
     /// completed off-main projection, and its first Markdown batch is warm. The startup value may
     /// be a bounded tail preview; authoritative replacement follows without hiding it again.
@@ -2259,44 +2170,16 @@ struct SessionDetailView: View {
         // authoritative initial history ready means it first appears with the initial transcript
         // present, so the bottom anchor initializes at the true end rather than an empty canvas.
         GeometryReader { geo in
-            // On a wide window the card docks in the right margin, clear of the prose;
-            // when the margin is too narrow it falls back to floating over the column.
-            let cardInMargin = showSummaryCard && summaryCardFitsInMargin(width: geo.size.width)
             let progressivelyHydrates = transcriptLoaded
                 && projectionCache.value.usesVirtualizedLayout
             let transcriptVisible = transcriptRevealed || progressivelyHydrates
             ZStack {
                 Group {
                     if transcriptLoaded {
-                        // The hidden twin only needs to reserve space while the card floats
-                        // over the column; a margin-docked card overlaps no content.
-                        scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin,
-                                             containerWidth: geo.size.width)
+                        scrollableTranscript(containerWidth: geo.size.width)
                             .id(store.openSessionID)
                     } else {
                         Color.clear
-                    }
-                }
-                .overlay(alignment: .top) {
-                    if showSummaryCard {
-                        if cardInMargin {
-                            // Docked just past the column's trailing edge, in the margin: left
-                            // edge pinned a gap beyond the column so it sits next to the prose
-                            // and grows rightward into the empty margin (the breakpoint
-                            // guarantees the margin can hold it).
-                            summaryCardView()
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, (geo.size.width + contentMaxWidth) / 2 + summaryCardColumnGap)
-                                .padding(.top, 14)
-                        } else {
-                            // Floats in the top-right corner over the transcript, aligned to
-                            // the column's trailing edge; the hidden twin reserves its space.
-                            summaryCardView()
-                                .frame(maxWidth: contentMaxWidth, alignment: .trailing)
-                                .padding(.horizontal, transcriptInset)
-                                .padding(.top, 14)
-                                .frame(maxWidth: .infinity)
-                        }
                     }
                 }
                 // Short eager histories still settle their complete, exact-height stack
@@ -2397,7 +2280,7 @@ struct SessionDetailView: View {
         transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating
     }
 
-    private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
+    private func scrollableTranscript(containerWidth: CGFloat) -> some View {
         let projection = projectedTranscript()
         let usesVirtualizedLayout = projection.usesVirtualizedLayout
         let tailSegmentID = projection.segments.last?.id
@@ -2406,7 +2289,6 @@ struct SessionDetailView: View {
                 if usesVirtualizedLayout {
                     virtualizedTranscript(
                         projection: projection,
-                        reserveCardSpace: reserveCardSpace,
                         containerWidth: containerWidth)
                 } else {
                     ScrollView {
@@ -2414,7 +2296,6 @@ struct SessionDetailView: View {
                         // small enough that realizing every row is cheaper than native row reuse.
                         eagerTranscriptContent(
                             projection: projection,
-                            reserveCardSpace: reserveCardSpace,
                             containerWidth: containerWidth)
                     }
                 }
@@ -2602,7 +2483,7 @@ struct SessionDetailView: View {
             }
             // Dissolve the scrolling content into the pane where it passes under the floating
             // composer. Masking the scroll surface itself — not the whole transcript layer —
-            // keeps the chevron below (and the summary card above) out of the gradient, and a
+            // keeps the chevron out of the gradient, and a
             // mask is the only treatment that works on both pane backgrounds: a solid-color
             // scrim would be a visible slab over the Ultra Glass window material.
             .mask(alignment: .bottom) { transcriptBottomFade }
@@ -2642,11 +2523,9 @@ struct SessionDetailView: View {
     /// bottom anchor and the already-smooth scrolling behavior of short transcripts.
     private func eagerTranscriptContent(
         projection: TranscriptViewProjection,
-        reserveCardSpace: Bool,
         containerWidth: CGFloat
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            transcriptPreamble(reserveCardSpace: reserveCardSpace)
             ForEach(projection.segments) { segment in
                 transcriptRows(
                     projection.items[segment.range],
@@ -2676,7 +2555,6 @@ struct SessionDetailView: View {
     /// turning every tiny note into a separate native row.
     private func virtualizedTranscript(
         projection: TranscriptViewProjection,
-        reserveCardSpace: Bool,
         containerWidth: CGFloat
     ) -> some View {
         let lengthContext = transcriptLengthContext(containerWidth: containerWidth)
@@ -2707,17 +2585,6 @@ struct SessionDetailView: View {
         // visibly breathing/jumping under a reader parked in history while the agent worked.
         _ = tailSegmentID
         var rows: [TranscriptTableRow] = []
-        if reserveCardSpace {
-            rows.append(TranscriptTableRow(
-                id: "preamble",
-                contentRevision: cellRevision(globalContentRevision),
-                reservedHeight: 120
-            ) { [self] in
-                tableRowContent(top: 14, projection: projection) {
-                    transcriptPreamble(reserveCardSpace: true)
-                }
-            })
-        }
         for segment in projection.segments {
             let isFirst = segment.id == projection.segments.first?.id
             let identity = transcriptSegmentIdentity(segment, in: projection.items)
@@ -2725,7 +2592,7 @@ struct SessionDetailView: View {
                 segment, identity: identity,
                 estimate: projection.segmentEstimates[segment.id],
                 context: lengthContext)
-            let top: CGFloat = isFirst && !reserveCardSpace ? 14 : 3
+            let top: CGFloat = isFirst ? 14 : 3
             rows.append(TranscriptTableRow(
                 id: "seg-\(identity.lowerBound)-\(identity.rowCount)-"
                     + "\(identity.firstItemID)-\(identity.lastItemID)",
@@ -2748,7 +2615,7 @@ struct SessionDetailView: View {
             })
         }
         if hasTranscriptTrailingRows {
-            let top: CGFloat = projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
+            let top: CGFloat = projection.segments.isEmpty ? 14 : 3
             rows.append(TranscriptTableRow(
                 id: "trailing",
                 contentRevision: cellRevision(globalContentRevision),
@@ -2761,8 +2628,7 @@ struct SessionDetailView: View {
                 }
             })
         }
-        let anchorNeedsTopInset = !reserveCardSpace
-            && projection.segments.isEmpty
+        let anchorNeedsTopInset = projection.segments.isEmpty
             && !hasTranscriptTrailingRows
         let tailTop: CGFloat = anchorNeedsTopInset ? 14 : 3
         var tailRevisionHasher = Hasher()
@@ -3001,18 +2867,6 @@ struct SessionDetailView: View {
     }
 
     private var hasTranscriptTrailingRows: Bool { isBusy }
-
-    @ViewBuilder
-    private func transcriptPreamble(reserveCardSpace: Bool) -> some View {
-        // An invisible twin of the floating summary card: it occupies the card's exact height
-        // at the top so the first message is pushed below the visible card rather than covered.
-        // Skipped when the card is docked in the margin, where it overlaps no content.
-        if reserveCardSpace {
-            summaryCardView()
-                .hidden()
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-    }
 
     private func transcriptRows(
         _ items: ArraySlice<TranscriptItem>,
