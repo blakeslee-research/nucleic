@@ -95,12 +95,18 @@ struct NucleicApp: App {
             // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
+            // GitHub read model over the REST client: resolves each project's origin remote to an
+            // owner/name, assembles the per-project snapshot the store polls into
+            // `githubSnapshots`, and performs the PR/Actions mutations the UI invokes. Dormant
+            // until a token is stored — signed out, its poll costs no network.
+            let githubService = GitHubService()
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager,
                 claudeCredentialBroker: claudeCredentialBroker,
                 codexCredentialBroker: codexCredentialBroker,
-                macVMManager: macVMManager, conflictCoordinator: conflictCoordinator
+                macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
+                githubService: githubService
             ) { session in
                 switch session.backend {
                 case .codex:
@@ -316,6 +322,10 @@ struct NucleicApp: App {
                     StartupSignposts.end(.hydration)
                     store.startQuotaPolling()
                     store.startStatusPolling()
+                    // Per-project GitHub state (PRs, checks, reviews, Actions runs) on a 60s
+                    // cadence. Starts after `loadProjects()` above, so the first pass already has
+                    // the project list to fan out over.
+                    store.startGitHubPolling()
                     store.startAutoArchivePolling()
                     // Start Covalence remote access. It's a mandatory, always-on feature, and the
                     // sync server's running state is in-memory only, so it must start on every
