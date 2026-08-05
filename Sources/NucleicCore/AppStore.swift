@@ -1978,6 +1978,30 @@ public final class AppStore: ConflictArbiter {
         Task { [weak self] in
             await service?.clearCaches()
             if wasPolling { await self?.refreshGitHubSnapshots() }
+            await self?.refreshGitHubViewer()
+        }
+    }
+
+    // MARK: - GitHub account
+
+    /// The signed-in GitHub login for the stored credential, if any — `nil` until
+    /// `refreshGitHubViewer()` succeeds, and cleared again by a failed lookup or a missing token.
+    /// Lets Settings show "Signed in as <login>" without owning a `GitHubAPIClient` itself.
+    public private(set) var githubViewerLogin: String?
+
+    /// Re-resolve `githubViewerLogin` from the stored token. Call from Settings' `.task` and after
+    /// `githubCredentialsDidChange()` — a token swap must not go on showing the previous account's
+    /// login. Failure (no token, revoked token, offline) clears the login silently; this is a
+    /// display nicety, not a gate on anything functional.
+    public func refreshGitHubViewer() async {
+        guard githubHasToken else {
+            githubViewerLogin = nil
+            return
+        }
+        do {
+            githubViewerLogin = try await GitHubAPIClient().authenticatedUser().login
+        } catch {
+            githubViewerLogin = nil
         }
     }
 

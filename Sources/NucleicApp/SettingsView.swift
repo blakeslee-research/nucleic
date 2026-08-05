@@ -1692,6 +1692,7 @@ private func copyToPasteboard(_ value: String) {
 /// "which GitHub account is Nucleic acting as", that one is "which credential and transport does git
 /// use". A user who signs in should never need to open the second.
 private struct GitHubSignInSection: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     /// The GitHub OAuth App client id browser sign-in runs against, when the user supplies their own.
     /// Public (the device flow has no secret), so it's an ordinary preference — see `GitHubOAuth`.
@@ -1743,11 +1744,14 @@ private struct GitHubSignInSection: View {
         // Reconcile the flag against the store: a token cleared from under it (an applied credential
         // bundle, a Keychain reset) must not leave this claiming an account that isn't there.
         .onAppear { signedIn = GitHubOAuth.isSignedIn }
+        .task { if signedIn { await store.refreshGitHubViewer() } }
     }
 
     @ViewBuilder private var signedInRow: some View {
         HStack {
-            Label("Signed in to GitHub", systemImage: "checkmark.seal.fill")
+            Label(
+                store.githubViewerLogin.map { "Signed in as \($0)" } ?? "Signed in to GitHub",
+                systemImage: "checkmark.seal.fill")
                 .foregroundStyle(.green)
             Spacer()
             Button("Sign out", role: .destructive) { signOut() }
@@ -1842,6 +1846,7 @@ private struct GitHubSignInSection: View {
     /// SSH or Nucleic-managed key keeps that transport and just gains the API token `gh` wants.
     private func finishSignIn(token: String) {
         GitHubCredentialStore.saveToken(token)
+        store.githubCredentialsDidChange()
         if GitHubAuthMode(rawValue: modeRaw) ?? .none == .none {
             modeRaw = GitHubAuthMode.token.rawValue
         }
@@ -1853,6 +1858,7 @@ private struct GitHubSignInSection: View {
     private func signOut() {
         cancelSignIn()
         GitHubCredentialStore.deleteToken()
+        store.githubCredentialsDidChange()
         signedIn = false
         error = nil
     }
@@ -1896,6 +1902,7 @@ private struct ManagedGitSSHConfigSection: View {
 /// preferences. The Nucleic-managed key never surfaces its private half — only its public key can
 /// be copied or exported.
 private struct GitHubAccessSection: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(GitHubCredentialSettings.authModeKey) private var modeRaw = GitHubAuthMode.none.rawValue
     @AppStorage(GitHubCredentialSettings.signCommitsKey) private var signCommits = false
     @AppStorage(GitHubCredentialSettings.ghForceSSHKey) private var ghForceSSH = false
@@ -1984,12 +1991,14 @@ private struct GitHubAccessSection: View {
         } else if tokenStored {
             storedRow(label: "Token saved") {
                 GitHubCredentialStore.deleteToken()
+                store.githubCredentialsDidChange()
                 refreshStoredFlags()
             }
         } else {
             SecureField("Personal access token", text: $tokenDraft)
             Button("Save token") {
                 GitHubCredentialStore.saveToken(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+                store.githubCredentialsDidChange()
                 // A hand-pasted token supersedes whatever sign-in left behind, so the GitHub section
                 // must stop claiming an account connection for it.
                 signedIn = false

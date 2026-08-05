@@ -16,6 +16,9 @@ struct SessionDetailView: View {
     /// Panel layout for the session's side panels.
     @Environment(PanelLayoutStore.self) private var panels
     @State private var integrating = false
+    /// Presents `OpenPullRequestSheet` for the open session — the Git menu's "Open Pull
+    /// Request…" alternative to a direct merge (UX_MACOS Integration flow).
+    @State private var openingPullRequest = false
     /// In-flight flag for the nvrsion trunk promotion ("Integrate") action, mirroring
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
@@ -672,6 +675,15 @@ struct SessionDetailView: View {
                         Button("Rebase & fast-forward") { Task { await integrate(.rebase) } }
                     }
                     Section {
+                        Button("Open Pull Request…", systemImage: "arrow.up.right.square") {
+                            openingPullRequest = true
+                        }
+                        .disabled(session == nil || (session?.status.hasTurnInFlight ?? true))
+                        .help((session?.status.hasTurnInFlight ?? false)
+                            ? "This chat's turn is still running — open a pull request once it finishes."
+                            : "Open a pull request on GitHub for this chat's branch instead of merging directly.")
+                    }
+                    Section {
                         Button("Open in Terminal", systemImage: "terminal") { openInTerminal() }
                         Button("Reveal in Finder", systemImage: "folder") { revealInFinder() }
                     }
@@ -710,6 +722,11 @@ struct SessionDetailView: View {
                     Label("Discard", systemImage: "trash")
                 }
                 .channelBannerHeader()
+            }
+        }
+        .sheet(isPresented: $openingPullRequest) {
+            if let session, let project = store.project(session.projectID) {
+                OpenPullRequestSheet(session: session, project: project)
             }
         }
         .alert("Rename chat", isPresented: $renaming) {
@@ -1561,6 +1578,14 @@ struct SessionDetailView: View {
         }
     }
 
+    /// Compact "#N" pull-request chip in the header, once this chat has an open PR — see
+    /// `SessionPullRequestChip`.
+    @ViewBuilder private var pullRequestChip: some View {
+        if let session, let project = store.project(session.projectID) {
+            SessionPullRequestChip(session: session, project: project)
+        }
+    }
+
     /// Cumulative tokens (input + output) across every completed turn in the open
     /// session — a rough running tally of total token spend. `nil` until a turn
     /// reports usage. Summed from `turnCompleted` only (not `runFinished`, which would
@@ -1691,6 +1716,7 @@ struct SessionDetailView: View {
                         }
                         shipStatusPill
                         waitingForAccessPill
+                        pullRequestChip
                     }
                 }
             }
