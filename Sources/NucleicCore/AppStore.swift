@@ -17104,3 +17104,171 @@ extension AppStore: SyncHostBridge {
         return batches
     }
 }
+
+// MARK: - Ship: open pull request
+//
+// Turns PR creation into a first-class ship path (alongside local `integrate`), for both
+// worktree-per-session projects and nvrsion-trunk projects. Self-contained: no other AppStore
+// section calls into these, and these only call the public `WorktreeManaging`/`NvrsionTrunk`
+// surfaces plus the house `mutateSession`/`appendInterceptorEvent`/`lastError` patterns.
+
+extension AppStore {
+    /// Pushes `sessionID`'s worktree branch and opens a GitHub pull request for it — the
+    /// structured, API-first alternative to local `integrateOpenSession` (WORKTREE_MANAGER §6.3).
+    /// Persists the opened PR's url/number/base onto the session and records the action in the
+    /// Control activity feed. Returns `nil` (with `lastError` set) on any failure.
+    ///
+    /// Not for nvrsion-trunk sessions — those share one trunk checkout and have no per-session
+    /// worktree/branch to push; use `openPullRequestForNvrsionSession` instead.
+    @discardableResult
+    public func openPullRequest(
+        for sessionID: SessionID, title: String? = nil, body: String? = nil, base: String? = nil,
+        draft: Bool = false
+    ) async -> OpenedPullRequest? {
+        guard let session = persistedSessionRecords[sessionID] else {
+            lastError = "Chat not found."
+            return nil
+        }
+        guard let project = projectsByID[session.projectID] else {
+            lastError = "Project not found for this chat."
+            return nil
+        }
+        guard let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA else {
+            lastError = "This chat has no git worktree to open a pull request from."
+            return nil
+        }
+        if let summary = summaries.first(where: { $0.id == sessionID }), summary.status.hasTurnInFlight {
+            lastError = "This chat is still working — let its turn finish before opening a pull request."
+            return nil
+        }
+
+        let worktree = Worktree(
+            sessionID: sessionID, path: path, branch: branch, baseSHA: baseSHA,
+            createdAt: session.createdAt)
+        let resolvedBase = base.map { GitRef($0) } ?? session.shipDestination(in: project)
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (trimmedTitle?.isEmpty ?? true)
+            ? (session.title.isEmpty ? sessionID.rawValue : session.title) : trimmedTitle!
+        let resolvedBody = body ?? "Opened from Nucleic.\n\nChat: \(session.title)\nBranch: \(branch)"
+        let draftSpec = PullRequestDraft(
+            title: resolvedTitle, body: resolvedBody, base: resolvedBase, draft: draft)
+
+        do {
+            let opened = try await worktrees.openPullRequest(worktree, draft: draftSpec, githubClient: nil)
+            await mutateSession(sessionID) { controller in
+                await controller.setPullRequestInfo(
+                    url: opened.url.absoluteString, number: opened.number, base: resolvedBase.value)
+            }
+            lastError = nil
+            appendInterceptorEvent(GitInterceptorEvent(
+                sessionID: sessionID, sessionTitle: session.title, tool: .gh, kind: "pr.create",
+                label: "Open PR: \(resolvedTitle)", symbol: "arrow.triangle.branch", isMerge: false,
+                exitCode: 0, at: now()))
+            return opened
+        } catch {
+            lastError = "Open pull request failed: \(error)"
+            return nil
+        }
+    }
+
+    /// The nvrsion-trunk counterpart to `openPullRequest`. A trunk session shares one checkout with
+    /// its siblings and has no per-session worktree/branch to push directly (WORKTREE_MANAGER's
+    /// `openPullRequest` assumes exactly that). Instead: `NvrsionTrunk.promoteSessionToBranch` commits
+    /// this session's trunk content onto a fresh side branch off the project's base — never touching
+    /// the trunk or `base` itself, so this can never be the agent-merge/push/PR NVRSION.md §6 forbids
+    /// (the branch only reaches `base` if and when a human merges the PR) — then that branch is
+    /// pushed and a PR opened against `base`.
+    @discardableResult
+    public func openPullRequestForNvrsionSession(
+        _ sessionID: SessionID, title: String? = nil, body: String? = nil, draft: Bool = false
+    ) async -> OpenedPullRequest? {
+        guard let summary = summaries.first(where: { $0.id == sessionID }),
+              let project = projectsByID[summary.projectID], project.nvrsionActive,
+              let nvrsion = project.nvrsion
+        else {
+            lastError = "nvrsion is not active for this chat."
+            return nil
+        }
+        guard !summary.status.hasTurnInFlight else {
+            lastError = "This chat is still working — let its turn finish before opening a pull request."
+            return nil
+        }
+        guard let session = persistedSessionRecords[sessionID] else {
+            lastError = "Chat not found."
+            return nil
+        }
+
+        let base = project.defaultBranch.value
+        let branchName = "nucleic/promote-\(sessionID.rawValue.lowercased())"
+        let label = session.title.isEmpty ? sessionID.rawValue : session.title
+
+        let promoted = await nvrsionTrunk.promoteSessionToBranch(
+            root: project.rootPath, trunkPath: project.resolvedTrunkPath,
+            trunkBranch: nvrsion.trunkBranch, base: base, session: sessionID, branchName: branchName,
+            message: "nvrsion: promote chat \"\(label)\" for pull request")
+
+        let sha: String
+        switch promoted {
+        case .promoted(_, let commitSHA):
+            sha = commitSHA
+        case .nothingToPromote:
+            lastError = "This chat has nothing on the nvrsion trunk to open a pull request from."
+            return nil
+        case .conflicted(let files):
+            lastError = "Opening a pull request conflicted in \(Self.lockPathList(files)) — it builds on "
+                + "another chat's change to the same file. Integrate the whole trunk instead, or resolve on \(base)."
+            return nil
+        case .failed(let why):
+            lastError = "nvrsion promote-to-branch failed: \(why)"
+            return nil
+        }
+
+        let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
+        defer { cleanup() }
+        do {
+            try await GitRunner().checked(
+                ["push", "-u", "origin", "\(sha):refs/heads/\(branchName)"],
+                in: project.rootPath, env: pushEnv, timeout: 600)
+        } catch {
+            lastError = "Push failed: \(error)"
+            return nil
+        }
+
+        guard let remoteURL = await projectCloneURL(project),
+              let repoID = GitHubRepoID.from(remoteURL: remoteURL)
+        else {
+            lastError = "Could not resolve a GitHub repository from this project's origin remote."
+            return nil
+        }
+
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (trimmedTitle?.isEmpty ?? true) ? "Open PR: \(label)" : trimmedTitle!
+        let resolvedBody = body ?? "Opened from Nucleic.\n\nChat: \(label)\nBranch: \(branchName)"
+
+        do {
+            let pr = try await GitHubAPIClient().createPullRequest(
+                repoID, head: branchName, base: base, title: resolvedTitle, body: resolvedBody,
+                draft: draft)
+            guard let url = pr.htmlURL.flatMap(URL.init(string:))
+                ?? repoID.htmlURL?.appendingPathComponent("pull/\(pr.number)")
+            else {
+                lastError = "Pull request \(pr.number) was created but returned no usable URL."
+                return nil
+            }
+            let opened = OpenedPullRequest(url: url, number: pr.number, apiModel: pr)
+            await mutateSession(sessionID) { controller in
+                await controller.setPullRequestInfo(
+                    url: opened.url.absoluteString, number: opened.number, base: base)
+            }
+            lastError = nil
+            appendInterceptorEvent(GitInterceptorEvent(
+                sessionID: sessionID, sessionTitle: label, tool: .gh, kind: "pr.create",
+                label: "Open PR: \(resolvedTitle)", symbol: "arrow.triangle.branch", isMerge: false,
+                exitCode: 0, at: now()))
+            return opened
+        } catch {
+            lastError = "Open pull request failed: \(error)"
+            return nil
+        }
+    }
+}

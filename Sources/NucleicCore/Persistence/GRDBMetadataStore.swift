@@ -393,6 +393,13 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(
                 sql: "ALTER TABLE session ADD COLUMN context_switch_muted INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v38-pull-request-link") { db in
+            // Session→PR linkage (`AppStore.openPullRequest`): the opened PR's URL/number/base,
+            // so the sidebar/ship sheet can show and reopen it without re-querying GitHub.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN pull_request_url TEXT;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN pull_request_number INTEGER;")
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN pull_request_base TEXT;")
+        }
         return migrator
     }
 
@@ -775,6 +782,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
     var auto_ship_conflict: Bool
+    var pull_request_url: String?
+    var pull_request_number: Int?
+    var pull_request_base: String?
     var summary: String?
     var keywords: String?
     var last_turn_disposition: String?
@@ -827,6 +837,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
         auto_ship_conflict = s.autoShipConflict
+        pull_request_url = s.pullRequestURL
+        pull_request_number = s.pullRequestNumber
+        pull_request_base = s.pullRequestBase
         summary = s.summary
         keywords = s.keywords
         last_turn_disposition = s.lastTurnDisposition?.rawValue
@@ -882,6 +895,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,
             autoShipConflict: auto_ship_conflict,
+            pullRequestURL: pull_request_url,
+            pullRequestNumber: pull_request_number,
+            pullRequestBase: pull_request_base,
             summary: summary,
             keywords: keywords,
             lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),

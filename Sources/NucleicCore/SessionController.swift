@@ -1993,6 +1993,15 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
+    /// Records the pull request `AppStore.openPullRequest` opened for this session's work.
+    public func setPullRequestInfo(url: String, number: Int?, base: String?) async {
+        session.pullRequestURL = url
+        session.pullRequestNumber = number
+        session.pullRequestBase = base
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
     /// Record that autoship aborted on a failure (merge conflict or merge error): turn
     /// autoship off and set the sticky failure marker that drives the sidebar's
     /// "autoship needs attention" icon. Distinct from a clean user toggle-off, which

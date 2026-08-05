@@ -182,6 +182,16 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// the agent's own merge, observed in-container) or when the user re-arms autoship. Drives
     /// the same sidebar "needs attention" icon as `autoShipFailed`, but never implies "off".
     public var autoShipConflict: Bool
+    /// The GitHub pull request opened for this session's work, if any (`AppStore.openPullRequest`).
+    /// Set once the PR is created; never cleared automatically (a merged/closed PR still shows its
+    /// link). `nil` for a session that hasn't opened a PR.
+    public var pullRequestURL: String?
+    /// The opened PR's number, when known. `nil` on a `gh`-CLI fallback create (no structured
+    /// response) even though `pullRequestURL` is set.
+    public var pullRequestNumber: Int?
+    /// The base branch the PR targets, recorded alongside the URL so the UI can show it without
+    /// re-deriving `shipDestination(in:)` (which may have since changed).
+    public var pullRequestBase: String?
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?
     /// Cached search keywords for the session index — the chat's title distilled into a
@@ -259,6 +269,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
         autoShipConflict: Bool = false,
+        pullRequestURL: String? = nil,
+        pullRequestNumber: Int? = nil,
+        pullRequestBase: String? = nil,
         summary: String? = nil,
         keywords: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
@@ -310,6 +323,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed
         self.autoShipConflict = autoShipConflict
+        self.pullRequestURL = pullRequestURL
+        self.pullRequestNumber = pullRequestNumber
+        self.pullRequestBase = pullRequestBase
         self.summary = summary
         self.keywords = keywords
         self.lastTurnDisposition = lastTurnDisposition

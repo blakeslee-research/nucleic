@@ -140,6 +140,36 @@ struct GRDBMetadataStoreTests {
         #expect(reloaded?.shipDestination(in: project) == GitRef("staging"))
     }
 
+    @Test func pullRequestFieldsRoundTrip() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+
+        var session = makeSession(projectID: project.id)
+        #expect(session.pullRequestURL == nil)
+        #expect(session.pullRequestNumber == nil)
+        #expect(session.pullRequestBase == nil)
+
+        session.pullRequestURL = "https://github.com/acme/widgets/pull/42"
+        session.pullRequestNumber = 42
+        session.pullRequestBase = "main"
+        try await store.saveSession(session)
+        let loaded = try await store.loadSession(id: session.id)
+        #expect(loaded?.pullRequestURL == "https://github.com/acme/widgets/pull/42")
+        #expect(loaded?.pullRequestNumber == 42)
+        #expect(loaded?.pullRequestBase == "main")
+
+        // Clearing round-trips back to nil too.
+        session.pullRequestURL = nil
+        session.pullRequestNumber = nil
+        session.pullRequestBase = nil
+        try await store.saveSession(session)
+        let reloaded = try await store.loadSession(id: session.id)
+        #expect(reloaded?.pullRequestURL == nil)
+        #expect(reloaded?.pullRequestNumber == nil)
+        #expect(reloaded?.pullRequestBase == nil)
+    }
+
     @Test func sessionUpsertAndLoad() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()
