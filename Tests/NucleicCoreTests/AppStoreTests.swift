@@ -399,6 +399,76 @@ struct AppStoreTests {
         #expect(store.openApprovals.isEmpty)
     }
 
+    /// A worker's interactive request belongs in the Orchestra supervisor's chat, not only in the
+    /// worker viewer. Preserve the request's worker session id so answering the projected card
+    /// resolves the worker backend (including for a nested worker), then retires it in the parent.
+    @Test func nestedSubagentQuestionSurfacesAndResolvesInRootChat() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: now)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir, now: now
+        ) { session in
+            ScriptedBackend { e, approvals in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-worker-question", model: "m",
+                    cwd: session.worktreePath ?? "/tmp", toolNames: [AskUserQuestion.toolName])))
+                let request = ApprovalRequest(
+                    id: .generate(), sessionID: e.sessionID, toolCallID: "question-1",
+                    toolName: AskUserQuestion.toolName,
+                    input: .object([
+                        "questions": .array([
+                            .object([
+                                "header": .string("Choice"),
+                                "question": .string("Which path should I take?"),
+                                "multiSelect": .bool(false),
+                                "options": .array([
+                                    .object(["label": .string("Fast"),
+                                             "description": .string("Use the fast path")]),
+                                    .object(["label": .string("Safe"),
+                                             "description": .string("Use the safe path")]),
+                                ]),
+                            ]),
+                        ]),
+                    ]),
+                    title: "Answer a question", risk: .readOnly, createdAt: now())
+                e.emit(.approvalRequested(request))
+                let resolved = await approvals.waitForDecision(request)
+                e.emit(.approvalResolved(resolved))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let root = try await store.createSession(
+            in: project, title: "supervisor", prompt: "")
+        let intermediate = try await store.createSession(
+            in: project, title: "research worker", prompt: "", spawnedBy: root)
+        store.openSessionID = root
+        let nested = try await store.createSession(
+            in: project, title: "decision worker", prompt: "ask", spawnedBy: intermediate)
+
+        await waitFor { store.openApprovals.first?.sessionID == nested }
+        let request = try #require(store.openApprovals.first)
+        #expect(request.toolName == AskUserQuestion.toolName)
+        #expect(store.subagentTitle(for: request) == "decision worker")
+
+        let updated = AskUserQuestion.updatedInput(
+            original: request.input,
+            selections: ["Which path should I take?": ["Safe"]])
+        await store.respondToOpenApproval(request.id, .allow(updatedInput: updated))
+
+        #expect(store.openApprovals.isEmpty)
+        await waitForAsync { await store.liveSnapshot(nested)?.pendingApprovals.isEmpty == true }
+        #expect(await store.liveSnapshot(nested)?.pendingApprovals.isEmpty == true)
+    }
+
     /// The observer must be attached to the controller's fan-out *before* the opening turn
     /// starts. `createSession` calls `observe` and then `controller.start`, and `subscribe()`
     /// never replays — so when the attach happened asynchronously, a run that finished first

@@ -5198,6 +5198,11 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
+                    if let subagent = store.subagentTitle(for: request) {
+                        Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.orchestra)
+                    }
                     // A commit headline / step list lives in the card below, so when one shows
                     // the title row just states the gate; everything else shows its own
                     // one-line summary.
@@ -5473,6 +5478,11 @@ struct AskUserQuestionBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let subagent = store.subagentTitle(for: request) {
+                Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.orchestra)
+            }
             if let question = currentQuestion {
                 VStack(alignment: .leading, spacing: 6) {
                     if questions.count > 1 {

@@ -9155,6 +9155,44 @@ public final class AppStore: ConflictArbiter {
         return pending.filter { !answeredApprovalIDs.contains($0.id) }
     }
 
+    /// Pending interactive requests presented in `sessionID`'s composer. A spawned worker owns
+    /// its backend approval waiter, but its parent chat is where the user is supervising the
+    /// Orchestra run; making the parent show only its own controller's requests forced the user
+    /// to discover the blocked worker in the Subagents panel and drill into its viewer.
+    ///
+    /// Root supervisors include their entire spawn tree (matching `subagentSummaries(for:)`), while
+    /// an intermediate parent includes its direct children. The original `ApprovalRequest` remains
+    /// unchanged — especially `sessionID`, which is how the response is routed back to the worker
+    /// that is actually suspended. Requests are globally ordered by creation time so several
+    /// workers asking at once produce one stable queue in the parent composer.
+    private func presentedApprovals(
+        for sessionID: SessionID, ownPending: [ApprovalRequest]? = nil
+    ) -> [ApprovalRequest] {
+        var byID: [ApprovalID: ApprovalRequest] = [:]
+        for request in ownPending ?? persistedPendingApprovals[sessionID] ?? [] {
+            byID[request.id] = request
+        }
+        for worker in subagentSummaries(for: sessionID) {
+            for request in persistedPendingApprovals[worker.id] ?? [] {
+                byID[request.id] = request
+            }
+        }
+        return visibleApprovals(Array(byID.values)).sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id.rawValue < $1.id.rawValue
+        }
+    }
+
+    /// The worker title shown above a request that has been projected into its parent chat.
+    /// Returns nil for the selected chat's own request (and for a stale/unknown session), keeping
+    /// ordinary approval cards unchanged.
+    public func subagentTitle(for approval: ApprovalRequest) -> String? {
+        guard approval.sessionID != openSessionID,
+              let worker = summaries.first(where: { $0.id == approval.sessionID })
+        else { return nil }
+        return worker.title
+    }
+
     /// The hang alerts the open chat should actually show: what the controller still reports as
     /// live, minus the ones already answered here. Same reasoning as `visibleApprovals` — the
     /// controller keeps an alert live until the backend's resolution note completes its round-trip,
@@ -9175,10 +9213,14 @@ public final class AppStore: ConflictArbiter {
     /// comes back rather than leaving the user believing they answered a still-blocked agent.
     private func unmarkApprovalAnswered(_ id: ApprovalID, _ controller: SessionController) async {
         answeredApprovalIDs.remove(id)
-        guard let sessionID = openSessionID, controllers[sessionID] === controller else { return }
-        let pending = await controller.snapshot.pendingApprovals
+        guard let sessionID = openSessionID else { return }
+        let snapshot = await controller.snapshot
+        // `controller` may be a projected subagent rather than the selected chat's controller.
+        // Refresh its cached pending set, then rebuild the whole parent queue so a failed reply
+        // restores the exact worker card the user just acted on.
+        persistedPendingApprovals[snapshot.session.id] = snapshot.pendingApprovals
         guard sessionID == openSessionID else { return }
-        openApprovals = visibleApprovals(pending)
+        openApprovals = presentedApprovals(for: sessionID)
     }
 
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
@@ -9191,7 +9233,13 @@ public final class AppStore: ConflictArbiter {
             await peerClient?.respondRemoteApproval(id, decision, on: hostID)
             return
         }
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        guard let sessionID = openSessionID else { return }
+        // A request projected from an Orchestra worker must be answered on that worker's backend;
+        // the parent controller has no waiter for its ApprovalID. Fall back to the selected session
+        // only for legacy/stale callers that don't still have the request in the visible queue.
+        let targetSessionID = openApprovals.first(where: { $0.id == id })?.sessionID ?? sessionID
+        guard let controller = await ensureController(for: targetSessionID, prioritizing: true)
+        else { return }
         // Retire the card on the click, not on the round-trip: a local answer is just as much a
         // decision as a remote one, and the request stays in the controller's pending set until
         // the blocked tool handler emits its `approvalResolved` back through the run stream.
@@ -9326,7 +9374,8 @@ public final class AppStore: ConflictArbiter {
         openTranscriptSettledHistory = nil
         openTranscriptVersion &+= 1
         openSession = snapshot.session
-        openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        openApprovals = presentedApprovals(
+            for: sessionID, ownPending: snapshot.pendingApprovals)
         openStalls = visibleStalls(snapshot.activeStalls)
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
@@ -10598,6 +10647,20 @@ public final class AppStore: ConflictArbiter {
         persistedSessionRecords[sessionID] = snapshot.session
         persistedPendingApprovals[sessionID] = snapshot.pendingApprovals
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        // A worker's request is interacted with in the parent Orchestra chat as well as in the
+        // worker viewer. Child ingestion normally has no reason to touch the selected chat's
+        // display state, so explicitly rebuild the parent's lightweight request queue whenever
+        // the child's pending set changes. Prose/tool streaming stays on the existing fast path.
+        if batch.contains(where: {
+            if case .approvalRequested = $0.kind { return true }
+            if case .approvalResolved = $0.kind { return true }
+            return false
+        }), let openID = openSessionID, openID != sessionID, openHostID == nil,
+           subagentSummaries(for: openID).contains(where: { $0.id == sessionID })
+        {
+            let approvals = presentedApprovals(for: openID)
+            if openApprovals != approvals { openApprovals = approvals }
+        }
         // The Subagents panel's live line: what this worker is doing *right now*, folded out of the
         // batch we already have in hand. Workers only — a chat you're looking at narrates itself in
         // the transcript, and a value written per streamed chunk for every session would wake every
@@ -10731,7 +10794,8 @@ public final class AppStore: ConflictArbiter {
         // transcript without changing the session record or the approval queue.
         if openSession != snapshot.session { openSession = snapshot.session }
         let toolStructureMaybeChanged = applyOpenTranscript(history, for: sessionID)
-        let approvals = visibleApprovals(snapshot.pendingApprovals)
+        let approvals = presentedApprovals(
+            for: sessionID, ownPending: snapshot.pendingApprovals)
         if openApprovals != approvals { openApprovals = approvals }
         let stalls = visibleStalls(snapshot.activeStalls)
         if openStalls != stalls { openStalls = stalls }
@@ -10961,7 +11025,8 @@ public final class AppStore: ConflictArbiter {
         }
 
         openSession = snapshot.session
-        openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        openApprovals = presentedApprovals(
+            for: sessionID, ownPending: snapshot.pendingApprovals)
         openStalls = visibleStalls(snapshot.activeStalls)
         // Show a cached summary at the readiness edge; generating a missing one belongs to the
         // derived post-open work below and must not delay transcript creation.
