@@ -281,26 +281,38 @@ struct SessionControllerTests {
         #expect(offTrunk?.contains("uses nvrsion") != true)
     }
 
-    @Test func orchestraCanToggleForNextTurnOnlyUnderControl() async throws {
+    /// Orchestra is entered under Control and then holds: its workers, worktree and write scopes
+    /// were granted for a fan-out, and its model is the supervisor configured in Settings rather
+    /// than a per-chat pick. So the mode can't be dropped and the model can't be moved — the gate
+    /// lives here, at the one chokepoint every surface (rail, menus, `/override:`, a phone, a peer
+    /// Mac) writes through.
+    @Test func orchestraIsEnteredUnderControlAndThenLocked() async throws {
         let backend = ScriptedBackend { e, _ in simpleTurn(e) }
 
-        // A Control session can leave and re-enter Orchestra between turns.
         let (controller, _, cleanup) = try makeController(
-            backend: backend, project: controlledProject(),
-            effort: OrchestrationMode.effortSentinel)
+            backend: backend, project: controlledProject(), effort: "high")
         defer { cleanup() }
-        #expect(await controller.snapshot.session.effort == OrchestrationMode.effortSentinel)
-        await controller.setEffort("high")
-        #expect(await controller.snapshot.session.effort == "high")
-        await controller.setEffort(OrchestrationMode.effortSentinel)
-        #expect(OrchestrationMode.isOrchestra(await controller.snapshot.session.effort))
+        await controller.enterOrchestra(model: "fable-5", effortSentinel: "orchestra:max")
+        #expect(await controller.snapshot.session.model == "fable-5")
+        #expect(await controller.snapshot.session.effort == "orchestra:max")
 
-        // Off-control, the fan-out sentinel is rejected and the existing level survives.
+        // Neither half moves afterwards: an ordinary effort is ignored, and so is a model pick.
+        await controller.setEffort("high")
+        await controller.setModel("opus")
+        #expect(await controller.snapshot.session.effort == "orchestra:max")
+        #expect(await controller.snapshot.session.model == "fable-5")
+
+        // Off-control, the mode is withheld entirely — `enterOrchestra` and the raw sentinel alike
+        // leave the chat exactly as it was, and its model stays freely settable.
         let (offCtl, _, cleanOff) = try makeController(
             backend: backend, project: uncontrolledProject(), effort: "high")
         defer { cleanOff() }
+        await offCtl.enterOrchestra(model: "fable-5", effortSentinel: "orchestra:max")
         await offCtl.setEffort(OrchestrationMode.effortSentinel)
         #expect(await offCtl.snapshot.session.effort == "high")
+        #expect(await offCtl.snapshot.session.model == nil)
+        await offCtl.setModel("opus")
+        #expect(await offCtl.snapshot.session.model == "opus")
     }
 
     @Test func ordinaryEffortStaysFreelyChangeable() async throws {

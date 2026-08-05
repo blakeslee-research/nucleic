@@ -798,11 +798,22 @@ struct SessionDetailView: View {
         .background(AppTheme.composerFill, in: .rect(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.composerStroke, lineWidth: 1))
         .fixedSize()
-        .help("Model for the next turn")
+        .disabled(isOrchestra)
+        .help(isOrchestra ? orchestraLockReason : "Model for the next turn")
     }
 
     /// Whether the next turn runs in orchestra (orchestration) mode.
     private var isOrchestra: Bool { ModelCatalog.isOrchestra(effectiveEffort) }
+
+    /// Why the composer's Intelligence rail — and the fallback model/effort menus it replaces —
+    /// are inert during an Orchestra chat. A supervisor's model is a mode-wide setting rather than
+    /// a per-chat pick, and the chat's workers, worktree and write scopes were all granted for the
+    /// fan-out, so the controls lock instead of silently re-pointing the supervisor mid-chat.
+    /// Also spoken as the rail's unavailable reason, so dimming isn't the only thing carrying it.
+    private var orchestraLockReason: String {
+        "This chat runs Orchestra — its supervisor model is set in Settings › Agents and stays "
+            + "fixed for the life of the chat."
+    }
 
     /// The accent for the composer's controls: the project-type accent normally (teal, or the
     /// Nucleic Control lavender), swapped to the orchestra gold while orchestra is the active
@@ -841,9 +852,12 @@ struct SessionDetailView: View {
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
             // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
-            // Switching it affects the next turn and remains gated to Control projects.
+            // Switching it affects the next turn and remains gated to Control projects. It goes
+            // through the store's Orchestra verb rather than setting an effort, so entering the
+            // mode here applies the supervisor model from Settings — the same pair a chat created
+            // in Orchestra gets.
             Divider()
-            Button { Task { await store.setOpenSessionEffort(ModelCatalog.orchestraEffort) } } label: {
+            Button { Task { await store.setOpenSessionOrchestra() } } label: {
                 orchestraMenuItem(available: isControlProject)
             }
             .disabled(!isControlProject)
@@ -869,7 +883,10 @@ struct SessionDetailView: View {
             isOrchestra ? AnyShapeStyle(AppTheme.orchestra.opacity(0.6)) : AnyShapeStyle(AppTheme.composerStroke),
             lineWidth: 1))
         .fixedSize()
-        .help(isOrchestra ? ModelCatalog.orchestraBlurb : "Reasoning effort for the next turn")
+        // Locked once Orchestra is on: the mode holds for the chat's life, and its effort is the
+        // supervisor's, chosen in Settings alongside the supervisor model.
+        .disabled(isOrchestra)
+        .help(isOrchestra ? orchestraLockReason : "Reasoning effort for the next turn")
     }
 
     /// The Orchestra row in the effort menu: a sparkles glyph (checkmark when selected),
@@ -966,7 +983,10 @@ struct SessionDetailView: View {
                     purpose: routedPurpose)
             },
             set: { next in
-                guard composerModelOverride == nil else { return }
+                // An Orchestra chat's rail is locked (`orchestraLockReason`): the supervisor runs
+                // the model in Settings, not a rail stop. The slider is already disabled there;
+                // this keeps the binding honest for any other writer.
+                guard composerModelOverride == nil, !isOrchestra else { return }
                 clearSessionManualSelection()
                 setOptimisticSessionRoute(for: next)
                 sliderIntelligenceLevel = next
@@ -980,7 +1000,9 @@ struct SessionDetailView: View {
                 composerModelOverride == nil && sliderOrchestraSelected ? .orchestra : nil
             },
             set: { tier in
-                guard composerModelOverride == nil else { return }
+                // Inert once the chat is in Orchestra — the mode holds for its life, so there is
+                // no move off the node and no re-entry to make.
+                guard composerModelOverride == nil, !isOrchestra else { return }
                 clearSessionManualSelection()
                 clearSessionRoutedSelection()
                 sliderOrchestraSelected = tier != nil
@@ -992,9 +1014,12 @@ struct SessionDetailView: View {
 
     /// ⌘⌥↑/⌘⌥→ and ⌘⌥↓/⌘⌥← from the message field, moving the rail exactly as its own arrows do
     /// (`IntelligenceRailStep` is shared, so the Max ⇄ Orchestra half-step behaves identically).
-    /// Inert in an archived chat, matching the rail, which is disabled there.
+    /// Inert in an archived chat — and in an Orchestra one — matching the rail, which is disabled
+    /// in both.
     private func stepSessionIntelligence(_ delta: Int) {
-        guard session != nil, !isArchived, composerModelOverride == nil else { return }
+        guard session != nil, !isArchived, !isOrchestra, composerModelOverride == nil else {
+            return
+        }
         guard let next = IntelligenceRailStep.stepped(
             from: sliderIntelligenceLevel,
             orchestraTier: sliderOrchestraSelected ? .orchestra : nil,
@@ -1027,20 +1052,23 @@ struct SessionDetailView: View {
         reconcileSessionSelections()
     }
 
+    /// Switch this chat into Orchestra from the rail's resisted overrun.
+    ///
+    /// The supervisor is the one configured in Settings › Agents — *not* whatever the rail's Max
+    /// stop happens to resolve to. Both facts the mode needs (model and effort) come from the
+    /// store's single supervisor resolver, so a chat switched into Orchestra here runs exactly
+    /// what a chat created in Orchestra runs; the rail then locks, since the model is no longer
+    /// a rail stop to move.
     private func activateSessionOrchestra() async {
-        guard isControlProject,
-              let resolution = routedResolution(for: .max)
-        else { return }
+        guard isControlProject else { return }
         clearSessionManualSelection()
         clearSessionRoutedSelection()
-        // Max supplies the supervisor; the resisted overrun adds managed subagents to it.
-        // Keep the session's backend lane fixed, just as every other in-session level does.
-        await store.setOpenSessionModel(resolution.model)
-        await store.setOpenSessionEffort(ModelCatalog.orchestraEffort)
+        await store.setOpenSessionOrchestra()
         await store.setOpenSessionRoutingNote(RoutingNote(
             purpose: routedPurpose,
             level: .max,
-            reason: "\(routedPurpose.displayName) · Orchestra — Max with managed subagents"))
+            reason: "\(routedPurpose.displayName) · Orchestra — the supervisor from Settings, "
+                + "with managed subagents"))
     }
 
     /// Whether the chat's own lane is inside a reached quota window right now — the
@@ -1063,8 +1091,12 @@ struct SessionDetailView: View {
 
     /// Existing chats cannot switch provider/backend, so only directives naming a model from the
     /// chat's current backend are recognized. Invalid syntax remains ordinary prompt text.
+    ///
+    /// An Orchestra chat recognizes none of them: its supervisor model is fixed to the Settings
+    /// choice for the chat's life, so a directive here has nothing it could do — it stays ordinary
+    /// prompt text rather than silently taking over a rail that is locked for everyone else.
     private var composerModelOverride: ComposerModelOverride? {
-        guard let backend = session?.backend else { return nil }
+        guard let backend = session?.backend, !isOrchestra else { return nil }
         return modelOverrideCache.value(
             in: draft,
             codexPro: store.isCodexPro,
@@ -1101,7 +1133,13 @@ struct SessionDetailView: View {
             return model
         }
         if sessionPreviewOrchestraActive {
-            return routedResolution(for: .max)?.model ?? effectiveModel
+            // Orchestra's supervisor is the choice in Settings, never the rail's Max stop —
+            // showing the routed Max model here is what made the composer disagree with both
+            // Settings and the model the chat actually ran. Once the chat is really in the mode
+            // its stored model *is* that supervisor; while a drag is only previewing entry, show
+            // the model it would switch to (the same thing `NewChatComposer` previews).
+            if isOrchestra { return effectiveModel }
+            return store.defaultSupervisorModel ?? ModelCatalog.fallbackSupervisorModel
         }
         if sliderIntelligenceLevelPreview != nil {
             return sessionPreviewResolution?.model ?? effectiveModel
@@ -1121,7 +1159,11 @@ struct SessionDetailView: View {
         {
             return effort
         }
-        if sessionPreviewOrchestraActive { return ModelCatalog.orchestraEffort }
+        // A chat already in the mode carries the supervisor's qualified sentinel ("orchestra:max");
+        // a preview of entering it has only the bare one to show.
+        if sessionPreviewOrchestraActive {
+            return isOrchestra ? effectiveEffort : ModelCatalog.orchestraEffort
+        }
         if sliderIntelligenceLevelPreview != nil {
             return sessionPreviewResolution?.effort ?? effectiveEffort
         }
@@ -1230,6 +1272,10 @@ struct SessionDetailView: View {
     }
 
     private func applySessionManualSelection(model: String, effort: String) {
+        // The route-selection menu this comes from is already hidden while Orchestra is on, and
+        // the store refuses the write; the guard keeps the optimistic slider state from showing a
+        // pick that never lands.
+        guard !isOrchestra else { return }
         let supportedEffort = closestSessionSupportedEffort(to: effort, for: model)
         sliderIntelligenceLevelPreview = nil
         sliderOrchestraPreview = nil
@@ -3593,7 +3639,12 @@ struct SessionDetailView: View {
                             IntelligenceSlider(
                                 level: sessionIntelligenceLevelBinding,
                                 orchestraTier: sessionOrchestraTierBinding,
-                                enabled: !isArchived && composerModelOverride == nil,
+                                // Locked once the chat runs Orchestra: from there the model is the
+                                // supervisor in Settings rather than a stop on this rail, and the
+                                // mode holds for the chat's life — so the rail has nothing left to
+                                // move. It stays visible (parked on the Orchestra node) so the
+                                // chat still reads as orchestrated.
+                                enabled: !isArchived && !isOrchestra && composerModelOverride == nil,
                                 orchestraAvailable: isControlProject,
                                 animationsSettled: !transcriptSettling,
                                 composerText: draft,
@@ -3601,7 +3652,7 @@ struct SessionDetailView: View {
                                 unavailableReason: composerOverrideLockReason
                                     ?? (isArchived
                                         ? "This chat is archived — its Intelligence level can't be changed."
-                                        : nil),
+                                        : isOrchestra ? orchestraLockReason : nil),
                                 onLevelPreviewChanged: { preview in
                                     if sliderIntelligenceLevelPreview != preview {
                                         sliderIntelligenceLevelPreview = preview

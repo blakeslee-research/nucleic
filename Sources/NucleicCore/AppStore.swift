@@ -8220,18 +8220,20 @@ public final class AppStore: ConflictArbiter {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
         // model rather than the composer's pick (its workers run the worker model — see
-        // `spawnOrchestraSubagent`). This is the creation-time default; when Orchestra is enabled
-        // later from the in-session slider, that chat's current Max-routed model becomes the
-        // supervisor instead. Gated to Control projects, where Orchestra actually runs
-        // (`orchestraActive`); the supervisor default falls back to the ordinary model if unset.
+        // `spawnOrchestraSubagent`). The same selection applies however the chat reaches the mode:
+        // switching into it in-session goes through `setOpenSessionOrchestra`, which resolves it
+        // from the same helper, so a supervisor's model is always the one in Settings. Gated to
+        // Control projects, where Orchestra actually runs (`orchestraActive`); the supervisor
+        // default falls back to the ordinary model if unset.
         let resolvedModel: String?
         // The supervisor's *effort* is configurable alongside its model ("Fable 5 (Max)"), so an
         // Orchestra chat is stored with the qualified sentinel rather than the bare one. `xhigh`
         // still stores bare, so the default selection produces the same value it always did.
         var resolvedEffort = effort
         if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {
-            resolvedModel = defaultSupervisorModel ?? model ?? defaultModel
-            resolvedEffort = OrchestrationMode.qualifiedEffortSentinel(defaultSupervisorEffort)
+            let supervisor = orchestraSupervisorSelection(fallback: model ?? defaultModel)
+            resolvedModel = supervisor.model
+            resolvedEffort = supervisor.effort
         } else {
             resolvedModel = model ?? defaultModel
         }
@@ -8619,6 +8621,24 @@ public final class AppStore: ConflictArbiter {
             needs another file, ask for it with `nucleic_ask_supervisor` instead of working around \
             the refusal.
             """
+    }
+
+    /// The model + stored effort an Orchestra **supervisor** runs at: the choice in Settings ›
+    /// Agents, resolved in one place.
+    ///
+    /// One resolver because there are two ways into the mode — a chat created in Orchestra
+    /// (`createSession`) and a chat switched into it later (`setOpenSessionOrchestra`, or the
+    /// sentinel arriving from a remote) — and they used to disagree: creation applied this choice
+    /// while the in-session rail applied whatever it had routed Max to, so the model the composer
+    /// showed stopped matching Settings after the first turn. Both now ask here.
+    ///
+    /// `fallback` is the model to keep when Settings never supplied a supervisor (a headless or
+    /// test store); `nil` there means "leave the session's current model alone". The effort comes
+    /// back already qualified (`OrchestrationMode.qualifiedEffortSentinel`), so the mode stays
+    /// Orchestra while the underlying API effort varies — `xhigh` still stores bare.
+    func orchestraSupervisorSelection(fallback: String?) -> (model: String?, effort: String) {
+        (defaultSupervisorModel ?? fallback,
+         OrchestrationMode.qualifiedEffortSentinel(defaultSupervisorEffort))
     }
 
     /// The model + effort one worker should run at, and the routing provenance when the Intelligence
@@ -9397,18 +9417,59 @@ public final class AppStore: ConflictArbiter {
         await mutateOpenSession { await $0.rename(title) }
     }
 
+    /// Whether the open chat is a running Orchestra supervisor — the same gate the host applies in
+    /// `SessionController.orchestraActive`, evaluated against the mirrored record so a peer-owned
+    /// chat answers too (its owner enforces the real one).
+    private var openSessionIsOrchestra: Bool {
+        guard let session = openSession else { return false }
+        return OrchestrationMode.isOrchestra(session.effort)
+            && projectSummary(session.projectID)?.isNucleicControlled == true
+    }
+
     /// Set the model (nil = default) for the open session's next turn.
+    ///
+    /// Refused while the chat is an Orchestra supervisor — its model is the one in Settings, and
+    /// `SessionController.setModel` refuses there too. The check is repeated here so the optimistic
+    /// mirror this method keeps for a peer-owned chat can't show a model the owner just declined.
     public func setOpenSessionModel(_ model: String?) async {
+        guard !openSessionIsOrchestra else { return }
         if await sendToOpenSessionOwner({ .setSessionModel($0, model) },
             onSent: { if var s = openSession { s.model = model; openSession = s } }) { return }
         await mutateOpenSession { await $0.setModel(model) }
     }
 
     /// Set the reasoning effort (nil = default) for the open session's next turn.
+    ///
+    /// The Orchestra sentinel routes through `setOpenSessionOrchestra` instead, so the mode is
+    /// never entered without its supervisor model; leaving Orchestra isn't offered at all (the
+    /// fan-out's workers and write scopes were granted for the chat's lifetime).
     public func setOpenSessionEffort(_ effort: String?) async {
+        if OrchestrationMode.isOrchestra(effort) {
+            await setOpenSessionOrchestra()
+            return
+        }
+        guard !openSessionIsOrchestra else { return }
         if await sendToOpenSessionOwner({ .setSessionEffort($0, effort) },
             onSent: { if var s = openSession { s.effort = effort; openSession = s } }) { return }
         await mutateOpenSession { await $0.setEffort(effort) }
+    }
+
+    /// Put the open chat into Orchestra: the supervisor model and the effort sentinel from
+    /// Settings, applied together. The in-session counterpart of what `createSession` does for a
+    /// chat that starts in the mode — same resolver, so the two can't disagree about what a
+    /// supervisor runs.
+    ///
+    /// For a chat a peer Mac owns, only the sentinel rides the wire: the fan-out runs *there*, so
+    /// that host resolves the supervisor from its own Settings (`setSessionEffort`).
+    public func setOpenSessionOrchestra() async {
+        let supervisor = orchestraSupervisorSelection(fallback: openSession?.model)
+        if await sendToOpenSessionOwner({ .setSessionEffort($0, supervisor.effort) },
+            onSent: { if var s = openSession { s.effort = supervisor.effort; openSession = s } }) {
+            return
+        }
+        await mutateOpenSession {
+            await $0.enterOrchestra(model: supervisor.model, effortSentinel: supervisor.effort)
+        }
     }
 
     /// Record (or clear) the Intelligence router's provenance for the open session's next
@@ -16008,8 +16069,19 @@ extension AppStore: SyncHostBridge {
     public func setSessionModel(_ id: SessionID, _ model: String?) async throws {
         try await mutateSessionForRemote(id) { await $0.setModel(model) }
     }
+    /// "Orchestra" arriving over the wire names the *mode*, not a (model, effort) pair: the
+    /// supervisor behind it is this host's Settings choice, because this is where the fan-out
+    /// runs. So the sentinel is resolved here rather than trusting whatever the sender computed —
+    /// which is also what lets a peer Mac's mirrored chat enter the mode correctly.
     public func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {
-        try await mutateSessionForRemote(id) { await $0.setEffort(effort) }
+        guard OrchestrationMode.isOrchestra(effort) else {
+            try await mutateSessionForRemote(id) { await $0.setEffort(effort) }
+            return
+        }
+        let supervisor = orchestraSupervisorSelection(fallback: nil)
+        try await mutateSessionForRemote(id) {
+            await $0.enterOrchestra(model: supervisor.model, effortSentinel: supervisor.effort)
+        }
     }
     public func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
         try await mutateSessionForRemote(id) { await $0.setAuto(auto) }

@@ -1883,7 +1883,16 @@ public actor SessionController {
     }
 
     /// Set the model (alias or full id; nil = CLI default) for the next turn.
+    ///
+    /// Refused while this chat is running Orchestra: a supervisor's model is a mode-wide setting
+    /// (Settings › Agents › supervisor), not a per-chat pick, and `enterOrchestra` is its only
+    /// writer. Enforced here rather than in each composer because every surface that can move a
+    /// chat's model funnels through this one method — the Mac's Intelligence rail and its fallback
+    /// menus, a typed `/override:`, a paired phone's rail, a peer Mac holding the session — so a
+    /// gate here is one a surface can't forget. Without it, a chat opened at the supervisor model
+    /// silently drifted onto whatever the rail resolved on its next turn.
     public func setModel(_ model: String?) async {
+        guard !orchestraActive else { return }
         session.model = model
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
@@ -1891,15 +1900,41 @@ public actor SessionController {
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     ///
-    /// Orchestra can be switched for the next turn, but only on a Nucleic Control project.
-    /// The current model becomes its supervisor, which is what makes the slider's resisted
-    /// overrun read as "this Max agent, plus managed subagents." Leaving Orchestra simply
-    /// restores an ordinary effort. Enforced here so local and remote surfaces share the gate.
+    /// Orchestra is entered through `enterOrchestra` (which applies the configured supervisor
+    /// model and this sentinel together) and, once entered, is fixed for the life of the chat:
+    /// its workers, worktree scopes and consent were all granted for a fan-out, so dropping back
+    /// to a plain effort mid-conversation would leave that arrangement behind. An ordinary effort
+    /// aimed at an Orchestra chat is therefore ignored, as is the sentinel on a project that
+    /// isn't Nucleic Control (the fan-out's hardened path). Enforced here so local and remote
+    /// surfaces share the gate.
     public func setEffort(_ effort: String?) async {
         if OrchestrationMode.isOrchestra(effort), project?.isNucleicControlled != true {
             return
         }
+        if orchestraActive, !OrchestrationMode.isOrchestra(effort) { return }
         session.effort = effort
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Put this chat into Orchestra at the host's configured supervisor selection — model and
+    /// sentinel applied together, in one save.
+    ///
+    /// The single writer of a supervisor's model: `setModel` refuses while Orchestra is on, so
+    /// this is the only way the Settings choice reaches the session. Callers resolve that choice
+    /// once (`AppStore.orchestraSupervisorSelection`) and both entry points — a chat created in
+    /// Orchestra and a chat switched into it later — pass through the same pair, which is what
+    /// keeps the model the composer shows equal to the model the supervisor runs.
+    ///
+    /// `model: nil` leaves the current model in place (a store that never received Settings has
+    /// no supervisor to apply). `effortSentinel` is normalized so a caller can't park a
+    /// non-Orchestra effort here and end up with a chat that claims the mode without being in it.
+    /// Control-gated exactly like `setEffort`.
+    public func enterOrchestra(model: String?, effortSentinel: String) async {
+        guard project?.isNucleicControlled == true else { return }
+        if let model { session.model = model }
+        session.effort = OrchestrationMode.isOrchestra(effortSentinel)
+            ? effortSentinel : OrchestrationMode.effortSentinel
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
