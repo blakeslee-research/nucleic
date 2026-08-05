@@ -287,6 +287,12 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         func stopTrackingFocus() {
             focusObservers.forEach(NotificationCenter.default.removeObserver)
             focusObservers.removeAll()
+            // Hand the window back at the normal level. A window level is sticky — it stays
+            // wherever it was last set until someone sets it back — so tearing down while
+            // Settings is key would strand the window floating with no observer left to lower
+            // it, and SwiftUI reuses that same window on the next open. The user would see a
+            // Settings window that stays on top of everything and can't be sent behind.
+            window?.level = .normal
             window = nil
         }
     }

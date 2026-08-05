@@ -332,6 +332,10 @@ struct RootView: View {
         // that smears in the adjacent BuildBanner color. The Settings window has no such
         // opaque fill, which is why its identical sidebar material reads as clear glass.
         .background { WindowTranslucencyConfigurator() }
+        // Keep the window an ordinary window — level `.normal`, no panel-style collection
+        // behaviors — so it always goes behind whatever the user clicks, and never paints over
+        // the Dock or an open menu-bar menu (see `MainWindowLevelGuard`).
+        .background { MainWindowLevelGuard() }
         // A bannered (non-release) build tints the whole unified toolbar, so recolor the AppKit
         // title that sits in it — the toolbar buttons handle themselves via `.channelBannerHeader()`.
         .background { WindowTitleTint(title: windowTitle) }

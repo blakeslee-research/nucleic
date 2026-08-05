@@ -127,6 +127,13 @@ private struct GuardedPopoverAnchor<Content: View>: NSViewRepresentable {
             // so the button doesn't read as open.
             guardedPopoverLog.fault(
                 "NSPopover.show raised \(exception.name.rawValue, privacy: .public): \(exception.reason ?? "no reason", privacy: .public) — \(retriesLeft > 0 ? "retrying" : "giving up", privacy: .public)")
+            // Close before dropping it. `show` throws *after* NSPopover has built its
+            // `_NSPopoverWindow` and added it to our window as a child, so releasing the popover
+            // without closing it leaves that child attached to the main window for the rest of
+            // the session — an invisible window we no longer own, still participating in the
+            // window's ordering. `close` can throw from the same broken ViewBridge path that got
+            // us here, so it goes through the guard too; a failure there leaves us no worse off.
+            _ = NUCCatchException { popover.close() }
             self.popover = nil
             guard retriesLeft > 0 else {
                 showPending = false
