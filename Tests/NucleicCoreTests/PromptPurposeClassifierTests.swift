@@ -169,6 +169,42 @@ import Testing
         }
     }
 
+    /// The reply sibling is a *separate* template, not the one above with different input: it
+    /// frames the text as an agent's message rather than a user's request, and it carries the
+    /// "what the agent says it will do next outranks what it just finished" rule that the drift
+    /// signal depends on. Pinning both keeps them from converging by accident.
+    @Test func delegateTemplateRendersForClassifyReplyPurpose() {
+        let prose = "The rate limiter is in. Next I will build the settings screen."
+        let request = WireIntelligenceRequest(
+            id: "x", kind: .classifyReplyPurpose, inputs: [prose], priority: .background)
+        let job = IntelligenceDelegate.job(for: request)
+        #expect(job != nil)
+        #expect(job?.instructions.contains("text classifier") == true)
+        #expect(job?.instructions.contains("a coding agent just sent") == true)
+        #expect(job?.instructions.contains("NEXT") == true)
+        #expect(job?.prompt.contains(prose) == true)
+        for purpose in PromptPurpose.classifiable {
+            #expect(job?.instructions.contains(purpose.classifierToken) == true)
+        }
+
+        let promptJob = IntelligenceDelegate.job(for: WireIntelligenceRequest(
+            id: "y", kind: .classifyPromptPurpose, inputs: [prose], priority: .interactive))
+        #expect(job?.instructions != promptJob?.instructions)
+    }
+
+    /// No heuristic floor on the reply path: a garbled answer is nil, not a keyword verdict.
+    /// Agent prose is thick with the vocabulary of the work it just finished, so a keyword read
+    /// would report drift on almost every turn.
+    @Test func garbledReplyOutputYieldsNoVerdict() async {
+        let backend = ScriptedBackend {
+            WireIntelligenceResult(id: $0.id, outputs: ["Sure! Let me take a look at that."])
+        }
+        let provider = DelegatedIntelligenceProvider(backend: backend)
+        let verdict = await provider.classifyReplyPurpose(
+            reply: "The API endpoint and database schema are done and every test passes.")
+        #expect(verdict == nil)
+    }
+
     // MARK: End-to-end eval (opt-in — needs a logged-in `claude` CLI on this machine)
 
     /// The full layered accuracy gate from the plan: ≥90% on the labeled set through the

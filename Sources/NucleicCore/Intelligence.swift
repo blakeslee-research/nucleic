@@ -85,6 +85,18 @@ public protocol IntelligenceProviding: Sendable {
     /// model-backed provider overrides it with guided generation over the same fixed label
     /// set, escalating to a one-shot agent CLI call when the on-device model is unsure.
     func classifyPromptPurpose(prompt: String) async -> PurposeVerdict
+    /// Classifies what an *agent's* reply prose is about, over the same fixed label set — the
+    /// signal Context Switch's turn-end watcher reads for drift the user hasn't typed yet
+    /// (CONTEXT_SWITCH §3.2). `reply` is already code-stripped and tail-biased by
+    /// `HeuristicSummary.contextSwitchReplyProse`; pass it whole rather than re-truncating from
+    /// the front, because the drift lives in the closing "next I'd tackle…" clause.
+    ///
+    /// Optional, and that is the point: unlike `classifyPromptPurpose` there is deliberately no
+    /// heuristic default to collapse to. Reply prose is keyword-dense *about work just
+    /// finished*, so a keyword verdict here reads as HIGH-confidence drift almost every turn —
+    /// exactly the wrong trigger. Nil means "no reply-side signal", which
+    /// `ContextSwitchTurnVerdict.select` already handles by falling back to the prompt.
+    func classifyReplyPurpose(reply: String) async -> PurposeVerdict?
     /// Run one raw text generation on this provider's model — the primitive a mesh-delegated
     /// intelligence request executes through (docs/COVALENCE_RUNNER.md §5): the delegating host
     /// ships a pre-rendered `IntelligenceDelegate` template and this device just generates.
@@ -182,6 +194,10 @@ extension IntelligenceProviding {
     public func classifyPromptPurpose(prompt: String) async -> PurposeVerdict {
         HeuristicPurposeClassifier.classify(prompt)
     }
+
+    /// Default: nil — no model, so no verdict. Deliberately *not* the keyword heuristic; see
+    /// the requirement's comment for why a keyword read of agent prose is worse than silence.
+    public func classifyReplyPurpose(reply: String) async -> PurposeVerdict? { nil }
 
     /// Default: no model to generate with — the delegated-intelligence executor answers with an
     /// error result and the delegating host falls back to its own heuristics (see

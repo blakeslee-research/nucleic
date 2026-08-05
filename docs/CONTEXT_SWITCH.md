@@ -64,8 +64,15 @@ lane (e.g. Sonnet 5/medium at Balanced).
    the drift themselves or to shepherd a manual "new chat + re-explain" migration.
 2. A clean context boundary: the incoming model receives a purpose-written brief, not a
    foreign transcript. This is also the cost-honest design — see §2.
-3. Zero new always-on cost: detection uses only the deterministic heuristic (< 1 ms) and
-   the bundled Core ML classifier (p95 ≤ 20 ms, ANE) — no AFM, no CLI calls, no network.
+3. Bounded detection cost. Everything the *user* types — the draft-time watcher and the
+   user-prompt half of the turn-end watcher — is classified by the deterministic heuristic
+   (< 1 ms) and the bundled Core ML classifier (p95 ≤ 20 ms, ANE): free, local, no
+   network. The *agent-reply* half spends one AFM call per settled turn, and reaches the
+   network only when the user has chosen a cloud classifier (Settings › Agents ›
+   Intelligence › Classify with a cloud model) *and* AFM was unsure — see §3.2 for why
+   purpose-lite cannot read reply prose yet, and what retires that call. The bound on it:
+   `nucleic.contextSwitchEnabled` is default-false, and the §3.1 eligibility gate runs
+   before any classification is scheduled, so an ineligible session costs nothing.
 4. No architectural churn: the offer card is an app-originated composer card (the
    `LockContentionBanner` precedent), the swap is a controller-level operation between
    turns, and every routing primitive already exists.
@@ -205,23 +212,44 @@ contradict it (prompt classified to the routed purpose, `general`, or LOW) → o
 reply's purpose. Reply-only triggers exist to catch agent-driven drift the user hasn't
 typed yet.
 
-Both watchers use **L0 heuristic + L1 Core ML only** — never AFM, never the CLI layer
-(goal 3). Turn-end classification runs off the main actor at
-`AFMRequestQueue.Priority.background` cadence semantics but doesn't need the AFM queue at
-all (both layers are local and fast); a simple detached task with
-`coalesceKey`-style dedupe per session suffices.
+**The two halves take different lanes.** User text — the draft-time watcher and the
+turn-end watcher's prompt — uses **L0 heuristic + L1 Core ML only**, never AFM, never the
+CLI layer (`ContextSwitchPurposeClassifier`). Agent-reply prose uses **AFM, then the opt-in
+cloud classifier when AFM is unsure** (`ContextSwitchReplyClassifier`), and neither L0 nor
+L1 at all. Turn-end classification runs off the main actor in a detached background task
+with per-session dedupe; the AFM call goes in at `.background` priority with **no**
+`coalesceKey` — coalescing supersedes (newest wins, older resumes nil), which is right for
+a composer's keystrokes and wrong here, where two sessions settling at once are two
+distinct questions.
 
-*Classifier caveat, and the extension path:* purpose-lite is trained on user prompts;
-agent-reply prose is out-of-domain for L1 (L0's keyword buckets are register-agnostic).
-v1 accepts this with the HIGH-only gate and the prompt-wins-on-conflict rule. The dataset
-pipeline (`ml/purpose-classifier/`) closes it with an **assistant-prose slice** — labeled
-reply tails from SWE-chat's `assistant_response` rows under the same gated-import/teacher
-contract (PURPOSE_CLASSIFIER §4.1, DONE_CLASSIFIER §4.3 extraction) — and the purpose-deep
-**secondary-purpose / mixed-intent head** (PURPOSE_CLASSIFIER §4.3),
-when it ships, directly serves drift: a genuinely mixed prompt ("fix the API then update
-the screen") is *known* mixed and must not trigger. This aligns with the classifier being
-extended and made more powerful for this use-case; the runtime contract here doesn't
-change when those artifacts land — only verdict quality does.
+*Why the reply lane leaves the local layers.* purpose-lite is trained on short user
+prompts; agent-reply prose is up to 1,200 characters in a different register, so L1 is
+out-of-domain for it. L0 looks register-agnostic but is worse: agent prose is thick with
+the vocabulary of the work just *finished*, and keyword counting cannot tell "I built the
+settings screen" from "next I'll build the settings screen". It answers HIGH on the
+completed work and the offer arrives one beat too late — a switch into work the session
+has already left. That distinction is the entire drift signal, and it is exactly what a
+generative model can make and a keyword bucket cannot. With no lane available the reply
+verdict is
+**nil**, which `ContextSwitchTurnVerdict.select` already reads as "no reply-side signal";
+prompt- and draft-triggered offers are unaffected.
+
+*Why AFM first rather than cloud-replaces-AFM.* `LayeredPurposeClassifier`'s doctrine is
+that opting into a cloud classifier *replaces* AFM — but that describes a debounced draft
+path, and this one fires on every settled turn. A CLI spawn per turn is a materially
+different cost than an ANE call, so here AFM answers and only a LOW-or-absent AFM verdict
+reaches the cloud model.
+
+*The path back to a free local lane:* the dataset pipeline (`ml/purpose-classifier/`)
+closes the domain gap with an **assistant-prose slice** — labeled reply tails from
+SWE-chat's `assistant_response` rows under the same gated-import/teacher contract
+(PURPOSE_CLASSIFIER §4.1, DONE_CLASSIFIER §4.3 extraction), with the teacher taught the
+same next-outranks-just-finished rule the AFM template carries. A purpose-lite trained on
+that slice can be put back in front of the AFM call, and the AFM dependency retires with
+it — the label set and `select`'s rules don't change, only which layer answers. The
+purpose-deep **secondary-purpose / mixed-intent head** (PURPOSE_CLASSIFIER §4.3) serves
+drift directly for the same reason: a genuinely mixed prompt ("fix the API then update the
+screen") is *known* mixed and must not trigger.
 
 *Extraction parity is a hard contract.* A prose slice is worth nothing if the training text
 differs from the text the runtime hands the classifier, so the extraction exists twice —
@@ -507,6 +535,11 @@ value through the existing `backendFactory` (`AppStore.swift:374`; the switch on
 - Settings › Intelligence: "Offer context switches — When a chat's work drifts to a
   different kind of task, offer to hand the chat over to the better-fit model." toggle.
 - Per-chat: `session.contextSwitchMuted` via the card's ⋯ menu.
+- Settings › Agents › Intelligence › **Classify with a cloud model** is not only the
+  composer's setting any more: it is also the second lane for reply classification here
+  (§3.2). Off (the default) means reply prose never leaves the machine — AFM answers or
+  nothing does. On means a *bounded* subset leaves: only the tail-biased prose of a
+  settled turn, only in an eligible Context Switch session, and only when AFM was unsure.
 - Provenance: every switch leaves (a) the divider note, (b) the rewritten routing note
   (`reason` prefixed `"context-switched from <purpose>: …"`), (c) the brief itself in the
   transcript — the full audit trail with zero new storage.
@@ -552,11 +585,15 @@ per-backend container split on; iPhone shows the updated model/backend after a s
 
 ## 10. Risks / open questions
 
-- **Reply prose is out-of-domain for purpose-lite** until an assistant-prose model ships.
-  The dataset slice exists (§3.2, PURPOSE_CLASSIFIER §4.1); the risk closes only when a
-  purpose-lite trained on it replaces the current model. Until then, mitigated by
-  HIGH-only + prompt-wins + the dark-ship log review; the risk is a quiet one (missed
-  offers), not a loud one.
+- **Reply prose is out-of-domain for purpose-lite**, so the reply lane doesn't use it — it
+  runs on AFM, falling through to the opt-in cloud classifier only when AFM is unsure
+  (§3.2). Two live consequences. *Cost:* detection is no longer free — one AFM call per
+  settled turn in an eligible session, bounded by the default-false kill switch and the
+  §3.1 gate. *Coverage:* with Apple Intelligence off and no cloud classifier chosen, the
+  reply verdict is nil and reply-only drift goes undetected; prompt- and draft-triggered
+  offers still work. Both close when a purpose-lite trained on the assistant-prose slice
+  ships (§3.2, PURPOSE_CLASSIFIER §4.1) and takes the lane back. The residual risk is a
+  quiet one (missed offers), not a loud one.
 - **A reply that only offers work is not that work.** "Should I start on the settings
   screen?" states no purpose, and the reply-only trigger must not fire on it. The runtime
   carries `replyEndsInQuestion`; the prose slice's teacher is instructed to reject
@@ -593,6 +630,7 @@ per-backend container split on; iPhone shows the updated model/backend after a s
 | 1 | Core mutability + `switchEngine` | — | `Session.backend` → `private(set) var` (+ GRDB save path), `contextSwitchMuted` column, `SessionController.backend` → `var`, `switchEngine` + `beginSwitchedTurn`, revert clamp at the seam, unit tests |
 | 2 | Offer model + resolution + throttle | — | `ContextSwitchOffer`, eligibility gate, `route(backendLock: nil)` target resolution + accept-time re-resolve, `ContextSwitchThrottle`, tests |
 | 3 | Turn-end drift watcher | 2 | prose extraction (code-strip, tail-bias) in `HeuristicSummary` style, `ingestUI` hook beside `classifyDisposition`, prompt-wins combination rule, fixtures + tests |
+| 3a | Reply lane onto AFM + cloud | 3, 10 | `classifyReplyPurpose` wire kind + reply-framed template twin, `IntelligenceProviding.classifyReplyPurpose` (nil default), AFM/delegated/cloud overrides, `ContextSwitchReplyClassifier` (AFM → cloud-when-unsure, `minReplyLength`), turn-end wiring, lane tests. Retired by item 10's trained model |
 | 4 | Draft-time watcher | 2 | `PromptPurposeService` instance in `SessionDetailView`, debounce reuse, offer/retract wiring |
 | 5 | Handover generation | 1, 2 | `handoverBriefPrompt`, `HandoverComposing` seam, `OutgoingAgentHandover` (abort ladder + 120 s bound) and `DigestHandover`, send-stash during `.preparing`, tests with fake backends |
 | 6 | Accept orchestration | 1, 2, 5 | `AppStore.acceptContextSwitch/declineContextSwitch`, phase machine, divider + routing-note rewrite, container/quota/menu knock-on verifications (§6 list) |
@@ -601,9 +639,16 @@ per-backend container split on; iPhone shows the updated model/backend after a s
 | 9 | iOS/wire audit | 6 | backend-field sync verification, remote model-picker re-key off current backend |
 | 10 | Classifier extension (parallel track) | ml pipeline | assistant-prose dataset slice per PURPOSE_CLASSIFIER §4.1 conventions (`prose_extract.py` + shared parity fixture, `export_swe_chat_prose.py`, `label_swe_chat_prose.py`); mixed-intent consumption when purpose-deep ships |
 
-Implementation status (2026-08-04): the runtime portions of items 1–9 are complete. Item
-8's canary review still gates changing the default from false to true. Item 10's tooling is
-complete and tested — the extraction port and its parity fixture, the turn-end exporter, and
-the prose labeler — and rides the existing `ml/purpose-classifier/` roadmap from here: a
-gated import run, a labeling canary, then a purpose-lite trained on the merged corpus. None
-of that changes the runtime contract; only verdict quality moves.
+Implementation status (2026-08-05): the runtime portions of items 1–9 are complete, as is
+item 3a. Item 8's canary review still gates changing the default from false to true. Item
+10's tooling is complete and tested — the extraction port and its parity fixture, the
+turn-end exporter, and the prose labeler — and rides the existing `ml/purpose-classifier/`
+roadmap from here: a gated import run, a labeling canary, then a purpose-lite trained on
+the merged corpus.
+
+Items 3a and 10 are two halves of one problem. 3a is the bridge: reply classification runs
+on AFM (plus the opt-in cloud lane) *because* purpose-lite can't read prose of that length
+and register yet, at the cost of goal 3's "free" detection on that half. 10 is the exit:
+when a purpose-lite trained on the prose slice ships, it goes back in front of the AFM
+call and the lane is local and free again. The label set, `select`'s rules, and the offer
+UI are unchanged throughout — only which layer answers moves.

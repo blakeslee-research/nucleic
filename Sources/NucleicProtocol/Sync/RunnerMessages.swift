@@ -29,6 +29,7 @@ public struct IntelligenceRequestKind: RawRepresentable, Sendable, Codable, Equa
     public static let updateTrunkSummary = IntelligenceRequestKind(rawValue: "updateTrunkSummary")
     public static let auditHostExecReason = IntelligenceRequestKind(rawValue: "auditHostExecReason")
     public static let classifyPromptPurpose = IntelligenceRequestKind(rawValue: "classifyPromptPurpose")
+    public static let classifyReplyPurpose = IntelligenceRequestKind(rawValue: "classifyReplyPurpose")
 }
 
 /// One delegated intelligence call (`HostMsg.intelligenceRequest`), pushed by a host that

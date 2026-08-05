@@ -3,7 +3,7 @@
     "name": "divergent user prompt wins",
     "routedPurpose": "backendImpl",
     "prompt": "Build the SwiftUI settings screen, toolbar, and view layout",
-    "reply": "I will also update the release notes and documentation guide.",
+    "reply": "I will also update the release notes, the documentation guide, and the changelog for this release.",
     "expectedPurpose": "frontendImpl"
   },
   {

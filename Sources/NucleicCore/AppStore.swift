@@ -11730,9 +11730,10 @@ public final class AppStore: ConflictArbiter {
             fallbackEffort: defaultEffort ?? EffortLadder.fallbackEffort)
     }
 
-    /// Classify one settled turn on Context Switch's local-only L0/L1 lane. Joining the source
-    /// run first closes the terminal-event/stream-unwind gap; the second snapshot plus turn-count
-    /// check discards a stale answer if a queued or newly typed follow-up started meanwhile.
+    /// Classify one settled turn: the user's prompt on Context Switch's local-only L0/L1 lane, the
+    /// agent's reply on the AFM-plus-opt-in-cloud lane. Joining the source run first closes the
+    /// terminal-event/stream-unwind gap; the second snapshot plus turn-count check discards a stale
+    /// answer if a queued or newly typed follow-up started meanwhile.
     private func scheduleContextSwitchTurnEnd(
         _ sessionID: SessionID, _ controller: SessionController, seq: UInt64
     ) {
@@ -11759,13 +11760,21 @@ public final class AppStore: ConflictArbiter {
             }
 
             let modelClassifier = self.purposeModelClassifier
+            // The two halves take different lanes on purpose: the user's prompt is in-domain for
+            // the bundled model and stays local and free, while the agent's reply — prose far
+            // longer and in a different register than purpose-lite was trained on — goes to AFM,
+            // and to the opt-in cloud model only when AFM is unsure. See
+            // `ContextSwitchReplyClassifier`. `resolved` re-reads the Settings choice per call, so
+            // toggling that lane mid-session takes effect on the next settled turn.
+            let intelligence = self.intelligence
+            let cloud = CloudPurposeClassifier.resolved(connected: self.connectedProviders)
             let classified = await Task.detached(priority: .background) {
                 let prompt = await ContextSwitchPurposeClassifier.classify(
                     text.request, modelClassifier: modelClassifier)
                 let reply: PurposeVerdict?
                 if let prose = text.replyProse {
-                    reply = await ContextSwitchPurposeClassifier.classify(
-                        prose, modelClassifier: modelClassifier)
+                    reply = await ContextSwitchReplyClassifier.classify(
+                        prose, intelligence: intelligence, cloud: cloud)
                 } else {
                     reply = nil
                 }

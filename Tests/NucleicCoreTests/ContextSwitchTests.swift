@@ -8,6 +8,51 @@ private struct FixedPurposeModel: PurposeModelClassifying {
     func classify(prompt: String) async -> PurposeVerdict? { verdict }
 }
 
+/// Stands in for the AFM lane on the reply path. It counts, because several of these tests turn
+/// on *which* lanes were asked rather than only on what came back — "the cloud was skipped" and
+/// "the cloud out-voted" are the difference between prose that left the machine and prose that
+/// didn't.
+private final class ReplyIntelligence: IntelligenceProviding, @unchecked Sendable {
+    let verdict: PurposeVerdict?
+    let calls = LockedBox(0)
+
+    init(verdict: PurposeVerdict?) { self.verdict = verdict }
+
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+
+    func classifyReplyPurpose(reply: String) async -> PurposeVerdict? {
+        calls.set(calls.get() + 1)
+        return verdict
+    }
+}
+
+/// A keyword-backed stand-in for the AFM lane, for the fixture and end-to-end suites only: it lets
+/// those cases go on testing `select`'s combination rules and the turn-end wiring in a process where
+/// no model exists. The production lane deliberately has no such fallback.
+private struct KeywordReplyIntelligence: IntelligenceProviding {
+    func summarize(session: Session, events: [AgentEvent]) async -> String { "" }
+    func sessionName(fromFirstMessage message: String) async -> String? { nil }
+    func classifyReplyPurpose(reply: String) async -> PurposeVerdict? {
+        HeuristicPurposeClassifier.classify(reply)
+    }
+}
+
+private final class ReplyCloud: CloudPurposeClassifying, @unchecked Sendable {
+    let model = CloudPurposeModel.haiku
+    let verdict: PurposeVerdict?
+    let calls = LockedBox(0)
+
+    init(verdict: PurposeVerdict?) { self.verdict = verdict }
+
+    func classify(prompt: String) async -> PurposeVerdict? { verdict }
+
+    func classifyReply(prose: String) async -> PurposeVerdict? {
+        calls.set(calls.get() + 1)
+        return verdict
+    }
+}
+
 private actor ContextSwitchHandoverGate {
     private var released = false
     private var continuation: CheckedContinuation<Void, Never>?
@@ -424,7 +469,7 @@ struct ContextSwitchTests {
         #expect(text.replyProse?.contains("SettingsView") == false)
     }
 
-    @Test func contextSwitchClassifierUsesOnlyHeuristicAndBundledModel() async {
+    @Test func promptLaneUsesOnlyHeuristicAndBundledModel() async {
         let modelVerdict = PurposeVerdict(
             purpose: .frontendImpl, confidence: .high, source: .custom,
             reason: "bundled model")
@@ -440,7 +485,113 @@ struct ContextSwitchTests {
         #expect(heuristic.source == .heuristic)
     }
 
+    // MARK: Reply lane
+
+    /// Long enough to clear `minReplyLength`, and shaped like the drift the lane exists to catch:
+    /// backend work reported finished, frontend work announced next.
+    private static let driftingReply =
+        "The rate limiter is in and every test passes. "
+        + "Next I will build the settings screen and its toolbar."
+
+    private func afm(
+        _ purpose: PromptPurpose, _ confidence: PurposeVerdict.Confidence
+    ) -> PurposeVerdict {
+        PurposeVerdict(
+            purpose: purpose, confidence: confidence, source: .afm, reason: "afm")
+    }
+
+    private func cloudVerdict(_ purpose: PromptPurpose) -> PurposeVerdict {
+        PurposeVerdict(
+            purpose: purpose, confidence: .high, source: .cloud,
+            reason: "claude-haiku-4-5: cloud")
+    }
+
+    @Test func confidentAFMReplyVerdictKeepsTheProseOffTheNetwork() async {
+        let intelligence = ReplyIntelligence(verdict: afm(.frontendImpl, .high))
+        let cloud = ReplyCloud(verdict: cloudVerdict(.debugging))
+        let result = await ContextSwitchReplyClassifier.classify(
+            Self.driftingReply, intelligence: intelligence, cloud: cloud)
+        #expect(result?.purpose == .frontendImpl)
+        #expect(result?.source == .afm)
+        #expect(intelligence.calls.get() == 1)
+        // Not merely out-voted — never asked. Opting into a cloud classifier must not mean every
+        // settled turn's reply prose is uploaded.
+        #expect(cloud.calls.get() == 0)
+    }
+
+    @Test func unsureAFMHandsTheReplyToTheOptInCloudLane() async {
+        let intelligence = ReplyIntelligence(verdict: afm(.debugging, .low))
+        let cloud = ReplyCloud(verdict: cloudVerdict(.frontendImpl))
+        let result = await ContextSwitchReplyClassifier.classify(
+            Self.driftingReply, intelligence: intelligence, cloud: cloud)
+        #expect(result?.purpose == .frontendImpl)
+        #expect(result?.source == .cloud)
+        #expect(intelligence.calls.get() == 1)
+        #expect(cloud.calls.get() == 1)
+    }
+
+    /// A LOW verdict survives for the diagnostics trail when there is no cloud lane behind it,
+    /// but `select` requires HIGH — so it can never turn into an offer on its own.
+    @Test func lowAFMVerdictSurvivesWithoutEverOfferingASwitch() async {
+        let intelligence = ReplyIntelligence(verdict: afm(.frontendImpl, .low))
+        let result = await ContextSwitchReplyClassifier.classify(
+            Self.driftingReply, intelligence: intelligence, cloud: nil)
+        #expect(result?.confidence == .low)
+        #expect(
+            ContextSwitchTurnVerdict.select(
+                prompt: verdict(.backendImpl), reply: result,
+                routedPurpose: .backendImpl, replyEndsInQuestion: false) == nil)
+    }
+
+    /// Apple Intelligence off and no cloud classifier chosen: the reply contributes nothing, and
+    /// Context Switch falls back to the prompt exactly as it does for a reply-less turn.
+    @Test func replyLaneIsSilentWhenNeitherModelIsAvailable() async {
+        let result = await ContextSwitchReplyClassifier.classify(
+            Self.driftingReply, intelligence: nil, cloud: nil)
+        #expect(result == nil)
+        #expect(
+            ContextSwitchTurnVerdict.select(
+                prompt: verdict(.backendImpl), reply: result,
+                routedPurpose: .backendImpl, replyEndsInQuestion: false) == nil)
+    }
+
+    @Test func shortRepliesSpendNoModelCallAtAll() async {
+        let intelligence = ReplyIntelligence(verdict: afm(.frontendImpl, .high))
+        let cloud = ReplyCloud(verdict: cloudVerdict(.frontendImpl))
+        let result = await ContextSwitchReplyClassifier.classify(
+            "Done — tests pass.", intelligence: intelligence, cloud: cloud)
+        #expect(result == nil)
+        #expect(intelligence.calls.get() == 0)
+        #expect(cloud.calls.get() == 0)
+    }
+
+    /// The regression guard for the whole change: purpose-lite is trained on short user prompts
+    /// and the keyword heuristic reads the work an agent just *finished*, so neither may answer
+    /// on the reply path. `ContextSwitchReplyClassifier` takes no `PurposeModelClassifying` at
+    /// all — this pins the behavioral half: prose the prompt lane would label HIGH from keywords
+    /// alone yields no reply verdict once the model lanes are gone.
+    @Test func replyLaneNeverFallsBackToKeywordsOrTheBundledModel() async {
+        let finishedBackendWork =
+            "I finished the API endpoint, the database schema, and the server-side "
+            + "migration, and every backend test now passes."
+        let asPrompt = await ContextSwitchPurposeClassifier.classify(
+            finishedBackendWork, modelClassifier: nil)
+        #expect(asPrompt.purpose == .backendImpl)
+        #expect(asPrompt.confidence == .high)
+
+        let asReply = await ContextSwitchReplyClassifier.classify(
+            finishedBackendWork, intelligence: nil, cloud: nil)
+        #expect(asReply == nil)
+    }
+
     @Test func settledTurnFixturesExercisePromptReplyAndCodeRules() async throws {
+        // These four fixtures exist to exercise `select`'s combination rules — prompt-wins,
+        // question-suppression, code-stripping — not the classifier. The reply lane is AFM plus
+        // an opt-in cloud model, neither of which exists in a test process, so a stand-in stands
+        // where AFM would: keyword-backed, purely so the fixtures keep producing a reply verdict
+        // to combine. It is *not* a heuristic fallback sneaking back into the lane — see
+        // `replyLaneNeverFallsBackToKeywordsOrTheBundledModel`, which pins the real behavior.
+        let stubbedAFM = KeywordReplyIntelligence()
         for fixture in try ContextSwitchFixtures.turns() {
             let routed = try #require(PromptPurpose(rawValue: fixture.routedPurpose))
             let prose = HeuristicSummary.contextSwitchReplyProse(fixture.reply)
@@ -448,8 +599,8 @@ struct ContextSwitchTests {
                 fixture.prompt, modelClassifier: nil)
             let reply: PurposeVerdict?
             if let prose {
-                reply = await ContextSwitchPurposeClassifier.classify(
-                    prose, modelClassifier: nil)
+                reply = await ContextSwitchReplyClassifier.classify(
+                    prose, intelligence: stubbedAFM, cloud: nil)
             } else {
                 reply = nil
             }
@@ -501,6 +652,10 @@ struct ContextSwitchAppStoreTests {
         store.contextSwitchEnabled = true
         store.defaultModel = "claude-opus-5"
         store.defaultEffort = "high"
+        // The reply half of the turn-end watcher runs on AFM, which no test process has. Standing in
+        // for it keeps this test about the wiring — schedule, classify, publish a card for the right
+        // session — rather than about which lane answered.
+        store.intelligence = KeywordReplyIntelligence()
 
         let project = try #require(await store.addProject(
             name: "context-switch", rootPath: root, defaultBranch: "main"))
@@ -587,7 +742,10 @@ struct ContextSwitchAppStoreTests {
         store.contextSwitchEnabled = false
         store.defaultModel = "claude-opus-5"
         store.defaultEffort = "high"
-        let initialCanaryCount = store.contextSwitchCanaryEvents.count
+        store.intelligence = KeywordReplyIntelligence()  // stands in for the AFM reply lane
+        // Identities, not counts: the log is seeded from disk and trimmed to its newest 50, so on a
+        // machine that has run this before the length saturates and a count check goes vacuous.
+        let initialCanaryIDs = Set(store.contextSwitchCanaryEvents.map(\.id))
 
         let project = try #require(await store.addProject(
             name: "context-switch-canary", rootPath: root, defaultBranch: "main"))
@@ -602,8 +760,9 @@ struct ContextSwitchAppStoreTests {
         await store.awaitOpenSessionSettled()
 
         #expect(store.contextSwitchOffer(for: sessionID) == nil)
-        let turnEvent = try #require(store.contextSwitchCanaryEvents.last)
-        #expect(store.contextSwitchCanaryEvents.count == initialCanaryCount + 1)
+        let turnEvents = store.contextSwitchCanaryEvents.filter { !initialCanaryIDs.contains($0.id) }
+        #expect(turnEvents.count == 1)
+        let turnEvent = try #require(turnEvents.last)
         #expect(turnEvent.trigger == .turnEnd)
         #expect(turnEvent.fromPurpose == PromptPurpose.backendImpl.rawValue)
         #expect(turnEvent.toPurpose == PromptPurpose.frontendImpl.rawValue)
@@ -613,6 +772,7 @@ struct ContextSwitchAppStoreTests {
         // Draft edits with the same offer identity are one canary situation, not one log line per
         // debounce. Disabled remains classifier-eligible while still publishing no card.
         #expect(await store.contextSwitchDraftIsEligible(sessionID))
+        let settledIDs = Set(store.contextSwitchCanaryEvents.map(\.id))
         let draft = "Build the SwiftUI settings screen, toolbar, and responsive view layout"
         let verdict = PurposeVerdict(
             purpose: .frontendImpl, confidence: .high, source: .heuristic,
@@ -620,8 +780,9 @@ struct ContextSwitchAppStoreTests {
         await store.contextSwitchDraftChanged(draft, verdict: verdict, for: sessionID)
         await store.contextSwitchDraftChanged(draft + " now", verdict: verdict, for: sessionID)
         #expect(store.contextSwitchOffer(for: sessionID) == nil)
-        #expect(store.contextSwitchCanaryEvents.count == initialCanaryCount + 2)
-        #expect(store.contextSwitchCanaryEvents.last?.trigger == .draft)
+        let draftEvents = store.contextSwitchCanaryEvents.filter { !settledIDs.contains($0.id) }
+        #expect(draftEvents.count == 1)
+        #expect(draftEvents.last?.trigger == .draft)
     }
 
     @Test(.timeLimit(.minutes(1)))

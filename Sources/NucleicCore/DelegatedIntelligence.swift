@@ -465,6 +465,34 @@ public struct DelegatedIntelligenceProvider: IntelligenceProviding {
         return verdict
     }
 
+    public func classifyReplyPurpose(reply: String) async -> PurposeVerdict? {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // No heuristic short-circuit and no heuristic fallback, unlike the prompt twin above:
+        // agent prose is thick with the keywords of work just *finished*, so a keyword verdict
+        // here would read as drift almost every turn. Nil is the honest answer. And no
+        // `prefix(600)` — `contextSwitchReplyProse` already bounded this and kept the *tail*,
+        // where the "next I'd tackle…" clause lives.
+        guard let raw = await generate(
+            .classifyReplyPurpose, inputs: [trimmed], priority: .background)
+        else { return nil }
+        return PurposeVerdict.fromModelLine(raw, source: .agent)
+    }
+
+    /// Reply-prose classification for the opt-in **cloud lane** — the sibling of
+    /// `cloudClassifyPromptPurpose`, and the same contract: always ask, answer nil when the model
+    /// can't or won't, fold `sku` into the reason so diagnostics name the model that labeled it.
+    public func cloudClassifyReplyPurpose(reply: String, sku: String) async -> PurposeVerdict? {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let raw = await generate(
+            .classifyReplyPurpose, inputs: [trimmed], priority: .background),
+            var verdict = PurposeVerdict.fromModelLine(raw, source: .cloud)
+        else { return nil }
+        verdict.reason = verdict.reason.isEmpty ? sku : "\(sku): \(verdict.reason)"
+        return verdict
+    }
+
     public func auditHostExecReason(command: String, reason: String) async -> HostExecReasonAudit {
         let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
         let why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
