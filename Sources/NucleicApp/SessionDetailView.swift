@@ -3606,7 +3606,7 @@ struct SessionDetailView: View {
                 }
             }
             .onPreferenceChange(ComposerActionColumnHeightKey.self) { composerActionColumnHeight = $0 }
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .composerControlRow, spacing: 8) {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
                 // is on. It slides out from behind the Auto button when Auto is enabled
@@ -3669,6 +3669,9 @@ struct SessionDetailView: View {
                         }
                     }
                 }
+                // Keep the rail/caption aggregate in place while the single-line controls use
+                // the row alignment's small optical lift (see `.composerControlRow`).
+                .alignmentGuide(.composerControlRow) { $0[VerticalAlignment.center] }
                 // The stash box, in the send button's column so the ⬇︎ above drops straight
                 // into it. It takes the place of this row's trailing inset rather than adding
                 // height beside the text field. Archived chats disable the whole row, the box
@@ -5427,6 +5430,19 @@ private struct ComposerActionColumnHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
     }
+}
+
+/// Optical vertical alignment for the in-session composer's lower control row. The Intelligence
+/// rail and model/effort caption expose their aggregate center explicitly; the surrounding
+/// single-line buttons sit a few points higher than geometric centering so their visible ink
+/// meets that aggregate midpoint instead of reading low beside the rail.
+private extension VerticalAlignment {
+    private struct ComposerControlRowAlignment: AlignmentID {
+        static func defaultValue(in context: ViewDimensions) -> CGFloat {
+            context[VerticalAlignment.center] + 4
+        }
+    }
+    static let composerControlRow = VerticalAlignment(ComposerControlRowAlignment.self)
 }
 
 /// Answer UI for the built-in `AskUserQuestion` tool. Unlike a permission gate,
