@@ -174,7 +174,25 @@ struct NewChatComposer: View {
                     intelligenceLevel = .max
                 }
             }
+            // Mirror the floating panel's contents into the holdover on every edit, so a
+            // dismissal from the overlay around this view (the veil click, the cancel-action
+            // button — neither of which can reach these attachments) still has something to hold.
+            .onChange(of: draft) { _, text in
+                guard floating else { return }
+                NewChatComposerHoldover.shared.update(text: text, attachments: attachments)
+            }
+            .onChange(of: attachments) { _, staged in
+                guard floating else { return }
+                NewChatComposerHoldover.shared.update(text: draft, attachments: staged)
+            }
             .onAppear {
+                // Reopened within the grace period after an accidental click-out or Escape: pick
+                // the prompt back up where it was left. Past it (or after a chat actually
+                // started) this is nil and the panel opens fresh.
+                if floating, let held = NewChatComposerHoldover.shared.resume() {
+                    draft = held.text
+                    attachments = held.attachments
+                }
                 if initialEphemeral { ephemeralMode = true }
                 if orchestraSelected { intelligenceLevel = .max }
                 if purposeService == nil {
@@ -1350,7 +1368,18 @@ struct NewChatComposer: View {
     /// `NewChatComposerOverlay`), not a presentation, so the environment `dismiss` action
     /// would be a no-op here — the request is the single source of presentation truth.
     /// Harmless when this composer is the inline home bar (the request is already nil).
-    private func closeFloatingPanel() {
+    ///
+    /// A dismissal (Escape, or a click off the card) hands whatever is typed to the holdover,
+    /// which keeps it recoverable for a minute — an accidental click-out shouldn't cost a
+    /// half-written prompt. Closing because a chat *started* passes `holdingDraft: false`: those
+    /// words are spent, and the next ⌘N must open clean.
+    private func closeFloatingPanel(holdingDraft: Bool = true) {
+        if holdingDraft {
+            NewChatComposerHoldover.shared.update(text: draft, attachments: attachments)
+            NewChatComposerHoldover.shared.beginHold()
+        } else {
+            NewChatComposerHoldover.shared.clear()
+        }
         store.newChatComposerRequest = nil
     }
 
@@ -1382,7 +1411,7 @@ struct NewChatComposer: View {
                     EphemeralChatWindowController.shared.open(sessionID: id, store: store)
                 }
             }
-            if floating { closeFloatingPanel() }
+            if floating { closeFloatingPanel(holdingDraft: false) }
             return
         }
         // A project on a peer Mac (mesh session sync): start the chat on its owner over the
@@ -1408,7 +1437,7 @@ struct NewChatComposer: View {
                     in: summary, message: text, model: picked.model, effort: picked.effort,
                     auto: auto)
             }
-            if floating { closeFloatingPanel() }
+            if floating { closeFloatingPanel(holdingDraft: false) }
             return
         }
         // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts and
@@ -1429,7 +1458,7 @@ struct NewChatComposer: View {
                     project: project, message: text, model: picked.model,
                     effort: picked.effort, auto: auto)
             }
-            if floating { closeFloatingPanel() }
+            if floating { closeFloatingPanel(holdingDraft: false) }
             return
         }
         guard let project = selectedProject, !trimmed.isEmpty || !attachments.isEmpty else { return }
@@ -1456,7 +1485,7 @@ struct NewChatComposer: View {
         }
         // Close the floating panel once started. In reveal mode startChat opens the new chat so
         // it's revealed underneath; in background mode it stays on the current view.
-        if floating { closeFloatingPanel() }
+        if floating { closeFloatingPanel(holdingDraft: false) }
     }
 }
 
@@ -1563,7 +1592,11 @@ struct NewChatComposerOverlay: View {
     }
 
     /// Retire the presentation request — the single source of truth for the panel being open.
+    /// This is the accidental-dismissal path (a click on the veil, or Escape while focus rests
+    /// outside the text entry), so the composer's mirrored contents are held for a minute rather
+    /// than dropped; reopening within that window restores them.
     private func close() {
+        NewChatComposerHoldover.shared.beginHold()
         store.newChatComposerRequest = nil
     }
 }
