@@ -60,6 +60,7 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
         case plan
         case gitCommit = "git-commit"
         case hostExec = "host-exec"
+        case orchestraExchange = "orchestra-exchange"
         case subagent
         case delegatedPlan = "delegated-plan"
         case orchestration
@@ -116,6 +117,14 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
             }
             if call.name == MCPApprovalServer.qualifiedOrchestraPlanToolName {
                 return .delegatedPlan
+            }
+            switch SandboxToolDisplay.bareName(call.name) {
+            case MCPApprovalServer.orchestraAskSupervisorToolName,
+                 MCPApprovalServer.orchestraReplyToWorkerToolName,
+                 MCPApprovalServer.orchestraSuperviseToolName:
+                return .orchestraExchange
+            default:
+                break
             }
             if TranscriptRow.isSubagentCall(call) { return .subagent }
             return .generic

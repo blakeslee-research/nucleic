@@ -596,6 +596,32 @@ import Testing
 
     // MARK: - Subagent (orchestration) nesting
 
+    /// The supervisor channel is a conversation, not generic tool output. Its calls must stay
+    /// separate even when the model issues a reply and then immediately resumes supervision.
+    @Test func orchestraConversationCallsStayOutOfGenericToolGroups() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(
+                    toolCallID: "reply", name: MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName,
+                    input: ["worker_id": "worker", "reply": "Proceed."]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(
+                    toolCallID: "supervise", name: MCPApprovalServer.qualifiedOrchestraSuperviseToolName,
+                    input: [:]))),
+            makeEvent(seq: 2, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "read", name: "Read", input: ["file_path": "README.md"]))),
+        ])
+
+        #expect(items.count == 3)
+        for (item, expectedID) in zip(items, ["reply", "supervise", "read"]) {
+            guard case .tool(let id, _, _, _, _) = item else {
+                Issue.record("expected a standalone orchestra/consecutive tool card")
+                return
+            }
+            #expect(id == expectedID)
+        }
+    }
+
     /// A spawned subagent's inner tool calls arrive in this same stream tagged with a
     /// `parentToolCallID`. They must be scoped out of the top level — so the parent `Task`
     /// spawns stay adjacent and the orchestration card forms from them alone, rather than

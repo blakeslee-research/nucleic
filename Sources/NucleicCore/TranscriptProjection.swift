@@ -562,6 +562,20 @@ public enum TranscriptProjection {
         isSubagentSpawn(call) || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
     }
 
+    /// Worker/supervisor channel calls have structured transcript cards (question, answer, and a
+    /// worker-session link). Keep each one as its own row: a generic coalesced tool block would
+    /// otherwise hide that conversation under its disclosure affordance.
+    static func requiresStandaloneCard(_ call: ToolCall) -> Bool {
+        switch SandboxToolDisplay.bareName(call.name) {
+        case MCPApprovalServer.orchestraAskSupervisorToolName,
+             MCPApprovalServer.orchestraReplyToWorkerToolName,
+             MCPApprovalServer.orchestraSuperviseToolName:
+            true
+        default:
+            false
+        }
+    }
+
     /// Maps each tool-call id to its parent subagent's id, built from the call start/complete
     /// events. A tool *result* or *file change* names only a tool id, so it inherits its
     /// subagent scope from the call it belongs to via this map.
@@ -646,6 +660,15 @@ public enum TranscriptProjection {
         }
         for item in flat {
             if case .tool(_, let call, let result, let finished, let children) = item {
+                // These calls render their result as a conversation card, not generic tool
+                // output; never bury one in a neighbouring tool block.
+                if requiresStandaloneCard(call) {
+                    flush()
+                    out.append(.tool(
+                        id: call.toolCallID, call: call, result: result,
+                        finished: finished, children: children))
+                    continue
+                }
                 // A subagent call and an ordinary tool call never share a run (see above):
                 // switching kind flushes the run in progress so each side forms its own card.
                 if let first = run.first, groupsAsSubagent(first.call) != groupsAsSubagent(call) {
