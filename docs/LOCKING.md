@@ -936,7 +936,8 @@ CARBON_SHARDING §17.4.)*
 ## 10. Test matrix
 
 Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `AutoshipMergeTests`,
-`MergeQueueTests`, `ConflictDetectorTests`). New: `LockManagerTests`, `NestedWorktreeTests`.
+`MergeQueueTests`, `ConflictDetectorTests`). New: `LockManagerTests`, `NestedWorktreeTests`,
+`OrchestraSupervisorLockTests`, `SubagentHandoffTests`.
 
 | # | Scenario | Asserts |
 | --- | --- | --- |
@@ -962,6 +963,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 18c | Orchestra scope refusal | A worker editing a path outside its assigned `files` comes back `.cancelled` with a `denialNotice` naming the refused path and restating the assignment, and nothing is locked for it; a directory scope covers files beneath it; a worker with no scope is unrestricted. The relay is asserted at the shared shell gate (`arbitrateShellWrites` prefers the notice over the contention text on both refusal shapes); the six provider gates repeat that one pattern (§11.3) |
 | 18d | Orchestra release fail-closed | A supervisor whose turn ended with live workers keeps its locks; a worker archived at the end of its run releases nothing (it held nothing) (§11.1) |
 | 18e | Orchestra worktree inheritance | A spawned worker's `worktreePath`/`branch`/`parentRef`/`rootRef` equal its supervisor's, its `baseSHA` is `nil`, and no worktree is cut for it — so discard/reclaim paths skip it (§11.1) |
+| 18f | **Subagent work goes home** (2026-08-05) | A blocking subagent's edit is in the *parent's* worktree, on the parent's branch, when its run returns, and the parent's tool result says where it landed; the worker forked from the parent branch with `shipBranch`/`parentRef`/`rootRef`/`parentSessionID` wired to it; a subagent that edited nothing merges nothing; an inheriting Orchestra worker's handoff is a no-op even with edits in the shared checkout; a parent branch that moved under the subagent yields a reported conflict with both branches intact and the parent's tree clean (§11.4) |
 | 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |
 | 20 | **Re-routed edit still acquires** (2026-08-04) | The same edit written any other way — `apply_patch <<'EOF'` in a shell command, `cp`/`mv` over the file, `git restore` of it, `python3 -c "open(…,'w')"`, `bash -c` around any of them — locks the same paths the structured edit would; what still can't be named (`git apply`, `cp -r`, a runtime-built path) is denied, not waved through |
 
@@ -1069,6 +1071,63 @@ way it tried to write the file — the single-chokepoint property of §4.6 is wh
 cover them all.
 
 The scope is cleared when the worker's run task finishes, alongside its run-task entry.
+
+### 11.4 A subagent's edits go home (2026-08-05)
+
+**A subagent's work belongs to the chat that spawned it, and lands there the moment its run
+ends.** A subagent session is archived a line after it finishes; anything it wrote that is not in
+the parent's tree by then is stranded on a branch nothing will ever open again. So there is one
+guarantee for both spawn shapes — the parent ends up holding the work — reached two different
+ways, decided in one place, `AppStore.landSubagentWork(_:)`:
+
+- **It shares the parent's checkout** — the Orchestra worker (§11.1, `inheritWorktreeFrom`). Its
+  edits are already in the supervisor's worktree, on the supervisor's branch. There is no branch
+  of its own to merge and nothing to report: `landSubagentWork` returns `nil`. This is the
+  structural half of the guarantee, and it is why the inheritance is not a convenience.
+- **It cut its own worktree** — the blocking subagent (`runBlockingSubagent`), including one an
+  Orchestra worker spawned in turn. It forks from the parent chat's branch and squash-merges back
+  into it: `base:` and `shipBranch:` are both the parent's branch at creation.
+
+`shipBranch` is set at creation rather than after the fact, for two reasons. It must be in place
+before the worker's first turn can edit anything, because update-on-grant reconciles against the
+ship target (§4.5) — a worker that pulled the *project default* into its tree mid-turn would be
+merging the wrong branch in. And it must be an explicit per-session override, because
+`Session.shipDestination` ranks a project-wide `autoShipBranch` above `parentRef`: without it, a
+project that ships to `staging` would send its subagents' work to `staging` too. Naming the
+parent's branch as `base` also makes the worker a nested child in the lock model (§3.2) — same
+`rootRef`, so it contends with its parent's tree rather than forming a tree of its own.
+
+The merge goes through the same `MergeQueue` autoship uses, tagged `ShipKind.subagentHandoff`.
+The queue gives it what autoship gets: FIFO per target, so several subagents coming home to one
+parent land one at a time against the live tip, and `GitWorktreeManager.integrate` semantics, so
+the merge happens in the target branch's *own checkout* (the parent's worktree), local dirt is
+stashed and restored around it, and a clash aborts with both branches intact rather than
+clobbering. What the kind changes is eligibility: `performShip` asks the autoship questions
+(`autoShip` armed, idle, last turn classified `.completed`, not archived) only of an `.autoship`
+request. A handoff is authorized by the worker's run task having *ended* — that is the authority
+that the turn is over — so it requires only that the session really is a spawned worker with a
+checkout of its own. The Control gate and the non-empty-footprint check still apply to both.
+
+Two ordering rules make it work:
+
+1. **Ship before archive.** Every ship path skips an archived session, so `landSubagentWork` runs
+   *before* `setSessionArchived` in `runBlockingSubagent`, `runOrchestraWorker`, and
+   `runReboundOrchestraWorker`.
+2. **Land on every ending.** Completed, errored, or interrupted — a worker that made edits and
+   then failed still made them. Handing them to the parent, which can read, keep, or revert them,
+   is strictly better than leaving them where only a branch listing would ever show them.
+
+The outcome is reported to the parent's agent in the text it already reads (the blocking
+subagent's tool result; the coordinator's `complete`/`fail` message for an Orchestra worker):
+where the work landed, or that it did **not** land, which files clashed, and that the subagent's
+branch is intact and needs reconciling. A conflict the parent never hears about is a silently
+half-finished task.
+
+**Accepted limitation.** A subagent with its own worktree forks from the parent's last *commit*,
+so the parent's uncommitted work is not visible to it and can conflict with the handoff. That is
+strictly better than the previous behaviour (fork from the project default, then abandon the
+branch), and the conflict is reported rather than resolved — the two-worktree shape is the
+non-Orchestra one, where the parent is idle while the subagent runs anyway.
 
 ---
 

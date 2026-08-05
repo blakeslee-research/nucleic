@@ -5053,11 +5053,26 @@ public final class AppStore: ConflictArbiter {
             return .skipped("session no longer exists")
         }
         let session = await controller.snapshot.session
-        // Bail unless the session is still autoship, idle, and the agent classified its
-        // last turn as done — never ship mid-question or after the user turned ship off.
-        guard session.autoShip, !session.archived,
-              session.status == .awaitingInput, session.lastTurnDisposition == .completed
-        else { return .skipped("session no longer eligible to ship") }
+        switch request.kind {
+        case .autoship:
+            // Bail unless the session is still autoship, idle, and the agent classified its
+            // last turn as done — never ship mid-question or after the user turned ship off.
+            guard session.autoShip, !session.archived,
+                  session.status == .awaitingInput, session.lastTurnDisposition == .completed
+            else { return .skipped("session no longer eligible to ship") }
+        case .subagentHandoff:
+            // A subagent's work goes home when its run ends — not when a classifier calls the
+            // turn done, and not because anyone armed autoship (LOCKING §11.4). Its run task is
+            // the authority that the turn is over, so none of the autoship state applies. What
+            // must still hold: this really is a spawned worker, and it has a checkout of its
+            // own — without one there is no branch to merge.
+            guard session.spawnedBySessionID != nil else {
+                return .skipped("not a subagent session")
+            }
+            guard await controller.hasWorktree else {
+                return .skipped("subagent has no worktree of its own")
+            }
+        }
         // Last-line control gate: a project that lost Nucleic Control while a request sat in
         // the queue must not merge (autoship is a Control-only capability).
         guard projectsByID[session.projectID]?.isNucleicControlled == true
@@ -5117,6 +5132,78 @@ public final class AppStore: ConflictArbiter {
     private func hasShippableChanges(_ controller: SessionController, _ session: Session) async -> Bool {
         if let footprint = try? await controller.shippableFiles() { return !footprint.isEmpty }
         return (session.diffStat?.filesChanged ?? 0) > 0
+    }
+
+    /// Land a finished subagent's edits in the chat that spawned it, and report what happened in one
+    /// line the parent's agent can read (LOCKING §11.4). `nil` when there was nothing to land.
+    ///
+    /// A subagent is a slice of its parent's work, so its edits belong in the parent's tree the
+    /// moment its run ends — not on an abandoned branch. Which of the two shapes it is decides how
+    /// they get there, and this is the one place that decides:
+    ///
+    /// - **It shares the parent's checkout** (the Orchestra worker — `inheritWorktreeFrom`, §11.1).
+    ///   The edits are already in the parent's tree; there is no branch of its own to merge and
+    ///   nothing to report. Returns `nil`.
+    /// - **It cut its own worktree** (the blocking subagent, including one an Orchestra worker
+    ///   spawned in turn). Its branch is squash-merged into the parent chat's branch — the
+    ///   `shipBranch` set at spawn — through the same merge queue autoship uses, so several
+    ///   subagents coming home to one supervisor land one at a time against the live tip, and a
+    ///   clash is reported as a conflict with both branches intact rather than clobbering.
+    ///
+    /// Called *before* the worker is archived (an archived session is skipped by every ship path),
+    /// and on every ending — completed, errored, or interrupted. A worker that made edits and then
+    /// failed still made them; leaving them stranded on a branch nothing will ever open again is
+    /// strictly worse than handing them to the parent, which can see, keep, or revert them.
+    func landSubagentWork(_ workerID: SessionID) async -> String? {
+        guard let controller = controllers[workerID] else { return nil }
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID] else { return nil }
+        // An inheriting worker has no fork point of its own (§11.1) and shares the parent's branch:
+        // its work is already where it needs to be. Both checks, because either alone would be a
+        // silent no-op if the spawn topology ever changed.
+        guard session.baseSHA != nil, await controller.hasWorktree else { return nil }
+        let target = session.shipDestination(in: project)
+        guard session.branch != target.value else { return nil }
+        guard await hasShippableChanges(controller, session) else { return nil }
+        let status = await ship(ShipRequest(
+            sessionID: workerID, projectID: project.id, target: target,
+            strategy: .squash, kind: .subagentHandoff))
+        switch status {
+        case .merged(let commit):
+            return "Nucleic merged this subagent's edits into \(target.value) (\(commit.prefix(7)))."
+        case .conflicted(let paths):
+            let list = paths.prefix(5).joined(separator: ", ")
+            return "Nucleic could NOT merge this subagent's edits into \(target.value) — conflicts "
+                + "in \(list)\(paths.count > 5 ? "…" : "") on branch \(session.branch ?? "?"), which "
+                + "is left intact. Reconcile those files before relying on this work."
+        case .failed(let reason):
+            return "Nucleic could NOT merge this subagent's edits into \(target.value) — \(reason). "
+                + "Its branch \(session.branch ?? "?") is left intact."
+        case .skipped, .queued, .merging:
+            return nil
+        }
+    }
+
+    /// Enqueue a ship and wait for its terminal status. Subscribes *before* enqueuing so the
+    /// outcome can't be emitted into the gap between the two. The ordinary `handleShipUpdate`
+    /// observer still sees every update, so the transcript notes and UI state are unchanged —
+    /// this only gives the caller the answer as well.
+    private func ship(_ request: ShipRequest) async -> ShipStatus {
+        // Deliberately unstructured: a subagent's handoff runs on a task that is cancelled when the
+        // parent's turn ends, and cancelling an `AsyncStream` iteration ends it — so awaiting the
+        // updates directly would report a failure for a merge the queue goes on to land. The queue
+        // owns the merge either way; this only decides whether we hear the answer.
+        let queue = mergeQueue
+        return await Task {
+            let updates = await queue.updates()
+            guard await queue.enqueue(request) else {
+                return ShipStatus.skipped("a merge for this session is already in flight")
+            }
+            for await update in updates where update.sessionID == request.sessionID {
+                if update.status.isTerminal { return update.status }
+            }
+            return ShipStatus.failed("the merge queue stopped before the merge finished")
+        }.value
     }
 
     /// A status the Autoship row can safely retire after a while: the work shipped (`.merged`) or
@@ -8122,7 +8209,8 @@ public final class AppStore: ConflictArbiter {
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, routing: RoutingNote? = nil,
         useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], ephemeral: Bool = false,
+        autoShip: Bool? = nil, shipBranch: String? = nil,
+        attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil,
         inheritWorktreeFrom: Session? = nil
     ) async throws -> SessionID {
@@ -8245,6 +8333,11 @@ public final class AppStore: ConflictArbiter {
             routedReason: routing?.reason,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
+            // A ship destination fixed at creation, for a session whose target isn't the project's
+            // (a subagent ships home to the chat that spawned it — LOCKING §11.4). Set here rather
+            // than after the fact so it is already in place before the first turn can edit anything:
+            // it also steers update-on-grant, which reconciles against the ship target (§4.5).
+            shipBranch: shipBranch,
             covalenceOriginDeviceID: covalenceOriginDeviceID,
             createdAt: now(), updatedAt: now())
 
@@ -8787,15 +8880,24 @@ public final class AppStore: ConflictArbiter {
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
+        // Land the worker's edits in the supervisor's tree (LOCKING §11.4). A worker that inherited
+        // the supervisor's checkout — the normal Orchestra shape — already wrote there, so this is a
+        // no-op returning `nil`; one that cut a worktree of its own (nvrsion off is the inheriting
+        // case, so this is the exception) squash-merges home. Before the archive below, which every
+        // ship path skips, and before reporting, so the supervisor learns whether the work landed.
+        let landing = await landSubagentWork(workerID)
         // Nothing ever resumes a worker session (each spawn is fresh), so archive it now — a finished
         // worker otherwise rests at `.awaitingInput` and counts as an active chat forever, holding its
         // sandbox container. Spared only when it's the chat the user has open (peeking via the
         // Subagents panel, which lists archived workers all the same).
         if workerID != openSessionID { await setSessionArchived(workerID, true) }
+        func reported(_ text: String) -> String {
+            [text, landing].compactMap { $0 }.joined(separator: "\n\n")
+        }
         if Task.isCancelled {
             await coordinator.fail(
                 workerID: workerID,
-                message: "The supervisor's run ended; the worker was interrupted.")
+                message: reported("The supervisor's run ended; the worker was interrupted."))
             return
         }
         let lastError = events.reversed().compactMap { event -> AgentError? in
@@ -8803,13 +8905,14 @@ public final class AppStore: ConflictArbiter {
             return nil
         }.first
         if let lastError {
-            await coordinator.fail(workerID: workerID, message: lastError.message)
+            await coordinator.fail(workerID: workerID, message: reported(lastError.message))
             return
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
-            output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+            output: reported(
+                output?.isEmpty == false ? output! : "Worker completed without a final reply."))
     }
 
     /// Run the next turn of a persisted worker chat after ``rebindOrchestraSubagent`` registered it
@@ -8848,24 +8951,31 @@ public final class AppStore: ConflictArbiter {
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar().filter { $0.seq > baselineSeq }
+        // Same handoff as a fresh worker (LOCKING §11.4) — a recovered worker's second turn edits
+        // just as much as its first, so its work goes home before the archive too.
+        let landing = await landSubagentWork(workerID)
         if workerID != openSessionID { await setSessionArchived(workerID, true) }
+        func reported(_ text: String) -> String {
+            [text, landing].compactMap { $0 }.joined(separator: "\n\n")
+        }
         if Task.isCancelled {
             await coordinator.fail(
                 workerID: workerID,
-                message: "The supervisor's run ended; the worker was interrupted.")
+                message: reported("The supervisor's run ended; the worker was interrupted."))
             return
         }
         if let error = events.reversed().compactMap({ event -> AgentError? in
             if case .error(let error) = event.kind { return error }
             return nil
         }).first {
-            await coordinator.fail(workerID: workerID, message: error.message)
+            await coordinator.fail(workerID: workerID, message: reported(error.message))
             return
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
-            output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+            output: reported(
+                output?.isEmpty == false ? output! : "Worker completed without a final reply."))
     }
 
     /// Run one **blocking** managed subagent to completion and return its final reply, the
@@ -8895,12 +9005,21 @@ public final class AppStore: ConflictArbiter {
         let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let workerID: SessionID
+        // This subagent cuts a worktree of its own, so it forks from the chat that spawned it and
+        // ships back into that chat's branch rather than the project default (LOCKING §11.4): its
+        // work is a slice of the parent's work and belongs nowhere else. Naming the parent's branch
+        // as the base also makes this a nested child in the lock model (§3.2) — same `rootRef`, so
+        // it contends with its parent's tree rather than forming one of its own.
+        let parentBranch = parent.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handoffBranch = (parentBranch?.isEmpty ?? true) ? nil : parentBranch
         do {
             workerID = try await createSession(
                 in: project, title: title, prompt: prompt,
+                base: handoffBranch.map { GitRef($0) },
                 model: workerModel, effort: selection.effort ?? parent.effort,
                 routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                shipBranch: handoffBranch,
                 spawnedBy: parent.id, startRun: false)
         } catch {
             return .denied(message: "Subagent session could not be created: \(error)")
@@ -8918,24 +9037,34 @@ public final class AppStore: ConflictArbiter {
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
+        // Hand the subagent's edits back to the parent chat's branch (LOCKING §11.4) — before the
+        // archive below, which would make every ship path skip it, and on every ending: an errored
+        // or interrupted subagent that already wrote files has work that still belongs to the parent.
+        let landing = await landSubagentWork(workerID)
         // Nothing resumes a subagent session (each spawn is fresh), so archive it now — it otherwise
         // rests at `.awaitingInput` and counts as an active chat forever, holding its sandbox. Spared
         // only when it's the chat the user has open (peeking via the Subagents panel).
         if workerID != openSessionID { await setSessionArchived(workerID, true) }
+        // Whatever the outcome, the parent is told where the work went (or why it didn't) — a
+        // conflict it never hears about is a silently half-finished task.
+        func reported(_ text: String) -> String {
+            [text, landing].compactMap { $0 }.joined(separator: "\n\n")
+        }
         if Task.isCancelled {
-            return .denied(message: "The parent run ended; the subagent was interrupted.")
+            return .denied(message: reported("The parent run ended; the subagent was interrupted."))
         }
         let lastError = events.reversed().compactMap { event -> AgentError? in
             if case .error(let error) = event.kind { return error }
             return nil
         }.first
         if let lastError {
-            return .denied(message: lastError.message)
+            return .denied(message: reported(lastError.message))
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return .completed(
             workerID: workerID, title: title, model: snapshot.session.model,
-            output: output?.isEmpty == false ? output! : "Subagent completed without a final reply.")
+            output: reported(
+                output?.isEmpty == false ? output! : "Subagent completed without a final reply."))
     }
 
     /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events — or,

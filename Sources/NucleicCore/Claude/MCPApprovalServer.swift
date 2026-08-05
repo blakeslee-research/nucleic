@@ -2771,6 +2771,11 @@ public actor MCPApprovalServer {
                         + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
                         + "self-contained instructions the worker should execute. For independent "
                         + "subtasks, issue multiple calls in one message to run them in parallel. "
+                        + "The worker edits in a checkout of its own, forked from THIS chat's "
+                        + "branch, and Nucleic merges its edits back into this chat when it "
+                        + "finishes — so its work is in your working tree by the time this call "
+                        + "returns, and `output` says where it landed or, if the merge hit a "
+                        + "conflict, which files clash and that its branch is left intact. "
                         + "Returns {ok, worker_id, status:\"completed\", title, model, output} or "
                         + "{denied:true, message}.")
                 // The write-scope argument is a supervisor-only contract: an Orchestra supervisor
