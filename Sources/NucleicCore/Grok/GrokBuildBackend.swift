@@ -211,7 +211,8 @@ public actor GrokBuildBackend: AgentBackend {
             let args = Self.commandArguments(
                 prompt: prompt, model: run.model, effort: run.effort,
                 permissionMode: configuration.permissionMode,
-                resumeSessionID: resumeSessionID, fork: fork, extraArgs: run.extraArgs)
+                resumeSessionID: resumeSessionID, fork: fork, extraArgs: run.extraArgs,
+                nativeSubagentsDisabled: NativeSubagentPolicy.applies(to: run))
 
             let isHostRun = !isContainerized
             var hostManagedGitEnvironment: [String: String] = [:]
@@ -403,7 +404,8 @@ public actor GrokBuildBackend: AgentBackend {
 
     static func commandArguments(
         prompt: String, model: String?, effort: String?, permissionMode: String,
-        resumeSessionID: String?, fork: Bool, extraArgs: [String]
+        resumeSessionID: String?, fork: Bool, extraArgs: [String],
+        nativeSubagentsDisabled: Bool = false
     ) -> [String] {
         var args = [
             "-p", prompt,
@@ -419,6 +421,9 @@ public actor GrokBuildBackend: AgentBackend {
             if fork { args.append("--fork-session") }
         }
         args += extraArgs
+        // Last wins: a caller-supplied argument cannot restore Grok's provider-native workers in a
+        // session whose delegation must flow through Nucleic.
+        if nativeSubagentsDisabled { args.append("--no-subagents") }
         return args
     }
 

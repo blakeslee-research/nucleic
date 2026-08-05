@@ -109,6 +109,12 @@ import Testing
         #expect(args.containsSubsequence(["--reasoning-effort", "medium"]))
         #expect(args.containsSubsequence(["--resume", "session-1", "--fork-session"]))
         #expect(!args.contains("stdio"))
+
+        let orchestraArgs = GrokBuildBackend.commandArguments(
+            prompt: "delegate", model: "grok-build", effort: "high",
+            permissionMode: "bypassPermissions", resumeSessionID: nil, fork: false,
+            extraArgs: ["--no-memory"], nativeSubagentsDisabled: true)
+        #expect(Array(orchestraArgs.suffix(2)) == ["--no-memory", "--no-subagents"])
     }
 }
 

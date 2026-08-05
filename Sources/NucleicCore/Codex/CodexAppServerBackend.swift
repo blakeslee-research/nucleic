@@ -249,6 +249,7 @@ public actor CodexAppServerBackend: AgentBackend {
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
+        let nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(for: run)
 
         let stderrTail = CodexStderrTail()
         do {
@@ -350,14 +351,17 @@ public actor CodexAppServerBackend: AgentBackend {
                 }
                 handle = try await containerManager.exec(
                     name: name, workdir: cspec.workdir, env: env,
-                    argv: [configuration.executable] + externalMCPArgs + mcpArgs + ["app-server"],
+                    // Keep the native-agent feature override last among global config so a seeded
+                    // user config cannot put Codex's own collaboration tools back into Orchestra.
+                    argv: [configuration.executable] + externalMCPArgs + mcpArgs
+                        + nativeSubagentArgs + ["app-server"],
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
                 let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                     ? [] : ["-c", "mcp_servers={}"]
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: externalMCPArgs + ["app-server"],
+                    args: externalMCPArgs + nativeSubagentArgs + ["app-server"],
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)

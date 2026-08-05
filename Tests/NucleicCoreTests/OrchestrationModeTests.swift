@@ -132,6 +132,32 @@ struct OrchestrationModeTests {
         #expect(consent.contains("do not use native task/agent"))
     }
 
+    /// The provider's own fan-out must be absent, not merely denied after it has already produced a
+    /// stock Task/Agent card. This is keyed to Orchestra itself so a missing handler fails closed.
+    @Test func orchestraHardDisablesEveryNativeSubagentSurface() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "orchestra-native-tools"), worktree: "/repo",
+            prompt: AgentInput(parts: []), orchestraActive: true)
+
+        #expect(NativeSubagentPolicy.applies(to: run))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run)
+            == ["--disallowedTools", "Task,Agent"])
+        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run)
+            == ["--disable", "multi_agent", "--disable", "multi_agent_v2"])
+        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run) == ["--no-subagents"])
+    }
+
+    @Test func ordinaryChatsDoNotLoseProviderNativeSubagents() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "ordinary-native-tools"), worktree: "/repo",
+            prompt: AgentInput(parts: []))
+
+        #expect(!NativeSubagentPolicy.applies(to: run))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run).isEmpty)
+        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run).isEmpty)
+        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run).isEmpty)
+    }
+
     /// The upgraded loop: take the user's request, clarify intent before committing, submit a batched
     /// delegation plan as a structured tool call, then act on batches as they land and re-plan.
     @Test func consentDirectsPlanFirstDelegationLoop() {

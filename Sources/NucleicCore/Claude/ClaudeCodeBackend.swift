@@ -261,8 +261,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var autoApprove = false
     /// When set, native Claude Task/Agent spawns are blocked so subagent creation goes through
     /// Nucleic's managed `nucleic_subagent` tool, where model selection and lifecycle are enforced and
-    /// each worker is an observed session. True for an Orchestra supervisor (non-blocking spawner) and
-    /// for a Control-project run with the blocking subagent spawner.
+    /// each worker is an observed session. True for every Orchestra supervisor (even if its Nucleic
+    /// spawner is temporarily unavailable, so the mode fails closed) and for a Control-project run
+    /// with the blocking subagent spawner.
     private var blockNativeSubagentSpawns = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
@@ -863,9 +864,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.spawnStalled = false
         self.reportedBackgroundWaitCutoff = false
         self.autoApprove = run.autoApprove
-        self.blockNativeSubagentSpawns =
-            (run.orchestraActive && run.orchestraSubagentSpawner != nil)
-            || run.blockingSubagentSpawner != nil
+        self.blockNativeSubagentSpawns = NativeSubagentPolicy.applies(to: run)
 
         do {
             // 0. Resolve the approval server for this run. Sessions that share a Nucleic Control
@@ -1117,6 +1116,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             args += resumeArgs
             args += run.extraArgs
+            // A permission-time denial is too late to keep a native Task/Agent lifecycle out of the
+            // transcript. Remove both tool names from Claude's built-in set at launch. Append this
+            // after caller-supplied args so an override cannot accidentally restore them.
+            args += NativeSubagentPolicy.claudeLaunchArguments(for: run)
 
             // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
             // run's lifetime — shredded when this `do` block exits, i.e. after the decode loop below
