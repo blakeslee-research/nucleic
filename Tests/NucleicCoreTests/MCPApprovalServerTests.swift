@@ -380,6 +380,7 @@ import Testing
         // A supervisor run: subagent + plan + supervise registered together (a `supervise` handler
         // is what marks the token as the supervisor rather than the blocking-subagent shape).
         let spawnedScopes = LockedBox<[OrchestraFileScope]>([])
+        let reboundWorkerID = LockedBox<String?>(nil)
         let plannedScopes = LockedBox<[[OrchestraFileScope]]>([])
         await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
         await server.registerOrchestraSupervise(token: "orchestra") { _ in
@@ -387,6 +388,7 @@ import Testing
         }
         await server.registerOrchestraSubagent(token: "orchestra") { call in
             spawnedScopes.set(call.files)
+            reboundWorkerID.set(call.rebindWorkerID)
             return .spawned(workerID: SessionID(rawValue: "w1"), title: "scan", model: "m")
         }
         await server.registerOrchestraPlan(token: "orchestra") { call in
@@ -408,6 +410,7 @@ import Testing
         let subagentProps = subagentTool?["inputSchema"]?["properties"]
         #expect(subagentProps?["files"]?["type"]?.stringValue == "array")
         #expect(subagentProps?["files"]?["items"]?["properties"]?["region"] != nil)
+        #expect(subagentProps?["worker_id"]?["type"]?.stringValue == "string")
         // …and on every task of the plan tool, which is the primary dispatch path.
         let planTool = tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }
         let batchItems = planTool?["inputSchema"]?["properties"]?["batches"]?["items"]
@@ -422,11 +425,13 @@ import Testing
                     "name": "nucleic_subagent",
                     "arguments": [
                         "task": "scan", "prompt": "check it",
+                        "worker_id": "old-worker",
                         "files": [["path": "app.css", "region": "the header rules"]],
                     ],
                 ],
             ], port: port, token: "orchestra")
         #expect(spawnedScopes.get() == [OrchestraFileScope(path: "app.css", region: "the header rules")])
+        #expect(reboundWorkerID.get() == "old-worker")
 
         // Bare-string form, per task, on the plan tool: a model that writes `"files": ["a.swift"]`
         // gets a whole-file scope rather than a dropped one.
@@ -472,6 +477,44 @@ import Testing
         let blockingProps = blockingTool?["inputSchema"]?["properties"]
         #expect(blockingProps?["prompt"] != nil)
         #expect(blockingProps?["files"] == nil)
+        #expect(blockingProps?["worker_id"] == nil)
+    }
+
+    /// The shared platform-tool runtime is the adapter seam used by Claude, Codex, and ACP agents.
+    /// Pin the optional worker id through that second hop too — parsing it in MCPApprovalServer is
+    /// insufficient if the backend drops it while constructing `OrchestraSubagentRequest`.
+    @Test func orchestraRuntimeForwardsWorkerIDForRebinding() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+        let rebound = LockedBox<SessionID?>(nil)
+        let runtime = ClaudeCodeBackend()
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "supervisor"), worktree: "/repo",
+            prompt: AgentInput(parts: []), orchestraActive: true,
+            orchestraSubagentSpawner: { request in
+                rebound.set(request.rebindWorkerID)
+                return .spawned(
+                    workerID: request.rebindWorkerID ?? SessionID(rawValue: "new"),
+                    title: request.task, model: "m")
+            },
+            orchestraSuperviseHandler: { _ in
+                OrchestraSuperviseResult(events: [], remainingRunning: 0)
+            })
+        await runtime.registerNucleicTools(on: server, token: "supervisor", run: run)
+
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_subagent",
+                    "arguments": [
+                        "task": "continue", "prompt": "resume the audit",
+                        "worker_id": "persisted-worker",
+                    ],
+                ],
+            ], port: port, token: "supervisor")
+        #expect(rebound.get() == SessionID(rawValue: "persisted-worker"))
     }
 
     /// `nucleic_ask_user` is Nucleic's cross-provider `AskUserQuestion`. It must be advertised whenever

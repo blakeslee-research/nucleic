@@ -155,6 +155,13 @@ public enum OrchestrationMode {
         anything beyond it, so decompose along the problem's natural structure rather than to a \
         number. Use `nucleic_subagent` for a one-off follow-up worker.
 
+        Worker chats survive process crashes and chat restarts. If this supervisor turn resumes \
+        after either one, do not abandon useful worker context or create duplicate workers: call \
+        `nucleic_subagent` with the prior worker's `worker_id`, a short `task`, and the next \
+        `prompt`. Nucleic re-binds that existing worker conversation to this turn's live \
+        supervision channel and continues it; omit `worker_id` only when you want a genuinely new \
+        worker. Then receive its questions and result through `nucleic_supervise` as usual.
+
         Give every task that writes a `files` scope. Nucleic's file locks for this whole fan-out \
         are held by THIS chat, not by the workers — your workers never contend with each other, \
         and they all edit your working tree. That is what lets two workers change the same file at \

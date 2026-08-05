@@ -414,13 +414,17 @@ public actor MCPApprovalServer {
         /// The files (and the region of each) the supervisor is allowing this worker to modify.
         /// Empty = unscoped. Supervisor-only: the blocking subagent shape never advertises it.
         public let files: [OrchestraFileScope]
+        /// Existing worker chat to continue after a crash/restart. Nil creates a fresh worker.
+        public let rebindWorkerID: String?
         public init(
-            task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = []
+            task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+            rebindWorkerID: String? = nil
         ) {
             self.task = task
             self.prompt = prompt
             self.batch = batch
             self.files = files
+            self.rebindWorkerID = rebindWorkerID
         }
     }
 
@@ -2741,7 +2745,12 @@ public actor MCPApprovalServer {
                         + "worker model, and routes it through Nucleic Control/sandboxing, tracking "
                         + "its transcript and approvals. NON-BLOCKING: it returns as soon as the "
                         + "worker starts, with a `worker_id` to track it — it does NOT wait "
-                        + "for the worker to finish. Pass `task`: a short label, and `prompt`: "
+                        + "for the worker to finish. To continue one of THIS supervisor chat's "
+                        + "existing worker conversations after a system crash or chat restart, pass "
+                        + "its prior `worker_id`; Nucleic re-binds that chat to the new live "
+                        + "supervision channel and sends `prompt` as its next turn instead of "
+                        + "creating a blank worker. Otherwise omit `worker_id`. Pass `task`: a short "
+                        + "label, and `prompt`: "
                         + "the complete self-contained instructions the worker should execute; "
                         + "`files`: the write scope it is allowed (required for any worker that "
                         + "will edit code — this chat holds its locks, so the scope is what keeps "
@@ -2786,7 +2795,17 @@ public actor MCPApprovalServer {
                                 + "on the group's results while other batches run."),
                     ]),
                 ]
-                if isSupervisor { subagentProperties["files"] = Self.fileScopeSchema }
+                if isSupervisor {
+                    subagentProperties["files"] = Self.fileScopeSchema
+                    subagentProperties["worker_id"] = .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Optional id of an existing worker chat spawned by this supervisor. "
+                                + "Pass it after a crash/restart to continue that worker's existing "
+                                + "conversation and re-bind it to this supervision loop; omit to "
+                                + "create a new worker."),
+                    ])
+                }
                 tools.append(
                     .object([
                         "name": .string(Self.orchestraSubagentToolName),
@@ -3455,7 +3474,8 @@ public actor MCPApprovalServer {
                     task: arguments?["task"]?.stringValue ?? "",
                     prompt: arguments?["prompt"]?.stringValue ?? "",
                     batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
-                    files: Self.parseFileScopes(arguments?["files"]))
+                    files: Self.parseFileScopes(arguments?["files"]),
+                    rebindWorkerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue))
                 guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
                     return toolResult(
                         id: id,

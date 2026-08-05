@@ -559,7 +559,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
             await server.registerOrchestraSubagent(token: token) { call in
                 let request = OrchestraSubagentRequest(
-                    task: call.task, prompt: call.prompt, batch: call.batch, files: call.files)
+                    task: call.task, prompt: call.prompt, batch: call.batch, files: call.files,
+                    rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)))
                 return await spawner(request)
             }
         }
@@ -675,6 +676,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraActive: resume.orchestraActive,
             orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
             blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,

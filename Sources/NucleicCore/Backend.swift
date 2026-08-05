@@ -275,14 +275,21 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
     public let prompt: String
     public let batch: String?
     public let files: [OrchestraFileScope]
+    /// An existing worker chat to continue instead of creating a new one. Orchestra supervisors use
+    /// this after a host crash or supervisor-chat restart: the worker keeps its native conversation
+    /// context and transcript, but is registered in the supervisor's new live coordinator before its
+    /// next turn starts. `nil` is the ordinary fresh-spawn path.
+    public let rebindWorkerID: SessionID?
 
     public init(
-        task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = []
+        task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+        rebindWorkerID: SessionID? = nil
     ) {
         self.task = task
         self.prompt = prompt
         self.batch = batch
         self.files = files
+        self.rebindWorkerID = rebindWorkerID
     }
 }
 

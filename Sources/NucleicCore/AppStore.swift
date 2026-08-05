@@ -3051,10 +3051,17 @@ public final class AppStore: ConflictArbiter {
                 sessionID: session.id, path: path, branch: branch,
                 baseSHA: baseSHA, createdAt: session.createdAt)
         }
+        let orchestra = restoredOrchestraHandlers(for: session, in: project)
         return SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
+            orchestraSubagentSpawner: orchestra.subagent,
+            blockingSubagentSpawner: orchestra.blockingSubagent,
+            orchestraPlanHandler: orchestra.plan,
+            orchestraSuperviseHandler: orchestra.supervise,
+            orchestraReplyToWorkerHandler: orchestra.replyToWorker,
+            orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
             claudeCredentialBroker: claudeCredentialBroker,
@@ -8571,6 +8578,9 @@ public final class AppStore: ConflictArbiter {
     func spawnOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project
     ) async -> OrchestraSubagentResult {
+        if request.rebindWorkerID != nil {
+            return await rebindOrchestraSubagent(request, parent: parent, project: project)
+        }
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required.")
@@ -8627,6 +8637,68 @@ public final class AppStore: ConflictArbiter {
         }
         orchestraWorkerRunTasks[workerID] = runTask
         return .spawned(workerID: workerID, title: title, model: workerModel)
+    }
+
+    /// Reattach one of `parent`'s persisted worker chats to a fresh live Orchestra coordinator and
+    /// continue its native conversation with a new prompt. The database lineage is the authority:
+    /// callers cannot adopt another supervisor's worker merely by learning its id. This is the
+    /// restart-recovery counterpart to ``spawnOrchestraSubagent`` — it creates no session and keeps
+    /// the worker's transcript/provider context intact.
+    private func rebindOrchestraSubagent(
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project
+    ) async -> OrchestraSubagentResult {
+        guard let workerID = request.rebindWorkerID else {
+            return .denied(message: "A worker id is required to re-bind a worker chat.")
+        }
+        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            return .denied(message: "Worker prompt is required when re-binding a worker chat.")
+        }
+        guard let summary = summaries.first(where: { $0.id == workerID }) else {
+            return .denied(message: "No persisted worker chat \(workerID.rawValue) exists.")
+        }
+        guard summary.spawnedBySessionID == parent.id, summary.projectID == project.id else {
+            return .denied(
+                message: "Worker \(workerID.rawValue) was not spawned by this supervisor.")
+        }
+        guard orchestraWorkerRunTasks[workerID] == nil else {
+            return .denied(message: "Worker \(workerID.rawValue) is already running.")
+        }
+        guard let controller = await ensureController(for: workerID, prioritizing: true) else {
+            return .denied(message: "The persisted worker chat could not be restored.")
+        }
+        let snapshot = await controller.snapshot
+        guard snapshot.isBetweenTurns else {
+            return .denied(message: "Worker \(workerID.rawValue) is not between turns.")
+        }
+        // Orchestra workers edit the supervisor's checkout. Refuse a stale/moved lineage whose
+        // stored checkout no longer matches rather than reporting results from a different tree.
+        guard snapshot.session.worktreePath == parent.worktreePath else {
+            return .denied(
+                message: "The worker no longer shares this supervisor's working tree and cannot "
+                    + "be re-bound safely.")
+        }
+
+        let briefing = Self.orchestraScopeBriefing(request.files)
+        let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
+        let task = request.task.trimmingCharacters(in: .whitespacesAndNewlines)
+        let coordinator = orchestraCoordinator(for: parent.id)
+        orchestraWorkerScopes[workerID] = request.files
+        await coordinator.register(
+            workerID: workerID, task: task.isEmpty ? summary.title : task, batch: request.batch)
+        // Finished workers are normally archived immediately. Bring the same chat back before its
+        // resumed turn so snapshots, activity, and resource lifecycle all read as live again.
+        if summary.archived { await setSessionArchived(workerID, false) }
+        let baselineSeq = snapshot.session.lastSeq
+        let runTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runReboundOrchestraWorker(
+                workerID: workerID, controller: controller, coordinator: coordinator,
+                baselineSeq: baselineSeq, prompt: briefedPrompt)
+        }
+        orchestraWorkerRunTasks[workerID] = runTask
+        return .spawned(
+            workerID: workerID, title: summary.title, model: snapshot.session.model)
     }
 
     /// Dispatch a whole Orchestra delegation plan (`nucleic_delegate_plan`): spawn one worker session per
@@ -8732,6 +8804,62 @@ public final class AppStore: ConflictArbiter {
         }.first
         if let lastError {
             await coordinator.fail(workerID: workerID, message: lastError.message)
+            return
+        }
+        let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        await coordinator.complete(
+            workerID: workerID, model: snapshot.session.model,
+            output: output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+    }
+
+    /// Run the next turn of a persisted worker chat after ``rebindOrchestraSubagent`` registered it
+    /// with the supervisor's new coordinator. Unlike a fresh worker this uses `sendInput`, which
+    /// resumes the worker's native provider session when one exists. Outcome inspection is limited
+    /// to events after `baselineSeq`, so an error from the pre-crash turn cannot poison a successful
+    /// recovered turn.
+    private func runReboundOrchestraWorker(
+        workerID: SessionID, controller: SessionController,
+        coordinator: OrchestraWorkerCoordinator, baselineSeq: UInt64, prompt: String
+    ) async {
+        defer {
+            orchestraWorkerRunTasks[workerID] = nil
+            orchestraWorkerScopes[workerID] = nil
+        }
+        guard await acquireOrchestraWorkerSlot() else {
+            await coordinator.fail(
+                workerID: workerID,
+                message: "Worker cancelled: the supervisor's run ended before a slot freed.")
+            if workerID != openSessionID { await setSessionArchived(workerID, true) }
+            return
+        }
+        defer { releaseOrchestraWorkerSlot() }
+        do {
+            try await controller.sendInput(AgentInput(text: prompt))
+        } catch {
+            await coordinator.fail(
+                workerID: workerID, message: "Worker could not resume: \(error)")
+            if workerID != openSessionID { await setSessionArchived(workerID, true) }
+            return
+        }
+        await withTaskCancellationHandler {
+            await controller.join()
+        } onCancel: {
+            Task { await controller.interrupt() }
+        }
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar().filter { $0.seq > baselineSeq }
+        if workerID != openSessionID { await setSessionArchived(workerID, true) }
+        if Task.isCancelled {
+            await coordinator.fail(
+                workerID: workerID,
+                message: "The supervisor's run ended; the worker was interrupted.")
+            return
+        }
+        if let error = events.reversed().compactMap({ event -> AgentError? in
+            if case .error(let error) = event.kind { return error }
+            return nil
+        }).first {
+            await coordinator.fail(workerID: workerID, message: error.message)
             return
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
