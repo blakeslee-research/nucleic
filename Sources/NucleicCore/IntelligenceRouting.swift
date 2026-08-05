@@ -155,34 +155,72 @@ public enum IntelligenceRouter {
     /// retained too: the router uses remaining capacity to break close performance calls
     /// before a window is fully exhausted.
     public struct Limits: Sendable, Equatable {
+        /// When a quota window rolls over, paired with how long the window is. The length is
+        /// what makes "soon" meaningful: thirty minutes out is imminent on a 5-hour session
+        /// window and irrelevant on a weekly one, so proximity is always judged as a fraction
+        /// of the window rather than in absolute time.
+        public struct ResetHorizon: Sendable, Equatable {
+            public var resetsAt: Date
+            public var windowLength: TimeInterval
+
+            public init(resetsAt: Date, windowLength: TimeInterval) {
+                self.resetsAt = resetsAt
+                self.windowLength = windowLength
+            }
+        }
+
         public var providers: Set<BackendID>
         public var models: Set<String>
         /// Percent consumed in each provider-wide quota window, normalized to 0...100.
         public var providerUtilization: [BackendID: Double]
         /// Percent consumed in a model-family quota window, normalized to 0...100.
         public var modelUtilization: [String: Double]
+        /// When each provider-wide window rolls over, keyed like `providerUtilization`. When a
+        /// provider has several windows this tracks whichever one is currently *binding* — the
+        /// one whose percentage set `providerUtilization`, and therefore the one whose reset
+        /// would actually free the lane.
+        public var providerResets: [BackendID: ResetHorizon]
+        /// When each model-family window rolls over, keyed like `modelUtilization`.
+        public var modelResets: [String: ResetHorizon]
+        /// Relative plan size per lane, in Claude-Pro units (`SubscriptionPlan.weight`). Lanes
+        /// absent here are compared neutrally — a missing plan never costs a lane anything.
+        public var planWeights: [BackendID: Double]
+        /// When this snapshot was taken. Nil means reset proximity is unknown, so no reset
+        /// credit is applied and capacity reads exactly as the raw percentages do.
+        public var asOf: Date?
 
         public init(
             providers: Set<BackendID> = [],
             models: Set<String> = [],
             providerUtilization: [BackendID: Double] = [:],
-            modelUtilization: [String: Double] = [:]
+            modelUtilization: [String: Double] = [:],
+            providerResets: [BackendID: ResetHorizon] = [:],
+            modelResets: [String: ResetHorizon] = [:],
+            planWeights: [BackendID: Double] = [:],
+            asOf: Date? = nil
         ) {
             self.providers = providers
             self.models = models
             self.providerUtilization = providerUtilization.mapValues(Self.clampedUtilization)
             self.modelUtilization = modelUtilization.mapValues(Self.clampedUtilization)
+            self.providerResets = providerResets
+            self.modelResets = modelResets
+            self.planWeights = planWeights
+            self.asOf = asOf
         }
 
         public init(
             claudeUsage: SubscriptionUsage?, codexUsage: CodexUsage?,
             grokUsage: GrokUsage? = nil,
-            claudeRateLimit: RateLimit?, now: Date
+            claudeRateLimit: RateLimit?, now: Date,
+            claudePlan: SubscriptionPlan? = nil, codexPlan: SubscriptionPlan? = nil
         ) {
             var providers = Set<BackendID>()
             var models = Set<String>()
             var providerUtilization = [BackendID: Double]()
             var modelUtilization = [String: Double]()
+            var providerResets = [BackendID: ResetHorizon]()
+            var modelResets = [String: ResetHorizon]()
             let claudeWindows = [
                 claudeUsage?.fiveHour, claudeUsage?.sevenDay,
                 claudeUsage?.sevenDayFable,
@@ -195,24 +233,44 @@ public enum IntelligenceRouter {
             func reached(_ window: UsageWindow?) -> Bool {
                 utilization(window).map { $0 >= 100 } ?? false
             }
-
-            let claudeProviderUsage = [
-                utilization(claudeUsage?.fiveHour),
-                utilization(claudeUsage?.sevenDay),
-            ].compactMap { $0 }.max()
-            if let claudeProviderUsage {
-                providerUtilization[.claudeCode] = claudeProviderUsage
+            func horizon(_ window: UsageWindow?, length: TimeInterval) -> ResetHorizon? {
+                window?.resetsAt.map { ResetHorizon(resetsAt: $0, windowLength: length) }
             }
-            if let codexProviderUsage = codexUsage?.weekly.map({
-                Self.clampedUtilization($0.utilization(at: now))
-            }) {
-                providerUtilization[.codex] = codexProviderUsage
+
+            // Claude reports two provider-wide windows. The more-consumed one is what's
+            // actually constraining the lane, so its percentage *and* its reset are the pair
+            // that describes the lane's posture — crediting the weekly window's distant reset
+            // against a nearly-full session window would read the situation backwards.
+            let claudeProviderWindows: [(Double, ResetHorizon?)] = [
+                utilization(claudeUsage?.fiveHour)
+                    .map { ($0, horizon(claudeUsage?.fiveHour, length: Self.fiveHourWindow)) },
+                utilization(claudeUsage?.sevenDay)
+                    .map { ($0, horizon(claudeUsage?.sevenDay, length: Self.weeklyWindow)) },
+            ].compactMap { $0 }
+            if let binding = claudeProviderWindows.max(by: { $0.0 < $1.0 }) {
+                providerUtilization[.claudeCode] = binding.0
+                providerResets[.claudeCode] = binding.1
+            }
+            if let weekly = codexUsage?.weekly {
+                providerUtilization[.codex] = Self.clampedUtilization(weekly.utilization(at: now))
+                if let resetsAt = weekly.resetsAt {
+                    providerResets[.codex] = ResetHorizon(
+                        resetsAt: resetsAt,
+                        windowLength: weekly.windowMinutes.map { TimeInterval($0) * 60 }
+                            ?? Self.weeklyWindow)
+                }
             }
             // Grok's allowance is a single credit pool per billing period; its peak (included
             // credits vs. the on-demand cap) is the provider-wide number, same as Codex's weekly.
             if let grokUsage {
                 providerUtilization[.grok] = Self.clampedUtilization(max(
                     grokUsage.utilization(at: now), grokUsage.onDemandUtilization(at: now) ?? 0))
+                if let resetsAt = grokUsage.resetsAt {
+                    providerResets[.grok] = ResetHorizon(
+                        resetsAt: resetsAt,
+                        windowLength: grokUsage.cycle == "weekly"
+                            ? Self.weeklyWindow : Self.monthlyWindow)
+                }
             }
 
             if reached(claudeUsage?.fiveHour) || reached(claudeUsage?.sevenDay) {
@@ -233,19 +291,18 @@ public enum IntelligenceRouter {
             if reached(claudeUsage?.sevenDaySonnet) {
                 models.formUnion(IntelligenceRouter.routedModels.filter { $0.hasPrefix("claude-sonnet") })
             }
-            if let opusUsage = utilization(claudeUsage?.sevenDayOpus) {
-                for sku in IntelligenceRouter.routedModels where sku.hasPrefix("claude-opus") {
-                    modelUtilization[sku] = opusUsage
-                }
-            }
-            if let fableUsage = utilization(claudeUsage?.sevenDayFable) {
-                for sku in IntelligenceRouter.routedModels where sku.hasPrefix("claude-fable") {
-                    modelUtilization[sku] = fableUsage
-                }
-            }
-            if let sonnetUsage = utilization(claudeUsage?.sevenDaySonnet) {
-                for sku in IntelligenceRouter.routedModels where sku.hasPrefix("claude-sonnet") {
-                    modelUtilization[sku] = sonnetUsage
+            // Each model-family sub-limit is a weekly window; carry its own reset so a family
+            // that refreshes tonight isn't treated like one that refreshes on Sunday.
+            for (prefix, window) in [
+                ("claude-opus", claudeUsage?.sevenDayOpus),
+                ("claude-fable", claudeUsage?.sevenDayFable),
+                ("claude-sonnet", claudeUsage?.sevenDaySonnet),
+            ] {
+                guard let familyUsage = utilization(window) else { continue }
+                let familyHorizon = horizon(window, length: Self.weeklyWindow)
+                for sku in IntelligenceRouter.routedModels where sku.hasPrefix(prefix) {
+                    modelUtilization[sku] = familyUsage
+                    modelResets[sku] = familyHorizon
                 }
             }
             if providerUtilization[.codex] ?? 0 >= 100 {
@@ -254,11 +311,18 @@ public enum IntelligenceRouter {
             if providerUtilization[.grok] ?? 0 >= 100 {
                 providers.insert(.grok)
             }
+            var planWeights = [BackendID: Double]()
+            planWeights[.claudeCode] = claudePlan?.weight
+            planWeights[.codex] = codexPlan?.weight
             self.init(
                 providers: providers,
                 models: models,
                 providerUtilization: providerUtilization,
-                modelUtilization: modelUtilization)
+                modelUtilization: modelUtilization,
+                providerResets: providerResets,
+                modelResets: modelResets,
+                planWeights: planWeights,
+                asOf: now)
         }
 
         public func contains(model sku: String) -> Bool {
@@ -280,6 +344,108 @@ public enum IntelligenceRouter {
                 modelUtilization[sku],
             ].compactMap { $0 }.max()
             return utilization.map { (100 - Self.clampedUtilization($0)) / 100 }
+        }
+
+        // MARK: Reset- and plan-aware capacity
+
+        static let fiveHourWindow: TimeInterval = 5 * 3600
+        static let weeklyWindow: TimeInterval = 7 * 86_400
+        static let monthlyWindow: TimeInterval = 30 * 86_400
+
+        /// How close to its reset a window has to be before its remaining capacity is credited,
+        /// as a fraction of the window's own length. At 0.10 the credit starts about 30 minutes
+        /// out on a 5-hour session window and about 17 hours out on a weekly one — the same
+        /// "nearly over" in both cases, which is the point of scaling by the window.
+        static let resetHorizonFraction = 0.10
+
+        /// How strongly plan size bends the capacity comparison. At 1.0 the comparison would be
+        /// pure absolute compute, which ignores that the smaller plan gets locked out sooner; at
+        /// 0 plans wouldn't matter at all and a percentage on a Pro plan would count for as much
+        /// as the same percentage on a Max 20x. The square root sits between the two: a Claude
+        /// Max 20x lane (weight 6) keeps the edge over a fresh ChatGPT Plus lane (weight 2)
+        /// until it's about 42% consumed — where a linear weighting would hold it to ~67% and
+        /// no weighting at all would give it up the moment the first token was spent.
+        static let planWeightExponent = 0.5
+
+        /// The three readings of a lane's headroom, kept separable so the routing note can say
+        /// *which* of them decided a swap.
+        struct CapacityBreakdown: Sendable, Equatable {
+            /// Percent remaining, exactly as the gauges show it.
+            var raw: Double
+            /// `raw` after crediting an imminent reset.
+            var credited: Double
+            /// `credited` scaled by how large this lane's plan is relative to the others.
+            var effective: Double
+        }
+
+        /// Remaining headroom for a model, read three ways. Unlike ``availableCapacity(forModel:)``
+        /// — which stays a plain "percent left" for the gauges and for callers that want the
+        /// literal number — this is what the router *decides* on, because a percentage alone
+        /// answers neither "will this refill in a moment?" nor "a percentage of how much?".
+        ///
+        /// Each applicable window is credited for its own reset before the most-constrained one
+        /// wins, so a session window minutes from rolling over stops masquerading as scarcity
+        /// while a genuinely tight weekly window still binds.
+        func capacityBreakdown(forModel sku: String) -> CapacityBreakdown {
+            // No telemetry at all: neutral, and never scaled by a plan we can't observe.
+            let neutral = IntelligenceRouter.unmeteredCapacity
+            let unmetered = CapacityBreakdown(
+                raw: neutral, credited: neutral, effective: neutral)
+            guard let backend = BackendID.forModel(sku) else { return unmetered }
+            let normalized = backend == .codexExec ? BackendID.codex : backend
+            let windows: [(Double, ResetHorizon?)] = [
+                providerUtilization[normalized].map { ($0, providerResets[normalized]) },
+                modelUtilization[sku].map { ($0, modelResets[sku]) },
+            ].compactMap { $0 }
+            guard !windows.isEmpty else { return unmetered }
+            let remaining = windows.map { ((100 - Self.clampedUtilization($0.0)) / 100, $0.1) }
+            let raw = remaining.map(\.0).min() ?? neutral
+            let credited = remaining.map { crediting($0.0, for: $0.1) }.min() ?? raw
+            return CapacityBreakdown(
+                raw: raw, credited: credited, effective: credited * planFactor(for: normalized))
+        }
+
+        /// The number the balance score uses.
+        func effectiveCapacity(forModel sku: String) -> Double {
+            capacityBreakdown(forModel: sku).effective
+        }
+
+        /// Credit a window for an imminent reset: capacity it is about to regain anyway is
+        /// capacity it effectively has. The credit eases in with the same smoothstep the
+        /// Intelligence rail's detents use, so nothing jumps as a reset comes into view, and it
+        /// reaches full only at the reset itself.
+        private func crediting(_ remaining: Double, for horizon: ResetHorizon?) -> Double {
+            guard let horizon, let asOf else { return remaining }
+            let scale = horizon.windowLength * Self.resetHorizonFraction
+            guard scale > 0 else { return remaining }
+            let proximity = min(max(1 - horizon.resetsAt.timeIntervalSince(asOf) / scale, 0), 1)
+            let eased = proximity * proximity * (3 - 2 * proximity)
+            return remaining + (1 - remaining) * eased
+        }
+
+        /// How this lane's plan compares to the largest one we know about, softened by
+        /// `planWeightExponent`. A lane with no known plan is placed at the geometric mean of
+        /// the known ones — genuinely in the middle, rather than at the top (which is what
+        /// treating it as 1.0 would do) or the bottom.
+        ///
+        /// With fewer than two known plans there is nothing to compare, so this is the identity
+        /// and routing behaves exactly as it did before plans were observed.
+        private func planFactor(for backend: BackendID) -> Double {
+            let known = planWeights.values.filter { $0 > 0 }
+            guard known.count > 1, let reference = known.max(), reference > 0 else { return 1 }
+            let weight = planWeights[backend]
+                ?? exp(known.map(log).reduce(0, +) / Double(known.count))
+            return min(1, max(0, pow(weight / reference, Self.planWeightExponent)))
+        }
+
+        /// When the binding window for `sku` next frees capacity, if known — used to tell the
+        /// user how long a hard exclusion will actually last.
+        func nextReset(forModel sku: String) -> Date? {
+            guard let backend = BackendID.forModel(sku) else { return nil }
+            let normalized = backend == .codexExec ? BackendID.codex : backend
+            return [providerResets[normalized], modelResets[sku]]
+                .compactMap { $0?.resetsAt }
+                .min()
         }
 
         private static func clampedUtilization(_ utilization: Double) -> Double {
@@ -512,10 +678,15 @@ public enum IntelligenceRouter {
     /// bought at a higher price). The residual competence edge only breaks what those leave
     /// tied — inside a 4-point band it is worth a fraction of a lopsided quota picture, which
     /// is what makes this a rebalance rather than a re-ranking.
+    ///
+    /// "Remaining quota" here is `Limits.effectiveCapacity`, not the raw percentage: a window
+    /// about to reset is not really scarce, and a percentage means nothing without the size of
+    /// the plan behind it. All three terms stay normalized 0...1 so the weights below mean
+    /// what they say.
     private static func balanceScore(
         for candidate: Candidate, preferred: Candidate, limits: Limits
     ) -> Double {
-        let capacity = limits.availableCapacity(forModel: candidate.sku) ?? unmeteredCapacity
+        let capacity = limits.effectiveCapacity(forModel: candidate.sku)
         let costSaving = 1 - (Double(costTier(of: candidate.sku)) / 3)
         // Map the ±band window onto 0...1, so the preferred candidate sits at 0.5 and a
         // candidate at either edge of the band sits at 0 or 1.
@@ -615,8 +786,19 @@ public enum IntelligenceRouter {
             let quotaBlockedRoute = limits.contains(model: fallback.model) || ranked.contains {
                 structurallyEligible($0) && limits.contains(model: $0.sku)
             }
+            // A usage limit is always temporary, so say how temporary: the soonest window to
+            // roll over among the blocked candidates is when routing starts working again.
+            var blocked = "every compatible model is at its usage limit"
+            let soonestReset = ranked
+                .filter { structurallyEligible($0) && limits.contains(model: $0.sku) }
+                .compactMap { limits.nextReset(forModel: $0.sku) }
+                .min()
+            if let asOf = limits.asOf, let soonestReset {
+                let wait = soonestReset.timeIntervalSince(asOf)
+                if wait > 0 { blocked += " (the first frees up in \(QuotaDuration.short(wait)))" }
+            }
             let reason = quotaBlockedRoute
-                ? "\(purpose.displayName) · \(level.displayName) — every compatible model is at its usage limit"
+                ? "\(purpose.displayName) · \(level.displayName) — \(blocked)"
                 : "\(purpose.displayName) · \(level.displayName) — no routed candidate on a connected provider, using your default"
             return Resolution(
                 model: fallback.model, effort: clamped, purpose: purpose, level: level,
@@ -652,12 +834,20 @@ public enum IntelligenceRouter {
         }
         if pick != preferred {
             let gap = abs(pick.competence - preferred.competence)
-            let pickCapacity = limits.availableCapacity(forModel: pick.sku) ?? unmeteredCapacity
-            let preferredCapacity =
-                limits.availableCapacity(forModel: preferred.sku) ?? unmeteredCapacity
+            let pickCapacity = limits.capacityBreakdown(forModel: pick.sku)
+            let preferredCapacity = limits.capacityBreakdown(forModel: preferred.sku)
             let why: String
-            if pickCapacity > preferredCapacity {
-                why = "favored the provider with more available quota"
+            if pickCapacity.effective > preferredCapacity.effective {
+                // Name the reading that actually flipped it, so the note explains the decision
+                // rather than restating that one lane had "more quota" when the percentages
+                // plainly say otherwise.
+                if pickCapacity.raw > preferredCapacity.raw {
+                    why = "favored the provider with more available quota"
+                } else if pickCapacity.credited > preferredCapacity.credited {
+                    why = "its quota window resets shortly"
+                } else {
+                    why = "more absolute headroom on this plan"
+                }
             } else if costTier(of: pick.sku) < costTier(of: preferred.sku) {
                 why = "the same result one cost tier cheaper"
             } else {

@@ -1238,12 +1238,37 @@ public final class AppStore: ConflictArbiter {
     /// the first successful fetch (and held at the last good value if a later one fails).
     public private(set) var grokUsage: GrokUsage?
 
+    /// The Claude account's subscription tier, from the OAuth profile endpoint — the usage
+    /// endpoint reports percentages but never says what they're percentages *of*. Fetched
+    /// alongside `subscriptionUsage` on the same hourly poll (a plan changes far more slowly
+    /// than usage does, so it rides along rather than getting its own timer) and, like usage,
+    /// held at the last good value when a fetch fails.
+    public private(set) var claudeProfile: ClaudeProfile?
+
+    /// How large the Claude plan is, for weighing its remaining quota against another vendor's.
+    /// Nil when the profile hasn't landed or the tier isn't one we can size (team/enterprise
+    /// pooled plans), which the router reads as "don't plan-weight this lane".
+    public var claudePlan: SubscriptionPlan? { claudeProfile?.plan }
+
+    /// The ChatGPT plan counterpart. Prefers the app-server's `planType` from the live
+    /// rate-limits snapshot, because it is the only source that tells the $100 Pro tier
+    /// (`prolite`) from the $200 one (`pro`); falls back to the auth.json JWT claim, which is
+    /// available from login onward but coarser.
+    public var codexPlan: SubscriptionPlan? {
+        guard let identifier = [codexUsage?.planType, codexSubscriptionPlan]
+            .compactMap({ $0 }).first(where: { !$0.isEmpty })
+        else { return nil }
+        return .codex(identifier)
+    }
+
     /// Quota exclusions for Intelligence routing, derived from the same live snapshots the
-    /// dashboard gauges display. Reset-aware window access makes every exclusion temporary.
+    /// dashboard gauges display. Reset-aware window access makes every exclusion temporary,
+    /// and the plans make one lane's remaining percentage comparable to another's.
     public var intelligenceRoutingLimits: IntelligenceRouter.Limits {
         IntelligenceRouter.Limits(
             claudeUsage: subscriptionUsage, codexUsage: codexUsage, grokUsage: grokUsage,
-            claudeRateLimit: latestRateLimit, now: now())
+            claudeRateLimit: latestRateLimit, now: now(),
+            claudePlan: claudePlan, codexPlan: codexPlan)
     }
 
     private var quotaPollTask: Task<Void, Never>?
@@ -1255,6 +1280,10 @@ public final class AppStore: ConflictArbiter {
     /// or throttle window never suppresses the other's poll.
     private var lastGrokUsageFetchAt: Date?
     private var grokUsageBackoffUntil: Date?
+    /// And the Claude-profile counterparts, likewise independent: a rate-limited usage endpoint
+    /// shouldn't stop us learning the plan tier, or vice versa.
+    private var lastProfileFetchAt: Date?
+    private var profileBackoffUntil: Date?
 
     /// Live service status for the providers we watch (Claude, OpenAI), each reduced to the
     /// incidents touching its watched components (Claude Code / Claude API, Codex / OpenAI
@@ -8937,7 +8966,9 @@ public final class AppStore: ConflictArbiter {
     /// launch). Queries once per wall-clock hour at minute 01. Recomputing the next boundary on
     /// every pass keeps the schedule aligned after a delayed fetch or system sleep instead of
     /// drifting by one hour from wake time. Both providers are polled on the same tick and each
-    /// tolerates its own failure, so a logged-out provider never stalls the other's gauge.
+    /// tolerates its own failure, so a logged-out provider never stalls the other's gauge. The
+    /// Claude plan tier rides the same tick (it changes on the order of months, so it needs no
+    /// timer of its own) to tell Intelligence routing what those percentages are percentages of.
     public func startQuotaPolling() {
         guard quotaPollTask == nil else { return }
         quotaPollTask = Task { [weak self] in
@@ -8954,6 +8985,7 @@ public final class AppStore: ConflictArbiter {
                 guard wokeAt >= scheduledDate,
                       wokeAt < scheduledDate.addingTimeInterval(60) else { continue }
                 await self?.refreshSubscriptionUsage()
+                await self?.refreshClaudeProfile()
                 await self?.refreshGrokUsage()
             }
         }
@@ -9382,6 +9414,33 @@ public final class AppStore: ConflictArbiter {
         } catch {
             if case SubscriptionUsageError.http(429) = error {
                 usageBackoffUntil = now.addingTimeInterval(300)
+            }
+        }
+    }
+
+    /// Fetch the Claude account's subscription tier into `claudeProfile`, subject to its own
+    /// throttle and post-429 backoff. Deliberately lazier than usage: a plan changes on the
+    /// order of months, so a value that survives a failed fetch is as good as a fresh one, and
+    /// any failure (logged out, offline, endpoint change) just leaves the last one in place.
+    /// Uses the same broker-refreshed token as `refreshSubscriptionUsage`.
+    public func refreshClaudeProfile(minInterval: TimeInterval = 1800) async {
+        let now = Date()
+        if let backoff = profileBackoffUntil, now < backoff { return }
+        if let last = lastProfileFetchAt, now.timeIntervalSince(last) < minInterval { return }
+        lastProfileFetchAt = now
+        do {
+            let before = claudeProfile
+            if let token = await claudeCredentialBroker?.freshAccessToken() {
+                claudeProfile = try await SubscriptionUsageFetcher.fetchProfile(token: token)
+            } else {
+                claudeProfile = try await SubscriptionUsageFetcher.fetchProfile()
+            }
+            profileBackoffUntil = nil
+            // A tier change reweighs every in-band routing choice, so the rail has to re-resolve.
+            if claudeProfile != before { refreshRemoteIntelligenceCatalog() }
+        } catch {
+            if case SubscriptionUsageError.http(429) = error {
+                profileBackoffUntil = now.addingTimeInterval(300)
             }
         }
     }

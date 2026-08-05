@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 import Testing
 
 @testable import NucleicCore
@@ -134,6 +135,41 @@ struct SubscriptionUsageTests {
     @Test func malformedBodyThrows() {
         #expect(throws: (any Error).self) {
             try SubscriptionUsageFetcher.parse(Data("not json".utf8))
+        }
+    }
+
+    /// The usage endpoint reports percentages but never says what they're percentages *of*;
+    /// the sibling profile endpoint carries the tier. Parsed leniently — the field has appeared
+    /// at the root and nested under `account`, in both spellings.
+    @Test func profileParsesTheSubscriptionTier() throws {
+        let root = try SubscriptionUsageFetcher.parseProfile(Data("""
+        { "rate_limit_tier": "default_claude_max_20x" }
+        """.utf8))
+        #expect(root.rateLimitTier == "default_claude_max_20x")
+        #expect(root.plan?.weight == 6)
+
+        let nested = try SubscriptionUsageFetcher.parseProfile(Data("""
+        { "account": { "subscriptionType": "max_5x", "rateLimitTier": "default_claude_max_5x" } }
+        """.utf8))
+        // `subscription_type` is preferred when both are present, matching how the OAuth
+        // login already records the plan.
+        #expect(nested.subscriptionType == "max_5x")
+        #expect(nested.plan?.weight == 3.5)
+
+        // A tier we can't size, and a body carrying neither field, both leave the plan unknown
+        // rather than guessed — the router reads that as "don't weigh this lane".
+        let pooled = try SubscriptionUsageFetcher.parseProfile(Data("""
+        { "organization": { "rate_limit_tier": "enterprise_seat" } }
+        """.utf8))
+        #expect(pooled.plan?.weight == nil)
+        #expect(pooled.plan?.rawValue == "enterprise_seat")
+        let empty = try SubscriptionUsageFetcher.parseProfile(Data("{}".utf8))
+        #expect(empty.plan == nil)
+    }
+
+    @Test func malformedProfileThrows() {
+        #expect(throws: (any Error).self) {
+            try SubscriptionUsageFetcher.parseProfile(Data("not json".utf8))
         }
     }
 }
