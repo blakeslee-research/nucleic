@@ -329,34 +329,96 @@ public struct OrchestraPlanBatch: Sendable, Equatable {
     }
 }
 
+/// An ordered chain of delegated tasks. Unlike a batch (whose tasks are independent and all run at
+/// once), a sequence runs one worker at a time and hands each worker's terminal report to the next
+/// worker before that next turn starts. Ordering is the dependency graph, so chains can be any
+/// length without ids, cycle detection, or provider-specific graph syntax.
+public struct OrchestraPlanSequence: Sendable, Equatable {
+    public let name: String
+    /// Free-form note on what the chain accomplishes, surfaced alongside its name in the UI.
+    public let purpose: String?
+    public let tasks: [OrchestraPlanTask]
+
+    public init(name: String, purpose: String? = nil, tasks: [OrchestraPlanTask]) {
+        self.name = name
+        self.purpose = purpose
+        self.tasks = tasks
+    }
+}
+
 /// The supervisor's delegation plan, submitted in one `nucleic_delegate_plan` call: the prose plan
-/// plus every task it decomposes into, grouped into batches. This tool call *is* the structured
-/// output the orchestrator produces — the MCP input schema is the contract, so it works the same on
-/// every provider without depending on provider-specific structured-output support.
+/// plus every task it decomposes into, grouped into parallel batches or ordered sequences. This tool
+/// call *is* the structured output the orchestrator produces, so it works the same on every provider
+/// without depending on provider-specific structured-output support.
 public struct OrchestraPlanRequest: Sendable, Equatable {
     /// The plan itself, in the orchestrator's words — surfaced to the user as a transcript note.
     public let plan: String
     public let batches: [OrchestraPlanBatch]
+    /// Ordered dependency chains. Different sequences (and ordinary batches) still fan out in
+    /// parallel; only adjacent tasks within one sequence wait for and consume one another.
+    public let sequences: [OrchestraPlanSequence]
 
-    public init(plan: String, batches: [OrchestraPlanBatch]) {
+    public init(
+        plan: String, batches: [OrchestraPlanBatch] = [],
+        sequences: [OrchestraPlanSequence] = []
+    ) {
         self.plan = plan
         self.batches = batches
+        self.sequences = sequences
     }
 
-    /// Every task across every batch, paired with its batch name — the spawn list.
+    /// Every task in the plan, paired with its group name — the complete spawn list. The historical
+    /// tuple label stays `batch` for source compatibility, but sequence tasks are included too.
     public var allTasks: [(batch: String, task: OrchestraPlanTask)] {
         batches.flatMap { batch in batch.tasks.map { (batch: batch.name, task: $0) } }
+            + sequences.flatMap { sequence in
+                sequence.tasks.map { (batch: sequence.name, task: $0) }
+            }
     }
+}
+
+/// How one worker session sits inside a plan sequence. Stored with the session so the Subagents
+/// panel can reconstruct the chain after relaunch, rather than relying on a transient tool result.
+public struct OrchestraSequencePlacement: Sendable, Codable, Equatable {
+    /// Unique per submitted sequence; display names are intentionally allowed to repeat.
+    public let id: String
+    public let name: String
+    public let purpose: String?
+    /// One-based position, for direct display and stable sorting.
+    public let step: Int
+    public let count: Int
+    /// The immediately preceding worker. Nil only for the first step.
+    public let dependsOnWorkerID: SessionID?
+
+    public init(
+        id: String, name: String, purpose: String? = nil, step: Int, count: Int,
+        dependsOnWorkerID: SessionID? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.purpose = purpose
+        self.step = step
+        self.count = count
+        self.dependsOnWorkerID = dependsOnWorkerID
+    }
+}
+
+public enum OrchestraPlanGroupMode: String, Sendable, Equatable {
+    case parallel
+    case sequence
 }
 
 /// One worker Nucleic actually spawned for a plan.
 public struct OrchestraDispatchedWorker: Sendable, Equatable {
     public let workerID: SessionID
     public let task: String
+    /// The preceding worker whose report will be injected into this worker's prompt.
+    public let dependsOnWorkerID: SessionID?
 
-    public init(workerID: SessionID, task: String) {
+    public init(workerID: SessionID, task: String, dependsOnWorkerID: SessionID? = nil) {
         self.workerID = workerID
         self.task = task
+        self.dependsOnWorkerID = dependsOnWorkerID
     }
 }
 
@@ -376,13 +438,18 @@ public struct OrchestraRejectedTask: Sendable, Equatable {
 /// What Nucleic did with one batch of a submitted plan.
 public struct OrchestraDispatchedBatch: Sendable, Equatable {
     public let name: String
+    /// `.parallel` for a legacy batch; `.sequence` for an ordered dependency chain. The enclosing
+    /// result keeps the historical `batches` wire key for compatibility and marks each group.
+    public let mode: OrchestraPlanGroupMode
     public let workers: [OrchestraDispatchedWorker]
     public let rejected: [OrchestraRejectedTask]
 
     public init(
-        name: String, workers: [OrchestraDispatchedWorker], rejected: [OrchestraRejectedTask] = []
+        name: String, mode: OrchestraPlanGroupMode = .parallel,
+        workers: [OrchestraDispatchedWorker], rejected: [OrchestraRejectedTask] = []
     ) {
         self.name = name
+        self.mode = mode
         self.workers = workers
         self.rejected = rejected
     }
@@ -390,13 +457,18 @@ public struct OrchestraDispatchedBatch: Sendable, Equatable {
     public func jsonValue() -> JSONValue {
         var object: [String: JSONValue] = [
             "batch": .string(name),
+            "mode": .string(mode.rawValue),
             "spawned": .number(Double(workers.count)),
             "workers": .array(
                 workers.map {
-                    .object([
+                    var worker: [String: JSONValue] = [
                         "worker_id": .string($0.workerID.rawValue),
                         "task": .string($0.task),
-                    ])
+                    ]
+                    if let dependency = $0.dependsOnWorkerID {
+                        worker["depends_on_worker_id"] = .string(dependency.rawValue)
+                    }
+                    return .object(worker)
                 }),
         ]
         if !rejected.isEmpty {

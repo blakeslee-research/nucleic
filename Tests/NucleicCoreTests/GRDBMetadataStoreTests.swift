@@ -186,6 +186,7 @@ struct GRDBMetadataStoreTests {
         #expect(loaded?.archivedAt == nil)  // v16 migration column, default null
         #expect(loaded?.spawnedBySessionID == nil)  // v25 migration column, default null
         #expect(loaded?.rootSpawnedBySessionID == nil)  // v26 migration column, default null
+        #expect(loaded?.orchestraSequence == nil)  // v39 migration column, default null
         #expect(loaded?.keywords == nil)  // v31 migration column, default null
         #expect(loaded?.contextSwitchMuted == false)  // v37 migration column, default false
 
@@ -198,6 +199,9 @@ struct GRDBMetadataStoreTests {
         session.archivedAt = now.addingTimeInterval(3600)
         session.spawnedBySessionID = SessionID(rawValue: "supervisor-1")
         session.rootSpawnedBySessionID = SessionID(rawValue: "root-1")
+        session.orchestraSequence = OrchestraSequencePlacement(
+            id: "sequence-1", name: "inspect then build", purpose: "ordered handoff",
+            step: 2, count: 3, dependsOnWorkerID: SessionID(rawValue: "worker-1"))
         session.keywords = "auth, login, session"
         session.contextSwitchMuted = true
         try await store.saveSession(session)
@@ -211,6 +215,9 @@ struct GRDBMetadataStoreTests {
         #expect(reloaded?.archivedAt == now.addingTimeInterval(3600))  // v16 round-trip
         #expect(reloaded?.spawnedBySessionID == SessionID(rawValue: "supervisor-1"))  // v25 round-trip
         #expect(reloaded?.rootSpawnedBySessionID == SessionID(rawValue: "root-1"))  // v26 round-trip
+        #expect(reloaded?.orchestraSequence == OrchestraSequencePlacement(
+            id: "sequence-1", name: "inspect then build", purpose: "ordered handoff",
+            step: 2, count: 3, dependsOnWorkerID: SessionID(rawValue: "worker-1")))
         #expect(reloaded?.contextSwitchMuted == true)  // v37 round-trip
         // Still a single row.
         #expect(try await store.loadSessions(projectID: project.id).count == 1)

@@ -217,8 +217,8 @@ struct SandboxToolDisplayTests {
             == "Which schema wins?")
     }
 
-    /// A plan's shape — how much work is fanning out, in how many waves — is what distinguishes
-    /// one plan call from another. The prose is the fallback for a plan that carries no batches.
+    /// A plan's shape distinguishes parallel batches from ordered dependency sequences. The prose
+    /// is the fallback for a plan that carries no work groups.
     @Test func planDetailCountsTheFanOut() {
         func batch(_ name: String, _ tasks: Int) -> JSONValue {
             .object([
@@ -230,7 +230,13 @@ struct SandboxToolDisplayTests {
             for: "nucleic_delegate_plan",
             input: .object(["plan": .string("Split the audit"),
                             "batches": .array([batch("a", 4), batch("b", 3)])]))
-            == "7 tasks in 2 batches")
+            == "7 tasks · 2 batches")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_delegate_plan",
+            input: .object([
+                "batches": .array([batch("parallel", 2)]),
+                "sequences": .array([batch("pipeline", 3)]),
+            ])) == "5 tasks · 1 batch · 1 sequence")
         // One batch needs no wave count, and one task must not read as "1 tasks".
         #expect(SandboxToolDisplay.detail(
             for: "nucleic_delegate_plan", input: .object(["batches": .array([batch("a", 1)])]))

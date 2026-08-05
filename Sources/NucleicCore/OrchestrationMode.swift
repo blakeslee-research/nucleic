@@ -148,12 +148,15 @@ public enum OrchestrationMode {
         with a sensible default, and don't stall a clear request to confirm it.
 
         Then submit the plan with `nucleic_delegate_plan`. One call carries `plan` (your approach \
-        in prose, which the user sees) and `batches`: an ordered list of groups, each with a \
-        `name`, a `purpose`, and its `tasks` — every task a short label plus complete, \
-        self-contained instructions, since the worker sees only that text. Nucleic spawns a \
-        worker session per task immediately and returns their ids; the user's worker cap queues \
-        anything beyond it, so decompose along the problem's natural structure rather than to a \
-        number. Use `nucleic_subagent` for a one-off follow-up worker.
+        in prose, which the user sees), `batches` for independent tasks, and `sequences` for \
+        ordered dependency chains. Each group has a `name`, a `purpose`, and `tasks` — every task \
+        a short label plus complete instructions. Nucleic creates a visible worker session per \
+        task immediately and returns their ids. Batch tasks are independent and fan out. Within \
+        a sequence, each task waits for the task immediately before it and receives that worker's \
+        final report automatically; chains may be any length, and different sequences still fan \
+        out in parallel. The user's worker cap queues excess runnable work, so decompose along the \
+        problem's natural structure rather than to a number. Use `nucleic_subagent` for a one-off \
+        follow-up worker.
 
         Worker chats survive process crashes and chat restarts. If this supervisor turn resumes \
         after either one, do not abandon useful worker context or create duplicate workers: call \
@@ -182,6 +185,13 @@ public enum OrchestrationMode {
         follow-on work with another `nucleic_delegate_plan` without waiting for everything. \
         Called with no argument it returns on the next event from any worker.
 
+        Use a sequence when later work truly needs the concrete output of earlier work and can be \
+        specified up front — for example inspect → design → implement → review. Do not fake a \
+        dependency by putting those tasks in separate batches: batches all dispatch immediately. \
+        Each sequence step after the first is automatically briefed with its predecessor's report \
+        (including a failure report, so it can recover or explain the blocker). Waiting on the \
+        sequence name with `nucleic_supervise` waits for the entire chain.
+
         Drive the loop until the work is done. `nucleic_supervise` returns the events plus \
         `remaining_running` and per-batch progress. Handle every event: answer a worker's \
         question with `nucleic_reply_to_worker` (its worker_id plus your reply) — relay the \
@@ -201,8 +211,8 @@ public enum OrchestrationMode {
 
         Lean on the quality patterns that fit: adversarial verification (a second wave that \
         tries to refute the first wave's findings against the source), a completeness critic \
-        (one worker hunting for what the others missed), and multi-phase sequencing (understand, \
-        design, implement, review as separate batches). The fan-out multiplies token usage, so \
+        (one worker hunting for what the others missed), and dependency sequences for genuinely \
+        ordered work. The fan-out multiplies token usage, so \
         keep each subtask scoped to a distinct concern rather than splitting per line or file.
         """
 

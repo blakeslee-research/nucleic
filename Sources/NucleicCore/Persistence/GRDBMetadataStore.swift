@@ -400,6 +400,12 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(sql: "ALTER TABLE session ADD COLUMN pull_request_number INTEGER;")
             try db.execute(sql: "ALTER TABLE session ADD COLUMN pull_request_base TEXT;")
         }
+        migrator.registerMigration("v39-orchestra-sequences") { db in
+            // Durable placement of a worker inside an ordered delegation-plan chain. JSON keeps
+            // the small, UI-facing shape additive without spreading a transient orchestration
+            // concern across several nullable columns. Existing workers remain ordinary rows.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN orchestra_sequence TEXT;")
+        }
         return migrator
     }
 
@@ -752,6 +758,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var parent_session_id: String?
     var spawned_by_session_id: String?
     var root_spawned_by_session_id: String?
+    var orchestra_sequence: String?
     var model: String?
     var effort: String?
     var routed_purpose: String?
@@ -807,6 +814,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         parent_session_id = s.parentSessionID?.rawValue
         spawned_by_session_id = s.spawnedBySessionID?.rawValue
         root_spawned_by_session_id = s.rootSpawnedBySessionID?.rawValue
+        orchestra_sequence = s.orchestraSequence.flatMap {
+            (try? JSONEncoder().encode($0)).map { String(decoding: $0, as: UTF8.self) }
+        }
         model = s.model
         effort = s.effort
         routed_purpose = s.routedPurpose
@@ -867,6 +877,10 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             parentSessionID: parent_session_id.map { SessionID(rawValue: $0) },
             spawnedBySessionID: spawned_by_session_id.map { SessionID(rawValue: $0) },
             rootSpawnedBySessionID: root_spawned_by_session_id.map { SessionID(rawValue: $0) },
+            orchestraSequence: orchestra_sequence.flatMap { json in
+                try? JSONDecoder().decode(
+                    OrchestraSequencePlacement.self, from: Data(json.utf8))
+            },
             model: model,
             effort: effort,
             routedPurpose: routed_purpose,

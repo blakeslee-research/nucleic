@@ -312,6 +312,8 @@ import Testing
             #expect(call.batches[0].purpose == "research")
             #expect(call.batches[0].tasks.count == 2)
             #expect(call.batches[1].tasks.first?.prompt == "write the code")
+            #expect(call.sequences.count == 1)
+            #expect(call.sequences[0].tasks.map(\.task) == ["inspect", "verify"])
             return .dispatched(batches: [
                 OrchestraDispatchedBatch(
                     name: "explore",
@@ -323,6 +325,15 @@ import Testing
                     name: "implement",
                     workers: [
                         OrchestraDispatchedWorker(workerID: SessionID(rawValue: "w3"), task: "build")
+                    ]),
+                OrchestraDispatchedBatch(
+                    name: "pipeline", mode: .sequence,
+                    workers: [
+                        OrchestraDispatchedWorker(
+                            workerID: SessionID(rawValue: "w4"), task: "inspect"),
+                        OrchestraDispatchedWorker(
+                            workerID: SessionID(rawValue: "w5"), task: "verify",
+                            dependsOnWorkerID: SessionID(rawValue: "w4")),
                     ]),
             ])
         }
@@ -338,6 +349,8 @@ import Testing
         let batchItems = planTool?["inputSchema"]?["properties"]?["batches"]?["items"]
         #expect(batchItems?["properties"]?["name"] != nil)
         #expect(batchItems?["properties"]?["tasks"]?["items"]?["properties"]?["prompt"] != nil)
+        let sequenceItems = planTool?["inputSchema"]?["properties"]?["sequences"]?["items"]
+        #expect(sequenceItems?["properties"]?["tasks"]?["items"]?["properties"]?["prompt"] != nil)
 
         let call = try await post(
             [
@@ -359,13 +372,23 @@ import Testing
                                 "tasks": [["task": "build", "prompt": "write the code"]],
                             ],
                         ],
+                        "sequences": [
+                            [
+                                "name": "pipeline", "purpose": "ordered check",
+                                "tasks": [
+                                    ["task": "inspect", "prompt": "inspect it"],
+                                    ["task": "verify", "prompt": "verify the inspection"],
+                                ],
+                            ]
+                        ],
                     ],
                 ],
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
-        #expect(text?.contains(#""total_spawned":3"#) == true)
-        #expect(text?.contains(#""worker_id":"w3""#) == true)
+        #expect(text?.contains(#""total_spawned":5"#) == true)
+        #expect(text?.contains(#""worker_id":"w5""#) == true)
+        #expect(text?.contains(#""depends_on_worker_id":"w4""#) == true)
     }
 
     /// The write scope is the *only* thing separating two Orchestra workers editing one file (their

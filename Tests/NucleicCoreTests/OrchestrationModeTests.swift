@@ -205,6 +205,26 @@ struct OrchestrationModeTests {
                         ]),
                     ]),
                 ]),
+                "sequences": .array([
+                    .object([
+                        "name": .string("  inspect-build-review  "),
+                        "purpose": .string("ordered handoff"),
+                        "tasks": .array([
+                            .object([
+                                "task": .string("inspect"),
+                                "prompt": .string("find the cause"),
+                            ]),
+                            .object([
+                                "task": .string("build"),
+                                "prompt": .string("use the inspection to implement"),
+                            ]),
+                            .object([
+                                "task": .string("review"),
+                                "prompt": .string("review the implementation"),
+                            ]),
+                        ]),
+                    ])
+                ]),
             ]))
 
         #expect(call.plan == "first look, then build")
@@ -217,16 +237,39 @@ struct OrchestrationModeTests {
         // Names are trimmed, so the supervisor's later `nucleic_supervise {batch:"implement"}` matches.
         #expect(call.batches[1].name == "implement")
         #expect(call.batches[1].tasks.first?.prompt == "write the code")
+        #expect(call.sequences.count == 1)
+        #expect(call.sequences[0].name == "inspect-build-review")
+        #expect(call.sequences[0].purpose == "ordered handoff")
+        #expect(call.sequences[0].tasks.map(\.task) == ["inspect", "build", "review"])
+        #expect(
+            OrchestraPlanRequest(
+                plan: call.plan, batches: call.batches, sequences: call.sequences
+            ).allTasks.count == 6)
     }
 
     /// A plan with nothing delegable yields no batches, which the app reports as a denial rather than
     /// letting the supervisor wait on workers that were never created.
     @Test func planParsingYieldsNoBatchesForAnEmptyPlan() {
         #expect(MCPApprovalServer.parsePlanCall(.object([:])).batches.isEmpty)
+        #expect(MCPApprovalServer.parsePlanCall(.object([:])).sequences.isEmpty)
         #expect(
             MCPApprovalServer.parsePlanCall(
                 .object(["plan": .string("hmm"), "batches": .array([])])
             ).batches.isEmpty)
+        // A sequences-only plan is valid; array order is its dependency graph.
+        #expect(
+            MCPApprovalServer.parsePlanCall(
+                .object([
+                    "sequences": .array([
+                        .object([
+                            "tasks": .array([
+                                .object(["prompt": .string("first")]),
+                                .object(["prompt": .string("second")]),
+                            ])
+                        ])
+                    ])
+                ])
+            ).sequences.first?.name == "sequence-1")
         // Whitespace-only prompts are not work.
         #expect(
             MCPApprovalServer.parsePlanCall(
@@ -254,6 +297,19 @@ struct OrchestrationModeTests {
         #expect(json.contains(#""total_spawned":1"#))
         #expect(json.contains(#""batch":"explore""#))
         #expect(json.contains(#""worker_id":"w1""#))
+        #expect(json.contains(#""mode":"parallel""#))
+
+        let sequence = OrchestraPlanResult.dispatched(batches: [
+            OrchestraDispatchedBatch(
+                name: "pipeline", mode: .sequence,
+                workers: [
+                    OrchestraDispatchedWorker(
+                        workerID: SessionID(rawValue: "w2"), task: "build",
+                        dependsOnWorkerID: SessionID(rawValue: "w1"))
+                ])
+        ]).wireJSON()
+        #expect(sequence.contains(#""mode":"sequence""#))
+        #expect(sequence.contains(#""depends_on_worker_id":"w1""#))
         #expect(json.contains(#""message":"prompt required""#))
 
         #expect(

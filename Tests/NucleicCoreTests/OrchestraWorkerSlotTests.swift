@@ -390,6 +390,90 @@ struct OrchestraWorkerSlotTests {
         await store.teardownOrchestra(supervisor: parentID)
     }
 
+    /// Sequences are real dependency chains, not merely a visual grouping: all worker sessions are
+    /// acknowledged up front, but each turn starts only after its predecessor reports and receives
+    /// exactly that report in its prompt. Four steps pins that execution is iterative rather than a
+    /// special-cased pair.
+    @Test func delegatePlanSequencePassesReportsThroughArbitraryLengthChain() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let backends = LockedBox([SessionID: ScriptedBackend]())
+        let store = makeStore(repo: repo) { session in
+            let backend = ScriptedBackend { e, _ in
+                e.emit(
+                    .assistantText(
+                        TextChunk(
+                            messageID: "reply-\(session.id.rawValue)",
+                            text: "Report from \(session.title)", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+            backends.set(backends.get().merging([session.id: backend]) { _, new in new })
+            return backend
+        }
+        store.defaultOrchestraMaxConcurrentWorkers = 4
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+        let labels = ["inspect", "design", "build", "review"]
+
+        let result = await store.delegateOrchestraPlan(
+            OrchestraPlanRequest(
+                plan: "an ordered implementation pipeline",
+                sequences: [
+                    OrchestraPlanSequence(
+                        name: "pipeline", purpose: "inspect through review",
+                        tasks: labels.map {
+                            OrchestraPlanTask(task: $0, prompt: "Perform the \($0) step")
+                        })
+                ]),
+            parent: parent, project: project)
+
+        guard case .dispatched(let groups) = result,
+            let sequence = groups.first, sequence.mode == .sequence
+        else {
+            Issue.record("expected a dispatched sequence, got \(result)")
+            return
+        }
+        #expect(sequence.workers.map(\.task) == labels)
+        #expect(sequence.workers.count == 4)
+        #expect(sequence.workers[0].dependsOnWorkerID == nil)
+        for index in 1..<sequence.workers.count {
+            #expect(
+                sequence.workers[index].dependsOnWorkerID
+                    == sequence.workers[index - 1].workerID)
+        }
+
+        // Waiting on the sequence name waits for its whole registered chain, not just step one.
+        let supervised = await store.superviseOrchestra(supervisor: parentID, batch: "pipeline")
+        #expect(supervised.awaitedBatchComplete == true)
+        #expect(supervised.remainingRunning == 0)
+
+        let workerIDs = sequence.workers.map(\.workerID)
+        for (index, workerID) in workerIDs.enumerated() {
+            let summary = try #require(store.summaries.first { $0.id == workerID })
+            #expect(summary.orchestraSequence?.name == "pipeline")
+            #expect(summary.orchestraSequence?.step == index + 1)
+            #expect(summary.orchestraSequence?.count == labels.count)
+            #expect(
+                summary.orchestraSequence?.dependsOnWorkerID
+                    == sequence.workers[index].dependsOnWorkerID)
+
+            let prompt = try #require(backends.get()[workerID]?.lastRun?.prompt.plainText)
+            #expect(prompt.contains("Perform the \(labels[index]) step"))
+            if index == 0 {
+                #expect(!prompt.contains("<dependency_report>"))
+            } else {
+                #expect(prompt.contains("<dependency_report>"))
+                #expect(prompt.contains("Report from \(labels[index - 1])"))
+            }
+        }
+
+        await store.teardownOrchestra(supervisor: parentID)
+    }
+
     /// A plan with no delegable task is refused outright rather than acknowledged, so the supervisor
     /// can't settle into a supervise loop waiting on workers that were never created.
     @Test func delegatePlanDeniesAPlanWithNoTasks() async throws {

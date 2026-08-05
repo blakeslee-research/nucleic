@@ -576,7 +576,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         // tool above remains for one-off follow-up workers.
         if run.orchestraActive, let planHandler = run.orchestraPlanHandler {
             await server.registerOrchestraPlan(token: token) { call in
-                let request = OrchestraPlanRequest(plan: call.plan, batches: call.batches)
+                let request = OrchestraPlanRequest(
+                    plan: call.plan, batches: call.batches, sequences: call.sequences)
                 return await planHandler(request)
             }
         }

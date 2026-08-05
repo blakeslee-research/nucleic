@@ -731,7 +731,9 @@ struct TranscriptCardPresentationBuilder {
                 planText: planText)
         }
         var purposes: [String: String] = [:]
-        for batch in call.input["batches"]?.arrayValue ?? [] {
+        for batch in (call.input["batches"]?.arrayValue ?? [])
+            + (call.input["sequences"]?.arrayValue ?? [])
+        {
             guard let name = batch["name"]?.stringValue,
                   let purpose = batch["purpose"]?.stringValue?
                     .trimmingCharacters(in: .whitespacesAndNewlines), !purpose.isEmpty

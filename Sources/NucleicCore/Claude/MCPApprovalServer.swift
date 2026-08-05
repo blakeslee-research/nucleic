@@ -465,15 +465,19 @@ public actor MCPApprovalServer {
         }
     }
 
-    /// A supervisor's `nucleic_delegate_plan` call: the plan prose plus every delegated task, grouped
-    /// into batches. Parsed from the tool's input schema, which is what makes the orchestrator's plan a
-    /// *structured* output on every provider (no provider-specific JSON-schema support needed).
+    /// A supervisor's `nucleic_delegate_plan` call: plan prose plus independent batches and ordered
+    /// dependency sequences. Parsed from the tool's input schema, which is what makes the plan a
+    /// structured output on every provider (no provider-specific schema support needed).
     public struct OrchestraPlanCall: Sendable {
         public let plan: String
         public let batches: [OrchestraPlanBatch]
-        public init(plan: String, batches: [OrchestraPlanBatch]) {
+        public let sequences: [OrchestraPlanSequence]
+        public init(
+            plan: String, batches: [OrchestraPlanBatch], sequences: [OrchestraPlanSequence] = []
+        ) {
             self.plan = plan
             self.batches = batches
+            self.sequences = sequences
         }
     }
 
@@ -2926,18 +2930,24 @@ public actor MCPApprovalServer {
                         "description": .string(
                             "Submit your delegation plan and dispatch it in one call — the primary way "
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
-                                + "to the user) and `batches`: an ordered list of {name, purpose, "
-                                + "tasks:[{task, prompt, files}]}. Nucleic spawns a worker session for EVERY "
-                                + "task immediately (the user's worker cap queues the excess, so "
-                                + "nothing is dropped) and returns {ok, total_spawned, batches:[{batch, "
-                                + "spawned, workers:[{worker_id, task}], rejected}]}. NON-BLOCKING. "
+                                + "to the user), plus `batches` for independent tasks and/or `sequences` "
+                                + "for ordered chains; both contain {name, purpose, tasks:[{task, prompt, "
+                                + "files}]}. Every task becomes an observed worker session immediately. "
+                                + "Batch workers run independently. Within a sequence, only its first "
+                                + "worker runs immediately; each later worker waits for the one before "
+                                + "it and receives that worker's terminal report in its prompt. Sequences "
+                                + "may be arbitrarily long, and separate groups still fan out subject to "
+                                + "the user's worker cap. Returns {ok, total_spawned, batches:[{batch, "
+                                + "mode, spawned, workers:[{worker_id, task, "
+                                + "depends_on_worker_id?}], rejected}]}. NON-BLOCKING. "
                                 + "A batch is a group whose results you can act on WITHOUT the rest — "
                                 + "typically an explore/research batch that shapes the work you "
                                 + "dispatch next. Wait for one with `nucleic_supervise` {batch:\"name\"}: "
                                 + "you are woken when that whole group has reported, while the other "
                                 + "batches keep running, and you may then submit another plan (or call "
                                 + "`nucleic_subagent`) based on what it found. Each `prompt` must be "
-                                + "complete and self-contained — the worker sees only that text — and "
+                                + "complete and self-contained; a dependent sequence task additionally "
+                                + "receives its predecessor's report — and "
                                 + "each writing task needs a `files` write scope, since this chat "
                                 + "holds the file locks on its workers' behalf and the scope is what "
                                 + "keeps two workers in one file off each other's lines. "
@@ -2955,9 +2965,8 @@ public actor MCPApprovalServer {
                                 "batches": .object([
                                     "type": .string("array"),
                                     "description": .string(
-                                        "Ordered batches of delegated tasks. Use one batch when every "
-                                            + "task is independent; use several when an earlier group's "
-                                            + "results should shape what you dispatch next."),
+                                        "Groups of independent delegated tasks. Every task in every "
+                                            + "batch is eligible to run immediately."),
                                     "items": .object([
                                         "type": .string("object"),
                                         "properties": .object([
@@ -3002,8 +3011,59 @@ public actor MCPApprovalServer {
                                         "required": .array([.string("name"), .string("tasks")]),
                                     ]),
                                 ]),
+                                "sequences": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "Ordered dependency chains. Sequences run in parallel with "
+                                            + "other groups, but each task within one sequence waits "
+                                            + "for and receives the terminal report of the task before it."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Short sequence name; it labels the connected "
+                                                        + "chain in the Subagents panel."),
+                                            ]),
+                                            "purpose": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "What this dependency chain accomplishes. Shown "
+                                                        + "to the user."),
+                                            ]),
+                                            "tasks": .object([
+                                                "type": .string("array"),
+                                                "description": .string(
+                                                    "Tasks in execution order. Each task after the "
+                                                        + "first consumes its predecessor's report."),
+                                                "items": .object([
+                                                    "type": .string("object"),
+                                                    "properties": .object([
+                                                        "task": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Short label for the worker session."),
+                                                        ]),
+                                                        "prompt": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Instructions for this step. A prior "
+                                                                    + "step's report is injected automatically."),
+                                                        ]),
+                                                        "files": Self.fileScopeSchema,
+                                                    ]),
+                                                    "required": .array([
+                                                        .string("task"), .string("prompt"),
+                                                    ]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        "required": .array([.string("name"), .string("tasks")]),
+                                    ]),
+                                ]),
                             ]),
-                            "required": .array([.string("plan"), .string("batches")]),
+                            "required": .array([.string("plan")]),
                         ]),
                     ]))
             }
@@ -4219,30 +4279,40 @@ public actor MCPApprovalServer {
         return trimmed
     }
 
-    /// Parse a `nucleic_delegate_plan` call into an ``OrchestraPlanCall``. Tolerant by design — a model
-    /// that omits a batch `name` still gets its tasks dispatched (the batch is named positionally,
-    /// `batch-1`, `batch-2`, …) rather than having the plan rejected — while tasks with no usable
-    /// `prompt` are dropped here, since a worker cannot be given nothing to do. An empty `batches` list
-    /// yields no batches, which the handler reports as `denied`.
+    /// Parse a `nucleic_delegate_plan` call into an ``OrchestraPlanCall``. Tolerant by design:
+    /// unnamed groups are named positionally and promptless tasks are dropped. Sequences use array
+    /// order as their dependency graph, making arbitrary-length chains cycle-free by construction.
     static func parsePlanCall(_ arguments: JSONValue?) -> OrchestraPlanCall {
-        let rawBatches = arguments?["batches"]?.arrayValue ?? []
-        var batches: [OrchestraPlanBatch] = []
-        for (index, raw) in rawBatches.enumerated() {
-            let tasks = (raw["tasks"]?.arrayValue ?? []).compactMap { element -> OrchestraPlanTask? in
+        func tasks(in raw: JSONValue) -> [OrchestraPlanTask] {
+            (raw["tasks"]?.arrayValue ?? []).compactMap { element -> OrchestraPlanTask? in
                 guard let prompt = trimmedNonEmpty(element["prompt"]?.stringValue) else { return nil }
                 let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
                 return OrchestraPlanTask(
                     task: label, prompt: prompt, files: parseFileScopes(element["files"]))
             }
-            guard !tasks.isEmpty else { continue }
+        }
+        var batches: [OrchestraPlanBatch] = []
+        for (index, raw) in (arguments?["batches"]?.arrayValue ?? []).enumerated() {
+            let parsedTasks = tasks(in: raw)
+            guard !parsedTasks.isEmpty else { continue }
             batches.append(
                 OrchestraPlanBatch(
                     name: trimmedNonEmpty(raw["name"]?.stringValue) ?? "batch-\(index + 1)",
                     purpose: trimmedNonEmpty(raw["purpose"]?.stringValue),
-                    tasks: tasks))
+                    tasks: parsedTasks))
+        }
+        var sequences: [OrchestraPlanSequence] = []
+        for (index, raw) in (arguments?["sequences"]?.arrayValue ?? []).enumerated() {
+            let parsedTasks = tasks(in: raw)
+            guard !parsedTasks.isEmpty else { continue }
+            sequences.append(
+                OrchestraPlanSequence(
+                    name: trimmedNonEmpty(raw["name"]?.stringValue) ?? "sequence-\(index + 1)",
+                    purpose: trimmedNonEmpty(raw["purpose"]?.stringValue),
+                    tasks: parsedTasks))
         }
         return OrchestraPlanCall(
-            plan: arguments?["plan"]?.stringValue ?? "", batches: batches)
+            plan: arguments?["plan"]?.stringValue ?? "", batches: batches, sequences: sequences)
     }
 
     /// Parse a task's `files` write scope (LOCKING §11.2). Tolerant like the rest of the plan parse:

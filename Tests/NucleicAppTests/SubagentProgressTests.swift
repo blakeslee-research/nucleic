@@ -16,6 +16,7 @@ struct SubagentProgressTests {
         status: SessionStatus,
         disposition: TurnDisposition? = nil,
         pendingApprovals: Int = 0,
+        sequence: OrchestraSequencePlacement? = nil,
         createdAt: TimeInterval
     ) -> SessionSummary {
         let session = Session(
@@ -26,11 +27,50 @@ struct SubagentProgressTests {
             status: status,
             spawnedBySessionID: SessionID(rawValue: "parent"),
             rootSpawnedBySessionID: SessionID(rawValue: "parent"),
+            orchestraSequence: sequence,
             transcriptPath: "/tmp/\(name).jsonl",
             lastTurnDisposition: disposition,
             createdAt: Date(timeIntervalSince1970: createdAt),
             updatedAt: Date(timeIntervalSince1970: createdAt))
         return SessionSummary(session, pendingApprovalCount: pendingApprovals)
+    }
+
+    /// The panel groups a durable sequence even when creation-time order is interleaved with other
+    /// workers, and uses explicit step numbers rather than adjacency to reconstruct its chain.
+    @Test func panelGroupingBuildsConnectedSequencesInStepOrder() {
+        let sequenceID = "sequence-a"
+        let step2 = worker(
+            "build", status: .running,
+            sequence: OrchestraSequencePlacement(
+                id: sequenceID, name: "pipeline", purpose: "ordered work",
+                step: 2, count: 3, dependsOnWorkerID: SessionID(rawValue: "inspect")),
+            createdAt: 2)
+        let plain = worker("standalone", status: .running, createdAt: 1)
+        let step1 = worker(
+            "inspect", status: .finished,
+            sequence: OrchestraSequencePlacement(
+                id: sequenceID, name: "pipeline", purpose: "ordered work",
+                step: 1, count: 3),
+            createdAt: 3)
+        let step3 = worker(
+            "review", status: .running,
+            sequence: OrchestraSequencePlacement(
+                id: sequenceID, name: "pipeline", purpose: "ordered work",
+                step: 3, count: 3, dependsOnWorkerID: SessionID(rawValue: "build")),
+            createdAt: 4)
+
+        let groups = SubagentPanelGroup.arrange([plain, step2, step1, step3])
+        #expect(groups.count == 2)
+        guard case .worker(let standalone) = groups[0],
+            case .sequence(_, let name, let purpose, let steps) = groups[1]
+        else {
+            Issue.record("expected one standalone row followed by one sequence group")
+            return
+        }
+        #expect(standalone.id == plain.id)
+        #expect(name == "pipeline")
+        #expect(purpose == "ordered work")
+        #expect(steps.map(\.id) == [step1.id, step2.id, step3.id])
     }
 
     /// A worker is archived the moment it finishes, so "done" comes from the run's outcome:

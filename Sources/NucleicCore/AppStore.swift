@@ -179,6 +179,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
     /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
     public var rootSpawnedBySessionID: SessionID?
+    /// Durable placement in an ordered delegation-plan chain.
+    public var orchestraSequence: OrchestraSequencePlacement?
     /// Set when this chat runs on another device but is folded under *this* Mac's project section —
     /// a peer Mac's chat or a Covalence Cloud runner's (docs/COVALENCE_RUNNER.md §3): the owning
     /// device's display label. Every device holds the same projects, so a project is one sidebar row
@@ -216,6 +218,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.hostID = nil
         self.spawnedBySessionID = session.spawnedBySessionID
         self.rootSpawnedBySessionID = session.rootSpawnedBySessionID
+        self.orchestraSequence = session.orchestraSequence
     }
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
@@ -255,6 +258,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.hostID = hostID
         self.spawnedBySessionID = nil
         self.rootSpawnedBySessionID = nil
+        self.orchestraSequence = nil
     }
 
     /// List-row identity for the sidebar's per-project session rows. Origin-qualified because
@@ -8287,7 +8291,8 @@ public final class AppStore: ConflictArbiter {
         autoShip: Bool? = nil, shipBranch: String? = nil,
         attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil,
-        inheritWorktreeFrom: Session? = nil
+        inheritWorktreeFrom: Session? = nil,
+        orchestraSequence: OrchestraSequencePlacement? = nil
     ) async throws -> SessionID {
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
         // must never run against not-yet-rebuilt lock state. Free once the gate completes.
@@ -8404,6 +8409,7 @@ public final class AppStore: ConflictArbiter {
                 ?? (nvrsionBranch != nil ? nil : parentSession?.id),
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
+            orchestraSequence: orchestraSequence,
             model: resolvedModel, effort: resolvedEffort ?? defaultEffort,
             routedPurpose: routing?.purpose.rawValue,
             routedLevel: routing?.level.rawValue,
@@ -8752,6 +8758,66 @@ public final class AppStore: ConflictArbiter {
         return (resolution.model, resolution.effort, RoutingNote(resolution))
     }
 
+    /// A worker session that exists, is registered with its supervisor, and has its write scope in
+    /// place, but whose first turn has not started. Ordinary spawns start it immediately in a task;
+    /// sequence dispatch prepares every step first so the complete chain appears in the sidebar,
+    /// then one chain task starts them in dependency order.
+    private struct PreparedOrchestraWorker {
+        let workerID: SessionID
+        let task: String
+        let prompt: String
+        let title: String
+        let model: String?
+        let controller: SessionController
+        let coordinator: OrchestraWorkerCoordinator
+    }
+
+    /// Create and register the non-running half of an Orchestra worker. Keeping preparation separate
+    /// from execution is what lets a plan acknowledge every sequence step (with real session ids)
+    /// immediately while still withholding a dependent worker's turn until its predecessor reports.
+    private func prepareOrchestraSubagent(
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project,
+        sequence: OrchestraSequencePlacement? = nil
+    ) async -> (worker: PreparedOrchestraWorker?, error: String?) {
+        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return (nil, "Worker prompt is required.") }
+
+        let briefing = Self.orchestraScopeBriefing(request.files)
+        let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
+        let selection = orchestraWorkerSelection(
+            task: request.task, prompt: prompt, parent: parent,
+            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+        let workerModel = selection.model
+        let title = Self.orchestraWorkerTitle(for: request.task)
+        let coordinator = orchestraCoordinator(for: parent.id)
+        let workerID: SessionID
+        do {
+            workerID = try await createSession(
+                in: project, title: title, prompt: briefedPrompt,
+                model: workerModel,
+                effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
+                routing: selection.routing,
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent,
+                orchestraSequence: sequence)
+        } catch {
+            return (nil, "Worker session could not be created: \(error)")
+        }
+        guard let controller = controllers[workerID] else {
+            return (nil, "Worker session was created but its controller is unavailable.")
+        }
+        // Set both before any run task can start. The coordinator counts a prepared dependent as
+        // outstanding, so waiting on its sequence does not return after only the first step.
+        orchestraWorkerScopes[workerID] = request.files
+        await coordinator.register(
+            workerID: workerID, task: request.task, batch: request.batch)
+        return (
+            PreparedOrchestraWorker(
+                workerID: workerID, task: request.task, prompt: briefedPrompt, title: title,
+                model: workerModel, controller: controller, coordinator: coordinator),
+            nil)
+    }
+
     /// Spawn one Orchestra worker as a first-class Nucleic session — **non-blocking**. It creates the
     /// worker session (so the supervisor gets a `worker_id` to track immediately), registers it with
     /// the supervisor's coordinator, and hands the actual run to a detached task; it does NOT wait for
@@ -8769,62 +8835,18 @@ public final class AppStore: ConflictArbiter {
         if request.rebindWorkerID != nil {
             return await rebindOrchestraSubagent(request, parent: parent, project: project)
         }
-        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else {
-            return .denied(message: "Worker prompt is required.")
+        let prepared = await prepareOrchestraSubagent(request, parent: parent, project: project)
+        guard let worker = prepared.worker else {
+            return .denied(message: prepared.error ?? "Worker session could not be prepared.")
         }
-        // The supervisor's write scope for this task rides in front of the instructions, so the
-        // worker knows which files it owns — and which parts of them — before it reads the work
-        // (LOCKING §11.2). Nucleic enforces the file list at the edit gate regardless; the briefing
-        // is what stops the worker from *trying*, and it's the only statement of the region split
-        // that keeps two workers in one file off each other's lines.
-        let briefing = Self.orchestraScopeBriefing(request.files)
-        let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
-        let selection = orchestraWorkerSelection(
-            task: request.task, prompt: prompt, parent: parent,
-            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
-        let workerModel = selection.model
-        let title = Self.orchestraWorkerTitle(for: request.task)
-        let coordinator = orchestraCoordinator(for: parent.id)
-        let workerID: SessionID
-        do {
-            // Create the worker session but DON'T start its run yet — its turn begins in the detached
-            // task below, only once it holds a concurrency slot. This is what lets the spawn return
-            // immediately with a real `worker_id`.
-            // `inheritWorktreeFrom: parent` is what makes the supervisor the lock holder work
-            // (LOCKING §11.1): the worker edits the supervisor's checkout, so its writes are the
-            // supervisor's divergence from the parent ref — which is what release detection reads.
-            // A worker with its own worktree would leave the supervisor's tree looking untouched
-            // (locks would release under live work) and would turn "two workers in one file" into
-            // two copies that collide at merge.
-            workerID = try await createSession(
-                in: project, title: title, prompt: briefedPrompt,
-                model: workerModel,
-                effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
-                routing: selection.routing,
-                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
-                spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent)
-        } catch {
-            return .denied(message: "Worker session could not be created: \(error)")
-        }
-        guard let controller = controllers[workerID] else {
-            return .denied(message: "Worker session was created but its controller is unavailable.")
-        }
-        // Record the scope before the worker's turn can start (`startRun: false` above), so its very
-        // first edit is already arbitrated against it.
-        orchestraWorkerScopes[workerID] = request.files
-        await coordinator.register(
-            workerID: workerID, task: request.task, batch: request.batch)
         // Drive the worker on its own task so this spawn call returns now. Cancelling this task (at
         // supervisor teardown) unparks a still-queued slot acquire or interrupts a running worker.
         let runTask = Task { [weak self] in
             guard let self else { return }
-            await self.runOrchestraWorker(
-                workerID: workerID, controller: controller, coordinator: coordinator,
-                task: request.task, prompt: briefedPrompt)
+            _ = await self.runOrchestraWorker(worker, prompt: worker.prompt)
         }
-        orchestraWorkerRunTasks[workerID] = runTask
-        return .spawned(workerID: workerID, title: title, model: workerModel)
+        orchestraWorkerRunTasks[worker.workerID] = runTask
+        return .spawned(workerID: worker.workerID, title: worker.title, model: worker.model)
     }
 
     /// Reattach one of `parent`'s persisted worker chats to a fresh live Orchestra coordinator and
@@ -8889,8 +8911,9 @@ public final class AppStore: ConflictArbiter {
             workerID: workerID, title: summary.title, model: snapshot.session.model)
     }
 
-    /// Dispatch a whole Orchestra delegation plan (`nucleic_delegate_plan`): spawn one worker session per
-    /// task, tagged with its batch so the supervisor can wait on a group with `nucleic_supervise`.
+    /// Dispatch a whole Orchestra delegation plan (`nucleic_delegate_plan`): ordinary batches fan
+    /// out immediately, while each sequence prepares all of its visible worker sessions up front
+    /// and runs them in order, injecting every predecessor's terminal report into its dependent.
     ///
     /// Every task in every batch is spawned **now**, not batch by batch. Batches exist so the supervisor
     /// can *consume* results early, not to stagger dispatch — and the worker cap
@@ -8901,10 +8924,12 @@ public final class AppStore: ConflictArbiter {
     func delegateOrchestraPlan(
         _ request: OrchestraPlanRequest, parent: Session, project: Project
     ) async -> OrchestraPlanResult {
-        guard !request.batches.isEmpty, !request.batches.allSatisfy({ $0.tasks.isEmpty }) else {
+        let hasBatchTasks = request.batches.contains { !$0.tasks.isEmpty }
+        let hasSequenceTasks = request.sequences.contains { !$0.tasks.isEmpty }
+        guard hasBatchTasks || hasSequenceTasks else {
             return .denied(
-                message: "The plan carried no delegable tasks. Pass `batches` as a non-empty list of "
-                    + "{name, tasks:[{task, prompt}]}.")
+                message: "The plan carried no delegable tasks. Pass `batches` for independent work "
+                    + "and/or `sequences` for ordered work, each with {name, tasks:[{task, prompt}]}.")
         }
         var dispatched: [OrchestraDispatchedBatch] = []
         for batch in request.batches {
@@ -8929,6 +8954,61 @@ public final class AppStore: ConflictArbiter {
             dispatched.append(
                 OrchestraDispatchedBatch(name: batch.name, workers: workers, rejected: rejected))
         }
+        for sequence in request.sequences {
+            let sequenceID = UUID().uuidString
+            var preparedWorkers: [PreparedOrchestraWorker] = []
+            var workers: [OrchestraDispatchedWorker] = []
+            var rejected: [OrchestraRejectedTask] = []
+            var predecessor: SessionID?
+            for (index, task) in sequence.tasks.enumerated() {
+                let placement = OrchestraSequencePlacement(
+                    id: sequenceID, name: sequence.name, purpose: sequence.purpose,
+                    step: index + 1, count: sequence.tasks.count,
+                    dependsOnWorkerID: predecessor)
+                let prepared = await prepareOrchestraSubagent(
+                    OrchestraSubagentRequest(
+                        task: task.task, prompt: task.prompt, batch: sequence.name,
+                        files: task.files),
+                    parent: parent, project: project, sequence: placement)
+                guard let worker = prepared.worker else {
+                    rejected.append(
+                        OrchestraRejectedTask(
+                            task: task.task,
+                            message: prepared.error ?? "Worker session could not be prepared."))
+                    // A missing link makes the remaining ordered chain undefined. Report its tail
+                    // explicitly rather than quietly wiring it around the rejected dependency.
+                    for dependent in sequence.tasks.dropFirst(index + 1) {
+                        rejected.append(
+                            OrchestraRejectedTask(
+                                task: dependent.task,
+                                message: "Not dispatched because an earlier sequence step was rejected."))
+                    }
+                    break
+                }
+                preparedWorkers.append(worker)
+                workers.append(
+                    OrchestraDispatchedWorker(
+                        workerID: worker.workerID, task: task.task,
+                        dependsOnWorkerID: predecessor))
+                predecessor = worker.workerID
+            }
+            if !preparedWorkers.isEmpty {
+                let sequenceWorkers = preparedWorkers
+                let runTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.runOrchestraSequence(sequenceWorkers)
+                }
+                // Every registered handle points at the one chain task. Teardown can discover and
+                // cancel it from any still-live step; repeated cancellation is harmless.
+                for worker in sequenceWorkers {
+                    orchestraWorkerRunTasks[worker.workerID] = runTask
+                }
+            }
+            dispatched.append(
+                OrchestraDispatchedBatch(
+                    name: sequence.name, mode: .sequence,
+                    workers: workers, rejected: rejected))
+        }
         // Nothing at all could be spawned — report it as a denial so the supervisor doesn't sit in a
         // supervise loop waiting for workers that don't exist.
         guard dispatched.contains(where: { !$0.workers.isEmpty }) else {
@@ -8940,14 +9020,61 @@ public final class AppStore: ConflictArbiter {
         return .dispatched(batches: dispatched)
     }
 
+    /// A terminal worker report is both what supervision receives and the dependency payload for
+    /// the next sequence step. Failed reports still flow forward: the dependent is explicitly told
+    /// the predecessor failed and can diagnose/recover or report its own blocker, rather than the
+    /// whole visible chain becoming a set of permanently "running" sessions that never started.
+    private enum OrchestraWorkerTerminalReport {
+        case completed(String)
+        case failed(String)
+
+        var text: String {
+            switch self {
+            case .completed(let text), .failed(let text): text
+            }
+        }
+
+        var succeeded: Bool {
+            if case .completed = self { return true }
+            return false
+        }
+    }
+
+    private func runOrchestraSequence(_ workers: [PreparedOrchestraWorker]) async {
+        var predecessor: (task: String, report: OrchestraWorkerTerminalReport)?
+        for worker in workers {
+            let prompt: String
+            if let predecessor {
+                let outcome = predecessor.report.succeeded ? "completed" : "failed"
+                prompt = """
+                    Dependency report — the preceding step “\(predecessor.task)” \(outcome). Your \
+                    task depends on this report; use it as the input to your work, validate anything \
+                    you rely on, and recover or clearly report a blocker if the preceding step failed.
+
+                    <dependency_report>
+                    \(predecessor.report.text)
+                    </dependency_report>
+
+                    \(worker.prompt)
+                    """
+            } else {
+                prompt = worker.prompt
+            }
+            let report = await runOrchestraWorker(worker, prompt: prompt)
+            predecessor = (worker.task, report)
+        }
+    }
+
     /// Run a spawned Orchestra worker to completion and report its outcome to `coordinator`. Owns the
     /// worker's concurrency slot for the lifetime of its run: it parks on `acquireOrchestraWorkerSlot`
     /// (so a fan-out wider than the cap queues here, not in the spawn call), starts the turn, then
     /// waits — interrupting the worker if this task is cancelled because the supervisor's turn ended.
     private func runOrchestraWorker(
-        workerID: SessionID, controller: SessionController,
-        coordinator: OrchestraWorkerCoordinator, task: String, prompt: String
-    ) async {
+        _ worker: PreparedOrchestraWorker, prompt: String
+    ) async -> OrchestraWorkerTerminalReport {
+        let workerID = worker.workerID
+        let controller = worker.controller
+        let coordinator = worker.coordinator
         defer {
             orchestraWorkerRunTasks[workerID] = nil
             // The scope outlives nothing: once the worker's run is over it can't edit again, and a
@@ -8956,11 +9083,11 @@ public final class AppStore: ConflictArbiter {
         }
         // Park for a slot. Cancelled while queued (supervisor's run ended) → never start the worker.
         guard await acquireOrchestraWorkerSlot() else {
+            let message = "Worker cancelled: the supervisor's run ended before a slot freed."
             await coordinator.fail(
-                workerID: workerID,
-                message: "Worker cancelled: the supervisor's run ended before a slot freed.")
+                workerID: workerID, message: message)
             if workerID != openSessionID { await setSessionArchived(workerID, true) }
-            return
+            return .failed(message)
         }
         defer { releaseOrchestraWorkerSlot() }
         // Now that we hold a slot, begin the worker's turn (createSession left it unstarted).
@@ -8990,24 +9117,27 @@ public final class AppStore: ConflictArbiter {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
         if Task.isCancelled {
+            let message = reported("The supervisor's run ended; the worker was interrupted.")
             await coordinator.fail(
-                workerID: workerID,
-                message: reported("The supervisor's run ended; the worker was interrupted."))
-            return
+                workerID: workerID, message: message)
+            return .failed(message)
         }
         let lastError = events.reversed().compactMap { event -> AgentError? in
             if case .error(let error) = event.kind { return error }
             return nil
         }.first
         if let lastError {
-            await coordinator.fail(workerID: workerID, message: reported(lastError.message))
-            return
+            let message = reported(lastError.message)
+            await coordinator.fail(workerID: workerID, message: message)
+            return .failed(message)
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let report = reported(
+            output?.isEmpty == false ? output! : "Worker completed without a final reply.")
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
-            output: reported(
-                output?.isEmpty == false ? output! : "Worker completed without a final reply."))
+            output: report)
+        return .completed(report)
     }
 
     /// Run the next turn of a persisted worker chat after ``rebindOrchestraSubagent`` registered it

@@ -378,20 +378,27 @@ public enum SandboxToolDisplay {
         return "\(op) — \(subject)"
     }
 
-    /// A delegation plan as "7 tasks in 3 batches", falling back to the plan prose when the call
-    /// carries no batches. The shape — how much work is fanning out, and in how many waves — is
-    /// what makes one plan call different from another; the prose is the card's body.
+    /// A delegation plan as "7 tasks · 2 batches · 1 sequence", falling back to its prose when it
+    /// carries no work groups. The shape distinguishes parallel fan-out from dependency chains.
     private static func planSummary(_ input: JSONValue) -> String? {
         let batches = input["batches"]?.arrayValue ?? []
-        let tasks = batches.reduce(0) { $0 + ($1["tasks"]?.arrayValue?.count ?? 0) }
+        let sequences = input["sequences"]?.arrayValue ?? []
+        let tasks = (batches + sequences).reduce(0) {
+            $0 + ($1["tasks"]?.arrayValue?.count ?? 0)
+        }
         guard tasks > 0 else {
             guard let plan = input["plan"]?.stringValue else { return nil }
             let trimmed = plan.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : singleLine(trimmed)
         }
-        let taskPhrase = "\(tasks) task\(tasks == 1 ? "" : "s")"
-        guard batches.count > 1 else { return taskPhrase }
-        return "\(taskPhrase) in \(batches.count) batches"
+        var parts = ["\(tasks) task\(tasks == 1 ? "" : "s")"]
+        if batches.count > 1 || (!batches.isEmpty && !sequences.isEmpty) {
+            parts.append("\(batches.count) batch\(batches.count == 1 ? "" : "es")")
+        }
+        if !sequences.isEmpty {
+            parts.append("\(sequences.count) sequence\(sequences.count == 1 ? "" : "s")")
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// An `nucleic_ask_user` call as the question itself — the thing the user is about to be asked,
