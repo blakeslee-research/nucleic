@@ -643,6 +643,48 @@ import Testing
         #expect(await seen.recorded == ["explore", nil])
     }
 
+    @Test func archiveSubsessionIsSupervisorOnlyAndPassesWorkerID() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        actor CapturedWorker {
+            private(set) var id: String?
+            func record(_ value: String) { id = value }
+        }
+        let captured = CapturedWorker()
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        await server.register(token: "supervisor") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraArchiveSubsession(token: "supervisor") { workerID in
+            await captured.record(workerID)
+            return .archived(workerID: SessionID(rawValue: workerID))
+        }
+
+        let plainNames = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
+            port: port, token: "plain")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("archive_subsession"))
+
+        let supervisorNames = (try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"],
+            port: port, token: "supervisor")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(supervisorNames.contains("archive_subsession"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "archive_subsession",
+                    "arguments": ["worker_id": "worker-42"],
+                ],
+            ], port: port, token: "supervisor")
+        #expect(await captured.id == "worker-42")
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"archived":true,"ok":true,"worker_id":"worker-42"}"#)
+    }
+
     /// The whole point of `nucleic_ask_user`: a NON-Claude provider gets a real question round-trip.
     /// Driven exactly as Codex/Grok drive it — through the shared platform-tool runtime, with the
     /// backend's own `ApprovalCoordinator` — this pins the mechanism end to end: the tool call raises an

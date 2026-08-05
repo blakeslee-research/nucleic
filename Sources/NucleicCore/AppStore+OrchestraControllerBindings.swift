@@ -14,6 +14,7 @@ extension AppStore {
         let plan: OrchestraPlanHandler
         let supervise: OrchestraSuperviseHandler
         let replyToWorker: OrchestraReplyToWorkerHandler
+        let archiveSubsession: OrchestraArchiveSubsessionHandler
         let askSupervisor: OrchestraAskSupervisorHandler?
     }
 
@@ -46,6 +47,13 @@ extension AppStore {
             guard let self else { return .unknown(message: "Nucleic is no longer available.") }
             return await self.replyToOrchestraWorker(supervisor: session.id, request: request)
         }
+        let archiveSubsession: OrchestraArchiveSubsessionHandler = { [weak self] workerID in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available.")
+            }
+            return await self.archiveOrchestraSubsession(
+                supervisor: session.id, worker: workerID)
+        }
         let askSupervisor: OrchestraAskSupervisorHandler?
         if let supervisorID = session.spawnedBySessionID {
             askSupervisor = { [weak self] question in
@@ -61,6 +69,7 @@ extension AppStore {
         }
         return RestoredOrchestraHandlers(
             subagent: subagent, blockingSubagent: blockingSubagent, plan: plan,
-            supervise: supervise, replyToWorker: replyToWorker, askSupervisor: askSupervisor)
+            supervise: supervise, replyToWorker: replyToWorker,
+            archiveSubsession: archiveSubsession, askSupervisor: askSupervisor)
     }
 }

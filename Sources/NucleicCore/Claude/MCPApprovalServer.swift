@@ -819,6 +819,9 @@ public actor MCPApprovalServer {
     public typealias OrchestraSuperviseServerHandler = @Sendable (String?) async -> OrchestraSuperviseResult
     /// Supervisor-side: `nucleic_reply_to_worker` — answers a worker's pending question.
     public typealias OrchestraReplyToWorkerServerHandler = @Sendable (OrchestraReplyToWorkerCall) async -> OrchestraReplyResult
+    /// Supervisor-side: `archive_subsession` — retires one settled worker chat by id.
+    public typealias OrchestraArchiveSubsessionServerHandler =
+        @Sendable (String) async -> OrchestraArchiveSubsessionResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
     public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
     /// Mesh messaging: `nucleic_send_message` — publish an app-level message onto the mesh
@@ -1018,6 +1021,9 @@ public actor MCPApprovalServer {
     /// Supervisor answers a worker's `nucleic_ask_supervisor`.
     public static let orchestraReplyToWorkerToolName = "nucleic_reply_to_worker"
     public static let qualifiedOrchestraReplyToWorkerToolName = "mcp__nucleic__nucleic_reply_to_worker"
+    /// Supervisor explicitly retires a settled worker subsession after consuming its result.
+    public static let orchestraArchiveSubsessionToolName = "archive_subsession"
+    public static let qualifiedOrchestraArchiveSubsessionToolName = "mcp__nucleic__archive_subsession"
     /// Worker asks its supervisor and blocks for the reply.
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
@@ -1076,6 +1082,8 @@ public actor MCPApprovalServer {
     private var askUserHandlers: [String: AskUserServerHandler] = [:]
     private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
+    private var orchestraArchiveSubsessionHandlers:
+        [String: OrchestraArchiveSubsessionServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
@@ -1747,6 +1755,14 @@ public actor MCPApprovalServer {
         orchestraReplyToWorkerHandlers[token] = handler
     }
 
+    /// Register the supervisor-side `archive_subsession` handler. The tool is deliberately absent
+    /// from worker and ordinary-chat runs; only the parent that owns a subsession can retire it.
+    public func registerOrchestraArchiveSubsession(
+        token: String, handler: @escaping OrchestraArchiveSubsessionServerHandler
+    ) {
+        orchestraArchiveSubsessionHandlers[token] = handler
+    }
+
     /// Register the worker-side `nucleic_ask_supervisor` handler — advertises the tool and, on call,
     /// routes the worker's question to its supervisor and blocks until the supervisor replies (or the
     /// supervisor's run ends). Registered only for machine-spawned worker sessions.
@@ -1887,6 +1903,7 @@ public actor MCPApprovalServer {
         askUserHandlers.removeValue(forKey: token)
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
+        orchestraArchiveSubsessionHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
@@ -2182,6 +2199,7 @@ public actor MCPApprovalServer {
             || askUserHandlers[token] != nil
             || orchestraSuperviseHandlers[token] != nil
             || orchestraReplyToWorkerHandlers[token] != nil
+            || orchestraArchiveSubsessionHandlers[token] != nil
             || orchestraAskSupervisorHandlers[token] != nil
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
@@ -3207,6 +3225,30 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Supervisor retires a worker only after its terminal result has been incorporated.
+            if orchestraArchiveSubsessionHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraArchiveSubsessionToolName),
+                        "description": .string(
+                            "Archive one of your settled Orchestra worker chats after you have "
+                                + "fully incorporated its result and no longer expect to re-bind it. "
+                                + "Pass the `worker_id` returned by delegation/supervision. Do not "
+                                + "call this merely because the worker reached Done: keep it active "
+                                + "when follow-up work may reuse its conversation. A running or "
+                                + "blocked worker is refused. Returns {ok, worker_id, archived}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "worker_id": .object([
+                                    "type": .string("string"),
+                                    "description": .string("The settled worker chat to archive."),
+                                ])
+                            ]),
+                            "required": .array([.string("worker_id")]),
+                        ]),
+                    ]))
+            }
             // Worker-only: ask the supervisor. Advertised only for machine-spawned worker sessions.
             if orchestraAskSupervisorHandlers[token] != nil {
                 tools.append(
@@ -3705,6 +3747,18 @@ public actor MCPApprovalServer {
                             .wireJSON())
                 }
                 let reply = await replyHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraArchiveSubsessionToolName:
+                let workerID = arguments?["worker_id"]?.stringValue ?? ""
+                guard let archiveHandler = orchestraArchiveSubsessionHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraArchiveSubsessionResult.denied(
+                            message: "Orchestra supervision is not enabled for this session.")
+                            .wireJSON())
+                }
+                let reply = await archiveHandler(workerID)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraAskSupervisorToolName:

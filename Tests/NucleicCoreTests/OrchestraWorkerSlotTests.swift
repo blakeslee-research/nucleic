@@ -175,7 +175,7 @@ struct OrchestraWorkerSlotTests {
     /// A spawn is non-blocking: it returns a `worker_id` immediately (creating the worker session),
     /// and the worker's run parks on the cap *inside its own task* — never blocking the spawn call.
     /// When the supervisor's turn ends before a slot frees, teardown cancels that queued run, so the
-    /// worker never starts and is archived rather than left as an active chat.
+    /// worker never starts and settles as interrupted without being silently archived.
     @Test func queuedWorkerParksThenTeardownCancelsItBeforeItRuns() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -204,13 +204,13 @@ struct OrchestraWorkerSlotTests {
         #expect(store.orchestraWorkerWaiterCount == 1)
 
         // The supervisor's turn ends: teardown cancels the queued worker's run task, so it leaves the
-        // queue without ever starting, and is archived.
+        // queue without ever starting, and remains visible as an interrupted subsession.
         await store.teardownOrchestra(supervisor: parentID)
         await waitFor { store.orchestraWorkerWaiterCount == 0 }
         #expect(store.orchestraWorkerWaiterCount == 0)
         #expect(store.orchestraWorkersRunning == 1)  // only the manual hold; the worker took no slot
-        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
-        #expect(store.summaries.first { $0.id == workerID }?.archived == true)
+        await waitFor { store.summaries.first { $0.id == workerID }?.status == .interrupted }
+        #expect(store.summaries.first { $0.id == workerID }?.archived == false)
         store.releaseOrchestraWorkerSlot()
     }
 

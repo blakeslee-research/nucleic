@@ -922,7 +922,7 @@ diff/UI and as the basis of `hasLanded`, not as the lock authority.
 | Session errored / interrupted (resumable), work unmerged | **Held** | Resumable terminal — content check only (§4.4.3) |
 | Session errored / interrupted, then idle past the archive clock | Released (all) | Lifecycle backstop |
 | Session mid-transfer (controller detached) | **Held** | Not gone — quiesce commits, never merges up (§4.4.3) |
-| Orchestra worker archived at the end of its run | Unaffected | It never held a lock — its supervisor does (§11.1) |
+| Orchestra worker reaches Done or is explicitly archived | Unaffected | It never held a lock — its supervisor does (§11.1) |
 | Orchestra supervisor's turn ends, workers still running | **Held** | Fail-closed: `hasLiveOrchestraWorkers` blocks lifecycle release (§11.1) |
 | Orchestra supervisor's last worker finishes, work unmerged | **Held** | Ordinary rule — the supervisor's tree still differs from the parent |
 | "Release File Locks" pressed | Released (all) | Manual |
@@ -961,7 +961,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 18 | **Codex edit acquires** (2026-07-30) | A `PreToolUse` `apply_patch` call locks the envelope's paths before the patch applies; a contended path parks the tool call and it proceeds once the holder's work lands |
 | 18b | **Orchestra siblings share a file** (2026-08-05) | Two workers of one supervisor editing the same path both proceed with no queue; the lock is recorded against the **supervisor**, and an unrelated chat in the domain still queues behind it (§11.1) |
 | 18c | Orchestra scope refusal | A worker editing a path outside its assigned `files` comes back `.cancelled` with a `denialNotice` naming the refused path and restating the assignment, and nothing is locked for it; a directory scope covers files beneath it; a worker with no scope is unrestricted. The relay is asserted at the shared shell gate (`arbitrateShellWrites` prefers the notice over the contention text on both refusal shapes); the six provider gates repeat that one pattern (§11.3) |
-| 18d | Orchestra release fail-closed | A supervisor whose turn ended with live workers keeps its locks; a worker archived at the end of its run releases nothing (it held nothing) (§11.1) |
+| 18d | Orchestra release fail-closed | A supervisor whose turn ended with live workers keeps its locks; a worker reaching Done or later archived by `archive_subsession` releases nothing (it held nothing) (§11.1) |
 | 18e | Orchestra worktree inheritance | A spawned worker's `worktreePath`/`branch`/`parentRef`/`rootRef` equal its supervisor's, its `baseSHA` is `nil`, and no worktree is cut for it — so discard/reclaim paths skip it (§11.1) |
 | 18f | **Subagent work goes home** (2026-08-05) | A blocking subagent's edit is in the *parent's* worktree, on the parent's branch, when its run returns, and the parent's tool result says where it landed; the worker forked from the parent branch with `shipBranch`/`parentRef`/`rootRef`/`parentSessionID` wired to it; a subagent that edited nothing merges nothing; an inheriting Orchestra worker's handoff is a no-op even with edits in the shared checkout; a parent branch that moved under the subagent yields a reported conflict with both branches intact and the parent's tree clean (§11.4) |
 | 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |

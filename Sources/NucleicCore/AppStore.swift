@@ -3072,6 +3072,7 @@ public final class AppStore: ConflictArbiter {
             orchestraPlanHandler: orchestra.plan,
             orchestraSuperviseHandler: orchestra.supervise,
             orchestraReplyToWorkerHandler: orchestra.replyToWorker,
+            orchestraArchiveSubsessionHandler: orchestra.archiveSubsession,
             orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
@@ -5161,7 +5162,7 @@ public final class AppStore: ConflictArbiter {
     ///   subagents coming home to one supervisor land one at a time against the live tip, and a
     ///   clash is reported as a conflict with both branches intact rather than clobbering.
     ///
-    /// Called *before* the worker is archived (an archived session is skipped by every ship path),
+    /// Called *before* any explicit worker archival (an archived session is skipped by every ship path),
     /// and on every ending — completed, errored, or interrupted. A worker that made edits and then
     /// failed still made them; leaving them stranded on a branch nothing will ever open again is
     /// strictly worse than handing them to the parent, which can see, keep, or revert them.
@@ -5705,7 +5706,7 @@ public final class AppStore: ConflictArbiter {
     /// are resolved against, the ledger entry, and every release path are the supervisor's. Two
     /// consequences, both intended — sibling workers never block each other (so several can work one
     /// file at once, kept apart by the plan's `files` scopes, enforced just below), and the lock
-    /// survives the worker's own archival at the end of its run, releasing only when the
+    /// survives the worker reaching Done (and any later explicit archival), releasing only when the
     /// supervisor's tree lands in the parent.
     public func arbitrate(
         sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
@@ -8461,6 +8462,13 @@ public final class AppStore: ConflictArbiter {
             }
             return await self.replyToOrchestraWorker(supervisor: sessionID, request: request)
         }
+        let archiveSubsessionHandler: OrchestraArchiveSubsessionHandler = { [weak self] workerID in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available.")
+            }
+            return await self.archiveOrchestraSubsession(
+                supervisor: sessionID, worker: workerID)
+        }
         // Worker-side Orchestra channel: reach back up to the supervisor. Injected ONLY for a
         // machine-spawned worker (`spawnedBy != nil`); its presence is what marks this run as a
         // worker (drives the worker briefing + the `nucleic_ask_supervisor` tool).
@@ -8485,6 +8493,7 @@ public final class AppStore: ConflictArbiter {
             orchestraPlanHandler: planHandler,
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: archiveSubsessionHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
             monitorEventSink: monitorEventSink(for: sessionID),
@@ -8897,8 +8906,8 @@ public final class AppStore: ConflictArbiter {
         orchestraWorkerScopes[workerID] = request.files
         await coordinator.register(
             workerID: workerID, task: task.isEmpty ? summary.title : task, batch: request.batch)
-        // Finished workers are normally archived immediately. Bring the same chat back before its
-        // resumed turn so snapshots, activity, and resource lifecycle all read as live again.
+        // An explicitly archived worker can still be reactivated by its supervisor. Bring the same
+        // chat back before its resumed turn so snapshots, activity, and resources all read as live.
         if summary.archived { await setSessionArchived(workerID, false) }
         let baselineSeq = snapshot.session.lastSeq
         let runTask = Task { [weak self] in
@@ -9087,7 +9096,7 @@ public final class AppStore: ConflictArbiter {
             let message = "Worker cancelled: the supervisor's run ended before a slot freed."
             await coordinator.fail(
                 workerID: workerID, message: message)
-            if workerID != openSessionID { await setSessionArchived(workerID, true) }
+            await controller.setUnstartedSubsessionInterrupted()
             return .failed(message)
         }
         defer { releaseOrchestraWorkerSlot() }
@@ -9106,14 +9115,9 @@ public final class AppStore: ConflictArbiter {
         // Land the worker's edits in the supervisor's tree (LOCKING §11.4). A worker that inherited
         // the supervisor's checkout — the normal Orchestra shape — already wrote there, so this is a
         // no-op returning `nil`; one that cut a worktree of its own (nvrsion off is the inheriting
-        // case, so this is the exception) squash-merges home. Before the archive below, which every
-        // ship path skips, and before reporting, so the supervisor learns whether the work landed.
+        // case, so this is the exception) squash-merges home before reporting, so the supervisor
+        // learns whether the work landed.
         let landing = await landSubagentWork(workerID)
-        // Nothing ever resumes a worker session (each spawn is fresh), so archive it now — a finished
-        // worker otherwise rests at `.awaitingInput` and counts as an active chat forever, holding its
-        // sandbox container. Spared only when it's the chat the user has open (peeking via the
-        // Subagents panel, which lists archived workers all the same).
-        if workerID != openSessionID { await setSessionArchived(workerID, true) }
         func reported(_ text: String) -> String {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
@@ -9135,6 +9139,11 @@ public final class AppStore: ConflictArbiter {
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let report = reported(
             output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+        // A worker owns one autonomous turn. Its successful return is Done by definition; do not
+        // run the interactive-chat classifier (which can mistake advisory prose for a user prompt).
+        // It stays unarchived until the supervisor explicitly calls `archive_subsession`, so the
+        // same worker conversation can be re-bound if follow-up work is needed.
+        await mutateSession(workerID) { await $0.setDisposition(.completed) }
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
             output: report)
@@ -9158,7 +9167,6 @@ public final class AppStore: ConflictArbiter {
             await coordinator.fail(
                 workerID: workerID,
                 message: "Worker cancelled: the supervisor's run ended before a slot freed.")
-            if workerID != openSessionID { await setSessionArchived(workerID, true) }
             return
         }
         defer { releaseOrchestraWorkerSlot() }
@@ -9167,7 +9175,6 @@ public final class AppStore: ConflictArbiter {
         } catch {
             await coordinator.fail(
                 workerID: workerID, message: "Worker could not resume: \(error)")
-            if workerID != openSessionID { await setSessionArchived(workerID, true) }
             return
         }
         await withTaskCancellationHandler {
@@ -9178,9 +9185,8 @@ public final class AppStore: ConflictArbiter {
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar().filter { $0.seq > baselineSeq }
         // Same handoff as a fresh worker (LOCKING §11.4) — a recovered worker's second turn edits
-        // just as much as its first, so its work goes home before the archive too.
+        // just as much as its first, so its work goes home before reporting too.
         let landing = await landSubagentWork(workerID)
-        if workerID != openSessionID { await setSessionArchived(workerID, true) }
         func reported(_ text: String) -> String {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
@@ -9198,6 +9204,7 @@ public final class AppStore: ConflictArbiter {
             return
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        await mutateSession(workerID) { await $0.setDisposition(.completed) }
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
             output: reported(
@@ -9314,6 +9321,29 @@ public final class AppStore: ConflictArbiter {
             return .unknown(message: "No active supervision for this session.")
         }
         return await coordinator.reply(workerID: request.workerID, reply: request.reply)
+    }
+
+    /// Explicitly retire one settled worker after its supervisor has incorporated the result.
+    /// Workers are intentionally not archived merely because their turn ended: they first land on
+    /// Done, where the supervisor can re-bind them if follow-up work is useful. Archiving the parent
+    /// remains the other retirement lane and cascades through `setSessionArchived`.
+    func archiveOrchestraSubsession(
+        supervisor: SessionID, worker workerID: SessionID
+    ) async -> OrchestraArchiveSubsessionResult {
+        guard let summary = summaries.first(where: { $0.id == workerID }) else {
+            return .denied(message: "No worker chat \(workerID.rawValue) exists.")
+        }
+        guard summary.spawnedBySessionID == supervisor else {
+            return .denied(
+                message: "Worker \(workerID.rawValue) was not spawned by this supervisor.")
+        }
+        if summary.archived { return .alreadyArchived(workerID: workerID) }
+        guard !summary.status.hasTurnInFlight else {
+            return .denied(
+                message: "Worker \(workerID.rawValue) is still active; supervise it before archiving.")
+        }
+        await setSessionArchived(workerID, true)
+        return .archived(workerID: workerID)
     }
 
     /// Worker side (`nucleic_ask_supervisor`): route a worker's question to its supervisor's
@@ -10359,7 +10389,9 @@ public final class AppStore: ConflictArbiter {
     /// sat untouched longer than `autoArchiveIdleInterval`. The chat you currently have
     /// open is spared, and anything that still needs you (a turn that ended asking a
     /// question, a pending approval, or a turn not yet classified) is deliberately left
-    /// alone so nothing requiring a reply gets buried.
+    /// alone so nothing requiring a reply gets buried. Subagent chats are also excluded:
+    /// Orchestra retires them only through the supervisor's `archive_subsession` call or the
+    /// parent-chat archive cascade.
     ///
     /// Favorites are spared the archive itself (they stay pinned and visible), but a
     /// stale favorite can still be sitting on locks for work that never merged — with
@@ -10373,6 +10405,7 @@ public final class AppStore: ConflictArbiter {
         let stale = summaries.filter { summary in
             summary.isCompleted && !summary.archived
                 && summary.id != openSessionID && summary.updatedAt <= cutoff
+                && !summary.isSubagent
                 // Ephemeral (Scratch) chats have their own discard-on-close lifecycle — never
                 // auto-archive them (they don't live in the sidebar this sweep tidies).
                 && summary.projectID != Self.ephemeralProjectID
@@ -12729,6 +12762,22 @@ public final class AppStore: ConflictArbiter {
             // shrinks that staleness window to ~nothing (and the sweep's own in-flight guard
             // fails closed if it loses the race anyway).
             await self.releaseCompletedSessionLocks(sessionID)
+            // A managed subagent owns one autonomous turn. A clean return is therefore Done, not
+            // an invitation for user input, regardless of whether its final report contains a
+            // question or advisory next steps. This also bypasses the shared classifier queue:
+            // several workers can finish together, and none should remain unclassified merely
+            // because a sibling's result superseded its model-classification request.
+            if outcome == .completed,
+               await controller.snapshot.session.spawnedBySessionID != nil {
+                await self.mutateSession(sessionID) { await $0.setDisposition(.completed) }
+                let snapshot = await controller.snapshot
+                await self.reconcileUnseenCompletion(sessionID, snapshot)
+                self.recordFeedEvent(.finished, session: snapshot.session)
+                await self.suspendVMIfCompleted(sessionID)
+                await self.releaseSandboxIfCompleted(sessionID)
+                await self.shipIfCompleted(sessionID)
+                return
+            }
             let events = await controller.transcriptSoFar()
             // No assistant prose this turn → leave it as plain "awaiting input".
             guard let reply = HeuristicSummary.lastTurn(events).reply,

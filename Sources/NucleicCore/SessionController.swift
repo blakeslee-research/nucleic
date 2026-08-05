@@ -43,6 +43,7 @@ public actor SessionController {
     /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
     private let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     private let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    private let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
     /// Worker-side Orchestra handler — exposed as `nucleic_ask_supervisor`. Supplied ONLY for a
     /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
     /// both the worker briefing and the tool). See `orchestraRole`.
@@ -115,6 +116,7 @@ public actor SessionController {
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -136,6 +138,7 @@ public actor SessionController {
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
         self.monitorEventSink = monitorEventSink
@@ -410,6 +413,9 @@ public actor SessionController {
     }
     private var activeOrchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? {
         orchestraActive ? orchestraReplyToWorkerHandler : nil
+    }
+    private var activeOrchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? {
+        orchestraActive ? orchestraArchiveSubsessionHandler : nil
     }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
@@ -1272,6 +1278,7 @@ public actor SessionController {
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
@@ -1312,6 +1319,7 @@ public actor SessionController {
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
@@ -1492,6 +1500,7 @@ public actor SessionController {
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+                orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
@@ -1515,6 +1524,7 @@ public actor SessionController {
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+                orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
@@ -1987,6 +1997,17 @@ public actor SessionController {
         guard session.status == .awaitingInput else { return }
         guard session.lastTurnDisposition != disposition else { return }
         session.lastTurnDisposition = disposition
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Settle a prepared Orchestra worker whose supervisor disappeared while it was queued for a
+    /// concurrency slot. No backend run ever started, so there is no terminal event to derive this
+    /// state from; leaving the creation-time `.running` value behind would create a permanently
+    /// active ghost chat. The worker remains unarchived for inspection or explicit retirement.
+    public func setUnstartedSubsessionInterrupted() async {
+        guard runTask == nil, session.status.hasTurnInFlight else { return }
+        session.status = .interrupted
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

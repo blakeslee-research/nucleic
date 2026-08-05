@@ -1632,7 +1632,7 @@ struct AppStoreTests {
         #expect(store.summaries.first { $0.id == worker }?.archived == true)
     }
 
-    @Test func spawnOrchestraSubagentArchivesTheFinishedWorker() async throws {
+    @Test func orchestraWorkerLandsOnDoneUntilSupervisorArchivesIt() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
@@ -1655,10 +1655,25 @@ struct AppStoreTests {
         let workerSummary = try #require(store.summaries.first { $0.id == workerID })
         #expect(workerSummary.spawnedBySessionID == supervisor)
 
-        // The worker runs on its own task; once it finishes, it is put away immediately so it never
-        // lingers as an "active" chat. (The supervise/complete event flow is covered deterministically
-        // by OrchestraWorkerCoordinatorTests.)
-        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        // A successful autonomous worker turn is Done without relying on the interactive-chat
+        // classifier, and remains visible/unarchived so the supervisor can re-bind it if useful.
+        await waitFor {
+            store.summaries.first { $0.id == workerID }?.disposition == .completed
+        }
+        #expect(store.summaries.first { $0.id == workerID }?.isCompleted == true)
+        #expect(store.summaries.first { $0.id == workerID }?.archived == false)
+        store.autoArchiveIdleInterval = 0
+        await store.sweepAutoArchive()
+        #expect(store.summaries.first { $0.id == workerID }?.archived == false)
+
+        // Retirement is explicit and ownership-checked.
+        let stranger = try await store.createSession(in: project, title: "stranger", prompt: "")
+        #expect(
+            await store.archiveOrchestraSubsession(supervisor: stranger, worker: workerID)
+                == .denied(message: "Worker \(workerID.rawValue) was not spawned by this supervisor."))
+        #expect(
+            await store.archiveOrchestraSubsession(supervisor: supervisor, worker: workerID)
+                == .archived(workerID: workerID))
         #expect(store.summaries.first { $0.id == workerID }?.archived == true)
     }
 

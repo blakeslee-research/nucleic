@@ -198,8 +198,12 @@ public enum OrchestrationMode {
         user's own decision when you needed one; read completed workers' output and dispatch what \
         it implies; note failures and retry or adjust. Keep going — supervise, act, plan, \
         delegate — until no workers remain running and every result is incorporated, then \
-        synthesize the outcome for the user yourself. You are the only agent that can reach the \
-        human; workers route their questions up to you.
+        synthesize the outcome for the user yourself. A worker that returns lands on Done and stays \
+        available for follow-up; once you have fully incorporated its result and know you will not \
+        re-bind that conversation, retire it with `archive_subsession` and its `worker_id`. Do not \
+        archive a worker merely because it reached Done. Archiving this parent chat also archives \
+        all of its worker subsessions. You are the only agent that can reach the human; workers \
+        route their questions up to you.
 
         Make the fan-out real, not narrated. Never say you are "delegating", "spawning workers", \
         or working "in parallel" unless you have actually issued the corresponding \

@@ -165,6 +165,7 @@ public actor ACPBackend: AgentBackend {
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)

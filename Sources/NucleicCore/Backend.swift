@@ -723,6 +723,38 @@ public enum OrchestraReplyResult: Sendable, Equatable {
     }
 }
 
+/// The outcome of a supervisor's `archive_subsession` call. Orchestra workers remain visible and
+/// resumable after their turn reaches Done; this explicit acknowledgement is one of the two ways
+/// they leave the active set (the other is archiving their parent chat).
+public enum OrchestraArchiveSubsessionResult: Sendable, Equatable {
+    case archived(workerID: SessionID)
+    case alreadyArchived(workerID: SessionID)
+    case denied(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .archived(let workerID):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "worker_id": .string(workerID.rawValue),
+                "archived": .bool(true),
+            ]).canonicalString()
+        case .alreadyArchived(let workerID):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "worker_id": .string(workerID.rawValue),
+                "archived": .bool(true),
+                "already_archived": .bool(true),
+            ]).canonicalString()
+        case .denied(let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
 /// The answer handed back to a worker's `nucleic_ask_supervisor`. `answered` carries the supervisor's
 /// reply; `unavailable` means the supervisor's run ended before it answered (coordinator teardown), so
 /// the worker is told to proceed autonomously rather than hang.
@@ -824,6 +856,10 @@ public typealias OrchestraSuperviseHandler =
 /// Supervisor side: delivers a reply to a worker waiting in `nucleic_ask_supervisor`.
 public typealias OrchestraReplyToWorkerHandler =
     @MainActor @Sendable (OrchestraReplyRequest) async -> OrchestraReplyResult
+
+/// Supervisor side: archives one of its settled worker subsessions after incorporating the result.
+public typealias OrchestraArchiveSubsessionHandler =
+    @MainActor @Sendable (SessionID) async -> OrchestraArchiveSubsessionResult
 
 /// Worker side: routes a worker's question up to its supervisor and blocks until the reply.
 /// Injected only for machine-spawned worker sessions; its presence is what marks a run as a worker.
@@ -940,6 +976,8 @@ public struct RunSpec: Sendable {
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     /// Supervisor-side Orchestra reply handler: exposes `nucleic_reply_to_worker`.
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    /// Supervisor-side explicit worker retirement: exposes `archive_subsession`.
+    public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
     /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
     /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
@@ -979,6 +1017,7 @@ public struct RunSpec: Sendable {
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -1008,6 +1047,7 @@ public struct RunSpec: Sendable {
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.monitorEventSink = monitorEventSink
@@ -1058,6 +1098,7 @@ public struct ResumeSpec: Sendable {
     /// Supervisor-side drive/reply handlers for this resumed turn, re-applied each turn. See `RunSpec`.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
     /// Worker-side ask handler for this resumed turn (present only for worker sessions). See `RunSpec`.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
     /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
@@ -1083,6 +1124,7 @@ public struct ResumeSpec: Sendable {
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -1109,6 +1151,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.monitorEventSink = monitorEventSink

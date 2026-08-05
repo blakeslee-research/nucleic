@@ -73,10 +73,9 @@ struct SubagentProgressTests {
         #expect(steps.map(\.id) == [step1.id, step2.id, step3.id])
     }
 
-    /// A worker is archived the moment it finishes, so "done" comes from the run's outcome:
-    /// `.finished`, or any `.awaitingInput` stop. A subagent owns one turn, so it never waits for
-    /// a follow-up prompt after that turn stops. Everything else is working, and an errored or
-    /// interrupted run failed.
+    /// A worker reaches Done the moment its autonomous turn finishes, while archival is a separate
+    /// supervisor decision. So "done" comes from the run's outcome: `.finished`, or any
+    /// `.awaitingInput` stop. Everything else is working, and an errored or interrupted run failed.
     @Test func stateReadsTheRunOutcome() {
         #expect(SubagentRunState(summary: worker("a", status: .finished, createdAt: 0)) == .done)
         #expect(

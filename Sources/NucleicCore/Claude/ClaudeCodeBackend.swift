@@ -620,6 +620,11 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return await replyToWorker(request)
             }
         }
+        if run.orchestraActive, let archiveSubsession = run.orchestraArchiveSubsessionHandler {
+            await server.registerOrchestraArchiveSubsession(token: token) { workerID in
+                await archiveSubsession(SessionID(rawValue: workerID))
+            }
+        }
         // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
         // (the app injects the handler iff this run is a worker), so it's the run's worker marker.
         if let askSupervisor = run.orchestraAskSupervisorHandler {
@@ -687,6 +692,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             monitorEventSink: resume.monitorEventSink,
@@ -1089,6 +1095,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             if run.orchestraActive, run.orchestraReplyToWorkerHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName)
+            }
+            if run.orchestraActive, run.orchestraArchiveSubsessionHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraArchiveSubsessionToolName)
             }
             // Worker-side ask tool — pre-allowed for a machine-spawned worker.
             if run.orchestraAskSupervisorHandler != nil {
