@@ -132,6 +132,26 @@ struct OrchestrationModeTests {
         #expect(consent.contains("do not use native task/agent"))
     }
 
+    /// Orchestra's supervisor is a coordinator only. Even seemingly small discovery or execution
+    /// work belongs to a worker; allowing the supervisor to "quickly" inspect or edit is enough to
+    /// collapse the separation between the conductor and the agents doing the work.
+    @Test func consentRequiresAllMeaningfulWorkToBeDelegated() {
+        let consent = OrchestrationMode.consentPrompt.lowercased()
+
+        #expect(consent.contains("delegate all meaningful execution"))
+        for delegatedWork in [
+            "research", "exploration", "reading or inspecting files", "running commands",
+            "builds", "tests", "making edits", "implementation", "debugging", "verification",
+            "review",
+        ] {
+            #expect(consent.contains(delegatedWork))
+        }
+        #expect(consent.contains("do not scout, research, inspect, or explore anything yourself"))
+        #expect(consent.contains("there is no \"too trivial for a worker\" exception"))
+        #expect(!consent.contains("a quick look yourself"))
+        #expect(!consent.contains("handle it solo"))
+    }
+
     /// The provider's own fan-out must be absent, not merely denied after it has already produced a
     /// stock Task/Agent card. This is keyed to Orchestra itself so a missing handler fails closed.
     @Test func orchestraHardDisablesEveryNativeSubagentSurface() {
