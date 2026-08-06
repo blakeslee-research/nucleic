@@ -968,8 +968,8 @@ public actor MCPApprovalServer {
     /// Provider-neutral counterpart to Claude Code's built-in `AskUserQuestion`: ask the human a
     /// multiple-choice question and block for their answer. Available on every provider, so an
     /// orchestrator can clarify intent regardless of which model is driving.
-    public static let askUserToolName = "nucleic_ask_user"
-    public static let qualifiedAskUserToolName = "mcp__nucleic__nucleic_ask_user"
+    public static let askUserToolName = AskUserQuestion.nucleicToolName
+    public static let qualifiedAskUserToolName = AskUserQuestion.qualifiedNucleicToolName
     /// Provider-neutral counterpart to Claude Code's built-in `ExitPlanMode`.
     public static let planReviewToolName = PlanReview.toolName
     public static let qualifiedPlanReviewToolName = PlanReview.qualifiedToolName
@@ -2504,6 +2504,8 @@ public actor MCPApprovalServer {
                                 "questions": .object([
                                     "type": .string("array"),
                                     "description": .string("The questions to ask (1-4)."),
+                                    "minItems": .number(1),
+                                    "maxItems": .number(4),
                                     "items": .object([
                                         "type": .string("object"),
                                         "properties": .object([
@@ -2514,6 +2516,7 @@ public actor MCPApprovalServer {
                                             ]),
                                             "header": .object([
                                                 "type": .string("string"),
+                                                "maxLength": .number(12),
                                                 "description": .string(
                                                     "Very short label shown as a chip (max 12 chars)."),
                                             ]),
@@ -2526,6 +2529,8 @@ public actor MCPApprovalServer {
                                                 "type": .string("array"),
                                                 "description": .string(
                                                     "The choices (2-4). Each {label, description}."),
+                                                "minItems": .number(2),
+                                                "maxItems": .number(4),
                                                 "items": .object([
                                                     "type": .string("object"),
                                                     "properties": .object([
@@ -2541,17 +2546,23 @@ public actor MCPApprovalServer {
                                                                     + "tradeoffs."),
                                                         ]),
                                                     ]),
-                                                    "required": .array([.string("label")]),
+                                                    "required": .array([
+                                                        .string("label"), .string("description"),
+                                                    ]),
+                                                    "additionalProperties": .bool(false),
                                                 ]),
                                             ]),
                                         ]),
                                         "required": .array([
-                                            .string("question"), .string("options"),
+                                            .string("question"), .string("header"),
+                                            .string("options"), .string("multiSelect"),
                                         ]),
+                                        "additionalProperties": .bool(false),
                                     ]),
                                 ]),
                             ]),
                             "required": .array([.string("questions")]),
+                            "additionalProperties": .bool(false),
                         ]),
                     ]))
             }

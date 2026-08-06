@@ -486,7 +486,7 @@ struct TranscriptRow: View, Equatable {
     /// choices, or nil when this isn't that (wrong tool, still pending, errored, or an
     /// unexpected result shape) — in which case the row falls back to a normal tool card.
     private func answeredQuestionCard(call: ToolCall, result: ToolResult?) -> AskUserQuestionResultCard? {
-        guard call.name == AskUserQuestion.toolName,
+        guard AskUserQuestion.matches(toolName: call.name),
               let result, !result.isError,
               let questions = AskUserQuestion.questions(from: call.input)
         else { return nil }

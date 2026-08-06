@@ -93,9 +93,12 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
         }
 
         func cardKind(call: ToolCall, result: ToolResult?) -> CardKind {
-            if call.name == AskUserQuestion.toolName,
-               result != nil,
-               AskUserQuestion.questions(from: call.input) != nil
+            if AskUserQuestion.matches(toolName: call.name),
+               let result,
+               let questions = AskUserQuestion.questions(from: call.input),
+               !AskUserQuestion.answers(
+                    in: TranscriptRow.resultText(result.content), for: questions
+               ).isEmpty
             {
                 return .answeredQuestion
             }

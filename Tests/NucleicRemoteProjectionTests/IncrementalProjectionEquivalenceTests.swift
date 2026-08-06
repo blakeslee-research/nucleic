@@ -124,6 +124,28 @@ import NucleicProtocol
 
     // MARK: - Scenarios
 
+    @Test func providerNeutralQuestionUsesAskUserQuestionPresentation() {
+        let input: JSONValue = [
+            "questions": [
+                [
+                    "question": "Ship it?", "header": "Ship", "multiSelect": false,
+                    "options": [
+                        ["label": "Yes", "description": "Release now"],
+                        ["label": "No", "description": "Keep working"],
+                    ],
+                ]
+            ]
+        ]
+        let native = ToolGroup(
+            toolCallID: "native", name: AskUserQuestion.toolName, input: input, result: nil)
+        let bridged = ToolGroup(
+            toolCallID: "bridged", name: AskUserQuestion.qualifiedNucleicToolName,
+            input: input, result: nil)
+
+        #expect(native.isAskUserQuestion)
+        #expect(bridged.isAskUserQuestion)
+    }
+
     @Test func multiTurnStreaming() {
         let s = Stream()
         s.started()

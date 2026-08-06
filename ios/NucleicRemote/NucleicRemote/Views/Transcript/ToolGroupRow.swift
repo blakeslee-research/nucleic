@@ -573,6 +573,7 @@ struct LockLineRow: View {
 /// SF Symbols for the common tools + file-change kinds, so a glance reads the action.
 enum ToolGlyph {
     static func icon(_ name: String) -> String {
+        if AskUserQuestion.matches(toolName: name) { return "questionmark.bubble" }
         switch name {
         case "Bash", "Shell": return "terminal"
         case "Read": return "doc.text"
@@ -581,7 +582,6 @@ enum ToolGlyph {
         case "WebFetch", "WebSearch": return "globe"
         case "Task", "Agent", ToolGroup.orchestraSubagentToolName: return "person.2"
         case "TodoWrite": return "checklist"
-        case "AskUserQuestion": return "questionmark.bubble"
         case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
             return "list.bullet.clipboard"
         case HostCommandSummary.hostExecToolName: return "desktopcomputer"

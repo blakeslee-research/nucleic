@@ -120,7 +120,7 @@ struct ToolGroup: Equatable {
     var isOrchestration: Bool {
         name == "Task" || name == "Agent" || name == Self.orchestraSubagentToolName
     }
-    var isAskUserQuestion: Bool { name == "AskUserQuestion" }
+    var isAskUserQuestion: Bool { AskUserQuestion.matches(toolName: name) }
     var isExitPlanMode: Bool { PlanReview.isPlanTool(name) }
 
     /// The literal shell command a `Bash` call ran, if any (nil for every other tool). Used to

@@ -573,10 +573,27 @@ import Testing
             return .answered(answers: [(question: "Ship it?", labels: ["Yes"])])
         }
 
-        let names = (try await post(
+        let advertised = try await post(
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "asker")
-            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+            .body?["result"]?["tools"]?.arrayValue ?? []
+        let names = advertised.compactMap { $0["name"]?.stringValue }
         #expect(names.contains("nucleic_ask_user"))
+
+        // Match Claude Code's documented AskUserQuestion contract rather than relying on prose in
+        // the tool description: 1-4 questions, 2-4 options, a 12-character header, and the same
+        // required fields. MCP clients can then validate/generate the native shape consistently.
+        let schema = try #require(
+            advertised.first { $0["name"]?.stringValue == "nucleic_ask_user" }?["inputSchema"])
+        let questionsSchema = try #require(schema["properties"]?["questions"])
+        #expect(questionsSchema["minItems"]?.intValue == 1)
+        #expect(questionsSchema["maxItems"]?.intValue == 4)
+        let questionItem = try #require(questionsSchema["items"])
+        #expect(questionItem["properties"]?["header"]?["maxLength"]?.intValue == 12)
+        #expect(questionItem["properties"]?["options"]?["minItems"]?.intValue == 2)
+        #expect(questionItem["properties"]?["options"]?["maxItems"]?.intValue == 4)
+        let required = Set(
+            (questionItem["required"]?.arrayValue ?? []).compactMap(\.stringValue))
+        #expect(required == ["question", "header", "options", "multiSelect"])
 
         let answered = try await post(
             [

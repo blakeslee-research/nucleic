@@ -51,6 +51,48 @@ struct TranscriptCardPresentationTests {
         #expect(card?.detail?.count ?? 0 <= 513)
     }
 
+    @Test func providerNeutralQuestionUsesNativeAnsweredCardPresentation() throws {
+        let input: JSONValue = [
+            "questions": [
+                [
+                    "question": "Which sections?", "header": "Sections",
+                    "multiSelect": true,
+                    "options": [
+                        ["label": "Intro", "description": "Opening"],
+                        ["label": "Conclusion", "description": "Closing"],
+                    ],
+                ]
+            ]
+        ]
+        let call = ToolCall(
+            toolCallID: "ask-user",
+            name: AskUserQuestion.qualifiedNucleicToolName,
+            input: input)
+        let result = ToolResult(
+            toolCallID: call.toolCallID,
+            content: .string(
+                #"{"answered":[{"labels":["Intro","Conclusion"],"question":"Which sections?"}],"answers":{"Which sections?":["Intro","Conclusion"]},"ok":true}"#),
+            isError: false)
+        let item = TranscriptItem.tool(
+            id: call.toolCallID, call: call, result: result, finished: true, children: [])
+
+        var builder = TranscriptCardPresentationBuilder()
+        let snapshot = builder.update(
+            items: [item],
+            events: [
+                event(1, .toolCallCompleted(call)),
+                event(2, .toolResult(result)),
+            ],
+            worktreeRoot: nil,
+            projectRoot: nil,
+            lockLines: [:])
+        let card = try #require(snapshot.tools[call.toolCallID])
+
+        #expect(card.kind == .answeredQuestion)
+        #expect(card.questionAnswer?.questions.first?.question == "Which sections?")
+        #expect(card.questionAnswer?.answers["Which sections?"] == ["Intro", "Conclusion"])
+    }
+
     @Test func disclosureMaterializesOffViewAndCapsLargeOutput() {
         let oversized = String(repeating: "x", count: TranscriptRow.outputDisplayCap + 4_096)
         let payload = ToolPayloadReference(

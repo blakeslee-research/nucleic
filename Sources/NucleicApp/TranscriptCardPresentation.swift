@@ -519,7 +519,7 @@ struct TranscriptCardPresentationBuilder {
         var orchestraExchange: ToolCardPresentation.OrchestraExchange?
         var markdown: [String] = []
 
-        if call.name == AskUserQuestion.toolName,
+        if AskUserQuestion.matches(toolName: call.name),
            let result, !result.isError,
            let questions = AskUserQuestion.questions(from: call.input) {
             let answers = AskUserQuestion.answers(
