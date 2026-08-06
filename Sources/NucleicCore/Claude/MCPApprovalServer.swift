@@ -436,6 +436,17 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// A `nucleic_review_plan` call. The original input is preserved so the approval and
+    /// transcript surfaces render exactly what the agent submitted.
+    public struct PlanReviewCall: Sendable {
+        public let plan: PlanReview.Plan
+        public let input: JSONValue
+        public init(plan: PlanReview.Plan, input: JSONValue) {
+            self.plan = plan
+            self.input = input
+        }
+    }
+
     /// A supervisor's `nucleic_reply_to_worker` call: the answer to a worker waiting in
     /// `nucleic_ask_supervisor`, addressed by the `worker_id` from the spawn ack.
     public struct OrchestraReplyToWorkerCall: Sendable {
@@ -756,6 +767,8 @@ public actor MCPApprovalServer {
     public typealias OrchestraPlanServerHandler = @Sendable (OrchestraPlanCall) async -> OrchestraPlanResult
     /// `nucleic_ask_user` — surfaces the questions to the human and blocks for their answer.
     public typealias AskUserServerHandler = @Sendable (AskUserCall) async -> AskUserResult
+    /// `nucleic_review_plan` — surfaces a Markdown plan and blocks for Accept / Revise / Deny.
+    public typealias PlanReviewServerHandler = @Sendable (PlanReviewCall) async -> PlanReviewResult
     /// Supervisor-side: `nucleic_supervise` — blocks until worker events arrive (or the named batch
     /// finishes), then drains them. The argument is the optional batch to wait on.
     public typealias OrchestraSuperviseServerHandler = @Sendable (String?) async -> OrchestraSuperviseResult
@@ -957,6 +970,9 @@ public actor MCPApprovalServer {
     /// orchestrator can clarify intent regardless of which model is driving.
     public static let askUserToolName = "nucleic_ask_user"
     public static let qualifiedAskUserToolName = "mcp__nucleic__nucleic_ask_user"
+    /// Provider-neutral counterpart to Claude Code's built-in `ExitPlanMode`.
+    public static let planReviewToolName = PlanReview.toolName
+    public static let qualifiedPlanReviewToolName = PlanReview.qualifiedToolName
     /// Supervisor drive loop: block until worker events arrive, then drain them.
     public static let orchestraSuperviseToolName = "nucleic_supervise"
     public static let qualifiedOrchestraSuperviseToolName = "mcp__nucleic__nucleic_supervise"
@@ -1011,6 +1027,7 @@ public actor MCPApprovalServer {
     private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
     private var orchestraPlanHandlers: [String: OrchestraPlanServerHandler] = [:]
     private var askUserHandlers: [String: AskUserServerHandler] = [:]
+    private var planReviewHandlers: [String: PlanReviewServerHandler] = [:]
     private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
     private var orchestraArchiveSubsessionHandlers:
@@ -1135,6 +1152,7 @@ public actor MCPApprovalServer {
         boundTCPHost = nil
         boundUnixSocketPath = nil
         handlers.removeAll()
+        planReviewHandlers.removeAll()
         preToolUseHandlers.removeAll()
         hostExecHandlers.removeAll()
         copyArtifactHandlers.removeAll()
@@ -1250,6 +1268,12 @@ public actor MCPApprovalServer {
     /// affordance as Claude's built-in `AskUserQuestion`.
     public func registerAskUser(token: String, handler: @escaping AskUserServerHandler) {
         askUserHandlers[token] = handler
+    }
+
+    /// Register the cross-provider plan review tool. Like `nucleic_ask_user`, the handler owns
+    /// the blocking human round-trip; registration only advertises and routes the call.
+    public func registerPlanReview(token: String, handler: @escaping PlanReviewServerHandler) {
+        planReviewHandlers[token] = handler
     }
 
     /// Register the supervisor-side `nucleic_supervise` handler — advertises the tool and, on call,
@@ -1414,6 +1438,7 @@ public actor MCPApprovalServer {
         orchestraSubagentHandlers.removeValue(forKey: token)
         orchestraPlanHandlers.removeValue(forKey: token)
         askUserHandlers.removeValue(forKey: token)
+        planReviewHandlers.removeValue(forKey: token)
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
         orchestraArchiveSubsessionHandlers.removeValue(forKey: token)
@@ -1564,6 +1589,7 @@ public actor MCPApprovalServer {
             || orchestraSubagentHandlers[token] != nil
             || orchestraPlanHandlers[token] != nil
             || askUserHandlers[token] != nil
+            || planReviewHandlers[token] != nil
             || orchestraSuperviseHandlers[token] != nil
             || orchestraReplyToWorkerHandlers[token] != nil
             || orchestraArchiveSubsessionHandlers[token] != nil
@@ -2529,6 +2555,35 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Plan review — the same blocking three-way decision on every provider. It is
+            // deliberately separate from Orchestra's `nucleic_delegate_plan`: this tool asks the
+            // human to authorize implementation; the Orchestra tool dispatches approved work.
+            if planReviewHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.planReviewToolName),
+                        "description": .string(
+                            "Present a complete Markdown plan to the USER and BLOCK for their review "
+                                + "before implementation. Use this when planning is complete and user "
+                                + "approval is required. Pass the full plan in `plan`. Nucleic shows it "
+                                + "in the composer and Plan side panel with Accept, Revise, and Deny. "
+                                + "Returns decision=`approved`, `revise` (with feedback), or `denied`. "
+                                + "Only begin implementation after `approved`; on `revise`, update the "
+                                + "plan and call this tool again; on `denied`, do not implement it."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "plan": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "The complete proposed plan in Markdown, including validation "
+                                            + "and important risks or tradeoffs."),
+                                ]),
+                            ]),
+                            "required": .array([.string("plan")]),
+                        ]),
+                    ]))
+            }
             // Supervisor drive loop — advertised alongside nucleic_subagent. No readOnlyHint: this is
             // the single serializing wait the supervisor blocks on, not a concurrent sibling call.
             if orchestraSuperviseHandlers[token] != nil {
@@ -3087,6 +3142,26 @@ public actor MCPApprovalServer {
                 }
                 // Suspends until the human answers; cancelled by `unregister` if the run ends first.
                 let reply = await askUserHandler(AskUserCall(questions: questions, input: input))
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.planReviewToolName:
+                let input = arguments ?? .object([:])
+                guard let planReviewHandler = planReviewHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: PlanReviewResult.denied(
+                            message: "Plan review is not available in this session; do not treat the plan as approved.")
+                            .wireJSON())
+                }
+                guard let plan = PlanReview.plan(from: input) else {
+                    return toolResult(
+                        id: id,
+                        text: PlanReviewResult.denied(
+                            message: "No plan was submitted. Pass a non-empty Markdown `plan` and request review again.")
+                            .wireJSON())
+                }
+                // Suspends until the human accepts, requests a revision, or denies the plan.
+                let reply = await planReviewHandler(PlanReviewCall(plan: plan, input: input))
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraSuperviseToolName:

@@ -74,6 +74,9 @@ public actor ACPBackend: AgentBackend {
     /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
     /// container isolation Claude gets. `nil` → always host.
     private let containerManager: ContainerManager?
+    /// Dedicated loopback server for host-run ACP agents. Containerized agents instead share the
+    /// token-multiplexed server vended by `approvalServerRegistry`.
+    private let hostApprovalServer: MCPApprovalServer
     /// Provider-neutral Nucleic MCP handlers shared across every agent backend.
     private let nucleicToolRuntime: ClaudeCodeBackend
     /// Name of the container the current run execs in (for the teardown `finished` callback).
@@ -90,6 +93,8 @@ public actor ACPBackend: AgentBackend {
     /// The interceptor server + token for the current containerized run (for teardown unregister).
     private var interceptorServer: MCPApprovalServer?
     private var interceptorToken: String?
+    private var nucleicMCPURL: String?
+    private var ownsInterceptorServer = false
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -123,6 +128,7 @@ public actor ACPBackend: AgentBackend {
         conflictCoordinator: ConflictCoordinator? = nil,
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
+        approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
@@ -131,6 +137,7 @@ public actor ACPBackend: AgentBackend {
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
         self.containerManager = containerManager
+        self.hostApprovalServer = approvalServer
         self.nucleicToolRuntime = ClaudeCodeBackend(
             processHost: processHost, approvals: approvals,
             containerManager: containerManager, macVMManager: macVMManager,
@@ -302,12 +309,13 @@ public actor ACPBackend: AgentBackend {
                 // Git/gh/command interceptor: Grok's in-container shims POST observed ops to the
                 // shared per-container approval server (over the relayed socket, via the in-guest
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
-                // same observation Claude gets. Grok's approvals stay native ACP, so only the report
-                // routes are registered, not the MCP approve tool.
+                // same observation Claude gets. File/command approvals stay native ACP, while
+                // Nucleic-owned capability and human-decision tools use the MCP route below.
                 if let server = controlServer {
                     let token = UUID().uuidString
                     interceptorServer = server
                     interceptorToken = token
+                    nucleicMCPURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
                     await server.registerGitReport(token: token) { [weak self] call in
                         Task { await self?.handleGitReport(call) }
                     }
@@ -338,6 +346,18 @@ public actor ACPBackend: AgentBackend {
                     argv: [configuration.executable] + configuration.agent.launchArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
+                let token = UUID().uuidString
+                let port = try await hostApprovalServer.start(host: "127.0.0.1")
+                interceptorServer = hostApprovalServer
+                interceptorToken = token
+                nucleicMCPURL = "http://127.0.0.1:\(port)/mcp"
+                ownsInterceptorServer = true
+                await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
+                    [weak self] kind, nativeType in
+                    Task { await self?.emit(kind, nativeType: nativeType) }
+                }
+                await nucleicToolRuntime.registerNucleicTools(
+                    on: hostApprovalServer, token: token, run: run)
                 let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: configuration.agent.launchArgs,
@@ -517,8 +537,7 @@ public actor ACPBackend: AgentBackend {
     /// Advertise Nucleic MCP only inside a Control container. The in-guest HTTP endpoint is the
     /// control bridge, which relays over the session's vsock/Unix-socket control plane.
     private func nucleicMCPServers() -> JSONValue {
-        guard let token = interceptorToken else { return .array([]) }
-        let url = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
+        guard let token = interceptorToken, let url = nucleicMCPURL else { return .array([]) }
         return .array([
             .object([
                 "type": .string("http"),
@@ -599,8 +618,11 @@ public actor ACPBackend: AgentBackend {
             // other sessions in the box.
             await interceptorServer?.unregister(token: token)
             interceptorToken = nil
-            interceptorServer = nil
         }
+        if ownsInterceptorServer { await interceptorServer?.stop() }
+        ownsInterceptorServer = false
+        interceptorServer = nil
+        nucleicMCPURL = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil

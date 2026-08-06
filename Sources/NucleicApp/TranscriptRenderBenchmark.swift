@@ -99,8 +99,8 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
             {
                 return .answeredQuestion
             }
-            if call.name == ExitPlanMode.toolName,
-               ExitPlanMode.plan(from: call.input) != nil
+            if PlanReview.isPlanTool(call.name),
+               PlanReview.plan(from: call.input) != nil
             {
                 return .plan
             }
@@ -131,8 +131,8 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
         }
 
         func alwaysVisibleCardMarkdownBytes(_ call: ToolCall) -> Int {
-            if call.name == ExitPlanMode.toolName,
-               let plan = ExitPlanMode.plan(from: call.input)
+            if PlanReview.isPlanTool(call.name),
+               let plan = PlanReview.plan(from: call.input)
             {
                 return plan.markdown.utf8.count
             }

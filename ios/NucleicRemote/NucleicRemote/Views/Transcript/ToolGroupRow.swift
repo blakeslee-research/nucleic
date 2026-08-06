@@ -582,7 +582,8 @@ enum ToolGlyph {
         case "Task", "Agent", ToolGroup.orchestraSubagentToolName: return "person.2"
         case "TodoWrite": return "checklist"
         case "AskUserQuestion": return "questionmark.bubble"
-        case ExitPlanMode.toolName: return "list.bullet.clipboard"
+        case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
+            return "list.bullet.clipboard"
         case HostCommandSummary.hostExecToolName: return "desktopcomputer"
         // The VM/container tools each get their own glyph — a screen for computer-use, a box for
         // a container — so they don't all collapse into the generic wrench.

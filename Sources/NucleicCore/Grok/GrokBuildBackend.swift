@@ -392,12 +392,21 @@ public actor GrokBuildBackend: AgentBackend {
             }
         }
 
-        if let cached = await approvals.cachedDecision(toolName: toolName, input: input) {
+        let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
+            toolName: toolName)
+        if !requiresExplicitUserDecision,
+            let cached = await approvals.cachedDecision(toolName: toolName, input: input)
+        {
             return Self.hookDecision(cached.decision)
         }
         let risk = RiskClassifier.classify(toolName: toolName, input: input)
-        if risk == .readOnly { return .allow }
-        if NucleicApprovalPolicy.shouldAutoApprove(autoApprove: autoApprove, risk: risk) {
+        if risk == .readOnly, !requiresExplicitUserDecision {
+            return .allow
+        }
+        if NucleicApprovalPolicy.shouldAutoApprove(
+            autoApprove: autoApprove, risk: risk,
+            requiresExplicitUserDecision: requiresExplicitUserDecision)
+        {
             return .allow
         }
 

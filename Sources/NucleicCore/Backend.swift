@@ -839,6 +839,43 @@ public enum AskUserResult: Sendable, Equatable {
     }
 }
 
+/// The outcome returned to an agent blocked in Nucleic's provider-neutral plan-review tool.
+/// `revise` is intentionally distinct from `denied`: revision tells the agent to update and
+/// resubmit the plan, while denial withholds authorization and ends this review cycle.
+public enum PlanReviewResult: Sendable, Equatable {
+    case approved
+    case revise(feedback: String)
+    case denied(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .approved:
+            return JSONValue.object([
+                "ok": .bool(true),
+                "approved": .bool(true),
+                "decision": .string("approved"),
+                "message": .string("The user approved the plan. You may begin implementation."),
+            ]).canonicalString()
+        case .revise(let feedback):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "approved": .bool(false),
+                "decision": .string("revise"),
+                "feedback": .string(feedback),
+                "message": .string(
+                    "Revise the plan using the user's feedback and submit it for approval again. Do not implement yet."),
+            ]).canonicalString()
+        case .denied(let message):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "approved": .bool(false),
+                "decision": .string("denied"),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
 /// Spawns a worker for the supervisor and returns immediately with a tracking id (non-blocking).
 public typealias OrchestraSubagentSpawner =
     @MainActor @Sendable (OrchestraSubagentRequest) async -> OrchestraSubagentResult
@@ -905,7 +942,7 @@ enum NucleicApprovalPolicy {
     /// Tools whose purpose is to collect a deliberate user decision rather than merely request
     /// permission for an action. They must bypass both remembered allow rules and Auto mode.
     static func requiresExplicitUserDecision(toolName: String) -> Bool {
-        toolName == AskUserQuestion.toolName || toolName == ExitPlanMode.toolName
+        toolName == AskUserQuestion.toolName || PlanReview.isPlanTool(toolName)
     }
 
     static func shouldAutoApprove(

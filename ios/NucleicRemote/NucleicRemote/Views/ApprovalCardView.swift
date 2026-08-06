@@ -170,13 +170,22 @@ struct ApprovalCardView: View {
 struct ExitPlanModeApprovalCardView: View {
     @EnvironmentObject var store: RemoteStore
     let approval: ApprovalRequest
-    let plan: ExitPlanMode.Plan?
+    let plan: PlanReview.Plan?
     var availableHeight: CGFloat = 0
 
     @State private var revising = false
     @State private var feedback = ""
 
     private var canRespond: Bool { store.connectivity.isLive }
+    private var isLegacyExitPlanMode: Bool { approval.toolName == ExitPlanMode.toolName }
+    private var rejectionReason: String {
+        isLegacyExitPlanMode ? ExitPlanMode.rejectionReason : PlanReview.rejectionReason
+    }
+    private func revisionReason(_ feedback: String) -> String? {
+        isLegacyExitPlanMode
+            ? ExitPlanMode.revisionReason(feedback: feedback)
+            : PlanReview.revisionReason(feedback: feedback)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -193,13 +202,13 @@ struct ExitPlanModeApprovalCardView: View {
                 // Claude versions that don't include the plan Markdown in the permission payload
                 // still need the three-way review. State that plainly instead of degrading to the
                 // generic permission card (which would incorrectly offer Allow Always).
-                Text("Claude is ready to leave plan mode and begin implementation.")
+                Text("The agent is ready to begin implementation and is waiting for plan review.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
 
             if revising {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("What should Claude change?")
+                    Text("What should the agent change?")
                         .font(.footnote.weight(.semibold))
                     TextField(
                         "Describe the changes you want in the plan…",
@@ -219,13 +228,13 @@ struct ExitPlanModeApprovalCardView: View {
                     Button("Send Revision") { submitRevision() }
                         .frame(maxWidth: .infinity)
                         .buttonStyle(.borderedProminent)
-                        .disabled(!canRespond || ExitPlanMode.revisionReason(feedback: feedback) == nil)
+                        .disabled(!canRespond || revisionReason(feedback) == nil)
                         .keyboardShortcut(.defaultAction)
                 }
             } else {
                 HStack(spacing: 8) {
                     Button(role: .destructive) {
-                        store.respond(approval, .deny(reason: ExitPlanMode.rejectionReason))
+                        store.respond(approval, .deny(reason: rejectionReason))
                     } label: {
                         Text("Deny").frame(maxWidth: .infinity)
                     }
@@ -263,7 +272,7 @@ struct ExitPlanModeApprovalCardView: View {
     }
 
     private func submitRevision() {
-        guard let reason = ExitPlanMode.revisionReason(feedback: feedback) else { return }
+        guard let reason = revisionReason(feedback) else { return }
         store.respond(approval, .deny(reason: reason))
     }
 }

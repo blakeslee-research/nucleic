@@ -72,6 +72,7 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive subagent"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Question for supervisor"
         case MCPApprovalServer.askUserToolName:                 "Question for you"
+        case MCPApprovalServer.planReviewToolName:              "Plan review"
         case MCPApprovalServer.meshSendMessageToolName:         "Mesh message"
         case MCPApprovalServer.meshSubscribeTopicToolName:      "Mesh topic"
         case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message"
@@ -117,6 +118,7 @@ public enum SandboxToolDisplay {
         // Both of these park the session on a human, which is the one thing a "working" row that
         // said "Running…" would hide: nothing is going to move until someone answers.
         case MCPApprovalServer.askUserToolName:                 "Waiting on your answer…"
+        case MCPApprovalServer.planReviewToolName:              "Waiting for plan review…"
         case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message…"
         case MCPApprovalServer.meshSendMessageToolName:         "Sending a mesh message…"
         case MCPApprovalServer.meshSubscribeTopicToolName:      "Subscribing to a topic…"
@@ -152,6 +154,7 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a subagent")
         case MCPApprovalServer.orchestraAskSupervisorToolName:  ("asksupervisor", "Asked the supervisor")
         case MCPApprovalServer.askUserToolName:                 ("askuser", "Asked you")
+        case MCPApprovalServer.planReviewToolName:              ("planreview", "Presented a plan")
         case MCPApprovalServer.meshSendMessageToolName:         ("meshsend", "Sent a mesh message")
         case MCPApprovalServer.meshSubscribeTopicToolName:      ("meshsubscribe", "Subscribed to a topic")
         case MCPApprovalServer.meshWaitForMessageToolName:      ("meshwait", "Waited for a mesh message")
@@ -184,6 +187,7 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "questionmark.bubble"
         // Distinct from the supervisor's bubble: this one is pointed at a person.
         case MCPApprovalServer.askUserToolName:                 "person.crop.circle.badge.questionmark"
+        case MCPApprovalServer.planReviewToolName:              "list.bullet.clipboard"
         case MCPApprovalServer.meshSendMessageToolName:         "paperplane"
         case MCPApprovalServer.meshSubscribeTopicToolName:      "dot.radiowaves.left.and.right"
         case MCPApprovalServer.meshWaitForMessageToolName:      "tray.and.arrow.down"
@@ -269,6 +273,9 @@ public enum SandboxToolDisplay {
         // fallback would print.
         case MCPApprovalServer.askUserToolName:
             return questionSummary(input)
+
+        case MCPApprovalServer.planReviewToolName:
+            return arg("plan").map(singleLine)
 
         case MCPApprovalServer.meshSendMessageToolName:
             return messageSummary(input)

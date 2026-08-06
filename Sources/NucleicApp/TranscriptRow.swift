@@ -476,8 +476,8 @@ struct TranscriptRow: View, Equatable {
     /// carrying no plan text. The plan is on the call input, so the card shows whether or not the
     /// user has approved it yet.
     private func planCard(call: ToolCall) -> ExitPlanModeCard? {
-        guard call.name == ExitPlanMode.toolName,
-              let plan = ExitPlanMode.plan(from: call.input)
+        guard PlanReview.isPlanTool(call.name),
+              let plan = PlanReview.plan(from: call.input)
         else { return nil }
         return ExitPlanModeCard(plan: plan)
     }
@@ -609,7 +609,8 @@ struct TranscriptRow: View, Equatable {
         case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraSubagentToolName: "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
-        case ExitPlanMode.toolName: "list.bullet.clipboard"
+        case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
+            "list.bullet.clipboard"
         // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
         // approval card and the in-chat `HostExecToolCard` use, so it reads alike everywhere.
         case MCPApprovalServer.qualifiedHostExecToolName: "desktopcomputer"

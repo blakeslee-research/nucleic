@@ -1077,6 +1077,16 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return await self.handleAskUserCall(call)
             }
         }
+        // The provider-neutral ExitPlanMode counterpart. Unlike ordinary questions, plan approval
+        // is available to every agent, including managed workers, so they all reach the user through
+        // one explicit Accept / Revise / Deny interface.
+        await server.registerPlanReview(token: token) { [weak self] call in
+            guard let self else {
+                return .denied(
+                    message: "The session ended before the plan could be reviewed; do not implement it.")
+            }
+            return await self.handlePlanReviewCall(call)
+        }
         if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
             await server.registerOrchestraReplyToWorker(token: token) { call in
                 let request = OrchestraReplyRequest(
@@ -1607,12 +1617,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.orchestraActive, run.orchestraPlanHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraPlanToolName)
             }
-            // `nucleic_ask_user` — pre-allowed so the call reaches our handler, which raises the
-            // question card itself. Gating it on the permission path would put an approval prompt in
-            // front of an approval prompt. Present for every non-worker run (see registerNucleicTools).
+            // Human-decision tools are pre-allowed so calls reach their handlers, which raise the
+            // actual question/plan card. Gating them here would put an approval prompt in front of
+            // an approval prompt. Ordinary questions remain supervisor-routed for workers; plan
+            // review is intentionally available to every agent.
             if run.orchestraAskSupervisorHandler == nil {
                 allowedTools.append(MCPApprovalServer.qualifiedAskUserToolName)
             }
+            allowedTools.append(MCPApprovalServer.qualifiedPlanReviewToolName)
             // Supervisor drive/reply tools — pre-allowed so they reach our handlers directly, like the
             // spawner (they suspend/mutate the worker channel, never the permission path).
             if run.orchestraActive, run.orchestraSuperviseHandler != nil {
@@ -2443,7 +2455,42 @@ public actor ClaudeCodeBackend: AgentBackend {
             + "Nucleic's lifecycle-aware cross-turn wake mechanism."
     }
 
-    // MARK: - Ask-the-user bridge (nucleic_ask_user)
+    // MARK: - Human-decision bridges
+
+    /// Present an agent's Markdown plan through the shared approval coordinator and translate the
+    /// ordinary Nucleic decision back into the plan tool's explicit three-way result.
+    private func handlePlanReviewCall(
+        _ call: MCPApprovalServer.PlanReviewCall
+    ) async -> PlanReviewResult {
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: nil,
+            toolName: PlanReview.toolName,
+            input: call.input,
+            title: "Review plan",
+            risk: .readOnly,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .allow, .allowAlways:
+            return .approved
+        case .deny(let reason):
+            if let feedback = PlanReview.revisionFeedback(from: reason) {
+                return .revise(feedback: feedback)
+            }
+            return .denied(
+                message: reason ?? "The user denied the plan. Do not begin implementation.")
+        case .cancelRun:
+            interruptRequested = true
+            handle?.sendSignal(SIGINT)
+            return .denied(message: "The user cancelled the run. Do not begin implementation.")
+        }
+    }
 
     /// Put the agent's multiple-choice questions in front of the human and block until they answer —
     /// Nucleic's provider-neutral `AskUserQuestion`.

@@ -67,6 +67,10 @@ struct PaneledChatView: View {
             subagentsSubtitle
         case .nashViewer:
             nashViewerSubtitle
+        case .plan:
+            PlanPanel.latestPlan(
+                events: store.openTranscript, approvals: store.openApprovals) == nil
+                ? "No plan presented" : "Current proposal"
         }
     }
 
@@ -109,7 +113,8 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal, .vmMonitor, .subagents, .nashViewer: AnyView(EmptyView())
+        case .fileExplorer, .terminal, .vmMonitor, .subagents, .nashViewer, .plan:
+            AnyView(EmptyView())
         }
     }
 

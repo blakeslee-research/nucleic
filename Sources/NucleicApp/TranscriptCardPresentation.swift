@@ -529,8 +529,8 @@ struct TranscriptCardPresentationBuilder {
                 questionAnswer = .init(questions: questions, answers: answers)
             }
         }
-        if kind == .generic, call.name == ExitPlanMode.toolName,
-           let parsed = ExitPlanMode.plan(from: call.input) {
+        if kind == .generic, PlanReview.isPlanTool(call.name),
+           let parsed = PlanReview.plan(from: call.input) {
             kind = .plan
             plan = parsed
             markdown = [parsed.markdown]

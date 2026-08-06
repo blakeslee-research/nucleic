@@ -3035,7 +3035,7 @@ struct SessionDetailView: View {
         if let approval = store.openApprovals.first {
             switch approval.toolName {
             case AskUserQuestion.toolName: return "Waiting for answers…"
-            case ExitPlanMode.toolName: return "Waiting for plan review…"
+            case ExitPlanMode.toolName, PlanReview.toolName: return "Waiting for plan review…"
             default: return "Waiting for approval…"
             }
         }
@@ -5002,6 +5002,7 @@ private struct AnimatedEllipsis: View {
 
 struct ApprovalBar: View {
     @Environment(AppStore.self) private var store
+    @Environment(PanelLayoutStore.self) private var panels
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let request: ApprovalRequest
@@ -5132,9 +5133,9 @@ struct ApprovalBar: View {
     /// The plan of an `ExitPlanMode` request, when this is one — the agent presenting the plan it
     /// wrote and asking to leave plan mode. Rendered as the formatted-Markdown plan card instead of
     /// the escaped-JSON blob the generic detail box would show. Nil for any other tool.
-    private var planToApprove: ExitPlanMode.Plan? {
-        guard request.toolName == ExitPlanMode.toolName else { return nil }
-        return ExitPlanMode.plan(from: request.input)
+    private var planToApprove: PlanReview.Plan? {
+        guard PlanReview.isPlanTool(request.toolName) else { return nil }
+        return PlanReview.plan(from: request.input)
     }
 
     /// Whether a structured card carries the request's detail — when one does, the title row
@@ -5147,7 +5148,18 @@ struct ApprovalBar: View {
     /// Kept separate from `planToApprove`: newer Claude builds may omit the Markdown from the
     /// permission payload. The review must still expose only Accept / Deny / Revise and must never
     /// fall back to generic Allow Always behavior just because there is no renderable plan body.
-    private var isExitPlanMode: Bool { request.toolName == ExitPlanMode.toolName }
+    private var isPlanReview: Bool { PlanReview.isPlanTool(request.toolName) }
+    private var isLegacyExitPlanMode: Bool { request.toolName == ExitPlanMode.toolName }
+
+    private var planRejectionReason: String {
+        isLegacyExitPlanMode ? ExitPlanMode.rejectionReason : PlanReview.rejectionReason
+    }
+
+    private func planRevisionReason(_ feedback: String) -> String? {
+        isLegacyExitPlanMode
+            ? ExitPlanMode.revisionReason(feedback: feedback)
+            : PlanReview.revisionReason(feedback: feedback)
+    }
 
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
@@ -5229,6 +5241,17 @@ struct ApprovalBar: View {
                 // An `ExitPlanMode` call: render the plan the agent presents as formatted Markdown
                 // (the same card the transcript shows), instead of the raw `{"plan": …}` JSON.
                 ExitPlanModeCard(plan: planToApprove, maxContentHeight: 400)
+                HStack {
+                    Spacer()
+                    Button {
+                        panels.revealPlan()
+                    } label: {
+                        Label("View in side panel", systemImage: "sidebar.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Keep the rich plan visible beside the chat")
+                }
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
@@ -5237,9 +5260,9 @@ struct ApprovalBar: View {
                 // title (a short command the title already shows in full needs no echo).
                 ApprovalDetailBox(text: detail)
             }
-            if isExitPlanMode, revisingPlan {
+            if isPlanReview, revisingPlan {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("What should Claude change?")
+                    Text("What should the agent change?")
                         .font(.subheadline.weight(.semibold))
                     TextField(
                         "Describe the changes you want in the plan…",
@@ -5250,7 +5273,7 @@ struct ApprovalBar: View {
                 }
             }
             HStack(spacing: 8) {
-                if isExitPlanMode {
+                if isPlanReview {
                     if revisingPlan {
                         Button("Cancel") {
                             planRevision = ""
@@ -5260,10 +5283,10 @@ struct ApprovalBar: View {
                         Button("Send Revision") { submitPlanRevision() }
                             .keyboardShortcut(.defaultAction)
                             .buttonStyle(.borderedProminent)
-                            .disabled(ExitPlanMode.revisionReason(feedback: planRevision) == nil)
+                            .disabled(planRevisionReason(planRevision) == nil)
                     } else {
                         Button("Deny") {
-                            respond(.deny(reason: ExitPlanMode.rejectionReason))
+                            respond(.deny(reason: planRejectionReason))
                         }
                         Spacer()
                         Button("Revise") { revisingPlan = true }
@@ -5346,7 +5369,7 @@ struct ApprovalBar: View {
     }
 
     private func submitPlanRevision() {
-        guard let reason = ExitPlanMode.revisionReason(feedback: planRevision) else { return }
+        guard let reason = planRevisionReason(planRevision) else { return }
         respond(.deny(reason: reason))
     }
 }

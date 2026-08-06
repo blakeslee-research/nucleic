@@ -31,6 +31,8 @@ struct PanelHost: View {
             SubagentsPanel(session: session)
         case .nashViewer:
             NashViewerPanel(session: session)
+        case .plan:
+            PlanPanel(session: session)
         }
     }
 
