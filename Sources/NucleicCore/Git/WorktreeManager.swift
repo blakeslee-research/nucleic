@@ -906,18 +906,18 @@ public actor GitWorktreeManager: WorktreeManaging {
         // is the one git identity. A no-op when no Managed Git credential is configured.
         let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
-        // Network push: allow honest slowness (large pack, slow link) beyond the local-op bound.
-        try await git.checked(
-            ["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv, timeout: 600)
-
         let remoteURL = (try? await git.checked(["remote", "get-url", "origin"], in: worktree.path, env: pushEnv))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard let repoID = GitHubRepoID.from(remoteURL: remoteURL) else {
             // Neither the structured API (needs an owner/name) nor `gh pr create` (GitHub-only) can
             // do anything useful with a non-GitHub or unresolvable remote — fail fast and typed
-            // rather than letting `gh` produce an opaque shell error.
+            // rather than letting `gh` produce an opaque shell error. Checked *before* the push so a
+            // non-GitHub remote is never pushed to by a flow that cannot finish.
             throw GitHubAPIError.invalidRepoRemote(remoteURL)
         }
+        // Network push: allow honest slowness (large pack, slow link) beyond the local-op bound.
+        try await git.checked(
+            ["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv, timeout: 600)
 
         if GitHubCredentialStore.loadToken() != nil {
             let client = githubClient ?? GitHubAPIClient()

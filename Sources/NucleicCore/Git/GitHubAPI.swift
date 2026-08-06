@@ -4,6 +4,18 @@ import Foundation
 import FoundationNetworking
 #endif
 
+/// A one-shot session delegate used by raw downloads. GitHub's API responds with a signed storage
+/// URL, and following that redirect with the API's Authorization header makes storage reject it.
+private final class GitHubNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Nucleic's GitHub REST client — the read/write half of first-class GitHub integration, next to
 /// ``GitHubOAuth`` (which gets the token) and ``GitHubCredentialStore`` (which holds it).
 ///
@@ -36,6 +48,10 @@ public actor GitHubAPIClient {
     /// ``GitHubOAuth/Transport`` so a test double can serve both.
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
+    /// A round-trip that must not automatically follow redirects. Used for signed storage
+    /// downloads so the second request can be rebuilt without GitHub authentication headers.
+    public typealias RawTransport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+
     public static let baseURL = URL(string: "https://api.github.com")!
 
     /// The media type that pins responses to GitHub's current REST shape.
@@ -61,6 +77,7 @@ public actor GitHubAPIClient {
 
     private let tokenProvider: @Sendable () -> String?
     private let transport: Transport
+    private let rawTransport: RawTransport
     private let now: @Sendable () -> Date
     /// Injected wait. The client itself never retries (see the note above); this is here so a
     /// caller-supplied backoff and the client share one clock in tests.
@@ -69,11 +86,13 @@ public actor GitHubAPIClient {
     public init(
         tokenProvider: @escaping @Sendable () -> String? = { GitHubCredentialStore.loadToken() },
         transport: @escaping Transport = GitHubAPIClient.liveTransport,
+        rawTransport: @escaping RawTransport = GitHubAPIClient.liveRawTransport,
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = GitHubAPIClient.liveSleep
     ) {
         self.tokenProvider = tokenProvider
         self.transport = transport
+        self.rawTransport = rawTransport
         self.now = now
         self.sleep = sleep
     }
@@ -105,6 +124,7 @@ public actor GitHubAPIClient {
     public func clearCaches() {
         etagCache.removeAll()
         grantedScopes = nil
+        rateLimit = nil
     }
 
     // MARK: - User
@@ -161,6 +181,99 @@ public actor GitHubAPIClient {
         var body: [String: Any] = ["name": name, "private": isPrivate]
         if let description, !description.isEmpty { body["description"] = description }
         return try await send(GitHubRepository.self, "POST", path: "/user/repos", body: body)
+    }
+
+    /// Delete a branch ref. Slashes remain path separators, matching GitHub's ref routes.
+    public func deleteBranch(_ id: GitHubRepoID, name: String) async throws {
+        try await sendVoid(
+            "DELETE",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/git/refs/heads/\(Self.escapeRef(name))")
+    }
+
+    public func createBranch(_ id: GitHubRepoID, name: String, fromSHA: String) async throws {
+        try await sendVoid(
+            "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/git/refs",
+            body: ["ref": "refs/heads/\(name)", "sha": fromSHA])
+    }
+
+    public func listReleases(
+        _ id: GitHubRepoID,
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubRelease] {
+        try await getPaged(
+            GitHubRelease.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/releases",
+            perPage: perPage, pageCap: pageCap)
+    }
+
+    public func createRelease(
+        _ id: GitHubRepoID,
+        tagName: String,
+        targetCommitish: String?,
+        name: String?,
+        body: String?,
+        draft: Bool,
+        prerelease: Bool,
+        generateReleaseNotes: Bool
+    ) async throws -> GitHubRelease {
+        var payload: [String: Any] = [
+            "tag_name": tagName,
+            "draft": draft,
+            "prerelease": prerelease,
+            "generate_release_notes": generateReleaseNotes,
+        ]
+        if let targetCommitish { payload["target_commitish"] = targetCommitish }
+        if let name { payload["name"] = name }
+        if let body { payload["body"] = body }
+        return try await send(
+            GitHubRelease.self, "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/releases",
+            body: payload)
+    }
+
+    public func listTags(
+        _ id: GitHubRepoID,
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubTag] {
+        try await getPaged(
+            GitHubTag.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/tags",
+            perPage: perPage, pageCap: pageCap)
+    }
+
+    /// Packages are owner-scoped in GitHub's API. Query each package ecosystem and retain only
+    /// entries explicitly linked to this repository; an unlinked owner package must never be
+    /// guessed into the result.
+    public func listPackagesForRepository(_ id: GitHubRepoID) async throws -> [GitHubPackage] {
+        let types = ["container", "docker", "npm", "maven", "nuget", "rubygems"]
+        var packages: [GitHubPackage] = []
+        for type in types {
+            let query = [URLQueryItem(name: "package_type", value: type)]
+            do {
+                packages += try await getPaged(
+                    GitHubPackage.self, path: "/orgs/\(Self.escape(id.owner))/packages",
+                    query: query)
+            } catch let error as GitHubAPIError {
+                guard case .notFound = error else {
+                    if Self.isToleratedPackageAccessError(error) { continue }
+                    throw error
+                }
+                do {
+                    packages += try await getPaged(
+                        GitHubPackage.self, path: "/users/\(Self.escape(id.owner))/packages",
+                        query: query)
+                } catch let fallback as GitHubAPIError {
+                    if Self.isToleratedPackageAccessError(fallback) { continue }
+                    throw fallback
+                }
+            }
+        }
+        return packages.filter {
+            $0.repositoryFullName?.caseInsensitiveCompare(id.fullName) == .orderedSame
+        }
     }
 
     // MARK: - Pull requests
@@ -309,6 +422,127 @@ public actor GitHubAPIClient {
             perPage: perPage, pageCap: pageCap)
     }
 
+    public func listPullRequestFiles(
+        _ id: GitHubRepoID,
+        number: Int,
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubPullRequestFile] {
+        try await getPaged(
+            GitHubPullRequestFile.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/files",
+            perPage: perPage, pageCap: pageCap)
+    }
+
+    public func listPullRequestCommits(
+        _ id: GitHubRepoID,
+        number: Int,
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubPullRequestCommit] {
+        try await getPaged(
+            GitHubPullRequestCommit.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/commits",
+            perPage: perPage, pageCap: pageCap)
+    }
+
+    public func listIssueComments(
+        _ id: GitHubRepoID,
+        number: Int,
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubIssueComment] {
+        try await getPaged(
+            GitHubIssueComment.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/issues/\(number)/comments",
+            perPage: perPage, pageCap: pageCap)
+    }
+
+    public func createIssueComment(
+        _ id: GitHubRepoID, number: Int, body: String
+    ) async throws -> GitHubIssueComment {
+        try await send(
+            GitHubIssueComment.self, "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/issues/\(number)/comments",
+            body: ["body": body])
+    }
+
+    public func listReviewComments(
+        _ id: GitHubRepoID,
+        number: Int,
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubReviewComment] {
+        try await getPaged(
+            GitHubReviewComment.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/comments",
+            perPage: perPage, pageCap: pageCap)
+    }
+
+    public func submitReview(
+        _ id: GitHubRepoID,
+        number: Int,
+        event: GitHubReviewEvent,
+        body: String?
+    ) async throws -> GitHubReview {
+        if event == .comment || event == .requestChanges,
+           body?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            throw GitHubAPIError.http(
+                status: 422, message: "A \(event.rawValue) review requires a non-empty body.")
+        }
+        var payload: [String: Any] = ["event": event.rawValue]
+        if let body { payload["body"] = body }
+        return try await send(
+            GitHubReview.self, "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/reviews",
+            body: payload)
+    }
+
+    public func listRequestedReviewers(
+        _ id: GitHubRepoID, number: Int
+    ) async throws -> GitHubRequestedReviewers {
+        try await get(
+            GitHubRequestedReviewers.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/requested_reviewers")
+    }
+
+    public func requestReviewers(
+        _ id: GitHubRepoID, number: Int, reviewers: [String]
+    ) async throws -> GitHubPullRequest {
+        try await send(
+            GitHubPullRequest.self, "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/requested_reviewers",
+            body: ["reviewers": reviewers])
+    }
+
+    /// REST cannot change a PR's draft state, so this uses the corresponding GraphQL mutation and
+    /// the PR's global `node_id`.
+    public func setPullRequestDraft(
+        _ id: GitHubRepoID, nodeID: String, draft: Bool
+    ) async throws {
+        let mutationName = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview"
+        let mutation = """
+            mutation SetPullRequestDraft($pullRequestId: ID!) {
+              \(mutationName)(input: {pullRequestId: $pullRequestId}) {
+                pullRequest { id isDraft }
+              }
+            }
+            """
+        let url = try Self.url(path: "/graphql", query: [])
+        let (data, response) = try await perform(
+            "POST", url: url,
+            body: try Self.encode([
+                "query": mutation,
+                "variables": ["pullRequestId": nodeID],
+            ]))
+        let result = try Self.decode(GraphQLResponse.self, from: data)
+        if let errors = result.errors, !errors.isEmpty {
+            throw GitHubAPIError.http(
+                status: response.statusCode,
+                message: errors.map(\.message).joined(separator: " "))
+        }
+    }
+
     // MARK: - Checks
 
     /// The CI verdict for a ref, from **both** of GitHub's check surfaces.
@@ -365,6 +599,52 @@ public actor GitHubAPIClient {
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)")
     }
 
+    public func listWorkflowRunJobs(
+        _ id: GitHubRepoID, runID: Int, perPage: Int = 100,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubWorkflowJob] {
+        try await getWrappedPaged(
+            GitHubWorkflowJobList.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/jobs",
+            perPage: perPage, pageCap: pageCap, elements: { $0.jobs })
+    }
+
+    /// Download a job log from GitHub's signed storage URL and keep the tail, where failures and
+    /// summaries normally live.
+    public func jobLogs(
+        _ id: GitHubRepoID, jobID: Int, maxBytes: Int = 2_000_000
+    ) async throws -> String {
+        let data = try await rawDownload(
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/jobs/\(jobID)/logs",
+            rangeSuffixBytes: maxBytes)
+        var tail = Data(data.suffix(max(0, maxBytes)))
+        while let first = tail.first, first & 0b1100_0000 == 0b1000_0000 {
+            tail.removeFirst()
+        }
+        return String(decoding: tail, as: UTF8.self)
+    }
+
+    public func rerunFailedJobs(_ id: GitHubRepoID, runID: Int) async throws {
+        try await sendVoid(
+            "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/rerun-failed-jobs")
+    }
+
+    public func listRunArtifacts(
+        _ id: GitHubRepoID, runID: Int, perPage: Int = 100,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubArtifact] {
+        try await getWrappedPaged(
+            GitHubArtifactList.self,
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/artifacts",
+            perPage: perPage, pageCap: pageCap, elements: { $0.artifacts })
+    }
+
+    public func downloadArtifact(_ id: GitHubRepoID, artifactID: Int) async throws -> Data {
+        try await rawDownload(
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/artifacts/\(artifactID)/zip")
+    }
+
     /// Trigger a `workflow_dispatch` workflow. `workflowID` is either the numeric id or the file
     /// name (`ci.yml`) — GitHub accepts both in the path. Answers 204 with no body on success.
     ///
@@ -398,6 +678,14 @@ public actor GitHubAPIClient {
 
     // MARK: - Request plumbing
 
+    private struct GraphQLResponse: Decodable, Sendable {
+        let errors: [GraphQLError]?
+    }
+
+    private struct GraphQLError: Decodable, Sendable {
+        let message: String
+    }
+
     private func get<T: Decodable & Sendable>(
         _ type: T.Type, path: String, query: [URLQueryItem] = []
     ) async throws -> T {
@@ -423,6 +711,49 @@ public actor GitHubAPIClient {
         _ = try await perform(method, url: url, body: try Self.encode(body))
     }
 
+    /// Download through GitHub's redirect without ever forwarding API authentication to storage.
+    /// `rawTransport` deliberately stops redirects, making both hops observable in tests and
+    /// allowing each redirected request to be rebuilt from an empty `URLRequest`.
+    private func rawDownload(path: String, rangeSuffixBytes: Int? = nil) async throws -> Data {
+        guard let token = tokenProvider()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty
+        else { throw GitHubAPIError.notAuthenticated }
+
+        let apiURL = try Self.url(path: path, query: [])
+        var request = URLRequest(url: apiURL)
+        request.httpMethod = "GET"
+        request.setValue(Self.acceptHeader, forHTTPHeaderField: "Accept")
+        request.setValue(Self.apiVersion, forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        for hop in 0...5 {
+            let data: Data
+            let response: HTTPURLResponse
+            do {
+                (data, response) = try await rawTransport(request)
+            } catch {
+                throw GitHubAPIError.transport(String(describing: error))
+            }
+            if hop == 0 { ingest(response) }
+            if (200..<300).contains(response.statusCode) { return data }
+            if (300..<400).contains(response.statusCode),
+               let location = Self.header("Location", in: response),
+               let redirected = URL(string: location, relativeTo: response.url ?? request.url)?.absoluteURL {
+                // Intentionally plain: the signed URL is its own credential, and storage rejects
+                // GitHub's Authorization header. This also drops API-specific Accept/version data.
+                request = URLRequest(url: redirected)
+                request.httpMethod = "GET"
+                if let rangeSuffixBytes, rangeSuffixBytes > 0 {
+                    request.setValue("bytes=-\(rangeSuffixBytes)", forHTTPHeaderField: "Range")
+                }
+                continue
+            }
+            throw mapError(status: response.statusCode, data: data, response: response)
+        }
+        throw GitHubAPIError.transport("too many redirects while downloading from GitHub")
+    }
+
     /// Fetch every page of a list endpoint, following `Link: rel="next"` up to `pageCap`.
     ///
     /// Stopping at the cap is silent by design at this layer — the caller picked the cap, and the
@@ -440,6 +771,29 @@ public actor GitHubAPIClient {
         while pages < max(1, pageCap) {
             let (data, response) = try await perform("GET", url: url, body: nil)
             results += try Self.decode([T].self, from: data)
+            pages += 1
+            guard let next = Self.nextPageURL(from: Self.header("Link", in: response)) else { break }
+            url = next
+        }
+        return results
+    }
+
+    /// Fetch every page of an endpoint whose items live inside a top-level response object.
+    private func getWrappedPaged<Page: Decodable & Sendable, Element: Sendable>(
+        _ type: Page.Type, path: String, query: [URLQueryItem] = [],
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap,
+        elements: (Page) -> [Element]
+    ) async throws -> [Element] {
+        var url = try Self.url(
+            path: path,
+            query: query + [URLQueryItem(
+                name: "per_page", value: String(min(100, max(1, perPage))))])
+        var results: [Element] = []
+        var pages = 0
+        while pages < max(1, pageCap) {
+            let (data, response) = try await perform("GET", url: url, body: nil)
+            results += elements(try Self.decode(type, from: data))
             pages += 1
             guard let next = Self.nextPageURL(from: Self.header("Link", in: response)) else { break }
             url = next
@@ -707,6 +1061,19 @@ public actor GitHubAPIClient {
         message.lowercased().contains("already exists")
     }
 
+    /// Package endpoints commonly hide an unavailable owner/type combination behind 403 or 404.
+    /// A real rate-limit response remains fatal rather than looking like an empty package list.
+    static func isToleratedPackageAccessError(_ error: GitHubAPIError) -> Bool {
+        switch error {
+        case .notFound, .insufficientScopes:
+            return true
+        case .http(let status, _):
+            return status == 403 || status == 404
+        default:
+            return false
+        }
+    }
+
     // MARK: - Live defaults
 
     /// The default `Transport`: a `URLSession` round-trip wrapped in a continuation so it compiles
@@ -715,6 +1082,30 @@ public actor GitHubAPIClient {
     public static let liveTransport: Transport = { request in
         try await withCheckedThrowingContinuation { continuation in
             let task = URLSession.shared.dataTask(with: request) { data, response, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    continuation.resume(
+                        throwing: GitHubAPIError.transport("no HTTP response"))
+                    return
+                }
+                continuation.resume(returning: (data ?? Data(), http))
+            }
+            task.resume()
+        }
+    }
+
+    /// The raw transport stops at redirects. The caller then creates a fresh request for the
+    /// signed storage URL, which is the only reliable way to guarantee Authorization is absent.
+    public static let liveRawTransport: RawTransport = { request in
+        try await withCheckedThrowingContinuation { continuation in
+            let delegate = GitHubNoRedirectDelegate()
+            let session = URLSession(
+                configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            let task = session.dataTask(with: request) { data, response, error in
+                defer { session.finishTasksAndInvalidate() }
                 if let error {
                     continuation.resume(throwing: error)
                     return

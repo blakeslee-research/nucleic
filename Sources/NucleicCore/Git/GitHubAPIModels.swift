@@ -176,8 +176,11 @@ public struct GitHubRateLimit: Sendable, Equatable {
         self.observedAt = observedAt
     }
 
-    /// True when the window is spent — the next request is a 403 waiting to happen.
-    public var isExhausted: Bool { (remaining ?? 1) <= 0 }
+    /// True while the current window is spent. Once `resetAt` passes the observation is stale and
+    /// must not keep polling suspended forever.
+    public func isExhausted(at now: Date) -> Bool {
+        (remaining ?? 1) <= 0 && resetAt.map { now < $0 } == true
+    }
 }
 
 // MARK: - User
@@ -308,6 +311,8 @@ public struct GitHubPullRequestRef: Decodable, Sendable, Equatable {
 public struct GitHubPullRequest: Decodable, Sendable, Equatable {
     public let number: Int
     public let id: Int?
+    /// GraphQL's global node id, needed for mutations REST does not expose (such as draft toggles).
+    public let nodeID: String?
     public let title: String
     public let body: String?
     /// `open` or `closed`. Kept as a raw string so an unforeseen value can't fail the decode;
@@ -335,6 +340,7 @@ public struct GitHubPullRequest: Decodable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case number, id, title, body, state, draft, merged, mergeable, head, base, user
         case additions, deletions
+        case nodeID = "node_id"
         case mergeableState = "mergeable_state"
         case htmlURL = "html_url"
         case changedFiles = "changed_files"
@@ -349,6 +355,131 @@ public struct GitHubPullRequest: Decodable, Sendable, Equatable {
     public var isOpen: Bool { state == GitHubPullRequestState.open.rawValue }
 }
 
+public struct GitHubPullRequestFile: Decodable, Sendable, Equatable {
+    public let filename: String
+    public let status: String
+    public let additions: Int
+    public let deletions: Int
+    public let changes: Int
+    public let patch: String?
+    public let previousFilename: String?
+    public let sha: String?
+    public let blobURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case filename, status, additions, deletions, changes, patch, sha
+        case previousFilename = "previous_filename"
+        case blobURL = "blob_url"
+    }
+}
+
+public struct GitHubPullRequestCommit: Decodable, Sendable, Equatable {
+    public let sha: String
+    public let message: String
+    public let authorName: String?
+    public let authorDate: Date?
+    public let authorLogin: String?
+    public let htmlURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sha, commit, author
+        case htmlURL = "html_url"
+    }
+
+    private struct Commit: Decodable {
+        let message: String
+        let author: CommitAuthor?
+
+        enum CodingKeys: String, CodingKey {
+            case message, author
+        }
+    }
+
+    private struct CommitAuthor: Decodable {
+        let name: String?
+        let date: Date?
+
+        enum CodingKeys: String, CodingKey {
+            case name, date
+        }
+    }
+
+    private struct Login: Decodable {
+        let login: String?
+
+        enum CodingKeys: String, CodingKey {
+            case login
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        sha = try values.decode(String.self, forKey: .sha)
+        let detail = try values.decode(Commit.self, forKey: .commit)
+        message = detail.message
+        authorName = detail.author?.name
+        authorDate = detail.author?.date
+        authorLogin = try values.decodeIfPresent(Login.self, forKey: .author)?.login
+        htmlURL = try values.decodeIfPresent(String.self, forKey: .htmlURL)
+    }
+}
+
+public struct GitHubIssueComment: Decodable, Sendable, Equatable {
+    public let id: Int64
+    public let body: String
+    public let user: GitHubUser?
+    public let createdAt: Date
+    public let updatedAt: Date?
+    public let htmlURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, body, user
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case htmlURL = "html_url"
+    }
+}
+
+public struct GitHubReviewComment: Decodable, Sendable, Equatable {
+    public let id: Int64
+    public let body: String
+    public let path: String
+    public let line: Int?
+    public let originalLine: Int?
+    public let diffHunk: String?
+    public let user: GitHubUser?
+    public let createdAt: Date
+    public let inReplyToID: Int64?
+    public let htmlURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, body, path, line, user
+        case originalLine = "original_line"
+        case diffHunk = "diff_hunk"
+        case createdAt = "created_at"
+        case inReplyToID = "in_reply_to_id"
+        case htmlURL = "html_url"
+    }
+}
+
+public struct GitHubRequestedReviewers: Decodable, Sendable, Equatable {
+    public let users: [GitHubUser]
+    public let teams: [GitHubTeam]
+
+    enum CodingKeys: String, CodingKey {
+        case users, teams
+    }
+}
+
+public struct GitHubTeam: Decodable, Sendable, Equatable {
+    public let name: String
+    public let slug: String
+
+    enum CodingKeys: String, CodingKey {
+        case name, slug
+    }
+}
+
 /// The result of `PUT /pulls/{n}/merge`. A refused merge throws ``GitHubAPIError/notMergeable(reason:)``
 /// rather than arriving here with `merged: false`.
 public struct GitHubMergeResult: Decodable, Sendable, Equatable {
@@ -358,6 +489,12 @@ public struct GitHubMergeResult: Decodable, Sendable, Equatable {
 }
 
 // MARK: - Reviews
+
+public enum GitHubReviewEvent: String, Sendable {
+    case approve = "APPROVE"
+    case requestChanges = "REQUEST_CHANGES"
+    case comment = "COMMENT"
+}
 
 public struct GitHubReview: Decodable, Sendable, Equatable {
     public let id: Int
@@ -660,5 +797,183 @@ public struct GitHubWorkflowRunList: Decodable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case totalCount = "total_count"
         case workflowRuns = "workflow_runs"
+    }
+}
+
+public struct GitHubWorkflowJob: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let runID: Int?
+    public let name: String
+    public let status: String
+    public let conclusion: String?
+    public let startedAt: Date?
+    public let completedAt: Date?
+    public let htmlURL: String?
+    public let steps: [GitHubWorkflowStep]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, status, conclusion, steps
+        case runID = "run_id"
+        case startedAt = "started_at"
+        case completedAt = "completed_at"
+        case htmlURL = "html_url"
+    }
+}
+
+public struct GitHubWorkflowStep: Decodable, Sendable, Equatable {
+    public let name: String
+    public let status: String
+    public let conclusion: String?
+    public let number: Int
+    public let startedAt: Date?
+    public let completedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case name, status, conclusion, number
+        case startedAt = "started_at"
+        case completedAt = "completed_at"
+    }
+}
+
+public struct GitHubWorkflowJobList: Decodable, Sendable, Equatable {
+    public let totalCount: Int?
+    public let jobs: [GitHubWorkflowJob]
+
+    enum CodingKeys: String, CodingKey {
+        case jobs
+        case totalCount = "total_count"
+    }
+}
+
+public struct GitHubArtifact: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let name: String
+    public let sizeInBytes: Int
+    public let expired: Bool
+    public let createdAt: Date?
+    public let archiveDownloadURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, expired
+        case sizeInBytes = "size_in_bytes"
+        case createdAt = "created_at"
+        case archiveDownloadURL = "archive_download_url"
+    }
+}
+
+public struct GitHubArtifactList: Decodable, Sendable, Equatable {
+    public let totalCount: Int?
+    public let artifacts: [GitHubArtifact]
+
+    enum CodingKeys: String, CodingKey {
+        case artifacts
+        case totalCount = "total_count"
+    }
+}
+
+// MARK: - Releases and packages
+
+public struct GitHubRelease: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let tagName: String
+    public let name: String?
+    public let body: String?
+    public let draft: Bool
+    public let prerelease: Bool
+    public let createdAt: Date?
+    public let publishedAt: Date?
+    public let htmlURL: String?
+    public let authorLogin: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, body, draft, prerelease, author
+        case tagName = "tag_name"
+        case createdAt = "created_at"
+        case publishedAt = "published_at"
+        case htmlURL = "html_url"
+    }
+
+    private struct Author: Decodable {
+        let login: String?
+
+        enum CodingKeys: String, CodingKey {
+            case login
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(Int.self, forKey: .id)
+        tagName = try values.decode(String.self, forKey: .tagName)
+        name = try values.decodeIfPresent(String.self, forKey: .name)
+        body = try values.decodeIfPresent(String.self, forKey: .body)
+        draft = try values.decode(Bool.self, forKey: .draft)
+        prerelease = try values.decode(Bool.self, forKey: .prerelease)
+        createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt)
+        publishedAt = try values.decodeIfPresent(Date.self, forKey: .publishedAt)
+        htmlURL = try values.decodeIfPresent(String.self, forKey: .htmlURL)
+        authorLogin = try values.decodeIfPresent(Author.self, forKey: .author)?.login
+    }
+}
+
+public struct GitHubTag: Decodable, Sendable, Equatable {
+    public let name: String
+    public let commitSHA: String
+
+    enum CodingKeys: String, CodingKey {
+        case name, commit
+    }
+
+    private struct Commit: Decodable {
+        let sha: String
+
+        enum CodingKeys: String, CodingKey {
+            case sha
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        name = try values.decode(String.self, forKey: .name)
+        commitSHA = try values.decode(Commit.self, forKey: .commit).sha
+    }
+}
+
+public struct GitHubPackage: Decodable, Sendable, Equatable {
+    public let id: Int
+    public let name: String
+    public let packageType: String
+    public let versionCount: Int?
+    public let visibility: String?
+    public let htmlURL: String?
+    public let updatedAt: Date?
+    public let repositoryFullName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, visibility, repository
+        case packageType = "package_type"
+        case versionCount = "version_count"
+        case htmlURL = "html_url"
+        case updatedAt = "updated_at"
+    }
+
+    private struct Repository: Decodable {
+        let fullName: String?
+
+        enum CodingKeys: String, CodingKey {
+            case fullName = "full_name"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(Int.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        packageType = try values.decode(String.self, forKey: .packageType)
+        versionCount = try values.decodeIfPresent(Int.self, forKey: .versionCount)
+        visibility = try values.decodeIfPresent(String.self, forKey: .visibility)
+        htmlURL = try values.decodeIfPresent(String.self, forKey: .htmlURL)
+        updatedAt = try values.decodeIfPresent(Date.self, forKey: .updatedAt)
+        repositoryFullName = try values.decodeIfPresent(Repository.self, forKey: .repository)?.fullName
     }
 }

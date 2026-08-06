@@ -1952,42 +1952,234 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: GitHub intents
 
+    @discardableResult
     public func githubMergePullRequest(
-        root: String, number: Int, method: GitHubMergeMethod = .squash
-    ) async {
-        await githubMutate(root: root, argv: ["pr", "merge", String(number)]) { service in
-            _ = try await service.mergePullRequest(root: root, number: number, method: method)
+        root: String, number: Int, method: GitHubMergeMethod = .squash,
+        commitTitle: String? = nil, commitMessage: String? = nil
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "merge", String(number)]) { service in
+            _ = try await service.mergePullRequest(
+                root: root, number: number, method: method,
+                commitTitle: commitTitle, commitMessage: commitMessage)
         }
     }
 
-    public func githubClosePullRequest(root: String, number: Int) async {
-        await githubMutate(root: root, argv: ["pr", "close", String(number)]) { service in
+    @discardableResult
+    public func githubClosePullRequest(root: String, number: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "close", String(number)]) { service in
             _ = try await service.closePullRequest(root: root, number: number)
         }
     }
 
-    public func githubReopenPullRequest(root: String, number: Int) async {
-        await githubMutate(root: root, argv: ["pr", "reopen", String(number)]) { service in
+    @discardableResult
+    public func githubReopenPullRequest(root: String, number: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "reopen", String(number)]) { service in
             _ = try await service.reopenPullRequest(root: root, number: number)
         }
     }
 
-    public func githubDispatchWorkflow(root: String, workflowID: String, ref: String) async {
-        await githubMutate(root: root, argv: ["workflow", "run", workflowID]) { service in
-            try await service.dispatchWorkflow(root: root, workflowID: workflowID, ref: ref)
+    @discardableResult
+    public func githubDispatchWorkflow(
+        root: String, workflowID: String, ref: String? = nil, inputs: [String: String] = [:]
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["workflow", "run", workflowID]) { service in
+            var resolvedRef = ref
+            if resolvedRef == nil {
+                resolvedRef = await service.lastGood(root: root)?.repository?.defaultBranch
+            }
+            try await service.dispatchWorkflow(
+                root: root, workflowID: workflowID, ref: resolvedRef ?? "main", inputs: inputs)
         }
     }
 
-    public func githubRerunWorkflowRun(root: String, runID: Int) async {
-        await githubMutate(root: root, argv: ["run", "rerun", String(runID)]) { service in
+    @discardableResult
+    public func githubRerunWorkflowRun(root: String, runID: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["run", "rerun", String(runID)]) { service in
             try await service.rerunWorkflowRun(root: root, runID: runID)
         }
     }
 
-    public func githubCancelWorkflowRun(root: String, runID: Int) async {
-        await githubMutate(root: root, argv: ["run", "cancel", String(runID)]) { service in
+    @discardableResult
+    public func githubCancelWorkflowRun(root: String, runID: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["run", "cancel", String(runID)]) { service in
             try await service.cancelWorkflowRun(root: root, runID: runID)
         }
+    }
+
+    public func githubPullRequestDetail(
+        root: String, number: Int
+    ) async throws -> GitHubPullRequestDetailBundle {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.pullRequestDetail(root: root, number: number)
+    }
+
+    public func githubPullRequestSummary(root: String, number: Int) async throws -> GitHubPullRequest {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.pullRequestSummary(root: root, number: number)
+    }
+
+    @discardableResult
+    public func githubAddPRComment(root: String, number: Int, body: String) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "comment", String(number)]) { service in
+            _ = try await service.addIssueComment(root: root, number: number, body: body)
+        }
+    }
+
+    @discardableResult
+    public func githubSubmitReview(
+        root: String, number: Int, event: GitHubReviewEvent, body: String
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "review", String(number)]) { service in
+            _ = try await service.submitReview(root: root, number: number, event: event, body: body)
+        }
+    }
+
+    @discardableResult
+    public func githubSetPRDraft(
+        root: String, number: Int, nodeID: String? = nil, draft: Bool
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/graphql"]) { service in
+            try await service.setPullRequestDraft(root: root, number: number, nodeID: nodeID, draft: draft)
+        }
+    }
+
+    @discardableResult
+    public func githubRequestReviewers(root: String, number: Int, reviewers: [String]) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+            _ = try await service.requestReviewers(root: root, number: number, reviewers: reviewers)
+        }
+    }
+
+    @discardableResult
+    public func githubUpdatePullRequest(
+        root: String, number: Int, title: String? = nil, body: String? = nil, base: String? = nil
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+            _ = try await service.updatePullRequest(
+                root: root, number: number, title: title, body: body, base: base)
+        }
+    }
+
+    public func githubListBranches(root: String) async throws -> [GitHubBranch] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listBranches(root: root)
+    }
+
+    @discardableResult
+    public func githubCreateBranch(root: String, name: String, fromSHA: String? = nil) async -> Bool {
+        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/git/refs"]) { service in
+            try await service.createBranch(root: root, name: name, fromSHA: fromSHA)
+        }
+    }
+
+    @discardableResult
+    public func githubDeleteBranch(root: String, name: String) async -> Bool {
+        return await githubMutate(root: root, argv: ["api", "-X", "DELETE", "/git/refs/heads/\(name)"]) { service in
+            try await service.deleteBranch(root: root, name: name)
+        }
+    }
+
+    public func githubListReleases(root: String) async throws -> [GitHubRelease] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listReleases(root: root)
+    }
+
+    @discardableResult
+    public func githubCreateRelease(
+        root: String, tagName: String, targetCommitish: String? = nil, name: String? = nil,
+        body: String? = nil, draft: Bool = false, prerelease: Bool = false,
+        generateReleaseNotes: Bool = false
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["release", "create", tagName]) { service in
+            _ = try await service.createRelease(
+                root: root, tagName: tagName, targetCommitish: targetCommitish, name: name,
+                body: body, draft: draft, prerelease: prerelease,
+                generateReleaseNotes: generateReleaseNotes)
+        }
+    }
+
+    public func githubListTags(root: String) async throws -> [GitHubTag] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listTags(root: root)
+    }
+
+    public func githubListPackages(root: String) async throws -> [GitHubPackage] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listPackages(root: root)
+    }
+
+    public func githubWorkflowJobs(root: String, runID: Int) async throws -> [GitHubWorkflowJob] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.workflowRunJobs(root: root, runID: runID)
+    }
+
+    public func githubJobLogs(root: String, jobID: Int) async throws -> String {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.jobLogs(root: root, jobID: jobID)
+    }
+
+    @discardableResult
+    public func githubRerunFailedJobs(root: String, runID: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["run", "rerun", String(runID)]) { service in
+            try await service.rerunFailedJobs(root: root, runID: runID)
+        }
+    }
+
+    public func githubRunArtifacts(root: String, runID: Int) async throws -> [GitHubArtifact] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.runArtifacts(root: root, runID: runID)
+    }
+
+    public func githubDownloadArtifact(root: String, artifact: GitHubArtifact) async throws -> URL {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        guard artifact.sizeInBytes <= 512 * 1024 * 1024 else {
+            throw GitHubAPIError.http(
+                status: 413, message: "Artifact exceeds the 512 MB download limit.")
+        }
+        let data = try await service.downloadArtifact(root: root, artifactID: artifact.id)
+        let fileName = "\(artifact.name)-\(UUID().uuidString).zip"
+        let manager = FileManager.default
+        let downloads = manager.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        if let downloads {
+            let destination = downloads.appendingPathComponent(fileName)
+            do {
+                try await Task.detached(priority: .utility) {
+                    try AppStore.writeGitHubArtifact(data, to: destination)
+                }.value
+                return destination
+            } catch {
+                // Downloads may be unavailable or unwritable; fall back to the temporary directory.
+            }
+        }
+        let destination = manager.temporaryDirectory.appendingPathComponent(fileName)
+        try await Task.detached(priority: .utility) {
+            try AppStore.writeGitHubArtifact(data, to: destination)
+        }.value
+        return destination
+    }
+
+    private nonisolated static func writeGitHubArtifact(_ data: Data, to destination: URL) throws {
+        try data.write(to: destination, options: .atomic)
     }
 
     /// The workflows a project's repo defines — for a "run workflow" picker. Not polled (a
@@ -2100,12 +2292,13 @@ public final class AppStore: ConflictArbiter {
     /// glyph and `isMerge` flag the interceptor would have given `gh pr merge`, and the feed stays
     /// one vocabulary instead of two. Failures are recorded too (non-zero exit), matching
     /// `observeGhOp`: an attempted merge that GitHub refused is worth seeing.
+    @discardableResult
     private func githubMutate(
         root: String, argv: [String], _ body: (GitHubService) async throws -> Void
-    ) async {
+    ) async -> Bool {
         guard let service = githubService else {
             lastError = "GitHub isn't configured in this build."
-            return
+            return false
         }
         var exitCode = 0
         do {
@@ -2120,6 +2313,7 @@ public final class AppStore: ConflictArbiter {
         if let snapshot = await service.lastGood(root: root) {
             githubSetSnapshot(snapshot, for: root)
         }
+        return exitCode == 0
     }
 
     /// Record an API-driven GitHub mutation in the same Control activity feed the `gh` interceptor
@@ -18278,6 +18472,7 @@ extension AppStore {
                 sessionID: sessionID, sessionTitle: session.title, tool: .gh, kind: "pr.create",
                 label: "Open PR: \(resolvedTitle)", symbol: "arrow.triangle.branch", isMerge: false,
                 exitCode: 0, at: now()))
+            Task { [weak self] in await self?.refreshGitHub(root: project.rootPath) }
             return opened
         } catch {
             lastError = "Open pull request failed: \(error)"
@@ -18379,6 +18574,7 @@ extension AppStore {
                 sessionID: sessionID, sessionTitle: label, tool: .gh, kind: "pr.create",
                 label: "Open PR: \(resolvedTitle)", symbol: "arrow.triangle.branch", isMerge: false,
                 exitCode: 0, at: now()))
+            Task { [weak self] in await self?.refreshGitHub(root: project.rootPath) }
             return opened
         } catch {
             lastError = "Open pull request failed: \(error)"
