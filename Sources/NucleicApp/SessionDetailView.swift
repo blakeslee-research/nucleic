@@ -5416,7 +5416,7 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 
 /// Keeps the composer's reveal area snug for ordinary cards, then makes the whole popup stack
 /// scroll once it would crowd the pinned message composer out of the available pane height.
-private struct BoundedComposerReveal: ViewModifier {
+struct BoundedComposerReveal: ViewModifier {
     let maxHeight: CGFloat
     @State private var contentHeight: CGFloat = 0
 
@@ -5430,12 +5430,26 @@ private struct BoundedComposerReveal: ViewModifier {
                         value: geometry.size.height)
                 })
         }
-        .frame(height: contentHeight == 0 ? nil : min(contentHeight, maxHeight))
+        // Zero is a real measurement for the normally empty reveal slot. Leaving the height
+        // unspecified in that state lets ScrollView accept all the space proposed by the outer
+        // cluster (up to 720pt), which permanently stretches an idle composer. Start collapsed;
+        // ScrollView still lays out its content and the preference expands this frame as soon as
+        // a popup appears.
+        .frame(height: ComposerRevealLayout.height(
+            contentHeight: contentHeight, maxHeight: maxHeight))
         // Blockers and their actions are the bottom-most cards in this slot; when several popups
         // overflow together, open at that actionable end while still allowing upward scrolling.
         .defaultScrollAnchor(.bottom)
         .scrollBounceBehavior(.basedOnSize)
         .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
+    }
+}
+
+/// Pure sizing rule for the reveal viewport, kept separate so the important empty-slot behavior
+/// is regression tested without depending on a live SwiftUI window.
+enum ComposerRevealLayout {
+    static func height(contentHeight: CGFloat, maxHeight: CGFloat) -> CGFloat {
+        min(max(0, contentHeight), max(0, maxHeight))
     }
 }
 
