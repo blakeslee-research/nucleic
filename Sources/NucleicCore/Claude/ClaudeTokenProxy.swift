@@ -464,33 +464,38 @@ public actor ClaudeTokenProxy {
         ?? "https://api.anthropic.com"
 
     /// The default `Upstream`: forward to `api.anthropic.com` and stream the response body through
-    /// a URLSession data delegate that suspends the task between downstream chunk requests.
-    public static let liveUpstream: Upstream = { request in
-        guard let url = URL(string: upstreamBase + request.path) else {
-            throw ProxyError.badUpstreamURL(request.path)
-        }
-        var urlRequest = URLRequest(url: url)
-        urlRequest.httpMethod = request.method
-        for (name, value) in request.headers {
-            urlRequest.setValue(value, forHTTPHeaderField: name)
-        }
-        // Claude's fetch advertises gzip/br. URLSession decodes compressed responses before exposing
-        // their bytes but can retain the upstream Content-Encoding header, which would make the
-        // downstream fetch decompress the decoded stream again. Request identity as the primary
-        // defense; writeResponse also drops stale encoding metadata defensively.
-        urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let bodyPump = request.makeUploadPump()
-        if let bodyPump {
-            urlRequest.httpBodyStream = bodyPump.bodyStream
-        } else if !request.body.isEmpty {
-            urlRequest.httpBody = request.body
-        }
+    /// a URLSession data delegate under watermark flow control.
+    public static let liveUpstream: Upstream = makeLiveUpstream(base: upstreamBase)
 
-        let (http, stream, bridge) = try await StreamingUpstreamTask.start(
-            urlRequest, bodyPump: bodyPump)
-        return UpstreamResponse(
-            status: http.statusCode, headers: ClaudeTokenProxy.headerPairs(http), body: stream,
-            cancelBodyProduction: { bridge.cancel() })
+    /// Internal seam so tests can run the real URLSession bridge against a loopback server.
+    static func makeLiveUpstream(base: String) -> Upstream {
+        { request in
+            guard let url = URL(string: base + request.path) else {
+                throw ProxyError.badUpstreamURL(request.path)
+            }
+            var urlRequest = URLRequest(url: url)
+            urlRequest.httpMethod = request.method
+            for (name, value) in request.headers {
+                urlRequest.setValue(value, forHTTPHeaderField: name)
+            }
+            // Claude's fetch advertises gzip/br. URLSession decodes compressed responses before exposing
+            // their bytes but can retain the upstream Content-Encoding header, which would make the
+            // downstream fetch decompress the decoded stream again. Request identity as the primary
+            // defense; writeResponse also drops stale encoding metadata defensively.
+            urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            let bodyPump = request.makeUploadPump()
+            if let bodyPump {
+                urlRequest.httpBodyStream = bodyPump.bodyStream
+            } else if !request.body.isEmpty {
+                urlRequest.httpBody = request.body
+            }
+
+            let (http, stream, bridge) = try await StreamingUpstreamTask.start(
+                urlRequest, bodyPump: bodyPump)
+            return UpstreamResponse(
+                status: http.statusCode, headers: ClaudeTokenProxy.headerPairs(http), body: stream,
+                cancelBodyProduction: { bridge.cancel() })
+        }
     }
 
     private static func headerPairs(_ http: HTTPURLResponse?) -> [(name: String, value: String)] {
@@ -777,16 +782,31 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     }
 }
 
-/// Demand-driven URLSession delegate bridge for one streamed upstream request. Each callback
-/// suspends the data task; the next `AsyncThrowingStream(unfolding:)` pull resumes it only after the
-/// prior chunk has crossed the downstream writer, bounding host buffering without dropping bytes.
+/// Demand-driven URLSession delegate bridge for one streamed upstream request. Incoming chunks
+/// queue under watermark flow control: the data task runs freely until
+/// `suspendHighWatermarkBytes` are buffered, suspends, and resumes once the downstream writer
+/// drains the queue below `resumeLowWatermarkBytes`. `URLSessionTask.suspend()` is asynchronous —
+/// CFNetwork still delivers every `didReceive` it already read off the socket — so post-suspend
+/// deliveries are expected and buffered; only a queue past `bufferHardLimitBytes` (a producer that
+/// ignores suspension outright) aborts the stream. Treating the first post-suspend delivery as
+/// fatal was the canary bug that truncated live SSE turns (`upstreamBufferOverflow`, 2026-08-06).
 private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     typealias Body = AsyncThrowingStream<Data, Error>
+
+    /// Suspend the upstream task once this many bytes wait on the downstream writer.
+    private static let suspendHighWatermarkBytes = 4 * 1024 * 1024
+    /// Resume it once the queue drains below this.
+    private static let resumeLowWatermarkBytes = 1024 * 1024
+    /// Overshoot allowance past the high watermark for CFNetwork's in-flight deliveries.
+    private static let bufferHardLimitBytes = 64 * 1024 * 1024
 
     private let lock = NSLock()
     private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
     private var bodyContinuation: CheckedContinuation<Data?, Error>?
-    private var bufferedBody: Data?
+    /// FIFO of chunks received ahead of downstream demand. Invariant: `bodyContinuation` is only
+    /// parked while this is empty, so delivery order is buffer-drain first, then direct hand-off.
+    private var bufferedChunks: [Data] = []
+    private var bufferedBytes = 0
     private var task: URLSessionDataTask?
     private var session: URLSession?
     private var uploadStream: InputStream?
@@ -878,27 +898,25 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
             lock.unlock()
             return
         }
-        guard !bodyProductionSuspended else {
+        if let continuation = bodyContinuation {
+            bodyContinuation = nil
+            lock.unlock()
+            continuation.resume(returning: data)
+            return
+        }
+        bufferedChunks.append(data)
+        bufferedBytes += data.count
+        guard bufferedBytes <= Self.bufferHardLimitBytes else {
             lock.unlock()
             complete(ClaudeTokenProxy.ProxyError.upstreamBufferOverflow)
             dataTask.cancel()
             return
         }
-        bodyProductionSuspended = true
-        dataTask.suspend()
-        let continuation = bodyContinuation
-        bodyContinuation = nil
-        if continuation == nil {
-            guard bufferedBody == nil else {
-                lock.unlock()
-                complete(ClaudeTokenProxy.ProxyError.upstreamBufferOverflow)
-                dataTask.cancel()
-                return
-            }
-            bufferedBody = data
+        if !bodyProductionSuspended, bufferedBytes >= Self.suspendHighWatermarkBytes {
+            bodyProductionSuspended = true
+            dataTask.suspend()
         }
         lock.unlock()
-        continuation?.resume(returning: data)
     }
 
     func urlSession(
@@ -923,8 +941,15 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if let data = bufferedBody {
-                    bufferedBody = nil
+                if !bufferedChunks.isEmpty {
+                    let data = bufferedChunks.removeFirst()
+                    bufferedBytes -= data.count
+                    if bodyProductionSuspended, bufferedBytes <= Self.resumeLowWatermarkBytes,
+                        let task, !finished
+                    {
+                        bodyProductionSuspended = false
+                        task.resume()
+                    }
                     lock.unlock()
                     continuation.resume(returning: data)
                     return
@@ -942,11 +967,13 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
                     return
                 }
                 bodyContinuation = continuation
-                let shouldResume = bodyProductionSuspended
-                bodyProductionSuspended = false
-                let task = self.task
+                // Unreachable while the watermark invariants hold (suspension implies a non-empty
+                // queue), but kept so a parked consumer can never coexist with a suspended task.
+                if bodyProductionSuspended, let task {
+                    bodyProductionSuspended = false
+                    task.resume()
+                }
                 lock.unlock()
-                if shouldResume { task?.resume() }
             }
         } onCancel: {
             self.cancel()
