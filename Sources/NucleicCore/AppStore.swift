@@ -1400,7 +1400,8 @@ public final class AppStore: ConflictArbiter {
     /// mail. Entries for gone sessions are dropped lazily at delivery.
     var meshTopicSubscriptions: [SessionID: Set<String>] = [:]
     /// Sessions parked in `nucleic_wait_for_message` — a matching delivery resumes the waiter
-    /// (returned as the tool result) instead of injecting a user turn. One waiter per session.
+    /// (returned as the tool result) instead of scheduling a separate hidden agent turn. One
+    /// waiter per session.
     var meshMessageWaiters: [SessionID: (topic: String?, continuation: CheckedContinuation<String, Never>)] = [:]
     /// Mesh-dispatch idempotency (the double-start killer): requestID → the session it
     /// created, TTL'd in `startChatAcknowledged`. A retried dispatch acks the same session.
@@ -18143,7 +18144,8 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Whether `sessionID` has a parked waiter that should intercept `message` (returning it as
-    /// the tool result) rather than have it injected as a user turn. Resumes + clears on a match.
+    /// the tool result) rather than schedule a separate hidden agent turn. Resumes + clears on a
+    /// match.
     private func deliverToMeshWaiter(_ message: MeshMessage, session sessionID: SessionID) -> Bool {
         guard let waiter = meshMessageWaiters[sessionID] else { return false }
         // A topic-scoped wait only catches messages on that topic; a nil-topic wait catches any.
@@ -18202,9 +18204,9 @@ extension AppStore: SyncHostBridge {
             channel: MeshCastChannel.messages, typeID: MeshMessage.typeID,
             key: key, payload: payload)
         if let topic = message.topic {
-            return "Broadcast on topic \"\(topic)\". Subscribed sessions across the mesh receive it as a user turn."
+            return "Broadcast on topic \"\(topic)\". Subscribed sessions across the mesh receive it as hidden agent input."
         }
-        return "Sent. It will land in the target as a user turn (delivery is asynchronous and best-effort)."
+        return "Sent. It will reach the target as hidden agent input (delivery is asynchronous and best-effort)."
     }
 
     /// Subscribe a session to a broadcast topic (the `nucleic_subscribe_topic` handler).
@@ -18234,11 +18236,11 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Deliver freshly stored mesh messages addressed to THIS host: a directed message to a
-    /// live session it owns, or a topic broadcast to sessions subscribed here. Injection is an
-    /// ordinary queued user turn — mid-turn it queues (the composer's existing semantics), and
-    /// it's transcript-visible, so every delivery is auditable. At-most-once per host: only
-    /// freshly inserted casts reach this (the ingest dedup), and a session never receives its
-    /// own message back.
+    /// live session it owns, or a topic broadcast to sessions subscribed here. A delivery steers
+    /// the receiving agent through the normal queued-input machinery, but is never echoed into the
+    /// user transcript or composer: it is backend coordination, not something the user typed.
+    /// At-most-once per host: only freshly inserted casts reach this (the ingest dedup), and a
+    /// session never receives its own message back.
     private func deliverMeshMessages(_ casts: [WireCast]) {
         guard MeshMessagingSettings.enabled else { return }
         for cast in casts where cast.channel == MeshCastChannel.messages {
@@ -18260,14 +18262,15 @@ extension AppStore: SyncHostBridge {
             }
             for target in targets where target != message.fromSessionID {
                 // A session parked in `nucleic_wait_for_message` receives it as the tool result
-                // (returned to the blocked agent) rather than a queued user turn.
+                // (returned to the blocked agent) rather than a separate hidden queued input.
                 if deliverToMeshWaiter(message, session: target) { continue }
                 guard let controller = controllers[target] else { continue }
                 let header = message.fromSessionTitle.map {
                     "[Mesh message from \"\($0)\" on \(message.fromHostName)]"
                 } ?? "[Mesh message from \(message.fromHostName)]"
                 Task {
-                    try? await controller.sendInput(AgentInput(text: "\(header)\n\(message.body)"))
+                    try? await controller.sendInput(
+                        AgentInput(text: "\(header)\n\(message.body)"), echoToTranscript: false)
                 }
             }
         }

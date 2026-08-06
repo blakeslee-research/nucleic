@@ -299,6 +299,23 @@ import Testing
             ToolCall(toolCallID: id, name: name, input: ["file_path": .string(path)])))
     }
 
+    @Test func hidesLegacyMeshCoordinationUserRows() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 1, kind: .userText(TextChunk(
+                messageID: "legacy-mesh",
+                text: "[Mesh message from \"File Lock Deadlock Alert\" on octopus]\ninternal",
+                isPartial: false))),
+            makeEvent(seq: 2, kind: .userText(TextChunk(
+                messageID: "actual-user", text: "hello", isPartial: false))),
+        ])
+
+        #expect(items.count == 1)
+        guard case .event(let event) = items[0], case .userText(let chunk) = event.kind else {
+            Issue.record("expected the real user message to remain"); return
+        }
+        #expect(chunk.text == "hello")
+    }
+
     @Test func coalescesConsecutiveToolCallsIntoOneGroup() {
         let items = TranscriptProjection.items([
             toolEvent(0, "t1", "Read", "A.swift"),

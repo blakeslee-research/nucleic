@@ -732,6 +732,22 @@ import NucleicProtocol
         assertEquivalent(s.events, expectSealing: false)
         assertEquivalent(s.events, showRaw: true, expectSealing: false)
     }
+
+    @Test func legacyMeshCoordinationIsNotRenderedAsAUserMessage() {
+        let s = Stream()
+        s.user("legacy", "[Mesh message from worker on octopus]\ninternal")
+        s.user("real", "hello")
+
+        let items = TranscriptProjection.build(
+            s.events, showRaw: false, showLockEvents: true)
+        #expect(items.count == 1)
+        guard case .message(let role, let text) = items[0].kind else {
+            Issue.record("expected the real user message to remain"); return
+        }
+        #expect(role == .user)
+        #expect(text == "hello")
+        assertEquivalent(s.events, expectSealing: false)
+    }
 }
 
 /// Small deterministic RNG so fuzz failures reproduce exactly.

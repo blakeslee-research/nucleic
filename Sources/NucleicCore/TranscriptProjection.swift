@@ -292,6 +292,10 @@ public enum TranscriptProjection {
         var topLevel: [AgentEvent] = []
         var byParent: [String: [AgentEvent]] = [:]
         for event in events {
+            // Builds before mesh deliveries became silent persisted them as synthetic userText.
+            // Hide those legacy rows at the display boundary too, so opening an existing session
+            // cannot resurrect backend coordination as a user-authored bubble.
+            if isLegacyMeshCoordinationInput(event) { continue }
             if let owner = subagentOwner(of: event, parentOf: parentOf) {
                 byParent[owner, default: []].append(event)
             } else {
@@ -299,6 +303,13 @@ public enum TranscriptProjection {
             }
         }
         return (topLevel, byParent)
+    }
+
+    private static func isLegacyMeshCoordinationInput(_ event: AgentEvent) -> Bool {
+        guard case .userText(let chunk) = event.kind,
+              let lineBreak = chunk.text.firstIndex(of: "\n") else { return false }
+        let header = chunk.text[..<lineBreak]
+        return header.hasPrefix("[Mesh message from ") && header.hasSuffix("]")
     }
 
     /// Match each lock-lifecycle note in `flat` to the nearest preceding tool item whose edited

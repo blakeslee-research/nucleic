@@ -2723,8 +2723,9 @@ public actor MCPApprovalServer {
                                 + "sessions subscribed via nucleic_subscribe_topic), or `to` (a "
                                 + "host's name or id) with optional `session` (a session id on "
                                 + "that host). `body` is markdown text (max 16 KiB). Delivery is "
-                                + "asynchronous and best-effort: the message lands as a user turn "
-                                + "in the target session's transcript, attributed to this session. "
+                                + "asynchronous and best-effort: the target agent receives the "
+                                + "message as hidden coordination input attributed to this session; "
+                                + "it is not shown in the user's transcript or composer. "
                                 + "Your identity is attached by Nucleic automatically and cannot "
                                 + "be spoofed via arguments."),
                         "inputSchema": .object([
@@ -2755,8 +2756,8 @@ public actor MCPApprovalServer {
                         "description": .string(
                             "Subscribe this session to a mesh message topic. Messages other "
                                 + "sessions/devices broadcast on that topic (nucleic_send_message "
-                                + "with `topic`) are then delivered into this session as user "
-                                + "turns. The subscription lasts for this session's lifetime. "
+                                + "with `topic`) are then delivered to this agent as hidden "
+                                + "coordination input. The subscription lasts for this session's lifetime. "
                                 + "Pass `topic`."),
                         "inputSchema": .object([
                             "type": .string("object"),
