@@ -1745,17 +1745,43 @@ public final class AppStore: ConflictArbiter {
     public private(set) var commandInterceptorEvents: [CommandInterceptorEvent] = []
     private let maxCommandEvents = 250
 
-    /// Last-known live resource samples for the Control panel's container meters, **keyed by logical
-    /// container name** so each Agent-Lifecycle-Protection box reports its own load rather than every
-    /// row echoing the first container's reading. Refreshed *off* the snapshot's critical path: the
-    /// probe (`controlContainerUsages` → `statistics()`) is a vsock round-trip to the in-guest agent
-    /// that can stall when the guest is under memory pressure or busy — awaiting it inline once froze
-    /// the whole Control panel on its spinner. We keep the most recent readings and refresh them in
-    /// the background, so `controlSnapshot` returns immediately and the meters just show the last
-    /// values (or nothing yet). `controlUsageProbe` is a single-flight guard so a slow probe doesn't
-    /// pile up a new one on every 2 s poll.
-    private var controlUsageSamples: [String: ContainerResourceSample] = [:]
+    public enum ControlContainerUsageState: Sendable, Equatable {
+        case live
+        case stale
+        case unavailable
+    }
+
+    /// Timestamped Control-container telemetry published independently of the snapshot's legacy
+    /// optional sample. `sampledAt` is the last successful statistics time; `observedAt` is when this
+    /// state was established. An unavailable reading never carries a fabricated sample.
+    public struct ControlContainerUsageReading: Sendable, Equatable {
+        public let state: ControlContainerUsageState
+        public let sample: ContainerResourceSample?
+        public let sampledAt: Date?
+        public let observedAt: Date
+        public let requestID: UInt64
+
+        public init(
+            state: ControlContainerUsageState, sample: ContainerResourceSample?,
+            sampledAt: Date?, observedAt: Date, requestID: UInt64
+        ) {
+            self.state = state
+            self.sample = sample
+            self.sampledAt = sampledAt
+            self.observedAt = observedAt
+            self.requestID = requestID
+        }
+    }
+
+    /// Per-logical-container readings. The public state lets every Control UI distinguish live,
+    /// stale, and unavailable instead of interpreting a retained optional sample as live forever.
+    public private(set) var controlContainerUsageReadings: [String: ControlContainerUsageReading] = [:]
+    private static let controlUsageProbeTimeoutSeconds: TimeInterval = 5
+    private static let controlUsageStaleAfterSeconds: TimeInterval = 5
     private var controlUsageProbe: Task<Void, Never>?
+    /// Monotonic fence for abandoned/late probes. The containerization generation is not exposed at
+    /// this layer yet; thread it into this cache alongside the request ID when that API lands.
+    private var controlUsageProbeRequestID: UInt64 = 0
 
     /// Last-known resource samples for the Control panel's per-session macOS-VM meters, keyed by VM
     /// name and refreshed *off* the snapshot's critical path — same rationale as `controlUsageSample`:
@@ -7469,13 +7495,25 @@ public final class AppStore: ConflictArbiter {
             // The live CPU/RAM meters are best-effort and must NOT block the panel: the probe is a
             // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
             // it inline here froze the whole Control panel on its spinner. Refresh in the background
-            // and serve the last-known readings (attached per entry below); clear them when nothing's
-            // running.
-            if running {
-                refreshControlUsageInBackground()
-            } else {
-                controlUsageSamples = [:]
+            // and serve timestamped readings (attached per entry below); clear and invalidate an old
+            // request when nothing's running so a late result cannot repopulate the cache.
+            let runningUsageNames = Set(containerEntries.filter(\.running).map(\.logicalName))
+            controlContainerUsageReadings = controlContainerUsageReadings.filter {
+                runningUsageNames.contains($0.key)
             }
+            if !runningUsageNames.isEmpty {
+                let observedAt = now()
+                for name in runningUsageNames where controlContainerUsageReadings[name] == nil {
+                    controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .unavailable, sample: nil, sampledAt: nil,
+                        observedAt: observedAt, requestID: controlUsageProbeRequestID)
+                }
+                refreshControlUsageInBackground(runningNames: runningUsageNames)
+            } else {
+                invalidateControlUsageProbe()
+            }
+        } else {
+            invalidateControlUsageProbe()
         }
 
         // Walk the live controllers once: count Control sessions, build their autoship entries, and
@@ -7534,7 +7572,22 @@ public final class AppStore: ConflictArbiter {
             let logical = containerEntries[i].logicalName
             containerEntries[i].sessions = sessionsPerContainer[logical] ?? 0
             containerEntries[i].activeSessions = busyPerContainer[logical] ?? 0
-            containerEntries[i].usage = containerEntries[i].running ? controlUsageSamples[logical] : nil
+            if containerEntries[i].running,
+               var reading = controlContainerUsageReadings[logical] {
+                if reading.state == .live,
+                   let sampledAt = reading.sampledAt,
+                   nowDate.timeIntervalSince(sampledAt) >= Self.controlUsageStaleAfterSeconds {
+                    reading = ControlContainerUsageReading(
+                        state: .stale, sample: reading.sample, sampledAt: sampledAt,
+                        observedAt: nowDate, requestID: reading.requestID)
+                    controlContainerUsageReadings[logical] = reading
+                }
+                // Compatibility until the row model consumes the published state: only genuinely
+                // live values reach the old optional field, so stale can never masquerade as live.
+                containerEntries[i].usage = reading.state == .live ? reading.sample : nil
+            } else {
+                containerEntries[i].usage = nil
+            }
         }
 
         let container = ControlContainerInfo(
@@ -7638,19 +7691,80 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Refresh the cached per-container resource samples off the snapshot's critical path. One probe
-    /// covers every shared control container, so a split fleet costs the same single-flight round as
-    /// one box: a probe already in flight is left to finish (so a slow/stuck `statistics()` can't pile
-    /// up a new one on every 2 s poll). The results land in `controlUsageSamples` for the next
-    /// snapshot; the snapshot itself never awaits this, so a stalled guest agent degrades the meters,
-    /// not the panel.
-    private func refreshControlUsageInBackground() {
+    /// Refresh the cached per-container resource samples off the snapshot's critical path. The
+    /// five-second overall bound is deliberately outside the manager's independent 4.5-second
+    /// per-container bounds. Request fencing drops an abandoned probe's late result, while `defer`
+    /// releases the single-flight latch on success, failure, cancellation, and timeout.
+    private func refreshControlUsageInBackground(runningNames: Set<String>) {
         guard controlUsageProbe == nil, let containerManager else { return }
+        controlUsageProbeRequestID += 1
+        let requestID = controlUsageProbeRequestID
         controlUsageProbe = Task { [weak self] in
-            let samples = await containerManager.controlContainerUsages()
-            guard let self else { return }
-            self.controlUsageSamples = samples
-            self.controlUsageProbe = nil
+            defer {
+                if let self, self.controlUsageProbeRequestID == requestID {
+                    self.controlUsageProbe = nil
+                }
+            }
+
+            let samples = await Self.withCancellingControlUsageTimeout(
+                Self.controlUsageProbeTimeoutSeconds
+            ) {
+                await containerManager.controlContainerUsages()
+            }
+            guard let self, self.controlUsageProbeRequestID == requestID else { return }
+            let observedAt = self.now()
+            let missing = runningNames.filter { samples?[$0] == nil }
+            for name in runningNames {
+                if let sample = samples?[name] {
+                    self.controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .live, sample: sample, sampledAt: observedAt,
+                        observedAt: observedAt, requestID: requestID)
+                } else if let prior = self.controlContainerUsageReadings[name],
+                          let sample = prior.sample, let sampledAt = prior.sampledAt {
+                    self.controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .stale, sample: sample, sampledAt: sampledAt,
+                        observedAt: observedAt, requestID: requestID)
+                } else {
+                    self.controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .unavailable, sample: nil, sampledAt: nil,
+                        observedAt: observedAt, requestID: requestID)
+                }
+            }
+            if !Task.isCancelled, !missing.isEmpty {
+                let kind = samples == nil ? "overall timeout" : "unavailable sample"
+                NSLog("%@", "Container telemetry health event: \(kind), request \(requestID), "
+                    + "containers \(missing.sorted().joined(separator: ","))")
+            }
+        }
+    }
+
+    /// Cancel and fence the current request before clearing telemetry. Incrementing the ID is what
+    /// prevents a non-cooperative old statistics call from republishing after the container stopped.
+    private func invalidateControlUsageProbe() {
+        guard controlUsageProbe != nil || !controlContainerUsageReadings.isEmpty else { return }
+        controlUsageProbeRequestID += 1
+        controlUsageProbe?.cancel()
+        controlUsageProbe = nil
+        controlContainerUsageReadings = [:]
+    }
+
+    /// Structured telemetry-only race. Cancelling the losing statistics child propagates through
+    /// the manager to the engine's gRPC deadline, so the single-flight task cannot be abandoned.
+    private static func withCancellingControlUsageTimeout(
+        _ seconds: TimeInterval,
+        operation: @escaping @Sendable () async -> [String: ContainerResourceSample]
+    ) async -> [String: ContainerResourceSample]? {
+        guard seconds > 0 else { return await operation() }
+        return await withTaskGroup(of: [String: ContainerResourceSample]?.self) { group in
+            group.addTask { await operation() }
+            group.addTask {
+                let nanos = UInt64(min(seconds * 1_000_000_000, Double(UInt64.max)))
+                try? await Task.sleep(nanoseconds: nanos)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
     }
 

@@ -67,6 +67,12 @@ public actor CodexAppServerBackend: AgentBackend {
     private let platformToolRuntime: ClaudeCodeBackend
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
+    #if os(macOS)
+    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
+    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
+    /// D2 activity record + expected-activity lease for that exact attachment.
+    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    #endif
     /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: the
     /// container's `PreToolUse` hook (``CodexToolGate``, docs/LOCKING.md §4.6) acquires locks on the
     /// paths each `apply_patch`/`Bash` call writes *before* it runs — the gate that actually fires,
@@ -286,6 +292,20 @@ public actor CodexAppServerBackend: AgentBackend {
                     spec: cspec, manager: containerManager, server: controlServer)
                 let name = ready.containerName
                 activeContainerName = name
+                #if os(macOS)
+                let registration = await containerManager.registerContainerAttachedRun(
+                    sessionID: run.sessionID, containerName: name
+                ) { [weak self] outcome in
+                    await self?.deliverContainerRestartOutcome(outcome)
+                }
+                attachedContainerRunRegistration = registration
+                if let registration {
+                    let publisher = ContainerTurnActivityPublisher(
+                        manager: containerManager, registration: registration)
+                    containerTurnActivityPublisher = publisher
+                    publisher.start()
+                }
+                #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                     ? []
@@ -369,6 +389,14 @@ public actor CodexAppServerBackend: AgentBackend {
                 handle = try await processHost.launch(spec)
             }
             self.handle = handle
+            #if os(macOS)
+            if let containerHandle = handle as? ContainerizedProcessHandle,
+               let publisher = containerTurnActivityPublisher {
+                containerHandle.setRawActivityObserver { [weak publisher] nanos in
+                    publisher?.publish(.rawOutput, at: nanos)
+                }
+            }
+            #endif
 
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
@@ -467,6 +495,9 @@ public actor CodexAppServerBackend: AgentBackend {
                 codexPro: CodexAuthFile.currentSubscriptionPlanType() == "pro") {
                 turnParams["effort"] = .string(effort)
             }
+            #if os(macOS)
+            containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
+            #endif
             let turnResult = try await rpc.request("turn/start", params: .object(turnParams))
             currentTurnID = (turnResult["turn"] ?? turnResult)["id"]?.stringValue
 
@@ -496,6 +527,23 @@ public actor CodexAppServerBackend: AgentBackend {
                     fileChangePathsByItem[id] = paths
                 }
                 for decoded in decoder.decode(method: note.method, params: note.params) {
+                    #if os(macOS)
+                    let decodedAt = DispatchTime.now().uptimeNanoseconds
+                    containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
+                    switch decoded.kind {
+                    case .sessionStarted, .assistantText, .thinking, .toolResult:
+                        containerTurnActivityPublisher?.publish(
+                            .modelStreamOpen, at: decodedAt, expectsActivity: true)
+                    case .toolCallStarted, .toolCallCompleted:
+                        containerTurnActivityPublisher?.publish(
+                            .pendingControl, at: decodedAt, expectsActivity: false)
+                    case .turnCompleted, .runFinished:
+                        containerTurnActivityPublisher?.publish(
+                            .decodedEvent, at: decodedAt, expectsActivity: false)
+                    default:
+                        break
+                    }
+                    #endif
                     emit(decoded.kind, nativeType: decoded.nativeType)
                 }
                 switch note.method {
@@ -592,6 +640,15 @@ public actor CodexAppServerBackend: AgentBackend {
     /// Tear down the just-finished turn's process + JSON-RPC connection. `currentThreadID`
     /// and `backendSessionID` persist so the next `resume` reattaches the same thread.
     private func teardownTurn() async {
+        #if os(macOS)
+        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
+        containerTurnActivityPublisher?.stop()
+        containerTurnActivityPublisher = nil
+        if let registration = attachedContainerRunRegistration {
+            await containerManager?.unregisterContainerAttachedRun(registration)
+            attachedContainerRunRegistration = nil
+        }
+        #endif
         if let rpc { await rpc.close() }
         self.rpc = nil
         if let handle {
@@ -613,6 +670,30 @@ public actor CodexAppServerBackend: AgentBackend {
         currentTurnID = nil
         fileChangePathsByItem.removeAll()
     }
+
+    #if os(macOS)
+    /// Settle an emergency container replacement on the ordinary Codex event surface.
+    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
+        guard let registration = attachedContainerRunRegistration,
+              registration.id == outcome.registrationID,
+              registration.containerName == outcome.containerName,
+              registration.generation.generation == outcome.generation,
+              registration.generation.handleID == outcome.handleID,
+              (outcome.activityEpoch.map {
+                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
+              } ?? true),
+              !sawRunFinished,
+              !interruptRequested, !terminating
+        else { return }
+        interruptRequested = true
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+        emit(
+            .error(AgentError(recoverable: true, message: outcome.message)),
+            nativeType: nil)
+        finishRun(outcome: .errored)
+    }
+    #endif
 
     // MARK: - Interceptor reporting (Nucleic Control containers)
 
@@ -679,11 +760,20 @@ public actor CodexAppServerBackend: AgentBackend {
         guard let rpc else { return }
         switch request.method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+            #if os(macOS)
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+            #endif
             await handleReviewApproval(request, rpc: rpc, legacy: false)
         case "execCommandApproval", "applyPatchApproval":
             // Deprecated v1 surface — answered defensively with the v1 `ReviewDecision` enum.
+            #if os(macOS)
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+            #endif
             await handleReviewApproval(request, rpc: rpc, legacy: true)
         case "item/permissions/requestApproval":
+            #if os(macOS)
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+            #endif
             await handlePermissionsApproval(request, rpc: rpc)
         default:
             // Unknown server request — answer with an error so the server never hangs on us.
@@ -957,6 +1047,16 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
+        #if os(macOS)
+        switch kind {
+        case .approvalRequested:
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+        case .turnCompleted, .runFinished:
+            containerTurnActivityPublisher?.publish(.decodedEvent, expectsActivity: false)
+        default:
+            break
+        }
+        #endif
         provisionalSeq += 1
         continuation?.yield(
             AgentEvent(

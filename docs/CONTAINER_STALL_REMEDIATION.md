@@ -1,6 +1,6 @@
 # Structural remediation for shared control-container stalls
 
-**Status:** Proposed
+**Status:** Phase 1 implemented (2026-08-05); Phases 2–3 pending
 
 **Date:** 2026-08-05
 
@@ -780,3 +780,35 @@ That platform needs bounded broker requests, bounded/coalescing output queues wi
 | Platform divergence | macOS fix assumed universal | platform-specific gates and dashboards for Linux and Windows |
 
 The success criterion is not merely that the known reproduction disappears. It is that no single unbounded wait, socket, queue, handler, reactor, or exec can capture progress for every session, and that the detector can settle affected runs and replace a dead generation without invoking the resource that failed.
+
+---
+
+## 12. Phase-1 implementation notes (2026-08-05)
+
+The Phase-1 sequence in §8 landed as follows.
+
+1. `Sources/NucleicCore/Claude/ControlSocketServer.swift` supplies the shared bounded NIO HTTP/1.1 transport: one two-thread event-loop group, admission/limit policy, output-watermark SSE keepalives, and cancellation scoped to the bearer token. `MCPApprovalServer` now uses this single NIO path on every platform; the former blocking BSD, Network.framework, and Windows-only listener legs were deleted.
+2. `ClaudeTokenProxy` now uses `ControlSocketServer` with streamed request bodies, a process-wide 64 MiB buffered-input budget, bounded output watermarks, and a renewable 90-second SSE idle lease. `containers/nucleic-sandbox/control-bridge.js` now enforces a 256-connection cap, five-second upstream dial deadline, 60-second idle lease, and 64 KiB write low watermark.
+3. `DeadlinePolicy` centralizes operation classes and absolute gRPC deadlines. `Vminitd`, `LinuxContainer`, and `VZVirtualMachineInstance` route dial, statistics, lifecycle, process-control, close, and agent-close boundaries through it.
+4. Statistics no longer enter `LinuxContainer.state`. `LinuxContainer` exec is reserve–perform–commit with a process-unique generation, stale-generation rejection, and `markGenerationDead()` to invalidate uncommitted reservations.
+5. `ClaudeCodeBackend` arms `SpawnAttempt` before `ContainerControlPlane.bringUp`; typed phase deadlines cover bring-up and exec and publish `SpawnAttemptPhaseTimeoutEvents`.
+6. `AppStore` bounds and defers telemetry probes, fences late results by request ID, and renders live, stale, and unavailable readings rather than treating cached data as live.
+7. `EmergencyVMHandle` provides the independent stop lane. `ContainerManager` carries the interim D4 constants and identity-keyed `ContainerEmergencyGeneration` evidence: three consecutive fresh-channel failures plus two distinct spawn-attempt timeouts within 30 seconds trigger recoverable outcomes and a bounded 15-second emergency-stop path.
+8. The D2 correlator is active in error-surfacing mode: a 90-second expected-activity lease, `K = 3`, ten-second onset clusters (including their union), generation health events, and per-run recoverable outcomes. Registration identity and activity epochs make outcome delivery idempotent; approval and tool waits suspend expected activity.
+9. Attached-run registration and activity publishers are wired into all five containerized backends: Claude, Codex app-server, Codex exec, Grok ACP, and Grok build. Phase-1 host telemetry is counters/logs only; the promised fd/thread/buffer dashboards remain partial.
+
+An adversarial review pass covered the full diff. It found and the implementation fixed: a mid-body read-pause deadlock; token-cancellation blast radius; emergency-retirement generation invalidation and the bounded old-VM stop wait; 15-second stop enforcement; generation aliasing; cross-run outcome idempotency through registration identity and activity epochs; correlation-window union; and watchdog coverage before `bringUp`.
+
+**Explicit deferrals.**
+
+- Renewable `waitProcess` lease: requires Phase-2 guest waiter-cancellation (§6.C1).
+- `JSONRPCConnection` 20-second deadlines and bounded notifications: Windows-broker surface (§10), outside §8 Phase-1 item 3's enumeration.
+- Full B1 synchronous-only state gates and cancellable `AsyncMutex`/`AsyncLock` waiter removal: Phase 2, item 1.
+- Codex/Grok `SpawnAttempt`-style spawn watchdogs: follow-up work.
+- fd/thread/buffer host telemetry dashboards: Phase-1 item 9 landed only counters/logs.
+- Dedicated shared-container-stall banner UI: per-run recoverable errors are the current surface.
+- Guest-side §6.C1–C3 work and the D3 poller heartbeat: Phase 2 by design.
+
+Deploying the updated `control-bridge.js` requires rebuilding the sandbox image.
+
+The line references in §§1–3 describe the pre-implementation tree and have drifted.

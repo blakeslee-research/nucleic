@@ -33,6 +33,15 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
         max(stdoutWriter.activityNanos, stderrWriter.activityNanos)
     }
 
+    /// Install the per-turn observer used by the shared-container liveness lease. Unlike the
+    /// line streams, this fires for every raw stdout/stderr chunk, including partial lines which
+    /// never reach a decoder. If output raced attachment, each writer immediately republishes its
+    /// most recent real chunk so the turn's activity record does not acquire an artificial gap.
+    func setRawActivityObserver(_ observer: (@Sendable (UInt64) -> Void)?) {
+        stdoutWriter.setActivityObserver(observer)
+        stderrWriter.setActivityObserver(observer)
+    }
+
     /// Built by ``ContainerEngine/exec(name:workdir:env:argv:uid:gid:)`` *after* `process.start()`,
     /// handing in the same stdin reader, stdout/stderr line streams, and the ``StreamWriter``s that
     /// were attached to the process configuration. Spins up the exit waiter immediately so `wait()`
@@ -137,6 +146,9 @@ final class StreamWriter: Containerization.Writer, @unchecked Sendable {
     private let splitter = LineSplitter()
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
     private let activity = ActivityClock()
+    private let observerLock = NSLock()
+    private var activityObserver: (@Sendable (UInt64) -> Void)?
+    private var lastPublishedActivityNanos: UInt64?
     /// Monotonic uptime-nanos of the last guest chunk, read by ``ContainerizedProcessHandle`` for
     /// stall detection.
     var activityNanos: UInt64 { activity.lastNanos }
@@ -147,7 +159,21 @@ final class StreamWriter: Containerization.Writer, @unchecked Sendable {
 
     func write(_ data: Data) throws {
         activity.bump()
+        let now = activity.lastNanos
+        observerLock.lock()
+        lastPublishedActivityNanos = now
+        let observer = activityObserver
+        observerLock.unlock()
+        observer?(now)
         for line in splitter.push(data) { continuation.yield(line) }
+    }
+
+    func setActivityObserver(_ observer: (@Sendable (UInt64) -> Void)?) {
+        observerLock.lock()
+        activityObserver = observer
+        let last = lastPublishedActivityNanos
+        observerLock.unlock()
+        if let observer, let last { observer(last) }
     }
 
     func close() throws {

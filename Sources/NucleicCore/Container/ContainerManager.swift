@@ -1,4 +1,156 @@
 import Foundation
+#if canImport(os)
+import os
+#endif
+
+private let containerHealthLog = Logger(subsystem: "com.nucleic", category: "container.health")
+
+/// Identity of one live VM generation's retained emergency lane. `handleID` keeps identities
+/// unique even when a newly allocated `LinuxContainer` restarts its public counter at zero.
+struct ContainerEmergencyGeneration: Sendable, Hashable {
+    let generation: UInt64
+    let handleID: UUID
+}
+
+/// Opaque token for one run attached to an exact retained VM generation.
+struct ContainerAttachedRunRegistration: Sendable, Hashable {
+    let id: UUID
+    let containerName: String
+    let generation: ContainerEmergencyGeneration
+}
+
+/// Generation-scoped, retryable outcome delivered before an automatic emergency replacement.
+struct ContainerRestartOutcome: Sendable {
+    let containerName: String
+    let generation: UInt64
+    let handleID: UUID
+    let registrationID: UUID
+    let activityEpoch: UInt64?
+    let message: String
+}
+
+/// The four transport/control milestones published by an attached container turn. Timestamps use
+/// `DispatchTime` uptime nanoseconds so wall-clock changes cannot manufacture or hide silence.
+enum ContainerTurnActivityKind: String, Sendable {
+    case rawOutput
+    case decodedEvent
+    case pendingControl
+    case modelStreamOpen
+}
+
+/// Diagnostic snapshot captured when one expected-activity lease expires. `expectedActivity`
+/// identifies what should have progressed; `lastEvent` identifies what actually progressed last.
+struct ContainerTurnActivityRecord: Sendable {
+    let activityEpoch: UInt64
+    let rawOutputAtNanos: UInt64?
+    let decodedEventAtNanos: UInt64?
+    let pendingControlAtNanos: UInt64?
+    let modelStreamOpenAtNanos: UInt64?
+    let lastEvent: ContainerTurnActivityKind
+    let expectedActivity: ContainerTurnActivityKind
+    let silenceOnsetNanos: UInt64
+    let leaseExhaustedAtNanos: UInt64
+}
+
+/// Evidence sources which may request independent probes but cannot directly satisfy D4's quorum.
+/// The Phase-1 cross-session correlator calls ``ContainerManager/generationEvidence(_:)``.
+enum ContainerGenerationEvidence: Sendable {
+    case crossSessionSilence(containerName: String, generation: UInt64?)
+}
+
+private enum CancellingTimeoutResult<Value: Sendable>: Sendable {
+    case value(Value?)
+    case timedOut
+}
+
+/// Structured timeout for cancellable boundary work. Unlike the AFM timeout helper, this cancels
+/// the losing child and does not return until cancellation/deadline handling has ended that child.
+func withCancellingTimeout<Value: Sendable>(
+    until deadline: ContinuousClock.Instant,
+    operation: @escaping @Sendable () async -> Value?
+) async -> Value? {
+    await withTaskGroup(of: CancellingTimeoutResult<Value>.self) { group in
+        group.addTask { .value(await operation()) }
+        group.addTask {
+            try? await ContinuousClock().sleep(until: deadline)
+            return .timedOut
+        }
+        let first = await group.next() ?? .timedOut
+        group.cancelAll()
+        switch first {
+        case .value(let value): return value
+        case .timedOut: return nil
+        }
+    }
+}
+
+func withCancellingTimeout<Value: Sendable>(
+    _ seconds: TimeInterval,
+    operation: @escaping @Sendable () async -> Value?
+) async -> Value? {
+    guard seconds > 0 else { return await operation() }
+    let nanos = Int64(min(seconds * 1_000_000_000, Double(Int64.max)))
+    return await withCancellingTimeout(
+        until: ContinuousClock.now.advanced(by: .nanoseconds(nanos)), operation: operation)
+}
+
+/// Deadline-bound acknowledgment gate for provider outcome deliveries. Delivery callbacks are
+/// deliberately unstructured: a non-cooperative provider cannot hold emergency stop past the
+/// absolute deadline, and late completion is harmless because the outcome itself is idempotent.
+private final class ContainerOutcomeDeliveryBarrier: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Int
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var finished = false
+
+    init(count: Int) {
+        remaining = count
+    }
+
+    func acknowledge() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+            guard !finished, remaining > 0 else { return nil }
+            remaining -= 1
+            guard remaining == 0 else { return nil }
+            finished = true
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        continuation?.resume(returning: true)
+    }
+
+    func wait(until deadline: ContinuousClock.Instant) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let complete = lock.withLock { () -> Bool in
+                guard !finished else { return true }
+                if remaining == 0 {
+                    finished = true
+                    return true
+                }
+                self.continuation = continuation
+                return false
+            }
+            if complete {
+                continuation.resume(returning: true)
+                return
+            }
+            Task { [weak self] in
+                try? await ContinuousClock().sleep(until: deadline)
+                self?.expire()
+            }
+        }
+    }
+
+    private func expire() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+            guard !finished else { return nil }
+            finished = true
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        continuation?.resume(returning: false)
+    }
+}
 
 /// App-level coordinator for per-session sandbox containers (injected like
 /// `GitWorktreeManager`). Owns the lifecycle the `ContainerEngine` is too low-level to
@@ -10,6 +162,56 @@ import Foundation
 /// re-arms it. The container is only stopped when no turn is in flight, so a single
 /// long-running turn is never killed mid-flight.
 public actor ContainerManager {
+    // D2 Phase-1 error-surfacing policy. These values are named and intentionally tunable here.
+    nonisolated static let crossSessionSilenceQuorum = 3
+    nonisolated static let crossSessionSilenceWindowNanos: UInt64 = 10_000_000_000
+
+    // D4 Phase-1 interim protocol. All policy values are named and intentionally tunable here.
+    nonisolated static let emergencyFreshPingFailureQuorum = 3
+    nonisolated static let emergencyFreshPingDeadline: Duration = .seconds(2)
+    nonisolated static let emergencyFreshPingSpacingNanos: UInt64 = 1_000_000_000
+    nonisolated static let emergencySpawnTimeoutQuorum = 2
+    nonisolated static let emergencyEvidenceWindow: TimeInterval = 30
+    nonisolated static let emergencyStopRequestDeadline: Duration = .seconds(15)
+    nonisolated static let emergencyStopCompletionDeadline: Duration = .seconds(5)
+    nonisolated static let automaticReplacementLimit = 2
+    nonisolated static let automaticReplacementWindow: TimeInterval = 10 * 60
+
+    private struct GenerationKey: Sendable, Hashable {
+        let containerName: String
+        let generation: ContainerEmergencyGeneration
+    }
+
+    private struct AttachedRun: Sendable {
+        let id: UUID
+        let sessionID: SessionID
+        let deliverRestartOutcome: @Sendable (ContainerRestartOutcome) async -> Void
+    }
+
+    private struct InterimQuorumState: Sendable {
+        var consecutivePingFailures = 0
+        var spawnTimeouts: [UUID: Date] = [:]
+    }
+
+    private struct LeaseExhaustion: Sendable {
+        let run: AttachedRun
+        let activity: ContainerTurnActivityRecord
+        let isCurrentEpoch: @Sendable () -> Bool
+    }
+
+    private var attachedRuns: [GenerationKey: [UUID: AttachedRun]] = [:]
+    private var leaseExhaustions: [GenerationKey: [UUID: LeaseExhaustion]] = [:]
+    private var silenceSuspectGenerations: Set<GenerationKey> = []
+    private var silenceIncidentWindows: [GenerationKey: ClosedRange<UInt64>] = [:]
+    private var silenceOutcomeDeliveredRuns: [GenerationKey: Set<UUID>] = [:]
+    private var interimQuorum: [GenerationKey: InterimQuorumState] = [:]
+    private var freshProbeInFlight: Set<GenerationKey> = []
+    private var replacementInFlight: Set<GenerationKey> = []
+    private var retiringGenerations: Set<GenerationKey> = []
+    private var admissionFrozen: [String: ContainerEmergencyGeneration] = [:]
+    private var automaticReplacementHistory: [String: [Date]] = [:]
+    private var observingSpawnTimeouts = false
+
     /// The sandbox **mechanism** this policy actor drives: the Apple-containerization
     /// `ContainerEngine` on macOS, the wslc broker engine on Windows (docs/WINDOWS_PORT.md §3.1).
     private let engine: any SandboxEngine
@@ -293,6 +495,7 @@ public actor ContainerManager {
     public func ensureRunning(_ spec: ContainerSpec) async throws
         -> (name: String, hostGateway: String)
     {
+        await startSpawnTimeoutObservationIfNeeded()
         cancelIdleTimer(spec.name)
         active[spec.name, default: 0] += 1
         idleTimeouts[spec.name] = spec.idleTimeout
@@ -329,6 +532,11 @@ public actor ContainerManager {
         name: String, workdir: String, env: [String: String], argv: [String],
         uid: Int? = nil, gid: Int? = nil
     ) async throws -> any ProcessHandle {
+        // A turn which passed `ensureRunning` just before quorum must still join the replacement
+        // barrier rather than enter the confirmed-dead generation.
+        if admissionFrozen[name] != nil, let pending = pendingLifecycle[name] {
+            await pending.value
+        }
         // Hard per-session memory ceiling, opt-in and ONLY for the shared control container (per-session
         // sandbox containers already run one session each, so a cap there would just throttle that one
         // session). When set, each control-session exec gets its own cgroup `memory.max` so one session
@@ -346,6 +554,191 @@ public actor ContainerManager {
     /// Mark a turn finished. When the last in-flight turn ends, arm the idle timer.
     public func finished(name: String) {
         finishBookkeeping(name)
+    }
+
+    /// Register one live run against the currently retained VM generation. The callback is the
+    /// provider-owned outcome path; it must be idempotent because a run watchdog may settle first.
+    func registerContainerAttachedRun(
+        sessionID: SessionID,
+        containerName: String,
+        deliverRestartOutcome: @escaping @Sendable (ContainerRestartOutcome) async -> Void
+    ) async -> ContainerAttachedRunRegistration? {
+        await startSpawnTimeoutObservationIfNeeded()
+        guard let generation = await emergencyGeneration(for: containerName) else { return nil }
+        let registration = ContainerAttachedRunRegistration(
+            id: UUID(), containerName: containerName, generation: generation)
+        let key = GenerationKey(containerName: containerName, generation: generation)
+        attachedRuns[key, default: [:]][registration.id] = AttachedRun(
+            id: registration.id, sessionID: sessionID,
+            deliverRestartOutcome: deliverRestartOutcome)
+        return registration
+    }
+
+    /// Remove one run attachment. Late unregister after replacement is intentionally a no-op.
+    func unregisterContainerAttachedRun(_ registration: ContainerAttachedRunRegistration) {
+        let key = GenerationKey(
+            containerName: registration.containerName, generation: registration.generation)
+        attachedRuns[key]?[registration.id] = nil
+        leaseExhaustions[key]?[registration.id] = nil
+        silenceOutcomeDeliveredRuns[key]?.remove(registration.id)
+        if attachedRuns[key]?.isEmpty == true {
+            attachedRuns[key] = nil
+            leaseExhaustions[key] = nil
+            silenceSuspectGenerations.remove(key)
+            silenceIncidentWindows[key] = nil
+            silenceOutcomeDeliveredRuns[key] = nil
+        }
+    }
+
+    /// One attached turn exhausted its 90-second expected-activity lease. Correlation is entirely
+    /// generation-scoped: a stale registration, fewer than K attached sessions, or onsets spread
+    /// beyond the ten-second window can never create a container-wide signal.
+    func expectedActivityLeaseExhausted(
+        registration: ContainerAttachedRunRegistration,
+        activity: ContainerTurnActivityRecord,
+        isCurrentEpoch: @escaping @Sendable () -> Bool
+    ) async {
+        let key = GenerationKey(
+            containerName: registration.containerName, generation: registration.generation)
+        guard !retiringGenerations.contains(key),
+              let run = attachedRuns[key]?[registration.id], isCurrentEpoch()
+        else { return }
+
+        leaseExhaustions[key, default: [:]][registration.id] = LeaseExhaustion(
+            run: run, activity: activity, isCurrentEpoch: isCurrentEpoch)
+        let attachedCount = attachedRuns[key]?.count ?? 0
+        containerHealthLog.error(
+            "activity_lease exhausted container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) session=\(run.sessionID.rawValue, privacy: .public) run=\(run.id.uuidString, privacy: .public) silence_onset_nanos=\(activity.silenceOnsetNanos, privacy: .public) last_event=\(activity.lastEvent.rawValue, privacy: .public) expected=\(activity.expectedActivity.rawValue, privacy: .public) attached_sessions=\(attachedCount, privacy: .public)")
+
+        // Runs whose leases expire just after the Kth reporter are part of the already-filed
+        // incident when their onset still fits its ten-second span. The first K may tear down
+        // quickly, so this check intentionally precedes the current attached-count guard.
+        if let incident = silenceIncidentWindows[key] {
+            let lower = min(incident.lowerBound, activity.silenceOnsetNanos)
+            let upper = max(incident.upperBound, activity.silenceOnsetNanos)
+            if upper - lower <= Self.crossSessionSilenceWindowNanos {
+                var delivered = silenceOutcomeDeliveredRuns[key] ?? []
+                if delivered.insert(run.id).inserted {
+                    silenceOutcomeDeliveredRuns[key] = delivered
+                    silenceIncidentWindows[key] = lower...upper
+                    containerHealthLog.error(
+                        "activity_correlation decision=late_affected_run container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) session=\(run.sessionID.rawValue, privacy: .public) last_event=\(activity.lastEvent.rawValue, privacy: .public) expected=\(activity.expectedActivity.rawValue, privacy: .public)")
+                    await deliverSharedContainerStallOutcome(for: key, affected: [
+                        LeaseExhaustion(
+                            run: run, activity: activity, isCurrentEpoch: isCurrentEpoch)
+                    ])
+                }
+                return
+            }
+        }
+
+        guard attachedCount >= Self.crossSessionSilenceQuorum else {
+            containerHealthLog.info(
+                "activity_correlation decision=insufficient_attached_sessions container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) attached_sessions=\(attachedCount, privacy: .public) required=\(Self.crossSessionSilenceQuorum, privacy: .public)")
+            return
+        }
+
+        leaseExhaustions[key] = leaseExhaustions[key]?.filter { _, item in
+            item.isCurrentEpoch()
+                && attachedRuns[key]?[item.run.id] != nil
+        }
+        let sorted = (leaseExhaustions[key] ?? [:]).values.sorted {
+            $0.activity.silenceOnsetNanos < $1.activity.silenceOnsetNanos
+        }
+        var left = 0
+        var correlatedIDs: Set<UUID> = []
+        for right in sorted.indices {
+            while left < right,
+                  sorted[right].activity.silenceOnsetNanos
+                    &- sorted[left].activity.silenceOnsetNanos
+                    > Self.crossSessionSilenceWindowNanos
+            {
+                left += 1
+            }
+            if right - left + 1 >= Self.crossSessionSilenceQuorum {
+                correlatedIDs.formUnion(sorted[left...right].map(\.run.id))
+            }
+        }
+        guard !correlatedIDs.isEmpty else {
+            containerHealthLog.info(
+                "activity_correlation decision=onsets_outside_window container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) exhausted_sessions=\(sorted.count, privacy: .public) window_seconds=\(Self.crossSessionSilenceWindowNanos / 1_000_000_000, privacy: .public)")
+            return
+        }
+        let correlated = sorted.filter { correlatedIDs.contains($0.run.id) }
+
+        let firstHealthEvent = silenceSuspectGenerations.insert(key).inserted
+        if firstHealthEvent,
+           let first = correlated.first?.activity.silenceOnsetNanos,
+           let last = correlated.last?.activity.silenceOnsetNanos {
+            silenceIncidentWindows[key] = first...last
+        }
+        var delivered = silenceOutcomeDeliveredRuns[key] ?? []
+        let affected = correlated.filter {
+            $0.isCurrentEpoch() && attachedRuns[key]?[$0.run.id] != nil
+                && delivered.insert($0.run.id).inserted
+        }
+        silenceOutcomeDeliveredRuns[key] = delivered
+        guard !affected.isEmpty else { return }
+
+        let diagnostics = correlated.map {
+            "\($0.run.sessionID.rawValue):last=\($0.activity.lastEvent.rawValue),expected=\($0.activity.expectedActivity.rawValue)"
+        }.joined(separator: ";")
+        if firstHealthEvent {
+            containerHealthLog.fault(
+                "generation_health event=cross_session_silence container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(correlated.count, privacy: .public) activity=\(diagnostics, privacy: .public) action=surface_errors_and_probe_no_restart")
+        } else {
+            containerHealthLog.error(
+                "activity_correlation decision=additional_affected_runs container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(affected.count, privacy: .public) activity=\(diagnostics, privacy: .public)")
+        }
+
+        await deliverSharedContainerStallOutcome(for: key, affected: Array(affected))
+
+        // D2 is evidence only in Phase 1. This existing D4 entry point starts independent probes;
+        // it deliberately records neither ping nor spawn evidence and cannot authorize replacement.
+        if firstHealthEvent {
+            await generationEvidence(.crossSessionSilence(
+                containerName: key.containerName, generation: key.generation.generation))
+        }
+    }
+
+    private func deliverSharedContainerStallOutcome(
+        for key: GenerationKey, affected: [LeaseExhaustion]
+    ) async {
+        await withTaskGroup(of: Void.self) { group in
+            for item in affected {
+                guard item.isCurrentEpoch(), attachedRuns[key]?[item.run.id] != nil else { continue }
+                let outcome = ContainerRestartOutcome(
+                    containerName: key.containerName,
+                    generation: key.generation.generation,
+                    handleID: key.generation.handleID,
+                    registrationID: item.run.id,
+                    activityEpoch: item.activity.activityEpoch,
+                    message: "Several sessions in this shared container stopped receiving expected activity. "
+                        + "This turn was stopped with a recoverable container-stall error and is safe to retry. "
+                        + "The container was not automatically restarted.")
+                group.addTask {
+                    guard item.isCurrentEpoch() else { return }
+                    await item.run.deliverRestartOutcome(outcome)
+                }
+            }
+        }
+    }
+
+    /// Progress after an exhaustion retracts that session from the live correlation set. It may
+    /// exhaust again later with a new silence onset, but a recovered turn cannot help siblings
+    /// satisfy the current window.
+    func expectedActivityLeaseResumed(
+        _ registration: ContainerAttachedRunRegistration, activityEpoch: UInt64
+    ) {
+        let key = GenerationKey(
+            containerName: registration.containerName, generation: registration.generation)
+        guard let exhausted = leaseExhaustions[key]?[registration.id],
+              activityEpoch > exhausted.activity.activityEpoch
+        else { return }
+        leaseExhaustions[key]?.removeValue(forKey: registration.id)
+        silenceOutcomeDeliveredRuns[key]?.remove(registration.id)
+        containerHealthLog.notice(
+            "activity_lease resumed container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) run=\(registration.id.uuidString, privacy: .public)")
     }
 
     /// Keep the session's container alive across a **background wait** — it armed a `nucleic_monitor`
@@ -469,19 +862,34 @@ public actor ContainerManager {
         return out
     }
 
+    /// Each container probe gets this independent wall-clock budget. It is slightly larger than the
+    /// engine's two-second-per-read statistics budget plus its CPU sampling interval.
+    private static let controlUsagePerContainerDeadlineSeconds: TimeInterval = 4.5
+
     /// Live CPU/memory of **every** shared control container that's up, keyed by *logical* name, for
     /// the Control panel's per-container resource monitors. With Agent Lifecycle Protection on, each
     /// agent family runs in its own box with its own load, so one reading can't stand in for the
-    /// rest — sample them all. Best-effort: a container that isn't running (or whose probe fails)
-    /// is simply absent from the result, and the panel hides its meters rather than showing zeros.
+    /// rest — sample them all concurrently. Best-effort: a container that isn't running, fails, or
+    /// exceeds its independent deadline is absent; AppStore preserves that distinction in UI state.
     public func controlContainerUsages() async -> [String: ContainerResourceSample] {
-        // Sample each shared name directly — the probe is an in-process `statistics()` read, which
-        // returns nil against a stopped/absent container, so no separate running check is needed.
-        var out: [String: ContainerResourceSample] = [:]
-        for name in Self.allSharedControlContainerNames {
-            if let sample = await engine.sampleResourceUsage(name: physical(name)) { out[name] = sample }
+        let engine = self.engine
+        let targets = Self.allSharedControlContainerNames.map { ($0, physical($0)) }
+        return await withTaskGroup(of: (String, ContainerResourceSample?).self) { group in
+            for (logicalName, physicalName) in targets {
+                group.addTask {
+                    let sample = await withCancellingTimeout(Self.controlUsagePerContainerDeadlineSeconds) {
+                        await engine.sampleResourceUsage(name: physicalName)
+                    }
+                    return (logicalName, sample)
+                }
+            }
+
+            var out: [String: ContainerResourceSample] = [:]
+            for await (name, sample) in group {
+                if let sample { out[name] = sample }
+            }
+            return out
         }
-        return out
     }
 
     /// The shared engine's in-flight artifact download (kernel / init / image pull + unpack), for
@@ -504,6 +912,254 @@ public actor ContainerManager {
     /// spawn-stall watchdog to identify which hop is dead instead of guessing.
     public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {
         await engine.probeControlPlane(name: physical(name))
+    }
+
+    // MARK: - Phase-1 emergency replacement quorum
+
+    /// Cross-session detectors call this to start independent probes. This API deliberately does
+    /// not record ping or spawn evidence itself, so correlation cannot satisfy either quorum half.
+    func generationEvidence(_ evidence: ContainerGenerationEvidence) async {
+        await startSpawnTimeoutObservationIfNeeded()
+        switch evidence {
+        case .crossSessionSilence(let containerName, let reportedGeneration):
+            guard let generation = await emergencyGeneration(for: containerName),
+                  reportedGeneration == nil || reportedGeneration == generation.generation
+            else { return }
+            let key = GenerationKey(containerName: containerName, generation: generation)
+            containerHealthLog.notice(
+                "quorum probe_trigger source=cross_session_silence container=\(containerName, privacy: .public) generation=\(generation.generation, privacy: .public)")
+            startFreshChannelProbe(for: key)
+        }
+    }
+
+    private func startSpawnTimeoutObservationIfNeeded() async {
+        guard !observingSpawnTimeouts else { return }
+        observingSpawnTimeouts = true
+        let stream = await SpawnAttemptPhaseTimeoutEvents.shared.stream()
+        Task { [weak self] in
+            for await event in stream {
+                await self?.recordSpawnTimeout(event)
+            }
+        }
+    }
+
+    private func emergencyGeneration(for logicalName: String) async -> ContainerEmergencyGeneration? {
+        #if canImport(Containerization)
+        guard let engine = engine as? ContainerEngine else { return nil }
+        return engine.emergencyGeneration(name: physical(logicalName))
+        #else
+        return nil
+        #endif
+    }
+
+    private func recordSpawnTimeout(_ event: SpawnAttemptPhaseTimeoutEvent) async {
+        guard let reportedGeneration = event.generation,
+              let generation = await emergencyGeneration(for: event.containerName),
+              generation.generation == reportedGeneration
+        else {
+            containerHealthLog.info(
+                "quorum spawn_timeout ignored=unresolved_or_stale container=\(event.containerName, privacy: .public) attempt=\(event.attemptID.uuidString, privacy: .public)")
+            return
+        }
+        let key = GenerationKey(containerName: event.containerName, generation: generation)
+        guard !retiringGenerations.contains(key) else { return }
+        var state = interimQuorum[key] ?? InterimQuorumState()
+        let cutoff = event.occurredAt.addingTimeInterval(-Self.emergencyEvidenceWindow)
+        state.spawnTimeouts = state.spawnTimeouts.filter { $0.value >= cutoff }
+        state.spawnTimeouts[event.attemptID] = event.occurredAt
+        interimQuorum[key] = state
+        containerHealthLog.error(
+            "quorum spawn_timeout container=\(event.containerName, privacy: .public) generation=\(reportedGeneration, privacy: .public) attempt=\(event.attemptID.uuidString, privacy: .public) phase=\(event.phase.rawValue, privacy: .public) distinct_attempts=\(state.spawnTimeouts.count, privacy: .public)")
+        await evaluateInterimQuorum(for: key, quorumObservedAt: event.occurredAt)
+        startFreshChannelProbe(for: key)
+    }
+
+    private func startFreshChannelProbe(for key: GenerationKey) {
+        guard !retiringGenerations.contains(key), freshProbeInFlight.insert(key).inserted else {
+            return
+        }
+        #if canImport(Containerization)
+        guard let engine = engine as? ContainerEngine else {
+            freshProbeInFlight.remove(key)
+            return
+        }
+        let physicalName = physical(key.containerName)
+        Task { [weak self] in
+            for attempt in 1...Self.emergencyFreshPingFailureQuorum {
+                let deadline = ContinuousClock.now.advanced(by: Self.emergencyFreshPingDeadline)
+                let result = await withCancellingTimeout(until: deadline) {
+                    await engine.freshChannelPing(
+                        name: physicalName, generation: key.generation,
+                        deadline: Self.emergencyFreshPingDeadline)
+                } ?? .failed("fresh channel probe exceeded its absolute dial/RPC/close deadline")
+                switch result {
+                case .responsive:
+                    await self?.recordFreshChannelPingSuccess(for: key, attempt: attempt)
+                    await self?.finishFreshChannelProbe(for: key)
+                    return
+                case .staleGeneration:
+                    await self?.finishFreshChannelProbe(for: key)
+                    return
+                case .failed(let detail):
+                    await self?.recordFreshChannelPingFailure(
+                        for: key, attempt: attempt, detail: detail)
+                }
+                if attempt < Self.emergencyFreshPingFailureQuorum {
+                    try? await Task.sleep(nanoseconds: Self.emergencyFreshPingSpacingNanos)
+                }
+            }
+            await self?.finishFreshChannelProbe(for: key)
+        }
+        #else
+        freshProbeInFlight.remove(key)
+        #endif
+    }
+
+    private func recordFreshChannelPingSuccess(for key: GenerationKey, attempt: Int) {
+        guard !retiringGenerations.contains(key) else { return }
+        var state = interimQuorum[key] ?? InterimQuorumState()
+        state.consecutivePingFailures = 0
+        interimQuorum[key] = state
+        containerHealthLog.info(
+            "quorum fresh_ping responsive container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) attempt=\(attempt, privacy: .public)")
+    }
+
+    private func recordFreshChannelPingFailure(
+        for key: GenerationKey, attempt: Int, detail: String
+    ) async {
+        guard !retiringGenerations.contains(key) else { return }
+        var state = interimQuorum[key] ?? InterimQuorumState()
+        state.consecutivePingFailures += 1
+        interimQuorum[key] = state
+        containerHealthLog.error(
+            "quorum fresh_ping failed container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) attempt=\(attempt, privacy: .public) consecutive=\(state.consecutivePingFailures, privacy: .public) detail=\(detail, privacy: .public)")
+        await evaluateInterimQuorum(for: key, quorumObservedAt: Date())
+    }
+
+    private func finishFreshChannelProbe(for key: GenerationKey) {
+        freshProbeInFlight.remove(key)
+    }
+
+    private func evaluateInterimQuorum(for key: GenerationKey, quorumObservedAt: Date) async {
+        guard !replacementInFlight.contains(key), !retiringGenerations.contains(key),
+              var state = interimQuorum[key]
+        else { return }
+        let cutoff = Date().addingTimeInterval(-Self.emergencyEvidenceWindow)
+        state.spawnTimeouts = state.spawnTimeouts.filter { $0.value >= cutoff }
+        interimQuorum[key] = state
+        guard state.consecutivePingFailures >= Self.emergencyFreshPingFailureQuorum,
+              state.spawnTimeouts.count >= Self.emergencySpawnTimeoutQuorum
+        else { return }
+
+        // Revalidate after both independently accumulated halves. An old generation can settle a
+        // late probe after a normal restart; its handle UUID must never authorize replacement.
+        guard await emergencyGeneration(for: key.containerName) == key.generation else { return }
+        guard let refreshed = interimQuorum[key],
+              refreshed.consecutivePingFailures >= Self.emergencyFreshPingFailureQuorum,
+              refreshed.spawnTimeouts.values.filter({ $0 >= cutoff }).count
+                >= Self.emergencySpawnTimeoutQuorum
+        else { return }
+
+        let now = Date()
+        let rateCutoff = now.addingTimeInterval(-Self.automaticReplacementWindow)
+        var history = (automaticReplacementHistory[key.containerName] ?? []).filter {
+            $0 >= rateCutoff
+        }
+        guard history.count < Self.automaticReplacementLimit else {
+            automaticReplacementHistory[key.containerName] = history
+            containerHealthLog.error(
+                "quorum replacement rate_limited container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) recent=\(history.count, privacy: .public)")
+            return
+        }
+        history.append(now)
+        automaticReplacementHistory[key.containerName] = history
+
+        replacementInFlight.insert(key)
+        retiringGenerations.insert(key)
+        admissionFrozen[key.containerName] = key.generation
+        let runs = attachedRuns.removeValue(forKey: key).map { Array($0.values) } ?? []
+        containerHealthLog.fault(
+            "quorum replacement decided container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) attached_sessions=\(runs.count, privacy: .public) ping_failures=\(refreshed.consecutivePingFailures, privacy: .public) spawn_timeouts=\(refreshed.spawnTimeouts.count, privacy: .public)")
+
+        let physicalName = physical(key.containerName)
+        #if canImport(Containerization)
+        guard let containerEngine = engine as? ContainerEngine else {
+            replacementInFlight.remove(key)
+            admissionFrozen[key.containerName] = nil
+            return
+        }
+        let stopRequestDeadline = ContinuousClock.now.advanced(
+            by: Self.emergencyStopRequestDeadline)
+        let task = Task { [weak self] in
+            let deliveryBarrier = ContainerOutcomeDeliveryBarrier(count: runs.count)
+            let deliveryTasks = runs.map { run in
+                Task {
+                    let outcome = ContainerRestartOutcome(
+                        containerName: key.containerName,
+                        generation: key.generation.generation,
+                        handleID: key.generation.handleID,
+                        registrationID: run.id,
+                        activityEpoch: nil,
+                        message: "Container restarted after health failure. This turn was interrupted and is safe to retry.")
+                    await run.deliverRestartOutcome(outcome)
+                    deliveryBarrier.acknowledge()
+                }
+            }
+            let acknowledged = await deliveryBarrier.wait(until: stopRequestDeadline)
+            if !acknowledged {
+                deliveryTasks.forEach { $0.cancel() }
+                containerHealthLog.fault(
+                    "quorum outcome_delivery deadline container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) elapsed_since_evidence=\(Date().timeIntervalSince(quorumObservedAt), privacy: .public) action=request_emergency_stop")
+            }
+            let requested = containerEngine.requestEmergencyStop(
+                name: physicalName, generation: key.generation)
+            let stopped: Bool
+            if requested {
+                let stopCompletionDeadline = ContinuousClock.now.advanced(
+                    by: Self.emergencyStopCompletionDeadline)
+                stopped = await containerEngine.waitForEmergencyStop(
+                    name: physicalName, generation: key.generation,
+                    deadline: stopCompletionDeadline)
+            } else {
+                stopped = false
+            }
+            if requested && !stopped {
+                containerHealthLog.fault(
+                    "quorum emergency_stop completion_timeout container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) action=force_retire_and_replace")
+            }
+            let retired: Bool
+            if requested {
+                retired = await containerEngine.retireEmergencyGeneration(
+                    name: physicalName, generation: key.generation, force: !stopped)
+            } else {
+                retired = false
+            }
+            let restarted: Bool
+            if retired {
+                restarted = await containerEngine.restart(name: physicalName)
+            } else {
+                restarted = false
+            }
+            await self?.finishEmergencyReplacement(for: key, requested: requested, restarted: restarted)
+        }
+        pendingLifecycle[key.containerName] = task
+        #else
+        replacementInFlight.remove(key)
+        admissionFrozen[key.containerName] = nil
+        #endif
+    }
+
+    private func finishEmergencyReplacement(
+        for key: GenerationKey, requested: Bool, restarted: Bool
+    ) {
+        replacementInFlight.remove(key)
+        freshProbeInFlight.remove(key)
+        interimQuorum[key] = nil
+        if admissionFrozen[key.containerName] == key.generation {
+            admissionFrozen[key.containerName] = nil
+        }
+        containerHealthLog.notice(
+            "quorum replacement finished container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) emergency_requested=\(requested, privacy: .public) replacement_started=\(restarted, privacy: .public)")
     }
 
     /// Recover a container whose control plane was probed dead — WITHOUT ever killing a live
