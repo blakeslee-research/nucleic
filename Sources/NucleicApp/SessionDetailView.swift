@@ -51,6 +51,10 @@ struct SessionDetailView: View {
     /// its last message (see `transcriptTailInset`) and anchors its bottom fade to it, so both
     /// track the cluster as it grows with a taller draft, queued messages, or an approval.
     @State private var floatingComposerHeight: CGFloat = 0
+    /// Height of the always-visible composer controls below the reveal slot. Keeping this separate
+    /// lets the slot use only the remainder of the cluster's ceiling, so a giant popup scrolls
+    /// while the message field and its controls remain pinned on-screen.
+    @State private var composerChromeHeight: CGFloat = 128
     @State private var renaming = false
     @State private var renameDraft = ""
     /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
@@ -327,9 +331,14 @@ struct SessionDetailView: View {
             // measured height (`transcriptTailInset`), so the tail still rests above the glass,
             // and everything that scrolls under it dissolves into the pane (`transcriptBottomFade`)
             // rather than sliding under the card's edge as a sharp half-legible line.
-            ZStack(alignment: .bottom) {
-                transcript
-                floatingBottomCluster
+            GeometryReader { geometry in
+                ZStack(alignment: .bottom) {
+                    transcript
+                    floatingBottomCluster(
+                        maxHeight: min(
+                            Self.floatingComposerMaxHeight,
+                            max(0, geometry.size.height - Self.floatingComposerBottomInset)))
+                }
             }
         }
         // Mirror the column's live width so the composer/divider/approval column (which live
@@ -3170,7 +3179,10 @@ struct SessionDetailView: View {
     /// shell is measured as one block — the height the transcript reserves beneath its last message
     /// and anchors its fade to — so the transcript stays in step throughout the grow/collapse
     /// animation.
-    private var floatingBottomCluster: some View {
+    private static let floatingComposerMaxHeight: CGFloat = 720
+    private static let floatingComposerBottomInset: CGFloat = 12
+
+    private func floatingBottomCluster(maxHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             // This slot remains mounted while its child transitions, so the fade mask stays fixed
             // at the composer's top edge instead of travelling with the request contents.
@@ -3255,6 +3267,7 @@ struct SessionDetailView: View {
                 .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
                 .padding(.vertical, hasComposerRevealContent ? 8 : 0)
             }
+            .modifier(BoundedComposerReveal(maxHeight: max(0, maxHeight - composerChromeHeight)))
             // Keep the reveal slot at the composer's full width even when it has no child. Only
             // its height can now change, so the outer glass grows straight upward instead of the
             // request resolving from an intrinsic point into its final horizontal footprint.
@@ -3268,7 +3281,12 @@ struct SessionDetailView: View {
                 }
             }
             composer
+                .layoutPriority(1)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    composerChromeHeight = height
+                }
         }
+        .frame(maxHeight: maxHeight, alignment: .bottom)
         .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
         .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
         .animation(.easeInOut(duration: 0.15), value: controlActiveState)
@@ -5196,7 +5214,7 @@ struct ApprovalBar: View {
             } else if let planToApprove {
                 // An `ExitPlanMode` call: render the plan the agent presents as formatted Markdown
                 // (the same card the transcript shows), instead of the raw `{"plan": …}` JSON.
-                ExitPlanModeCard(plan: planToApprove)
+                ExitPlanModeCard(plan: planToApprove, maxContentHeight: 400)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
@@ -5351,6 +5369,38 @@ private struct ApprovalDetailBox: View {
 }
 
 private struct ApprovalDetailHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// Keeps the composer's reveal area snug for ordinary cards, then makes the whole popup stack
+/// scroll once it would crowd the pinned message composer out of the available pane height.
+private struct BoundedComposerReveal: ViewModifier {
+    let maxHeight: CGFloat
+    @State private var contentHeight: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        ScrollView(.vertical) {
+            content
+                .frame(maxWidth: .infinity, alignment: .bottom)
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(
+                        key: ComposerRevealContentHeightKey.self,
+                        value: geometry.size.height)
+                })
+        }
+        .frame(height: contentHeight == 0 ? nil : min(contentHeight, maxHeight))
+        // Blockers and their actions are the bottom-most cards in this slot; when several popups
+        // overflow together, open at that actionable end while still allowing upward scrolling.
+        .defaultScrollAnchor(.bottom)
+        .scrollBounceBehavior(.basedOnSize)
+        .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
+    }
+}
+
+private struct ComposerRevealContentHeightKey: PreferenceKey {
     static var defaultValue: CGFloat { 0 }
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
