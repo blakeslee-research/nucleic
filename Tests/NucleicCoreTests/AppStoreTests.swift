@@ -2749,6 +2749,45 @@ struct AppStoreTests {
         _ = await withTimeout { await arbitration.value }
     }
 
+    /// A session can have concurrent edit gates: a broad request may park behind one file while a
+    /// narrower request acquires another file from that batch. The control-panel projection must
+    /// not render the newly held file as also waited-for by its own holder.
+    @Test func lockQueueSnapshotExcludesPathsTheWaiterNowHolds() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let blocker = try await store.createSession(in: project, title: "blocker", prompt: "go")
+        let worker = try await store.createSession(in: project, title: "worker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == blocker }?.status == .awaitingInput
+                && store.summaries.first { $0.id == worker }?.status == .awaitingInput
+        }
+
+        #expect(
+            await store.arbitrate(sessionID: blocker, task: "block", files: ["blocked.txt"])
+                .resolution == .proceed)
+        let batch = Task {
+            await store.arbitrate(
+                sessionID: worker, task: "batch", files: ["blocked.txt", "free.txt"])
+        }
+        await waitFor { store.sessionsWaitingForAccess.contains(worker) }
+
+        #expect(
+            await store.arbitrate(sessionID: worker, task: "free", files: ["free.txt"])
+                .resolution == .proceed)
+        let snapshot = await store.lockQueueSnapshot()
+        let free = try #require(snapshot.files.first { $0.path == "free.txt" })
+        #expect(free.holders.contains { $0.sessionID == worker })
+        #expect(!free.waiters.contains { $0.sessionID == worker })
+        let waiting = try #require(snapshot.waiters.first { $0.sessionID == worker })
+        #expect(waiting.wantedFiles == ["blocked.txt"])
+
+        await store.forceReleaseLocks(blocker)
+        _ = await withTimeout { await batch.value }
+    }
+
     @Test func archivingReleasesLocksAndGrantsWaiter() async throws {
         let repo = try await GitTestRepo(controlled: true)  // file locking applies only to Nucleic Control
         defer { repo.cleanup() }

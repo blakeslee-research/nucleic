@@ -1013,6 +1013,14 @@ for paths the session already holds is granted immediately, `needed.isEmpty`):
   supervisor, and queues behind it exactly as before. The fan-out looks like a single editor from
   the outside, which is what it is.
 
+Concurrent sibling requests can also overlap only partly: one worker may park an all-or-nothing
+request for `{blocked, free}` while another worker acquires `{free}` for the same supervisor.
+Accordingly a queued waiter's `delta` is its original request, not its permanent status. Every
+scheduling pass and lock snapshot subtracts paths that supervisor now holds, update-on-grant runs
+only for the still-unowned portion, and an acquisition in another lock domain never counts. This
+keeps the queue truthful (`free` is held, not simultaneously shown as waited-for) without weakening
+the intentional “hold edited, queue for delta” rule between genuinely different paths.
+
 **Workers write into the supervisor's worktree.** `createSession(inheritWorktreeFrom:)` gives a
 worker the supervisor's `worktreePath`, `branch`, `parentRef` and `rootRef`, and no `baseSHA` of
 its own. This is not a convenience — it is what makes the model sound:
