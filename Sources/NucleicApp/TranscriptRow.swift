@@ -97,7 +97,7 @@ enum LockLineStyle {
 
 /// One folded lock line on a tool card: a small muted glyph + status, matching the card's
 /// secondary detail styling. Hidden by the caller when the "Show lock events" setting is off.
-private struct LockLineRow: View {
+struct LockLineRow: View {
     let lock: NoteLock
 
     var body: some View {
@@ -364,6 +364,8 @@ struct TranscriptRow: View, Equatable {
         } else if presentation == nil,
                   let card = answeredQuestionCard(call: call, result: result) {
             card
+        } else if let exchange = presentation?.orchestraExchange {
+            OrchestraExchangeCard(exchange: exchange)
         } else if let plan = presentation?.plan {
             ExitPlanModeCard(plan: plan)
         } else if presentation == nil, let card = planCard(call: call) {
@@ -474,8 +476,8 @@ struct TranscriptRow: View, Equatable {
     /// carrying no plan text. The plan is on the call input, so the card shows whether or not the
     /// user has approved it yet.
     private func planCard(call: ToolCall) -> ExitPlanModeCard? {
-        guard call.name == ExitPlanMode.toolName,
-              let plan = ExitPlanMode.plan(from: call.input)
+        guard PlanReview.isPlanTool(call.name),
+              let plan = PlanReview.plan(from: call.input)
         else { return nil }
         return ExitPlanModeCard(plan: plan)
     }
@@ -484,7 +486,7 @@ struct TranscriptRow: View, Equatable {
     /// choices, or nil when this isn't that (wrong tool, still pending, errored, or an
     /// unexpected result shape) — in which case the row falls back to a normal tool card.
     private func answeredQuestionCard(call: ToolCall, result: ToolResult?) -> AskUserQuestionResultCard? {
-        guard call.name == AskUserQuestion.toolName,
+        guard AskUserQuestion.matches(toolName: call.name),
               let result, !result.isError,
               let questions = AskUserQuestion.questions(from: call.input)
         else { return nil }
@@ -607,7 +609,8 @@ struct TranscriptRow: View, Equatable {
         case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraSubagentToolName: "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
-        case ExitPlanMode.toolName: "list.bullet.clipboard"
+        case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
+            "list.bullet.clipboard"
         // A host_exec run on the macOS host, outside the sandbox — the desktop glyph the
         // approval card and the in-chat `HostExecToolCard` use, so it reads alike everywhere.
         case MCPApprovalServer.qualifiedHostExecToolName: "desktopcomputer"
@@ -1823,6 +1826,162 @@ private struct AskUserQuestionResultCard: View {
     }
 }
 
+/// A worker/supervisor exchange rendered as the conversation it represents instead of the MCP JSON
+/// that transports it. Worker references only occur in the supervisor's chat, where opening the
+/// linked session lets the user inspect the question in context.
+private struct OrchestraExchangeCard: View {
+    @Environment(\.appPalette) private var palette
+    @Environment(AppStore.self) private var store
+    let exchange: ToolCardPresentation.OrchestraExchange
+
+    private let accent = AppTheme.orchestra
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider().overlay(accent.opacity(0.18))
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.08))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.22), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: headerIcon)
+                .font(.caption).foregroundStyle(accent).frame(width: 15)
+            Text(headerTitle)
+                .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+    }
+
+    private var headerTitle: String {
+        switch exchange.kind {
+        case .askedSupervisor: "Asked supervisor"
+        case .repliedToWorker: "Replied to subagent"
+        case .supervised: "Subagent updates"
+        }
+    }
+
+    private var headerIcon: String {
+        switch exchange.kind {
+        case .askedSupervisor: "questionmark.bubble"
+        case .repliedToWorker: "arrowshape.turn.up.left"
+        case .supervised: "person.2"
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch exchange.kind {
+        case .askedSupervisor(let question, let answer, let unavailable):
+            exchangeBody(label: "Question", text: question)
+            if let answer {
+                Divider().overlay(accent.opacity(0.14))
+                exchangeBody(label: unavailable ? "Supervisor unavailable" : "Answer", text: answer)
+            } else {
+                Text("Waiting for the supervisor’s answer…")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+            }
+
+        case .repliedToWorker(let workerID, let question, let answer, let delivered, let message):
+            workerRow(workerID: workerID, fallbackTask: question?.task ?? "Subagent")
+            if let question {
+                Divider().overlay(accent.opacity(0.14))
+                exchangeBody(label: "Question", text: question.body)
+            }
+            Divider().overlay(accent.opacity(0.14))
+            exchangeBody(label: delivered ? "Answer" : "Reply not delivered", text: answer)
+            if let message {
+                Divider().overlay(accent.opacity(0.14))
+                exchangeBody(label: "Details", text: message, danger: true)
+            }
+
+        case .supervised(let events, let remainingRunning):
+            if events.isEmpty {
+                Text(remainingRunning == 0 ? "All subagents have reported." : "No new subagent updates.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+            } else {
+                ForEach(Array(events.enumerated()), id: \.offset) { index, event in
+                    if index > 0 { Divider().overlay(accent.opacity(0.14)) }
+                    eventRow(event)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func eventRow(_ event: ToolCardPresentation.OrchestraExchange.Event) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            workerRow(workerID: event.workerID, fallbackTask: event.task)
+            exchangeBody(
+                label: eventLabel(event.kind),
+                text: event.body,
+                danger: event.kind == .failed,
+                compact: true)
+        }
+        .padding(.vertical, 9)
+    }
+
+    private func eventLabel(_ kind: ToolCardPresentation.OrchestraExchange.Event.Kind) -> String {
+        switch kind {
+        case .question: "Question"
+        case .completed: "Report"
+        case .failed: "Failed"
+        }
+    }
+
+    /// The worker title is a button in the supervisor/main chat. A summary can be absent briefly
+    /// during spawn/replay, in which case retain a readable, non-interactive fallback rather than
+    /// exposing the raw session identifier as the primary label.
+    @ViewBuilder
+    private func workerRow(workerID: SessionID, fallbackTask: String) -> some View {
+        if let summary = store.summaries.first(where: { $0.id == workerID }) {
+            Button { store.openSession(summary) } label: {
+                Label(summary.title, systemImage: "person.crop.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open this subagent’s session")
+            .padding(.horizontal, 12)
+        } else {
+            Label(fallbackTask, systemImage: "person.crop.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+        }
+    }
+
+    private func exchangeBody(
+        label: String, text: String, danger: Bool = false, compact: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label.uppercased())
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(
+                    danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+            Text(text)
+                .font(compact ? .callout : .body)
+                .foregroundStyle(
+                    danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 12).padding(.vertical, compact ? 0 : 10)
+    }
+}
+
 /// One line in a tool-call block's collapsed headline: a finished line — the deterministic
 /// merge for a non-summarized family, or the model's rewrite once it lands — or a placeholder
 /// shown while a summarized family's AI line is still being generated, so the heuristic never
@@ -2419,7 +2578,9 @@ private enum DelegatedPlan {
     /// while the workers live in the *result* (what was actually spawned).
     static func purposes(_ call: ToolCall) -> [String: String] {
         var out: [String: String] = [:]
-        for batch in call.input["batches"]?.arrayValue ?? [] {
+        for batch in (call.input["batches"]?.arrayValue ?? [])
+            + (call.input["sequences"]?.arrayValue ?? [])
+        {
             guard let name = batch["name"]?.stringValue,
                 let purpose = batch["purpose"]?.stringValue?
                     .trimmingCharacters(in: .whitespacesAndNewlines),

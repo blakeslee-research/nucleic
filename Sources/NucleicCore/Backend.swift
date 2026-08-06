@@ -329,34 +329,113 @@ public struct OrchestraPlanBatch: Sendable, Equatable {
     }
 }
 
+/// How one worker session sits inside an independent delegation-plan batch. Stored with the
+/// session so the Subagents panel can reconstruct a plan's parallel groups after relaunch,
+/// rather than relying on the supervisor's transient tool result.
+public struct OrchestraBatchPlacement: Sendable, Codable, Equatable {
+    /// Unique per submitted batch; display names are intentionally allowed to repeat across plans.
+    public let id: String
+    public let name: String
+    /// The supervisor's stated reason for this batch, surfaced beside its name in the panel.
+    public let purpose: String?
+
+    public init(id: String, name: String, purpose: String? = nil) {
+        self.id = id
+        self.name = name
+        self.purpose = purpose
+    }
+}
+
+/// An ordered chain of delegated tasks. Unlike a batch (whose tasks are independent and all run at
+/// once), a sequence runs one worker at a time and hands each worker's terminal report to the next
+/// worker before that next turn starts. Ordering is the dependency graph, so chains can be any
+/// length without ids, cycle detection, or provider-specific graph syntax.
+public struct OrchestraPlanSequence: Sendable, Equatable {
+    public let name: String
+    /// Free-form note on what the chain accomplishes, surfaced alongside its name in the UI.
+    public let purpose: String?
+    public let tasks: [OrchestraPlanTask]
+
+    public init(name: String, purpose: String? = nil, tasks: [OrchestraPlanTask]) {
+        self.name = name
+        self.purpose = purpose
+        self.tasks = tasks
+    }
+}
+
 /// The supervisor's delegation plan, submitted in one `nucleic_delegate_plan` call: the prose plan
-/// plus every task it decomposes into, grouped into batches. This tool call *is* the structured
-/// output the orchestrator produces — the MCP input schema is the contract, so it works the same on
-/// every provider without depending on provider-specific structured-output support.
+/// plus every task it decomposes into, grouped into parallel batches or ordered sequences. This tool
+/// call *is* the structured output the orchestrator produces, so it works the same on every provider
+/// without depending on provider-specific structured-output support.
 public struct OrchestraPlanRequest: Sendable, Equatable {
     /// The plan itself, in the orchestrator's words — surfaced to the user as a transcript note.
     public let plan: String
     public let batches: [OrchestraPlanBatch]
+    /// Ordered dependency chains. Different sequences (and ordinary batches) still fan out in
+    /// parallel; only adjacent tasks within one sequence wait for and consume one another.
+    public let sequences: [OrchestraPlanSequence]
 
-    public init(plan: String, batches: [OrchestraPlanBatch]) {
+    public init(
+        plan: String, batches: [OrchestraPlanBatch] = [],
+        sequences: [OrchestraPlanSequence] = []
+    ) {
         self.plan = plan
         self.batches = batches
+        self.sequences = sequences
     }
 
-    /// Every task across every batch, paired with its batch name — the spawn list.
+    /// Every task in the plan, paired with its group name — the complete spawn list. The historical
+    /// tuple label stays `batch` for source compatibility, but sequence tasks are included too.
     public var allTasks: [(batch: String, task: OrchestraPlanTask)] {
         batches.flatMap { batch in batch.tasks.map { (batch: batch.name, task: $0) } }
+            + sequences.flatMap { sequence in
+                sequence.tasks.map { (batch: sequence.name, task: $0) }
+            }
     }
+}
+
+/// How one worker session sits inside a plan sequence. Stored with the session so the Subagents
+/// panel can reconstruct the chain after relaunch, rather than relying on a transient tool result.
+public struct OrchestraSequencePlacement: Sendable, Codable, Equatable {
+    /// Unique per submitted sequence; display names are intentionally allowed to repeat.
+    public let id: String
+    public let name: String
+    public let purpose: String?
+    /// One-based position, for direct display and stable sorting.
+    public let step: Int
+    public let count: Int
+    /// The immediately preceding worker. Nil only for the first step.
+    public let dependsOnWorkerID: SessionID?
+
+    public init(
+        id: String, name: String, purpose: String? = nil, step: Int, count: Int,
+        dependsOnWorkerID: SessionID? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.purpose = purpose
+        self.step = step
+        self.count = count
+        self.dependsOnWorkerID = dependsOnWorkerID
+    }
+}
+
+public enum OrchestraPlanGroupMode: String, Sendable, Equatable {
+    case parallel
+    case sequence
 }
 
 /// One worker Nucleic actually spawned for a plan.
 public struct OrchestraDispatchedWorker: Sendable, Equatable {
     public let workerID: SessionID
     public let task: String
+    /// The preceding worker whose report will be injected into this worker's prompt.
+    public let dependsOnWorkerID: SessionID?
 
-    public init(workerID: SessionID, task: String) {
+    public init(workerID: SessionID, task: String, dependsOnWorkerID: SessionID? = nil) {
         self.workerID = workerID
         self.task = task
+        self.dependsOnWorkerID = dependsOnWorkerID
     }
 }
 
@@ -376,13 +455,18 @@ public struct OrchestraRejectedTask: Sendable, Equatable {
 /// What Nucleic did with one batch of a submitted plan.
 public struct OrchestraDispatchedBatch: Sendable, Equatable {
     public let name: String
+    /// `.parallel` for a legacy batch; `.sequence` for an ordered dependency chain. The enclosing
+    /// result keeps the historical `batches` wire key for compatibility and marks each group.
+    public let mode: OrchestraPlanGroupMode
     public let workers: [OrchestraDispatchedWorker]
     public let rejected: [OrchestraRejectedTask]
 
     public init(
-        name: String, workers: [OrchestraDispatchedWorker], rejected: [OrchestraRejectedTask] = []
+        name: String, mode: OrchestraPlanGroupMode = .parallel,
+        workers: [OrchestraDispatchedWorker], rejected: [OrchestraRejectedTask] = []
     ) {
         self.name = name
+        self.mode = mode
         self.workers = workers
         self.rejected = rejected
     }
@@ -390,13 +474,18 @@ public struct OrchestraDispatchedBatch: Sendable, Equatable {
     public func jsonValue() -> JSONValue {
         var object: [String: JSONValue] = [
             "batch": .string(name),
+            "mode": .string(mode.rawValue),
             "spawned": .number(Double(workers.count)),
             "workers": .array(
                 workers.map {
-                    .object([
+                    var worker: [String: JSONValue] = [
                         "worker_id": .string($0.workerID.rawValue),
                         "task": .string($0.task),
-                    ])
+                    ]
+                    if let dependency = $0.dependsOnWorkerID {
+                        worker["depends_on_worker_id"] = .string(dependency.rawValue)
+                    }
+                    return .object(worker)
                 }),
         ]
         if !rejected.isEmpty {
@@ -651,6 +740,38 @@ public enum OrchestraReplyResult: Sendable, Equatable {
     }
 }
 
+/// The outcome of a supervisor's `archive_subsession` call. Orchestra workers remain visible and
+/// resumable after their turn reaches Done; this explicit acknowledgement is one of the two ways
+/// they leave the active set (the other is archiving their parent chat).
+public enum OrchestraArchiveSubsessionResult: Sendable, Equatable {
+    case archived(workerID: SessionID)
+    case alreadyArchived(workerID: SessionID)
+    case denied(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .archived(let workerID):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "worker_id": .string(workerID.rawValue),
+                "archived": .bool(true),
+            ]).canonicalString()
+        case .alreadyArchived(let workerID):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "worker_id": .string(workerID.rawValue),
+                "archived": .bool(true),
+                "already_archived": .bool(true),
+            ]).canonicalString()
+        case .denied(let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
 /// The answer handed back to a worker's `nucleic_ask_supervisor`. `answered` carries the supervisor's
 /// reply; `unavailable` means the supervisor's run ended before it answered (coordinator teardown), so
 /// the worker is told to proceed autonomously rather than hang.
@@ -735,6 +856,43 @@ public enum AskUserResult: Sendable, Equatable {
     }
 }
 
+/// The outcome returned to an agent blocked in Nucleic's provider-neutral plan-review tool.
+/// `revise` is intentionally distinct from `denied`: revision tells the agent to update and
+/// resubmit the plan, while denial withholds authorization and ends this review cycle.
+public enum PlanReviewResult: Sendable, Equatable {
+    case approved
+    case revise(feedback: String)
+    case denied(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .approved:
+            return JSONValue.object([
+                "ok": .bool(true),
+                "approved": .bool(true),
+                "decision": .string("approved"),
+                "message": .string("The user approved the plan. You may begin implementation."),
+            ]).canonicalString()
+        case .revise(let feedback):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "approved": .bool(false),
+                "decision": .string("revise"),
+                "feedback": .string(feedback),
+                "message": .string(
+                    "Revise the plan using the user's feedback and submit it for approval again. Do not implement yet."),
+            ]).canonicalString()
+        case .denied(let message):
+            return JSONValue.object([
+                "ok": .bool(true),
+                "approved": .bool(false),
+                "decision": .string("denied"),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
 /// Spawns a worker for the supervisor and returns immediately with a tracking id (non-blocking).
 public typealias OrchestraSubagentSpawner =
     @MainActor @Sendable (OrchestraSubagentRequest) async -> OrchestraSubagentResult
@@ -752,6 +910,10 @@ public typealias OrchestraSuperviseHandler =
 /// Supervisor side: delivers a reply to a worker waiting in `nucleic_ask_supervisor`.
 public typealias OrchestraReplyToWorkerHandler =
     @MainActor @Sendable (OrchestraReplyRequest) async -> OrchestraReplyResult
+
+/// Supervisor side: archives one of its settled worker subsessions after incorporating the result.
+public typealias OrchestraArchiveSubsessionHandler =
+    @MainActor @Sendable (SessionID) async -> OrchestraArchiveSubsessionResult
 
 /// Worker side: routes a worker's question up to its supervisor and blocks until the reply.
 /// Injected only for machine-spawned worker sessions; its presence is what marks a run as a worker.
@@ -797,7 +959,7 @@ enum NucleicApprovalPolicy {
     /// Tools whose purpose is to collect a deliberate user decision rather than merely request
     /// permission for an action. They must bypass both remembered allow rules and Auto mode.
     static func requiresExplicitUserDecision(toolName: String) -> Bool {
-        toolName == AskUserQuestion.toolName || toolName == ExitPlanMode.toolName
+        toolName == AskUserQuestion.toolName || PlanReview.isPlanTool(toolName)
     }
 
     static func shouldAutoApprove(
@@ -868,6 +1030,8 @@ public struct RunSpec: Sendable {
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     /// Supervisor-side Orchestra reply handler: exposes `nucleic_reply_to_worker`.
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    /// Supervisor-side explicit worker retirement: exposes `archive_subsession`.
+    public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
     /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
     /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
@@ -907,6 +1071,7 @@ public struct RunSpec: Sendable {
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -936,6 +1101,7 @@ public struct RunSpec: Sendable {
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.monitorEventSink = monitorEventSink
@@ -986,6 +1152,7 @@ public struct ResumeSpec: Sendable {
     /// Supervisor-side drive/reply handlers for this resumed turn, re-applied each turn. See `RunSpec`.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
     /// Worker-side ask handler for this resumed turn (present only for worker sessions). See `RunSpec`.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
     /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
@@ -1011,6 +1178,7 @@ public struct ResumeSpec: Sendable {
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -1037,6 +1205,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.monitorEventSink = monitorEventSink

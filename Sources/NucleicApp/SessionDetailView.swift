@@ -51,17 +51,16 @@ struct SessionDetailView: View {
     /// its last message (see `transcriptTailInset`) and anchors its bottom fade to it, so both
     /// track the cluster as it grows with a taller draft, queued messages, or an approval.
     @State private var floatingComposerHeight: CGFloat = 0
+    /// Height of the always-visible composer controls below the reveal slot. Keeping this separate
+    /// lets the slot use only the remainder of the cluster's ceiling, so a giant popup scrolls
+    /// while the message field and its controls remain pinned on-screen.
+    @State private var composerChromeHeight: CGFloat = 128
     @State private var renaming = false
     @State private var renameDraft = ""
-    /// The chat whose in-flight subagent card the user has waved off. Keyed by session (rather
-    /// than a bool) so dismissing in one chat doesn't silence another's fan-out; cleared when the
-    /// wave settles, so the next one announces itself. See `visibleSubagentProgress`.
-    @State private var subagentBarDismissed: SessionID?
-    @State private var summaryExpanded = false
-    /// Which chat `summaryExpanded` currently describes. Lets the status handler tell a
-    /// genuine live turn-transition (animate the card open) from the status delta of a chat
-    /// switch (snap, no animated slide of the transcript) without depending on onChange order.
-    @State private var summaryStatusSession: SessionID?
+    /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
+    /// parent composer. This survives the lock reconciler folding the queue entry onto the
+    /// supervisor (the holder of record), which otherwise makes a worker's waiting popup vanish.
+    @State private var subagentLockWaits: [SubagentLockWaitPresentation] = []
     /// Drives the composer's orchestra glow, which announces the mode when you switch a chat into
     /// orchestra and then retires once you've actually run a turn under it — a permanent halo
     /// would just be noise. `orchestraGlowSession` ties the flags to the open chat so switching
@@ -226,8 +225,7 @@ struct SessionDetailView: View {
 
     /// Horizontal breathing room between transcript text and the column edges, and
     /// the base prose size — chat is for reading, so it gets generous margins and a
-    /// larger default than the macOS 13pt body. The floating summary card is inset
-    /// by the same amount so it lines up with the transcript's trailing edge.
+    /// larger default than the macOS 13pt body.
     private let transcriptInset: CGFloat = 28
     private let transcriptFontSize: CGFloat = 15
     /// Room beneath the last response, before the composer / approval bar. Rendered
@@ -255,24 +253,6 @@ struct SessionDetailView: View {
     /// viewport, so prose lines stay a comfortable length on wide windows instead of
     /// running edge to edge.
     private let contentMaxWidth: CGFloat = 720
-
-    /// The summary card's expanded width — the breakpoint below uses this (not the
-    /// live width) so the card doesn't hop between margin and overlay as it grows.
-    private let summaryCardMaxWidth: CGFloat = 240
-    /// Clearance kept between the transcript column and a margin-docked card — both the
-    /// gap the card leaves beside the prose and the slack in the fit test below.
-    private let summaryCardColumnGap: CGFloat = 12
-
-    /// Whether the side margin beside the centered column is wide enough to hold the
-    /// (expanded) summary card — at which point the card moves out of the transcript
-    /// into the right margin instead of floating over the prose. The card docks flush
-    /// against the column edge (not the window edge), so the margin only needs to fit
-    /// the card itself plus one gap — no window inset — which keeps the switch from
-    /// demanding excessive width.
-    private func summaryCardFitsInMargin(width: CGFloat) -> Bool {
-        let sideMargin = (width - contentMaxWidth) / 2
-        return sideMargin >= summaryCardMaxWidth + summaryCardColumnGap
-    }
 
     private var session: Session? { store.openSession }
 
@@ -351,9 +331,14 @@ struct SessionDetailView: View {
             // measured height (`transcriptTailInset`), so the tail still rests above the glass,
             // and everything that scrolls under it dissolves into the pane (`transcriptBottomFade`)
             // rather than sliding under the card's edge as a sharp half-legible line.
-            ZStack(alignment: .bottom) {
-                transcript
-                floatingBottomCluster
+            GeometryReader { geometry in
+                ZStack(alignment: .bottom) {
+                    transcript
+                    floatingBottomCluster(
+                        maxHeight: min(
+                            Self.floatingComposerMaxHeight,
+                            max(0, geometry.size.height - Self.floatingComposerBottomInset)))
+                }
             }
         }
         // Mirror the column's live width so the composer/divider/approval column (which live
@@ -361,16 +346,6 @@ struct SessionDetailView: View {
         // transcript during a horizontal window resize — keeping them horizontally locked
         // instead of snapping ahead while the transcript's eased reflow trails behind.
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
-        // The summary card auto-expands to show a finished turn's recap (idle, awaiting input)
-        // or its live "Working…" progress (running). On a *live* transition within the chat
-        // you're already viewing, that expand animates — a nice cue. But on a chat *switch* the
-        // status also "changes" (the previous chat's status → this one's), and animating the
-        // expand then grew the card's hidden space-twin inside the transcript, sliding all the
-        // prose down for the length of the animation. That slow slide — text composited (thin
-        // and fuzzy) while it moves — is what read as the transcript jittering on load. So snap
-        // to the resting state on open with no animation, and reserve the animation for genuine
-        // live transitions. `summaryStatusSession` records which chat the expand state belongs
-        // to, making the live-vs-open decision independent of onChange firing order.
         .onChange(of: store.openSessionID) { _, id in
             transcriptSettling = true
             transcriptRevealed = false
@@ -387,14 +362,6 @@ struct SessionDetailView: View {
             projectionCache.resetProjection()
             projectionCache.resetChunkHydration()
             transcriptMarkdownReadyHydrationToken = nil
-            summaryStatusSession = id
-            summaryExpanded = summaryShouldRestExpanded
-        }
-        .onChange(of: session?.status) { _, newStatus in
-            guard summaryStatusSession == store.openSessionID else { return }
-            if newStatus == .awaitingInput || newStatus == .running {
-                withAnimation { summaryExpanded = true }
-            }
         }
         // Point the composer at whichever chat is on screen: seed the Intelligence rail from that
         // chat's own routing facts, re-arm the orchestra glow (a fresh chat — or a switch back to
@@ -525,6 +492,15 @@ struct SessionDetailView: View {
             while isBusy && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 await store.refreshContainerDownload()
+            }
+        }
+        // A worker's lock notes are persisted on its own hidden transcript. Poll only while this
+        // local chat has an active Orchestra wave; one second is prompt enough for an informational
+        // blocker and avoids turning every streamed event into parent-view bookkeeping.
+        .task(id: store.openSessionID) {
+            while !Task.isCancelled {
+                await refreshSubagentLockWaits()
+                try? await Task.sleep(for: .seconds(1))
             }
         }
         // Projection/coalescing is the last whole-history operation between canonical events and
@@ -1122,6 +1098,10 @@ struct SessionDetailView: View {
         routedResolution(for: sliderIntelligenceLevelPreview ?? sliderIntelligenceLevel)
     }
 
+    private var awaitingInitialModelSelection: Bool {
+        store.isAwaitingModelSelection(store.openSessionID)
+    }
+
     private var sessionPreviewOrchestraActive: Bool {
         sliderOrchestraPreview ?? sliderOrchestraSelected
     }
@@ -1179,7 +1159,8 @@ struct SessionDetailView: View {
     /// The resolved route spoken as part of the rail's accessibility value — the same fact the
     /// subtext below it renders, carried on the control so assistive tech needn't go find it.
     private var sessionRouteAccessibilityDescription: String {
-        "\(ModelCatalog.displayName(sessionPreviewModel)), "
+        if awaitingInitialModelSelection { return "Selecting model" }
+        return "\(ModelCatalog.displayName(sessionPreviewModel)), "
             + "\(ModelCatalog.effortNoun(for: sessionPreviewModel)) "
             + ModelCatalog.effortDisplayName(sessionPreviewEffort)
     }
@@ -1189,9 +1170,13 @@ struct SessionDetailView: View {
     private var sessionRouteSelectionPreview: some View {
         let model = sessionPreviewModel
         let effort = sessionPreviewEffort
-        return IntelligenceRoutePreview(model: model, effort: effort, isPending: false)
+        return IntelligenceRoutePreview(
+            model: awaitingInitialModelSelection ? nil : model,
+            effort: awaitingInitialModelSelection ? nil : effort,
+            isPending: awaitingInitialModelSelection)
             .overlay {
-                if !sessionPreviewOrchestraActive, composerModelOverride == nil {
+                if !awaitingInitialModelSelection,
+                   !sessionPreviewOrchestraActive, composerModelOverride == nil {
                     Menu {
                         sessionRouteSelectionMenu(currentModel: model, currentEffort: effort)
                     } label: {
@@ -1798,32 +1783,6 @@ struct SessionDetailView: View {
             .background(AppTheme.orchestra.opacity(0.14), in: Capsule())
     }
 
-    private func summaryCardView() -> some View {
-        ConversationSummaryCard(
-            text: store.openSummary,
-            summarizing: store.summarizing,
-            completed: store.openSession?.lastTurnDisposition == .completed,
-            working: isBusy || summarySettling,
-            isExpanded: $summaryExpanded,
-            onRefresh: { store.regenerateOpenSummary() })
-    }
-
-    /// The unsettled gap between a turn ending and its disposition being classified: the
-    /// session has already dropped to `.awaitingInput` (so `isBusy` is false) but the async
-    /// classifier hasn't yet resolved the turn to `.completed` ("Done") or a real question
-    /// ("Summary"). Without this the card would flash its neutral "Summary" header for the
-    /// fraction of a second it takes classification to land, then snap to "Done" — so hold
-    /// the "Working…" state across the gap and let it resolve straight to the final header.
-    /// Bounded by `summarizing` (spun up alongside the classifier at turn-end) so a turn that
-    /// leaves the disposition `nil` for good — e.g. one that ended with no prose to classify —
-    /// still settles onto "Summary" rather than sticking on "Working…". Mirrors the
-    /// `ChatCueState.pending` window the sidebar sound cues already defer on.
-    private var summarySettling: Bool {
-        session?.status == .awaitingInput
-            && session?.lastTurnDisposition == nil
-            && store.summarizing
-    }
-
     /// The immutable projection most recently delivered by `TranscriptProjectionWorker`.
     ///
     /// Returning this cache is intentionally O(1). In particular, a body evaluation must never
@@ -2095,27 +2054,6 @@ struct SessionDetailView: View {
         }
     }
 
-    /// True once the agent's first turn has completed. The summary card stays hidden
-    /// until then — before the first response there's nothing to summarize (and the
-    /// summary itself is only generated on turn completion).
-    private var hasResponse: Bool {
-        projectionCache.value.metadata.hasResponse
-    }
-
-    /// Whether the floating summary card is shown: once there's a turn to recap, or
-    /// while the agent is working (the card then shows live "Working…" progress, which
-    /// is worth seeing even during the very first turn).
-    private var showSummaryCard: Bool { hasResponse || isBusy }
-
-    /// Whether the summary card should rest expanded for the open chat: once a turn has a
-    /// recap to show (idle, awaiting input) or while one is running (live progress). Used to
-    /// snap the card into its open-time state without the animated expand that slid the
-    /// transcript (see the `openSessionID`/`status` handlers in `body`).
-    private var summaryShouldRestExpanded: Bool {
-        let status = session?.status
-        return status == .awaitingInput || status == .running
-    }
-
     /// True once the selected session has displayable canonical history, that exact revision has
     /// completed off-main projection, and its first Markdown batch is warm. The startup value may
     /// be a bounded tail preview; authoritative replacement follows without hiding it again.
@@ -2259,44 +2197,16 @@ struct SessionDetailView: View {
         // authoritative initial history ready means it first appears with the initial transcript
         // present, so the bottom anchor initializes at the true end rather than an empty canvas.
         GeometryReader { geo in
-            // On a wide window the card docks in the right margin, clear of the prose;
-            // when the margin is too narrow it falls back to floating over the column.
-            let cardInMargin = showSummaryCard && summaryCardFitsInMargin(width: geo.size.width)
             let progressivelyHydrates = transcriptLoaded
                 && projectionCache.value.usesVirtualizedLayout
             let transcriptVisible = transcriptRevealed || progressivelyHydrates
             ZStack {
                 Group {
                     if transcriptLoaded {
-                        // The hidden twin only needs to reserve space while the card floats
-                        // over the column; a margin-docked card overlaps no content.
-                        scrollableTranscript(reserveCardSpace: showSummaryCard && !cardInMargin,
-                                             containerWidth: geo.size.width)
+                        scrollableTranscript(containerWidth: geo.size.width)
                             .id(store.openSessionID)
                     } else {
                         Color.clear
-                    }
-                }
-                .overlay(alignment: .top) {
-                    if showSummaryCard {
-                        if cardInMargin {
-                            // Docked just past the column's trailing edge, in the margin: left
-                            // edge pinned a gap beyond the column so it sits next to the prose
-                            // and grows rightward into the empty margin (the breakpoint
-                            // guarantees the margin can hold it).
-                            summaryCardView()
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, (geo.size.width + contentMaxWidth) / 2 + summaryCardColumnGap)
-                                .padding(.top, 14)
-                        } else {
-                            // Floats in the top-right corner over the transcript, aligned to
-                            // the column's trailing edge; the hidden twin reserves its space.
-                            summaryCardView()
-                                .frame(maxWidth: contentMaxWidth, alignment: .trailing)
-                                .padding(.horizontal, transcriptInset)
-                                .padding(.top, 14)
-                                .frame(maxWidth: .infinity)
-                        }
                     }
                 }
                 // Short eager histories still settle their complete, exact-height stack
@@ -2397,7 +2307,7 @@ struct SessionDetailView: View {
         transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating
     }
 
-    private func scrollableTranscript(reserveCardSpace: Bool, containerWidth: CGFloat) -> some View {
+    private func scrollableTranscript(containerWidth: CGFloat) -> some View {
         let projection = projectedTranscript()
         let usesVirtualizedLayout = projection.usesVirtualizedLayout
         let tailSegmentID = projection.segments.last?.id
@@ -2406,7 +2316,6 @@ struct SessionDetailView: View {
                 if usesVirtualizedLayout {
                     virtualizedTranscript(
                         projection: projection,
-                        reserveCardSpace: reserveCardSpace,
                         containerWidth: containerWidth)
                 } else {
                     ScrollView {
@@ -2414,7 +2323,6 @@ struct SessionDetailView: View {
                         // small enough that realizing every row is cheaper than native row reuse.
                         eagerTranscriptContent(
                             projection: projection,
-                            reserveCardSpace: reserveCardSpace,
                             containerWidth: containerWidth)
                     }
                 }
@@ -2602,7 +2510,7 @@ struct SessionDetailView: View {
             }
             // Dissolve the scrolling content into the pane where it passes under the floating
             // composer. Masking the scroll surface itself — not the whole transcript layer —
-            // keeps the chevron below (and the summary card above) out of the gradient, and a
+            // keeps the chevron out of the gradient, and a
             // mask is the only treatment that works on both pane backgrounds: a solid-color
             // scrim would be a visible slab over the Ultra Glass window material.
             .mask(alignment: .bottom) { transcriptBottomFade }
@@ -2642,11 +2550,9 @@ struct SessionDetailView: View {
     /// bottom anchor and the already-smooth scrolling behavior of short transcripts.
     private func eagerTranscriptContent(
         projection: TranscriptViewProjection,
-        reserveCardSpace: Bool,
         containerWidth: CGFloat
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            transcriptPreamble(reserveCardSpace: reserveCardSpace)
             ForEach(projection.segments) { segment in
                 transcriptRows(
                     projection.items[segment.range],
@@ -2676,7 +2582,6 @@ struct SessionDetailView: View {
     /// turning every tiny note into a separate native row.
     private func virtualizedTranscript(
         projection: TranscriptViewProjection,
-        reserveCardSpace: Bool,
         containerWidth: CGFloat
     ) -> some View {
         let lengthContext = transcriptLengthContext(containerWidth: containerWidth)
@@ -2707,17 +2612,6 @@ struct SessionDetailView: View {
         // visibly breathing/jumping under a reader parked in history while the agent worked.
         _ = tailSegmentID
         var rows: [TranscriptTableRow] = []
-        if reserveCardSpace {
-            rows.append(TranscriptTableRow(
-                id: "preamble",
-                contentRevision: cellRevision(globalContentRevision),
-                reservedHeight: 120
-            ) { [self] in
-                tableRowContent(top: 14, projection: projection) {
-                    transcriptPreamble(reserveCardSpace: true)
-                }
-            })
-        }
         for segment in projection.segments {
             let isFirst = segment.id == projection.segments.first?.id
             let identity = transcriptSegmentIdentity(segment, in: projection.items)
@@ -2725,7 +2619,7 @@ struct SessionDetailView: View {
                 segment, identity: identity,
                 estimate: projection.segmentEstimates[segment.id],
                 context: lengthContext)
-            let top: CGFloat = isFirst && !reserveCardSpace ? 14 : 3
+            let top: CGFloat = isFirst ? 14 : 3
             rows.append(TranscriptTableRow(
                 id: "seg-\(identity.lowerBound)-\(identity.rowCount)-"
                     + "\(identity.firstItemID)-\(identity.lastItemID)",
@@ -2748,7 +2642,7 @@ struct SessionDetailView: View {
             })
         }
         if hasTranscriptTrailingRows {
-            let top: CGFloat = projection.segments.isEmpty && !reserveCardSpace ? 14 : 3
+            let top: CGFloat = projection.segments.isEmpty ? 14 : 3
             rows.append(TranscriptTableRow(
                 id: "trailing",
                 contentRevision: cellRevision(globalContentRevision),
@@ -2761,8 +2655,7 @@ struct SessionDetailView: View {
                 }
             })
         }
-        let anchorNeedsTopInset = !reserveCardSpace
-            && projection.segments.isEmpty
+        let anchorNeedsTopInset = projection.segments.isEmpty
             && !hasTranscriptTrailingRows
         let tailTop: CGFloat = anchorNeedsTopInset ? 14 : 3
         var tailRevisionHasher = Hasher()
@@ -3002,18 +2895,6 @@ struct SessionDetailView: View {
 
     private var hasTranscriptTrailingRows: Bool { isBusy }
 
-    @ViewBuilder
-    private func transcriptPreamble(reserveCardSpace: Bool) -> some View {
-        // An invisible twin of the floating summary card: it occupies the card's exact height
-        // at the top so the first message is pushed below the visible card rather than covered.
-        // Skipped when the card is docked in the margin, where it overlaps no content.
-        if reserveCardSpace {
-            summaryCardView()
-                .hidden()
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-    }
-
     private func transcriptRows(
         _ items: ArraySlice<TranscriptItem>,
         cardPresentations: TranscriptCardPresentations
@@ -3063,7 +2944,8 @@ struct SessionDetailView: View {
     /// projects it again as soon as the blocker retires.
     private var visibleContextSwitchOffer: ContextSwitchOffer? {
         guard !isArchived, store.openHostID == nil,
-              store.openApprovals.first == nil, openLockWait == nil, openStall == nil,
+              store.openApprovals.first == nil, openLockWait == nil,
+              visibleSubagentLockWait == nil, openStall == nil,
               let sessionID = session?.id,
               let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
         else { return nil }
@@ -3075,7 +2957,8 @@ struct SessionDetailView: View {
     /// flight, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
-            || visibleContextSwitchOffer != nil || visibleSubagentProgress != nil
+            || visibleSubagentLockWait != nil || visibleContextSwitchOffer != nil
+            || visibleSubagentProgress != nil
     }
 
     /// This chat's in-flight Orchestra workers, or nil when none are running.
@@ -3090,12 +2973,35 @@ struct SessionDetailView: View {
         return progress.isActive ? progress : nil
     }
 
-    /// The same, minus a wave the user has waved off. Purely informational, so unlike the other
-    /// reveal cards it can be dismissed; the dismissal is keyed to the chat and cleared when the
-    /// wave settles, so the *next* fan-out announces itself again.
-    private var visibleSubagentProgress: SubagentProgress? {
-        guard subagentBarDismissed != session?.id else { return nil }
-        return workingSubagents
+    /// The in-flight subagent progress to keep visible until the current wave settles.
+    private var visibleSubagentProgress: SubagentProgress? { workingSubagents }
+
+    /// The oldest worker lock wait is the one shown in the single composer reveal card. A count on
+    /// that card represents any additional waiting workers without letting a wide fan-out grow an
+    /// unbounded stack of popups.
+    private var visibleSubagentLockWait: SubagentLockWaitPresentation? {
+        subagentLockWaits.first
+    }
+
+    private func refreshSubagentLockWaits() async {
+        guard !isArchived, store.openHostID == nil, isOrchestra,
+              let sessionID = session?.id
+        else {
+            if !subagentLockWaits.isEmpty { subagentLockWaits = [] }
+            return
+        }
+        let workers = store.subagentSummaries(for: sessionID).filter {
+            SubagentRunState(summary: $0).isRunning
+        }
+        var waits: [SubagentLockWaitPresentation] = []
+        for worker in workers {
+            let events = await store.subagentLockEvents(for: worker.id)
+            if let wait = SubagentLockWaitPresentation(summary: worker, lockEvents: events) {
+                waits.append(wait)
+            }
+        }
+        guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+        if waits != subagentLockWaits { subagentLockWaits = waits }
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3129,7 +3035,7 @@ struct SessionDetailView: View {
         if let approval = store.openApprovals.first {
             switch approval.toolName {
             case AskUserQuestion.toolName: return "Waiting for answers…"
-            case ExitPlanMode.toolName: return "Waiting for plan review…"
+            case ExitPlanMode.toolName, PlanReview.toolName: return "Waiting for plan review…"
             default: return "Waiting for approval…"
             }
         }
@@ -3257,7 +3163,10 @@ struct SessionDetailView: View {
     }
 
     /// Whether there is content and a usable routed destination.
-    private var canSend: Bool { hasSendableContent && routedRouteAvailable }
+    private var canSend: Bool {
+        hasSendableContent && routedRouteAvailable
+            && !awaitingInitialModelSelection
+    }
 
     /// A little ink in the composer's glass — see `ComposerGlass`, shared with the floating
     /// new-chat composer so the two cards read as the same surface.
@@ -3282,7 +3191,10 @@ struct SessionDetailView: View {
     /// shell is measured as one block — the height the transcript reserves beneath its last message
     /// and anchors its fade to — so the transcript stays in step throughout the grow/collapse
     /// animation.
-    private var floatingBottomCluster: some View {
+    private static let floatingComposerMaxHeight: CGFloat = 720
+    private static let floatingComposerBottomInset: CGFloat = 12
+
+    private func floatingBottomCluster(maxHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             // This slot remains mounted while its child transitions, so the fade mask stays fixed
             // at the composer's top edge instead of travelling with the request contents.
@@ -3295,8 +3207,7 @@ struct SessionDetailView: View {
                     if let progress = visibleSubagentProgress {
                         SubagentsWorkingBar(
                             progress: progress,
-                            onView: { panels.revealSubagents() },
-                            onDismiss: { subagentBarDismissed = session?.id })
+                            onView: { panels.revealSubagents() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let offer = visibleContextSwitchOffer {
@@ -3322,10 +3233,17 @@ struct SessionDetailView: View {
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
+                    if let wait = visibleSubagentLockWait {
+                        SubagentLockWaitBanner(
+                            wait: wait,
+                            additionalWaiterCount: max(0, subagentLockWaits.count - 1),
+                            onView: { panels.revealSubagents() })
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     if let wait = openLockWait, let id = session?.id {
                         LockContentionBanner(
                             wait: wait,
-                            deadlocked: store.deadlockedSessions.contains(id))
+                            deadlocked: store.isSessionInFileLockDeadlock(id))
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A host command that looks wedged is the same shape of ask as a permission
@@ -3361,6 +3279,7 @@ struct SessionDetailView: View {
                 .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
                 .padding(.vertical, hasComposerRevealContent ? 8 : 0)
             }
+            .modifier(BoundedComposerReveal(maxHeight: max(0, maxHeight - composerChromeHeight)))
             // Keep the reveal slot at the composer's full width even when it has no child. Only
             // its height can now change, so the outer glass grows straight upward instead of the
             // request resolving from an intrinsic point into its final horizontal footprint.
@@ -3374,7 +3293,16 @@ struct SessionDetailView: View {
                 }
             }
             composer
+                .layoutPriority(1)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    composerChromeHeight = height
+                }
         }
+        // The reveal viewport above already caps itself at `maxHeight - composerChromeHeight`.
+        // Keep the combined stack at that intrinsic total instead of wrapping it in another
+        // finite `frame(maxHeight:)`: that outer frame is vertically flexible and the ZStack's
+        // full-height proposal turns its ceiling into the idle height.
+        .fixedSize(horizontal: false, vertical: true)
         .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
         .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
         .animation(.easeInOut(duration: 0.15), value: controlActiveState)
@@ -3394,6 +3322,9 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: openLockWait != nil)
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: visibleSubagentLockWait?.id)
         // As does the hang alert, which can arrive and retire mid-turn on its own.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
@@ -3414,11 +3345,6 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: visibleSubagentProgress != nil)
-        // A wave that has fully settled re-arms the card for the next fan-out — a dismissal is
-        // "not this one", not "never again in this chat".
-        .onChange(of: workingSubagents == nil) { _, quiet in
-            if quiet, subagentBarDismissed == session?.id { subagentBarDismissed = nil }
-        }
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
         // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
@@ -3503,24 +3429,26 @@ struct SessionDetailView: View {
             // instant the current turn finishes. Each is shown as its own pill (with its
             // attachments) and can be cancelled individually; they still send as one combined turn.
             if let queued = session?.queuedMessages, !queued.isEmpty {
-                ZStack(alignment: .bottomTrailing) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(queued) { message in
-                            queuedMessageBar(message)
+                VStack(alignment: .leading, spacing: 6) {
+                    // Keep Interject beside the oldest queued message. An overlay anchored to the
+                    // stack tracked its bottom edge as later messages arrived, leaving the first
+                    // pill needlessly short and putting the action beside the last one instead.
+                    HStack(alignment: .center, spacing: 8) {
+                        queuedMessageBar(queued[0])
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if store.openHostID == nil {
+                            Button("Interject") {
+                                Task { await store.interruptOpenSessionAndSendQueue() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.red)
+                            .help("Interject: interrupt the current run and send the queued messages now")
                         }
                     }
-                    .padding(.trailing, sendButtonWidth + 8)
-                    // Rather than sitting in its own row inset by the same trailing padding as
-                    // the pills above, Interject overlaps the reserved send-button gutter next
-                    // to the bottom pill — nothing else lives there, so it can cut into it.
-                    if store.openHostID == nil {
-                        Button("Interject") {
-                            Task { await store.interruptOpenSessionAndSendQueue() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(.red)
-                        .help("Interject: interrupt the current run and send the queued messages now")
+                    ForEach(queued.dropFirst()) { message in
+                        queuedMessageBar(message)
+                            .padding(.trailing, sendButtonWidth + 8)
                     }
                 }
             }
@@ -3643,7 +3571,8 @@ struct SessionDetailView: View {
                                 // mode holds for the chat's life — so the rail has nothing left to
                                 // move. It stays visible (parked on the Orchestra node) so the
                                 // chat still reads as orchestrated.
-                                enabled: !isArchived && !isOrchestra && composerModelOverride == nil,
+                                enabled: !awaitingInitialModelSelection
+                                    && !isArchived && !isOrchestra && composerModelOverride == nil,
                                 orchestraAvailable: isControlProject,
                                 animationsSettled: !transcriptSettling,
                                 composerText: draft,
@@ -3667,6 +3596,7 @@ struct SessionDetailView: View {
                             modelMenu
                             effortMenu
                         }
+                        .disabled(awaitingInitialModelSelection)
                     }
                 }
                 // Keep the rail/caption aggregate in place while the single-line controls use
@@ -4784,6 +4714,54 @@ struct ContextSwitchBar: View {
     }
 }
 
+/// Composer card for an Orchestra worker whose persisted lock lifecycle is still waiting. The
+/// worker is hidden from the sidebar, so its parent composer must carry this otherwise-invisible
+/// blocker; the Subagents button leads to the detailed worker row and transcript.
+struct SubagentLockWaitBanner: View {
+    let wait: SubagentLockWaitPresentation
+    let additionalWaiterCount: Int
+    let onView: () -> Void
+
+    private var fileList: String {
+        let shown = wait.paths.prefix(3).joined(separator: ", ")
+        return wait.paths.count > 3 ? "\(shown), +\(wait.paths.count - 3) more" : shown
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Subagent “\(wait.title)” is waiting for file access", systemImage: "hourglass")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(AppTheme.orchestra)
+            Text(
+                "Waiting for \(fileList). It resumes automatically when the lock becomes available."
+                    + (additionalWaiterCount > 0
+                        ? " \(additionalWaiterCount) other "
+                            + (additionalWaiterCount == 1 ? "subagent is" : "subagents are")
+                            + " also waiting."
+                        : ""))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(action: onView) {
+                    Label("View subagents", systemImage: "sidebar.right")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(AppTheme.orchestra)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.orchestra.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(AppTheme.orchestra.opacity(0.5), lineWidth: 1))
+    }
+}
+
 /// Composer card for a chat parked in the file-lock queue (LOCKING §4): names the contended files
 /// and the chat(s) holding them, escalates to the attention style for a genuine deadlock, and
 /// offers the manual escape hatch — releasing the holders' locks. It rides in the composer's glass
@@ -4868,13 +4846,12 @@ struct LockContentionBanner: View {
 /// are working, how many have reported back, whether any of them is itself blocked on the user,
 /// and one button to go look at them.
 ///
-/// Unlike the other reveal cards it asks for nothing — it's dismissible, and it retires by itself
-/// when the last worker settles.
+/// Unlike the other reveal cards it asks for nothing, and it retires by itself when the last
+/// worker settles.
 struct SubagentsWorkingBar: View {
     @Environment(\.appPalette) private var palette
     let progress: SubagentProgress
     let onView: () -> Void
-    let onDismiss: () -> Void
 
     private let accent = AppTheme.orchestra
 
@@ -4891,18 +4868,6 @@ struct SubagentsWorkingBar: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(accent)
                 Spacer(minLength: 8)
-                Button {
-                    onDismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppTheme.softText)
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Hide until the next fan-out")
-                .accessibilityLabel("Hide subagent progress")
             }
             Text(
                 "This turn is waiting for them to report back. "
@@ -5043,6 +5008,7 @@ private struct AnimatedEllipsis: View {
 
 struct ApprovalBar: View {
     @Environment(AppStore.self) private var store
+    @Environment(PanelLayoutStore.self) private var panels
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let request: ApprovalRequest
@@ -5173,9 +5139,9 @@ struct ApprovalBar: View {
     /// The plan of an `ExitPlanMode` request, when this is one — the agent presenting the plan it
     /// wrote and asking to leave plan mode. Rendered as the formatted-Markdown plan card instead of
     /// the escaped-JSON blob the generic detail box would show. Nil for any other tool.
-    private var planToApprove: ExitPlanMode.Plan? {
-        guard request.toolName == ExitPlanMode.toolName else { return nil }
-        return ExitPlanMode.plan(from: request.input)
+    private var planToApprove: PlanReview.Plan? {
+        guard PlanReview.isPlanTool(request.toolName) else { return nil }
+        return PlanReview.plan(from: request.input)
     }
 
     /// Whether a structured card carries the request's detail — when one does, the title row
@@ -5188,7 +5154,18 @@ struct ApprovalBar: View {
     /// Kept separate from `planToApprove`: newer Claude builds may omit the Markdown from the
     /// permission payload. The review must still expose only Accept / Deny / Revise and must never
     /// fall back to generic Allow Always behavior just because there is no renderable plan body.
-    private var isExitPlanMode: Bool { request.toolName == ExitPlanMode.toolName }
+    private var isPlanReview: Bool { PlanReview.isPlanTool(request.toolName) }
+    private var isLegacyExitPlanMode: Bool { request.toolName == ExitPlanMode.toolName }
+
+    private var planRejectionReason: String {
+        isLegacyExitPlanMode ? ExitPlanMode.rejectionReason : PlanReview.rejectionReason
+    }
+
+    private func planRevisionReason(_ feedback: String) -> String? {
+        isLegacyExitPlanMode
+            ? ExitPlanMode.revisionReason(feedback: feedback)
+            : PlanReview.revisionReason(feedback: feedback)
+    }
 
     var body: some View {
         // Title and actions are stacked vertically so the title (often a long file
@@ -5198,6 +5175,11 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
+                    if let subagent = store.subagentTitle(for: request) {
+                        Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.orchestra)
+                    }
                     // A commit headline / step list lives in the card below, so when one shows
                     // the title row just states the gate; everything else shows its own
                     // one-line summary.
@@ -5264,7 +5246,18 @@ struct ApprovalBar: View {
             } else if let planToApprove {
                 // An `ExitPlanMode` call: render the plan the agent presents as formatted Markdown
                 // (the same card the transcript shows), instead of the raw `{"plan": …}` JSON.
-                ExitPlanModeCard(plan: planToApprove)
+                ExitPlanModeCard(plan: planToApprove, maxContentHeight: 400)
+                HStack {
+                    Spacer()
+                    Button {
+                        panels.revealPlan()
+                    } label: {
+                        Label("View in side panel", systemImage: "sidebar.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Keep the rich plan visible beside the chat")
+                }
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
@@ -5273,9 +5266,9 @@ struct ApprovalBar: View {
                 // title (a short command the title already shows in full needs no echo).
                 ApprovalDetailBox(text: detail)
             }
-            if isExitPlanMode, revisingPlan {
+            if isPlanReview, revisingPlan {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("What should Claude change?")
+                    Text("What should the agent change?")
                         .font(.subheadline.weight(.semibold))
                     TextField(
                         "Describe the changes you want in the plan…",
@@ -5286,7 +5279,7 @@ struct ApprovalBar: View {
                 }
             }
             HStack(spacing: 8) {
-                if isExitPlanMode {
+                if isPlanReview {
                     if revisingPlan {
                         Button("Cancel") {
                             planRevision = ""
@@ -5296,10 +5289,10 @@ struct ApprovalBar: View {
                         Button("Send Revision") { submitPlanRevision() }
                             .keyboardShortcut(.defaultAction)
                             .buttonStyle(.borderedProminent)
-                            .disabled(ExitPlanMode.revisionReason(feedback: planRevision) == nil)
+                            .disabled(planRevisionReason(planRevision) == nil)
                     } else {
                         Button("Deny") {
-                            respond(.deny(reason: ExitPlanMode.rejectionReason))
+                            respond(.deny(reason: planRejectionReason))
                         }
                         Spacer()
                         Button("Revise") { revisingPlan = true }
@@ -5382,7 +5375,7 @@ struct ApprovalBar: View {
     }
 
     private func submitPlanRevision() {
-        guard let reason = ExitPlanMode.revisionReason(feedback: planRevision) else { return }
+        guard let reason = planRevisionReason(planRevision) else { return }
         respond(.deny(reason: reason))
     }
 }
@@ -5419,6 +5412,52 @@ private struct ApprovalDetailBox: View {
 }
 
 private struct ApprovalDetailHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// Keeps the composer's reveal area snug for ordinary cards, then makes the whole popup stack
+/// scroll once it would crowd the pinned message composer out of the available pane height.
+struct BoundedComposerReveal: ViewModifier {
+    let maxHeight: CGFloat
+    @State private var contentHeight: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        ScrollView(.vertical) {
+            content
+                .frame(maxWidth: .infinity, alignment: .bottom)
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(
+                        key: ComposerRevealContentHeightKey.self,
+                        value: geometry.size.height)
+                })
+        }
+        // Zero is a real measurement for the normally empty reveal slot. Leaving the height
+        // unspecified in that state lets ScrollView accept all the space proposed by the outer
+        // cluster (up to 720pt), which permanently stretches an idle composer. Start collapsed;
+        // ScrollView still lays out its content and the preference expands this frame as soon as
+        // a popup appears.
+        .frame(height: ComposerRevealLayout.height(
+            contentHeight: contentHeight, maxHeight: maxHeight))
+        // Blockers and their actions are the bottom-most cards in this slot; when several popups
+        // overflow together, open at that actionable end while still allowing upward scrolling.
+        .defaultScrollAnchor(.bottom)
+        .scrollBounceBehavior(.basedOnSize)
+        .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
+    }
+}
+
+/// Pure sizing rule for the reveal viewport, kept separate so the important empty-slot behavior
+/// is regression tested without depending on a live SwiftUI window.
+enum ComposerRevealLayout {
+    static func height(contentHeight: CGFloat, maxHeight: CGFloat) -> CGFloat {
+        min(max(0, contentHeight), max(0, maxHeight))
+    }
+}
+
+private struct ComposerRevealContentHeightKey: PreferenceKey {
     static var defaultValue: CGFloat { 0 }
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())
@@ -5473,6 +5512,11 @@ struct AskUserQuestionBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let subagent = store.subagentTitle(for: request) {
+                Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.orchestra)
+            }
             if let question = currentQuestion {
                 VStack(alignment: .leading, spacing: 6) {
                     if questions.count > 1 {

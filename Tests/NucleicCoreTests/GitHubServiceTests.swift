@@ -28,9 +28,16 @@ struct GitHubServiceTests {
     final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
         private var paths: [String] = []
+        private var bodies: [String] = []
 
-        func record(_ path: String) { lock.withLock { paths.append(path) } }
+        func record(_ request: URLRequest) {
+            lock.withLock {
+                paths.append(request.url?.absoluteString ?? "")
+                if let body = request.httpBody { bodies.append(String(decoding: body, as: UTF8.self)) }
+            }
+        }
         var all: [String] { lock.withLock { paths } }
+        var allBodies: [String] { lock.withLock { bodies } }
         var count: Int { all.count }
         func count(containing needle: String) -> Int {
             all.filter { $0.contains(needle) }.count
@@ -43,7 +50,7 @@ struct GitHubServiceTests {
     ) -> GitHubAPIClient.Transport {
         { request in
             let url = request.url?.absoluteString ?? ""
-            recorder.record(url)
+            recorder.record(request)
             let reply = route(url)
             let response = HTTPURLResponse(
                 url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
@@ -141,6 +148,45 @@ struct GitHubServiceTests {
         #expect(snapshot.fetchedAt == Date(timeIntervalSince1970: 1_700_000_000))
         // And it's cached for the poll to fall back on.
         #expect(await service.lastGood(root: "/tmp/proj") == snapshot)
+    }
+
+    @Test("An older suspended refresh cannot replace a newer completed snapshot")
+    func staleRefreshCannotOverwriteNewerSnapshot() async throws {
+        let recorder = Recorder()
+        let gate = RefreshGate()
+        let firstRequest = FirstRequestBox()
+        let staleRepository = Self.repoJSON.replacingOccurrences(
+            of: #""default_branch":"main""#, with: #""default_branch":"stale""#)
+        let client = GitHubAPIClient(
+            tokenProvider: { "gho_test" }, transport: { request in
+                let url = request.url?.absoluteString ?? ""
+                recorder.record(request)
+                let reply: Reply
+                if firstRequest.take(), url.hasSuffix("/repos/o/r") {
+                    await gate.suspend()
+                    reply = Reply(body: staleRepository)
+                } else {
+                    reply = Self.router(pulls: "[]")(url)
+                }
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
+                    headerFields: reply.headers)!
+                return (Data(reply.body.utf8), response)
+            }, sleep: { _ in })
+        let service = GitHubService(
+            client: client, remoteResolver: { _ in "github.com/o/r" })
+
+        let older = Task { await service.refreshSnapshot(root: "/tmp/proj") }
+        await gate.waitUntilSuspended()
+        let newer = try #require(await service.refreshSnapshot(root: "/tmp/proj"))
+        #expect(newer.repository?.defaultBranch == "main")
+
+        await gate.release()
+        let obsoleteResult = try #require(await older.value)
+
+        #expect(obsoleteResult == newer)
+        #expect(await service.lastGood(root: "/tmp/proj") == newer)
+        #expect(await service.lastGood(root: "/tmp/proj")?.repository?.defaultBranch == "main")
     }
 
     @Test("A non-GitHub remote yields no snapshot and no requests")
@@ -290,6 +336,118 @@ struct GitHubServiceTests {
         #expect(!GitHubService.blocksFurtherRequests(.error("boom")))
     }
 
+    @Test("A specific availability overrides an earlier generic error and stops the pass")
+    func specificAvailabilityOverridesGenericError() async throws {
+        let recorder = Recorder()
+        let service = Self.service(recorder, { url in
+            url.hasSuffix("/repos/o/r")
+                ? Reply(status: 500, body: #"{"message":"Server Error"}"#)
+                : Reply(status: 401, body: #"{"message":"Bad credentials"}"#)
+        })
+
+        let snapshot = try #require(await service.refreshSnapshot(root: "/tmp/proj"))
+
+        #expect(snapshot.availability == .tokenRevoked)
+        #expect(recorder.count == 2)
+    }
+
+    @Test("A rate-limit preflight expires when the injected clock passes its reset")
+    func rateLimitPreflightExpiresAtReset() async throws {
+        let reset = Date(timeIntervalSince1970: 1_700_003_600)
+        let clock = DateBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let limited = FlagBox()
+        limited.set()
+        let recorder = Recorder()
+        let client = GitHubAPIClient(
+            tokenProvider: { "gho_test" }, transport: Self.transport(recorder) { url in
+                if limited.isSet {
+                    return Reply(
+                        status: 403, body: #"{"message":"API rate limit exceeded"}"#,
+                        headers: [
+                            "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0",
+                            "x-ratelimit-reset": String(reset.timeIntervalSince1970),
+                        ])
+                }
+                return Self.router(pulls: "[]")(url)
+            }, now: { clock.value }, sleep: { _ in })
+        let service = GitHubService(
+            client: client, remoteResolver: { _ in "github.com/o/r" }, now: { clock.value })
+
+        _ = try #require(await service.refreshSnapshot(root: "/tmp/proj"))
+        #expect(recorder.count == 1)
+
+        clock.set(reset.addingTimeInterval(1))
+        limited.set(false)
+        let afterReset = try #require(await service.refreshSnapshot(root: "/tmp/proj"))
+
+        #expect(afterReset.availability == .ready)
+        #expect(recorder.count > 1)
+    }
+
+    @Test("PR detail keeps successful resources when one supporting endpoint fails")
+    func pullRequestDetailDegradesPartially() async throws {
+        let recorder = Recorder()
+        let service = Self.service(recorder, { url in
+            if url.contains("/pulls/7/files") {
+                return Reply(status: 500, body: #"{"message":"Server Error"}"#)
+            }
+            if url.hasSuffix("/pulls/7") {
+                return Reply(body: Self.pullJSON(number: 7, updated: "2026-08-02T00:00:00Z"))
+            }
+            if url.contains("/requested_reviewers") { return Reply(body: #"{"users":[],"teams":[]}"#) }
+            if url.contains("/commits") && url.contains("/status") { return Reply(body: Self.statusJSON) }
+            if url.contains("/check-runs") { return Reply(body: Self.checkRunsJSON) }
+            if url.contains("/reviews") { return Reply(body: Self.reviewsJSON) }
+            return Reply(body: "[]")
+        })
+
+        let detail = try await service.pullRequestDetail(root: "/tmp/proj", number: 7)
+
+        #expect(detail.pullRequest.number == 7)
+        #expect(detail.files.isEmpty)
+        #expect(detail.reviews.count == 1)
+        #expect(detail.requestedReviewers?.users.isEmpty == true)
+        #expect(detail.checks?.state == .passing)
+        #expect(detail.incomplete)
+    }
+
+    @Test("PR detail propagates cancellation from a supporting endpoint")
+    func pullRequestDetailPropagatesCancellation() async {
+        let recorder = Recorder()
+        let supportingRequestStarted = FlagBox()
+        let client = GitHubAPIClient(
+            tokenProvider: { "gho_test" }, transport: { request in
+                let url = request.url?.absoluteString ?? ""
+                recorder.record(request)
+                if url.hasSuffix("/pulls/7") {
+                    let response = HTTPURLResponse(
+                        url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                        headerFields: nil)!
+                    return (Data(Self.pullJSON(
+                        number: 7, updated: "2026-08-02T00:00:00Z").utf8), response)
+                }
+                supportingRequestStarted.set()
+                try await Task.sleep(nanoseconds: 60_000_000_000)
+                throw CancellationError()
+            }, sleep: { _ in })
+        let service = GitHubService(
+            client: client, remoteResolver: { _ in "github.com/o/r" })
+        let detail = Task {
+            try await service.pullRequestDetail(root: "/tmp/proj", number: 7)
+        }
+        while !supportingRequestStarted.isSet { await Task.yield() }
+
+        detail.cancel()
+
+        do {
+            _ = try await detail.value
+            Issue.record("expected CancellationError")
+        } catch is CancellationError {
+        } catch {
+            Issue.record("expected CancellationError, got \(error)")
+        }
+    }
+
     // MARK: - Retain last good
 
     @Test("A failed refresh keeps the previous payload and only changes the availability")
@@ -363,9 +521,13 @@ struct GitHubServiceTests {
         #expect(await service.lastGood(root: "/tmp/proj")?.openPullRequests.count == 1)
 
         merged.set()
-        let result = try await service.mergePullRequest(root: "/tmp/proj", number: 7, method: .squash)
+        let result = try await service.mergePullRequest(
+            root: "/tmp/proj", number: 7, method: .squash,
+            commitTitle: "Ship the feature", commitMessage: "Reviewed and ready.")
 
         #expect(result.merged == true)
+        #expect(recorder.allBodies.contains { $0.contains("commit_title") && $0.contains("Ship the feature") })
+        #expect(recorder.allBodies.contains { $0.contains("commit_message") && $0.contains("Reviewed and ready.") })
         // The refresh is the service's job, not the caller's.
         #expect(await service.lastGood(root: "/tmp/proj")?.openPullRequests.isEmpty == true)
     }
@@ -410,13 +572,16 @@ struct GitHubServiceTests {
         let recorder = Recorder()
         let service = Self.service(recorder, Self.router(pulls: "[]"))
 
-        try await service.dispatchWorkflow(root: "/tmp/proj", workflowID: "ci.yml", ref: "main")
+        try await service.dispatchWorkflow(
+            root: "/tmp/proj", workflowID: "ci.yml", ref: "release",
+            inputs: ["environment": "staging"])
         try await service.rerunWorkflowRun(root: "/tmp/proj", runID: 11)
         try await service.cancelWorkflowRun(root: "/tmp/proj", runID: 11)
 
         #expect(recorder.count(containing: "/actions/workflows/ci.yml/dispatches") == 1)
         #expect(recorder.count(containing: "/actions/runs/11/rerun") == 1)
         #expect(recorder.count(containing: "/actions/runs/11/cancel") == 1)
+        #expect(recorder.allBodies.contains { $0.contains("release") && $0.contains("environment") })
     }
 
     @Test("A mutation on a non-GitHub checkout throws instead of addressing nothing")
@@ -465,7 +630,45 @@ struct GitHubServiceTests {
         private let lock = NSLock()
         private var value = false
         var isSet: Bool { lock.withLock { value } }
-        func set() { lock.withLock { value = true } }
+        func set(_ value: Bool = true) { lock.withLock { self.value = value } }
+    }
+
+    final class DateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date: Date
+        init(_ date: Date) { self.date = date }
+        var value: Date { lock.withLock { date } }
+        func set(_ date: Date) { lock.withLock { self.date = date } }
+    }
+
+    final class FirstRequestBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isFirst = true
+        func take() -> Bool {
+            lock.withLock {
+                defer { isFirst = false }
+                return isFirst
+            }
+        }
+    }
+
+    actor RefreshGate {
+        private var suspended = false
+        private var continuation: CheckedContinuation<Void, Never>?
+
+        func suspend() async {
+            suspended = true
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func waitUntilSuspended() async {
+            while !suspended { await Task.yield() }
+        }
+
+        func release() {
+            continuation?.resume()
+            continuation = nil
+        }
     }
 
     // MARK: - Repos (picker / publish)

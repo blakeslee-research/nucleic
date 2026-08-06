@@ -505,16 +505,17 @@ let crossPlatformTargets: [Target] = [
                 .product(
                     name: "ContainerizationExtras", package: "containerization",
                     condition: .when(platforms: [.macOS])),
-                // The Windows control-plane TCP listener (MCPApprovalServer's NIO leg,
-                // docs/WINDOWS_PORT.md §4.3) — Winsock SOCKETs aren't POSIX fds, so the
-                // Linux BSD-socket mirror can't serve there. Already in the graph via
-                // NucleicProtocol's non-Apple legs; this just links it into NucleicCore.
+                // Shared event-driven control-socket transport (TCP on every host, Unix-domain
+                // sockets on POSIX). Already in the graph; this just links it into NucleicCore.
                 .product(
                     name: "NIOCore", package: "swift-nio",
-                    condition: .when(platforms: [.windows])),
+                    condition: .when(platforms: [.macOS, .linux, .windows])),
                 .product(
                     name: "NIOPosix", package: "swift-nio",
-                    condition: .when(platforms: [.windows])),
+                    condition: .when(platforms: [.macOS, .linux, .windows])),
+                .product(
+                    name: "NIOHTTP1", package: "swift-nio",
+                    condition: .when(platforms: [.macOS, .linux, .windows])),
             ],
             // Non-Darwin platforms compile NucleicCore without the Apple-framework surfaces: the
             // containerization sandbox engine + macOS-VM engine (stub actors in

@@ -156,8 +156,9 @@ public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
     /// Of those, the ones with an agent process actually live in this box right now (mid-turn,
     /// provisioning, or parked on an approval). This is the "N active" the row reports.
     public var activeSessions: Int
-    /// Live CPU/memory of **this** container, sampled per box. `nil` when it isn't running or the
-    /// probe failed (the meters hide rather than show zeros).
+    /// Legacy live-only compatibility snapshot of CPU/memory for **this** container. It is set
+    /// only for a genuinely live telemetry reading; UI must use
+    /// `AppStore.controlContainerUsageReadings[logicalName]` to distinguish stale and unavailable.
     public var usage: ContainerResourceSample?
     public var id: String { name }
 

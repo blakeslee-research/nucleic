@@ -4,12 +4,14 @@ import NucleicProtocol
 
 @testable import NucleicCore
 
-/// Mesh messaging (the "messages" cast channel): host-stamped provenance, topic delivery as an
-/// injected user turn, and the Settings gate.
+/// Mesh messaging (the "messages" cast channel): host-stamped provenance, hidden agent delivery,
+/// and the Settings gate.
 @MainActor
 @Suite("Mesh messaging", .serialized, .isolatedContainerSettings)
 struct MeshMessagingTests {
-    private func makeStore(repo: GitTestRepo) -> AppStore {
+    private func makeStore(
+        repo: GitTestRepo, backends: LockedBox<[SessionID: ScriptedBackend]>? = nil
+    ) -> AppStore {
         let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
         let database = try! GRDBMetadataStore(path: nil)
         let worktrees = GitWorktreeManager(now: now)
@@ -17,13 +19,19 @@ struct MeshMessagingTests {
             .appendingPathComponent("transcripts"))
         return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir, now: now
-        ) { _ in
-            ScriptedBackend { e, _ in
+        ) { session in
+            let backend = ScriptedBackend { e, _ in
                 e.emit(.sessionStarted(SessionStarted(
                     backendSessionID: "be-msg", model: "m", cwd: "", toolNames: [])))
                 e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
                 e.emit(.runFinished(RunFinished(outcome: .completed)))
             }
+            if let backends {
+                var captured = backends.get()
+                captured[session.id] = backend
+                backends.set(captured)
+            }
+            return backend
         }
     }
 
@@ -35,12 +43,13 @@ struct MeshMessagingTests {
         }
     }
 
-    @Test func topicMessageStampsProvenanceAndInjectsAsUserTurn() async throws {
+    @Test func topicMessageStampsProvenanceAndDeliversHiddenAgentInput() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         MeshMessagingSettings.enabled = true
         defer { UserDefaults.standard.removeObject(forKey: MeshMessagingSettings.enabledKey) }
-        let store = makeStore(repo: repo)
+        let backends = LockedBox<[SessionID: ScriptedBackend]>([:])
+        let store = makeStore(repo: repo, backends: backends)
         let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
         let projectID = try #require(project?.id)
 
@@ -73,23 +82,19 @@ struct MeshMessagingTests {
         #expect(message.fromSessionTitle == "builder bee")
         #expect(message.topic == "builds")
 
-        // Delivery: the subscribed session received it as a visible user turn with the
-        // provenance header; the sender did NOT receive its own broadcast.
+        // Delivery: the subscribed agent receives the provenance-stamped input, but the backend
+        // coordination payload never masquerades as a user-authored transcript event.
         await waitForAsync {
-            let events = await store.liveSnapshot(receiver) != nil
-                ? await store.liveTranscript(receiver) : []
-            return events.contains {
-                if case .userText(let chunk) = $0.kind {
-                    return chunk.text.contains("[Mesh message from \"builder bee\"")
-                        && chunk.text.contains("artifacts ready")
-                }
-                return false
-            }
+            backends.get()[receiver]?.lastResume?.prompt?.plainText?.contains("artifacts ready")
+                == true
         }
+        let delivered = backends.get()[receiver]?.lastResume?.prompt?.plainText
+        #expect(delivered?.contains("[Mesh message from \"builder bee\"") == true)
+        #expect(delivered?.contains("artifacts ready") == true)
         let receiverEvents = await store.liveTranscript(receiver)
-        #expect(receiverEvents.contains {
+        #expect(!receiverEvents.contains {
             if case .userText(let chunk) = $0.kind {
-                return chunk.text.contains("artifacts ready")
+                return chunk.text.contains("[Mesh message") || chunk.text.contains("artifacts ready")
             }
             return false
         })
@@ -132,7 +137,7 @@ struct MeshMessagingTests {
         let result = await parked
         #expect(result.contains("take it"))
         #expect(result.contains("sender bee"))
-        // It was returned to the waiter, NOT injected as a user turn.
+        // It was returned to the waiter, with no separate hidden turn scheduled.
         let waiterEvents = await store.liveTranscript(waiter)
         #expect(!waiterEvents.contains {
             if case .userText(let chunk) = $0.kind {

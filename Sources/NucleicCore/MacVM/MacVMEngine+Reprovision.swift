@@ -97,7 +97,13 @@ extension MacVMEngine {
     //      on exec ("damaged and can't be opened"). Phase 7⅞ then blamed the Xcode license for that
     //      SIGKILL and failed the build. §7½ now also proves a required Xcode RUNS before accepting it.
     //      A v14 base was either never published or holds a damaged Xcode, so force them all.
-    public static let macOSProvisioningRecipe = 15
+    // v16: Xcode 27 allows `xcodebuild -version` before its license is accepted, so v15's alleged
+    //      functional license probe returned a false positive, skipped `-license accept`, and then
+    //      failed every base at `-runFirstLaunch`. Phase 7⅞ now compares the bundle's declared
+    //      LicenseInfo.plist ID/type against the matching system-wide IDELast<Type>LicenseAgreedTo
+    //      value. Force any v15 base through the exact license gate (failed bases retry regardless,
+    //      while this also corrects any base that happened to get stamped around the bad heuristic).
+    public static let macOSProvisioningRecipe = 16
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

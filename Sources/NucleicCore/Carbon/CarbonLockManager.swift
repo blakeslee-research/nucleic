@@ -220,7 +220,7 @@ public actor CarbonLockManager {
     /// ("hold edited, queue for delta").
     public func acquire(_ session: SessionID, domain: LockDomain, files: [String]) async -> AcquireOutcome {
         let paths = Self.normalize(files)
-        let mine = Set((heldBySession[session] ?? []).map(\.path))
+        let mine = heldPaths(by: session, in: domain)
         let needed = paths.subtracting(mine)
         if needed.isEmpty {
             lockLog.info("LOCKTRACE acquire noop session=\(session.rawValue, privacy: .public) already-holds \(paths.sorted().joined(separator: ","), privacy: .public)")
@@ -253,7 +253,7 @@ public actor CarbonLockManager {
     /// Whether `acquire(session, domain, files)` would block right now (a needed file is held by
     /// another). Lets the host set its "waiting" indicator before the suspending `acquire`.
     public func wouldBlock(_ session: SessionID, domain: LockDomain, files: [String]) -> Bool {
-        let needed = Self.normalize(files).subtracting(Set((heldBySession[session] ?? []).map(\.path)))
+        let needed = Self.normalize(files).subtracting(heldPaths(by: session, in: domain))
         return !needed.isEmpty && !isFree(needed, in: domain, for: session)
     }
 
@@ -414,11 +414,17 @@ public actor CarbonLockManager {
     public func poll(_ domain: LockDomain) async {
         await reapDeadWaiters(in: domain)
         let granted = grantReadyWaiters(in: domain)
-        for w in granted {
-            let outcome = await completeGrant(w.session, files: w.delta)
-            // It now holds its delta — `.granted`, `.grantedNeedsReground`, or kept-on-update-
-            // conflict (LOCKING §4.5).
-            emitLockEvent(w.session, .acquired(w.delta.sorted()))
+        for item in granted {
+            let w = item.waiter
+            // A sibling request from the same session may have acquired part (or all) of this
+            // waiter's original delta while it was parked. Update only the paths this scheduling
+            // pass actually added; an empty set means the request was satisfied re-entrantly.
+            let outcome = item.paths.isEmpty
+                ? AcquireOutcome.granted
+                : await completeGrant(w.session, files: item.paths)
+            // It now holds its full request — `.granted`, `.grantedNeedsReground`, or kept-on-
+            // update-conflict (LOCKING §4.5).
+            if !item.paths.isEmpty { emitLockEvent(w.session, .acquired(item.paths.sorted())) }
             w.continuation.resume(returning: outcome)
         }
     }
@@ -465,7 +471,14 @@ public actor CarbonLockManager {
     /// Synchronously decide and record grants for `domain`, returning the granted waiters to
     /// resume. (Resuming is done by the caller, after the table mutation, so the queue isn't
     /// mutated mid-iteration.)
-    private func grantReadyWaiters(in domain: LockDomain) -> [Waiter] {
+    private struct GrantedWaiter {
+        let waiter: Waiter
+        /// The part of the original delta that this pass newly acquired. This can be empty when
+        /// another concurrent request by the same session already acquired everything.
+        let paths: Set<String>
+    }
+
+    private func grantReadyWaiters(in domain: LockDomain) -> [GrantedWaiter] {
         guard let q = queues[domain], !q.isEmpty else { return [] }
         // Paths granted earlier in this pass, keyed by their new owner. Two concurrent edit gates
         // from the same session may be queued for the same path; once the first is granted, the
@@ -473,24 +486,32 @@ public actor CarbonLockManager {
         // that second waiter conflict with itself, briefly leaving the session both holding and
         // waiting for the exact same lock until the next backstop poll.
         var reservedBySession: [SessionID: Set<String>] = [:]
-        var granted: [Waiter] = []
+        var granted: [GrantedWaiter] = []
         var remaining: [Waiter] = []
         for w in q {
+            // `delta` records what this acquire needed when it parked. It is not immutable truth:
+            // another edit gate owned by the same session can acquire a subset while this one is
+            // still blocked. Recompute the outstanding portion before scheduling so the queue can
+            // never describe a session as waiting for a path it already holds.
+            let outstanding = outstandingDelta(for: w)
             let reservedByOthers = reservedBySession.reduce(into: Set<String>()) { result, entry in
                 if entry.key != w.session { result.formUnion(entry.value) }
             }
-            if isFree(w.delta, in: domain, for: w.session, alsoBlockedBy: reservedByOthers) {
-                grant(w.delta, to: w.session, in: domain)
-                appendLedger(.acquired, domain: domain, session: w.session, paths: w.delta.sorted())
-                reservedBySession[w.session, default: []].formUnion(w.delta)
-                granted.append(w)
+            if isFree(outstanding, in: domain, for: w.session, alsoBlockedBy: reservedByOthers) {
+                grant(outstanding, to: w.session, in: domain)
+                // Even an empty acquisition is published: in the distributed fold it means this
+                // session's queued request was satisfied and removes the corresponding wait row.
+                appendLedger(
+                    .acquired, domain: domain, session: w.session, paths: outstanding.sorted())
+                reservedBySession[w.session, default: []].formUnion(outstanding)
+                granted.append(GrantedWaiter(waiter: w, paths: outstanding))
             } else {
                 remaining.append(w)
             }
         }
         // "Demote by a place": a still-blocked next-up yields so the following waiter gets a turn.
         if remaining.count > 1, let head = remaining.first,
-           !isFree(head.delta, in: domain, for: head.session) {
+           !isFree(outstandingDelta(for: head), in: domain, for: head.session) {
             remaining.removeFirst()
             remaining.insert(head, at: 1)
         }
@@ -509,15 +530,21 @@ public actor CarbonLockManager {
         let holders = byHolder
             .map { DomainLockState.Holder(session: $0.key, paths: $0.value.sorted()) }
             .sorted { $0.session.rawValue < $1.session.rawValue }
-        let waiters = (queues[domain] ?? [])
-            .map { DomainLockState.Waiter(session: $0.session, delta: $0.delta.sorted()) }
+        let waiters = (queues[domain] ?? []).compactMap { waiter -> DomainLockState.Waiter? in
+            let outstanding = outstandingDelta(for: waiter)
+            return outstanding.isEmpty
+                ? nil
+                : DomainLockState.Waiter(session: waiter.session, delta: outstanding.sorted())
+        }
         return DomainLockState(
             holders: holders, waiters: waiters, releasing: releasingPaths(in: domain))
     }
 
     /// Whether `session` is currently queued anywhere (drives the "waiting" UI indicator).
     public func isWaiting(_ session: SessionID) -> Bool {
-        queues.values.contains { q in q.contains { $0.session == session } }
+        queues.values.contains { q in
+            q.contains { $0.session == session && !outstandingDelta(for: $0).isEmpty }
+        }
     }
 
     /// Repo-relative paths `session` currently holds (any domain), sorted.
@@ -539,7 +566,12 @@ public actor CarbonLockManager {
     public func rawState() -> (holds: [RawHold], waits: [RawWait]) {
         let holds = holderOf.map { RawHold(session: $0.value, domain: $0.key.domain, path: $0.key.path) }
         let waits = queues.flatMap { domain, q in
-            q.map { RawWait(session: $0.session, domain: domain, delta: $0.delta.sorted()) }
+            q.compactMap { waiter -> RawWait? in
+                let outstanding = outstandingDelta(for: waiter)
+                return outstanding.isEmpty
+                    ? nil
+                    : RawWait(session: waiter.session, domain: domain, delta: outstanding.sorted())
+            }
         }
         return (holds, waits)
     }
@@ -585,9 +617,10 @@ public actor CarbonLockManager {
         var edges: [SessionID: Set<SessionID>] = [:]
         for (domain, q) in queues {
             for w in q {
+                let outstanding = outstandingDelta(for: w)
                 for (key, holder) in holderOf
                 where key.domain == domain && holder != w.session
-                    && w.delta.contains(where: { ConflictDetector.pathsOverlap(key.path, $0) }) {
+                    && outstanding.contains(where: { ConflictDetector.pathsOverlap(key.path, $0) }) {
                     edges[w.session, default: []].insert(holder)
                 }
             }
@@ -613,6 +646,19 @@ public actor CarbonLockManager {
     }
 
     // MARK: Helpers
+
+    /// Exact paths this session owns in one lock domain. A session normally lives in one domain,
+    /// but cascade/restore can briefly leave records in more than one; ownership in another root
+    /// must never satisfy an acquisition here.
+    private func heldPaths(by session: SessionID, in domain: LockDomain) -> Set<String> {
+        Set((heldBySession[session] ?? []).lazy.filter { $0.domain == domain }.map(\.path))
+    }
+
+    /// The still-unowned portion of a parked acquisition. Waiters retain their original request
+    /// for release/reacquire correctness, while scheduling and status consume this live projection.
+    private func outstandingDelta(for waiter: Waiter) -> Set<String> {
+        waiter.delta.subtracting(heldPaths(by: waiter.session, in: waiter.domain))
+    }
 
     /// True when every path in `paths` is free in `domain` for `session`: no *other* session
     /// holds an overlapping lock, no overlapping release is still fenced (`releasing` — the

@@ -4,7 +4,8 @@ import NucleicCore
 /// Compact "#N" pull-request chip shown once a session has an open PR — either persisted on
 /// the session (`pullRequestURL`, set the moment `AppStore.openPullRequest` succeeds) or
 /// discovered live for its branch via `GitHubService`'s poll. Mirrors `StatusFeedIndicator`'s
-/// calm/attention coloring: click opens the PR on GitHub.
+/// calm/attention coloring: click opens the in-app PR inspector; GitHub remains available from
+/// the secondary-click menu.
 struct SessionPullRequestChip: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
@@ -12,6 +13,10 @@ struct SessionPullRequestChip: View {
 
     let session: Session
     let project: Project
+
+    @State private var fetchedSummary: GitHubPullRequest?
+    @State private var fetchedPersistedSummary = false
+    @State private var showingDetail = false
 
     private enum PRState { case open, draft, merged, closed, unknown }
 
@@ -22,20 +27,39 @@ struct SessionPullRequestChip: View {
     }
 
     var body: some View {
-        if let info = resolvedInfo {
-            Button { openURL(info.url) } label: {
-                HStack(spacing: 4) {
-                    Text(info.number.map { "#\($0)" } ?? "PR")
-                    if let dot = checksTint(info.number) {
-                        Circle().fill(dot).frame(width: 6, height: 6)
+        Group {
+            if let info = resolvedInfo {
+                Button {
+                    if info.number == nil {
+                        openURL(info.url)
+                    } else {
+                        showingDetail = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(info.number.map { "#\($0)" } ?? "PR")
+                        if let dot = checksTint(info.number) {
+                            Circle().fill(dot).frame(width: 6, height: 6)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.caption.monospaced())
+                .foregroundStyle(tint(for: info.state))
+                .help(help(for: info))
+                .contextMenu {
+                    Button("Open on GitHub", systemImage: "arrow.up.forward.app") {
+                        openURL(info.url)
+                    }
+                }
+                .sheet(isPresented: $showingDetail) {
+                    if let number = info.number {
+                        PullRequestDetailView(root: project.rootPath, number: number, summary: fetchedSummary)
                     }
                 }
             }
-            .buttonStyle(.plain)
-            .font(.caption.monospaced())
-            .foregroundStyle(tint(for: info.state))
-            .help(help(for: info))
         }
+        .onAppear { fetchPersistedSummaryIfNeeded() }
     }
 
     /// Prefers the live-polled PR for this branch (richer state: draft/merged/closed); falls
@@ -52,8 +76,32 @@ struct SessionPullRequestChip: View {
             else { state = .closed }
             return PRInfo(url: url, number: live.number, state: state)
         }
+        if let fetchedSummary,
+           let url = fetchedSummary.htmlURL.flatMap(URL.init(string:)) {
+            let state: PRState
+            if fetchedSummary.merged == true { state = .merged }
+            else if fetchedSummary.draft == true { state = .draft }
+            else if fetchedSummary.isOpen { state = .open }
+            else { state = .closed }
+            return PRInfo(url: url, number: fetchedSummary.number, state: state)
+        }
         guard let urlString = session.pullRequestURL, let url = URL(string: urlString) else { return nil }
         return PRInfo(url: url, number: session.pullRequestNumber, state: .unknown)
+    }
+
+    /// Snapshots only retain open PRs. A persisted PR therefore needs one small fetch to learn
+    /// that it merged or closed, but never starts a second polling stream for a session row.
+    private func fetchPersistedSummaryIfNeeded() {
+        guard !fetchedPersistedSummary,
+              session.pullRequestNumber != nil,
+              !(session.branch.flatMap { store.githubPullRequest(forBranch: $0, root: project.rootPath) } != nil)
+        else { return }
+        fetchedPersistedSummary = true
+        let number = session.pullRequestNumber!
+        Task {
+            fetchedSummary = try? await store.githubPullRequestSummary(
+                root: project.rootPath, number: number)
+        }
     }
 
     private func tint(for state: PRState) -> Color {
@@ -83,11 +131,14 @@ struct SessionPullRequestChip: View {
 
     private func help(for info: PRInfo) -> String {
         switch info.state {
-        case .open: return "Pull request is open — click to view on GitHub"
-        case .draft: return "Draft pull request — click to view on GitHub"
-        case .merged: return "Pull request merged — click to view on GitHub"
-        case .closed: return "Pull request closed — click to view on GitHub"
-        case .unknown: return "Pull request opened — click to view on GitHub"
+        case .open: return "Pull request is open — click to inspect"
+        case .draft: return "Draft pull request — click to inspect"
+        case .merged: return "Pull request merged — click to inspect"
+        case .closed: return "Pull request closed — click to inspect"
+        case .unknown:
+            return info.number == nil
+                ? "Pull request opened — click to view on GitHub"
+                : "Pull request opened — click to inspect"
         }
     }
 }

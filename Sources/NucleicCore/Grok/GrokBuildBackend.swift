@@ -50,6 +50,12 @@ public actor GrokBuildBackend: AgentBackend {
     private var activeServer: MCPApprovalServer?
     private var serverToken: String?
     private var activeContainerName: String?
+    #if os(macOS)
+    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
+    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
+    /// D2 activity record + expected-activity lease for that exact attachment.
+    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    #endif
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
     private var terminating = false
@@ -102,6 +108,7 @@ public actor GrokBuildBackend: AgentBackend {
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging, monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
@@ -184,6 +191,20 @@ public actor GrokBuildBackend: AgentBackend {
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: container, manager: containerManager, server: server)
                 activeContainerName = ready.containerName
+                #if os(macOS)
+                let registration = await containerManager.registerContainerAttachedRun(
+                    sessionID: run.sessionID, containerName: ready.containerName
+                ) { [weak self] outcome in
+                    await self?.deliverContainerRestartOutcome(outcome)
+                }
+                attachedContainerRunRegistration = registration
+                if let registration {
+                    let publisher = ContainerTurnActivityPublisher(
+                        manager: containerManager, registration: registration)
+                    containerTurnActivityPublisher = publisher
+                    publisher.start()
+                }
+                #endif
                 hookURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)"
                     + MCPApprovalServer.preToolUsePath
                 launchEnvironment = container.env.merging(run.extraEnv) { _, new in new }
@@ -211,7 +232,8 @@ public actor GrokBuildBackend: AgentBackend {
             let args = Self.commandArguments(
                 prompt: prompt, model: run.model, effort: run.effort,
                 permissionMode: configuration.permissionMode,
-                resumeSessionID: resumeSessionID, fork: fork, extraArgs: run.extraArgs)
+                resumeSessionID: resumeSessionID, fork: fork, extraArgs: run.extraArgs,
+                nativeSubagentsDisabled: NativeSubagentPolicy.applies(to: run))
 
             let isHostRun = !isContainerized
             var hostManagedGitEnvironment: [String: String] = [:]
@@ -241,6 +263,15 @@ public actor GrokBuildBackend: AgentBackend {
                 handle = try await processHost.launch(spec)
             }
             self.handle = handle
+            #if os(macOS)
+            if let containerHandle = handle as? ContainerizedProcessHandle,
+               let publisher = containerTurnActivityPublisher {
+                containerHandle.setRawActivityObserver { [weak publisher] nanos in
+                    publisher?.publish(.rawOutput, at: nanos)
+                }
+            }
+            containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
+            #endif
 
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
@@ -251,6 +282,23 @@ public actor GrokBuildBackend: AgentBackend {
                 fallbackModel: run.model ?? "", fallbackCWD: run.worktree)
             for try await line in handle.stdoutLines {
                 for decoded in decoder.decode(line: line) {
+                    #if os(macOS)
+                    let decodedAt = DispatchTime.now().uptimeNanoseconds
+                    containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
+                    switch decoded.kind {
+                    case .sessionStarted, .assistantText, .thinking, .toolResult:
+                        containerTurnActivityPublisher?.publish(
+                            .modelStreamOpen, at: decodedAt, expectsActivity: true)
+                    case .toolCallStarted, .toolCallCompleted:
+                        containerTurnActivityPublisher?.publish(
+                            .pendingControl, at: decodedAt, expectsActivity: false)
+                    case .turnCompleted, .runFinished:
+                        containerTurnActivityPublisher?.publish(
+                            .decodedEvent, at: decodedAt, expectsActivity: false)
+                    default:
+                        break
+                    }
+                    #endif
                     if case .sessionStarted(let started) = decoded.kind,
                         !started.backendSessionID.isEmpty
                     {
@@ -304,6 +352,9 @@ public actor GrokBuildBackend: AgentBackend {
     private func handlePreToolUse(
         _ call: MCPApprovalServer.PreToolUseCall
     ) async -> MCPApprovalServer.PreToolUseDecision {
+        #if os(macOS)
+        containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+        #endif
         let normalized = Self.normalizedTool(call.toolName, input: call.input)
         let toolName = normalized.name
         let input = normalized.input
@@ -341,12 +392,21 @@ public actor GrokBuildBackend: AgentBackend {
             }
         }
 
-        if let cached = await approvals.cachedDecision(toolName: toolName, input: input) {
+        let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
+            toolName: toolName)
+        if !requiresExplicitUserDecision,
+            let cached = await approvals.cachedDecision(toolName: toolName, input: input)
+        {
             return Self.hookDecision(cached.decision)
         }
         let risk = RiskClassifier.classify(toolName: toolName, input: input)
-        if risk == .readOnly { return .allow }
-        if NucleicApprovalPolicy.shouldAutoApprove(autoApprove: autoApprove, risk: risk) {
+        if risk == .readOnly, !requiresExplicitUserDecision {
+            return .allow
+        }
+        if NucleicApprovalPolicy.shouldAutoApprove(
+            autoApprove: autoApprove, risk: risk,
+            requiresExplicitUserDecision: requiresExplicitUserDecision)
+        {
             return .allow
         }
 
@@ -366,6 +426,15 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     private func teardownTurn() async {
+        #if os(macOS)
+        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
+        containerTurnActivityPublisher?.stop()
+        containerTurnActivityPublisher = nil
+        if let registration = attachedContainerRunRegistration {
+            await containerManager?.unregisterContainerAttachedRun(registration)
+            attachedContainerRunRegistration = nil
+        }
+        #endif
         if let token = serverToken {
             await activeServer?.unregister(token: token)
         }
@@ -381,6 +450,30 @@ public actor GrokBuildBackend: AgentBackend {
         activeContainerName = nil
     }
 
+    #if os(macOS)
+    /// Settle an emergency container replacement on the ordinary Grok event surface.
+    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
+        guard let registration = attachedContainerRunRegistration,
+              registration.id == outcome.registrationID,
+              registration.containerName == outcome.containerName,
+              registration.generation.generation == outcome.generation,
+              registration.generation.handleID == outcome.handleID,
+              (outcome.activityEpoch.map {
+                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
+              } ?? true),
+              !sawRunFinished,
+              !interruptRequested, !terminating
+        else { return }
+        interruptRequested = true
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+        emit(
+            .error(AgentError(recoverable: true, message: outcome.message)),
+            nativeType: nil)
+        finishRun(.errored)
+    }
+    #endif
+
     private func finishRun(_ outcome: RunFinished.Outcome) {
         guard !sawRunFinished else { return }
         sawRunFinished = true
@@ -388,6 +481,16 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
+        #if os(macOS)
+        switch kind {
+        case .approvalRequested:
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+        case .turnCompleted, .runFinished:
+            containerTurnActivityPublisher?.publish(.decodedEvent, expectsActivity: false)
+        default:
+            break
+        }
+        #endif
         provisionalSeq += 1
         continuation?.yield(AgentEvent(
             sessionID: sessionID ?? SessionID(rawValue: "unknown"), seq: provisionalSeq,
@@ -403,7 +506,8 @@ public actor GrokBuildBackend: AgentBackend {
 
     static func commandArguments(
         prompt: String, model: String?, effort: String?, permissionMode: String,
-        resumeSessionID: String?, fork: Bool, extraArgs: [String]
+        resumeSessionID: String?, fork: Bool, extraArgs: [String],
+        nativeSubagentsDisabled: Bool = false
     ) -> [String] {
         var args = [
             "-p", prompt,
@@ -419,6 +523,9 @@ public actor GrokBuildBackend: AgentBackend {
             if fork { args.append("--fork-session") }
         }
         args += extraArgs
+        // Last wins: a caller-supplied argument cannot restore Grok's provider-native workers in a
+        // session whose delegation must flow through Nucleic.
+        if nativeSubagentsDisabled { args.append("--no-subagents") }
         return args
     }
 

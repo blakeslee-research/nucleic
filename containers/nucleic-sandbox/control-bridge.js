@@ -23,8 +23,18 @@
 
 const net = require("net");
 
+const MAX_TOTAL_CONNECTIONS = 256;
+const UPSTREAM_CONNECT_TIMEOUT_MS = 5 * 1000;
+const IDLE_LEASE_MS = 60 * 1000;
+const WRITE_LOW_WATERMARK_BYTES = 64 * 1024;
+
 const PORT = Number(process.env.NUCLEIC_BRIDGE_PORT || 9099);
 const SOCK = process.env.NUCLEIC_BRIDGE_SOCKET || "/run/nucleic/control.sock";
+
+let totalActive = 0;
+let nextConnectionID = 1;
+let listenersPaused = false;
+const forwarders = [];
 
 // The upstream dial target: `{ path }` (relayed unix socket, macOS) or `{ host, port }`
 // (gateway TCP, Windows/WSL) — both are valid `net.connect` option objects.
@@ -36,6 +46,135 @@ function target(hostEnv, portEnv, sock) {
 
 const describe = (t) => (t.path ? t.path : `${t.host}:${t.port}`);
 
+function logActiveCounts() {
+  const count = (label) => forwarders.find((item) => item.label === label)?.active || 0;
+  console.error(
+    `nucleic-bridge: active total=${totalActive}/${MAX_TOTAL_CONNECTIONS}` +
+      ` control=${count("control")} proxy=${count("proxy")}`,
+  );
+}
+
+function listen(state) {
+  if (listenersPaused || state.server) return;
+
+  const server = net.createServer({ highWaterMark: WRITE_LOW_WATERMARK_BYTES }, (client) => {
+    if (totalActive >= MAX_TOTAL_CONNECTIONS) {
+      console.error(
+        `nucleic-bridge[${state.label}]: connection=${nextConnectionID++}` +
+          " closed reason=connection-cap lifetimeMs=0" +
+          " clientToUpstreamBytes=0 upstreamToClientBytes=0",
+      );
+      client.destroy();
+      pauseListeners();
+      return;
+    }
+
+    const connectionID = nextConnectionID++;
+    const startedAt = Date.now();
+    const upstream = net.connect({
+      ...state.upstreamTarget,
+      highWaterMark: WRITE_LOW_WATERMARK_BYTES,
+    });
+    let clientToUpstreamBytes = 0;
+    let upstreamToClientBytes = 0;
+    let closed = false;
+    let connectTimer;
+    let idleTimer;
+
+    state.active += 1;
+    totalActive += 1;
+    logActiveCounts();
+
+    const armIdleLease = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => teardown("idle-timeout"), IDLE_LEASE_MS);
+      idleTimer.unref();
+    };
+
+    const teardown = (reason) => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(connectTimer);
+      clearTimeout(idleTimer);
+      client.destroy();
+      upstream.destroy();
+      state.active -= 1;
+      totalActive -= 1;
+      console.error(
+        `nucleic-bridge[${state.label}]: connection=${connectionID} closed reason=${reason}` +
+          ` lifetimeMs=${Date.now() - startedAt}` +
+          ` clientToUpstreamBytes=${clientToUpstreamBytes}` +
+          ` upstreamToClientBytes=${upstreamToClientBytes}`,
+      );
+      logActiveCounts();
+      resumeListeners();
+    };
+
+    connectTimer = setTimeout(
+      () => teardown("upstream-connect-timeout"),
+      UPSTREAM_CONNECT_TIMEOUT_MS,
+    );
+    connectTimer.unref();
+    armIdleLease();
+
+    client.on("data", (chunk) => {
+      clientToUpstreamBytes += chunk.length;
+      armIdleLease();
+    });
+    upstream.on("data", (chunk) => {
+      upstreamToClientBytes += chunk.length;
+      armIdleLease();
+    });
+    client.on("error", (err) => teardown(`client-error:${err && err.message}`));
+    upstream.on("error", (err) => teardown(`upstream-error:${err && err.message}`));
+    client.on("close", () => teardown("client-close"));
+    upstream.on("close", () => teardown("upstream-close"));
+    upstream.on("connect", () => clearTimeout(connectTimer));
+
+    // pipe() supplies bounded streaming backpressure in both directions. Node resumes a source on
+    // the destination's drain event, after queued writable bytes fall below the 64 KiB watermark.
+    client.pipe(upstream);
+    upstream.pipe(client);
+
+    if (totalActive >= MAX_TOTAL_CONNECTIONS) pauseListeners();
+  });
+
+  state.server = server;
+  server.on("error", (err) => {
+    if (state.server === server) state.server = undefined;
+    console.error(`nucleic-bridge[${state.label}]: listen error`, err && err.message);
+    if (state.fatal) process.exit(1);
+  });
+  server.listen(state.port, "127.0.0.1", () => {
+    if (listenersPaused) {
+      server.close();
+      if (state.server === server) state.server = undefined;
+      return;
+    }
+    console.error(
+      `nucleic-bridge[${state.label}]: 127.0.0.1:${state.port} -> ${describe(state.upstreamTarget)}`,
+    );
+  });
+}
+
+function pauseListeners() {
+  if (listenersPaused) return;
+  listenersPaused = true;
+  console.error(`nucleic-bridge: pausing listeners at total cap ${MAX_TOTAL_CONNECTIONS}`);
+  for (const state of forwarders) {
+    const server = state.server;
+    state.server = undefined;
+    if (server) server.close();
+  }
+}
+
+function resumeListeners() {
+  if (!listenersPaused || totalActive >= MAX_TOTAL_CONNECTIONS) return;
+  listenersPaused = false;
+  console.error(`nucleic-bridge: resuming listeners below total cap (${totalActive})`);
+  for (const state of forwarders) listen(state);
+}
+
 // A pure byte forwarder: loopback TCP `port` -> the host control endpoint `upstreamTarget`.
 // One upstream connection per inbound TCP connection, dialed lazily (on first connect), by
 // which point the host side is listening. `fatal` distinguishes the always-required control
@@ -43,32 +182,17 @@ const describe = (t) => (t.path ? t.path : `${t.host}:${t.port}`);
 // from the optional token-proxy forwarder (a listen failure is logged but must not take the
 // control plane down with it).
 function forwarder(port, upstreamTarget, label, fatal) {
-  const server = net.createServer((client) => {
-    const upstream = net.connect(upstreamTarget);
-    const teardown = () => {
-      client.destroy();
-      upstream.destroy();
-    };
-    client.on("error", teardown);
-    upstream.on("error", (err) => {
-      // The host endpoint isn't reachable yet (host server not listening, or no relay) — drop this
-      // connection; the client retries. Never crash the bridge over one failed connection.
-      console.error(`nucleic-bridge[${label}]: upstream error`, err && err.message);
-      teardown();
-    });
-    client.pipe(upstream);
-    upstream.pipe(client);
-  });
-
-  server.on("error", (err) => {
-    console.error(`nucleic-bridge[${label}]: listen error`, err && err.message);
-    if (fatal) process.exit(1);
-  });
-
-  server.listen(port, "127.0.0.1", () => {
-    console.error(`nucleic-bridge[${label}]: 127.0.0.1:${port} -> ${describe(upstreamTarget)}`);
-  });
+  const state = { port, upstreamTarget, label, fatal, active: 0, server: undefined };
+  forwarders.push(state);
+  listen(state);
 }
+
+console.error(
+  `nucleic-bridge: configured maxTotalConnections=${MAX_TOTAL_CONNECTIONS}` +
+    ` upstreamConnectTimeoutMs=${UPSTREAM_CONNECT_TIMEOUT_MS}` +
+    ` idleLeaseMs=${IDLE_LEASE_MS}` +
+    ` writeLowWatermarkBytes=${WRITE_LOW_WATERMARK_BYTES}`,
+);
 
 // The control forwarder is always required (MCP + git/gh/command interception).
 forwarder(PORT, target("NUCLEIC_CONTROL_HOST", "NUCLEIC_CONTROL_PORT", SOCK), "control", true);

@@ -92,7 +92,7 @@ struct TranscriptRow: View {
     /// Nil for any other tool (which keeps the normal collapsible card) and for a call with no plan
     /// text. The plan is on the call input, so it shows whether or not the user has approved it yet.
     private func planCard(_ group: ToolGroup) -> ExitPlanModeCard? {
-        guard group.isExitPlanMode, let plan = ExitPlanMode.plan(from: group.input) else { return nil }
+        guard group.isExitPlanMode, let plan = PlanReview.plan(from: group.input) else { return nil }
         return ExitPlanModeCard(plan: plan)
     }
 

@@ -60,7 +60,10 @@ struct OrchestraRebindTests {
             Issue.record("expected initial worker spawn, got \(first)")
             return
         }
-        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        await waitFor {
+            store.summaries.first { $0.id == workerID }?.disposition == .completed
+        }
+        #expect(store.summaries.first { $0.id == workerID }?.archived == false)
         await waitFor { !store.hasLiveOrchestraWorkers(supervisorID) }
         #expect(turns.get()[workerID] == 1)
 
@@ -119,7 +122,9 @@ struct OrchestraRebindTests {
                 return
             }
             workerID = id
-            await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+            await waitFor {
+                store.summaries.first { $0.id == workerID }?.disposition == .completed
+            }
         }
 
         let restoredBackends = LockedBox<[SessionID: ScriptedBackend]>([:])
@@ -148,6 +153,7 @@ struct OrchestraRebindTests {
         #expect(supervisorResume.orchestraPlanHandler != nil)
         #expect(supervisorResume.orchestraSuperviseHandler != nil)
         #expect(supervisorResume.orchestraReplyToWorkerHandler != nil)
+        #expect(supervisorResume.orchestraArchiveSubsessionHandler != nil)
 
         let supervisor = try #require(await restored.liveSnapshot(supervisorID)).session
         let rebound = await restored.spawnOrchestraSubagent(
@@ -191,7 +197,9 @@ struct OrchestraRebindTests {
             OrchestraSubagentRequest(task: "private", prompt: "work"),
             parent: owner, project: project)
         guard case .spawned(let workerID, _, _) = spawned else { return }
-        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        await waitFor {
+            store.summaries.first { $0.id == workerID }?.disposition == .completed
+        }
         await waitFor { !store.hasLiveOrchestraWorkers(ownerID) }
 
         let result = await store.spawnOrchestraSubagent(

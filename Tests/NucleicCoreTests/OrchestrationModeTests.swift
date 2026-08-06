@@ -132,6 +132,52 @@ struct OrchestrationModeTests {
         #expect(consent.contains("do not use native task/agent"))
     }
 
+    /// Orchestra's supervisor is a coordinator only. Even seemingly small discovery or execution
+    /// work belongs to a worker; allowing the supervisor to "quickly" inspect or edit is enough to
+    /// collapse the separation between the conductor and the agents doing the work.
+    @Test func consentRequiresAllMeaningfulWorkToBeDelegated() {
+        let consent = OrchestrationMode.consentPrompt.lowercased()
+
+        #expect(consent.contains("delegate all meaningful execution"))
+        for delegatedWork in [
+            "research", "exploration", "reading or inspecting files", "running commands",
+            "builds", "tests", "making edits", "implementation", "debugging", "verification",
+            "review",
+        ] {
+            #expect(consent.contains(delegatedWork))
+        }
+        #expect(consent.contains("do not scout, research, inspect, or explore anything yourself"))
+        #expect(consent.contains("there is no \"too trivial for a worker\" exception"))
+        #expect(!consent.contains("a quick look yourself"))
+        #expect(!consent.contains("handle it solo"))
+    }
+
+    /// The provider's own fan-out must be absent, not merely denied after it has already produced a
+    /// stock Task/Agent card. This is keyed to Orchestra itself so a missing handler fails closed.
+    @Test func orchestraHardDisablesEveryNativeSubagentSurface() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "orchestra-native-tools"), worktree: "/repo",
+            prompt: AgentInput(parts: []), orchestraActive: true)
+
+        #expect(NativeSubagentPolicy.applies(to: run))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run)
+            == ["--disallowedTools", "Task,Agent"])
+        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run)
+            == ["--disable", "multi_agent", "--disable", "multi_agent_v2"])
+        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run) == ["--no-subagents"])
+    }
+
+    @Test func ordinaryChatsDoNotLoseProviderNativeSubagents() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "ordinary-native-tools"), worktree: "/repo",
+            prompt: AgentInput(parts: []))
+
+        #expect(!NativeSubagentPolicy.applies(to: run))
+        #expect(NativeSubagentPolicy.claudeLaunchArguments(for: run).isEmpty)
+        #expect(NativeSubagentPolicy.codexLaunchArguments(for: run).isEmpty)
+        #expect(NativeSubagentPolicy.grokLaunchArguments(for: run).isEmpty)
+    }
+
     /// The upgraded loop: take the user's request, clarify intent before committing, submit a batched
     /// delegation plan as a structured tool call, then act on batches as they land and re-plan.
     @Test func consentDirectsPlanFirstDelegationLoop() {
@@ -179,6 +225,26 @@ struct OrchestrationModeTests {
                         ]),
                     ]),
                 ]),
+                "sequences": .array([
+                    .object([
+                        "name": .string("  inspect-build-review  "),
+                        "purpose": .string("ordered handoff"),
+                        "tasks": .array([
+                            .object([
+                                "task": .string("inspect"),
+                                "prompt": .string("find the cause"),
+                            ]),
+                            .object([
+                                "task": .string("build"),
+                                "prompt": .string("use the inspection to implement"),
+                            ]),
+                            .object([
+                                "task": .string("review"),
+                                "prompt": .string("review the implementation"),
+                            ]),
+                        ]),
+                    ])
+                ]),
             ]))
 
         #expect(call.plan == "first look, then build")
@@ -191,16 +257,39 @@ struct OrchestrationModeTests {
         // Names are trimmed, so the supervisor's later `nucleic_supervise {batch:"implement"}` matches.
         #expect(call.batches[1].name == "implement")
         #expect(call.batches[1].tasks.first?.prompt == "write the code")
+        #expect(call.sequences.count == 1)
+        #expect(call.sequences[0].name == "inspect-build-review")
+        #expect(call.sequences[0].purpose == "ordered handoff")
+        #expect(call.sequences[0].tasks.map(\.task) == ["inspect", "build", "review"])
+        #expect(
+            OrchestraPlanRequest(
+                plan: call.plan, batches: call.batches, sequences: call.sequences
+            ).allTasks.count == 6)
     }
 
     /// A plan with nothing delegable yields no batches, which the app reports as a denial rather than
     /// letting the supervisor wait on workers that were never created.
     @Test func planParsingYieldsNoBatchesForAnEmptyPlan() {
         #expect(MCPApprovalServer.parsePlanCall(.object([:])).batches.isEmpty)
+        #expect(MCPApprovalServer.parsePlanCall(.object([:])).sequences.isEmpty)
         #expect(
             MCPApprovalServer.parsePlanCall(
                 .object(["plan": .string("hmm"), "batches": .array([])])
             ).batches.isEmpty)
+        // A sequences-only plan is valid; array order is its dependency graph.
+        #expect(
+            MCPApprovalServer.parsePlanCall(
+                .object([
+                    "sequences": .array([
+                        .object([
+                            "tasks": .array([
+                                .object(["prompt": .string("first")]),
+                                .object(["prompt": .string("second")]),
+                            ])
+                        ])
+                    ])
+                ])
+            ).sequences.first?.name == "sequence-1")
         // Whitespace-only prompts are not work.
         #expect(
             MCPApprovalServer.parsePlanCall(
@@ -228,6 +317,19 @@ struct OrchestrationModeTests {
         #expect(json.contains(#""total_spawned":1"#))
         #expect(json.contains(#""batch":"explore""#))
         #expect(json.contains(#""worker_id":"w1""#))
+        #expect(json.contains(#""mode":"parallel""#))
+
+        let sequence = OrchestraPlanResult.dispatched(batches: [
+            OrchestraDispatchedBatch(
+                name: "pipeline", mode: .sequence,
+                workers: [
+                    OrchestraDispatchedWorker(
+                        workerID: SessionID(rawValue: "w2"), task: "build",
+                        dependsOnWorkerID: SessionID(rawValue: "w1"))
+                ])
+        ]).wireJSON()
+        #expect(sequence.contains(#""mode":"sequence""#))
+        #expect(sequence.contains(#""depends_on_worker_id":"w1""#))
         #expect(json.contains(#""message":"prompt required""#))
 
         #expect(

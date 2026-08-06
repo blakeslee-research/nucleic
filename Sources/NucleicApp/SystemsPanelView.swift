@@ -220,6 +220,9 @@ struct SidebarSystemsPanel: View {
 
     private func containerRows(_ entries: [ControlContainerEntry]) -> some View {
         ForEach(entries) { entry in
+            let reading = store.controlContainerUsageReadings[entry.logicalName]
+            let usage = Self.usageSample(from: reading)
+            let isStale = reading?.state == .stale
             let isExpanded = expandedContainerIDs.contains(entry.id)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -233,17 +236,17 @@ struct SidebarSystemsPanel: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Spacer(minLength: 8)
-                    if entry.usage != nil {
+                    if usage != nil {
                         Image(systemName: "chevron.right")
                             .font(.caption2).foregroundStyle(.tertiary)
                             .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     }
-                    Text(entry.running ? "Running" : "Stopped")
+                    Text(Self.containerStatus(for: entry, reading: reading))
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    guard entry.usage != nil else { return }
+                    guard usage != nil else { return }
                     withAnimation(.easeInOut(duration: 0.2)) {
                         if isExpanded {
                             expandedContainerIDs.remove(entry.id)
@@ -252,9 +255,10 @@ struct SidebarSystemsPanel: View {
                         }
                     }
                 }
-                // Same live CPU/RAM meters as the Control tab's container section, revealed by
-                // tapping the row rather than shown automatically once a probe lands.
-                if isExpanded, let usage = entry.usage {
+                // The Control tab's CPU/RAM meters, revealed by tapping the row. Stale readings
+                // retain their actual values but are visibly dimmed; unavailable readings never
+                // fabricate zero-valued meters.
+                if isExpanded, let usage {
                     VStack(spacing: 4) {
                         ResourceMeter(label: "CPU", percent: usage.cpuPercent)
                         ResourceMeter(
@@ -262,6 +266,7 @@ struct SidebarSystemsPanel: View {
                             detail: Self.memoryDetail(usage))
                     }
                     .padding(.leading, 14)
+                    .opacity(isStale ? 0.55 : 1)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
@@ -276,6 +281,37 @@ struct SidebarSystemsPanel: View {
             String(format: "%.1f", Double(bytes) / 1_073_741_824)
         }
         return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
+    }
+
+    private static func usageSample(
+        from reading: AppStore.ControlContainerUsageReading?
+    ) -> ContainerResourceSample? {
+        switch reading?.state {
+        case .some(.live), .some(.stale): reading?.sample
+        case .some(.unavailable), .none: nil
+        }
+    }
+
+    private static func containerStatus(
+        for entry: ControlContainerEntry, reading: AppStore.ControlContainerUsageReading?
+    ) -> String {
+        guard entry.running else { return "Stopped" }
+        switch reading?.state {
+        case .some(.stale):
+            return reading?.sampledAt.map { "Stale · \(relative($0))" } ?? "Stale"
+        case .some(.live): return "Running"
+        case .some(.unavailable), .none: return "Usage unavailable"
+        }
+    }
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
+
+    private static func relative(_ date: Date) -> String {
+        relativeFormatter.localizedString(for: date, relativeTo: Date())
     }
 
     private func emptyRow(symbol: String, title: String) -> some View {

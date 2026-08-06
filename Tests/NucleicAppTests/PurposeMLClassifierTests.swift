@@ -221,7 +221,8 @@ struct PurposeMLClassifierTests {
             level: .deep, reason: "Review · Deep")
 
         // A stale verdict may remain while a changed draft is being classified. The route line
-        // is a placeholder then, so there is no concrete selection Send is allowed to launch.
+        // is a placeholder then, so there is no displayed pair to capture; the composer launches
+        // that state through its deferred-selection path instead.
         #expect(NewChatStartSelection.automatic(
             previewState: .pending, verdict: verdict, resolution: displayed) == nil)
 

@@ -196,6 +196,7 @@ struct SidebarControlPanel: View {
                     // the meters have to ride each row rather than the section — a single pair under
                     // the list could only ever describe one of them.
                     ForEach(c.entries) { entry in
+                        let reading = store.controlContainerUsageReadings[entry.logicalName]
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Circle().fill(entry.running ? palette.success : palette.attention)
@@ -216,24 +217,18 @@ struct SidebarControlPanel: View {
                             // above instead (see `statusText(for:)`); this real-time load meter remains,
                             // since it reflects actual usage rather than the fixed ceiling.
                             //
-                            // Resource monitor: live CPU + RAM of THIS container, color-coded by load
-                            // (green < 70%, amber 70–89%, red 90%+). Present only while running and the
-                            // probe succeeded — RAM nearing 100% precedes a status-137 OOM kill.
-                            if let usage = entry.usage {
-                                VStack(spacing: 4) {
-                                    ResourceMeter(label: "CPU", percent: usage.cpuPercent)
-                                    ResourceMeter(
-                                        label: "RAM", percent: usage.memoryPercent,
-                                        detail: Self.memoryDetail(usage))
-                                }
-                                .padding(.leading, 14)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
+                            // Resource monitor: CPU + RAM of THIS container, color-coded by load
+                            // (green < 70%, amber 70–89%, red 90%+). A retained reading is explicitly
+                            // marked stale instead of silently appearing live; no reading becomes a
+                            // placeholder rather than zero-valued meters.
+                            if entry.running {
+                                Self.resourceReading(reading)
                             }
                         }
                         .padding(.vertical, 2)
-                        // The meters arrive a beat after the row (the usage probe is async and
-                        // non-blocking), so fade them in rather than letting them pop the row taller.
-                        .animation(.easeInOut(duration: 0.28), value: entry.usage != nil)
+                        // The reading arrives a beat after the row (the usage probe is async and
+                        // non-blocking), so fade it in rather than letting it pop the row taller.
+                        .animation(.easeInOut(duration: 0.28), value: reading)
                     }
                 }
                 if !c.serviceEnabled {
@@ -287,6 +282,54 @@ struct SidebarControlPanel: View {
             String(format: "%.1f", Double(bytes) / 1_073_741_824)
         }
         return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
+    }
+
+    @ViewBuilder
+    private static func resourceReading(_ reading: AppStore.ControlContainerUsageReading?) -> some View {
+        switch reading?.state {
+        case .some(.live):
+            if let usage = reading?.sample {
+                resourceMeters(usage)
+            } else {
+                usageUnavailable
+            }
+        case .some(.stale):
+            if let usage = reading?.sample {
+                resourceMeters(usage, isStale: true, sampledAt: reading?.sampledAt)
+            } else {
+                usageUnavailable
+            }
+        case .some(.unavailable), .none:
+            usageUnavailable
+        }
+    }
+
+    @ViewBuilder
+    private static func resourceMeters(
+        _ usage: ContainerResourceSample, isStale: Bool = false, sampledAt: Date? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            VStack(spacing: 4) {
+                ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                ResourceMeter(
+                    label: "RAM", percent: usage.memoryPercent,
+                    detail: Self.memoryDetail(usage))
+            }
+            if isStale {
+                Text(sampledAt.map { "Stale · \(Self.relative($0))" } ?? "Stale")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, 14)
+        .opacity(isStale ? 0.55 : 1)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private static var usageUnavailable: some View {
+        Text("Usage unavailable")
+            .font(.caption2).foregroundStyle(.secondary)
+            .padding(.leading, 14)
+            .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     // MARK: - Autoship

@@ -131,6 +131,16 @@ final class PanelLayoutStore {
         add(.terminal, to: .bottom)
     }
 
+    /// Surface the current plan beside the chat. The approval popup uses this as its expanded
+    /// reading surface; an already-placed Plan panel is left exactly where the user put it.
+    func revealPlan() {
+        let hasPlan = PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.kind == .plan }
+        }
+        guard !hasPlan else { return }
+        add(.plan, to: .right)
+    }
+
     /// Surface a Subagents panel — used by the orchestration card's "view all" action, when a
     /// delegation plan spawned more workers than the card lists inline. One already placed anywhere is
     /// left where it is (it lists the open chat's workers on its own); otherwise a fresh one is docked

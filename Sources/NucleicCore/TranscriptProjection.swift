@@ -239,6 +239,8 @@ public enum TranscriptProjection {
     struct PriorEdit: Equatable {
         let toolCallID: String
         /// Repo-relative, normalized paths this call writes (`editedPaths` ∘ `normalizeForLock`).
+        /// An empty list is the sentinel for an Orchestra `nucleic_supervise` card: unmatched
+        /// supervisor-held worker locks fold there instead of becoming standalone transcript rows.
         let paths: [String]
     }
 
@@ -270,6 +272,9 @@ public enum TranscriptProjection {
         let items = coalesceToolRuns(folded).map { attachSubagentChildren($0, byParent: byParent, depth: 0) }
         let edits = flat.compactMap { item -> PriorEdit? in
             guard case .tool(_, let call, _, _, _) = item else { return nil }
+            if isOrchestraSupervise(call) {
+                return PriorEdit(toolCallID: call.toolCallID, paths: [])
+            }
             let paths = RiskClassifier.editedPaths(toolName: call.name, input: call.input)
                 .map { normalizeForLock($0, worktreeRoot: worktreeRoot) }
                 .filter { !$0.isEmpty }
@@ -287,6 +292,10 @@ public enum TranscriptProjection {
         var topLevel: [AgentEvent] = []
         var byParent: [String: [AgentEvent]] = [:]
         for event in events {
+            // Builds before mesh deliveries became silent persisted them as synthetic userText.
+            // Hide those legacy rows at the display boundary too, so opening an existing session
+            // cannot resurrect backend coordination as a user-authored bubble.
+            if isLegacyMeshCoordinationInput(event) { continue }
             if let owner = subagentOwner(of: event, parentOf: parentOf) {
                 byParent[owner, default: []].append(event)
             } else {
@@ -294,6 +303,13 @@ public enum TranscriptProjection {
             }
         }
         return (topLevel, byParent)
+    }
+
+    private static func isLegacyMeshCoordinationInput(_ event: AgentEvent) -> Bool {
+        guard case .userText(let chunk) = event.kind,
+              let lineBreak = chunk.text.firstIndex(of: "\n") else { return false }
+        let header = chunk.text[..<lineBreak]
+        return header.hasPrefix("[Mesh message from ") && header.hasSuffix("]")
     }
 
     /// Match each lock-lifecycle note in `flat` to the nearest preceding tool item whose edited
@@ -324,14 +340,17 @@ public enum TranscriptProjection {
     ) -> (items: [TranscriptItem], lockLines: [String: [NoteLock]]) {
         // Each tool item's repo-relative edited paths (only edit-class tools have any), by index.
         var editsByIndex: [Int: (id: String, paths: [String])] = [:]
+        var superviseByIndex: [Int: String] = [:]
         for (i, item) in flat.enumerated() {
             guard case .tool(_, let call, _, _, _) = item else { continue }
+            if isOrchestraSupervise(call) { superviseByIndex[i] = call.toolCallID }
             let paths = RiskClassifier.editedPaths(toolName: call.name, input: call.input)
                 .map { normalizeForLock($0, worktreeRoot: worktreeRoot) }
                 .filter { !$0.isEmpty }
             if !paths.isEmpty { editsByIndex[i] = (call.toolCallID, paths) }
         }
-        guard !editsByIndex.isEmpty || !priorEdits.isEmpty else { return (flat, [:]) }
+        guard !editsByIndex.isEmpty || !superviseByIndex.isEmpty || !priorEdits.isEmpty
+        else { return (flat, [:]) }
 
         var lockLines: [String: [NoteLock]] = [:]
         var folded = Set<Int>()
@@ -379,6 +398,25 @@ public enum TranscriptProjection {
                         }
                     }
                 }
+                if hitID == nil {
+                    // Orchestra workers write in the supervisor's checkout and the supervisor is
+                    // the lock holder. Their edit cards live in separate worker transcripts, so a
+                    // lock note in the supervisor chat has no path-matching edit here. Keep that
+                    // lifecycle inside the conversation's `Supervising subagents` card: prefer the
+                    // supervise call already in flight, then a following call in the same live
+                    // tail, then the latest one sealed in an earlier segment.
+                    for j in stride(from: i - 1, through: 0, by: -1) {
+                        if let supervise = superviseByIndex[j] { hitID = supervise; break }
+                    }
+                    if hitID == nil {
+                        for j in (i + 1)..<flat.count {
+                            if let supervise = superviseByIndex[j] { hitID = supervise; break }
+                        }
+                    }
+                    if hitID == nil {
+                        hitID = priorEdits.reversed().first(where: { $0.paths.isEmpty })?.toolCallID
+                    }
+                }
                 guard let hitID else { matchedAll = false; break }
                 if let k = indexByID[hitID] { perCard[k].paths.append(path) }
                 else { indexByID[hitID] = perCard.count; perCard.append((hitID, [path])) }
@@ -400,6 +438,13 @@ public enum TranscriptProjection {
     static func isFoldableLockNote(_ item: TranscriptItem) -> Bool {
         guard case .event(let event) = item, case .note(let note) = event.kind else { return false }
         return !(note.lock?.paths.isEmpty ?? true)
+    }
+
+    /// The supervisor's blocking drain tool. Transcripts can contain the qualified MCP wire name
+    /// or the bare name (tests/replayed legacy events), so accept both.
+    private static func isOrchestraSupervise(_ call: ToolCall) -> Bool {
+        call.name == MCPApprovalServer.qualifiedOrchestraSuperviseToolName
+            || call.name == MCPApprovalServer.orchestraSuperviseToolName
     }
 
     /// Make a raw tool-call path comparable to a lock note's repo-relative path: strip the worktree
@@ -528,6 +573,20 @@ public enum TranscriptProjection {
         isSubagentSpawn(call) || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
     }
 
+    /// Worker/supervisor channel calls have structured transcript cards (question, answer, and a
+    /// worker-session link). Keep each one as its own row: a generic coalesced tool block would
+    /// otherwise hide that conversation under its disclosure affordance.
+    static func requiresStandaloneCard(_ call: ToolCall) -> Bool {
+        switch SandboxToolDisplay.bareName(call.name) {
+        case MCPApprovalServer.orchestraAskSupervisorToolName,
+             MCPApprovalServer.orchestraReplyToWorkerToolName,
+             MCPApprovalServer.orchestraSuperviseToolName:
+            true
+        default:
+            false
+        }
+    }
+
     /// Maps each tool-call id to its parent subagent's id, built from the call start/complete
     /// events. A tool *result* or *file change* names only a tool id, so it inherits its
     /// subagent scope from the call it belongs to via this map.
@@ -612,6 +671,15 @@ public enum TranscriptProjection {
         }
         for item in flat {
             if case .tool(_, let call, let result, let finished, let children) = item {
+                // These calls render their result as a conversation card, not generic tool
+                // output; never bury one in a neighbouring tool block.
+                if requiresStandaloneCard(call) {
+                    flush()
+                    out.append(.tool(
+                        id: call.toolCallID, call: call, result: result,
+                        finished: finished, children: children))
+                    continue
+                }
                 // A subagent call and an ordinary tool call never share a run (see above):
                 // switching kind flushes the run in progress so each side forms its own card.
                 if let first = run.first, groupsAsSubagent(first.call) != groupsAsSubagent(call) {

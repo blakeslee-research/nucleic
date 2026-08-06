@@ -39,6 +39,8 @@ enum SandboxToolDisplay {
         case "linux_vm_exec", "linux_vm_control":           "Linux VM"
         case "linux_vm_computer", "linux_vm_computer_batch": "Linux VM screen"
         case "linux_container":                             "Linux container"
+        case "nucleic_supervise":                            "Supervising subagents"
+        case AskUserQuestion.nucleicToolName:                 "Question for you"
         default:                                             nil
         }
     }
@@ -67,6 +69,8 @@ enum SandboxToolDisplay {
         case "mac_vm_request_operator":        "Waiting for you to drive the VM…"
         case "mac_vm_control":                 "Managing the macOS VM…"
         case "linux_vm_control":               "Managing the Linux VM…"
+        case "nucleic_supervise":              "Waiting on subagents…"
+        case AskUserQuestion.nucleicToolName:   "Waiting on your answer…"
         default:                                nil
         }
     }
@@ -84,6 +88,8 @@ enum SandboxToolDisplay {
         case "mac_vm_clear_notifications":     "bell.slash"
         case "mac_vm_request_operator":        "hand.raised"
         case "mac_vm_control", "linux_vm_control": "power"
+        case "nucleic_supervise":              "eye"
+        case AskUserQuestion.nucleicToolName:   "questionmark.bubble"
         default:                                nil
         }
     }
@@ -118,6 +124,11 @@ enum SandboxToolDisplay {
         // Takes no arguments: nothing to print beside the label.
         case "mac_vm_clear_notifications":
             return nil
+        case AskUserQuestion.nucleicToolName:
+            guard let questions = AskUserQuestion.questions(from: input),
+                  let first = questions.first else { return nil }
+            let suffix = questions.count > 1 ? " +\(questions.count - 1) more" : ""
+            return singleLine(first.question) + suffix
         default:
             return nil
         }

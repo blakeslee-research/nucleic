@@ -179,6 +179,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
     /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
     public var rootSpawnedBySessionID: SessionID?
+    /// Durable placement in an ordered delegation-plan chain.
+    public var orchestraSequence: OrchestraSequencePlacement?
+    /// Durable placement in an independent delegation-plan batch.
+    public var orchestraBatch: OrchestraBatchPlacement?
     /// Set when this chat runs on another device but is folded under *this* Mac's project section —
     /// a peer Mac's chat or a Covalence Cloud runner's (docs/COVALENCE_RUNNER.md §3): the owning
     /// device's display label. Every device holds the same projects, so a project is one sidebar row
@@ -216,6 +220,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.hostID = nil
         self.spawnedBySessionID = session.spawnedBySessionID
         self.rootSpawnedBySessionID = session.rootSpawnedBySessionID
+        self.orchestraSequence = session.orchestraSequence
+        self.orchestraBatch = session.orchestraBatch
     }
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
@@ -255,6 +261,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.hostID = hostID
         self.spawnedBySessionID = nil
         self.rootSpawnedBySessionID = nil
+        self.orchestraSequence = nil
+        self.orchestraBatch = nil
     }
 
     /// List-row identity for the sidebar's per-project session rows. Origin-qualified because
@@ -624,6 +632,10 @@ public final class AppStore: ConflictArbiter {
     private var answeredApprovalIDs: Set<ApprovalID> = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
+    /// Newly-created local chats whose opening prompt is parked while automatic routing finishes.
+    /// Their transcript can be shown immediately, but another composer send must not race the
+    /// creation-time backend replacement.
+    public private(set) var sessionsAwaitingModelSelection: Set<SessionID> = []
     /// Model-generated "what just happened" blurb for the open session's summary card.
     public private(set) var openSummary: String = ""
     public private(set) var summarizing: Bool = false
@@ -742,8 +754,9 @@ public final class AppStore: ConflictArbiter {
     /// labeled by the same model the Mac's own composer routes on rather than by keywords alone.
     /// Nil in tests/headless — the ladder simply drops that rung.
     public var purposeModelClassifier: (any PurposeModelClassifying)?
-    /// Installed by NucleicApp to play a macOS system sound the moment a chat's
-    /// displayed status settles to "Done" (`.done`) or "needs you" (`.blocked`).
+    /// Installed by NucleicApp to play a macOS system sound the moment a normal chat's
+    /// displayed status settles to "Done" (`.done`) or any chat "needs you" (`.blocked`).
+    /// Subagent completion is intentionally silent because its parent owns the user-facing run.
     /// Called on the main actor; the per-cue on/off switches live in the app layer.
     /// Left `nil` in tests/headless, where firing is a no-op.
     public var chatStatusSoundHook: (@MainActor (ChatStatusSound) -> Void)?
@@ -1387,7 +1400,8 @@ public final class AppStore: ConflictArbiter {
     /// mail. Entries for gone sessions are dropped lazily at delivery.
     var meshTopicSubscriptions: [SessionID: Set<String>] = [:]
     /// Sessions parked in `nucleic_wait_for_message` — a matching delivery resumes the waiter
-    /// (returned as the tool result) instead of injecting a user turn. One waiter per session.
+    /// (returned as the tool result) instead of scheduling a separate hidden agent turn. One
+    /// waiter per session.
     var meshMessageWaiters: [SessionID: (topic: String?, continuation: CheckedContinuation<String, Never>)] = [:]
     /// Mesh-dispatch idempotency (the double-start killer): requestID → the session it
     /// created, TTL'd in `startChatAcknowledged`. A retried dispatch acks the same session.
@@ -1740,17 +1754,43 @@ public final class AppStore: ConflictArbiter {
     public private(set) var commandInterceptorEvents: [CommandInterceptorEvent] = []
     private let maxCommandEvents = 250
 
-    /// Last-known live resource samples for the Control panel's container meters, **keyed by logical
-    /// container name** so each Agent-Lifecycle-Protection box reports its own load rather than every
-    /// row echoing the first container's reading. Refreshed *off* the snapshot's critical path: the
-    /// probe (`controlContainerUsages` → `statistics()`) is a vsock round-trip to the in-guest agent
-    /// that can stall when the guest is under memory pressure or busy — awaiting it inline once froze
-    /// the whole Control panel on its spinner. We keep the most recent readings and refresh them in
-    /// the background, so `controlSnapshot` returns immediately and the meters just show the last
-    /// values (or nothing yet). `controlUsageProbe` is a single-flight guard so a slow probe doesn't
-    /// pile up a new one on every 2 s poll.
-    private var controlUsageSamples: [String: ContainerResourceSample] = [:]
+    public enum ControlContainerUsageState: Sendable, Equatable {
+        case live
+        case stale
+        case unavailable
+    }
+
+    /// Timestamped Control-container telemetry published independently of the snapshot's legacy
+    /// optional sample. `sampledAt` is the last successful statistics time; `observedAt` is when this
+    /// state was established. An unavailable reading never carries a fabricated sample.
+    public struct ControlContainerUsageReading: Sendable, Equatable {
+        public let state: ControlContainerUsageState
+        public let sample: ContainerResourceSample?
+        public let sampledAt: Date?
+        public let observedAt: Date
+        public let requestID: UInt64
+
+        public init(
+            state: ControlContainerUsageState, sample: ContainerResourceSample?,
+            sampledAt: Date?, observedAt: Date, requestID: UInt64
+        ) {
+            self.state = state
+            self.sample = sample
+            self.sampledAt = sampledAt
+            self.observedAt = observedAt
+            self.requestID = requestID
+        }
+    }
+
+    /// Per-logical-container readings. The public state lets every Control UI distinguish live,
+    /// stale, and unavailable instead of interpreting a retained optional sample as live forever.
+    public private(set) var controlContainerUsageReadings: [String: ControlContainerUsageReading] = [:]
+    private static let controlUsageProbeTimeoutSeconds: TimeInterval = 5
+    private static let controlUsageStaleAfterSeconds: TimeInterval = 5
     private var controlUsageProbe: Task<Void, Never>?
+    /// Monotonic fence for abandoned/late probes. The containerization generation is not exposed at
+    /// this layer yet; thread it into this cache alongside the request ID when that API lands.
+    private var controlUsageProbeRequestID: UInt64 = 0
 
     /// Last-known resource samples for the Control panel's per-session macOS-VM meters, keyed by VM
     /// name and refreshed *off* the snapshot's critical path — same rationale as `controlUsageSample`:
@@ -1788,13 +1828,19 @@ public final class AppStore: ConflictArbiter {
     /// the check-and-set in `markShippedIfLanded` is atomic against concurrent git reports.
     private var agentMergeShippedSessions: Set<SessionID> = []
 
-    /// Per session, the id of the edit tool call that most recently arbitrated each (normalized,
-    /// repo-relative) path. `recordLockEvent` reads it to tag a lock-acquire/wait note with the
-    /// edit it brackets, so a subagent's lock notes route into its transcript card (via the
-    /// projection's tool-call→parent map) instead of the main transcript. Keyed by exactly the
-    /// `ConflictDetector.normalize`d path the `LockManager` reports back, so lookup is exact.
+    private struct LockEditAttribution: Hashable {
+        let requesterID: SessionID
+        let toolUseID: String
+    }
+
+    /// Per lock HOLDER, the worker/edit that most recently arbitrated each (normalized,
+    /// repo-relative) path. For an ordinary chat holder == requester. For Orchestra, the holder is
+    /// the supervisor and requester is the worker; `recordLockEvent` uses that split to keep the
+    /// supervisor's lock note under its supervision card while arbitration mirrors the structured
+    /// lifecycle into the associated worker's persisted transcript for the Subagents panel.
+    /// Keyed by exactly the `ConflictDetector.normalize`d path the `LockManager` reports back.
     /// Bounded by the files a live session has touched; cleared wholesale in `forgetShipState`.
-    private var editToolUseByPath: [SessionID: [String: String]] = [:]
+    private var editToolUseByPath: [SessionID: [String: LockEditAttribution]] = [:]
 
     // MARK: - GitHub
     //
@@ -1915,42 +1961,234 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: GitHub intents
 
+    @discardableResult
     public func githubMergePullRequest(
-        root: String, number: Int, method: GitHubMergeMethod = .squash
-    ) async {
-        await githubMutate(root: root, argv: ["pr", "merge", String(number)]) { service in
-            _ = try await service.mergePullRequest(root: root, number: number, method: method)
+        root: String, number: Int, method: GitHubMergeMethod = .squash,
+        commitTitle: String? = nil, commitMessage: String? = nil
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "merge", String(number)]) { service in
+            _ = try await service.mergePullRequest(
+                root: root, number: number, method: method,
+                commitTitle: commitTitle, commitMessage: commitMessage)
         }
     }
 
-    public func githubClosePullRequest(root: String, number: Int) async {
-        await githubMutate(root: root, argv: ["pr", "close", String(number)]) { service in
+    @discardableResult
+    public func githubClosePullRequest(root: String, number: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "close", String(number)]) { service in
             _ = try await service.closePullRequest(root: root, number: number)
         }
     }
 
-    public func githubReopenPullRequest(root: String, number: Int) async {
-        await githubMutate(root: root, argv: ["pr", "reopen", String(number)]) { service in
+    @discardableResult
+    public func githubReopenPullRequest(root: String, number: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "reopen", String(number)]) { service in
             _ = try await service.reopenPullRequest(root: root, number: number)
         }
     }
 
-    public func githubDispatchWorkflow(root: String, workflowID: String, ref: String) async {
-        await githubMutate(root: root, argv: ["workflow", "run", workflowID]) { service in
-            try await service.dispatchWorkflow(root: root, workflowID: workflowID, ref: ref)
+    @discardableResult
+    public func githubDispatchWorkflow(
+        root: String, workflowID: String, ref: String? = nil, inputs: [String: String] = [:]
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["workflow", "run", workflowID]) { service in
+            var resolvedRef = ref
+            if resolvedRef == nil {
+                resolvedRef = await service.lastGood(root: root)?.repository?.defaultBranch
+            }
+            try await service.dispatchWorkflow(
+                root: root, workflowID: workflowID, ref: resolvedRef ?? "main", inputs: inputs)
         }
     }
 
-    public func githubRerunWorkflowRun(root: String, runID: Int) async {
-        await githubMutate(root: root, argv: ["run", "rerun", String(runID)]) { service in
+    @discardableResult
+    public func githubRerunWorkflowRun(root: String, runID: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["run", "rerun", String(runID)]) { service in
             try await service.rerunWorkflowRun(root: root, runID: runID)
         }
     }
 
-    public func githubCancelWorkflowRun(root: String, runID: Int) async {
-        await githubMutate(root: root, argv: ["run", "cancel", String(runID)]) { service in
+    @discardableResult
+    public func githubCancelWorkflowRun(root: String, runID: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["run", "cancel", String(runID)]) { service in
             try await service.cancelWorkflowRun(root: root, runID: runID)
         }
+    }
+
+    public func githubPullRequestDetail(
+        root: String, number: Int
+    ) async throws -> GitHubPullRequestDetailBundle {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.pullRequestDetail(root: root, number: number)
+    }
+
+    public func githubPullRequestSummary(root: String, number: Int) async throws -> GitHubPullRequest {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.pullRequestSummary(root: root, number: number)
+    }
+
+    @discardableResult
+    public func githubAddPRComment(root: String, number: Int, body: String) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "comment", String(number)]) { service in
+            _ = try await service.addIssueComment(root: root, number: number, body: body)
+        }
+    }
+
+    @discardableResult
+    public func githubSubmitReview(
+        root: String, number: Int, event: GitHubReviewEvent, body: String
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "review", String(number)]) { service in
+            _ = try await service.submitReview(root: root, number: number, event: event, body: body)
+        }
+    }
+
+    @discardableResult
+    public func githubSetPRDraft(
+        root: String, number: Int, nodeID: String? = nil, draft: Bool
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/graphql"]) { service in
+            try await service.setPullRequestDraft(root: root, number: number, nodeID: nodeID, draft: draft)
+        }
+    }
+
+    @discardableResult
+    public func githubRequestReviewers(root: String, number: Int, reviewers: [String]) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+            _ = try await service.requestReviewers(root: root, number: number, reviewers: reviewers)
+        }
+    }
+
+    @discardableResult
+    public func githubUpdatePullRequest(
+        root: String, number: Int, title: String? = nil, body: String? = nil, base: String? = nil
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+            _ = try await service.updatePullRequest(
+                root: root, number: number, title: title, body: body, base: base)
+        }
+    }
+
+    public func githubListBranches(root: String) async throws -> [GitHubBranch] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listBranches(root: root)
+    }
+
+    @discardableResult
+    public func githubCreateBranch(root: String, name: String, fromSHA: String? = nil) async -> Bool {
+        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/git/refs"]) { service in
+            try await service.createBranch(root: root, name: name, fromSHA: fromSHA)
+        }
+    }
+
+    @discardableResult
+    public func githubDeleteBranch(root: String, name: String) async -> Bool {
+        return await githubMutate(root: root, argv: ["api", "-X", "DELETE", "/git/refs/heads/\(name)"]) { service in
+            try await service.deleteBranch(root: root, name: name)
+        }
+    }
+
+    public func githubListReleases(root: String) async throws -> [GitHubRelease] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listReleases(root: root)
+    }
+
+    @discardableResult
+    public func githubCreateRelease(
+        root: String, tagName: String, targetCommitish: String? = nil, name: String? = nil,
+        body: String? = nil, draft: Bool = false, prerelease: Bool = false,
+        generateReleaseNotes: Bool = false
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["release", "create", tagName]) { service in
+            _ = try await service.createRelease(
+                root: root, tagName: tagName, targetCommitish: targetCommitish, name: name,
+                body: body, draft: draft, prerelease: prerelease,
+                generateReleaseNotes: generateReleaseNotes)
+        }
+    }
+
+    public func githubListTags(root: String) async throws -> [GitHubTag] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listTags(root: root)
+    }
+
+    public func githubListPackages(root: String) async throws -> [GitHubPackage] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listPackages(root: root)
+    }
+
+    public func githubWorkflowJobs(root: String, runID: Int) async throws -> [GitHubWorkflowJob] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.workflowRunJobs(root: root, runID: runID)
+    }
+
+    public func githubJobLogs(root: String, jobID: Int) async throws -> String {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.jobLogs(root: root, jobID: jobID)
+    }
+
+    @discardableResult
+    public func githubRerunFailedJobs(root: String, runID: Int) async -> Bool {
+        return await githubMutate(root: root, argv: ["run", "rerun", String(runID)]) { service in
+            try await service.rerunFailedJobs(root: root, runID: runID)
+        }
+    }
+
+    public func githubRunArtifacts(root: String, runID: Int) async throws -> [GitHubArtifact] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.runArtifacts(root: root, runID: runID)
+    }
+
+    public func githubDownloadArtifact(root: String, artifact: GitHubArtifact) async throws -> URL {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        guard artifact.sizeInBytes <= 512 * 1024 * 1024 else {
+            throw GitHubAPIError.http(
+                status: 413, message: "Artifact exceeds the 512 MB download limit.")
+        }
+        let data = try await service.downloadArtifact(root: root, artifactID: artifact.id)
+        let fileName = "\(artifact.name)-\(UUID().uuidString).zip"
+        let manager = FileManager.default
+        let downloads = manager.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        if let downloads {
+            let destination = downloads.appendingPathComponent(fileName)
+            do {
+                try await Task.detached(priority: .utility) {
+                    try AppStore.writeGitHubArtifact(data, to: destination)
+                }.value
+                return destination
+            } catch {
+                // Downloads may be unavailable or unwritable; fall back to the temporary directory.
+            }
+        }
+        let destination = manager.temporaryDirectory.appendingPathComponent(fileName)
+        try await Task.detached(priority: .utility) {
+            try AppStore.writeGitHubArtifact(data, to: destination)
+        }.value
+        return destination
+    }
+
+    private nonisolated static func writeGitHubArtifact(_ data: Data, to destination: URL) throws {
+        try data.write(to: destination, options: .atomic)
     }
 
     /// The workflows a project's repo defines — for a "run workflow" picker. Not polled (a
@@ -2063,12 +2301,13 @@ public final class AppStore: ConflictArbiter {
     /// glyph and `isMerge` flag the interceptor would have given `gh pr merge`, and the feed stays
     /// one vocabulary instead of two. Failures are recorded too (non-zero exit), matching
     /// `observeGhOp`: an attempted merge that GitHub refused is worth seeing.
+    @discardableResult
     private func githubMutate(
         root: String, argv: [String], _ body: (GitHubService) async throws -> Void
-    ) async {
+    ) async -> Bool {
         guard let service = githubService else {
             lastError = "GitHub isn't configured in this build."
-            return
+            return false
         }
         var exitCode = 0
         do {
@@ -2083,6 +2322,7 @@ public final class AppStore: ConflictArbiter {
         if let snapshot = await service.lastGood(root: root) {
             githubSetSnapshot(snapshot, for: root)
         }
+        return exitCode == 0
     }
 
     /// Record an API-driven GitHub mutation in the same Control activity feed the `gh` interceptor
@@ -3061,6 +3301,7 @@ public final class AppStore: ConflictArbiter {
             orchestraPlanHandler: orchestra.plan,
             orchestraSuperviseHandler: orchestra.supervise,
             orchestraReplyToWorkerHandler: orchestra.replyToWorker,
+            orchestraArchiveSubsessionHandler: orchestra.archiveSubsession,
             orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
@@ -4546,6 +4787,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
     public func sendToSession(_ id: SessionID, _ text: String) async {
+        guard !sessionsAwaitingModelSelection.contains(id) else { return }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a turn must never run
         // against not-yet-rebuilt lock state. Free once the gate completes.
         await awaitStartupLockReconciliation()
@@ -5150,7 +5392,7 @@ public final class AppStore: ConflictArbiter {
     ///   subagents coming home to one supervisor land one at a time against the live tip, and a
     ///   clash is reported as a conflict with both branches intact rather than clobbering.
     ///
-    /// Called *before* the worker is archived (an archived session is skipped by every ship path),
+    /// Called *before* any explicit worker archival (an archived session is skipped by every ship path),
     /// and on every ending — completed, errored, or interrupted. A worker that made edits and then
     /// failed still made them; leaving them stranded on a branch nothing will ever open again is
     /// strictly worse than handing them to the parent, which can see, keep, or revert them.
@@ -5575,14 +5817,44 @@ public final class AppStore: ConflictArbiter {
         // standalone row — which, anchored after the tool-use start, otherwise always renders
         // after the call. The plain text/icon remain the fallback for an unfoldable note.
         //
-        // `waiting`/`acquired` are also tagged with the edit that acquired the lock (looked up by
-        // path), so a subagent's contention notes nest in its transcript card rather than leaking
-        // to the main transcript. `released` is left untagged: it fires at land/turn-end — after
-        // the editing subagent has returned — so it is a session-level moment, and tagging a note
-        // emitted outside its subagent's live scope would also risk the incremental projector
-        // diverging across a seal seam.
+        // For Orchestra the event is emitted against the supervisor (the holder), but the path
+        // attribution remembers which worker requested it. The supervisor receives one canonical
+        // note (the projection folds an unmatched worker lock under `nucleic_supervise`). A release
+        // is also relayed to each associated worker; waiting/acquired are recorded synchronously in
+        // `arbitrate`, where the requester is unambiguous (the lock-manager callback is deliberately
+        // asynchronous and a sibling could otherwise replace same-path attribution first).
         let owner = editToolUseByPath[sessionID]
-        func editOf(_ paths: [String]) -> String? { paths.lazy.compactMap { owner?[$0] }.first }
+        func editOf(_ paths: [String]) -> String? {
+            paths.lazy.compactMap { owner?[$0]?.toolUseID }.first
+        }
+        func relayToWorkers(_ state: NoteLock.State, paths: [String], icon: String) async {
+            var groups: [(attribution: LockEditAttribution, paths: [String])] = []
+            var index: [LockEditAttribution: Int] = [:]
+            for path in paths {
+                guard let attribution = owner?[path], attribution.requesterID != sessionID else { continue }
+                if let i = index[attribution] { groups[i].paths.append(path) }
+                else {
+                    index[attribution] = groups.count
+                    groups.append((attribution, [path]))
+                }
+            }
+            for group in groups {
+                guard let worker = controllers[group.attribution.requesterID] else { continue }
+                let text: String
+                switch state {
+                case .waiting:
+                    text = "Waiting for a lock on \(Self.lockPathList(group.paths))…"
+                case .acquired:
+                    text = "Lock acquired on \(Self.lockPathList(group.paths))."
+                case .released:
+                    text = "Lock released on \(Self.lockPathList(group.paths))."
+                }
+                await worker.note(
+                    text, icon: icon, lockEvent: true,
+                    lock: NoteLock(state: state, paths: group.paths),
+                    toolCallID: group.attribution.toolUseID)
+            }
+        }
         switch event {
         case .waiting(let paths):
             await controller.note("Waiting for a lock on \(Self.lockPathList(paths))…", icon: "hourglass",
@@ -5595,6 +5867,7 @@ public final class AppStore: ConflictArbiter {
         case .released(let paths):
             await controller.note("Lock released on \(Self.lockPathList(paths)).", icon: "lock.open",
                                   lockEvent: true, lock: NoteLock(state: .released, paths: paths))
+            await relayToWorkers(.released, paths: paths, icon: "lock.open")
         }
     }
 
@@ -5663,7 +5936,7 @@ public final class AppStore: ConflictArbiter {
     /// are resolved against, the ledger entry, and every release path are the supervisor's. Two
     /// consequences, both intended — sibling workers never block each other (so several can work one
     /// file at once, kept apart by the plan's `files` scopes, enforced just below), and the lock
-    /// survives the worker's own archival at the end of its run, releasing only when the
+    /// survives the worker reaching Done (and any later explicit archival), releasing only when the
     /// supervisor's tree lands in the parent.
     public func arbitrate(
         sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
@@ -5706,14 +5979,14 @@ public final class AppStore: ConflictArbiter {
             return ArbitrationOutcome(.cancelled, denialNotice: denial)
         }
 
-        // Remember which edit is acquiring these paths so the lock-lifecycle notes the LockManager
-        // emits (keyed only by session + path) can be attributed back to that edit — and thus nest
-        // in the subagent's card when the edit belongs to one. Only the real edit gate carries a
-        // tool-use id; calls without one leave the map untouched. Skipped when the holder isn't the
-        // requester: the notes land in the SUPERVISOR's transcript, where a worker's tool-use id
-        // names no card, so they stay standalone rows there.
-        if let toolUseID, !toolUseID.isEmpty, holderID == sessionID {
-            for path in candidateFiles { editToolUseByPath[sessionID, default: [:]][path] = toolUseID }
+        // Remember both the edit and its requester under the HOLDER. This is what preserves worker
+        // attribution after Orchestra deliberately changes the lock-manager session id to the
+        // supervisor. Calls without a real tool-use id leave the last useful attribution intact.
+        if let toolUseID, !toolUseID.isEmpty {
+            let attribution = LockEditAttribution(requesterID: sessionID, toolUseID: toolUseID)
+            for path in candidateFiles {
+                editToolUseByPath[holderID, default: [:]][path] = attribution
+            }
         }
 
         // Carbon Locks (§17.3/§17.5): when another host authored this project's lock ledger,
@@ -5726,7 +5999,8 @@ public final class AppStore: ConflictArbiter {
         {
             return await proxyArbitrate(
                 sessionID: holderID, controller: holder, projectUUID: input.uuid,
-                domain: domain, files: candidateFiles, authority: authority)
+                domain: domain, files: candidateFiles, authority: authority,
+                requesterID: sessionID, requester: requester, toolUseID: toolUseID)
         }
 
         let willWait = await lockManager.wouldBlock(holderID, domain: domain, files: candidateFiles)
@@ -5752,6 +6026,15 @@ public final class AppStore: ConflictArbiter {
                         + "the Control panel's File Locks section can release it manually.",
                     icon: "hourglass")
             }
+            // The holder-level callback writes the supervisor's card. Persist the worker's own
+            // structured copy here, while requester + tool id are still exact, for its panel row.
+            if holderID != sessionID, let toolUseID, !toolUseID.isEmpty {
+                await requester.note(
+                    "Waiting for a lock on \(Self.lockPathList(candidateFiles))…",
+                    icon: "hourglass", lockEvent: true,
+                    lock: NoteLock(state: .waiting, paths: candidateFiles),
+                    toolCallID: toolUseID)
+            }
         }
         startLockReconcileIfNeeded()
         // The wait is unbounded by design — contention lasts as long as the holder's work takes
@@ -5774,6 +6057,13 @@ public final class AppStore: ConflictArbiter {
         // differ) seeds nothing and is still held until it's written, exactly as before.
         if case .cancelled = outcome {} else {
             await seedMaterializedLockWork(holderID, controller: holder, candidates: candidateFiles)
+            if holderID != sessionID, let toolUseID, !toolUseID.isEmpty {
+                await requester.note(
+                    "Lock acquired on \(Self.lockPathList(candidateFiles)).",
+                    icon: "lock.fill", lockEvent: true,
+                    lock: NoteLock(state: .acquired, paths: candidateFiles),
+                    toolCallID: toolUseID)
+            }
         }
         switch outcome {
         case .granted:
@@ -5811,7 +6101,8 @@ public final class AppStore: ConflictArbiter {
     /// could not have been granted without holding the landed content).
     private func proxyArbitrate(
         sessionID: SessionID, controller: SessionController, projectUUID: UUID,
-        domain: LockDomain, files: [String], authority: String
+        domain: LockDomain, files: [String], authority: String,
+        requesterID: SessionID, requester: SessionController, toolUseID: String?
     ) async -> ArbitrationOutcome {
         var notedUnreachable = false
         defer {
@@ -5835,6 +6126,12 @@ public final class AppStore: ConflictArbiter {
                 })
             switch outcome {
             case .granted:
+                if requesterID != sessionID, let toolUseID, !toolUseID.isEmpty {
+                    await requester.note(
+                        "Lock acquired on \(Self.lockPathList(files)).",
+                        icon: "lock.fill", lockEvent: true,
+                        lock: NoteLock(state: .acquired, paths: files), toolCallID: toolUseID)
+                }
                 switch await runUpdateOnGrant(sessionID, files: files) {
                 case .clean:
                     return ArbitrationOutcome(.proceed)
@@ -6308,7 +6605,7 @@ public final class AppStore: ConflictArbiter {
                 await controller.note("\(NoteEvent.nvrsionPrefix) could not land \(rel): \(why)",
                                       icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             }
-        case .runFinished:
+        case .runFinished(let finished):
             // Turn-end: if this turn landed work, fold its contribution into the trunk's running
             // change summary (NVRSION §6) — built incrementally, per turn, so the eventual promotion
             // ships a meaningful, on-device-accurate message instead of summarizing the whole diff.
@@ -6317,6 +6614,15 @@ public final class AppStore: ConflictArbiter {
                     title: session.title, events: await controller.transcriptSoFar(),
                     files: landed.sorted())
                 foldNvrsionSummary(projectID: session.projectID, trunkPath: trunkPath, digest: digest)
+            }
+            // A stopped edit gate has turned its queued acquisition into a cross-turn monitor.
+            // Keep every lock the session already held: `releaseAll` would also cancel the queued
+            // acquisition the recovery turn depends on. Forget keep-warm scheduling so its idle
+            // sweep cannot release those earlier locks either.
+            if finished.waitingOnLock {
+                await nvrsionGovernor.forget(sessionID)
+                lockLog.notice("LOCKTRACE turn-end keep-all(lock-wait) session=\(sessionID.rawValue, privacy: .public)")
+                return
             }
             // Release every file the turn held warm (NVRSION §4). Fenced on the trunk history
             // head covering the turn's landed commits (§17.4 — emitted per land, so it always
@@ -6675,6 +6981,13 @@ public final class AppStore: ConflictArbiter {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
                 materializedLockWork[sid] = nil
                 await lockManager.releaseAll(sid); continue
+            }
+            // This is one logical edit sequence paused between provider turns, not a lifecycle
+            // boundary. Preserve its earlier locks until the recovery turn starts. Explicit
+            // archive/terminal handling above and manual release deliberately still win.
+            if await controller.retainingLocksForLockWait {
+                lockLog.notice("LOCKTRACE reconcile keep-all(lock-wait) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
+                continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
             // follow-up — for now they release only via lifecycle/mediated/manual paths.
@@ -7402,13 +7715,25 @@ public final class AppStore: ConflictArbiter {
             // The live CPU/RAM meters are best-effort and must NOT block the panel: the probe is a
             // vsock `statistics()` round-trip that can stall on a busy/pressured guest, and awaiting
             // it inline here froze the whole Control panel on its spinner. Refresh in the background
-            // and serve the last-known readings (attached per entry below); clear them when nothing's
-            // running.
-            if running {
-                refreshControlUsageInBackground()
-            } else {
-                controlUsageSamples = [:]
+            // and serve timestamped readings (attached per entry below); clear and invalidate an old
+            // request when nothing's running so a late result cannot repopulate the cache.
+            let runningUsageNames = Set(containerEntries.filter(\.running).map(\.logicalName))
+            controlContainerUsageReadings = controlContainerUsageReadings.filter {
+                runningUsageNames.contains($0.key)
             }
+            if !runningUsageNames.isEmpty {
+                let observedAt = now()
+                for name in runningUsageNames where controlContainerUsageReadings[name] == nil {
+                    controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .unavailable, sample: nil, sampledAt: nil,
+                        observedAt: observedAt, requestID: controlUsageProbeRequestID)
+                }
+                refreshControlUsageInBackground(runningNames: runningUsageNames)
+            } else {
+                invalidateControlUsageProbe()
+            }
+        } else {
+            invalidateControlUsageProbe()
         }
 
         // Walk the live controllers once: count Control sessions, build their autoship entries, and
@@ -7467,7 +7792,22 @@ public final class AppStore: ConflictArbiter {
             let logical = containerEntries[i].logicalName
             containerEntries[i].sessions = sessionsPerContainer[logical] ?? 0
             containerEntries[i].activeSessions = busyPerContainer[logical] ?? 0
-            containerEntries[i].usage = containerEntries[i].running ? controlUsageSamples[logical] : nil
+            if containerEntries[i].running,
+               var reading = controlContainerUsageReadings[logical] {
+                if reading.state == .live,
+                   let sampledAt = reading.sampledAt,
+                   nowDate.timeIntervalSince(sampledAt) >= Self.controlUsageStaleAfterSeconds {
+                    reading = ControlContainerUsageReading(
+                        state: .stale, sample: reading.sample, sampledAt: sampledAt,
+                        observedAt: nowDate, requestID: reading.requestID)
+                    controlContainerUsageReadings[logical] = reading
+                }
+                // Compatibility until the row model consumes the published state: only genuinely
+                // live values reach the old optional field, so stale can never masquerade as live.
+                containerEntries[i].usage = reading.state == .live ? reading.sample : nil
+            } else {
+                containerEntries[i].usage = nil
+            }
         }
 
         let container = ControlContainerInfo(
@@ -7571,19 +7911,80 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Refresh the cached per-container resource samples off the snapshot's critical path. One probe
-    /// covers every shared control container, so a split fleet costs the same single-flight round as
-    /// one box: a probe already in flight is left to finish (so a slow/stuck `statistics()` can't pile
-    /// up a new one on every 2 s poll). The results land in `controlUsageSamples` for the next
-    /// snapshot; the snapshot itself never awaits this, so a stalled guest agent degrades the meters,
-    /// not the panel.
-    private func refreshControlUsageInBackground() {
+    /// Refresh the cached per-container resource samples off the snapshot's critical path. The
+    /// five-second overall bound is deliberately outside the manager's independent 4.5-second
+    /// per-container bounds. Request fencing drops an abandoned probe's late result, while `defer`
+    /// releases the single-flight latch on success, failure, cancellation, and timeout.
+    private func refreshControlUsageInBackground(runningNames: Set<String>) {
         guard controlUsageProbe == nil, let containerManager else { return }
+        controlUsageProbeRequestID += 1
+        let requestID = controlUsageProbeRequestID
         controlUsageProbe = Task { [weak self] in
-            let samples = await containerManager.controlContainerUsages()
-            guard let self else { return }
-            self.controlUsageSamples = samples
-            self.controlUsageProbe = nil
+            defer {
+                if let self, self.controlUsageProbeRequestID == requestID {
+                    self.controlUsageProbe = nil
+                }
+            }
+
+            let samples = await Self.withCancellingControlUsageTimeout(
+                Self.controlUsageProbeTimeoutSeconds
+            ) {
+                await containerManager.controlContainerUsages()
+            }
+            guard let self, self.controlUsageProbeRequestID == requestID else { return }
+            let observedAt = self.now()
+            let missing = runningNames.filter { samples?[$0] == nil }
+            for name in runningNames {
+                if let sample = samples?[name] {
+                    self.controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .live, sample: sample, sampledAt: observedAt,
+                        observedAt: observedAt, requestID: requestID)
+                } else if let prior = self.controlContainerUsageReadings[name],
+                          let sample = prior.sample, let sampledAt = prior.sampledAt {
+                    self.controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .stale, sample: sample, sampledAt: sampledAt,
+                        observedAt: observedAt, requestID: requestID)
+                } else {
+                    self.controlContainerUsageReadings[name] = ControlContainerUsageReading(
+                        state: .unavailable, sample: nil, sampledAt: nil,
+                        observedAt: observedAt, requestID: requestID)
+                }
+            }
+            if !Task.isCancelled, !missing.isEmpty {
+                let kind = samples == nil ? "overall timeout" : "unavailable sample"
+                NSLog("%@", "Container telemetry health event: \(kind), request \(requestID), "
+                    + "containers \(missing.sorted().joined(separator: ","))")
+            }
+        }
+    }
+
+    /// Cancel and fence the current request before clearing telemetry. Incrementing the ID is what
+    /// prevents a non-cooperative old statistics call from republishing after the container stopped.
+    private func invalidateControlUsageProbe() {
+        guard controlUsageProbe != nil || !controlContainerUsageReadings.isEmpty else { return }
+        controlUsageProbeRequestID += 1
+        controlUsageProbe?.cancel()
+        controlUsageProbe = nil
+        controlContainerUsageReadings = [:]
+    }
+
+    /// Structured telemetry-only race. Cancelling the losing statistics child propagates through
+    /// the manager to the engine's gRPC deadline, so the single-flight task cannot be abandoned.
+    private static func withCancellingControlUsageTimeout(
+        _ seconds: TimeInterval,
+        operation: @escaping @Sendable () async -> [String: ContainerResourceSample]
+    ) async -> [String: ContainerResourceSample]? {
+        guard seconds > 0 else { return await operation() }
+        return await withTaskGroup(of: [String: ContainerResourceSample]?.self) { group in
+            group.addTask { await operation() }
+            group.addTask {
+                let nanos = UInt64(min(seconds * 1_000_000_000, Double(UInt64.max)))
+                try? await Task.sleep(nanoseconds: nanos)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
     }
 
@@ -8135,6 +8536,20 @@ public final class AppStore: ConflictArbiter {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
+    /// The persisted lock lifecycle attributed to one Orchestra worker, for its row in the
+    /// Subagents panel. Worker copies are persisted by arbitration/release handling even though the
+    /// supervisor owns the actual lock; reading the transcript here means the list survives panel
+    /// closes and app relaunches instead of depending on ephemeral UI bookkeeping.
+    public func subagentLockEvents(for sessionID: SessionID) async -> [NoteLock] {
+        guard summaries.first(where: { $0.id == sessionID })?.spawnedBySessionID != nil,
+              let controller = await ensureController(for: sessionID, prioritizing: false)
+        else { return [] }
+        return await controller.transcriptSoFar().compactMap { event in
+            guard case .note(let note) = event.kind else { return nil }
+            return note.lock
+        }
+    }
+
     /// The session whose workers a chat's Subagents panel should list: its own id for an ordinary
     /// chat, and the *root* of the lineage for a worker — so drilling into a subagent keeps showing
     /// the whole fan-out (its siblings included) rather than emptying the panel out.
@@ -8212,7 +8627,9 @@ public final class AppStore: ConflictArbiter {
         autoShip: Bool? = nil, shipBranch: String? = nil,
         attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil,
-        inheritWorktreeFrom: Session? = nil
+        inheritWorktreeFrom: Session? = nil,
+        orchestraSequence: OrchestraSequencePlacement? = nil,
+        orchestraBatch: OrchestraBatchPlacement? = nil
     ) async throws -> SessionID {
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
         // must never run against not-yet-rebuilt lock state. Free once the gate completes.
@@ -8329,6 +8746,8 @@ public final class AppStore: ConflictArbiter {
                 ?? (nvrsionBranch != nil ? nil : parentSession?.id),
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
+            orchestraSequence: orchestraSequence,
+            orchestraBatch: orchestraBatch,
             model: resolvedModel, effort: resolvedEffort ?? defaultEffort,
             routedPurpose: routing?.purpose.rawValue,
             routedLevel: routing?.level.rawValue,
@@ -8379,6 +8798,13 @@ public final class AppStore: ConflictArbiter {
             }
             return await self.replyToOrchestraWorker(supervisor: sessionID, request: request)
         }
+        let archiveSubsessionHandler: OrchestraArchiveSubsessionHandler = { [weak self] workerID in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available.")
+            }
+            return await self.archiveOrchestraSubsession(
+                supervisor: sessionID, worker: workerID)
+        }
         // Worker-side Orchestra channel: reach back up to the supervisor. Injected ONLY for a
         // machine-spawned worker (`spawnedBy != nil`); its presence is what marks this run as a
         // worker (drives the worker briefing + the `nucleic_ask_supervisor` tool).
@@ -8403,6 +8829,7 @@ public final class AppStore: ConflictArbiter {
             orchestraPlanHandler: planHandler,
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: archiveSubsessionHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
             monitorEventSink: monitorEventSink(for: sessionID),
@@ -8677,6 +9104,67 @@ public final class AppStore: ConflictArbiter {
         return (resolution.model, resolution.effort, RoutingNote(resolution))
     }
 
+    /// A worker session that exists, is registered with its supervisor, and has its write scope in
+    /// place, but whose first turn has not started. Ordinary spawns start it immediately in a task;
+    /// sequence dispatch prepares every step first so the complete chain appears in the sidebar,
+    /// then one chain task starts them in dependency order.
+    private struct PreparedOrchestraWorker {
+        let workerID: SessionID
+        let task: String
+        let prompt: String
+        let title: String
+        let model: String?
+        let controller: SessionController
+        let coordinator: OrchestraWorkerCoordinator
+    }
+
+    /// Create and register the non-running half of an Orchestra worker. Keeping preparation separate
+    /// from execution is what lets a plan acknowledge every sequence step (with real session ids)
+    /// immediately while still withholding a dependent worker's turn until its predecessor reports.
+    private func prepareOrchestraSubagent(
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project,
+        sequence: OrchestraSequencePlacement? = nil,
+        batch: OrchestraBatchPlacement? = nil
+    ) async -> (worker: PreparedOrchestraWorker?, error: String?) {
+        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return (nil, "Worker prompt is required.") }
+
+        let briefing = Self.orchestraScopeBriefing(request.files)
+        let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
+        let selection = orchestraWorkerSelection(
+            task: request.task, prompt: prompt, parent: parent,
+            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+        let workerModel = selection.model
+        let title = Self.orchestraWorkerTitle(for: request.task)
+        let coordinator = orchestraCoordinator(for: parent.id)
+        let workerID: SessionID
+        do {
+            workerID = try await createSession(
+                in: project, title: title, prompt: briefedPrompt,
+                model: workerModel,
+                effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
+                routing: selection.routing,
+                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent,
+                orchestraSequence: sequence, orchestraBatch: batch)
+        } catch {
+            return (nil, "Worker session could not be created: \(error)")
+        }
+        guard let controller = controllers[workerID] else {
+            return (nil, "Worker session was created but its controller is unavailable.")
+        }
+        // Set both before any run task can start. The coordinator counts a prepared dependent as
+        // outstanding, so waiting on its sequence does not return after only the first step.
+        orchestraWorkerScopes[workerID] = request.files
+        await coordinator.register(
+            workerID: workerID, task: request.task, batch: request.batch)
+        return (
+            PreparedOrchestraWorker(
+                workerID: workerID, task: request.task, prompt: briefedPrompt, title: title,
+                model: workerModel, controller: controller, coordinator: coordinator),
+            nil)
+    }
+
     /// Spawn one Orchestra worker as a first-class Nucleic session — **non-blocking**. It creates the
     /// worker session (so the supervisor gets a `worker_id` to track immediately), registers it with
     /// the supervisor's coordinator, and hands the actual run to a detached task; it does NOT wait for
@@ -8689,67 +9177,25 @@ public final class AppStore: ConflictArbiter {
     /// task — so the cap (`defaultOrchestraMaxConcurrentWorkers`) bounds how many run at once without
     /// ever blocking the spawn call itself (blocking it would deadlock a fan-out wider than the cap).
     func spawnOrchestraSubagent(
-        _ request: OrchestraSubagentRequest, parent: Session, project: Project
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project,
+        batch: OrchestraBatchPlacement? = nil
     ) async -> OrchestraSubagentResult {
         if request.rebindWorkerID != nil {
             return await rebindOrchestraSubagent(request, parent: parent, project: project)
         }
-        let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else {
-            return .denied(message: "Worker prompt is required.")
+        let prepared = await prepareOrchestraSubagent(
+            request, parent: parent, project: project, batch: batch)
+        guard let worker = prepared.worker else {
+            return .denied(message: prepared.error ?? "Worker session could not be prepared.")
         }
-        // The supervisor's write scope for this task rides in front of the instructions, so the
-        // worker knows which files it owns — and which parts of them — before it reads the work
-        // (LOCKING §11.2). Nucleic enforces the file list at the edit gate regardless; the briefing
-        // is what stops the worker from *trying*, and it's the only statement of the region split
-        // that keeps two workers in one file off each other's lines.
-        let briefing = Self.orchestraScopeBriefing(request.files)
-        let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
-        let selection = orchestraWorkerSelection(
-            task: request.task, prompt: prompt, parent: parent,
-            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
-        let workerModel = selection.model
-        let title = Self.orchestraWorkerTitle(for: request.task)
-        let coordinator = orchestraCoordinator(for: parent.id)
-        let workerID: SessionID
-        do {
-            // Create the worker session but DON'T start its run yet — its turn begins in the detached
-            // task below, only once it holds a concurrency slot. This is what lets the spawn return
-            // immediately with a real `worker_id`.
-            // `inheritWorktreeFrom: parent` is what makes the supervisor the lock holder work
-            // (LOCKING §11.1): the worker edits the supervisor's checkout, so its writes are the
-            // supervisor's divergence from the parent ref — which is what release detection reads.
-            // A worker with its own worktree would leave the supervisor's tree looking untouched
-            // (locks would release under live work) and would turn "two workers in one file" into
-            // two copies that collide at merge.
-            workerID = try await createSession(
-                in: project, title: title, prompt: briefedPrompt,
-                model: workerModel,
-                effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
-                routing: selection.routing,
-                useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
-                spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent)
-        } catch {
-            return .denied(message: "Worker session could not be created: \(error)")
-        }
-        guard let controller = controllers[workerID] else {
-            return .denied(message: "Worker session was created but its controller is unavailable.")
-        }
-        // Record the scope before the worker's turn can start (`startRun: false` above), so its very
-        // first edit is already arbitrated against it.
-        orchestraWorkerScopes[workerID] = request.files
-        await coordinator.register(
-            workerID: workerID, task: request.task, batch: request.batch)
         // Drive the worker on its own task so this spawn call returns now. Cancelling this task (at
         // supervisor teardown) unparks a still-queued slot acquire or interrupts a running worker.
         let runTask = Task { [weak self] in
             guard let self else { return }
-            await self.runOrchestraWorker(
-                workerID: workerID, controller: controller, coordinator: coordinator,
-                task: request.task, prompt: briefedPrompt)
+            _ = await self.runOrchestraWorker(worker, prompt: worker.prompt)
         }
-        orchestraWorkerRunTasks[workerID] = runTask
-        return .spawned(workerID: workerID, title: title, model: workerModel)
+        orchestraWorkerRunTasks[worker.workerID] = runTask
+        return .spawned(workerID: worker.workerID, title: worker.title, model: worker.model)
     }
 
     /// Reattach one of `parent`'s persisted worker chats to a fresh live Orchestra coordinator and
@@ -8799,8 +9245,8 @@ public final class AppStore: ConflictArbiter {
         orchestraWorkerScopes[workerID] = request.files
         await coordinator.register(
             workerID: workerID, task: task.isEmpty ? summary.title : task, batch: request.batch)
-        // Finished workers are normally archived immediately. Bring the same chat back before its
-        // resumed turn so snapshots, activity, and resource lifecycle all read as live again.
+        // An explicitly archived worker can still be reactivated by its supervisor. Bring the same
+        // chat back before its resumed turn so snapshots, activity, and resources all read as live.
         if summary.archived { await setSessionArchived(workerID, false) }
         let baselineSeq = snapshot.session.lastSeq
         let runTask = Task { [weak self] in
@@ -8814,8 +9260,9 @@ public final class AppStore: ConflictArbiter {
             workerID: workerID, title: summary.title, model: snapshot.session.model)
     }
 
-    /// Dispatch a whole Orchestra delegation plan (`nucleic_delegate_plan`): spawn one worker session per
-    /// task, tagged with its batch so the supervisor can wait on a group with `nucleic_supervise`.
+    /// Dispatch a whole Orchestra delegation plan (`nucleic_delegate_plan`): ordinary batches fan
+    /// out immediately, while each sequence prepares all of its visible worker sessions up front
+    /// and runs them in order, injecting every predecessor's terminal report into its dependent.
     ///
     /// Every task in every batch is spawned **now**, not batch by batch. Batches exist so the supervisor
     /// can *consume* results early, not to stagger dispatch — and the worker cap
@@ -8826,20 +9273,24 @@ public final class AppStore: ConflictArbiter {
     func delegateOrchestraPlan(
         _ request: OrchestraPlanRequest, parent: Session, project: Project
     ) async -> OrchestraPlanResult {
-        guard !request.batches.isEmpty, !request.batches.allSatisfy({ $0.tasks.isEmpty }) else {
+        let hasBatchTasks = request.batches.contains { !$0.tasks.isEmpty }
+        let hasSequenceTasks = request.sequences.contains { !$0.tasks.isEmpty }
+        guard hasBatchTasks || hasSequenceTasks else {
             return .denied(
-                message: "The plan carried no delegable tasks. Pass `batches` as a non-empty list of "
-                    + "{name, tasks:[{task, prompt}]}.")
+                message: "The plan carried no delegable tasks. Pass `batches` for independent work "
+                    + "and/or `sequences` for ordered work, each with {name, tasks:[{task, prompt}]}.")
         }
         var dispatched: [OrchestraDispatchedBatch] = []
         for batch in request.batches {
+            let placement = OrchestraBatchPlacement(
+                id: UUID().uuidString, name: batch.name, purpose: batch.purpose)
             var workers: [OrchestraDispatchedWorker] = []
             var rejected: [OrchestraRejectedTask] = []
             for task in batch.tasks {
                 let result = await spawnOrchestraSubagent(
                     OrchestraSubagentRequest(
                         task: task.task, prompt: task.prompt, batch: batch.name, files: task.files),
-                    parent: parent, project: project)
+                    parent: parent, project: project, batch: placement)
                 switch result {
                 case .spawned(let workerID, _, _):
                     workers.append(OrchestraDispatchedWorker(workerID: workerID, task: task.task))
@@ -8854,6 +9305,61 @@ public final class AppStore: ConflictArbiter {
             dispatched.append(
                 OrchestraDispatchedBatch(name: batch.name, workers: workers, rejected: rejected))
         }
+        for sequence in request.sequences {
+            let sequenceID = UUID().uuidString
+            var preparedWorkers: [PreparedOrchestraWorker] = []
+            var workers: [OrchestraDispatchedWorker] = []
+            var rejected: [OrchestraRejectedTask] = []
+            var predecessor: SessionID?
+            for (index, task) in sequence.tasks.enumerated() {
+                let placement = OrchestraSequencePlacement(
+                    id: sequenceID, name: sequence.name, purpose: sequence.purpose,
+                    step: index + 1, count: sequence.tasks.count,
+                    dependsOnWorkerID: predecessor)
+                let prepared = await prepareOrchestraSubagent(
+                    OrchestraSubagentRequest(
+                        task: task.task, prompt: task.prompt, batch: sequence.name,
+                        files: task.files),
+                    parent: parent, project: project, sequence: placement)
+                guard let worker = prepared.worker else {
+                    rejected.append(
+                        OrchestraRejectedTask(
+                            task: task.task,
+                            message: prepared.error ?? "Worker session could not be prepared."))
+                    // A missing link makes the remaining ordered chain undefined. Report its tail
+                    // explicitly rather than quietly wiring it around the rejected dependency.
+                    for dependent in sequence.tasks.dropFirst(index + 1) {
+                        rejected.append(
+                            OrchestraRejectedTask(
+                                task: dependent.task,
+                                message: "Not dispatched because an earlier sequence step was rejected."))
+                    }
+                    break
+                }
+                preparedWorkers.append(worker)
+                workers.append(
+                    OrchestraDispatchedWorker(
+                        workerID: worker.workerID, task: task.task,
+                        dependsOnWorkerID: predecessor))
+                predecessor = worker.workerID
+            }
+            if !preparedWorkers.isEmpty {
+                let sequenceWorkers = preparedWorkers
+                let runTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.runOrchestraSequence(sequenceWorkers)
+                }
+                // Every registered handle points at the one chain task. Teardown can discover and
+                // cancel it from any still-live step; repeated cancellation is harmless.
+                for worker in sequenceWorkers {
+                    orchestraWorkerRunTasks[worker.workerID] = runTask
+                }
+            }
+            dispatched.append(
+                OrchestraDispatchedBatch(
+                    name: sequence.name, mode: .sequence,
+                    workers: workers, rejected: rejected))
+        }
         // Nothing at all could be spawned — report it as a denial so the supervisor doesn't sit in a
         // supervise loop waiting for workers that don't exist.
         guard dispatched.contains(where: { !$0.workers.isEmpty }) else {
@@ -8865,14 +9371,61 @@ public final class AppStore: ConflictArbiter {
         return .dispatched(batches: dispatched)
     }
 
+    /// A terminal worker report is both what supervision receives and the dependency payload for
+    /// the next sequence step. Failed reports still flow forward: the dependent is explicitly told
+    /// the predecessor failed and can diagnose/recover or report its own blocker, rather than the
+    /// whole visible chain becoming a set of permanently "running" sessions that never started.
+    private enum OrchestraWorkerTerminalReport {
+        case completed(String)
+        case failed(String)
+
+        var text: String {
+            switch self {
+            case .completed(let text), .failed(let text): text
+            }
+        }
+
+        var succeeded: Bool {
+            if case .completed = self { return true }
+            return false
+        }
+    }
+
+    private func runOrchestraSequence(_ workers: [PreparedOrchestraWorker]) async {
+        var predecessor: (task: String, report: OrchestraWorkerTerminalReport)?
+        for worker in workers {
+            let prompt: String
+            if let predecessor {
+                let outcome = predecessor.report.succeeded ? "completed" : "failed"
+                prompt = """
+                    Dependency report — the preceding step “\(predecessor.task)” \(outcome). Your \
+                    task depends on this report; use it as the input to your work, validate anything \
+                    you rely on, and recover or clearly report a blocker if the preceding step failed.
+
+                    <dependency_report>
+                    \(predecessor.report.text)
+                    </dependency_report>
+
+                    \(worker.prompt)
+                    """
+            } else {
+                prompt = worker.prompt
+            }
+            let report = await runOrchestraWorker(worker, prompt: prompt)
+            predecessor = (worker.task, report)
+        }
+    }
+
     /// Run a spawned Orchestra worker to completion and report its outcome to `coordinator`. Owns the
     /// worker's concurrency slot for the lifetime of its run: it parks on `acquireOrchestraWorkerSlot`
     /// (so a fan-out wider than the cap queues here, not in the spawn call), starts the turn, then
     /// waits — interrupting the worker if this task is cancelled because the supervisor's turn ended.
     private func runOrchestraWorker(
-        workerID: SessionID, controller: SessionController,
-        coordinator: OrchestraWorkerCoordinator, task: String, prompt: String
-    ) async {
+        _ worker: PreparedOrchestraWorker, prompt: String
+    ) async -> OrchestraWorkerTerminalReport {
+        let workerID = worker.workerID
+        let controller = worker.controller
+        let coordinator = worker.coordinator
         defer {
             orchestraWorkerRunTasks[workerID] = nil
             // The scope outlives nothing: once the worker's run is over it can't edit again, and a
@@ -8881,11 +9434,11 @@ public final class AppStore: ConflictArbiter {
         }
         // Park for a slot. Cancelled while queued (supervisor's run ended) → never start the worker.
         guard await acquireOrchestraWorkerSlot() else {
+            let message = "Worker cancelled: the supervisor's run ended before a slot freed."
             await coordinator.fail(
-                workerID: workerID,
-                message: "Worker cancelled: the supervisor's run ended before a slot freed.")
-            if workerID != openSessionID { await setSessionArchived(workerID, true) }
-            return
+                workerID: workerID, message: message)
+            await controller.setUnstartedSubsessionInterrupted()
+            return .failed(message)
         }
         defer { releaseOrchestraWorkerSlot() }
         // Now that we hold a slot, begin the worker's turn (createSession left it unstarted).
@@ -8903,36 +9456,39 @@ public final class AppStore: ConflictArbiter {
         // Land the worker's edits in the supervisor's tree (LOCKING §11.4). A worker that inherited
         // the supervisor's checkout — the normal Orchestra shape — already wrote there, so this is a
         // no-op returning `nil`; one that cut a worktree of its own (nvrsion off is the inheriting
-        // case, so this is the exception) squash-merges home. Before the archive below, which every
-        // ship path skips, and before reporting, so the supervisor learns whether the work landed.
+        // case, so this is the exception) squash-merges home before reporting, so the supervisor
+        // learns whether the work landed.
         let landing = await landSubagentWork(workerID)
-        // Nothing ever resumes a worker session (each spawn is fresh), so archive it now — a finished
-        // worker otherwise rests at `.awaitingInput` and counts as an active chat forever, holding its
-        // sandbox container. Spared only when it's the chat the user has open (peeking via the
-        // Subagents panel, which lists archived workers all the same).
-        if workerID != openSessionID { await setSessionArchived(workerID, true) }
         func reported(_ text: String) -> String {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
         if Task.isCancelled {
+            let message = reported("The supervisor's run ended; the worker was interrupted.")
             await coordinator.fail(
-                workerID: workerID,
-                message: reported("The supervisor's run ended; the worker was interrupted."))
-            return
+                workerID: workerID, message: message)
+            return .failed(message)
         }
         let lastError = events.reversed().compactMap { event -> AgentError? in
             if case .error(let error) = event.kind { return error }
             return nil
         }.first
         if let lastError {
-            await coordinator.fail(workerID: workerID, message: reported(lastError.message))
-            return
+            let message = reported(lastError.message)
+            await coordinator.fail(workerID: workerID, message: message)
+            return .failed(message)
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let report = reported(
+            output?.isEmpty == false ? output! : "Worker completed without a final reply.")
+        // A worker owns one autonomous turn. Its successful return is Done by definition; do not
+        // run the interactive-chat classifier (which can mistake advisory prose for a user prompt).
+        // It stays unarchived until the supervisor explicitly calls `archive_subsession`, so the
+        // same worker conversation can be re-bound if follow-up work is needed.
+        await mutateSession(workerID) { await $0.setDisposition(.completed) }
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
-            output: reported(
-                output?.isEmpty == false ? output! : "Worker completed without a final reply."))
+            output: report)
+        return .completed(report)
     }
 
     /// Run the next turn of a persisted worker chat after ``rebindOrchestraSubagent`` registered it
@@ -8952,7 +9508,6 @@ public final class AppStore: ConflictArbiter {
             await coordinator.fail(
                 workerID: workerID,
                 message: "Worker cancelled: the supervisor's run ended before a slot freed.")
-            if workerID != openSessionID { await setSessionArchived(workerID, true) }
             return
         }
         defer { releaseOrchestraWorkerSlot() }
@@ -8961,7 +9516,6 @@ public final class AppStore: ConflictArbiter {
         } catch {
             await coordinator.fail(
                 workerID: workerID, message: "Worker could not resume: \(error)")
-            if workerID != openSessionID { await setSessionArchived(workerID, true) }
             return
         }
         await withTaskCancellationHandler {
@@ -8972,9 +9526,8 @@ public final class AppStore: ConflictArbiter {
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar().filter { $0.seq > baselineSeq }
         // Same handoff as a fresh worker (LOCKING §11.4) — a recovered worker's second turn edits
-        // just as much as its first, so its work goes home before the archive too.
+        // just as much as its first, so its work goes home before reporting too.
         let landing = await landSubagentWork(workerID)
-        if workerID != openSessionID { await setSessionArchived(workerID, true) }
         func reported(_ text: String) -> String {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
@@ -8992,6 +9545,7 @@ public final class AppStore: ConflictArbiter {
             return
         }
         let output = Self.lastReply(in: events)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        await mutateSession(workerID) { await $0.setDisposition(.completed) }
         await coordinator.complete(
             workerID: workerID, model: snapshot.session.model,
             output: reported(
@@ -9110,6 +9664,29 @@ public final class AppStore: ConflictArbiter {
         return await coordinator.reply(workerID: request.workerID, reply: request.reply)
     }
 
+    /// Explicitly retire one settled worker after its supervisor has incorporated the result.
+    /// Workers are intentionally not archived merely because their turn ended: they first land on
+    /// Done, where the supervisor can re-bind them if follow-up work is useful. Archiving the parent
+    /// remains the other retirement lane and cascades through `setSessionArchived`.
+    func archiveOrchestraSubsession(
+        supervisor: SessionID, worker workerID: SessionID
+    ) async -> OrchestraArchiveSubsessionResult {
+        guard let summary = summaries.first(where: { $0.id == workerID }) else {
+            return .denied(message: "No worker chat \(workerID.rawValue) exists.")
+        }
+        guard summary.spawnedBySessionID == supervisor else {
+            return .denied(
+                message: "Worker \(workerID.rawValue) was not spawned by this supervisor.")
+        }
+        if summary.archived { return .alreadyArchived(workerID: workerID) }
+        guard !summary.status.hasTurnInFlight else {
+            return .denied(
+                message: "Worker \(workerID.rawValue) is still active; supervise it before archiving.")
+        }
+        await setSessionArchived(workerID, true)
+        return .archived(workerID: workerID)
+    }
+
     /// Worker side (`nucleic_ask_supervisor`): route a worker's question to its supervisor's
     /// coordinator and block until the supervisor replies (or its run ends).
     func askOrchestraSupervisor(
@@ -9155,6 +9732,44 @@ public final class AppStore: ConflictArbiter {
         return pending.filter { !answeredApprovalIDs.contains($0.id) }
     }
 
+    /// Pending interactive requests presented in `sessionID`'s composer. A spawned worker owns
+    /// its backend approval waiter, but its parent chat is where the user is supervising the
+    /// Orchestra run; making the parent show only its own controller's requests forced the user
+    /// to discover the blocked worker in the Subagents panel and drill into its viewer.
+    ///
+    /// Root supervisors include their entire spawn tree (matching `subagentSummaries(for:)`), while
+    /// an intermediate parent includes its direct children. The original `ApprovalRequest` remains
+    /// unchanged — especially `sessionID`, which is how the response is routed back to the worker
+    /// that is actually suspended. Requests are globally ordered by creation time so several
+    /// workers asking at once produce one stable queue in the parent composer.
+    private func presentedApprovals(
+        for sessionID: SessionID, ownPending: [ApprovalRequest]? = nil
+    ) -> [ApprovalRequest] {
+        var byID: [ApprovalID: ApprovalRequest] = [:]
+        for request in ownPending ?? persistedPendingApprovals[sessionID] ?? [] {
+            byID[request.id] = request
+        }
+        for worker in subagentSummaries(for: sessionID) {
+            for request in persistedPendingApprovals[worker.id] ?? [] {
+                byID[request.id] = request
+            }
+        }
+        return visibleApprovals(Array(byID.values)).sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id.rawValue < $1.id.rawValue
+        }
+    }
+
+    /// The worker title shown above a request that has been projected into its parent chat.
+    /// Returns nil for the selected chat's own request (and for a stale/unknown session), keeping
+    /// ordinary approval cards unchanged.
+    public func subagentTitle(for approval: ApprovalRequest) -> String? {
+        guard approval.sessionID != openSessionID,
+              let worker = summaries.first(where: { $0.id == approval.sessionID })
+        else { return nil }
+        return worker.title
+    }
+
     /// The hang alerts the open chat should actually show: what the controller still reports as
     /// live, minus the ones already answered here. Same reasoning as `visibleApprovals` — the
     /// controller keeps an alert live until the backend's resolution note completes its round-trip,
@@ -9175,10 +9790,14 @@ public final class AppStore: ConflictArbiter {
     /// comes back rather than leaving the user believing they answered a still-blocked agent.
     private func unmarkApprovalAnswered(_ id: ApprovalID, _ controller: SessionController) async {
         answeredApprovalIDs.remove(id)
-        guard let sessionID = openSessionID, controllers[sessionID] === controller else { return }
-        let pending = await controller.snapshot.pendingApprovals
+        guard let sessionID = openSessionID else { return }
+        let snapshot = await controller.snapshot
+        // `controller` may be a projected subagent rather than the selected chat's controller.
+        // Refresh its cached pending set, then rebuild the whole parent queue so a failed reply
+        // restores the exact worker card the user just acted on.
+        persistedPendingApprovals[snapshot.session.id] = snapshot.pendingApprovals
         guard sessionID == openSessionID else { return }
-        openApprovals = visibleApprovals(pending)
+        openApprovals = presentedApprovals(for: sessionID)
     }
 
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
@@ -9191,7 +9810,13 @@ public final class AppStore: ConflictArbiter {
             await peerClient?.respondRemoteApproval(id, decision, on: hostID)
             return
         }
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        guard let sessionID = openSessionID else { return }
+        // A request projected from an Orchestra worker must be answered on that worker's backend;
+        // the parent controller has no waiter for its ApprovalID. Fall back to the selected session
+        // only for legacy/stale callers that don't still have the request in the visible queue.
+        let targetSessionID = openApprovals.first(where: { $0.id == id })?.sessionID ?? sessionID
+        guard let controller = await ensureController(for: targetSessionID, prioritizing: true)
+        else { return }
         // Retire the card on the click, not on the round-trip: a local answer is just as much a
         // decision as a remote one, and the request stays in the controller's pending set until
         // the blocked tool handler emits its `approvalResolved` back through the run stream.
@@ -9212,7 +9837,8 @@ public final class AppStore: ConflictArbiter {
             await peerClient?.sendRemoteInput(AgentInput(text: trimmed), to: sessionID, on: hostID)
             return
         }
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        guard let sessionID = openSessionID, let controller = controllers[sessionID],
+              !sessionsAwaitingModelSelection.contains(sessionID) else { return }
         if contextSwitchPreparationTokens[sessionID] != nil {
             let (augmented, _) = await augmentWithAttachments(
                 text, attachments, worktree: openSession?.worktreePath)
@@ -9326,7 +9952,8 @@ public final class AppStore: ConflictArbiter {
         openTranscriptSettledHistory = nil
         openTranscriptVersion &+= 1
         openSession = snapshot.session
-        openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        openApprovals = presentedApprovals(
+            for: sessionID, ownPending: snapshot.pendingApprovals)
         openStalls = visibleStalls(snapshot.activeStalls)
         lastIngestedSeq[sessionID] = snapshot.session.lastSeq
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
@@ -10104,7 +10731,9 @@ public final class AppStore: ConflictArbiter {
     /// sat untouched longer than `autoArchiveIdleInterval`. The chat you currently have
     /// open is spared, and anything that still needs you (a turn that ended asking a
     /// question, a pending approval, or a turn not yet classified) is deliberately left
-    /// alone so nothing requiring a reply gets buried.
+    /// alone so nothing requiring a reply gets buried. Subagent chats are also excluded:
+    /// Orchestra retires them only through the supervisor's `archive_subsession` call or the
+    /// parent-chat archive cascade.
     ///
     /// Favorites are spared the archive itself (they stay pinned and visible), but a
     /// stale favorite can still be sitting on locks for work that never merged — with
@@ -10118,6 +10747,7 @@ public final class AppStore: ConflictArbiter {
         let stale = summaries.filter { summary in
             summary.isCompleted && !summary.archived
                 && summary.id != openSessionID && summary.updatedAt <= cutoff
+                && !summary.isSubagent
                 // Ephemeral (Scratch) chats have their own discard-on-close lifecycle — never
                 // auto-archive them (they don't live in the sidebar this sweep tidies).
                 && summary.projectID != Self.ephemeralProjectID
@@ -10598,6 +11228,20 @@ public final class AppStore: ConflictArbiter {
         persistedSessionRecords[sessionID] = snapshot.session
         persistedPendingApprovals[sessionID] = snapshot.pendingApprovals
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        // A worker's request is interacted with in the parent Orchestra chat as well as in the
+        // worker viewer. Child ingestion normally has no reason to touch the selected chat's
+        // display state, so explicitly rebuild the parent's lightweight request queue whenever
+        // the child's pending set changes. Prose/tool streaming stays on the existing fast path.
+        if batch.contains(where: {
+            if case .approvalRequested = $0.kind { return true }
+            if case .approvalResolved = $0.kind { return true }
+            return false
+        }), let openID = openSessionID, openID != sessionID, openHostID == nil,
+           subagentSummaries(for: openID).contains(where: { $0.id == sessionID })
+        {
+            let approvals = presentedApprovals(for: openID)
+            if openApprovals != approvals { openApprovals = approvals }
+        }
         // The Subagents panel's live line: what this worker is doing *right now*, folded out of the
         // batch we already have in hand. Workers only — a chat you're looking at narrates itself in
         // the transcript, and a value written per streamed chunk for every session would wake every
@@ -10731,7 +11375,8 @@ public final class AppStore: ConflictArbiter {
         // transcript without changing the session record or the approval queue.
         if openSession != snapshot.session { openSession = snapshot.session }
         let toolStructureMaybeChanged = applyOpenTranscript(history, for: sessionID)
-        let approvals = visibleApprovals(snapshot.pendingApprovals)
+        let approvals = presentedApprovals(
+            for: sessionID, ownPending: snapshot.pendingApprovals)
         if openApprovals != approvals { openApprovals = approvals }
         let stalls = visibleStalls(snapshot.activeStalls)
         if openStalls != stalls { openStalls = stalls }
@@ -10961,7 +11606,8 @@ public final class AppStore: ConflictArbiter {
         }
 
         openSession = snapshot.session
-        openApprovals = visibleApprovals(snapshot.pendingApprovals)
+        openApprovals = presentedApprovals(
+            for: sessionID, ownPending: snapshot.pendingApprovals)
         openStalls = visibleStalls(snapshot.activeStalls)
         // Show a cached summary at the readiness edge; generating a missing one belongs to the
         // derived post-open work below and must not delay transcript creation.
@@ -11871,10 +12517,17 @@ public final class AppStore: ConflictArbiter {
         }
 
         switch new {
-        case .done: chatStatusSoundHook?(.done)
+        case .done:
+            if Self.shouldPlayDoneSound(for: s) { chatStatusSoundHook?(.done) }
         case .blocked: chatStatusSoundHook?(.blocked)
         case .quiet, .pending: break
         }
+    }
+
+    /// A subagent's parent owns the user-facing completion cue. Muting only this edge avoids a
+    /// burst of sounds as a fan-out settles while preserving a worker's blocked/approval cue.
+    nonisolated static func shouldPlayDoneSound(for summary: SessionSummary) -> Bool {
+        !summary.isSubagent
     }
 
     /// Classify the just-finished turn (asking vs. done) from the agent's last reply
@@ -12451,6 +13104,22 @@ public final class AppStore: ConflictArbiter {
             // shrinks that staleness window to ~nothing (and the sweep's own in-flight guard
             // fails closed if it loses the race anyway).
             await self.releaseCompletedSessionLocks(sessionID)
+            // A managed subagent owns one autonomous turn. A clean return is therefore Done, not
+            // an invitation for user input, regardless of whether its final report contains a
+            // question or advisory next steps. This also bypasses the shared classifier queue:
+            // several workers can finish together, and none should remain unclassified merely
+            // because a sibling's result superseded its model-classification request.
+            if outcome == .completed,
+               await controller.snapshot.session.spawnedBySessionID != nil {
+                await self.mutateSession(sessionID) { await $0.setDisposition(.completed) }
+                let snapshot = await controller.snapshot
+                await self.reconcileUnseenCompletion(sessionID, snapshot)
+                self.recordFeedEvent(.finished, session: snapshot.session)
+                await self.suspendVMIfCompleted(sessionID)
+                await self.releaseSandboxIfCompleted(sessionID)
+                await self.shipIfCompleted(sessionID)
+                return
+            }
             let events = await controller.transcriptSoFar()
             // No assistant prose this turn → leave it as plain "awaiting input".
             guard let reply = HeuristicSummary.lastTurn(events).reply,
@@ -17475,7 +18144,8 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Whether `sessionID` has a parked waiter that should intercept `message` (returning it as
-    /// the tool result) rather than have it injected as a user turn. Resumes + clears on a match.
+    /// the tool result) rather than schedule a separate hidden agent turn. Resumes + clears on a
+    /// match.
     private func deliverToMeshWaiter(_ message: MeshMessage, session sessionID: SessionID) -> Bool {
         guard let waiter = meshMessageWaiters[sessionID] else { return false }
         // A topic-scoped wait only catches messages on that topic; a nil-topic wait catches any.
@@ -17534,9 +18204,9 @@ extension AppStore: SyncHostBridge {
             channel: MeshCastChannel.messages, typeID: MeshMessage.typeID,
             key: key, payload: payload)
         if let topic = message.topic {
-            return "Broadcast on topic \"\(topic)\". Subscribed sessions across the mesh receive it as a user turn."
+            return "Broadcast on topic \"\(topic)\". Subscribed sessions across the mesh receive it as hidden agent input."
         }
-        return "Sent. It will land in the target as a user turn (delivery is asynchronous and best-effort)."
+        return "Sent. It will reach the target as hidden agent input (delivery is asynchronous and best-effort)."
     }
 
     /// Subscribe a session to a broadcast topic (the `nucleic_subscribe_topic` handler).
@@ -17566,11 +18236,11 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Deliver freshly stored mesh messages addressed to THIS host: a directed message to a
-    /// live session it owns, or a topic broadcast to sessions subscribed here. Injection is an
-    /// ordinary queued user turn — mid-turn it queues (the composer's existing semantics), and
-    /// it's transcript-visible, so every delivery is auditable. At-most-once per host: only
-    /// freshly inserted casts reach this (the ingest dedup), and a session never receives its
-    /// own message back.
+    /// live session it owns, or a topic broadcast to sessions subscribed here. A delivery steers
+    /// the receiving agent through the normal queued-input machinery, but is never echoed into the
+    /// user transcript or composer: it is backend coordination, not something the user typed.
+    /// At-most-once per host: only freshly inserted casts reach this (the ingest dedup), and a
+    /// session never receives its own message back.
     private func deliverMeshMessages(_ casts: [WireCast]) {
         guard MeshMessagingSettings.enabled else { return }
         for cast in casts where cast.channel == MeshCastChannel.messages {
@@ -17592,14 +18262,15 @@ extension AppStore: SyncHostBridge {
             }
             for target in targets where target != message.fromSessionID {
                 // A session parked in `nucleic_wait_for_message` receives it as the tool result
-                // (returned to the blocked agent) rather than a queued user turn.
+                // (returned to the blocked agent) rather than a separate hidden queued input.
                 if deliverToMeshWaiter(message, session: target) { continue }
                 guard let controller = controllers[target] else { continue }
                 let header = message.fromSessionTitle.map {
                     "[Mesh message from \"\($0)\" on \(message.fromHostName)]"
                 } ?? "[Mesh message from \(message.fromHostName)]"
                 Task {
-                    try? await controller.sendInput(AgentInput(text: "\(header)\n\(message.body)"))
+                    try? await controller.sendInput(
+                        AgentInput(text: "\(header)\n\(message.body)"), echoToTranscript: false)
                 }
             }
         }
@@ -17837,6 +18508,7 @@ extension AppStore {
                 sessionID: sessionID, sessionTitle: session.title, tool: .gh, kind: "pr.create",
                 label: "Open PR: \(resolvedTitle)", symbol: "arrow.triangle.branch", isMerge: false,
                 exitCode: 0, at: now()))
+            Task { [weak self] in await self?.refreshGitHub(root: project.rootPath) }
             return opened
         } catch {
             lastError = "Open pull request failed: \(error)"
@@ -17938,10 +18610,146 @@ extension AppStore {
                 sessionID: sessionID, sessionTitle: label, tool: .gh, kind: "pr.create",
                 label: "Open PR: \(resolvedTitle)", symbol: "arrow.triangle.branch", isMerge: false,
                 exitCode: 0, at: now()))
+            Task { [weak self] in await self?.refreshGitHub(root: project.rootPath) }
             return opened
         } catch {
             lastError = "Open pull request failed: \(error)"
             return nil
+        }
+    }
+}
+/// The concrete model decision produced after a new chat has already been materialized. Keeping
+/// the resolver outside NucleicCore lets the app's on-device classifier continue in parallel with
+/// worktree/transcript creation while this value remains the only thing activation needs.
+public struct PendingChatModelSelection: Sendable, Equatable {
+    public var model: String
+    public var effort: String
+    public var routing: RoutingNote?
+
+    public init(model: String, effort: String, routing: RoutingNote? = nil) {
+        self.model = model
+        self.effort = effort
+        self.routing = routing
+    }
+}
+
+@MainActor
+extension AppStore {
+    public func isAwaitingModelSelection(_ id: SessionID?) -> Bool {
+        id.map(sessionsAwaitingModelSelection.contains) ?? false
+    }
+
+    /// Materialize and optionally reveal a new chat immediately, while its automatic model route
+    /// continues in parallel. The captured opening prompt remains parked until the resolver
+    /// returns; activation then installs the selected backend/model as creation-time state and
+    /// starts the first turn. The provisional backend is never run.
+    @discardableResult
+    public func startChatAwaitingModelSelection(
+        in project: Project, message: String,
+        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil,
+        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], reveal: Bool = true,
+        resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
+    ) async -> SessionID? {
+        await createChatAwaitingModelSelection(
+            in: project, message: message, base: base, useWorktree: useWorktree,
+            auto: auto, autoShip: autoShip, attachments: attachments,
+            ephemeral: false, reveal: reveal, resolveModel: resolveModel)
+    }
+
+    /// Scratch-chat counterpart of `startChatAwaitingModelSelection`. It returns as soon as the
+    /// empty transcript/controller exist so the caller can open the popup before routing finishes.
+    @discardableResult
+    public func startEphemeralChatAwaitingModelSelection(
+        message: String, auto: Bool? = nil,
+        resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
+    ) async -> SessionID? {
+        await createChatAwaitingModelSelection(
+            in: ephemeralProject, message: message, useWorktree: false,
+            auto: auto, autoShip: false, ephemeral: true, reveal: false,
+            resolveModel: resolveModel)
+    }
+
+    private func createChatAwaitingModelSelection(
+        in project: Project, message: String, base: GitRef? = nil,
+        useWorktree: Bool, auto: Bool?, autoShip: Bool?,
+        attachments: [PendingAttachment] = [], ephemeral: Bool,
+        reveal: Bool,
+        resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
+    ) async -> SessionID? {
+        let selectionTask = Task { @MainActor in await resolveModel() }
+        do {
+            let id = try await createSession(
+                in: project, title: RandomName.generate(), prompt: "", base: base,
+                useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                ephemeral: ephemeral)
+            sessionsAwaitingModelSelection.insert(id)
+            if reveal { openSessionID = id }
+            Task { @MainActor [weak self] in
+                let selection = await selectionTask.value
+                await self?.activateChatAwaitingModelSelection(
+                    id, project: project, message: message, attachments: attachments,
+                    selection: selection)
+            }
+            return id
+        } catch {
+            selectionTask.cancel()
+            lastError = ephemeral
+                ? "New scratch chat failed: \(error)"
+                : "New chat failed: \(error)"
+            return nil
+        }
+    }
+
+    private func activateChatAwaitingModelSelection(
+        _ id: SessionID, project: Project, message: String,
+        attachments: [PendingAttachment], selection: PendingChatModelSelection
+    ) async {
+        defer { sessionsAwaitingModelSelection.remove(id) }
+        guard let controller = controllers[id] else { return }
+
+        var model: String? = selection.model
+        var effort: String? = selection.effort
+        if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {
+            let supervisor = orchestraSupervisorSelection(fallback: model ?? defaultModel)
+            model = supervisor.model
+            effort = supervisor.effort
+        }
+        let backendID = BackendID.forModel(model) ?? project.defaultBackend ?? .claudeCode
+        var factorySession = (await controller.snapshot).session
+        factorySession.setBackendFromController(backendID)
+        factorySession.model = model
+        factorySession.effort = effort
+        let selectedBackend = backendFactory(factorySession)
+        guard await controller.configureUnstartedSession(
+            model: model, effort: effort, backendID: backendID,
+            backend: selectedBackend, routingNote: selection.routing)
+        else {
+            await selectedBackend.shutdown()
+            lastError = "The new chat started before model selection completed; its opening message was not sent."
+            return
+        }
+
+        sessionsAwaitingModelSelection.remove(id)
+        let configured = await controller.snapshot
+        persistedSessionRecords[id] = configured.session
+        persistedPendingApprovals[id] = configured.pendingApprovals
+        if id == openSessionID { openSession = configured.session }
+        upsertSummary(SessionSummary(
+            configured.session, pendingApprovals: configured.pendingApprovals))
+        broadcast(.sessionUpdated(wireSummary(
+            for: configured.session, pendingApprovals: configured.pendingApprovals)))
+
+        let (augmented, queuedAttachments) = await augmentWithAttachments(
+            message, attachments, worktree: configured.session.worktreePath)
+        let trimmed = augmented.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try await controller.sendInput(
+                AgentInput(text: trimmed),
+                display: QueuedMessage(text: message, attachments: queuedAttachments))
+            maybeNameSession(id, firstMessage: trimmed)
+        } catch {
+            lastError = "New chat failed to start: \(error)"
         }
     }
 }

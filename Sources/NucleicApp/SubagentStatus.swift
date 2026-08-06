@@ -12,14 +12,13 @@ import SwiftUI
 enum SubagentRunState: Equatable {
     case running, done, failed
 
-    /// A worker session's lifecycle mapped onto the three states. A worker is archived the moment
-    /// it finishes, so "done" has to be read from the run's outcome rather than from the chat
-    /// still being active.
+    /// A worker session's lifecycle mapped onto the three states. Subagents run one turn: once
+    /// that turn stops at `.awaitingInput`, the worker is done rather than an interactive chat
+    /// waiting for another prompt.
     init(summary: SessionSummary) {
         switch summary.status {
         case .error, .interrupted: self = .failed
-        case .finished: self = .done
-        case .awaitingInput: self = summary.isCompleted ? .done : .running
+        case .finished, .awaitingInput: self = .done
         default: self = .running
         }
     }
@@ -142,5 +141,29 @@ struct SubagentProgress: Equatable, Sendable {
         let running = summaries.filter { SubagentRunState(summary: $0).isRunning }
         guard let start = running.map(\.createdAt).min() else { return SubagentProgress() }
         return SubagentProgress(summaries.filter { $0.createdAt >= start })
+    }
+}
+
+/// A worker whose persisted lock lifecycle still contains a `.waiting` path. Orchestra records
+/// lock events in each worker transcript even though the supervisor owns the actual lock, so this
+/// is a durable UI fallback when the lock queue's transient worker-keyed banner state is reconciled
+/// under the supervisor id.
+struct SubagentLockWaitPresentation: Equatable, Identifiable, Sendable {
+    let id: SessionID
+    let title: String
+    let paths: [String]
+
+    init?(summary: SessionSummary, lockEvents: [NoteLock]) {
+        var waiting: Set<String> = []
+        for event in lockEvents {
+            switch event.state {
+            case .waiting: waiting.formUnion(event.paths)
+            case .acquired, .released: waiting.subtract(event.paths)
+            }
+        }
+        guard !waiting.isEmpty else { return nil }
+        id = summary.id
+        title = summary.title
+        paths = waiting.sorted()
     }
 }

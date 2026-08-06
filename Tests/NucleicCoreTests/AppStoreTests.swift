@@ -209,6 +209,80 @@ struct AppStoreTests {
         #expect(scratch.ephemeral)
     }
 
+    @Test func pendingModelSelectionRevealsTranscriptBeforeStartingSelectedBackend() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let selectionGate = TestGate()
+        let backends = LockedBox([ScriptedBackend]())
+        let database = try GRDBMetadataStore(path: nil)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: database, worktrees: GitWorktreeManager(),
+            transcriptsDir: transcriptsDir
+        ) { _ in
+            let backend = ScriptedBackend { emitter, _ in
+                emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+            var created = backends.get()
+            created.append(backend)
+            backends.set(created)
+            return backend
+        }
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let routing = RoutingNote(
+            purpose: .review, level: .deep, reason: "Review · Deep. delayed test route")
+
+        let id = try #require(await store.startChatAwaitingModelSelection(
+            in: project, message: "Review the authentication flow",
+            resolveModel: {
+                await selectionGate.wait()
+                return PendingChatModelSelection(
+                    model: "gpt-5.6-sol", effort: "max", routing: routing)
+            }))
+
+        // Creation does not wait for the model: the new empty transcript is selected while the
+        // provisional backend remains completely unstarted.
+        #expect(store.openSessionID == id)
+        #expect(store.isAwaitingModelSelection(id))
+        let pending = try #require(await store.liveSnapshot(id))
+        #expect(pending.session.status == .awaitingInput)
+        #expect(await store.liveTranscript(id) == [])
+        let provisionalBackend = try #require(backends.get().first)
+        #expect(provisionalBackend.lastRun == nil)
+
+        await selectionGate.open()
+        await waitFor {
+            !store.isAwaitingModelSelection(id)
+                && backends.get().contains { $0.lastRun?.model == "gpt-5.6-sol" }
+        }
+        await store.awaitOpenSessionSettled()
+
+        let activated = try #require(await store.liveSnapshot(id))
+        #expect(activated.session.backend == .codex)
+        #expect(activated.session.model == "gpt-5.6-sol")
+        #expect(activated.session.effort == "max")
+        #expect(activated.session.routedPurpose == PromptPurpose.review.rawValue)
+        #expect(provisionalBackend.shutdownCount == 1)
+        let selectedBackend = try #require(backends.get().last)
+        #expect(selectedBackend.lastRun?.prompt.plainText == "Review the authentication flow")
+        #expect(selectedBackend.lastRun?.model == "gpt-5.6-sol")
+        #expect(selectedBackend.lastRun?.effort == "max")
+
+        let (header, events) = try TranscriptReader(
+            url: URL(fileURLWithPath: activated.session.transcriptPath)).read()
+        #expect(header.backend == .codex)
+        #expect(header.model == "gpt-5.6-sol")
+        #expect(events.contains { event in
+            if case .userText(let text) = event.kind {
+                return text.text == "Review the authentication flow"
+            }
+            return false
+        })
+    }
+
     @Test func remoteIntelligenceStartPreservesDisplayedConcretePair() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -397,6 +471,76 @@ struct AppStoreTests {
         await resolution.open()
         await waitForAsync { await store.liveSnapshot(sessionID)?.pendingApprovals.isEmpty == true }
         #expect(store.openApprovals.isEmpty)
+    }
+
+    /// A worker's interactive request belongs in the Orchestra supervisor's chat, not only in the
+    /// worker viewer. Preserve the request's worker session id so answering the projected card
+    /// resolves the worker backend (including for a nested worker), then retires it in the parent.
+    @Test func nestedSubagentQuestionSurfacesAndResolvesInRootChat() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let database = try! GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: now)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir, now: now
+        ) { session in
+            ScriptedBackend { e, approvals in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-worker-question", model: "m",
+                    cwd: session.worktreePath ?? "/tmp", toolNames: [AskUserQuestion.toolName])))
+                let request = ApprovalRequest(
+                    id: .generate(), sessionID: e.sessionID, toolCallID: "question-1",
+                    toolName: AskUserQuestion.toolName,
+                    input: .object([
+                        "questions": .array([
+                            .object([
+                                "header": .string("Choice"),
+                                "question": .string("Which path should I take?"),
+                                "multiSelect": .bool(false),
+                                "options": .array([
+                                    .object(["label": .string("Fast"),
+                                             "description": .string("Use the fast path")]),
+                                    .object(["label": .string("Safe"),
+                                             "description": .string("Use the safe path")]),
+                                ]),
+                            ]),
+                        ]),
+                    ]),
+                    title: "Answer a question", risk: .readOnly, createdAt: now())
+                e.emit(.approvalRequested(request))
+                let resolved = await approvals.waitForDecision(request)
+                e.emit(.approvalResolved(resolved))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let root = try await store.createSession(
+            in: project, title: "supervisor", prompt: "")
+        let intermediate = try await store.createSession(
+            in: project, title: "research worker", prompt: "", spawnedBy: root)
+        store.openSessionID = root
+        let nested = try await store.createSession(
+            in: project, title: "decision worker", prompt: "ask", spawnedBy: intermediate)
+
+        await waitFor { store.openApprovals.first?.sessionID == nested }
+        let request = try #require(store.openApprovals.first)
+        #expect(request.toolName == AskUserQuestion.toolName)
+        #expect(store.subagentTitle(for: request) == "decision worker")
+
+        let updated = AskUserQuestion.updatedInput(
+            original: request.input,
+            selections: ["Which path should I take?": ["Safe"]])
+        await store.respondToOpenApproval(request.id, .allow(updatedInput: updated))
+
+        #expect(store.openApprovals.isEmpty)
+        await waitForAsync { await store.liveSnapshot(nested)?.pendingApprovals.isEmpty == true }
+        #expect(await store.liveSnapshot(nested)?.pendingApprovals.isEmpty == true)
     }
 
     /// The observer must be attached to the controller's fan-out *before* the opening turn
@@ -670,6 +814,109 @@ struct AppStoreTests {
         // hang the whole suite — the waiter itself has no timeout by design (LOCKING §4.2).
         let granted = await withTimeout { await arbitration.value }
         #expect(granted?.resolution == .proceed)
+    }
+
+    /// If an agent turn ends while its edit gate is still queued, the queue becomes an
+    /// availability monitor. Granting that exact attempt silently resumes the native conversation
+    /// so the intended edit is retried instead of disappearing with the timed-out tool request.
+    @Test func stoppedLockWaitRestartsWhenLockBecomesAvailable() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let stopWaitingTurn = TestGate()
+        let askerBackend = LockedBox<ScriptedBackend?>(nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let turn = LockedBox(0)
+            let worktree = session.worktreePath ?? ""
+            let backend = ScriptedBackend { emitter, _ in
+                let number = turn.get() + 1
+                turn.set(number)
+                emitter.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "lock-monitor", model: "m", cwd: worktree,
+                    toolNames: ["Write"])))
+                if session.title == "asker", number == 1 {
+                    await stopWaitingTurn.wait()
+                    emitter.emit(.assistantText(TextChunk(
+                        messageID: "gave-up", text: "The lock wait took too long; stopping.",
+                        isPartial: false)))
+                } else if session.title == "asker" {
+                    try? "retried after wake\n".write(
+                        toFile: (worktree as NSString).appendingPathComponent("shared.txt"),
+                        atomically: true, encoding: .utf8)
+                    emitter.emit(.fileChange(FileChange(path: "shared.txt", kind: .add)))
+                }
+                emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+            if session.title == "asker" { askerBackend.set(backend) }
+            return backend
+        }
+        await store.activateConflictArbitration()
+        let recoveryCoordinator = ConflictCoordinator()
+        await recoveryCoordinator.setArbiter(store)
+        let created = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
+        let holder = try await store.createSession(in: project, title: "holder", prompt: "")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == asker }?.status == .running }
+
+        #expect(await recoveryCoordinator.arbitrate(
+            sessionID: asker, task: "prepare another edit", files: ["owned.txt"]
+        ).resolution == .proceed)
+        #expect(await store.arbitrate(
+            sessionID: holder, task: "hold shared", files: ["shared.txt"]).resolution == .proceed)
+        let arbitration = Task {
+            await recoveryCoordinator.arbitrate(
+                sessionID: asker, task: "replace the shared greeting", files: ["shared.txt"])
+        }
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
+
+        await stopWaitingTurn.open()
+        await waitFor {
+            store.summaries.first { $0.id == asker }?.disposition == .waitingBackground
+        }
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+        let heldWhileWaiting = await store.lockQueueSnapshot()
+        #expect(heldWhileWaiting.files.first { $0.path == "owned.txt" }?.holders.contains {
+            $0.sessionID == asker
+        } == true)
+
+        // Lock recovery is a first-class background monitor, not an ordinary clean turn awaiting
+        // classification. Let every turn-end pipeline settle and verify the structural state is
+        // both displayed and persisted; it must not become Done, demand attention, or qualify for
+        // automatic archival merely because the provider's original turn ended.
+        await store.awaitOpenSessionSettled()
+        let monitoring = try #require(store.summaries.first { $0.id == asker })
+        #expect(monitoring.status == .awaitingInput)
+        #expect(monitoring.disposition == .waitingBackground)
+        #expect(monitoring.statusLabel == "Monitoring…")
+        #expect(!monitoring.isCompleted)
+        #expect(!monitoring.needsAttention)
+        let persisted = try #require(
+            await store.sessions(for: project.id).first { $0.id == asker })
+        #expect(persisted.lastTurnDisposition == .waitingBackground)
+        store.openProject(project.id)  // ensure chat selection cannot be what spares this session
+        store.autoArchiveIdleInterval = 0
+        await store.sweepAutoArchive()
+        #expect(store.summaries.first { $0.id == asker }?.archived == false)
+
+        await store.forceReleaseLocks(holder)
+        #expect((await withTimeout { await arbitration.value })?.resolution == .proceed)
+        let worktree = try #require(
+            await store.sessions(for: project.id).first { $0.id == asker }?.worktreePath)
+        await waitFor { repo.read("shared.txt", in: worktree) == "retried after wake\n" }
+        #expect(repo.read("shared.txt", in: worktree) == "retried after wake\n")
+        let prompt = askerBackend.get()?.lastResume?.prompt?.plainText ?? ""
+        #expect(prompt.contains("[Nucleic lock monitor]"))
+        #expect(prompt.contains("replace the shared greeting"))
+        #expect(prompt.contains("Re-read"))
     }
 
     /// A contended edit parks LOUDLY: the blocked chat gets a VISIBLE transcript note (not the
@@ -1562,7 +1809,7 @@ struct AppStoreTests {
         #expect(store.summaries.first { $0.id == worker }?.archived == true)
     }
 
-    @Test func spawnOrchestraSubagentArchivesTheFinishedWorker() async throws {
+    @Test func orchestraWorkerLandsOnDoneUntilSupervisorArchivesIt() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
@@ -1585,10 +1832,25 @@ struct AppStoreTests {
         let workerSummary = try #require(store.summaries.first { $0.id == workerID })
         #expect(workerSummary.spawnedBySessionID == supervisor)
 
-        // The worker runs on its own task; once it finishes, it is put away immediately so it never
-        // lingers as an "active" chat. (The supervise/complete event flow is covered deterministically
-        // by OrchestraWorkerCoordinatorTests.)
-        await waitFor { store.summaries.first { $0.id == workerID }?.archived == true }
+        // A successful autonomous worker turn is Done without relying on the interactive-chat
+        // classifier, and remains visible/unarchived so the supervisor can re-bind it if useful.
+        await waitFor {
+            store.summaries.first { $0.id == workerID }?.disposition == .completed
+        }
+        #expect(store.summaries.first { $0.id == workerID }?.isCompleted == true)
+        #expect(store.summaries.first { $0.id == workerID }?.archived == false)
+        store.autoArchiveIdleInterval = 0
+        await store.sweepAutoArchive()
+        #expect(store.summaries.first { $0.id == workerID }?.archived == false)
+
+        // Retirement is explicit and ownership-checked.
+        let stranger = try await store.createSession(in: project, title: "stranger", prompt: "")
+        #expect(
+            await store.archiveOrchestraSubsession(supervisor: stranger, worker: workerID)
+                == .denied(message: "Worker \(workerID.rawValue) was not spawned by this supervisor."))
+        #expect(
+            await store.archiveOrchestraSubsession(supervisor: supervisor, worker: workerID)
+                == .archived(workerID: workerID))
         #expect(store.summaries.first { $0.id == workerID }?.archived == true)
     }
 
@@ -2493,6 +2755,45 @@ struct AppStoreTests {
         await store.forceReleaseLocks(doer)
         // Bounded: see the grant sites — a stuck waiter must not hang the suite.
         _ = await withTimeout { await arbitration.value }
+    }
+
+    /// A session can have concurrent edit gates: a broad request may park behind one file while a
+    /// narrower request acquires another file from that batch. The control-panel projection must
+    /// not render the newly held file as also waited-for by its own holder.
+    @Test func lockQueueSnapshotExcludesPathsTheWaiterNowHolds() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")!
+
+        let blocker = try await store.createSession(in: project, title: "blocker", prompt: "go")
+        let worker = try await store.createSession(in: project, title: "worker", prompt: "go")
+        await waitFor {
+            store.summaries.first { $0.id == blocker }?.status == .awaitingInput
+                && store.summaries.first { $0.id == worker }?.status == .awaitingInput
+        }
+
+        #expect(
+            await store.arbitrate(sessionID: blocker, task: "block", files: ["blocked.txt"])
+                .resolution == .proceed)
+        let batch = Task {
+            await store.arbitrate(
+                sessionID: worker, task: "batch", files: ["blocked.txt", "free.txt"])
+        }
+        await waitFor { store.sessionsWaitingForAccess.contains(worker) }
+
+        #expect(
+            await store.arbitrate(sessionID: worker, task: "free", files: ["free.txt"])
+                .resolution == .proceed)
+        let snapshot = await store.lockQueueSnapshot()
+        let free = try #require(snapshot.files.first { $0.path == "free.txt" })
+        #expect(free.holders.contains { $0.sessionID == worker })
+        #expect(!free.waiters.contains { $0.sessionID == worker })
+        let waiting = try #require(snapshot.waiters.first { $0.sessionID == worker })
+        #expect(waiting.wantedFiles == ["blocked.txt"])
+
+        await store.forceReleaseLocks(blocker)
+        _ = await withTimeout { await batch.value }
     }
 
     @Test func archivingReleasesLocksAndGrantsWaiter() async throws {
@@ -4316,6 +4617,23 @@ struct AppStoreTests {
         #expect(!summary(.error).isCompleted)
         #expect(!summary(.idle).isCompleted)
         #expect(!summary(.provisioning).isCompleted)
+    }
+
+    @Test func subagentCompletionSoundIsMuted() {
+        func summary(spawnedBySessionID: SessionID?) -> SessionSummary {
+            let session = Session(
+                id: .generate(), projectID: .generate(), backend: .claudeCode,
+                title: "t", status: .finished,
+                spawnedBySessionID: spawnedBySessionID,
+                rootSpawnedBySessionID: spawnedBySessionID,
+                transcriptPath: "/tmp/t",
+                createdAt: Date(timeIntervalSince1970: 0),
+                updatedAt: Date(timeIntervalSince1970: 0))
+            return SessionSummary(session, pendingApprovalCount: 0)
+        }
+
+        #expect(AppStore.shouldPlayDoneSound(for: summary(spawnedBySessionID: nil)))
+        #expect(!AppStore.shouldPlayDoneSound(for: summary(spawnedBySessionID: .generate())))
     }
 
     @Test func needsAttentionFlagsChatsBlockedOnTheUser() {

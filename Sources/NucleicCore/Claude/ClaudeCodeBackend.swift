@@ -1,4 +1,460 @@
 import Foundation
+#if canImport(os)
+import os
+#endif
+
+private let containerSpawnLog = Logger(subsystem: "com.nucleic", category: "container.spawn")
+
+enum SpawnAttemptPhase: String, Sendable, CaseIterable {
+    case reserving, dialing, creating, connectingStdio, starting, awaitingInit, running
+
+    var backendDeadlineNanos: UInt64? {
+        switch self {
+        // bringUp includes the engine's bounded create/start work; let its 10s/15s typed deadlines
+        // settle first, while retaining this independent backstop for a non-cooperative bringUp.
+        case .reserving: return 27_000_000_000
+        case .dialing: return 4_000_000_000
+        case .creating, .connectingStdio: return 11_000_000_000
+        // ContainerEngine currently sees create + stdio + start as one `process.start()` await.
+        // Backstop the combined operation just beyond the engine's 10s + 15s inner bounds.
+        case .starting: return 27_000_000_000
+        case .awaitingInit: return ClaudeCodeBackend.firstOutputTimeoutNanos
+        case .running: return nil
+        }
+    }
+}
+
+struct SpawnAttemptTimeoutError: Error, Sendable, CustomStringConvertible {
+    let attemptID: UUID
+    let containerName: String
+    let generation: UInt64?
+    let phase: SpawnAttemptPhase
+    let elapsedNanos: UInt64
+
+    var description: String {
+        "Container agent spawn timed out in phase \(phase.rawValue) after "
+            + String(format: "%.1f", Double(elapsedNanos) / 1_000_000_000) + "s."
+    }
+}
+
+/// Phase-timeout event surface for D4's "two attempts / same generation / 30 seconds" quorum.
+struct SpawnAttemptPhaseTimeoutEvent: Sendable {
+    let attemptID: UUID
+    let containerName: String
+    let generation: UInt64?
+    let phase: SpawnAttemptPhase
+    let elapsedNanos: UInt64
+    let occurredAt: Date
+}
+
+actor SpawnAttemptPhaseTimeoutEvents {
+    static let shared = SpawnAttemptPhaseTimeoutEvents()
+    private var subscribers: [UUID: AsyncStream<SpawnAttemptPhaseTimeoutEvent>.Continuation] = [:]
+
+    func stream() -> AsyncStream<SpawnAttemptPhaseTimeoutEvent> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<SpawnAttemptPhaseTimeoutEvent>.makeStream(
+            bufferingPolicy: .bufferingNewest(64))
+        subscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeSubscriber(id) }
+        }
+        return stream
+    }
+
+    func publish(_ event: SpawnAttemptPhaseTimeoutEvent) {
+        for continuation in subscribers.values { continuation.yield(event) }
+    }
+
+    private func removeSubscriber(_ id: UUID) {
+        subscribers.removeValue(forKey: id)
+    }
+}
+
+/// Thread-safe per-turn liveness record. Raw stdio callbacks arrive outside the backend actor while
+/// decoded/control milestones arrive on it, so this publisher owns the small synchronized record
+/// and an independent monotonic lease timer. It reports only exhaustion/resumption edges to the
+/// manager; high-volume byte and decoder timestamps stay local until needed for diagnosis.
+#if os(macOS)
+final class ContainerTurnActivityPublisher: @unchecked Sendable {
+    // D2's initial expected-activity lease and inexpensive observation cadence, both tunable here.
+    static let expectedActivityIdleLeaseNanos: UInt64 = 90_000_000_000
+    static let leaseCheckIntervalNanos: UInt64 = 1_000_000_000
+
+    private struct State {
+        var rawOutputAtNanos: UInt64?
+        var decodedEventAtNanos: UInt64?
+        var pendingControlAtNanos: UInt64?
+        var modelStreamOpenAtNanos: UInt64?
+        var lastEvent: ContainerTurnActivityKind?
+        var expectedActivity: ContainerTurnActivityKind?
+        var silenceOnsetNanos: UInt64?
+        var activityEpoch: UInt64 = 0
+        var exhausted = false
+        var stopped = false
+    }
+
+    private let lock = NSLock()
+    private var state = State()
+    private var leaseTask: Task<Void, Never>?
+    private let manager: ContainerManager
+    private let registration: ContainerAttachedRunRegistration
+
+    init(manager: ContainerManager, registration: ContainerAttachedRunRegistration) {
+        self.manager = manager
+        self.registration = registration
+    }
+
+    func start() {
+        lock.lock()
+        guard leaseTask == nil, !state.stopped else { lock.unlock(); return }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.monitorLease()
+        }
+        leaseTask = task
+        lock.unlock()
+    }
+
+    /// Publish one timestamp and optionally begin/end an expectation. Ordinary raw/decoded progress
+    /// renews an already-open lease; declaring an expectation starts its silence onset at this event.
+    func publish(
+        _ kind: ContainerTurnActivityKind,
+        at nanos: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        expectsActivity: Bool? = nil
+    ) {
+        lock.lock()
+        guard !state.stopped else { lock.unlock(); return }
+        let latest = [
+            state.rawOutputAtNanos, state.decodedEventAtNanos,
+            state.pendingControlAtNanos, state.modelStreamOpenAtNanos,
+        ].compactMap { $0 }.max()
+        if let latest, nanos < latest { lock.unlock(); return }
+        state.activityEpoch &+= 1
+        let activityEpoch = state.activityEpoch
+        let wasExhausted = state.exhausted
+        switch kind {
+        case .rawOutput: state.rawOutputAtNanos = nanos
+        case .decodedEvent: state.decodedEventAtNanos = nanos
+        case .pendingControl: state.pendingControlAtNanos = nanos
+        case .modelStreamOpen: state.modelStreamOpenAtNanos = nanos
+        }
+        state.lastEvent = kind
+        if let expectsActivity {
+            state.expectedActivity = expectsActivity ? kind : nil
+            state.silenceOnsetNanos = expectsActivity ? nanos : nil
+            state.exhausted = false
+        } else if state.expectedActivity != nil {
+            state.silenceOnsetNanos = nanos
+            state.exhausted = false
+        }
+        let resumed = wasExhausted && !state.exhausted
+        lock.unlock()
+
+        if resumed {
+            Task { [manager, registration] in
+                await manager.expectedActivityLeaseResumed(
+                    registration, activityEpoch: activityEpoch)
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        state.stopped = true
+        let task = leaseTask
+        leaseTask = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    private func monitorLease() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: Self.leaseCheckIntervalNanos)
+            guard !Task.isCancelled else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard let record = claimExhaustion(at: now) else { continue }
+            await manager.expectedActivityLeaseExhausted(
+                registration: registration, activity: record,
+                isCurrentEpoch: { [weak self] in
+                    self?.isCurrentExhaustion(record.activityEpoch) == true
+                })
+        }
+    }
+
+    /// Keep `NSLock` use out of the async monitor body (Swift 6 forbids direct lock/unlock calls
+    /// from async contexts) while retaining a synchronous, non-suspending claim operation.
+    private func claimExhaustion(at now: UInt64) -> ContainerTurnActivityRecord? {
+        lock.lock(); defer { lock.unlock() }
+        guard !state.stopped, !state.exhausted, let expected = state.expectedActivity,
+              let onset = state.silenceOnsetNanos,
+              now >= onset, now - onset >= Self.expectedActivityIdleLeaseNanos,
+              let lastEvent = state.lastEvent
+        else { return nil }
+        state.exhausted = true
+        return ContainerTurnActivityRecord(
+            activityEpoch: state.activityEpoch,
+            rawOutputAtNanos: state.rawOutputAtNanos,
+            decodedEventAtNanos: state.decodedEventAtNanos,
+            pendingControlAtNanos: state.pendingControlAtNanos,
+            modelStreamOpenAtNanos: state.modelStreamOpenAtNanos,
+            lastEvent: lastEvent,
+            expectedActivity: expected,
+            silenceOnsetNanos: onset,
+            leaseExhaustedAtNanos: now)
+    }
+
+    func isCurrentExhaustion(_ activityEpoch: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !state.stopped && state.exhausted && state.activityEpoch == activityEpoch
+    }
+}
+#endif
+
+/// Env-carried reporting seam through the existing ContainerManager/SandboxEngine signature.
+/// ContainerEngine consumes and strips this key before constructing the child's environment.
+final class ContainerSpawnPhaseHooks: @unchecked Sendable {
+    static let shared = ContainerSpawnPhaseHooks()
+    static let environmentKey = "NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID"
+    typealias Observer = @Sendable (SpawnAttemptPhase, UInt64?) -> Void
+
+    private let lock = NSLock()
+    private var observers: [String: Observer] = [:]
+
+    func install(id: UUID, observer: @escaping Observer) {
+        lock.lock(); observers[id.uuidString] = observer; lock.unlock()
+    }
+    func remove(id: UUID) {
+        lock.lock(); observers.removeValue(forKey: id.uuidString); lock.unlock()
+    }
+    func report(id: String?, phase: SpawnAttemptPhase, generation: UInt64?) {
+        guard let id else { return }
+        lock.lock(); let observer = observers[id]; lock.unlock()
+        observer?(phase, generation)
+    }
+}
+
+/// Thread-safe spawn record shared by the backend actor, engine callbacks, and watchdog task.
+private final class SpawnAttempt: @unchecked Sendable {
+    struct Snapshot: Sendable {
+        let phase: SpawnAttemptPhase
+        let phaseStartedNanos: UInt64
+        let generation: UInt64?
+        let pid: Int32?
+        let firstOutput: Bool
+        let boundaryPending: Bool
+        let released: Bool
+    }
+
+    let id = UUID()
+    let containerName: String
+    var reservationID: String { id.uuidString }
+
+    private let lock = NSLock()
+    private var generation: UInt64?
+    private var phase: SpawnAttemptPhase = .reserving
+    private var phaseStartedNanos = DispatchTime.now().uptimeNanoseconds
+    private var processHandle: (any ProcessHandle)?
+    private var pid: Int32?
+    private var firstOutput = false
+    private var boundaryPending = true
+    private var released = false
+
+    init(containerName: String) {
+        self.containerName = containerName
+        log(phase: .reserving, ageNanos: 0, generation: nil, pid: nil, firstOutput: false)
+    }
+
+    func transition(to next: SpawnAttemptPhase, generation: UInt64?) {
+        lock.lock()
+        guard !released, boundaryPending else { lock.unlock(); return }
+        if let generation { self.generation = generation }
+        phase = next
+        phaseStartedNanos = DispatchTime.now().uptimeNanoseconds
+        let state = snapshotLocked()
+        lock.unlock()
+        log(state, ageNanos: 0)
+    }
+
+    /// Exec success and a boundary timeout contend under this lock. Only one can claim the run.
+    func completeBoundary(handle: any ProcessHandle) -> Bool {
+        lock.lock()
+        guard !released, boundaryPending else { lock.unlock(); return false }
+        boundaryPending = false
+        processHandle = handle
+        pid = handle.processID
+        phase = .awaitingInit
+        phaseStartedNanos = DispatchTime.now().uptimeNanoseconds
+        let state = snapshotLocked()
+        lock.unlock()
+        log(state, ageNanos: 0)
+        return true
+    }
+
+    func completeBoundaryFailure() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !released, boundaryPending else { return false }
+        boundaryPending = false
+        released = true
+        return true
+    }
+
+    /// Promote an inner Containerization monotonic-deadline failure to this attempt's typed phase
+    /// settlement. ContainerEngine intentionally wraps framework errors at its public boundary, so
+    /// recognize both the typed error's description and the wrapper's retained deadline message.
+    func completeBoundaryDeadlineFailure(_ error: any Error) -> SpawnAttemptTimeoutError? {
+        let detail = String(describing: error).lowercased()
+        guard detail.contains("exceeded its monotonic deadline")
+                || detail.contains("timeout") || detail.contains("timed out")
+        else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard !released, boundaryPending else { return nil }
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- phaseStartedNanos
+        let timeoutPhase: SpawnAttemptPhase
+        if detail.contains("createprocess") {
+            timeoutPhase = .creating
+        } else if detail.contains("startprocess") {
+            timeoutPhase = .starting
+        } else if detail.contains("dial") {
+            timeoutPhase = .dialing
+        } else {
+            timeoutPhase = phase
+        }
+        phase = timeoutPhase
+        released = true
+        boundaryPending = false
+        return SpawnAttemptTimeoutError(
+            attemptID: id, containerName: containerName, generation: generation, phase: timeoutPhase,
+            elapsedNanos: elapsed)
+    }
+
+    func markFirstOutput() -> Bool {
+        lock.lock()
+        guard !released, !firstOutput else { lock.unlock(); return false }
+        firstOutput = true
+        phase = .running
+        phaseStartedNanos = DispatchTime.now().uptimeNanoseconds
+        let state = snapshotLocked()
+        lock.unlock()
+        log(state, ageNanos: 0)
+        return true
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return snapshotLocked()
+    }
+
+    func claimTimeout(_ expected: Snapshot, boundaryOnly: Bool) -> SpawnAttemptTimeoutError? {
+        lock.lock(); defer { lock.unlock() }
+        guard !released, !firstOutput, phase == expected.phase,
+            phaseStartedNanos == expected.phaseStartedNanos,
+            boundaryPending == boundaryOnly
+        else { return nil }
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- phaseStartedNanos
+        released = true
+        boundaryPending = false
+        return SpawnAttemptTimeoutError(
+            attemptID: id, containerName: containerName, generation: generation, phase: phase,
+            elapsedNanos: elapsed)
+    }
+
+    func release() {
+        lock.lock()
+        guard !released else { lock.unlock(); return }
+        released = true
+        let state = snapshotLocked()
+        let age = DispatchTime.now().uptimeNanoseconds &- phaseStartedNanos
+        lock.unlock()
+        log(state, ageNanos: age, suffix: " released")
+    }
+
+    /// Runs wholly outside the container/vsock plane. Five-second breadcrumbs expose pending age.
+    func waitForTimeout(boundaryOnly: Bool) async -> SpawnAttemptTimeoutError? {
+        var lastAgeBucket: UInt64 = 0
+        while !Task.isCancelled {
+            let state = snapshot()
+            guard !state.released, state.boundaryPending == boundaryOnly else { return nil }
+            guard let deadline = state.phase.backendDeadlineNanos else { return nil }
+            let age = DispatchTime.now().uptimeNanoseconds &- state.phaseStartedNanos
+            let bucket = age / 5_000_000_000
+            if bucket > lastAgeBucket {
+                lastAgeBucket = bucket
+                log(state, ageNanos: age)
+            }
+            if age >= deadline, let timeout = claimTimeout(state, boundaryOnly: boundaryOnly) {
+                return timeout
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return nil
+    }
+
+    func event(for error: SpawnAttemptTimeoutError) -> SpawnAttemptPhaseTimeoutEvent {
+        SpawnAttemptPhaseTimeoutEvent(
+            attemptID: error.attemptID, containerName: error.containerName,
+            generation: error.generation, phase: error.phase, elapsedNanos: error.elapsedNanos,
+            occurredAt: Date())
+    }
+
+    private func snapshotLocked() -> Snapshot {
+        Snapshot(
+            phase: phase, phaseStartedNanos: phaseStartedNanos, generation: generation, pid: pid,
+            firstOutput: firstOutput, boundaryPending: boundaryPending, released: released)
+    }
+
+    private func log(_ state: Snapshot, ageNanos: UInt64, suffix: String = "") {
+        log(
+            phase: state.phase, ageNanos: ageNanos, generation: state.generation, pid: state.pid,
+            firstOutput: state.firstOutput, suffix: suffix)
+    }
+
+    private func log(
+        phase: SpawnAttemptPhase, ageNanos: UInt64, generation: UInt64?, pid: Int32?,
+        firstOutput: Bool, suffix: String = ""
+    ) {
+        let generationText = generation.map { String($0) } ?? "unavailable"
+        let pidText = pid.map { String($0) } ?? "unavailable"
+        containerSpawnLog.info(
+            "spawn attempt=\(self.id.uuidString, privacy: .public) reservation=\(self.reservationID, privacy: .public) container=\(self.containerName, privacy: .public) generation=\(generationText, privacy: .public) phase=\(phase.rawValue, privacy: .public) age_ms=\(ageNanos / 1_000_000, privacy: .public) pid=\(pidText, privacy: .public) first_output=\(firstOutput, privacy: .public)\(suffix, privacy: .public)")
+    }
+}
+
+/// Exactly-once continuation for the cancellable exec-vs-deadline race.
+private final class SpawnBoundaryRace<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var pending: Result<Value, Error>?
+    private var settled = false
+
+    func install(_ value: CheckedContinuation<Value, Error>) {
+        lock.lock()
+        if let pending {
+            self.pending = nil
+            lock.unlock()
+            value.resume(with: pending)
+        } else {
+            continuation = value
+            lock.unlock()
+        }
+    }
+
+    @discardableResult
+    func settle(_ result: Result<Value, Error>) -> Bool {
+        lock.lock()
+        guard !settled else { lock.unlock(); return false }
+        settled = true
+        if let continuation {
+            self.continuation = nil
+            lock.unlock()
+            continuation.resume(with: result)
+        } else {
+            pending = result
+            lock.unlock()
+        }
+        return true
+    }
+}
 
 /// AgentBackend over the Claude Code CLI: spawns
 /// `claude -p --output-format stream-json --input-format stream-json --verbose`,
@@ -228,6 +684,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var stalledHostHandles: [String: any ProcessHandle] = [:]
     /// Name of the container the current run executes in (for the `finished` callback).
     private var activeContainerName: String?
+    #if os(macOS)
+    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
+    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
+    /// D2 activity record + 90-second expected-activity lease for that exact attachment.
+    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    #endif
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     private var serverToken: String?
@@ -253,6 +715,8 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// settles the run as a stalled-spawn error and doesn't also report the watchdog's own SIGKILL
     /// as an abnormal/OOM exit.
     private var spawnStalled = false
+    /// The current containerized launch transaction. Nil for host runs and after run teardown.
+    private var spawnAttempt: SpawnAttempt?
     /// Set once this run's stderr showed the `claude -p` background-wait cutoff (see
     /// ``printBackgroundWaitEnv``), so the visible note is emitted at most once per run.
     private var reportedBackgroundWaitCutoff = false
@@ -261,8 +725,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var autoApprove = false
     /// When set, native Claude Task/Agent spawns are blocked so subagent creation goes through
     /// Nucleic's managed `nucleic_subagent` tool, where model selection and lifecycle are enforced and
-    /// each worker is an observed session. True for an Orchestra supervisor (non-blocking spawner) and
-    /// for a Control-project run with the blocking subagent spawner.
+    /// each worker is an observed session. True for every Orchestra supervisor (even if its Nucleic
+    /// spawner is temporarily unavailable, so the mode fails closed) and for a Control-project run
+    /// with the blocking subagent spawner.
     private var blockNativeSubagentSpawns = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
@@ -575,7 +1040,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         // tool above remains for one-off follow-up workers.
         if run.orchestraActive, let planHandler = run.orchestraPlanHandler {
             await server.registerOrchestraPlan(token: token) { call in
-                let request = OrchestraPlanRequest(plan: call.plan, batches: call.batches)
+                let request = OrchestraPlanRequest(
+                    plan: call.plan, batches: call.batches, sequences: call.sequences)
                 return await planHandler(request)
             }
         }
@@ -611,11 +1077,26 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return await self.handleAskUserCall(call)
             }
         }
+        // The provider-neutral ExitPlanMode counterpart. Unlike ordinary questions, plan approval
+        // is available to every agent, including managed workers, so they all reach the user through
+        // one explicit Accept / Revise / Deny interface.
+        await server.registerPlanReview(token: token) { [weak self] call in
+            guard let self else {
+                return .denied(
+                    message: "The session ended before the plan could be reviewed; do not implement it.")
+            }
+            return await self.handlePlanReviewCall(call)
+        }
         if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
             await server.registerOrchestraReplyToWorker(token: token) { call in
                 let request = OrchestraReplyRequest(
                     workerID: SessionID(rawValue: call.workerID), reply: call.reply)
                 return await replyToWorker(request)
+            }
+        }
+        if run.orchestraActive, let archiveSubsession = run.orchestraArchiveSubsessionHandler {
+            await server.registerOrchestraArchiveSubsession(token: token) { workerID in
+                await archiveSubsession(SessionID(rawValue: workerID))
             }
         }
         // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
@@ -685,6 +1166,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             monitorEventSink: resume.monitorEventSink,
@@ -861,11 +1343,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.interruptRequested = false
         self.sawFirstOutput = false
         self.spawnStalled = false
+        self.spawnAttempt = nil
         self.reportedBackgroundWaitCutoff = false
         self.autoApprove = run.autoApprove
-        self.blockNativeSubagentSpawns =
-            (run.orchestraActive && run.orchestraSubagentSpawner != nil)
-            || run.blockingSubagentSpawner != nil
+        self.blockNativeSubagentSpawns = NativeSubagentPolicy.applies(to: run)
 
         do {
             // 0. Resolve the approval server for this run. Sessions that share a Nucleic Control
@@ -891,9 +1372,69 @@ public actor ClaudeCodeBackend: AgentBackend {
             let sandbox = (run.container != nil) ? containerManager : nil
             var containerControl: ContainerControlPlane.Ready?
             if let sandbox, let cspec = run.container {
+                #if os(macOS)
+                // Arm before bringUp: VM reservation/create/start and control-plane binding are
+                // spawn work too, and must not be able to hang outside the phase watchdog.
+                let attempt = SpawnAttempt(containerName: cspec.name)
+                spawnAttempt = attempt
+                ContainerSpawnPhaseHooks.shared.install(id: attempt.id) { [weak attempt] phase, generation in
+                    attempt?.transition(to: phase, generation: generation)
+                }
+                let bringUpRace = SpawnBoundaryRace<ContainerControlPlane.Ready>()
+                let bringUpWork = Task {
+                    do {
+                        let ready = try await ContainerControlPlane.bringUp(
+                            spec: cspec, manager: sandbox, server: server)
+                        _ = bringUpRace.settle(.success(ready))
+                    } catch {
+                        if let timeout = attempt.completeBoundaryDeadlineFailure(error) {
+                            if bringUpRace.settle(.failure(timeout)) {
+                                await SpawnAttemptPhaseTimeoutEvents.shared.publish(
+                                    attempt.event(for: timeout))
+                            }
+                        } else if attempt.completeBoundaryFailure() {
+                            _ = bringUpRace.settle(.failure(error))
+                        }
+                    }
+                }
+                let bringUpWatchdog = Task {
+                    guard let timeout = await attempt.waitForTimeout(boundaryOnly: true) else { return }
+                    bringUpWork.cancel()
+                    if bringUpRace.settle(.failure(timeout)) {
+                        await SpawnAttemptPhaseTimeoutEvents.shared.publish(attempt.event(for: timeout))
+                    }
+                }
+                let ready = try await withTaskCancellationHandler {
+                    defer { bringUpWatchdog.cancel() }
+                    return try await withCheckedThrowingContinuation { bringUpRace.install($0) }
+                } onCancel: {
+                    if attempt.completeBoundaryFailure() {
+                        bringUpWork.cancel()
+                        bringUpWatchdog.cancel()
+                        _ = bringUpRace.settle(.failure(CancellationError()))
+                    }
+                }
+                #else
                 let ready = try await ContainerControlPlane.bringUp(
                     spec: cspec, manager: sandbox, server: server)
+                #endif
                 activeContainerName = ready.containerName
+                #if os(macOS)
+                let registration = await sandbox.registerContainerAttachedRun(
+                    sessionID: run.sessionID, containerName: ready.containerName
+                ) { [weak self] outcome in
+                    await self?.deliverContainerRestartOutcome(outcome)
+                }
+                attachedContainerRunRegistration = registration
+                if let registration {
+                    attempt.transition(
+                        to: .reserving, generation: registration.generation.generation)
+                    let publisher = ContainerTurnActivityPublisher(
+                        manager: sandbox, registration: registration)
+                    containerTurnActivityPublisher = publisher
+                    publisher.start()
+                }
+                #endif
                 containerControl = ready
             }
 
@@ -1076,12 +1617,14 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.orchestraActive, run.orchestraPlanHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraPlanToolName)
             }
-            // `nucleic_ask_user` — pre-allowed so the call reaches our handler, which raises the
-            // question card itself. Gating it on the permission path would put an approval prompt in
-            // front of an approval prompt. Present for every non-worker run (see registerNucleicTools).
+            // Human-decision tools are pre-allowed so calls reach their handlers, which raise the
+            // actual question/plan card. Gating them here would put an approval prompt in front of
+            // an approval prompt. Ordinary questions remain supervisor-routed for workers; plan
+            // review is intentionally available to every agent.
             if run.orchestraAskSupervisorHandler == nil {
                 allowedTools.append(MCPApprovalServer.qualifiedAskUserToolName)
             }
+            allowedTools.append(MCPApprovalServer.qualifiedPlanReviewToolName)
             // Supervisor drive/reply tools — pre-allowed so they reach our handlers directly, like the
             // spawner (they suspend/mutate the worker channel, never the permission path).
             if run.orchestraActive, run.orchestraSuperviseHandler != nil {
@@ -1089,6 +1632,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             if run.orchestraActive, run.orchestraReplyToWorkerHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName)
+            }
+            if run.orchestraActive, run.orchestraArchiveSubsessionHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraArchiveSubsessionToolName)
             }
             // Worker-side ask tool — pre-allowed for a machine-spawned worker.
             if run.orchestraAskSupervisorHandler != nil {
@@ -1117,6 +1663,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             args += resumeArgs
             args += run.extraArgs
+            // A permission-time denial is too late to keep a native Task/Agent lifecycle out of the
+            // transcript. Remove both tool names from Claude's built-in set at launch. Append this
+            // after caller-supplied args so an override cannot accidentally restore them.
+            args += NativeSubagentPolicy.claudeLaunchArguments(for: run)
 
             // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
             // run's lifetime — shredded when this `do` block exits, i.e. after the decode loop below
@@ -1138,9 +1688,19 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Spawn on the host, or exec the same `claude` invocation inside the container VM.
             let handle: any ProcessHandle
             if let sandbox, let cspec = run.container, let name = activeContainerName {
+#if os(macOS)
+                // The same transaction was armed before control-plane bringUp; carry it through
+                // exec so the attempt identity and process-unique generation never reset mid-spawn.
+                guard let attempt = spawnAttempt else {
+                    throw BackendError.protocolViolation("Missing container spawn attempt")
+                }
+#endif
                 var env = Self.pinnedChildEnv
                     .merging(cspec.env) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
+#if os(macOS)
+                env[ContainerSpawnPhaseHooks.environmentKey] = attempt.id.uuidString
+#endif
                 // Tell the in-container `git` shim where to report (the host approval server,
                 // reached over the in-guest control bridge) and under which per-session bearer
                 // token. The env is inherited by every git subprocess the agent spawns.
@@ -1174,10 +1734,61 @@ public actor ClaudeCodeBackend: AgentBackend {
                 // Exec inside the running container VM; the returned handle streams the guest
                 // process's stdio over vsock and satisfies the same `ProcessHandle` contract as a
                 // host spawn, so the decode loop below is identical in-container and on the host.
+#if os(macOS)
+                let race = SpawnBoundaryRace<any ProcessHandle>()
+                let boundaryWork = Task {
+                    do {
+                        let spawned = try await sandbox.exec(
+                            name: name, workdir: cspec.workdir, env: env,
+                            argv: [configuration.executable] + args,
+                            uid: cspec.runAsUID, gid: cspec.runAsGID)
+                        if attempt.completeBoundary(handle: spawned) {
+                            _ = race.settle(.success(spawned))
+                        } else {
+                            // Timeout/cancellation already settled the run. A handle which completed
+                            // late must never escape as an orphan.
+                            spawned.sendSignal(SIGKILL)
+                            spawned.forceCloseStreams()
+                        }
+                    } catch {
+                        if let timeout = attempt.completeBoundaryDeadlineFailure(error) {
+                            if race.settle(.failure(timeout)) {
+                                await SpawnAttemptPhaseTimeoutEvents.shared.publish(
+                                    attempt.event(for: timeout))
+                            }
+                        } else if attempt.completeBoundaryFailure() {
+                            _ = race.settle(.failure(error))
+                        }
+                    }
+                    ContainerSpawnPhaseHooks.shared.remove(id: attempt.id)
+                }
+                let boundaryWatchdog = Task {
+                    guard let timeout = await attempt.waitForTimeout(boundaryOnly: true) else { return }
+                    ContainerSpawnPhaseHooks.shared.remove(id: attempt.id)
+                    // Cancel the boundary before delivering the typed failure. ContainerEngine's
+                    // cancellation hook closes streams and kills/deletes a partial process.
+                    boundaryWork.cancel()
+                    if race.settle(.failure(timeout)) {
+                        await SpawnAttemptPhaseTimeoutEvents.shared.publish(attempt.event(for: timeout))
+                    }
+                }
+                handle = try await withTaskCancellationHandler {
+                    defer { boundaryWatchdog.cancel() }
+                    return try await withCheckedThrowingContinuation { race.install($0) }
+                } onCancel: {
+                    if attempt.completeBoundaryFailure() {
+                        ContainerSpawnPhaseHooks.shared.remove(id: attempt.id)
+                        boundaryWork.cancel()
+                        boundaryWatchdog.cancel()
+                        _ = race.settle(.failure(CancellationError()))
+                    }
+                }
+#else
                 handle = try await sandbox.exec(
                     name: name, workdir: cspec.workdir, env: env,
                     argv: [configuration.executable] + args,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
+#endif
             } else {
                 var hostEnv = Self.pinnedChildEnv
                     .merging(run.extraEnv) { _, new in new }
@@ -1232,6 +1843,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 handle = try await processHost.launch(spec)
             }
             self.handle = handle
+            #if os(macOS)
+            if let containerHandle = handle as? ContainerizedProcessHandle,
+               let publisher = containerTurnActivityPublisher {
+                containerHandle.setRawActivityObserver { [weak publisher] nanos in
+                    publisher?.publish(.rawOutput, at: nanos)
+                }
+            }
+            #endif
 
             // 3. Initial prompt over stdin (NDJSON user message).
             if !run.prompt.parts.isEmpty {
@@ -1240,6 +1859,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             if configuration.closeStdinAfterPrompt {
                 handle.closeStdin()
             }
+            #if os(macOS)
+            // The prompt is in flight: the next expected progress is the model stream. This state,
+            // not generic output-idleness, is what makes the 90-second lease eligible to expire.
+            containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
+            #endif
 
             // 4. stderr tail for diagnostics.
             let stderrTail = StderrTail()
@@ -1263,17 +1887,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             // 5. Optional raw native capture (OBSERVABILITY A.5).
             let capture = try makeCaptureFile()
 
-            // 5b. Spawn watchdog (containerized runs only). The first event lands within seconds of
-            // launch, so if NO stdout reaches the decode loop within `firstOutputTimeoutNanos`, the
-            // agent started but its stdio transport stalled — surface a retryable error and kill the
-            // wedged process so the run settles, instead of spinning "Working…" forever. Disarmed by
-            // the first decoded line below; cancelled unconditionally after the loop.
-            let watchdog: Task<Void, Never>? = (run.container != nil)
-                ? Task { [weak self] in
+            // 5b. The macOS transaction was already armed before `sandbox.exec`; after the handle
+            // arrives it continues with the existing 60-second system/init budget. Other container
+            // engines retain the post-exec watchdog until they expose equivalent phase callbacks.
+            let watchdog: Task<Void, Never>?
+            if let attempt = spawnAttempt {
+                watchdog = Task { [weak self] in
+                    guard let timeout = await attempt.waitForTimeout(boundaryOnly: false) else { return }
+                    await self?.reportStalledSpawnIfSilent(
+                        attempt: attempt, timeout: timeout, stderrTail: stderrTail)
+                }
+            } else if run.container != nil {
+                watchdog = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: Self.firstOutputTimeoutNanos)
                     await self?.reportStalledSpawnIfSilent(stderrTail: stderrTail)
                 }
-                : nil
+            } else {
+                watchdog = nil
+            }
 
             // 6. Decode loop — the single consuming task of the native stream.
             let decoder = ClaudeStreamDecoder()
@@ -1285,10 +1916,28 @@ public actor ClaudeCodeBackend: AgentBackend {
             for try await line in handle.stdoutLines {
                 if !sawFirstOutput {
                     sawFirstOutput = true
+                    _ = spawnAttempt?.markFirstOutput()
                     watchdog?.cancel()  // output flows → the spawn isn't stalled
                 }
                 capture?.append(line: line)
                 for decoded in decoder.decode(line: line) {
+                    #if os(macOS)
+                    let decodedAt = DispatchTime.now().uptimeNanoseconds
+                    containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
+                    switch decoded.kind {
+                    case .sessionStarted, .assistantText, .thinking, .toolResult:
+                        containerTurnActivityPublisher?.publish(
+                            .modelStreamOpen, at: decodedAt, expectsActivity: true)
+                    case .toolCallStarted, .toolCallCompleted:
+                        containerTurnActivityPublisher?.publish(
+                            .pendingControl, at: decodedAt, expectsActivity: false)
+                    case .turnCompleted, .runFinished:
+                        containerTurnActivityPublisher?.publish(
+                            .decodedEvent, at: decodedAt, expectsActivity: false)
+                    default:
+                        break
+                    }
+                    #endif
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
@@ -1321,7 +1970,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             // 7. Exit handling: if the CLI died without a result event, synthesize
             //    the run outcome (ADAPTERS §1.5).
             watchdog?.cancel()
-            let exitCode = await handle.wait()
+            // The same wedged guest channel that triggered the spawn timeout can also strand
+            // `wait()`. Containment already killed/deleted the exec and force-closed its streams;
+            // never put settlement back behind that boundary.
+            let exitCode: Int32
+            if spawnStalled {
+                exitCode = -SIGKILL
+            } else {
+                exitCode = await handle.wait()
+            }
             stderrTask.cancel()
             capture?.close()
             if !sawRunFinished {
@@ -1364,6 +2021,23 @@ public actor ClaudeCodeBackend: AgentBackend {
             // closes, and start/resume reuse this same actor. Cleaning up first means a
             // follow-up turn can never overlap and clobber the previous run's handle,
             // bearer token, or container reference.
+            await teardownRun()
+            continuation.finish()
+        } catch let timeout as SpawnAttemptTimeoutError {
+            // The boundary watchdog cancelled/contained the in-flight exec before it resumed this
+            // continuation. Surface the typed phase failure as retryable, never as a thrown terminal
+            // backend error (which would lock the composer and hide the retry path).
+            spawnStalled = true
+            emit(
+                .error(
+                    AgentError(
+                        recoverable: true,
+                        message: timeout.description + " The turn did not start; run it again.")),
+                nativeType: nil)
+            if !sawRunFinished {
+                emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
+            }
+            await approvals.cancelOutstanding(reason: "Container spawn timed out")
             await teardownRun()
             continuation.finish()
         } catch {
@@ -1413,6 +2087,17 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Release everything the just-finished run held: the approval-server bearer token,
     /// the sandbox container (so its idle timer can arm), and the process handle.
     private func teardownRun() async {
+        spawnAttempt?.release()
+        spawnAttempt = nil
+        #if os(macOS)
+        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
+        containerTurnActivityPublisher?.stop()
+        containerTurnActivityPublisher = nil
+        if let registration = attachedContainerRunRegistration {
+            await containerManager?.unregisterContainerAttachedRun(registration)
+            attachedContainerRunRegistration = nil
+        }
+        #endif
         if let serverToken {
             // Unregister only this run's token; a shared control-container server keeps serving the
             // other sessions in the box. The server itself is never stopped here.
@@ -1427,82 +2112,115 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.handle = nil
     }
 
-    /// Spawn-watchdog handler (containerized runs). Fires `firstOutputTimeoutNanos` after launch; if
-    /// the agent STILL hasn't produced any stdout, the spawn has stalled. The CLI's first event only
-    /// comes after it finishes MCP init against the approval server, so total silence this long
-    /// almost always means the container's CONTROL PLANE is wedged (the bridge is down, or a relay
-    /// hop accepts connections it never answers) and the CLI is hanging in MCP connect. Probe that
-    /// path end-to-end and say which hop is dead rather than guessing; when the probe reports a
-    /// dead control plane, QUEUE a recovery (`requestControlPlaneRecovery`) — which waits for the
-    /// container to go idle, re-probes, and only then restarts — so a genuinely bricked box heals
-    /// without an app restart, while a false alarm under load never SIGKILLs the other sessions
-    /// sharing the container. Convert the dead end into an actionable, *recoverable* error (the
-    /// session stays resumable) and SIGKILL the wedged process group so its stdio closes, the
-    /// decode loop ends, and the run settles. No-op if output has since arrived or the run is
-    /// already interrupting/terminating/finished.
+    #if os(macOS)
+    /// Manager-owned emergency replacement settles through the same provider event surface as a
+    /// spawn watchdog. The guard makes delivery idempotent against a concurrently settling run.
+    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
+        let activityEpochIsCurrent = outcome.activityEpoch.map { epoch in
+            containerTurnActivityPublisher?.isCurrentExhaustion(epoch) == true
+        } ?? true
+        guard let registration = attachedContainerRunRegistration,
+              registration.id == outcome.registrationID,
+              registration.containerName == outcome.containerName,
+              registration.generation.generation == outcome.generation,
+              registration.generation.handleID == outcome.handleID,
+              activityEpochIsCurrent,
+              !sawRunFinished,
+              !interruptRequested, !terminating, !spawnStalled
+        else { return }
+        spawnStalled = true
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+        emit(
+            .error(AgentError(recoverable: true, message: outcome.message)),
+            nativeType: nil)
+        sawRunFinished = true
+        emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
+    }
+    #endif
+
+    /// Typed macOS phase watchdog. Containment and retryable error delivery happen before the
+    /// timeout event and before any best-effort status/control-plane diagnostic.
+    private func reportStalledSpawnIfSilent(
+        attempt: SpawnAttempt, timeout: SpawnAttemptTimeoutError, stderrTail: StderrTail
+    ) async {
+        guard let currentAttempt = spawnAttempt, currentAttempt === attempt, !sawFirstOutput,
+            !sawRunFinished, !interruptRequested, !terminating, let handle
+        else { return }
+        spawnStalled = true
+        handle.sendSignal(SIGKILL)
+        handle.forceCloseStreams()
+
+        var message = timeout.description + " The turn did not start; run it again."
+        let tail = stderrTail.joined()
+        if !tail.isEmpty { message += "\n\nLast container stderr:\n\(tail)" }
+        emit(.error(AgentError(recoverable: true, message: message)), nativeType: nil)
+        if !sawRunFinished {
+            sawRunFinished = true
+            emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
+        }
+        await SpawnAttemptPhaseTimeoutEvents.shared.publish(attempt.event(for: timeout))
+        scheduleSpawnDiagnosticsAfterSettlement()
+    }
+
+    /// Compatibility watchdog for container engines which do not yet expose spawn phases. Its
+    /// ordering is the same invariant: contain, deliver the real retryable error, then diagnose.
     private func reportStalledSpawnIfSilent(stderrTail: StderrTail) async {
         guard !sawFirstOutput, !sawRunFinished, !interruptRequested, !terminating,
             let handle
         else { return }
         spawnStalled = true
+        handle.sendSignal(SIGKILL)
+        handle.forceCloseStreams()
         var message =
             "The agent started inside the container but produced no output within "
             + "\(Self.firstOutputTimeoutNanos / 1_000_000_000)s."
         let tail = stderrTail.joined()
         if !tail.isEmpty { message += "\n\nLast container stderr:\n\(tail)" }
-        var controlPlaneDead = false
-        if let name = activeContainerName, let containerManager {
+        message += " This is usually transient; run the turn again."
+        emit(.error(AgentError(recoverable: true, message: message)), nativeType: nil)
+        if !sawRunFinished {
+            sawRunFinished = true
+            emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
+        }
+        scheduleSpawnDiagnosticsAfterSettlement()
+    }
+
+    /// Diagnostics intentionally run out of band after the affected run has its visible error and
+    /// closed streams. A wedged statistics/probe path can no longer delay containment or settlement.
+    private func scheduleSpawnDiagnosticsAfterSettlement() {
+        guard let name = activeContainerName, let containerManager else { return }
+        Task {
             let diagnosis = await containerManager.diagnoseContainerKill(name: name)
+            var controlPlaneDead = false
             if !diagnosis.containerRunning {
-                message += "\n\n(The app's container runtime no longer tracks this container — it "
-                    + "was stopped, restarted, or removed. Run the turn again to start a fresh one.)"
+                containerSpawnLog.error(
+                    "spawn diagnostic container=\(name, privacy: .public) runtime_not_tracking=true")
             } else if diagnosis.probeUnanswered {
                 controlPlaneDead = true
-                message += "\n\n(The container's VM did not answer a status probe even after a "
-                    + "retry — it likely crashed or is severely wedged. A recovery restart has "
-                    + "been queued for when the container is idle; run the turn again.)"
+                containerSpawnLog.error(
+                    "spawn diagnostic container=\(name, privacy: .public) statistics_unanswered=true")
             } else {
                 switch await containerManager.probeControlPlane(name: name) {
                 case .responsive:
-                    message += "\n\n(The container and its control plane are healthy — the agent "
-                        + "process itself never wrote anything. This may be transient; run the "
-                        + "turn again.)"
+                    containerSpawnLog.info(
+                        "spawn diagnostic container=\(name, privacy: .public) control=responsive")
                 case .bridgeUnreachable(let detail):
                     controlPlaneDead = true
-                    message += "\n\n(The container's control bridge is not accepting connections "
-                        + "(\(detail)), so the agent could never reach the approval server and "
-                        + "hung before its first event. A recovery restart has been queued for "
-                        + "when the container is idle — no other session is interrupted. Run the "
-                        + "turn again.)"
+                    containerSpawnLog.error(
+                        "spawn diagnostic container=\(name, privacy: .public) control=bridge_unreachable detail=\(detail, privacy: .public)")
                 case .unresponsive:
                     controlPlaneDead = true
-                    message += "\n\n(The container's control plane accepts connections but never "
-                        + "answers — a wedged relay. The agent hung waiting on it before its "
-                        + "first event. A recovery restart has been queued for when the container "
-                        + "is idle — no other session is interrupted. Run the turn again.)"
+                    containerSpawnLog.error(
+                        "spawn diagnostic container=\(name, privacy: .public) control=unresponsive")
                 case .probeFailed(let why):
-                    message += "\n\n(The container is still running, but the control-plane probe "
-                        + "couldn't run: \(why). Run the turn again.)"
-                }
-                if let kills = diagnosis.oomKills, kills > 0 {
-                    message += " (Kernel OOM kills inside this container so far: \(kills).)"
+                    containerSpawnLog.error(
+                        "spawn diagnostic container=\(name, privacy: .public) control=probe_failed detail=\(why, privacy: .public)")
                 }
             }
-        } else {
-            message += " This is usually transient; run the turn again."
-        }
-        emit(.error(AgentError(recoverable: true, message: message)), nativeType: nil)
-        // Force the wedged process group down, then finish the line streams host-side so the decode
-        // loop ends (EOF) and the run settles even if the guest's wait/stdio RPC is itself stalled.
-        handle.sendSignal(SIGKILL)
-        handle.forceCloseStreams()
-        // Queue recovery off-actor so the run settles immediately. `requestControlPlaneRecovery`
-        // NEVER kills live work: it dedups concurrent requests, waits for the container to go idle
-        // (this run's own busy ref releases when the run settles moments from now), re-probes with
-        // retries, and only restarts a container that is idle AND still dead — a false alarm under
-        // load costs nothing and touches no other session.
-        if controlPlaneDead, let name = activeContainerName, let containerManager {
-            Task.detached { await containerManager.requestControlPlaneRecovery(name: name) }
+            if controlPlaneDead {
+                await containerManager.requestControlPlaneRecovery(name: name)
+            }
         }
     }
 
@@ -1555,6 +2273,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func handleApprovalCall(_ call: MCPApprovalServer.ApprovalCall) async
         -> MCPApprovalServer.Reply
     {
+        #if os(macOS)
+        // The control request reached the host, so transport progress occurred. Its handler may
+        // legitimately wait for a human, and the approved tool may itself be quiet for a long time,
+        // so output silence is not leaseable again until a decoded tool result reopens the model.
+        containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+        #endif
         // Provider-native asynchronous tools feed a synthetic task notification back into the
         // still-open `claude -p` process. If the model has already delivered what reads as its final
         // answer, that late notification starts another model pass and makes the session appear to
@@ -1731,7 +2455,42 @@ public actor ClaudeCodeBackend: AgentBackend {
             + "Nucleic's lifecycle-aware cross-turn wake mechanism."
     }
 
-    // MARK: - Ask-the-user bridge (nucleic_ask_user)
+    // MARK: - Human-decision bridges
+
+    /// Present an agent's Markdown plan through the shared approval coordinator and translate the
+    /// ordinary Nucleic decision back into the plan tool's explicit three-way result.
+    private func handlePlanReviewCall(
+        _ call: MCPApprovalServer.PlanReviewCall
+    ) async -> PlanReviewResult {
+        let request = ApprovalRequest(
+            id: .generate(),
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            toolCallID: nil,
+            toolName: PlanReview.toolName,
+            input: call.input,
+            title: "Review plan",
+            risk: .readOnly,
+            createdAt: configuration.now())
+
+        emit(.approvalRequested(request), nativeType: "mcp/tools/call")
+        let resolved = await approvals.waitForDecision(request)
+        emit(.approvalResolved(resolved), nativeType: nil)
+
+        switch resolved.decision {
+        case .allow, .allowAlways:
+            return .approved
+        case .deny(let reason):
+            if let feedback = PlanReview.revisionFeedback(from: reason) {
+                return .revise(feedback: feedback)
+            }
+            return .denied(
+                message: reason ?? "The user denied the plan. Do not begin implementation.")
+        case .cancelRun:
+            interruptRequested = true
+            handle?.sendSignal(SIGINT)
+            return .denied(message: "The user cancelled the run. Do not begin implementation.")
+        }
+    }
 
     /// Put the agent's multiple-choice questions in front of the human and block until they answer —
     /// Nucleic's provider-neutral `AskUserQuestion`.

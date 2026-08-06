@@ -545,13 +545,15 @@ This is what gives a guest a `metal` compiler, and there is no alternative:
 (falling back to `-downloadPlatform macOS`), and finally a **verification** — resolve `metal` through
 `xcrun` and compile a probe kernel, because `-downloadComponent` can exit 0 with an unusable toolchain.
 
-The license step matters as much as the download: a *copied* Xcode refuses every `xcodebuild`/`xcrun`
-call with *"You have not agreed to the Xcode license agreements"* until root records the agreement, and
-an exec-only agent has no TTY to answer that prompt in. §7⅞ tries `sudo xcodebuild -license accept`,
-then — if the license is still outstanding — drives the interactive `sudo xcodebuild -license` with its
-confirmations pre-fed on stdin (`q`, `agree`), bounded by `run_timeout`. Acceptance is checked
-*functionally* after each attempt, by running `xcodebuild -version` as the agent (exactly what a build
-hits), because `-license accept` can exit 0 having recorded nothing. It also runs
+The license step matters as much as the download: a *copied* Xcode refuses build/first-launch commands
+with *"You have not agreed to the Xcode license agreements"* until root records the agreement, and an
+exec-only agent has no TTY to answer that prompt in. §7⅞ tries `sudo xcodebuild -license accept`, then —
+if the license is still outstanding — drives the interactive `sudo xcodebuild -license` with its
+confirmations pre-fed on stdin (`q`, `agree`), bounded by `run_timeout`. Acceptance is checked after
+each attempt by matching this bundle's `Contents/Resources/LicenseInfo.plist` ID/type to the corresponding
+system-wide `IDELast<Type>LicenseAgreedTo` preference. `xcodebuild -version` is deliberately not the
+probe: Xcode 27 prints its version and exits successfully while its license is still outstanding, and
+`-license accept` can exit 0 having recorded nothing. The provisioner also runs
 `DevToolsSecurity -enable` and adds the agent to the `_developer` group, so the first debug/test run in
 a clone doesn't pop the "Developer Tools Access needs to take control" authentication panel.
 Xcode is a base-publication invariant, not a best-effort extra. Host-side staging errors propagate;

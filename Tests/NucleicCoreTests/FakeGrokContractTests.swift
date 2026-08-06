@@ -90,6 +90,36 @@ import Testing
         #expect(resolvedBy == "phone")
     }
 
+    @Test(.timeLimit(.minutes(1))) func nativePlanExitRequiresExplicitReview() async throws {
+        let executable = productsDirectory.appendingPathComponent("fake-grok").path
+        let sandbox = try makeSandbox(fixture: """
+            {"__fake__":"approval","tool_name":"ExitPlanMode","input":{"plan":"# Plan\\n\\n- Build\\n- Test"},"tool_call_id":"plan_1","expect":"deny"}
+            {"type":"end","stopReason":"end_turn","sessionId":"grok-session-plan"}
+            """)
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let backend = GrokBuildBackend(configuration: .init(executable: executable))
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "grok-plan-review"),
+            worktree: sandbox.worktree.path, prompt: AgentInput(text: "Propose a plan"),
+            model: "grok-build", autoApprove: true,
+            extraEnv: [
+                "FAKE_GROK_FIXTURE": sandbox.fixture.path,
+                "FAKE_GROK_HEADLESS": "1",
+            ])
+
+        var sawReview = false
+        for try await event in backend.start(run) {
+            guard case .approvalRequested(let request) = event.kind else { continue }
+            sawReview = true
+            #expect(PlanReview.isPlanTool(request.toolName))
+            #expect(request.risk == .readOnly)
+            let reason = try #require(PlanReview.revisionReason(feedback: "Add rollback steps."))
+            try await backend.respond(to: request.id, .deny(reason: reason), by: "test")
+        }
+        #expect(sawReview)
+    }
+
     @Test func resumePreservesCapabilitiesAndEffortTranslation() {
         let resume = ResumeSpec(
             sessionID: SessionID(rawValue: "grok-resume"), backendSessionID: "session-1",
@@ -109,6 +139,12 @@ import Testing
         #expect(args.containsSubsequence(["--reasoning-effort", "medium"]))
         #expect(args.containsSubsequence(["--resume", "session-1", "--fork-session"]))
         #expect(!args.contains("stdio"))
+
+        let orchestraArgs = GrokBuildBackend.commandArguments(
+            prompt: "delegate", model: "grok-build", effort: "high",
+            permissionMode: "bypassPermissions", resumeSessionID: nil, fork: false,
+            extraArgs: ["--no-memory"], nativeSubagentsDisabled: true)
+        #expect(Array(orchestraArgs.suffix(2)) == ["--no-memory", "--no-subagents"])
     }
 }
 

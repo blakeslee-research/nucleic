@@ -33,6 +33,16 @@ struct OrchestraSupervisorLockTests {
         }
     }
 
+    private func waitForAsync(
+        _ condition: @escaping () async -> Bool, timeoutMs: Int = 3000
+    ) async {
+        var elapsed = 0
+        while !(await condition()) && elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
+    }
+
     /// A Control project, an Orchestra supervisor chat in it, and the one worker slot already
     /// taken — so every worker spawned afterwards parks instead of running.
     private func makeSupervisor(_ store: AppStore, repo: GitTestRepo) async throws
@@ -100,6 +110,42 @@ struct OrchestraSupervisorLockTests {
         #expect(store.sessionsWaitingForAccess.contains(outsiderID))
         #expect(store.lockWaits[outsiderID]?.holders.map(\.sessionID) == [supervisorID])
         outside.cancel()
+
+        await store.teardownOrchestra(supervisor: supervisorID)
+        store.releaseOrchestraWorkerSlot()
+    }
+
+    /// Although the supervisor is the holder of record, the initiating worker keeps a persisted,
+    /// edit-tagged copy of the lifecycle so its Subagents-panel row can name the lock it caused.
+    @Test func workerLockLifecycleIsAttributedBackToTheWorker() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
+
+        let result = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(
+                task: "edit", prompt: "edit it",
+                files: [OrchestraFileScope(path: "Worker.swift")]),
+            parent: supervisor, project: project)
+        guard case .spawned(let workerID, _, _) = result else {
+            Issue.record("expected .spawned, got \(result)")
+            return
+        }
+
+        #expect(await store.arbitrate(
+            sessionID: workerID, task: "edit", files: ["Worker.swift"],
+            toolUseID: "worker-edit").resolution == .proceed)
+        await waitForAsync { !(await store.subagentLockEvents(for: workerID)).isEmpty }
+
+        let locks = await store.subagentLockEvents(for: workerID)
+        #expect(locks == [NoteLock(state: .acquired, paths: ["Worker.swift"])])
+        let snapshot = try #require(await store.snapshot(workerID, sinceSeq: 0))
+        let attributed = snapshot.recentEvents.compactMap { event -> NoteEvent? in
+            guard case .note(let note) = event.kind, note.lock != nil else { return nil }
+            return note
+        }
+        #expect(attributed.last?.toolCallID == "worker-edit")
 
         await store.teardownOrchestra(supervisor: supervisorID)
         store.releaseOrchestraWorkerSlot()

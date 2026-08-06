@@ -236,12 +236,25 @@ import Testing
     /// points off what the cell would have picked with no pressure at all. A route can be
     /// rebalanced; it can't be downgraded.
     @Test func noRouteLandsOutsideTheMarginalBand() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 10_000
+        let halfway = IntelligenceRouter.Limits.ResetHorizon(
+            resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window)
         let pressures: [IntelligenceRouter.Limits] = [
             .init(),
-            .init(providerUtilization: [.claudeCode: 99, .codex: 0]),
-            .init(providerUtilization: [.claudeCode: 0, .codex: 99]),
-            .init(providerUtilization: [.claudeCode: 50, .codex: 50]),
-            .init(modelUtilization: ["claude-opus-5": 99, "claude-fable-5": 99]),
+            .init(
+                providerUtilization: [.claudeCode: 99, .codex: 0],
+                providerResets: [.claudeCode: halfway, .codex: halfway], asOf: now),
+            .init(
+                providerUtilization: [.claudeCode: 0, .codex: 99],
+                providerResets: [.claudeCode: halfway, .codex: halfway], asOf: now),
+            .init(
+                providerUtilization: [.claudeCode: 60, .codex: 60],
+                providerResets: [.claudeCode: halfway, .codex: halfway], asOf: now),
+            .init(
+                modelUtilization: ["claude-opus-5": 99, "claude-fable-5": 99],
+                modelResets: ["claude-opus-5": halfway, "claude-fable-5": halfway],
+                asOf: now),
         ]
         for purpose in allPurposes {
             for level in allLevels {
@@ -459,25 +472,63 @@ import Testing
         #expect(resolution.reason.contains("usage limit"))
     }
 
-    @Test func availableCapacityBreaksClosePerformanceCall() {
-        // Sol and Opus are close choices for balanced backend work. With Codex's window
-        // nearly consumed and ample Claude quota, preserve the scarce Codex capacity.
+    /// A high utilization percentage by itself says nothing about pressure: without the
+    /// period's length, reset, and snapshot time there is no rate to compare with quota.
+    @Test func utilizationAloneDoesNotCreateQuotaPressure() {
         let limits = IntelligenceRouter.Limits(
-            providerUtilization: [.claudeCode: 10, .codex: 90])
+            providerUtilization: [.claudeCode: 0, .codex: 90])
         let resolution = IntelligenceRouter.route(
             purpose: .backendImpl, level: .balanced,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "claude-opus-5")
-        #expect(resolution.reason.contains("more available quota"))
+        #expect(limits.pacingScore(forModel: "gpt-5.6-sol") == 1)
+        #expect(resolution.model == "gpt-5.6-sol")
     }
 
-    @Test func liveUsageSnapshotsFeedAvailableCapacityScore() {
+    @Test func planSizeMetadataDoesNotCreateQuotaPressure() {
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 0, .codex: 0],
+            planWeights: [.claudeCode: 6, .codex: 2])
+        let resolution = IntelligenceRouter.route(
+            purpose: .backendImpl, level: .balanced,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+
+        #expect(limits.planWeights[.claudeCode] == 6)
+        #expect(resolution.model == "gpt-5.6-sol")
+    }
+
+    /// The sustainable rate is one percentage point of quota per percentage point of elapsed
+    /// time. 50% consumed at 40% elapsed is projected to run out early, so an interchangeable
+    /// model on an on-pace provider takes the work.
+    @Test func usageAheadOfElapsedPeriodCreatesQuotaPressure() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        // Each window resets on its own schedule, well clear of its reset horizon — this test
-        // is about the percentages reaching the score, and a window minutes from rolling over
-        // deliberately reads as capacity the account already has (see the reset tests above).
+        let window: TimeInterval = 10_000
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 10, .codex: 50],
+            providerResets: [
+                .claudeCode: .init(
+                    resetsAt: now.addingTimeInterval(window * 0.8), windowLength: window),
+                .codex: .init(
+                    resetsAt: now.addingTimeInterval(window * 0.6), windowLength: window),
+            ],
+            asOf: now)
+        let resolution = IntelligenceRouter.route(
+            purpose: .backendImpl, level: .balanced,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+
+        #expect(abs(limits.pacingScore(forModel: "gpt-5.6-sol") - 0.8) < 0.000_001)
+        #expect(limits.pacingScore(forModel: "claude-opus-5") == 1)
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.reason.contains("using quota faster than its period is passing"))
+    }
+
+    @Test func liveUsageSnapshotsFeedQuotaPaceScore() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        // The Codex week is only ~29% elapsed but 90% consumed, while Claude's session is 40%
+        // elapsed and 10% consumed. The live reset metadata makes that rate visible to routing.
         let session = now.addingTimeInterval(3 * 3600)
         let weekly = now.addingTimeInterval(5 * 86_400)
         let claude = SubscriptionUsage(
@@ -500,158 +551,75 @@ import Testing
         #expect(limits.modelUtilization["claude-fable-5"] == 80)
     }
 
-    /// Balancing is live at any utilization for an in-band pair — it is not gated behind a
-    /// "nearly exhausted" threshold. Sol (91) and Opus at medium (88) are 3 points apart, so
-    /// a plain 40/60 split is enough to move the route to the cooler provider.
-    @Test func inBandPairsBalanceEvenAtModerateUtilization() {
+    /// Equal-to or below elapsed time is sustainable and therefore neutral. A raw 40/60 split
+    /// must not move an in-band route when both providers are on pace.
+    @Test func onPaceProvidersDoNotRebalanceOnRawUtilization() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 10_000
         let limits = IntelligenceRouter.Limits(
-            providerUtilization: [.claudeCode: 40, .codex: 60])
+            providerUtilization: [.claudeCode: 40, .codex: 60],
+            providerResets: [
+                .claudeCode: .init(
+                    resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window),
+                .codex: .init(
+                    resetsAt: now.addingTimeInterval(window * 0.4), windowLength: window),
+            ],
+            asOf: now)
         let resolution = IntelligenceRouter.route(
             purpose: .backendImpl, level: .balanced,
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "claude-opus-5")
-        #expect(resolution.reason.contains("more available quota"))
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 1) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "gpt-5.6-sol") - 1) < 0.000_001)
+        #expect(resolution.model == "gpt-5.6-sol")
     }
 
-    /// A window nearly consumed but minutes from rolling over is not scarce — it is capacity
-    /// the account is about to be handed back. Percent-remaining alone reads it backwards and
-    /// sheds work off the lane that is about to refill.
-    @Test func imminentResetCreditsTheLaneAboutToRefill() {
+    /// When both providers are under pressure, compare their normalized pace multipliers. A
+    /// provider at 80% usage / 70% elapsed (1.14× pace) is healthier than one at 60% / 40%
+    /// (1.5×), even though the healthier provider has less raw percentage remaining.
+    @Test func multiplePressuredProvidersCompareByNormalizedPace() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        func limits(resetIn seconds: TimeInterval) -> IntelligenceRouter.Limits {
-            IntelligenceRouter.Limits(
-                providerUtilization: [.claudeCode: 90, .codex: 60],
-                providerResets: [.claudeCode: .init(
-                    resetsAt: now.addingTimeInterval(seconds), windowLength: 5 * 3600)],
-                asOf: now)
-        }
-        // Four hours out on a five-hour window isn't "soon": the raw percentages stand, and
-        // the route stays on the lane that actually has more left.
-        let distant = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
-            connected: [.claudeCode, .codex], limits: limits(resetIn: 4 * 3600),
-            fallback: fallback)
-        #expect(distant.model == "gpt-5.6-sol")
-
-        // Five minutes out, the same 90% window is about to come back in full.
-        let imminent = IntelligenceRouter.route(
-            purpose: .backendImpl, level: .balanced,
-            connected: [.claudeCode, .codex], limits: limits(resetIn: 300),
-            fallback: fallback)
-        #expect(imminent.model == "claude-opus-5")
-        // And the note names the reading that flipped it rather than claiming the lane it
-        // chose has more quota, which the percentages plainly contradict.
-        #expect(imminent.reason.contains("quota window resets shortly"))
-        #expect(!imminent.reason.contains("more available quota"))
-    }
-
-    /// Proximity is judged as a fraction of the window, so "about to reset" means the same
-    /// thing on a 5-hour window and a weekly one.
-    @Test func resetProximityScalesWithTheWindowLength() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        func capacity(windowLength: TimeInterval) -> Double {
-            IntelligenceRouter.Limits(
-                providerUtilization: [.claudeCode: 90],
-                providerResets: [.claudeCode: .init(
-                    resetsAt: now.addingTimeInterval(3 * 3600), windowLength: windowLength)],
-                asOf: now
-            ).effectiveCapacity(forModel: "claude-opus-5")
-        }
-        // Three hours before a 5-hour window rolls over you are two hours *into* it — not
-        // close to the end at all, so the 90% reading stands.
-        #expect(capacity(windowLength: 5 * 3600) == 0.1)
-        // The same three hours is the tail of a weekly window, whose horizon is ~17h wide.
-        #expect(capacity(windowLength: 7 * 86_400) > 0.9)
-    }
-
-    /// The credit eases in rather than snapping on, so a route can't chatter as a reset comes
-    /// into view: zero at the horizon, non-decreasing inside it, whole window back at the reset.
-    @Test func resetCreditIsContinuousAndMonotonicAcrossTheHorizon() {
-        let resetsAt = Date(timeIntervalSince1970: 2_000_000)
-        let window: TimeInterval = 5 * 3600
-        let horizon = window * IntelligenceRouter.Limits.resetHorizonFraction
-        func capacity(secondsBeforeReset: TimeInterval) -> Double {
-            IntelligenceRouter.Limits(
-                providerUtilization: [.claudeCode: 80],
-                providerResets: [.claudeCode: .init(resetsAt: resetsAt, windowLength: window)],
-                asOf: resetsAt.addingTimeInterval(-secondsBeforeReset)
-            ).effectiveCapacity(forModel: "claude-opus-5")
-        }
-        let raw = 0.20
-        // Outside the horizon, and exactly on it, the reading is the raw percentage.
-        #expect(capacity(secondsBeforeReset: horizon * 3) == raw)
-        #expect(abs(capacity(secondsBeforeReset: horizon) - raw) < 0.000_001)
-        // Just inside, the credit is still ~0 — smoothstep starts flat, so there is no step.
-        #expect(abs(capacity(secondsBeforeReset: horizon - 1) - raw) < 0.001)
-        // At the reset the whole window reads as free.
-        #expect(abs(capacity(secondsBeforeReset: 0) - 1) < 0.000_001)
-        let samples = stride(from: horizon, through: 0, by: -horizon / 20)
-            .map { capacity(secondsBeforeReset: $0) }
-        #expect(zip(samples, samples.dropFirst()).allSatisfy { $0 <= $1 + 0.000_001 })
-    }
-
-    /// 30% left on Claude Max 20x is far more compute than 30% left on ChatGPT Plus. With both
-    /// plans known, the comparison is of absolute headroom rather than of percentages.
-    @Test func knownPlansCompareAbsoluteHeadroomNotPercentages() {
-        func route(
-            claude: Double, codex: Double, plans: [BackendID: Double]
-        ) -> IntelligenceRouter.Resolution {
-            IntelligenceRouter.route(
-                purpose: .backendImpl, level: .balanced,
-                connected: [.claudeCode, .codex],
-                limits: .init(
-                    providerUtilization: [.claudeCode: claude, .codex: codex],
-                    planWeights: plans),
-                fallback: fallback)
-        }
-        let maxVsPlus: [BackendID: Double] = [.claudeCode: 6, .codex: 2]
-
-        // Both lanes untouched: identical percentages, but not identical amounts of work left.
-        #expect(route(claude: 0, codex: 0, plans: [:]).model == "gpt-5.6-sol")
-        let weighted = route(claude: 0, codex: 0, plans: maxVsPlus)
-        #expect(weighted.model == "claude-opus-5")
-        #expect(weighted.reason.contains("more absolute headroom on this plan"))
-
-        // The bigger plan doesn't win on being bigger once it has actually been spent.
-        #expect(route(claude: 80, codex: 0, plans: maxVsPlus).model == "gpt-5.6-sol")
-    }
-
-    /// A lane whose plan we can't size — team/enterprise pooling, a tier we don't recognize,
-    /// or nothing fetched yet — is never penalized for the missing telemetry.
-    @Test func unknownPlansLeaveTheDecisionExactlyAsItWas() {
-        func route(plans: [BackendID: Double]) -> String {
-            IntelligenceRouter.route(
-                purpose: .backendImpl, level: .balanced,
-                connected: [.claudeCode, .codex],
-                limits: .init(
-                    providerUtilization: [.claudeCode: 40, .codex: 60], planWeights: plans),
-                fallback: fallback
-            ).model
-        }
-        let baseline = route(plans: [:])
-        // One side known is nothing to compare against, so it stays the identity.
-        #expect(route(plans: [.claudeCode: 6]) == baseline)
-        #expect(route(plans: [.codex: 2]) == baseline)
-        // A zero/negative weight is treated as unknown rather than as an empty plan.
-        #expect(route(plans: [.claudeCode: 6, .codex: 0]) == baseline)
-    }
-
-    /// A third lane with no plan of its own sits between the ones we do know, rather than
-    /// above them (which treating it as full-size would do) or below.
-    @Test func unpricedLaneSitsBetweenTheKnownPlans() {
+        let window: TimeInterval = 10_000
         let limits = IntelligenceRouter.Limits(
-            providerUtilization: [.claudeCode: 0, .codex: 0, .grok: 0],
-            planWeights: [.claudeCode: 6, .codex: 2])
-        let claude = limits.effectiveCapacity(forModel: "claude-opus-5")
-        let codex = limits.effectiveCapacity(forModel: "gpt-5.6-sol")
-        let grok = limits.effectiveCapacity(forModel: "grok-4.5")
-        #expect(codex < grok && grok < claude)
+            providerUtilization: [.claudeCode: 80, .codex: 60],
+            providerResets: [
+                .claudeCode: .init(
+                    resetsAt: now.addingTimeInterval(window * 0.3), windowLength: window),
+                .codex: .init(
+                    resetsAt: now.addingTimeInterval(window * 0.6), windowLength: window),
+            ],
+            asOf: now)
+        let resolution = IntelligenceRouter.route(
+            purpose: .backendImpl, level: .balanced,
+            connected: [.claudeCode, .codex], limits: limits,
+            fallback: fallback)
+
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 0.875) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "gpt-5.6-sol") - (2.0 / 3.0)) < 0.000_001)
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.reason.contains("more sustainable quota pace"))
     }
 
-    /// A full window is full: neither an imminent reset nor a generous plan un-blocks it.
-    /// What they do buy is a better explanation — how long the block actually lasts.
+    /// Pressure is period-relative, so the same usage/elapsed fractions compare identically
+    /// for a five-hour session and a weekly allowance.
+    @Test func quotaPaceScalesWithTheWindowLength() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func score(windowLength: TimeInterval) -> Double {
+            IntelligenceRouter.Limits(
+                providerUtilization: [.claudeCode: 50],
+                providerResets: [.claudeCode: .init(
+                    resetsAt: now.addingTimeInterval(windowLength * 0.6),
+                    windowLength: windowLength)],
+                asOf: now
+            ).pacingScore(forModel: "claude-opus-5")
+        }
+        #expect(abs(score(windowLength: 5 * 3600) - 0.8) < 0.000_001)
+        #expect(abs(score(windowLength: 7 * 86_400) - 0.8) < 0.000_001)
+    }
+
+    /// Pacing changes only sub-limit balancing. A full window remains a hard exclusion, and
+    /// its reset metadata still lets the route explain how long that block lasts.
     @Test func exhaustedLanesStayExcludedButSayWhenTheyReturn() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         let claude = SubscriptionUsage(
@@ -663,8 +631,7 @@ import Testing
                 resetsAt: now.addingTimeInterval(3 * 86_400)),
             planType: "pro")
         let limits = IntelligenceRouter.Limits(
-            claudeUsage: claude, codexUsage: codex, claudeRateLimit: nil, now: now,
-            claudePlan: .claude("default_claude_max_20x"), codexPlan: .codex("pro"))
+            claudeUsage: claude, codexUsage: codex, claudeRateLimit: nil, now: now)
 
         #expect(limits.providers == [.claudeCode, .codex])
         #expect(limits.contains(model: "gpt-5.6-sol"))
@@ -676,36 +643,27 @@ import Testing
         #expect(resolution.reason.contains("the first frees up in 2h 14m"))
     }
 
-    /// The live snapshot path records each window's *own* reset, and for Claude specifically
-    /// the reset of whichever window is currently binding — crediting the weekly window's
-    /// distant rollover against a nearly-full session window would read the posture backwards.
-    @Test func liveSnapshotsCarryTheBindingWindowsReset() {
+    /// Claude's two provider periods bind by pace, not by raw utilization. Here the 50%-used
+    /// session is only 40% elapsed and therefore binds over an 80%-used week that is 90% elapsed.
+    @Test func liveSnapshotsSelectTheMostPressuredWindow() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        let sessionReset = now.addingTimeInterval(600)
-        let weeklyReset = now.addingTimeInterval(5 * 86_400)
+        let sessionReset = now.addingTimeInterval(3 * 3600)
+        let weeklyReset = now.addingTimeInterval(0.7 * 86_400)
         let limits = IntelligenceRouter.Limits(
             claudeUsage: SubscriptionUsage(
-                fiveHour: UsageWindow(utilization: 95, resetsAt: sessionReset),
-                sevenDay: UsageWindow(utilization: 30, resetsAt: weeklyReset),
+                fiveHour: UsageWindow(utilization: 50, resetsAt: sessionReset),
+                sevenDay: UsageWindow(utilization: 80, resetsAt: weeklyReset),
                 sevenDayFable: nil,
                 sevenDayOpus: UsageWindow(utilization: 40, resetsAt: weeklyReset),
                 sevenDaySonnet: nil),
             codexUsage: CodexUsage(weekly: CodexUsageWindow(
                 utilization: 50, windowMinutes: 10_080, resetsAt: weeklyReset)),
-            claudeRateLimit: nil, now: now,
-            claudePlan: .claude("default_claude_max_20x"), codexPlan: .codex("plus"))
+            claudeRateLimit: nil, now: now)
 
-        // 95% beats 30%, so the session window binds and its reset is the one recorded.
-        #expect(limits.providerUtilization[.claudeCode] == 95)
+        #expect(limits.providerUtilization[.claudeCode] == 50)
         #expect(limits.providerResets[.claudeCode]?.resetsAt == sessionReset)
         #expect(limits.modelResets["claude-opus-5"]?.resetsAt == weeklyReset)
-        #expect(limits.planWeights[.claudeCode] == 6)
-        #expect(limits.planWeights[.codex] == 2)
-        // Ten minutes from that reset, the lane reads as nearly free again — but the 40% Opus
-        // family window resets days out, so it still caps what the family is worth.
-        let opus = limits.capacityBreakdown(forModel: "claude-opus-5")
-        #expect(opus.raw == 0.05)
-        #expect(abs(opus.credited - 0.6) < 0.000_001)
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 0.8) < 0.000_001)
     }
 
     /// The other half of the cost/benefit rule: a *significant* competence gap keeps the
@@ -713,8 +671,13 @@ import Testing
     /// Opus at 88 against Terra at 79 and Grok at 80 — both far outside the band — so a Claude
     /// account at 99% still routes to Opus rather than downgrading the work.
     @Test func significantCompetenceGapResistsEvenExtremeQuotaPressure() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 10_000
         let limits = IntelligenceRouter.Limits(
-            providerUtilization: [.claudeCode: 99, .codex: 0])
+            providerUtilization: [.claudeCode: 99, .codex: 0],
+            providerResets: [.claudeCode: .init(
+                resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window)],
+            asOf: now)
         let resolution = IntelligenceRouter.route(
             purpose: .writing, level: .balanced,
             connected: [.claudeCode, .codex, .grok], limits: limits,
@@ -722,23 +685,28 @@ import Testing
 
         #expect(resolution.model == "claude-opus-5")
         #expect(resolution.competence == 88)
-        #expect(!resolution.reason.contains("more available quota"))
+        #expect(!resolution.reason.contains("using quota faster"))
     }
 
     /// The specialist cells are no exception once the gap is genuinely marginal: Fable at 98
     /// and Sol at 94 sit exactly on the band edge, so a nearly-exhausted Claude window is a
     /// real reason to take the equivalent route on the idle provider. Grok, 15 points back,
     /// is never in that conversation.
-    @Test func marginalSpecialistGapYieldsToAnExhaustedProvider() {
+    @Test func marginalSpecialistGapYieldsToAPressuredProvider() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 10_000
         let limits = IntelligenceRouter.Limits(
-            providerUtilization: [.claudeCode: 95, .codex: 0])
+            providerUtilization: [.claudeCode: 95, .codex: 0],
+            providerResets: [.claudeCode: .init(
+                resetsAt: now.addingTimeInterval(window * 0.5), windowLength: window)],
+            asOf: now)
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .max,
             connected: [.claudeCode, .codex, .grok], limits: limits,
             fallback: fallback)
 
         #expect(resolution.model == "gpt-5.6-sol")
-        #expect(resolution.reason.contains("more available quota"))
+        #expect(resolution.reason.contains("using quota faster than its period is passing"))
 
         // With both providers fresh, the specialist cell still holds its rank.
         let rested = IntelligenceRouter.route(
@@ -762,6 +730,22 @@ import Testing
         #expect(
             abs((limits.availableCapacity(forModel: "gpt-5.6-sol") ?? -1) - 0.8)
                 < 0.000_001)
+    }
+
+    @Test func modelFamilyWindowCanCreatePressureWithinAnOnPaceProvider() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let window: TimeInterval = 10_000
+        let limits = IntelligenceRouter.Limits(
+            providerUtilization: [.claudeCode: 10],
+            modelUtilization: ["claude-opus-5": 50],
+            providerResets: [.claudeCode: .init(
+                resetsAt: now.addingTimeInterval(window * 0.8), windowLength: window)],
+            modelResets: ["claude-opus-5": .init(
+                resetsAt: now.addingTimeInterval(window * 0.6), windowLength: window)],
+            asOf: now)
+
+        #expect(abs(limits.pacingScore(forModel: "claude-opus-5") - 0.8) < 0.000_001)
+        #expect(limits.pacingScore(forModel: "claude-sonnet-5") == 1)
     }
 
     @Test func quotaTemporarilyOverridesProviderPin() {

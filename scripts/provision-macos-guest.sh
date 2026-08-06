@@ -1021,27 +1021,49 @@ else
 
   # ── License agreement ───────────────────────────────────────────────────────────────────────────
   # A just-copied Xcode.app is NOT usable: until the agreement is recorded (by root, system-wide in
-  # /Library/Preferences/com.apple.dt.Xcode), EVERY xcodebuild/xcrun call — and the GUI — stops at
+  # /Library/Preferences/com.apple.dt.Xcode), build/first-launch commands — and the GUI — stop at
   # "You have not agreed to the Xcode license agreements", and an agent exec has no TTY to answer
   # that prompt in. So accept it HERE, once per base, and PROVE it took.
   #
-  # The proof is functional, not an exit code: `xcodebuild -version` run as the agent (NOT root) is
-  # exactly what a build hits, and it fails while the license is outstanding. Probe with it after
-  # every attempt — `-license accept` can exit 0 having recorded nothing.
+  # Do NOT use `xcodebuild -version` as the proof. Xcode 27 prints its version and exits 0 even when
+  # that Xcode's license is still outstanding; that false positive skips acceptance, then
+  # `-runFirstLaunch` stops at the license gate. Instead, read the license ID/type declared by THIS
+  # bundle and require the corresponding system-wide agreement value to match it exactly. (For
+  # example, Xcode 27 beta declares Beta/EA2002 and records IDELastBetaLicenseAgreedTo=EA2002.) Probe
+  # that exact state after every attempt — `-license accept` can exit 0 having recorded nothing.
   #
-  # But separate the TWO ways that probe can fail. An outstanding license is a nonzero EXIT; a bundle
-  # whose bytes didn't survive being copied here is a SIGNAL — the kernel's code-signing check kills
-  # xcodebuild on exec ("Killed: 9"), and no amount of `-license accept` will ever change that. Reading
-  # the second as the first is what made a damaged Xcode report itself as an unaccepted license, and
-  # sent the operator to run `xcodebuild -license accept` against a bundle that cannot run at all.
-  xcode_run_status() {
+  # Keep executable integrity as a separate probe. A bundle whose bytes didn't survive being copied
+  # here is killed by a SIGNAL when xcodebuild starts — the kernel's code-signing check prints
+  # "Killed: 9" — and no amount of `-license accept` will ever change that. Reading the signal as a
+  # license failure is what once sent operators to accept a license against a bundle that could not
+  # run at all. A zero/nonzero ordinary exit is irrelevant to the exact preference check below.
+  xcode_binary_status() {
     local rc=0
     "$XCODE_DEVDIR/usr/bin/xcodebuild" -version >/dev/null 2>&1 || rc=$?
     printf '%s' "$rc"
   }
-  xcode_license_ok() { [ "$(xcode_run_status)" -eq 0 ]; }
 
-  XCODE_RUN_RC="$(xcode_run_status)"
+  XCODE_LICENSE_INFO="$XCODE_APP/Contents/Resources/LicenseInfo.plist"
+  XCODE_LICENSE_ID="$(/usr/libexec/PlistBuddy -c 'Print :licenseID' \
+    "$XCODE_LICENSE_INFO" 2>/dev/null || true)"
+  XCODE_LICENSE_TYPE="$(/usr/libexec/PlistBuddy -c 'Print :licenseType' \
+    "$XCODE_LICENSE_INFO" 2>/dev/null || true)"
+  XCODE_LICENSE_PREF=""
+  # Apple currently ships GM, Beta, and PTR licenses. Derive the preference name instead of fixing
+  # those three in a case statement, but accept only a plain alphabetic type before interpolating it.
+  case "$XCODE_LICENSE_TYPE" in
+    "" | *[!A-Za-z]*) ;;
+    *) XCODE_LICENSE_PREF="IDELast${XCODE_LICENSE_TYPE}LicenseAgreedTo" ;;
+  esac
+  xcode_license_ok() {
+    local agreed
+    [ -n "$XCODE_LICENSE_ID" ] && [ -n "$XCODE_LICENSE_PREF" ] || return 1
+    agreed="$(/usr/bin/defaults read /Library/Preferences/com.apple.dt.Xcode \
+      "$XCODE_LICENSE_PREF" 2>/dev/null || true)"
+    [ "$agreed" = "$XCODE_LICENSE_ID" ]
+  }
+
+  XCODE_RUN_RC="$(xcode_binary_status)"
   if [ "$XCODE_RUN_RC" -ge 128 ]; then
     echo "    ✗ $XCODE_APP is DAMAGED: xcodebuild is killed by signal $((XCODE_RUN_RC - 128)) on" >&2
     echo "      launch, so its code signature no longer validates — the bundle did not survive being" >&2
@@ -1053,6 +1075,11 @@ else
   if xcode_license_ok; then
     echo "    ✓ Xcode license already accepted."
   else
+    if [ -z "$XCODE_LICENSE_ID" ] || [ -z "$XCODE_LICENSE_PREF" ]; then
+      echo "    ✗ could not read a supported license ID/type from $XCODE_LICENSE_INFO." >&2
+      echo "      Refusing to guess whether this Xcode's license is accepted." >&2
+      exit 1
+    fi
     # 1. The documented non-interactive verb.
     run_timeout 300 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -license accept >/dev/null 2>&1 || true
     if xcode_license_ok; then

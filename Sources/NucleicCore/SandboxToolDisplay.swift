@@ -69,8 +69,10 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraPlanToolName:           "Delegation plan"
         case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising subagents"
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to subagent"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive subagent"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Question for supervisor"
         case MCPApprovalServer.askUserToolName:                 "Question for you"
+        case MCPApprovalServer.planReviewToolName:              "Plan review"
         case MCPApprovalServer.meshSendMessageToolName:         "Mesh message"
         case MCPApprovalServer.meshSubscribeTopicToolName:      "Mesh topic"
         case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message"
@@ -111,10 +113,12 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to subagents…"
         case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on subagents…"
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a subagent…"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a subagent…"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Asking the supervisor…"
         // Both of these park the session on a human, which is the one thing a "working" row that
         // said "Running…" would hide: nothing is going to move until someone answers.
         case MCPApprovalServer.askUserToolName:                 "Waiting on your answer…"
+        case MCPApprovalServer.planReviewToolName:              "Waiting for plan review…"
         case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message…"
         case MCPApprovalServer.meshSendMessageToolName:         "Sending a mesh message…"
         case MCPApprovalServer.meshSubscribeTopicToolName:      "Subscribing to a topic…"
@@ -147,8 +151,10 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraPlanToolName:           ("delegateplan", "Delegated a plan")
         case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on subagents")
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a subagent")
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a subagent")
         case MCPApprovalServer.orchestraAskSupervisorToolName:  ("asksupervisor", "Asked the supervisor")
         case MCPApprovalServer.askUserToolName:                 ("askuser", "Asked you")
+        case MCPApprovalServer.planReviewToolName:              ("planreview", "Presented a plan")
         case MCPApprovalServer.meshSendMessageToolName:         ("meshsend", "Sent a mesh message")
         case MCPApprovalServer.meshSubscribeTopicToolName:      ("meshsubscribe", "Subscribed to a topic")
         case MCPApprovalServer.meshWaitForMessageToolName:      ("meshwait", "Waited for a mesh message")
@@ -177,9 +183,11 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraPlanToolName:           "person.3.sequence"
         case MCPApprovalServer.orchestraSuperviseToolName:      "eye"
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "arrowshape.turn.up.left"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "archivebox"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "questionmark.bubble"
         // Distinct from the supervisor's bubble: this one is pointed at a person.
         case MCPApprovalServer.askUserToolName:                 "person.crop.circle.badge.questionmark"
+        case MCPApprovalServer.planReviewToolName:              "list.bullet.clipboard"
         case MCPApprovalServer.meshSendMessageToolName:         "paperplane"
         case MCPApprovalServer.meshSubscribeTopicToolName:      "dot.radiowaves.left.and.right"
         case MCPApprovalServer.meshWaitForMessageToolName:      "tray.and.arrow.down"
@@ -255,6 +263,9 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraReplyToWorkerToolName:
             return arg("reply").map(singleLine)
 
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName:
+            return arg("worker_id").map(singleLine)
+
         case MCPApprovalServer.orchestraAskSupervisorToolName:
             return arg("question").map(singleLine)
 
@@ -262,6 +273,9 @@ public enum SandboxToolDisplay {
         // fallback would print.
         case MCPApprovalServer.askUserToolName:
             return questionSummary(input)
+
+        case MCPApprovalServer.planReviewToolName:
+            return arg("plan").map(singleLine)
 
         case MCPApprovalServer.meshSendMessageToolName:
             return messageSummary(input)
@@ -378,20 +392,27 @@ public enum SandboxToolDisplay {
         return "\(op) — \(subject)"
     }
 
-    /// A delegation plan as "7 tasks in 3 batches", falling back to the plan prose when the call
-    /// carries no batches. The shape — how much work is fanning out, and in how many waves — is
-    /// what makes one plan call different from another; the prose is the card's body.
+    /// A delegation plan as "7 tasks · 2 batches · 1 sequence", falling back to its prose when it
+    /// carries no work groups. The shape distinguishes parallel fan-out from dependency chains.
     private static func planSummary(_ input: JSONValue) -> String? {
         let batches = input["batches"]?.arrayValue ?? []
-        let tasks = batches.reduce(0) { $0 + ($1["tasks"]?.arrayValue?.count ?? 0) }
+        let sequences = input["sequences"]?.arrayValue ?? []
+        let tasks = (batches + sequences).reduce(0) {
+            $0 + ($1["tasks"]?.arrayValue?.count ?? 0)
+        }
         guard tasks > 0 else {
             guard let plan = input["plan"]?.stringValue else { return nil }
             let trimmed = plan.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : singleLine(trimmed)
         }
-        let taskPhrase = "\(tasks) task\(tasks == 1 ? "" : "s")"
-        guard batches.count > 1 else { return taskPhrase }
-        return "\(taskPhrase) in \(batches.count) batches"
+        var parts = ["\(tasks) task\(tasks == 1 ? "" : "s")"]
+        if batches.count > 1 || (!batches.isEmpty && !sequences.isEmpty) {
+            parts.append("\(batches.count) batch\(batches.count == 1 ? "" : "es")")
+        }
+        if !sequences.isEmpty {
+            parts.append("\(sequences.count) sequence\(sequences.count == 1 ? "" : "s")")
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// An `nucleic_ask_user` call as the question itself — the thing the user is about to be asked,
