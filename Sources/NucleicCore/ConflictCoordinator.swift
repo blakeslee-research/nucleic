@@ -23,7 +23,12 @@ public actor ConflictCoordinator {
         sessionID: SessionID, task: String, files: [String], toolUseID: String? = nil
     ) async -> ArbitrationOutcome {
         guard let arbiter else { return ArbitrationOutcome(.noConflict) }
-        return await arbiter.arbitrate(sessionID: sessionID, task: task, files: files, toolUseID: toolUseID)
+        let attempt = await LockWaitRecoveryMonitor.shared.begin(
+            sessionID: sessionID, task: task, files: files)
+        let outcome = await arbiter.arbitrate(
+            sessionID: sessionID, task: task, files: files, toolUseID: toolUseID)
+        await LockWaitRecoveryMonitor.shared.finish(attempt, outcome: outcome)
+        return outcome
     }
 
     /// Take the file locks a raw-shell write needs *before* the command runs — the Bash-tool twin
@@ -45,9 +50,9 @@ public actor ConflictCoordinator {
             return .deny(reason)
         }
         let writes = WorktreeMutationGuard.lockableWrites(command: command, workdir: workdir)
-        guard !writes.isEmpty, let arbiter else { return .clear }
-        let outcome = await arbiter.arbitrate(
-            sessionID: sessionID, task: "", files: writes, toolUseID: toolUseID)
+        guard !writes.isEmpty, arbiter != nil else { return .clear }
+        let outcome = await arbitrate(
+            sessionID: sessionID, task: command, files: writes, toolUseID: toolUseID)
         switch outcome.resolution {
         // A refusal that came with its own notice explains itself precisely (an Orchestra worker
         // writing outside its assigned file scope, LOCKING §11.3) — use it instead of the generic

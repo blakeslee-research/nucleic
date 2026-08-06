@@ -742,6 +742,82 @@ struct AppStoreTests {
         #expect(granted?.resolution == .proceed)
     }
 
+    /// If an agent turn ends while its edit gate is still queued, the queue becomes an
+    /// availability monitor. Granting that exact attempt silently resumes the native conversation
+    /// so the intended edit is retried instead of disappearing with the timed-out tool request.
+    @Test func stoppedLockWaitRestartsWhenLockBecomesAvailable() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let stopWaitingTurn = TestGate()
+        let askerBackend = LockedBox<ScriptedBackend?>(nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            let turn = LockedBox(0)
+            let worktree = session.worktreePath ?? ""
+            let backend = ScriptedBackend { emitter, _ in
+                let number = turn.get() + 1
+                turn.set(number)
+                emitter.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "lock-monitor", model: "m", cwd: worktree,
+                    toolNames: ["Write"])))
+                if session.title == "asker", number == 1 {
+                    await stopWaitingTurn.wait()
+                    emitter.emit(.assistantText(TextChunk(
+                        messageID: "gave-up", text: "The lock wait took too long; stopping.",
+                        isPartial: false)))
+                } else if session.title == "asker" {
+                    try? "retried after wake\n".write(
+                        toFile: (worktree as NSString).appendingPathComponent("shared.txt"),
+                        atomically: true, encoding: .utf8)
+                    emitter.emit(.fileChange(FileChange(path: "shared.txt", kind: .add)))
+                }
+                emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+            if session.title == "asker" { askerBackend.set(backend) }
+            return backend
+        }
+        await store.activateConflictArbitration()
+        let recoveryCoordinator = ConflictCoordinator()
+        await recoveryCoordinator.setArbiter(store)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let holder = try await store.createSession(in: project, title: "holder", prompt: "")
+        let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
+        await waitFor { store.summaries.first { $0.id == asker }?.status == .running }
+
+        #expect(await store.arbitrate(
+            sessionID: holder, task: "hold shared", files: ["shared.txt"]).resolution == .proceed)
+        let arbitration = Task {
+            await recoveryCoordinator.arbitrate(
+                sessionID: asker, task: "replace the shared greeting", files: ["shared.txt"])
+        }
+        await waitFor { store.sessionsWaitingForAccess.contains(asker) }
+
+        await stopWaitingTurn.open()
+        await waitFor {
+            store.summaries.first { $0.id == asker }?.disposition == .waitingBackground
+        }
+        #expect(store.sessionsWaitingForAccess.contains(asker))
+
+        await store.forceReleaseLocks(holder)
+        #expect((await withTimeout { await arbitration.value })?.resolution == .proceed)
+        let worktree = try #require(
+            await store.sessions(for: project.id).first { $0.id == asker }?.worktreePath)
+        await waitFor { repo.read("shared.txt", in: worktree) == "retried after wake\n" }
+        #expect(repo.read("shared.txt", in: worktree) == "retried after wake\n")
+        let prompt = askerBackend.get()?.lastResume?.prompt?.plainText ?? ""
+        #expect(prompt.contains("[Nucleic lock monitor]"))
+        #expect(prompt.contains("replace the shared greeting"))
+        #expect(prompt.contains("Re-read"))
+    }
+
     /// A contended edit parks LOUDLY: the blocked chat gets a VISIBLE transcript note (not the
     /// default-hidden `lockEvent` class) naming the contended file and the holding chat, plus
     /// banner state (`lockWaits`) carrying files + holders for the in-chat contention banner.

@@ -1249,6 +1249,7 @@ public actor SessionController {
         guard runTask == nil, !preparingTurn, !switchingEngine else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
@@ -1295,6 +1296,7 @@ public actor SessionController {
               let backendSessionID = session.backendSessionID else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
@@ -1477,6 +1479,7 @@ public actor SessionController {
         _ input: AgentInput, restartingAfterAutoship: Bool
     ) async {
         preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
@@ -1531,6 +1534,19 @@ public actor SessionController {
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserChunk: nil)
         }
+    }
+
+    /// Deliver a machine-generated continuation after the current backend stream has fully closed.
+    /// A terminal event reaches observers slightly before `finishRun` clears `runTask`; queuing an
+    /// automatic wake in that gap is normally fine, but an errored run deliberately discards its
+    /// pending queue. Awaiting the captured run makes monitor and lock wakes reliable after any
+    /// ending. If another turn starts in the handoff window, ordinary `sendInput` semantics queue
+    /// this continuation behind it instead of racing it.
+    public func sendInputAfterCurrentRun(
+        _ input: AgentInput, echoToTranscript: Bool = true
+    ) async throws {
+        if let activeRun = runTask { await activeRun.value }
+        try await sendInput(input, echoToTranscript: echoToTranscript)
     }
 
     // MARK: - In-place engine switch
@@ -1842,6 +1858,7 @@ public actor SessionController {
     /// next message", not "session over".
     private func derivedStatus(_ current: SessionStatus, _ kind: AgentEvent.Kind) -> SessionStatus {
         if conversational, case .runFinished(let finished) = kind {
+            if finished.waitingOnBackground { return .awaitingInput }
             switch finished.outcome {
             case .completed, .interrupted, .maxTurns: return .awaitingInput
             case .errored: return .error
@@ -2145,6 +2162,7 @@ public actor SessionController {
     }
 
     public func shutdown() async {
+        await LockWaitRecoveryMonitor.shared.unregister(session.id)
         runTask?.cancel()
         await backend.shutdown()
         if !session.status.isTerminal {
@@ -2364,7 +2382,8 @@ public actor SessionController {
     }
 
     private func ingest(_ incoming: AgentEvent) async {
-        let event = eventMarkingQueuedInterruption(incoming)
+        let queuedEvent = eventMarkingQueuedInterruption(incoming)
+        let event = await eventMarkingLockWait(queuedEvent)
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
         let canonical: AgentEvent
         do {
@@ -2484,6 +2503,23 @@ public actor SessionController {
                 totalUsage: finished.totalUsage, durationMs: finished.durationMs,
                 waitingOnBackground: finished.waitingOnBackground,
                 interruptionReason: .sendQueuedMessages)))
+    }
+
+    /// A blocking edit gate can outlive the provider turn which called it. Convert that turn-end
+    /// into the same structural background-wait signal used by `nucleic_monitor`; AppStore then
+    /// suppresses Done/autoship/teardown while the lock queue watches for the availability edge.
+    private func eventMarkingLockWait(_ event: AgentEvent) async -> AgentEvent {
+        guard case .runFinished(let finished) = event.kind,
+              await LockWaitRecoveryMonitor.shared.turnStopped(sessionID: session.id)
+        else { return event }
+        return AgentEvent(
+            sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+            nativeType: event.nativeType,
+            kind: .runFinished(RunFinished(
+                outcome: finished.outcome, finalText: finished.finalText,
+                totalUsage: finished.totalUsage, durationMs: finished.durationMs,
+                waitingOnBackground: true,
+                interruptionReason: finished.interruptionReason)))
     }
 
     /// Resolve every approval still pending now that the run has ended. With the backend
