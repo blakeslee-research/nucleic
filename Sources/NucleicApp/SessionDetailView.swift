@@ -1098,6 +1098,10 @@ struct SessionDetailView: View {
         routedResolution(for: sliderIntelligenceLevelPreview ?? sliderIntelligenceLevel)
     }
 
+    private var awaitingInitialModelSelection: Bool {
+        store.isAwaitingModelSelection(store.openSessionID)
+    }
+
     private var sessionPreviewOrchestraActive: Bool {
         sliderOrchestraPreview ?? sliderOrchestraSelected
     }
@@ -1155,7 +1159,8 @@ struct SessionDetailView: View {
     /// The resolved route spoken as part of the rail's accessibility value — the same fact the
     /// subtext below it renders, carried on the control so assistive tech needn't go find it.
     private var sessionRouteAccessibilityDescription: String {
-        "\(ModelCatalog.displayName(sessionPreviewModel)), "
+        if awaitingInitialModelSelection { return "Selecting model" }
+        return "\(ModelCatalog.displayName(sessionPreviewModel)), "
             + "\(ModelCatalog.effortNoun(for: sessionPreviewModel)) "
             + ModelCatalog.effortDisplayName(sessionPreviewEffort)
     }
@@ -1165,9 +1170,13 @@ struct SessionDetailView: View {
     private var sessionRouteSelectionPreview: some View {
         let model = sessionPreviewModel
         let effort = sessionPreviewEffort
-        return IntelligenceRoutePreview(model: model, effort: effort, isPending: false)
+        return IntelligenceRoutePreview(
+            model: awaitingInitialModelSelection ? nil : model,
+            effort: awaitingInitialModelSelection ? nil : effort,
+            isPending: awaitingInitialModelSelection)
             .overlay {
-                if !sessionPreviewOrchestraActive, composerModelOverride == nil {
+                if !awaitingInitialModelSelection,
+                   !sessionPreviewOrchestraActive, composerModelOverride == nil {
                     Menu {
                         sessionRouteSelectionMenu(currentModel: model, currentEffort: effort)
                     } label: {
@@ -3154,7 +3163,10 @@ struct SessionDetailView: View {
     }
 
     /// Whether there is content and a usable routed destination.
-    private var canSend: Bool { hasSendableContent && routedRouteAvailable }
+    private var canSend: Bool {
+        hasSendableContent && routedRouteAvailable
+            && !awaitingInitialModelSelection
+    }
 
     /// A little ink in the composer's glass — see `ComposerGlass`, shared with the floating
     /// new-chat composer so the two cards read as the same surface.
@@ -3553,7 +3565,8 @@ struct SessionDetailView: View {
                                 // mode holds for the chat's life — so the rail has nothing left to
                                 // move. It stays visible (parked on the Orchestra node) so the
                                 // chat still reads as orchestrated.
-                                enabled: !isArchived && !isOrchestra && composerModelOverride == nil,
+                                enabled: !awaitingInitialModelSelection
+                                    && !isArchived && !isOrchestra && composerModelOverride == nil,
                                 orchestraAvailable: isControlProject,
                                 animationsSettled: !transcriptSettling,
                                 composerText: draft,
@@ -3577,6 +3590,7 @@ struct SessionDetailView: View {
                             modelMenu
                             effortMenu
                         }
+                        .disabled(awaitingInitialModelSelection)
                     }
                 }
                 // Keep the rail/caption aggregate in place while the single-line controls use

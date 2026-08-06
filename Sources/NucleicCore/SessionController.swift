@@ -1901,6 +1901,41 @@ public actor SessionController {
 
     // MARK: - Config (applies to subsequent turns)
 
+    /// Finish configuring a newly-created chat whose automatic model route was still pending when
+    /// the user pressed Send. The transcript/controller already exist so the UI can reveal them,
+    /// but no user event or backend run may have started yet. Replacing the provisional backend in
+    /// that narrow window makes the resolved model the chat's creation-time engine rather than a
+    /// context switch.
+    func configureUnstartedSession(
+        model: String?, effort: String?, backendID: BackendID,
+        backend newBackend: any AgentBackend, routingNote: RoutingNote?
+    ) async -> Bool {
+        guard runTask == nil, !preparingTurn, history.isEmpty,
+              userTurnCount == 0, session.backendSessionID == nil
+        else {
+            return false
+        }
+
+        // This is still creation-time configuration, so keep line 0 truthful. `truncate` also
+        // leaves the writer positioned immediately after the rewritten header for the first event.
+        try? await transcript.truncate(to: [], header: SessionHeader(
+            sessionID: session.id, backend: backendID,
+            worktree: session.worktreePath ?? "", model: model,
+            createdAt: session.createdAt, revertEpoch: session.revertEpoch))
+
+        await backend.shutdown()
+        backend = newBackend
+        session.setBackendFromController(backendID)
+        session.model = model
+        session.effort = effort
+        session.routedPurpose = routingNote?.purpose.rawValue
+        session.routedLevel = routingNote?.level.rawValue
+        session.routedReason = routingNote?.reason
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+        return true
+    }
+
     public func rename(_ title: String) async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }

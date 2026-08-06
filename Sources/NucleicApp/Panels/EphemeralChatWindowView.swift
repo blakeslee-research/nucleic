@@ -88,6 +88,9 @@ struct EphemeralChatWindowView: View {
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
     private var saved: Bool { store.isEphemeralSaved(sessionID) }
+    private var awaitingInitialModelSelection: Bool {
+        store.isAwaitingModelSelection(sessionID)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -170,7 +173,9 @@ struct EphemeralChatWindowView: View {
                         })
                             .id(item.id)
                     }
-                    if model.isWorking {
+                    if awaitingInitialModelSelection {
+                        WorkingIndicator(text: "Selecting model…").id(Self.workingID)
+                    } else if model.isWorking {
                         WorkingIndicator(text: "Working…").id(Self.workingID)
                     }
                     Color.clear.frame(height: 1).id(Self.bottomID)
@@ -192,7 +197,8 @@ struct EphemeralChatWindowView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ChatInputField(
                     text: $draft, placeholder: "Message the scratch agent…",
-                    submitMode: submitMode, isEnabled: model.loaded,
+                    submitMode: submitMode,
+                    isEnabled: model.loaded && !awaitingInitialModelSelection,
                     height: $composerHeight, onSend: { _ in send() })
                     .frame(height: composerHeight)
                     .padding(8)
@@ -202,7 +208,7 @@ struct EphemeralChatWindowView: View {
                 VStack(spacing: 6) {
                     Button { send() } label: { SubmitKeyIcon(mode: submitMode) }
                         .buttonStyle(.plain)
-                        .disabled(!hasStashableDraft)
+                        .disabled(!hasStashableDraft || awaitingInitialModelSelection)
                     Divider()
                     PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
                 }

@@ -209,6 +209,80 @@ struct AppStoreTests {
         #expect(scratch.ephemeral)
     }
 
+    @Test func pendingModelSelectionRevealsTranscriptBeforeStartingSelectedBackend() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let selectionGate = TestGate()
+        let backends = LockedBox([ScriptedBackend]())
+        let database = try GRDBMetadataStore(path: nil)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let store = AppStore(
+            database: database, worktrees: GitWorktreeManager(),
+            transcriptsDir: transcriptsDir
+        ) { _ in
+            let backend = ScriptedBackend { emitter, _ in
+                emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+            var created = backends.get()
+            created.append(backend)
+            backends.set(created)
+            return backend
+        }
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let routing = RoutingNote(
+            purpose: .review, level: .deep, reason: "Review · Deep. delayed test route")
+
+        let id = try #require(await store.startChatAwaitingModelSelection(
+            in: project, message: "Review the authentication flow",
+            resolveModel: {
+                await selectionGate.wait()
+                return PendingChatModelSelection(
+                    model: "gpt-5.6-sol", effort: "max", routing: routing)
+            }))
+
+        // Creation does not wait for the model: the new empty transcript is selected while the
+        // provisional backend remains completely unstarted.
+        #expect(store.openSessionID == id)
+        #expect(store.isAwaitingModelSelection(id))
+        let pending = try #require(await store.liveSnapshot(id))
+        #expect(pending.session.status == .awaitingInput)
+        #expect(await store.liveTranscript(id) == [])
+        let provisionalBackend = try #require(backends.get().first)
+        #expect(provisionalBackend.lastRun == nil)
+
+        await selectionGate.open()
+        await waitFor {
+            !store.isAwaitingModelSelection(id)
+                && backends.get().contains { $0.lastRun?.model == "gpt-5.6-sol" }
+        }
+        await store.awaitOpenSessionSettled()
+
+        let activated = try #require(await store.liveSnapshot(id))
+        #expect(activated.session.backend == .codex)
+        #expect(activated.session.model == "gpt-5.6-sol")
+        #expect(activated.session.effort == "max")
+        #expect(activated.session.routedPurpose == PromptPurpose.review.rawValue)
+        #expect(provisionalBackend.shutdownCount == 1)
+        let selectedBackend = try #require(backends.get().last)
+        #expect(selectedBackend.lastRun?.prompt.plainText == "Review the authentication flow")
+        #expect(selectedBackend.lastRun?.model == "gpt-5.6-sol")
+        #expect(selectedBackend.lastRun?.effort == "max")
+
+        let (header, events) = try TranscriptReader(
+            url: URL(fileURLWithPath: activated.session.transcriptPath)).read()
+        #expect(header.backend == .codex)
+        #expect(header.model == "gpt-5.6-sol")
+        #expect(events.contains { event in
+            if case .userText(let text) = event.kind {
+                return text.text == "Review the authentication flow"
+            }
+            return false
+        })
+    }
+
     @Test func remoteIntelligenceStartPreservesDisplayedConcretePair() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

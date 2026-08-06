@@ -628,6 +628,10 @@ public final class AppStore: ConflictArbiter {
     private var answeredApprovalIDs: Set<ApprovalID> = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
+    /// Newly-created local chats whose opening prompt is parked while automatic routing finishes.
+    /// Their transcript can be shown immediately, but another composer send must not race the
+    /// creation-time backend replacement.
+    public private(set) var sessionsAwaitingModelSelection: Set<SessionID> = []
     /// Model-generated "what just happened" blurb for the open session's summary card.
     public private(set) var openSummary: String = ""
     public private(set) var summarizing: Bool = false
@@ -4778,6 +4782,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
     public func sendToSession(_ id: SessionID, _ text: String) async {
+        guard !sessionsAwaitingModelSelection.contains(id) else { return }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a turn must never run
         // against not-yet-rebuilt lock state. Free once the gate completes.
         await awaitStartupLockReconciliation()
@@ -9804,7 +9809,8 @@ public final class AppStore: ConflictArbiter {
             await peerClient?.sendRemoteInput(AgentInput(text: trimmed), to: sessionID, on: hostID)
             return
         }
-        guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
+        guard let sessionID = openSessionID, let controller = controllers[sessionID],
+              !sessionsAwaitingModelSelection.contains(sessionID) else { return }
         if contextSwitchPreparationTokens[sessionID] != nil {
             let (augmented, _) = await augmentWithAttachments(
                 text, attachments, worktree: openSession?.worktreePath)
@@ -18579,6 +18585,141 @@ extension AppStore {
         } catch {
             lastError = "Open pull request failed: \(error)"
             return nil
+        }
+    }
+}
+/// The concrete model decision produced after a new chat has already been materialized. Keeping
+/// the resolver outside NucleicCore lets the app's on-device classifier continue in parallel with
+/// worktree/transcript creation while this value remains the only thing activation needs.
+public struct PendingChatModelSelection: Sendable, Equatable {
+    public var model: String
+    public var effort: String
+    public var routing: RoutingNote?
+
+    public init(model: String, effort: String, routing: RoutingNote? = nil) {
+        self.model = model
+        self.effort = effort
+        self.routing = routing
+    }
+}
+
+@MainActor
+extension AppStore {
+    public func isAwaitingModelSelection(_ id: SessionID?) -> Bool {
+        id.map(sessionsAwaitingModelSelection.contains) ?? false
+    }
+
+    /// Materialize and optionally reveal a new chat immediately, while its automatic model route
+    /// continues in parallel. The captured opening prompt remains parked until the resolver
+    /// returns; activation then installs the selected backend/model as creation-time state and
+    /// starts the first turn. The provisional backend is never run.
+    @discardableResult
+    public func startChatAwaitingModelSelection(
+        in project: Project, message: String,
+        base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil,
+        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], reveal: Bool = true,
+        resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
+    ) async -> SessionID? {
+        await createChatAwaitingModelSelection(
+            in: project, message: message, base: base, useWorktree: useWorktree,
+            auto: auto, autoShip: autoShip, attachments: attachments,
+            ephemeral: false, reveal: reveal, resolveModel: resolveModel)
+    }
+
+    /// Scratch-chat counterpart of `startChatAwaitingModelSelection`. It returns as soon as the
+    /// empty transcript/controller exist so the caller can open the popup before routing finishes.
+    @discardableResult
+    public func startEphemeralChatAwaitingModelSelection(
+        message: String, auto: Bool? = nil,
+        resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
+    ) async -> SessionID? {
+        await createChatAwaitingModelSelection(
+            in: ephemeralProject, message: message, useWorktree: false,
+            auto: auto, autoShip: false, ephemeral: true, reveal: false,
+            resolveModel: resolveModel)
+    }
+
+    private func createChatAwaitingModelSelection(
+        in project: Project, message: String, base: GitRef? = nil,
+        useWorktree: Bool, auto: Bool?, autoShip: Bool?,
+        attachments: [PendingAttachment] = [], ephemeral: Bool,
+        reveal: Bool,
+        resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
+    ) async -> SessionID? {
+        let selectionTask = Task { @MainActor in await resolveModel() }
+        do {
+            let id = try await createSession(
+                in: project, title: RandomName.generate(), prompt: "", base: base,
+                useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                ephemeral: ephemeral)
+            sessionsAwaitingModelSelection.insert(id)
+            if reveal { openSessionID = id }
+            Task { @MainActor [weak self] in
+                let selection = await selectionTask.value
+                await self?.activateChatAwaitingModelSelection(
+                    id, project: project, message: message, attachments: attachments,
+                    selection: selection)
+            }
+            return id
+        } catch {
+            selectionTask.cancel()
+            lastError = ephemeral
+                ? "New scratch chat failed: \(error)"
+                : "New chat failed: \(error)"
+            return nil
+        }
+    }
+
+    private func activateChatAwaitingModelSelection(
+        _ id: SessionID, project: Project, message: String,
+        attachments: [PendingAttachment], selection: PendingChatModelSelection
+    ) async {
+        defer { sessionsAwaitingModelSelection.remove(id) }
+        guard let controller = controllers[id] else { return }
+
+        var model: String? = selection.model
+        var effort: String? = selection.effort
+        if OrchestrationMode.isOrchestra(effort ?? defaultEffort), project.isNucleicControlled {
+            let supervisor = orchestraSupervisorSelection(fallback: model ?? defaultModel)
+            model = supervisor.model
+            effort = supervisor.effort
+        }
+        let backendID = BackendID.forModel(model) ?? project.defaultBackend ?? .claudeCode
+        var factorySession = (await controller.snapshot).session
+        factorySession.setBackendFromController(backendID)
+        factorySession.model = model
+        factorySession.effort = effort
+        let selectedBackend = backendFactory(factorySession)
+        guard await controller.configureUnstartedSession(
+            model: model, effort: effort, backendID: backendID,
+            backend: selectedBackend, routingNote: selection.routing)
+        else {
+            await selectedBackend.shutdown()
+            lastError = "The new chat started before model selection completed; its opening message was not sent."
+            return
+        }
+
+        sessionsAwaitingModelSelection.remove(id)
+        let configured = await controller.snapshot
+        persistedSessionRecords[id] = configured.session
+        persistedPendingApprovals[id] = configured.pendingApprovals
+        if id == openSessionID { openSession = configured.session }
+        upsertSummary(SessionSummary(
+            configured.session, pendingApprovals: configured.pendingApprovals))
+        broadcast(.sessionUpdated(wireSummary(
+            for: configured.session, pendingApprovals: configured.pendingApprovals)))
+
+        let (augmented, queuedAttachments) = await augmentWithAttachments(
+            message, attachments, worktree: configured.session.worktreePath)
+        let trimmed = augmented.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try await controller.sendInput(
+                AgentInput(text: trimmed),
+                display: QueuedMessage(text: message, attachments: queuedAttachments))
+            maybeNameSession(id, firstMessage: trimmed)
+        } catch {
+            lastError = "New chat failed to start: \(error)"
         }
     }
 }
