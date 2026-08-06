@@ -1829,18 +1829,31 @@ private struct AskUserQuestionResultCard: View {
 /// A worker/supervisor exchange rendered as the conversation it represents instead of the MCP JSON
 /// that transports it. Worker references only occur in the supervisor's chat, where opening the
 /// linked session lets the user inspect the question in context.
+///
+/// Question / reply / update bodies are routinely paragraphs long and a supervised wave carries one
+/// per worker, so — like `SubagentCard` — the card collapses to a single header line by default and
+/// reveals the full exchange on tap. The collapsed line carries the status badge and a one-line
+/// preview so the transcript still reads without expanding anything.
 private struct OrchestraExchangeCard: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     let exchange: ToolCardPresentation.OrchestraExchange
+
+    @State private var expanded = false
 
     private let accent = AppTheme.orchestra
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            Divider().overlay(accent.opacity(0.18))
-            content
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    expanded.toggle()  // un-animated: see ToolCallRow's tap handler
+                }
+            if expanded {
+                Divider().overlay(accent.opacity(0.18))
+                content
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(accent.opacity(0.08))
@@ -1849,12 +1862,31 @@ private struct OrchestraExchangeCard: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: headerIcon)
-                .font(.caption).foregroundStyle(accent).frame(width: 15)
-            Text(headerTitle)
-                .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: headerIcon)
+                    .font(.caption).foregroundStyle(accent).frame(width: 15)
+                Text(headerTitle)
+                    .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                if let badge = headerBadge {
+                    Text(badge.text)
+                        .font(.caption)
+                        .foregroundStyle(
+                            badge.danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            if !expanded, let preview = collapsedPreview {
+                Text(preview)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 23)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
     }
@@ -1873,6 +1905,60 @@ private struct OrchestraExchangeCard: View {
         case .repliedToWorker: "arrowshape.turn.up.left"
         case .supervised: "person.2"
         }
+    }
+
+    /// The one thing a collapsed card must not hide: whether the exchange is still waiting, failed
+    /// to land, or reported a failure. Counts stand in for the rows a supervised wave hides.
+    private var headerBadge: (text: String, danger: Bool)? {
+        switch exchange.kind {
+        case .askedSupervisor(_, let answer, let unavailable):
+            if unavailable { return ("Supervisor unavailable", true) }
+            return answer == nil ? ("Waiting", false) : nil
+
+        case .repliedToWorker(_, _, _, let delivered, _):
+            return delivered ? nil : ("Not delivered", true)
+
+        case .supervised(let events, let remainingRunning):
+            var parts: [String] = []
+            let failures = events.filter { $0.kind == .failed }.count
+            if !events.isEmpty { parts.append("\(events.count)") }
+            if failures > 0 { parts.append("\(failures) failed") }
+            if remainingRunning > 0 { parts.append("\(remainingRunning) running") }
+            guard !parts.isEmpty else { return nil }
+            return (parts.joined(separator: " · "), failures > 0)
+        }
+    }
+
+    /// A single line standing in for the hidden body — the question asked, the answer sent, or the
+    /// workers a supervised wave heard from.
+    private var collapsedPreview: String? {
+        switch exchange.kind {
+        case .askedSupervisor(let question, _, _):
+            Self.oneLine(question)
+
+        case .repliedToWorker(_, _, let answer, _, _):
+            Self.oneLine(answer)
+
+        case .supervised(let events, let remainingRunning):
+            if events.isEmpty {
+                remainingRunning == 0 ? "All subagents have reported." : "No new subagent updates."
+            } else {
+                Self.oneLine(
+                    events.map { "\($0.task) — \(eventLabel($0.kind).lowercased())" }
+                        .joined(separator: ", "))
+            }
+        }
+    }
+
+    /// Collapses a multi-line body to its first non-empty line for the one-line preview; `Text`
+    /// with `lineLimit(1)` would otherwise show a leading blank line as an empty preview.
+    private static func oneLine(_ text: String) -> String? {
+        let line = text.split(whereSeparator: \.isNewline)
+            .lazy
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        guard let line, !line.isEmpty else { return nil }
+        return line
     }
 
     @ViewBuilder
@@ -1966,17 +2052,21 @@ private struct OrchestraExchangeCard: View {
     private func exchangeBody(
         label: String, text: String, danger: Bool = false, compact: Bool = false
     ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        // Bounded like a tool result body: a worker report can be enormous, and an uncapped Text
+        // would stall the visible segment the moment the card is expanded.
+        let (shown, elided) = TranscriptRow.cappedOutput(text)
+        return VStack(alignment: .leading, spacing: 3) {
             Text(label.uppercased())
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(
                     danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
-            Text(text)
+            Text(shown)
                 .font(compact ? .callout : .body)
                 .foregroundStyle(
                     danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+            if elided > 0 { TruncatedOutputNote(elided: elided) }
         }
         .padding(.horizontal, 12).padding(.vertical, compact ? 0 : 10)
     }
