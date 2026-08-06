@@ -57,6 +57,10 @@ struct SessionDetailView: View {
     /// than a bool) so dismissing in one chat doesn't silence another's fan-out; cleared when the
     /// wave settles, so the next one announces itself. See `visibleSubagentProgress`.
     @State private var subagentBarDismissed: SessionID?
+    /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
+    /// parent composer. This survives the lock reconciler folding the queue entry onto the
+    /// supervisor (the holder of record), which otherwise makes a worker's waiting popup vanish.
+    @State private var subagentLockWaits: [SubagentLockWaitPresentation] = []
     /// Drives the composer's orchestra glow, which announces the mode when you switch a chat into
     /// orchestra and then retires once you've actually run a turn under it — a permanent halo
     /// would just be noise. `orchestraGlowSession` ties the flags to the open chat so switching
@@ -483,6 +487,15 @@ struct SessionDetailView: View {
             while isBusy && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 await store.refreshContainerDownload()
+            }
+        }
+        // A worker's lock notes are persisted on its own hidden transcript. Poll only while this
+        // local chat has an active Orchestra wave; one second is prompt enough for an informational
+        // blocker and avoids turning every streamed event into parent-view bookkeeping.
+        .task(id: store.openSessionID) {
+            while !Task.isCancelled {
+                await refreshSubagentLockWaits()
+                try? await Task.sleep(for: .seconds(1))
             }
         }
         // Projection/coalescing is the last whole-history operation between canonical events and
@@ -2917,7 +2930,8 @@ struct SessionDetailView: View {
     /// projects it again as soon as the blocker retires.
     private var visibleContextSwitchOffer: ContextSwitchOffer? {
         guard !isArchived, store.openHostID == nil,
-              store.openApprovals.first == nil, openLockWait == nil, openStall == nil,
+              store.openApprovals.first == nil, openLockWait == nil,
+              visibleSubagentLockWait == nil, openStall == nil,
               let sessionID = session?.id,
               let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
         else { return nil }
@@ -2929,7 +2943,8 @@ struct SessionDetailView: View {
     /// flight, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
-            || visibleContextSwitchOffer != nil || visibleSubagentProgress != nil
+            || visibleSubagentLockWait != nil || visibleContextSwitchOffer != nil
+            || visibleSubagentProgress != nil
     }
 
     /// This chat's in-flight Orchestra workers, or nil when none are running.
@@ -2950,6 +2965,34 @@ struct SessionDetailView: View {
     private var visibleSubagentProgress: SubagentProgress? {
         guard subagentBarDismissed != session?.id else { return nil }
         return workingSubagents
+    }
+
+    /// The oldest worker lock wait is the one shown in the single composer reveal card. A count on
+    /// that card represents any additional waiting workers without letting a wide fan-out grow an
+    /// unbounded stack of popups.
+    private var visibleSubagentLockWait: SubagentLockWaitPresentation? {
+        subagentLockWaits.first
+    }
+
+    private func refreshSubagentLockWaits() async {
+        guard !isArchived, store.openHostID == nil, isOrchestra,
+              let sessionID = session?.id
+        else {
+            if !subagentLockWaits.isEmpty { subagentLockWaits = [] }
+            return
+        }
+        let workers = store.subagentSummaries(for: sessionID).filter {
+            SubagentRunState(summary: $0).isRunning
+        }
+        var waits: [SubagentLockWaitPresentation] = []
+        for worker in workers {
+            let events = await store.subagentLockEvents(for: worker.id)
+            if let wait = SubagentLockWaitPresentation(summary: worker, lockEvents: events) {
+                waits.append(wait)
+            }
+        }
+        guard !Task.isCancelled, store.openSessionID == sessionID else { return }
+        if waits != subagentLockWaits { subagentLockWaits = waits }
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3176,6 +3219,13 @@ struct SessionDetailView: View {
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
+                    if let wait = visibleSubagentLockWait {
+                        SubagentLockWaitBanner(
+                            wait: wait,
+                            additionalWaiterCount: max(0, subagentLockWaits.count - 1),
+                            onView: { panels.revealSubagents() })
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     if let wait = openLockWait, let id = session?.id {
                         LockContentionBanner(
                             wait: wait,
@@ -3248,6 +3298,9 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: openLockWait != nil)
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: visibleSubagentLockWait?.id)
         // As does the hang alert, which can arrive and retire mid-turn on its own.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
@@ -4635,6 +4688,54 @@ struct ContextSwitchBar: View {
                     .tint(palette.accent)
             }
         }
+    }
+}
+
+/// Composer card for an Orchestra worker whose persisted lock lifecycle is still waiting. The
+/// worker is hidden from the sidebar, so its parent composer must carry this otherwise-invisible
+/// blocker; the Subagents button leads to the detailed worker row and transcript.
+struct SubagentLockWaitBanner: View {
+    let wait: SubagentLockWaitPresentation
+    let additionalWaiterCount: Int
+    let onView: () -> Void
+
+    private var fileList: String {
+        let shown = wait.paths.prefix(3).joined(separator: ", ")
+        return wait.paths.count > 3 ? "\(shown), +\(wait.paths.count - 3) more" : shown
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Subagent “\(wait.title)” is waiting for file access", systemImage: "hourglass")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(AppTheme.orchestra)
+            Text(
+                "Waiting for \(fileList). It resumes automatically when the lock becomes available."
+                    + (additionalWaiterCount > 0
+                        ? " \(additionalWaiterCount) other "
+                            + (additionalWaiterCount == 1 ? "subagent is" : "subagents are")
+                            + " also waiting."
+                        : ""))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(action: onView) {
+                    Label("View subagents", systemImage: "sidebar.right")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(AppTheme.orchestra)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.orchestra.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(AppTheme.orchestra.opacity(0.5), lineWidth: 1))
     }
 }
 

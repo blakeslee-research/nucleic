@@ -109,6 +109,34 @@ struct SubagentProgressTests {
         #expect(progress.summary == "2 working · 1 done · 1 failed")
     }
 
+    /// The composer fallback folds the worker's persisted lock transitions: waiting is represented,
+    /// then acquired/released retire those paths without hiding another path that remains queued.
+    @Test func lockWaitPresentationFollowsLatestLifecycleEvent() throws {
+        let summary = worker("lock worker", status: .running, createdAt: 0)
+        let waiting = try #require(SubagentLockWaitPresentation(
+            summary: summary,
+            lockEvents: [NoteLock(state: .waiting, paths: ["Sources/App.swift"])]))
+        #expect(waiting.id == summary.id)
+        #expect(waiting.title == "lock worker")
+        #expect(waiting.paths == ["Sources/App.swift"])
+
+        #expect(SubagentLockWaitPresentation(
+            summary: summary,
+            lockEvents: [
+                NoteLock(state: .waiting, paths: ["Sources/App.swift"]),
+                NoteLock(state: .acquired, paths: ["Sources/App.swift"]),
+            ]) == nil)
+        let overlapping = try #require(SubagentLockWaitPresentation(
+            summary: summary,
+            lockEvents: [
+                NoteLock(state: .waiting, paths: ["Sources/A.swift"]),
+                NoteLock(state: .waiting, paths: ["Sources/B.swift"]),
+                NoteLock(state: .released, paths: ["Sources/A.swift"]),
+            ]))
+        #expect(overlapping.paths == ["Sources/B.swift"])
+        #expect(SubagentLockWaitPresentation(summary: summary, lockEvents: []) == nil)
+    }
+
     /// The card's whole claim is "this turn is waiting on workers", so with nothing running it
     /// must report inactive rather than describing a wave that has already landed.
     @Test func settledWorkIsInactive() {

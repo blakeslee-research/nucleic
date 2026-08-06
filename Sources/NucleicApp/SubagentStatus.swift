@@ -143,3 +143,27 @@ struct SubagentProgress: Equatable, Sendable {
         return SubagentProgress(summaries.filter { $0.createdAt >= start })
     }
 }
+
+/// A worker whose persisted lock lifecycle still contains a `.waiting` path. Orchestra records
+/// lock events in each worker transcript even though the supervisor owns the actual lock, so this
+/// is a durable UI fallback when the lock queue's transient worker-keyed banner state is reconciled
+/// under the supervisor id.
+struct SubagentLockWaitPresentation: Equatable, Identifiable, Sendable {
+    let id: SessionID
+    let title: String
+    let paths: [String]
+
+    init?(summary: SessionSummary, lockEvents: [NoteLock]) {
+        var waiting: Set<String> = []
+        for event in lockEvents {
+            switch event.state {
+            case .waiting: waiting.formUnion(event.paths)
+            case .acquired, .released: waiting.subtract(event.paths)
+            }
+        }
+        guard !waiting.isEmpty else { return nil }
+        id = summary.id
+        title = summary.title
+        paths = waiting.sorted()
+    }
+}
