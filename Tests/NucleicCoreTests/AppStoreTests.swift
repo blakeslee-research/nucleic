@@ -860,12 +860,16 @@ struct AppStoreTests {
         await store.activateConflictArbitration()
         let recoveryCoordinator = ConflictCoordinator()
         await recoveryCoordinator.setArbiter(store)
-        let project = try #require(await store.addProject(
+        let created = try #require(await store.addProject(
             name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let project = await enableNvrsion(store, created)
         let holder = try await store.createSession(in: project, title: "holder", prompt: "")
         let asker = try await store.createSession(in: project, title: "asker", prompt: "go")
         await waitFor { store.summaries.first { $0.id == asker }?.status == .running }
 
+        #expect(await recoveryCoordinator.arbitrate(
+            sessionID: asker, task: "prepare another edit", files: ["owned.txt"]
+        ).resolution == .proceed)
         #expect(await store.arbitrate(
             sessionID: holder, task: "hold shared", files: ["shared.txt"]).resolution == .proceed)
         let arbitration = Task {
@@ -879,6 +883,10 @@ struct AppStoreTests {
             store.summaries.first { $0.id == asker }?.disposition == .waitingBackground
         }
         #expect(store.sessionsWaitingForAccess.contains(asker))
+        let heldWhileWaiting = await store.lockQueueSnapshot()
+        #expect(heldWhileWaiting.files.first { $0.path == "owned.txt" }?.holders.contains {
+            $0.sessionID == asker
+        } == true)
 
         // Lock recovery is a first-class background monitor, not an ordinary clean turn awaiting
         // classification. Let every turn-end pipeline settle and verify the structural state is

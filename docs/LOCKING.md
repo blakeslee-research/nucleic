@@ -506,7 +506,11 @@ queued. A grant which beats turn-end does not fire the monitor, so a healthy ori
 never duplicated. While queued, the terminal event uses the same structural background-wait state as
 `nucleic_monitor`: the controller persists `.waitingBackground`, the chat reads **Monitoring…**, and
 Done classification, notifications, autoship, auto-archive, and resource teardown stay suppressed.
-Archived/deleted sessions still cancel their queue entries normally.
+The wait is not a lock-lifecycle boundary: locks this session acquired earlier remain held, and the
+nvrsion turn-end/keep-warm paths plus periodic landed-lock reconciliation skip them until the recovery
+turn starts. This preserves an atomic multi-file edit sequence instead of freeing its first files
+while its later file is still queued. Explicit archive/delete/manual release still wins and cancels
+queued acquisition normally.
 
 **Mesh release fence (2026-07-21).** Each of the four release paths above is the *publication*
 half of release: the domain's lock authority appends `released(paths, requiredHeads)` to the

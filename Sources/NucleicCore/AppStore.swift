@@ -6604,7 +6604,7 @@ public final class AppStore: ConflictArbiter {
                 await controller.note("\(NoteEvent.nvrsionPrefix) could not land \(rel): \(why)",
                                       icon: "exclamationmark.triangle", toolCallID: change.toolCallID)
             }
-        case .runFinished:
+        case .runFinished(let finished):
             // Turn-end: if this turn landed work, fold its contribution into the trunk's running
             // change summary (NVRSION §6) — built incrementally, per turn, so the eventual promotion
             // ships a meaningful, on-device-accurate message instead of summarizing the whole diff.
@@ -6613,6 +6613,15 @@ public final class AppStore: ConflictArbiter {
                     title: session.title, events: await controller.transcriptSoFar(),
                     files: landed.sorted())
                 foldNvrsionSummary(projectID: session.projectID, trunkPath: trunkPath, digest: digest)
+            }
+            // A stopped edit gate has turned its queued acquisition into a cross-turn monitor.
+            // Keep every lock the session already held: `releaseAll` would also cancel the queued
+            // acquisition the recovery turn depends on. Forget keep-warm scheduling so its idle
+            // sweep cannot release those earlier locks either.
+            if finished.waitingOnLock {
+                await nvrsionGovernor.forget(sessionID)
+                lockLog.notice("LOCKTRACE turn-end keep-all(lock-wait) session=\(sessionID.rawValue, privacy: .public)")
+                return
             }
             // Release every file the turn held warm (NVRSION §4). Fenced on the trunk history
             // head covering the turn's landed commits (§17.4 — emitted per land, so it always
@@ -6971,6 +6980,13 @@ public final class AppStore: ConflictArbiter {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(lifecycle terminal=\(session.status.isTerminal) archived=\(session.archived) staleFavorite=\(staleFavorite)) session=\(sid.rawValue, privacy: .public)")
                 materializedLockWork[sid] = nil
                 await lockManager.releaseAll(sid); continue
+            }
+            // This is one logical edit sequence paused between provider turns, not a lifecycle
+            // boundary. Preserve its earlier locks until the recovery turn starts. Explicit
+            // archive/terminal handling above and manual release deliberately still win.
+            if await controller.retainingLocksForLockWait {
+                lockLog.notice("LOCKTRACE reconcile keep-all(lock-wait) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
+                continue
             }
             // Worktree-less sessions edit the branch directly; their commit-based release is a
             // follow-up — for now they release only via lifecycle/mediated/manual paths.

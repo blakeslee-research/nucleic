@@ -329,10 +329,14 @@ public struct RunFinished: Sendable, Codable, Equatable {
     /// backend sets it for `nucleic_monitor`; the session controller may also set it when a queued
     /// edit lock outlives the provider turn and becomes that session's availability monitor.
     public let waitingOnBackground: Bool
+    /// This background wait is specifically a stopped edit-gate lock request. Unlike a general
+    /// `nucleic_monitor` wait, the session is still inside one logical edit sequence and must retain
+    /// locks it acquired earlier in that sequence until the recovery turn starts.
+    public let waitingOnLock: Bool
 
     public init(
         outcome: Outcome, finalText: String? = nil, totalUsage: Usage? = nil,
-        durationMs: Int? = nil, waitingOnBackground: Bool = false,
+        durationMs: Int? = nil, waitingOnBackground: Bool = false, waitingOnLock: Bool = false,
         interruptionReason: InterruptionReason? = nil
     ) {
         self.outcome = outcome
@@ -340,16 +344,18 @@ public struct RunFinished: Sendable, Codable, Equatable {
         self.totalUsage = totalUsage
         self.durationMs = durationMs
         self.waitingOnBackground = waitingOnBackground
+        self.waitingOnLock = waitingOnLock
         self.interruptionReason = interruptionReason
     }
 
     private enum CodingKeys: String, CodingKey {
-        case outcome, finalText, totalUsage, durationMs, waitingOnBackground, interruptionReason
+        case outcome, finalText, totalUsage, durationMs, waitingOnBackground, waitingOnLock,
+             interruptionReason
     }
 
-    // Custom decode so `waitingOnBackground` defaults to false when absent — older persisted
-    // transcripts (and peers on a prior build) predate the key, and a synthesized decoder would
-    // reject them for the missing non-optional field. Encode stays synthesized.
+    // Custom decode so background-wait flags default to false when absent — older persisted
+    // transcripts (and peers on a prior build) predate these keys, and a synthesized decoder would
+    // reject them for missing non-optional fields. Encode stays synthesized.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         outcome = try c.decode(Outcome.self, forKey: .outcome)
@@ -357,6 +363,7 @@ public struct RunFinished: Sendable, Codable, Equatable {
         totalUsage = try c.decodeIfPresent(Usage.self, forKey: .totalUsage)
         durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
         waitingOnBackground = try c.decodeIfPresent(Bool.self, forKey: .waitingOnBackground) ?? false
+        waitingOnLock = try c.decodeIfPresent(Bool.self, forKey: .waitingOnLock) ?? false
         interruptionReason = try c.decodeIfPresent(
             InterruptionReason.self, forKey: .interruptionReason)
     }

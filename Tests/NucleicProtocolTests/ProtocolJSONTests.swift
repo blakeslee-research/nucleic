@@ -47,13 +47,16 @@ import Testing
 
     @Test func runFinishedInterruptionReasonRoundTripsAndDefaultsForOlderTranscripts() throws {
         let queued = RunFinished(
-            outcome: .interrupted, interruptionReason: .sendQueuedMessages)
+            outcome: .interrupted, waitingOnBackground: true, waitingOnLock: true,
+            interruptionReason: .sendQueuedMessages)
         #expect(try JSONDecoder().decode(
             RunFinished.self, from: JSONEncoder().encode(queued)) == queued)
 
         let legacy = Data(#"{"outcome":"interrupted"}"#.utf8)
         let decodedLegacy = try JSONDecoder().decode(RunFinished.self, from: legacy)
         #expect(decodedLegacy.outcome == .interrupted)
+        #expect(!decodedLegacy.waitingOnBackground)
+        #expect(!decodedLegacy.waitingOnLock)
         #expect(decodedLegacy.interruptionReason == nil)
     }
 

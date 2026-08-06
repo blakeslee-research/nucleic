@@ -94,6 +94,10 @@ public actor SessionController {
     /// True once this run's terminal event has arrived, even if its stream is still closing. A
     /// queue appearing in that close window needs no interruption — it is already about to drain.
     private var currentRunFinished = false
+    /// True between a turn ending on a queued edit lock and its recovery turn beginning. Lock
+    /// reconciliation reads this to preserve locks acquired earlier in the same logical edit
+    /// sequence; ordinary `nucleic_monitor` waits leave it false.
+    private var lockWaitRecoveryActive = false
     /// Set while the queue's Interrupt action is stopping the current turn. The backend still
     /// reports the ordinary `.interrupted` lifecycle outcome; the controller annotates that one
     /// terminal event so transcript surfaces can distinguish this intent from the standalone Stop.
@@ -1337,6 +1341,7 @@ public actor SessionController {
         // one-shot run left behind.
         fanoutFinished = false
         currentRunFinished = false
+        lockWaitRecoveryActive = false
         runTask = Task {
             if let userChunk {
                 await ingest(synthetic(.userText(userChunk)))
@@ -2439,6 +2444,9 @@ public actor SessionController {
         if case .runFinished(let finished) = canonical.kind, finished.waitingOnBackground {
             session.lastTurnDisposition = .waitingBackground
         }
+        if case .runFinished(let finished) = canonical.kind, finished.waitingOnLock {
+            lockWaitRecoveryActive = true
+        }
         // Canonical freshness (`lastSeq`) and sidebar-visible freshness (`updatedAt`) are
         // deliberately separate (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 3): a streaming
         // delta advances `lastSeq` without restamping `updatedAt`, so a token burst no
@@ -2545,6 +2553,7 @@ public actor SessionController {
                 outcome: finished.outcome, finalText: finished.finalText,
                 totalUsage: finished.totalUsage, durationMs: finished.durationMs,
                 waitingOnBackground: finished.waitingOnBackground,
+                waitingOnLock: finished.waitingOnLock,
                 interruptionReason: .sendQueuedMessages)))
     }
 
@@ -2562,8 +2571,13 @@ public actor SessionController {
                 outcome: finished.outcome, finalText: finished.finalText,
                 totalUsage: finished.totalUsage, durationMs: finished.durationMs,
                 waitingOnBackground: true,
+                waitingOnLock: true,
                 interruptionReason: finished.interruptionReason)))
     }
+
+    /// Whether lock reconciliation must preserve this session's existing locks while a stopped
+    /// edit gate watches for its queued lock. The flag clears only when the recovery run begins.
+    var retainingLocksForLockWait: Bool { lockWaitRecoveryActive }
 
     /// Resolve every approval still pending now that the run has ended. With the backend
     /// stream closed there is no live waiter left to answer — the request cards are orphaned
