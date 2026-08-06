@@ -1,29 +1,26 @@
 import Foundation
 
-/// Which subscription tier an account is on, and how much compute that tier is worth relative
-/// to the others — the missing half of quota awareness.
+/// Which subscription tier an account is on, and its approximate relative compute allowance.
 ///
-/// A percentage consumed is only meaningful against the size of the thing being consumed.
-/// 30% left on Claude Max 20x is far more work than 30% left on ChatGPT Plus, so the
-/// Intelligence router needs a scalar it can actually compare across lanes
-/// (`IntelligenceRouter.Limits.planWeights`).
+/// Routing compares each provider's usage rate with elapsed time in that provider's own quota
+/// period, so plan size is already represented by the utilization denominator and these weights
+/// do not affect quota pressure. They remain useful account metadata and preserve the observed
+/// tier calibration for presentation and diagnostics.
 ///
 /// **The weights are calibrated from observed weekly bands, not marketing multipliers**, for
 /// two reasons the naive reading gets wrong:
 ///
 /// 1. Anthropic's "5x"/"20x" are *per-5-hour-session* multipliers. The weekly cap — the window
-///    the router actually binds on — compresses them hard: reported weekly Sonnet allowances run
+///    a long-period comparison binds on — compresses them hard: reported weekly Sonnet allowances run
 ///    roughly 40–80h (Pro), 140–280h (Max 5x) and 240–480h (Max 20x), i.e. ≈1 / 3.5 / 6.
 /// 2. OpenAI's Codex multipliers stay linear across Plus → Pro 5x → Pro 20x, and at equal price
 ///    the Codex lane absorbs roughly twice the coding-agent work (a $20 Plus plan covers what
 ///    needs a $100 Max 5x plan on Claude). Hence the 2x parity factor on the Codex ladder.
 ///
-/// Everything is expressed in Claude-Pro units (Claude Pro = 1.0). Only *ratios between two
-/// lanes* ever affect a routing decision, so the choice of unit is presentational.
+/// Everything is expressed in Claude-Pro units (Claude Pro = 1.0).
 ///
 /// Pooled and usage-based tiers (team, business, enterprise, edu) deliberately carry **no**
-/// weight: their headroom isn't a per-seat percentage, and inventing a number would bias
-/// routing on a fiction. An unknown weight is neutral, never a penalty.
+/// weight: their headroom isn't a per-seat percentage, so inventing a number would be fiction.
 public struct SubscriptionPlan: Sendable, Codable, Equatable {
     public enum Vendor: String, Sendable, Codable {
         case claude
