@@ -3425,24 +3425,26 @@ struct SessionDetailView: View {
             // instant the current turn finishes. Each is shown as its own pill (with its
             // attachments) and can be cancelled individually; they still send as one combined turn.
             if let queued = session?.queuedMessages, !queued.isEmpty {
-                ZStack(alignment: .bottomTrailing) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(queued) { message in
-                            queuedMessageBar(message)
+                VStack(alignment: .leading, spacing: 6) {
+                    // Keep Interject beside the oldest queued message. An overlay anchored to the
+                    // stack tracked its bottom edge as later messages arrived, leaving the first
+                    // pill needlessly short and putting the action beside the last one instead.
+                    HStack(alignment: .center, spacing: 8) {
+                        queuedMessageBar(queued[0])
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if store.openHostID == nil {
+                            Button("Interject") {
+                                Task { await store.interruptOpenSessionAndSendQueue() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.red)
+                            .help("Interject: interrupt the current run and send the queued messages now")
                         }
                     }
-                    .padding(.trailing, sendButtonWidth + 8)
-                    // Rather than sitting in its own row inset by the same trailing padding as
-                    // the pills above, Interject overlaps the reserved send-button gutter next
-                    // to the bottom pill — nothing else lives there, so it can cut into it.
-                    if store.openHostID == nil {
-                        Button("Interject") {
-                            Task { await store.interruptOpenSessionAndSendQueue() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(.red)
-                        .help("Interject: interrupt the current run and send the queued messages now")
+                    ForEach(queued.dropFirst()) { message in
+                        queuedMessageBar(message)
+                            .padding(.trailing, sendButtonWidth + 8)
                     }
                 }
             }
