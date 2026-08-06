@@ -3243,7 +3243,7 @@ struct SessionDetailView: View {
                     if let wait = openLockWait, let id = session?.id {
                         LockContentionBanner(
                             wait: wait,
-                            deadlocked: store.deadlockedSessions.contains(id))
+                            deadlocked: store.isSessionInFileLockDeadlock(id))
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A host command that looks wedged is the same shape of ask as a permission
