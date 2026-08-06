@@ -503,7 +503,10 @@ with the intended task and paths. The resumed agent is told to re-read (the prec
 changed those files) and reissue the edit; the grant is already held by that session. UUID scoping is
 important because a provider can retry a timed-out tool call while the first host request is still
 queued. A grant which beats turn-end does not fire the monitor, so a healthy original tool call is
-never duplicated. Archived/deleted sessions still cancel their queue entries normally.
+never duplicated. While queued, the terminal event uses the same structural background-wait state as
+`nucleic_monitor`: the controller persists `.waitingBackground`, the chat reads **Monitoring…**, and
+Done classification, notifications, autoship, auto-archive, and resource teardown stay suppressed.
+Archived/deleted sessions still cancel their queue entries normally.
 
 **Mesh release fence (2026-07-21).** Each of the four release paths above is the *publication*
 half of release: the domain's lock authority appends `released(paths, requiredHeads)` to the

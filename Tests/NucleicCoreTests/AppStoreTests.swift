@@ -806,6 +806,25 @@ struct AppStoreTests {
         }
         #expect(store.sessionsWaitingForAccess.contains(asker))
 
+        // Lock recovery is a first-class background monitor, not an ordinary clean turn awaiting
+        // classification. Let every turn-end pipeline settle and verify the structural state is
+        // both displayed and persisted; it must not become Done, demand attention, or qualify for
+        // automatic archival merely because the provider's original turn ended.
+        await store.awaitOpenSessionSettled()
+        let monitoring = try #require(store.summaries.first { $0.id == asker })
+        #expect(monitoring.status == .awaitingInput)
+        #expect(monitoring.disposition == .waitingBackground)
+        #expect(monitoring.statusLabel == "Monitoring…")
+        #expect(!monitoring.isCompleted)
+        #expect(!monitoring.needsAttention)
+        let persisted = try #require(
+            await store.sessions(for: project.id).first { $0.id == asker })
+        #expect(persisted.lastTurnDisposition == .waitingBackground)
+        store.openProject(project.id)  // ensure chat selection cannot be what spares this session
+        store.autoArchiveIdleInterval = 0
+        await store.sweepAutoArchive()
+        #expect(store.summaries.first { $0.id == asker }?.archived == false)
+
         await store.forceReleaseLocks(holder)
         #expect((await withTimeout { await arbitration.value })?.resolution == .proceed)
         let worktree = try #require(

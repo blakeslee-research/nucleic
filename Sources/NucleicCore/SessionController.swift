@@ -2396,6 +2396,14 @@ public actor SessionController {
         let statusBefore = session.status
         session.status = derivedStatus(session.status, canonical.kind)
         session.lastSeq = canonical.seq
+        // Background waiting is structural, not an AI classification. Persist it at the same
+        // single-writer boundary as the terminal event itself so monitor-backed turns never spend
+        // a durability/UI window looking like an ordinary unclassified completion. AppStore still
+        // handles resource pins and broadcasts when it observes this event; the canonical session
+        // record is already truthfully "Monitoring…" even if that observer is delayed or detached.
+        if case .runFinished(let finished) = canonical.kind, finished.waitingOnBackground {
+            session.lastTurnDisposition = .waitingBackground
+        }
         // Canonical freshness (`lastSeq`) and sidebar-visible freshness (`updatedAt`) are
         // deliberately separate (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 3): a streaming
         // delta advances `lastSeq` without restamping `updatedAt`, so a token burst no

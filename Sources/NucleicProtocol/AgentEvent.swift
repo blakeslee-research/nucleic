@@ -325,8 +325,9 @@ public struct RunFinished: Sendable, Codable, Equatable {
     /// The turn ended with a background watch (`nucleic_monitor`) still armed: the agent isn't
     /// done and isn't blocked on the user — it's waiting to be re-invoked when the watch fires.
     /// Refines the settled `.awaitingInput` into a "Monitoring…" disposition and suppresses the
-    /// turn-end notification (see `TurnDisposition.waitingBackground`). Defaults false; only the
-    /// Claude backend — the only one with monitors — ever sets it true.
+    /// turn-end notification (see `TurnDisposition.waitingBackground`). Defaults false. The Claude
+    /// backend sets it for `nucleic_monitor`; the session controller may also set it when a queued
+    /// edit lock outlives the provider turn and becomes that session's availability monitor.
     public let waitingOnBackground: Bool
 
     public init(
