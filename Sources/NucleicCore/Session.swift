@@ -90,6 +90,9 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Kept on the worker session (rather than only in the supervisor's tool result) so the
     /// Subagents panel can render durable connected chains after a relaunch.
     public var orchestraSequence: OrchestraSequencePlacement?
+    /// Placement inside an independent Orchestra delegation-plan batch. Nil for ordinary workers,
+    /// direct subagent spawns, and sequence steps.
+    public var orchestraBatch: OrchestraBatchPlacement?
     /// Model alias or full id passed via `--model` (nil = CLI default).
     public var model: String?
     /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
@@ -246,6 +249,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         spawnedBySessionID: SessionID? = nil,
         rootSpawnedBySessionID: SessionID? = nil,
         orchestraSequence: OrchestraSequencePlacement? = nil,
+        orchestraBatch: OrchestraBatchPlacement? = nil,
         model: String? = nil,
         effort: String? = nil,
         routedPurpose: String? = nil,
@@ -301,6 +305,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.spawnedBySessionID = spawnedBySessionID
         self.rootSpawnedBySessionID = rootSpawnedBySessionID
         self.orchestraSequence = orchestraSequence
+        self.orchestraBatch = orchestraBatch
         self.model = model
         self.effort = effort
         self.routedPurpose = routedPurpose

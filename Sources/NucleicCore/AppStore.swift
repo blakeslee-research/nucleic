@@ -181,6 +181,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var rootSpawnedBySessionID: SessionID?
     /// Durable placement in an ordered delegation-plan chain.
     public var orchestraSequence: OrchestraSequencePlacement?
+    /// Durable placement in an independent delegation-plan batch.
+    public var orchestraBatch: OrchestraBatchPlacement?
     /// Set when this chat runs on another device but is folded under *this* Mac's project section —
     /// a peer Mac's chat or a Covalence Cloud runner's (docs/COVALENCE_RUNNER.md §3): the owning
     /// device's display label. Every device holds the same projects, so a project is one sidebar row
@@ -219,6 +221,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.spawnedBySessionID = session.spawnedBySessionID
         self.rootSpawnedBySessionID = session.rootSpawnedBySessionID
         self.orchestraSequence = session.orchestraSequence
+        self.orchestraBatch = session.orchestraBatch
     }
 
     /// Build a summary for a session that lives on a peer Mac (mesh session sync), from the
@@ -259,6 +262,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.spawnedBySessionID = nil
         self.rootSpawnedBySessionID = nil
         self.orchestraSequence = nil
+        self.orchestraBatch = nil
     }
 
     /// List-row identity for the sidebar's per-project session rows. Origin-qualified because
@@ -8607,7 +8611,8 @@ public final class AppStore: ConflictArbiter {
         attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil,
         inheritWorktreeFrom: Session? = nil,
-        orchestraSequence: OrchestraSequencePlacement? = nil
+        orchestraSequence: OrchestraSequencePlacement? = nil,
+        orchestraBatch: OrchestraBatchPlacement? = nil
     ) async throws -> SessionID {
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
         // must never run against not-yet-rebuilt lock state. Free once the gate completes.
@@ -8725,6 +8730,7 @@ public final class AppStore: ConflictArbiter {
             spawnedBySessionID: spawnedBy,
             rootSpawnedBySessionID: spawnedByRoot,
             orchestraSequence: orchestraSequence,
+            orchestraBatch: orchestraBatch,
             model: resolvedModel, effort: resolvedEffort ?? defaultEffort,
             routedPurpose: routing?.purpose.rawValue,
             routedLevel: routing?.level.rawValue,
@@ -9100,7 +9106,8 @@ public final class AppStore: ConflictArbiter {
     /// immediately while still withholding a dependent worker's turn until its predecessor reports.
     private func prepareOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project,
-        sequence: OrchestraSequencePlacement? = nil
+        sequence: OrchestraSequencePlacement? = nil,
+        batch: OrchestraBatchPlacement? = nil
     ) async -> (worker: PreparedOrchestraWorker?, error: String?) {
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return (nil, "Worker prompt is required.") }
@@ -9122,7 +9129,7 @@ public final class AppStore: ConflictArbiter {
                 routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
                 spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent,
-                orchestraSequence: sequence)
+                orchestraSequence: sequence, orchestraBatch: batch)
         } catch {
             return (nil, "Worker session could not be created: \(error)")
         }
@@ -9153,12 +9160,14 @@ public final class AppStore: ConflictArbiter {
     /// task — so the cap (`defaultOrchestraMaxConcurrentWorkers`) bounds how many run at once without
     /// ever blocking the spawn call itself (blocking it would deadlock a fan-out wider than the cap).
     func spawnOrchestraSubagent(
-        _ request: OrchestraSubagentRequest, parent: Session, project: Project
+        _ request: OrchestraSubagentRequest, parent: Session, project: Project,
+        batch: OrchestraBatchPlacement? = nil
     ) async -> OrchestraSubagentResult {
         if request.rebindWorkerID != nil {
             return await rebindOrchestraSubagent(request, parent: parent, project: project)
         }
-        let prepared = await prepareOrchestraSubagent(request, parent: parent, project: project)
+        let prepared = await prepareOrchestraSubagent(
+            request, parent: parent, project: project, batch: batch)
         guard let worker = prepared.worker else {
             return .denied(message: prepared.error ?? "Worker session could not be prepared.")
         }
@@ -9256,13 +9265,15 @@ public final class AppStore: ConflictArbiter {
         }
         var dispatched: [OrchestraDispatchedBatch] = []
         for batch in request.batches {
+            let placement = OrchestraBatchPlacement(
+                id: UUID().uuidString, name: batch.name, purpose: batch.purpose)
             var workers: [OrchestraDispatchedWorker] = []
             var rejected: [OrchestraRejectedTask] = []
             for task in batch.tasks {
                 let result = await spawnOrchestraSubagent(
                     OrchestraSubagentRequest(
                         task: task.task, prompt: task.prompt, batch: batch.name, files: task.files),
-                    parent: parent, project: project)
+                    parent: parent, project: project, batch: placement)
                 switch result {
                 case .spawned(let workerID, _, _):
                     workers.append(OrchestraDispatchedWorker(workerID: workerID, task: task.task))

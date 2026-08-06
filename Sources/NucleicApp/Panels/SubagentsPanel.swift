@@ -81,6 +81,8 @@ struct SubagentsPanel: View {
         switch group {
         case .worker(let worker):
             workerRow(worker, waitingOn: nil)
+        case .batch(_, let name, let purpose, let workers):
+            batchGroup(name: name, purpose: purpose, workers: workers)
         case .sequence(_, let name, let purpose, let workers):
             sequenceGroup(name: name, purpose: purpose, workers: workers)
         }
@@ -96,6 +98,55 @@ struct SubagentsPanel: View {
             waitingOnTitle: waitingOn,
             toggle: { toggle(sub.id) },
             open: { store.openSession(sub) })
+    }
+
+    /// An independent plan batch is the unit the supervisor can wait on and act upon. Keep its
+    /// workers together even when later plan submissions interleave them in creation-time order.
+    private func batchGroup(
+        name: String, purpose: String?, workers: [SessionSummary]
+    ) -> some View {
+        let done = workers.filter {
+            if case .done = SubagentRunState(summary: $0) { return true }
+            return false
+        }.count
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "rectangle.3.group.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AppTheme.orchestra)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.primaryText)
+                        .lineLimit(1)
+                    if let purpose, !purpose.isEmpty {
+                        Text(purpose)
+                            .font(.caption2)
+                            .foregroundStyle(AppTheme.softTextDim)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 6)
+                Text("\(done)/\(workers.count) done")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(AppTheme.softText)
+            }
+            .padding(.horizontal, 9)
+            .padding(.top, 7)
+            .padding(.bottom, 3)
+
+            ForEach(Array(workers.enumerated()), id: \.element.id) { index, worker in
+                workerRow(worker, waitingOn: nil)
+                if index < workers.count - 1 { Divider().padding(.leading, 9) }
+            }
+        }
+        .background(AppTheme.orchestra.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(AppTheme.orchestra.opacity(0.18), lineWidth: 1)
+        )
+        .padding(.horizontal, 5)
+        .padding(.vertical, 4)
     }
 
     /// A sequence reads as one connected unit instead of a coincidental run of rows: the header
@@ -257,42 +308,57 @@ struct SubagentsPanel: View {
     }
 }
 
-/// Stable display grouping for the Subagents panel. Sequence workers may be interleaved with other
-/// workers in creation-time order (several plans can be submitted over a chat's life), so group by
-/// the durable sequence id and sort by its explicit step rather than relying on adjacency.
+/// Stable display grouping for the Subagents panel. Batch and sequence workers may be interleaved
+/// with other workers in creation-time order (several plans can be submitted over a chat's life),
+/// so group by durable placement ids rather than relying on adjacency.
 enum SubagentPanelGroup: Identifiable {
     case worker(SessionSummary)
+    case batch(
+        id: String, name: String, purpose: String?, workers: [SessionSummary])
     case sequence(
         id: String, name: String, purpose: String?, workers: [SessionSummary])
 
     var id: String {
         switch self {
         case .worker(let worker): "worker-\(worker.id.rawValue)"
+        case .batch(let id, _, _, _): "batch-\(id)"
         case .sequence(let id, _, _, _): "sequence-\(id)"
         }
     }
 
     static func arrange(_ workers: [SessionSummary]) -> [SubagentPanelGroup] {
         var seenSequences: Set<String> = []
+        var seenBatches: Set<String> = []
         var result: [SubagentPanelGroup] = []
         for worker in workers {
-            guard let placement = worker.orchestraSequence else {
-                result.append(.worker(worker))
+            if let placement = worker.orchestraSequence {
+                guard seenSequences.insert(placement.id).inserted else { continue }
+                let steps = workers
+                    .filter { $0.orchestraSequence?.id == placement.id }
+                    .sorted {
+                        let lhs = $0.orchestraSequence?.step ?? .max
+                        let rhs = $1.orchestraSequence?.step ?? .max
+                        if lhs != rhs { return lhs < rhs }
+                        return $0.createdAt < $1.createdAt
+                    }
+                result.append(
+                    .sequence(
+                        id: placement.id, name: placement.name, purpose: placement.purpose,
+                        workers: steps))
                 continue
             }
-            guard seenSequences.insert(placement.id).inserted else { continue }
-            let steps = workers
-                .filter { $0.orchestraSequence?.id == placement.id }
-                .sorted {
-                    let lhs = $0.orchestraSequence?.step ?? .max
-                    let rhs = $1.orchestraSequence?.step ?? .max
-                    if lhs != rhs { return lhs < rhs }
-                    return $0.createdAt < $1.createdAt
-                }
-            result.append(
-                .sequence(
-                    id: placement.id, name: placement.name, purpose: placement.purpose,
-                    workers: steps))
+            if let placement = worker.orchestraBatch {
+                guard seenBatches.insert(placement.id).inserted else { continue }
+                let members = workers
+                    .filter { $0.orchestraBatch?.id == placement.id }
+                    .sorted { $0.createdAt < $1.createdAt }
+                result.append(
+                    .batch(
+                        id: placement.id, name: placement.name, purpose: placement.purpose,
+                        workers: members))
+                continue
+            }
+            result.append(.worker(worker))
         }
         return result
     }

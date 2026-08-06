@@ -406,6 +406,12 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // concern across several nullable columns. Existing workers remain ordinary rows.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN orchestra_sequence TEXT;")
         }
+        migrator.registerMigration("v40-orchestra-batches") { db in
+            // Durable placement of a worker inside an independent delegation-plan batch. JSON
+            // keeps the small, UI-facing shape additive without splitting it across nullable
+            // columns. Existing workers stay as ungrouped rows.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN orchestra_batch TEXT;")
+        }
         return migrator
     }
 
@@ -759,6 +765,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var spawned_by_session_id: String?
     var root_spawned_by_session_id: String?
     var orchestra_sequence: String?
+    var orchestra_batch: String?
     var model: String?
     var effort: String?
     var routed_purpose: String?
@@ -815,6 +822,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         spawned_by_session_id = s.spawnedBySessionID?.rawValue
         root_spawned_by_session_id = s.rootSpawnedBySessionID?.rawValue
         orchestra_sequence = s.orchestraSequence.flatMap {
+            (try? JSONEncoder().encode($0)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        orchestra_batch = s.orchestraBatch.flatMap {
             (try? JSONEncoder().encode($0)).map { String(decoding: $0, as: UTF8.self) }
         }
         model = s.model
@@ -880,6 +890,10 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             orchestraSequence: orchestra_sequence.flatMap { json in
                 try? JSONDecoder().decode(
                     OrchestraSequencePlacement.self, from: Data(json.utf8))
+            },
+            orchestraBatch: orchestra_batch.flatMap { json in
+                try? JSONDecoder().decode(
+                    OrchestraBatchPlacement.self, from: Data(json.utf8))
             },
             model: model,
             effort: effort,

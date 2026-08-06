@@ -17,6 +17,7 @@ struct SubagentProgressTests {
         disposition: TurnDisposition? = nil,
         pendingApprovals: Int = 0,
         sequence: OrchestraSequencePlacement? = nil,
+        batch: OrchestraBatchPlacement? = nil,
         createdAt: TimeInterval
     ) -> SessionSummary {
         let session = Session(
@@ -28,6 +29,7 @@ struct SubagentProgressTests {
             spawnedBySessionID: SessionID(rawValue: "parent"),
             rootSpawnedBySessionID: SessionID(rawValue: "parent"),
             orchestraSequence: sequence,
+            orchestraBatch: batch,
             transcriptPath: "/tmp/\(name).jsonl",
             lastTurnDisposition: disposition,
             createdAt: Date(timeIntervalSince1970: createdAt),
@@ -71,6 +73,36 @@ struct SubagentProgressTests {
         #expect(name == "pipeline")
         #expect(purpose == "ordered work")
         #expect(steps.map(\.id) == [step1.id, step2.id, step3.id])
+    }
+
+    /// Independent plan batches remain intact even when their workers are interleaved with a
+    /// later batch or a standalone spawn in creation-time order.
+    @Test func panelGroupingKeepsPlanBatchesTogether() {
+        let explore = OrchestraBatchPlacement(
+            id: "batch-explore", name: "explore", purpose: "map the existing code")
+        let implement = OrchestraBatchPlacement(
+            id: "batch-implement", name: "implement", purpose: "make the change")
+        let exploreOne = worker("explore-one", status: .running, batch: explore, createdAt: 1)
+        let standalone = worker("standalone", status: .running, createdAt: 2)
+        let implementOne = worker("implement-one", status: .running, batch: implement, createdAt: 3)
+        let exploreTwo = worker("explore-two", status: .finished, batch: explore, createdAt: 4)
+
+        let groups = SubagentPanelGroup.arrange(
+            [exploreOne, standalone, implementOne, exploreTwo])
+        #expect(groups.count == 3)
+        guard case .batch(_, let exploreName, let explorePurpose, let exploreWorkers) = groups[0],
+            case .worker(let plain) = groups[1],
+            case .batch(_, let implementName, _, let implementWorkers) = groups[2]
+        else {
+            Issue.record("expected the two durable plan batches around the standalone worker")
+            return
+        }
+        #expect(exploreName == "explore")
+        #expect(explorePurpose == "map the existing code")
+        #expect(exploreWorkers.map(\.id) == [exploreOne.id, exploreTwo.id])
+        #expect(plain.id == standalone.id)
+        #expect(implementName == "implement")
+        #expect(implementWorkers.map(\.id) == [implementOne.id])
     }
 
     /// A worker reaches Done the moment its autonomous turn finishes, while archival is a separate

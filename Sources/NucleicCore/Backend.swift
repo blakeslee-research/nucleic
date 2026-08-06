@@ -329,6 +329,23 @@ public struct OrchestraPlanBatch: Sendable, Equatable {
     }
 }
 
+/// How one worker session sits inside an independent delegation-plan batch. Stored with the
+/// session so the Subagents panel can reconstruct a plan's parallel groups after relaunch,
+/// rather than relying on the supervisor's transient tool result.
+public struct OrchestraBatchPlacement: Sendable, Codable, Equatable {
+    /// Unique per submitted batch; display names are intentionally allowed to repeat across plans.
+    public let id: String
+    public let name: String
+    /// The supervisor's stated reason for this batch, surfaced beside its name in the panel.
+    public let purpose: String?
+
+    public init(id: String, name: String, purpose: String? = nil) {
+        self.id = id
+        self.name = name
+        self.purpose = purpose
+    }
+}
+
 /// An ordered chain of delegated tasks. Unlike a batch (whose tasks are independent and all run at
 /// once), a sequence runs one worker at a time and hands each worker's terminal report to the next
 /// worker before that next turn starts. Ordering is the dependency graph, so chains can be any
