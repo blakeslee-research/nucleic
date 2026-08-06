@@ -3298,7 +3298,11 @@ struct SessionDetailView: View {
                     composerChromeHeight = height
                 }
         }
-        .frame(maxHeight: maxHeight, alignment: .bottom)
+        // The reveal viewport above already caps itself at `maxHeight - composerChromeHeight`.
+        // Keep the combined stack at that intrinsic total instead of wrapping it in another
+        // finite `frame(maxHeight:)`: that outer frame is vertically flexible and the ZStack's
+        // full-height proposal turns its ceiling into the idle height.
+        .fixedSize(horizontal: false, vertical: true)
         .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
         .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
         .animation(.easeInOut(duration: 0.15), value: controlActiveState)
