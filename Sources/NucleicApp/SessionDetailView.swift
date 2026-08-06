@@ -53,10 +53,6 @@ struct SessionDetailView: View {
     @State private var floatingComposerHeight: CGFloat = 0
     @State private var renaming = false
     @State private var renameDraft = ""
-    /// The chat whose in-flight subagent card the user has waved off. Keyed by session (rather
-    /// than a bool) so dismissing in one chat doesn't silence another's fan-out; cleared when the
-    /// wave settles, so the next one announces itself. See `visibleSubagentProgress`.
-    @State private var subagentBarDismissed: SessionID?
     /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
     /// parent composer. This survives the lock reconciler folding the queue entry onto the
     /// supervisor (the holder of record), which otherwise makes a worker's waiting popup vanish.
@@ -2959,13 +2955,8 @@ struct SessionDetailView: View {
         return progress.isActive ? progress : nil
     }
 
-    /// The same, minus a wave the user has waved off. Purely informational, so unlike the other
-    /// reveal cards it can be dismissed; the dismissal is keyed to the chat and cleared when the
-    /// wave settles, so the *next* fan-out announces itself again.
-    private var visibleSubagentProgress: SubagentProgress? {
-        guard subagentBarDismissed != session?.id else { return nil }
-        return workingSubagents
-    }
+    /// The in-flight subagent progress to keep visible until the current wave settles.
+    private var visibleSubagentProgress: SubagentProgress? { workingSubagents }
 
     /// The oldest worker lock wait is the one shown in the single composer reveal card. A count on
     /// that card represents any additional waiting workers without letting a wide fan-out grow an
@@ -3192,8 +3183,7 @@ struct SessionDetailView: View {
                     if let progress = visibleSubagentProgress {
                         SubagentsWorkingBar(
                             progress: progress,
-                            onView: { panels.revealSubagents() },
-                            onDismiss: { subagentBarDismissed = session?.id })
+                            onView: { panels.revealSubagents() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let offer = visibleContextSwitchOffer {
@@ -3321,11 +3311,6 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: visibleSubagentProgress != nil)
-        // A wave that has fully settled re-arms the card for the next fan-out — a dismissal is
-        // "not this one", not "never again in this chat".
-        .onChange(of: workingSubagents == nil) { _, quiet in
-            if quiet, subagentBarDismissed == session?.id { subagentBarDismissed = nil }
-        }
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
         // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
@@ -4823,13 +4808,12 @@ struct LockContentionBanner: View {
 /// are working, how many have reported back, whether any of them is itself blocked on the user,
 /// and one button to go look at them.
 ///
-/// Unlike the other reveal cards it asks for nothing — it's dismissible, and it retires by itself
-/// when the last worker settles.
+/// Unlike the other reveal cards it asks for nothing, and it retires by itself when the last
+/// worker settles.
 struct SubagentsWorkingBar: View {
     @Environment(\.appPalette) private var palette
     let progress: SubagentProgress
     let onView: () -> Void
-    let onDismiss: () -> Void
 
     private let accent = AppTheme.orchestra
 
@@ -4846,18 +4830,6 @@ struct SubagentsWorkingBar: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(accent)
                 Spacer(minLength: 8)
-                Button {
-                    onDismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AppTheme.softText)
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Hide until the next fan-out")
-                .accessibilityLabel("Hide subagent progress")
             }
             Text(
                 "This turn is waiting for them to report back. "
