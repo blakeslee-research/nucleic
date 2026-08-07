@@ -741,8 +741,16 @@ struct TranscriptRow: View, Equatable {
             // arrives as an errored result carrying the reason in `finalText` — there is no separate
             // `.error` event to catch — so surface the same one-click "Log in" row here rather than a
             // bare "Run errored" line.
-            if finished.outcome == .errored,
-               let text = finished.finalText, Self.isAuthError(text) {
+            if finished.waitingOnBackground,
+               finished.outcome == .completed || finished.outcome == .maxTurns {
+                // Not an ending — the turn only stepped aside for an armed watch, and a checkered
+                // flag every time one is armed fills the scrollback with false finishes. The live
+                // version of this state is the composer's "Monitoring…" card. The projection drops
+                // the item outright (an invisible row still claims its inter-row gap); this covers
+                // the surfaces that render raw events without it.
+                EmptyView()
+            } else if finished.outcome == .errored,
+                      let text = finished.finalText, Self.isAuthError(text) {
                 AuthErrorRow(rawMessage: text, onLogin: onLogin)
             } else {
                 switch finished.outcome {

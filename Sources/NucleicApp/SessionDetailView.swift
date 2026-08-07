@@ -3026,10 +3026,27 @@ struct SessionDetailView: View {
 
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
     /// a hang alert, a lock-contention card, a context-switch offer, a subagent fan-out in
-    /// flight, or any combination.
+    /// flight, a background watch being kept, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
-            || visibleContextSwitchOffer != nil || visibleSubagentProgress != nil
+            || visibleContextSwitchOffer != nil || visibleSubagentProgress != nil || isMonitoring
+    }
+
+    /// Whether this chat's last turn ended parked on an armed background watch (`nucleic_monitor`)
+    /// rather than finished — the state the composer's `MonitoringBar` announces.
+    ///
+    /// Read from exactly the signal the sidebar's "Monitoring…" label reads (`RootView`), so the
+    /// two can't disagree: a chat labelled Monitoring in the list always shows the card when opened,
+    /// and both retire together. It clears on its own the moment the watch fires and re-invokes the
+    /// agent (the status leaves `.awaitingInput`), when the user sends anything (`sendInput` nils
+    /// the disposition), or when they press Stop (`stopBackgroundWatches` re-stamps it `.completed`).
+    ///
+    /// An archived chat is excluded: nothing is armed for a chat that has been put away, and its
+    /// composer is a read-only shell.
+    private var isMonitoring: Bool {
+        guard !isArchived else { return false }
+        return session?.status == .awaitingInput
+            && session?.lastTurnDisposition == .waitingBackground
     }
 
     /// This chat's in-flight Orchestra workers, or nil when none are running.
@@ -3244,6 +3261,13 @@ struct SessionDetailView: View {
                 // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
                 // permission request grows the same glass instead of opening a second surface.
                 VStack(spacing: 8) {
+                    // Also informational, and the calmest thing in this stack: nothing is blocked,
+                    // the chat is simply still on the job. Furthest from the composer for the same
+                    // reason as the subagent card — everything below it wants an answer.
+                    if isMonitoring {
+                        MonitoringBar()
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     // Informational, so it sits furthest from the composer: anything below it in
                     // this stack is something the turn is actually blocked on.
                     if let progress = visibleSubagentProgress {
@@ -3368,6 +3392,11 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: visibleSubagentProgress != nil)
+        // The monitoring card arrives as a turn ends and retires when the watch fires or is
+        // stopped — both moments the user is looking at the composer, so both get the spring.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: isMonitoring)
         // A wave that has fully settled re-arms the card for the next fan-out — a dismissal is
         // "not this one", not "never again in this chat".
         .onChange(of: workingSubagents == nil) { _, quiet in
@@ -3704,6 +3733,19 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Interrupt the running turn")
+                } else if isMonitoring && !canSend && store.openHostID == nil {
+                    // Nothing is running, but the chat isn't finished either — it's holding a watch
+                    // open, and until that fires (or the user types) it will sit here. Stop is the
+                    // deliberate way out, and it belongs in the slot the user already reaches for to
+                    // make a chat stop. Only with an empty draft: the moment there's something to
+                    // send, sending it is the more useful button — and it ends the wait anyway.
+                    // Owner-only: the watches are processes on the host that armed them, so a
+                    // mirrored peer chat keeps its Send button here.
+                    Button { Task { await store.stopOpenSessionMonitors() } } label: {
+                        Image(systemName: "stop.circle.fill").font(.title2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop watching — end the background watches this chat is waiting on")
                 } else {
                     Button(action: send) {
                         SubmitKeyIcon(mode: submitMode)
@@ -3712,7 +3754,9 @@ struct SessionDetailView: View {
                     .help(routedRouteAvailable
                         ? (isBusy
                             ? "Queue this message — it sends when the agent finishes its turn"
-                            : submitMode.detail)
+                            : isMonitoring
+                                ? "Send now — this chat is still watching in the background"
+                                : submitMode.detail)
                         : quotaHoldNote)
                     // Locked while another device is typing here — the mesh-wide "one typer
                     // per session" contract, matching the disabled field beside it.
@@ -4730,6 +4774,46 @@ struct ContextSwitchBar: View {
                     .tint(palette.accent)
             }
         }
+    }
+}
+
+/// Composer card for a chat parked on an armed background watch (`nucleic_monitor`): the agent
+/// ended its turn not because it was finished but so it can be re-invoked when the watch fires — a
+/// log line matches, a WebSocket frame lands, a poll loop finds what it was waiting for.
+///
+/// Without it that state is invisible from the chat itself. The turn ends, the transcript goes
+/// quiet, and the composer looks exactly like a finished conversation — while a watch is still out
+/// there and the agent will speak again on its own. (The "Run completed" row that used to close
+/// such a turn claimed the opposite of what was true, so it's dropped —
+/// `TranscriptItem.isBackgroundWaitEnd`.) This card is where that wait becomes legible, in the
+/// composer's glass beside the permission prompts, because that's where someone is looking when
+/// they're deciding whether the chat is still alive.
+///
+/// It asks for nothing and carries no controls of its own. The wait ends when the watch fires, when
+/// the user sends the next message, or via the Stop button in the composer's action column beside
+/// it (`AppStore.stopOpenSessionMonitors`) — the same slot that interrupts a running turn, since
+/// this is the same shape of "make it stop".
+struct MonitoringBar: View {
+    @Environment(\.appPalette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Monitoring…", systemImage: "binoculars")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.active)
+            Text(
+                "This chat is watching something in the background and will pick up on its own "
+                    + "when there's news. You can keep typing — messages send right away.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(AppTheme.composerStroke, lineWidth: 1))
     }
 }
 

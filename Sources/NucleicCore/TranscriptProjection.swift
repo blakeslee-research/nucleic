@@ -83,11 +83,29 @@ public enum TranscriptItem: Identifiable, Sendable {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Items that draw no visible row in the default conversation: advanced-detail events and
-    /// an empty `.thinking` block.
+    /// A clean turn end that only paused for an armed background watch (`nucleic_monitor`) — the
+    /// agent ended its turn to be re-invoked when the watch fires, not because the work was done.
+    ///
+    /// It draws no row. "Run completed" is a lie here: nothing completed, and a checkered flag every
+    /// time a watch is armed turns one ongoing task into a scrollback full of false endings. The
+    /// state it *does* represent is live rather than historical — the chat is monitoring *now* — so
+    /// it belongs in the composer's glass (the "Monitoring…" card), where it can retire the moment
+    /// the watch does, instead of as a permanent line in the record.
+    ///
+    /// Only a *clean* end is dropped. An errored or interrupted turn keeps its row: what happened to
+    /// that turn is the news, and an armed watch doesn't make it less so.
+    var isBackgroundWaitEnd: Bool {
+        guard case .event(let event) = self, case .runFinished(let finished) = event.kind,
+              finished.waitingOnBackground
+        else { return false }
+        return finished.outcome == .completed || finished.outcome == .maxTurns
+    }
+
+    /// Items that draw no visible row in the default conversation: advanced-detail events, an empty
+    /// `.thinking` block, and a turn end that only paused for a background watch.
     /// These must not break a run of tool calls when coalescing: an invisible row
     /// sitting between two calls would otherwise split them into two cards with a gap.
-    var rendersNothing: Bool { isDebug || isEmptyThinking }
+    var rendersNothing: Bool { isDebug || isEmptyThinking || isBackgroundWaitEnd }
 }
 
 /// One tool call within a coalesced group (or a subagent's child list): the call, its result,
@@ -841,7 +859,10 @@ public enum TranscriptProjection {
         // the upserts, so a *streaming* thinking item is judged on its accumulated text
         // rather than on the empty first delta. Debug rows stay: they're real rows under
         // "advanced detail", and the view filters them out when it hides them.
-        return items.filter { !$0.isEmptyThinking }
+        // A turn that ended only to wait on an armed watch goes with it, and for the same reason:
+        // it draws nothing (see `isBackgroundWaitEnd`), so leaving it in would spend a gap saying
+        // "Run completed" invisibly. The live version of that state is the composer's card.
+        return items.filter { !$0.isEmptyThinking && !$0.isBackgroundWaitEnd }
     }
 
     /// The cumulative + per-ping token estimate of a Claude `system/thinking_tokens`
