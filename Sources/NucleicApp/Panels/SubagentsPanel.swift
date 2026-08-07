@@ -458,14 +458,13 @@ private struct SubagentPanelRow: View {
     /// is retained per worker so parallel edits remain legible in the panel instead of appearing as
     /// anonymous standalone lines in the parent transcript.
     private var lockEventList: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(lockEvents.enumerated()), id: \.offset) { _, lock in
-                LockLineRow(lock: lock)
-            }
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 8)
-        .padding(.bottom, 6)
+        // Same folding as the transcript card, but with nothing left inline: the panel is a
+        // narrow column stacking every worker, so even a single file's waiting → acquired →
+        // released trail belongs on one summary line the reader can expand.
+        LockLinesSection(locks: lockEvents, inlineLimit: 0, subject: "this worker")
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .padding(.bottom, 6)
     }
 
     /// The glyph for a live reading: the tool's own icon when it's in a tool call, and a phase
