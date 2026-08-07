@@ -149,13 +149,12 @@ control-plane probe script, stats-delta resource sampling, channel-scoped
 the 1449-test adapter suites][Linux ✓][Windows leg CI-pending].**
 Guest: `control-bridge.js` dials `NUCLEIC_CONTROL_HOST`/`NUCLEIC_CONTROL_PORT` when set
 (unix-socket branch kept for macOS; proxy pair `NUCLEIC_PROXY_HOST/PORT` supported).
-Host transport: `MCPApprovalServer.swift` gained an in-file `#if os(Windows)` NIO leg —
-`NIOByteConn` + `NIOByteConnHandler` + `performNIOBind` with the same self-heal +
-single-flight contract as the Darwin/Linux listeners (in-file rather than §4.3's separate
-`NIOByteConn.swift` because `ByteConn` is deliberately private there); the AF_UNIX members
-and binds are `#if !os(Windows)`; `start(unixSocketPath:)` throws on Windows;
-`isUnixSocketListening` returns false there. NucleicCore links NIOCore/NIOPosix on
-`.windows`. Sequencing: new `Sources/NucleicCore/Container/ContainerControlPlane.swift` —
+Host transport: the shared cross-platform NIO listener is now
+`Sources/NucleicCore/Claude/ControlSocketServer.swift`: TCP on Windows and Unix-domain
+sockets on macOS/Linux. `MCPApprovalServer` uses this one bounded path; the former blocking
+BSD, Network.framework, and Windows-only `NIOByteConn` legs are gone. NucleicCore links
+NIOCore/NIOPosix on `.windows`. Sequencing: new
+`Sources/NucleicCore/Container/ContainerControlPlane.swift` —
 `bringUp(spec:manager:server:)` encodes the per-platform ORDER (macOS: `ensureRunning` →
 `start(unixSocketPath:)` → listening guard; Windows: `sessionHostGateway()` →
 `start(host: gateway)` → `spec.withEnvironment(merging:)` the endpoint → `ensureRunning`),
@@ -979,7 +978,7 @@ excluded anyway). Land Darwin-first like the SandboxEngine seam.
 | File | Replaces | Implementation |
 |---|---|---|
 | `WindowsSupport.swift` | `LinuxSupport.swift` role | Stub `MacVMManager` (and anything else the Linux file stubs that Windows also lacks). Lift the `os.Logger` shim out of `LinuxSupport.swift:13-54` into a shared `PortableLogging.swift` compiled on both Linux and Windows (swift-log backend; rolling files at `%LOCALAPPDATA%\Nucleic\logs`, ETW optional later). |
-| `NIOByteConn.swift` | `NWByteConn` (Network.framework) in `MCPApprovalServer` | SwiftNIO TCP listener behind the existing `ByteConn` abstraction; `start(host:port:)` keeps its signature; AF_UNIX leg goes `#if !os(Windows)`. Also usable on Linux later. |
+| `Claude/ControlSocketServer.swift` | Deleted `NIOByteConn`, `NWByteConn` (Network.framework), and BSD listeners in `MCPApprovalServer` | Shared bounded SwiftNIO control-plane listener: TCP on Windows; Unix-domain sockets on macOS/Linux. `MCPApprovalServer` and `ClaudeTokenProxy` both use it. |
 | `NIOLANTransport.swift` / `NIOLANListener.swift` | `Sync/LANTransport.swift`, `LANBrowser.swift`, `PeerDialer.swift`, `MeshPathMonitor.swift` (Network.framework files, already Linux-excluded) | `FrameChannel` + listener over NIO; path monitoring degraded to periodic reachability probes (no NWPathMonitor equivalent — acceptable). |
 | `WindowsDNSSD.swift` | Bonjour advertise/browse | dnsapi.dll `DnsServiceRegister`/`DnsServiceBrowse`/`DnsServiceResolve` (WinSDK module) for `_nucleic._tcp` with the pairing TXT payload. Fallback documented: in-process NIO mDNS responder if dnsapi TXT limits bite. |
 | `WindowsSignals.swift` **[landed]** | `pid_t`, `SIGKILL`/`SIGTERM`/`SIGINT` (ucrt has no SIGKILL and no `kill`) | Module-internal stand-in declarations, so ~30 shared call sites keep their POSIX spelling. In a file that does NOT import WinSDK, so it can't collide with ucrt's own SIGINT/SIGTERM. |

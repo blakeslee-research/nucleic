@@ -1,0 +1,268 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import NIOCore
+import Testing
+
+@testable import NucleicCore
+
+struct ClaudeTokenProxyTransportTests {
+    @Test func phase1LimitsMatchRemediationPolicy() {
+        let limits = ClaudeTokenProxy.LimitPolicy.phase1
+        #expect(limits.transport.maximumHeaderBytes == 64 * 1024)
+        #expect(limits.maximumRequestBodyBytes == 32 * 1024 * 1024)
+        #expect(limits.maximumBufferedInputBytes == 64 * 1024 * 1024)
+        #expect(limits.transport.maximumRequestBytes == (64 * 1024) + (32 * 1024 * 1024))
+        #expect(limits.upstreamHeaderDeadline == .seconds(30))
+        #expect(limits.streamIdleLease == .seconds(90))
+        #expect(limits.transport.outputHighWatermark == 4 * 1024 * 1024)
+        #expect(limits.transport.outputLowWatermark == 1024 * 1024)
+        #expect(limits.transport.bodyIdleTimeout == .seconds(90))
+        #expect(limits.transport.outputIdleTimeout == .seconds(90))
+        #expect(limits.transport.pipelinedRequests == 1)
+    }
+
+    @Test func upstreamHeaderDeadlineReturns502AndCancelsUpstream() async throws {
+        let cancellation = CancellationObservation()
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        limits.upstreamHeaderDeadline = .milliseconds(25)
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                    throw TestFailure("upstream unexpectedly completed")
+                } catch {
+                    cancellation.markCancelled()
+                    throw error
+                }
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 502)
+        #expect(String(decoding: body, as: UTF8.self) == "Bad Gateway")
+        #expect(cancellation.wasCancelled)
+    }
+
+    @Test func multiMiBRequestBodyStreamsIntoUpstreamWithoutAggregateData() async throws {
+        let received = RequestBodyObservation()
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { request in
+                received.recordAggregateDataBytes(request.body.count)
+                while let chunk = try await request.nextStreamingBodyChunk() {
+                    received.record(chunk)
+                }
+                return ClaudeTokenProxy.UpstreamResponse(
+                    status: 200, headers: [],
+                    body: AsyncThrowingStream { $0.finish() })
+            })
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        let bodySize = 4 * 1024 * 1024
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x5a, count: bodySize)
+        let (_, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(received.aggregateDataBytes == 0)
+        #expect(received.totalBytes == bodySize)
+        #expect(received.chunkCount > 1)
+        #expect(received.largestChunk < bodySize)
+    }
+
+    @Test func requestBeyondProcessBufferedInputBudgetReturns503() async throws {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        limits.maximumBufferedInputBytes = 64 * 1024
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                throw TestFailure("over-budget request reached upstream")
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x41, count: 128 * 1024)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 503)
+        #expect(String(decoding: body, as: UTF8.self) == "Service Unavailable")
+    }
+
+    #if canImport(Darwin)
+    /// Regression: `URLSessionTask.suspend()` is asynchronous, so CFNetwork keeps delivering
+    /// `didReceive` callbacks it already read after the bridge suspends the task. The old bridge
+    /// treated the first such delivery as `upstreamBufferOverflow` and cancelled the task, which
+    /// truncated live SSE turns almost immediately (canary, 2026-08-06). A loopback server bursting
+    /// 8 MiB into a slow consumer crosses the suspend watermark and exercises post-suspend
+    /// deliveries; every byte must still arrive.
+    @Test func liveUpstreamSurvivesBurstDeliveryFasterThanDownstreamDrain() async throws {
+        let chunk = Data(repeating: 0x61, count: 16 * 1024)
+        let chunkCount = 512  // 8 MiB total
+        let server = try LoopbackBurstServer(chunk: chunk, chunkCount: chunkCount)
+        defer { server.shutdown() }
+
+        let upstream = ClaudeTokenProxy.makeLiveUpstream(base: "http://127.0.0.1:\(server.port)")
+        let request = ClaudeTokenProxy.UpstreamRequest(
+            method: "GET", path: "/v1/stream", headers: [], body: Data())
+        let response = try await upstream(request)
+        #expect(response.status == 200)
+
+        var received = 0
+        var pulls = 0
+        for try await piece in response.body {
+            received += piece.count
+            pulls += 1
+            // Stay slower than the burst so the buffer fills past the suspend watermark.
+            if pulls.isMultiple(of: 8) { try await Task.sleep(for: .milliseconds(1)) }
+        }
+        #expect(received == chunk.count * chunkCount)
+    }
+    #endif
+}
+
+#if canImport(Darwin)
+/// Minimal one-shot HTTP/1.1 server: accepts a single connection, reads the request head, then
+/// writes a 200 head followed by `chunkCount` copies of `chunk` back-to-back and closes.
+private final class LoopbackBurstServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+
+    init(chunk: Data, chunkCount: Int) throws {
+        let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard listenFD >= 0 else { throw TestFailure("socket() failed: \(errno)") }
+        var yes: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(listenFD, 1) == 0 else {
+            close(listenFD)
+            throw TestFailure("bind/listen failed: \(errno)")
+        }
+        var assigned = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listenFD, $0, &length)
+            }
+        }
+        self.listenFD = listenFD
+        self.port = UInt16(bigEndian: assigned.sin_port)
+
+        Thread.detachNewThread {
+            let client = accept(listenFD, nil, nil)
+            guard client >= 0 else { return }
+            defer { close(client) }
+            var noSigpipe: Int32 = 1
+            setsockopt(
+                client, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
+
+            var head = Data()
+            let terminator = Data("\r\n\r\n".utf8)
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while head.range(of: terminator) == nil {
+                let count = read(client, &buffer, buffer.count)
+                guard count > 0 else { return }
+                head.append(contentsOf: buffer[0..<count])
+            }
+
+            let response =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            guard Self.writeAll(client, Data(response.utf8)) else { return }
+            for _ in 0..<chunkCount {
+                guard Self.writeAll(client, chunk) else { return }
+            }
+        }
+    }
+
+    func shutdown() {
+        close(listenFD)
+    }
+
+    private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < raw.count {
+                let written = write(fd, base + offset, raw.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+}
+#endif
+
+private final class CancellationObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var wasCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func markCancelled() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
+private final class RequestBodyObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var aggregateBytes = 0
+    private var total = 0
+    private var chunks = 0
+    private var largest = 0
+
+    var aggregateDataBytes: Int { lock.withLock { aggregateBytes } }
+    var totalBytes: Int { lock.withLock { total } }
+    var chunkCount: Int { lock.withLock { chunks } }
+    var largestChunk: Int { lock.withLock { largest } }
+
+    func recordAggregateDataBytes(_ count: Int) {
+        lock.withLock { aggregateBytes = count }
+    }
+
+    func record(_ chunk: Data) {
+        lock.withLock {
+            total += chunk.count
+            chunks += 1
+            largest = max(largest, chunk.count)
+        }
+    }
+}
+
+private struct TestFailure: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}

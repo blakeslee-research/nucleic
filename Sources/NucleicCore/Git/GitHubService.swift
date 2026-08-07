@@ -73,6 +73,8 @@ public actor GitHubService {
     private var snapshots: [String: GitHubProjectSnapshot] = [:]
     /// Resolved identities, so the poll doesn't shell out to git for every project every minute.
     private var repoIDs: [String: GitHubRepoID] = [:]
+    /// The newest refresh started for each root. An older, slower pass must not overwrite it.
+    private var refreshGenerations: [String: UInt64] = [:]
     /// Roots whose origin isn't a github.com repo. Remembered so they're skipped for free rather
     /// than re-probed on each pass.
     private var nonGitHubRoots: Set<String> = []
@@ -90,6 +92,9 @@ public actor GitHubService {
     /// client's conditional-request cache. Call on sign-out or a token change so a new credential
     /// never reads a body fetched under the old one.
     public func clearCaches() async {
+        for root in Array(refreshGenerations.keys) {
+            refreshGenerations[root, default: 0] &+= 1
+        }
         snapshots.removeAll()
         repoIDs.removeAll()
         nonGitHubRoots.removeAll()
@@ -98,6 +103,7 @@ public actor GitHubService {
 
     /// Drop one checkout's cached state (project removed, repo relocated).
     public func forget(root: String) {
+        refreshGenerations[root, default: 0] &+= 1
         snapshots.removeValue(forKey: root)
         repoIDs.removeValue(forKey: root)
         nonGitHubRoots.remove(root)
@@ -135,17 +141,18 @@ public actor GitHubService {
     /// than spent proving the same point.
     @discardableResult
     public func refreshSnapshot(root: String) async -> GitHubProjectSnapshot? {
+        refreshGenerations[root, default: 0] &+= 1
+        let generation = refreshGenerations[root]!
         guard let id = await repoID(root: root) else { return nil }
         let previous = snapshots[root]
 
         // Pre-flight: the client would throw `.rateLimited` on every one of these calls, and each
         // 403 still costs a round trip. If the window is spent, say so without touching the network.
-        if let limit = await client.rateLimit, limit.isExhausted {
+        if let limit = await client.rateLimit, limit.isExhausted(at: now()) {
             let snapshot = GitHubProjectSnapshot(
                 repoID: id, previous: previous, fetchedAt: now(),
                 availability: .rateLimited(until: limit.resetAt))
-            snapshots[root] = snapshot
-            return snapshot
+            return commit(snapshot, root: root, generation: generation)
         }
 
         var repository = previous?.repository
@@ -155,11 +162,17 @@ public actor GitHubService {
         var runs = previous?.recentWorkflowRuns ?? []
         var availability = GitHubAvailability.ready
 
-        /// Record the first non-ready reason seen; a later success doesn't erase it, and a later
-        /// failure doesn't overwrite the more specific earlier one.
+        /// Keep the first ordinary failure, but let an authentication or rate-limit failure
+        /// replace it: those states explain why the rest of this pass must stop.
         func note(_ error: any Error) {
             let mapped = GitHubService.availability(for: error)
-            if availability == .ready { availability = mapped }
+            switch (availability, mapped) {
+            case (.ready, _), (.error, .notAuthenticated), (.error, .tokenRevoked),
+                 (.error, .rateLimited):
+                availability = mapped
+            default:
+                break
+            }
         }
 
         do {
@@ -169,8 +182,7 @@ public actor GitHubService {
             if GitHubService.blocksFurtherRequests(availability) {
                 let snapshot = GitHubProjectSnapshot(
                     repoID: id, previous: previous, fetchedAt: now(), availability: availability)
-                snapshots[root] = snapshot
-                return snapshot
+                return commit(snapshot, root: root, generation: generation)
             }
         }
 
@@ -215,8 +227,7 @@ public actor GitHubService {
             repoID: id, repository: repository, openPullRequests: openPullRequests,
             checksByPRNumber: checks, reviewsByPRNumber: reviews, recentWorkflowRuns: runs,
             fetchedAt: now(), availability: availability)
-        snapshots[root] = snapshot
-        return snapshot
+        return commit(snapshot, root: root, generation: generation)
     }
 
     // MARK: - Mutations
@@ -260,6 +271,198 @@ public actor GitHubService {
         await refreshSnapshot(root: root)
     }
 
+    /// The on-demand detail view for one pull request. The PR itself is required; each supporting
+    /// list is best-effort so an unavailable comments or checks endpoint never makes the whole
+    /// inspector unusable.
+    public func pullRequestDetail(
+        root: String, number: Int
+    ) async throws -> GitHubPullRequestDetailBundle {
+        let id = try await requireRepoID(root: root)
+        let pullRequest = try await client.pullRequest(id, number: number)
+        let client = client
+
+        async let files = Self.partialList {
+            try await client.listPullRequestFiles(id, number: number)
+        }
+        async let commits = Self.partialList {
+            try await client.listPullRequestCommits(id, number: number)
+        }
+        async let issueComments = Self.partialList {
+            try await client.listIssueComments(id, number: number)
+        }
+        async let reviewComments = Self.partialList {
+            try await client.listReviewComments(id, number: number)
+        }
+        async let reviews = Self.partialList {
+            try await client.listReviews(id, number: number)
+        }
+        async let requestedReviewers = Self.partialValue {
+            try await client.listRequestedReviewers(id, number: number)
+        }
+        async let checks = Self.partialValue {
+            try await client.checkSummary(id, ref: pullRequest.head.sha)
+        }
+
+        let fileResult = try await files
+        let commitResult = try await commits
+        let issueCommentResult = try await issueComments
+        let reviewCommentResult = try await reviewComments
+        let reviewResult = try await reviews
+        let requestedReviewerResult = try await requestedReviewers
+        let checkResult = try await checks
+        return GitHubPullRequestDetailBundle(
+            pullRequest: pullRequest,
+            files: fileResult.value,
+            commits: commitResult.value,
+            issueComments: issueCommentResult.value,
+            reviewComments: reviewCommentResult.value,
+            reviews: reviewResult.value,
+            requestedReviewers: requestedReviewerResult.value,
+            checks: checkResult.value,
+            incomplete: fileResult.failed || commitResult.failed || issueCommentResult.failed
+                || reviewCommentResult.failed || reviewResult.failed || requestedReviewerResult.failed
+                || checkResult.failed)
+    }
+
+    /// One PR without the inspector fan-out — used when a session chip only needs current merged
+    /// or closed state.
+    public func pullRequestSummary(root: String, number: Int) async throws -> GitHubPullRequest {
+        try await client.pullRequest(try await requireRepoID(root: root), number: number)
+    }
+
+    public func addIssueComment(
+        root: String, number: Int, body: String
+    ) async throws -> GitHubIssueComment {
+        let comment = try await client.createIssueComment(
+            try await requireRepoID(root: root), number: number, body: body)
+        await refreshSnapshot(root: root)
+        return comment
+    }
+
+    public func submitReview(
+        root: String, number: Int, event: GitHubReviewEvent, body: String
+    ) async throws -> GitHubReview {
+        let review = try await client.submitReview(
+            try await requireRepoID(root: root), number: number, event: event, body: body)
+        await refreshSnapshot(root: root)
+        return review
+    }
+
+    public func setPullRequestDraft(
+        root: String, number: Int, nodeID: String? = nil, draft: Bool
+    ) async throws {
+        let id = try await requireRepoID(root: root)
+        let resolvedNodeID: String
+        if let nodeID, !nodeID.isEmpty {
+            resolvedNodeID = nodeID
+        } else {
+            let pullRequest = try await client.pullRequest(id, number: number)
+            guard let fetched = pullRequest.nodeID, !fetched.isEmpty
+            else { throw GitHubAPIError.decoding("pull request \(number) has no node ID") }
+            resolvedNodeID = fetched
+        }
+        try await client.setPullRequestDraft(id, nodeID: resolvedNodeID, draft: draft)
+        await refreshSnapshot(root: root)
+    }
+
+    public func requestReviewers(
+        root: String, number: Int, reviewers: [String]
+    ) async throws -> GitHubPullRequest {
+        let pull = try await client.requestReviewers(
+            try await requireRepoID(root: root), number: number, reviewers: reviewers)
+        await refreshSnapshot(root: root)
+        return pull
+    }
+
+    public func updatePullRequest(
+        root: String, number: Int, title: String? = nil, body: String? = nil, base: String? = nil
+    ) async throws -> GitHubPullRequest {
+        let pull = try await client.updatePullRequest(
+            try await requireRepoID(root: root), number: number, title: title, body: body, base: base)
+        await refreshSnapshot(root: root)
+        return pull
+    }
+
+    public func listBranches(root: String) async throws -> [GitHubBranch] {
+        try await client.listBranches(try await requireRepoID(root: root))
+    }
+
+    public func createBranch(
+        root: String, name: String, fromSHA: String? = nil
+    ) async throws {
+        let id = try await requireRepoID(root: root)
+        let sha: String
+        if let fromSHA, !fromSHA.isEmpty {
+            sha = fromSHA
+        } else {
+            let branches = try await client.listBranches(id)
+            var defaultBranch = snapshots[root]?.repository?.defaultBranch
+            if defaultBranch == nil {
+                defaultBranch = try await client.repository(id).defaultBranch
+            }
+            guard let defaultBranch, !defaultBranch.isEmpty else {
+                throw GitHubAPIError.decoding("repository has no default branch")
+            }
+            guard let tip = branches.first(where: { $0.name == defaultBranch })?.commit?.sha else {
+                throw GitHubAPIError.notFound("Could not find the tip of default branch \(defaultBranch).")
+            }
+            sha = tip
+        }
+        try await client.createBranch(id, name: name, fromSHA: sha)
+        await refreshSnapshot(root: root)
+    }
+
+    public func deleteBranch(root: String, name: String) async throws {
+        try await client.deleteBranch(try await requireRepoID(root: root), name: name)
+        await refreshSnapshot(root: root)
+    }
+
+    public func listReleases(root: String) async throws -> [GitHubRelease] {
+        try await client.listReleases(try await requireRepoID(root: root))
+    }
+
+    public func createRelease(
+        root: String, tagName: String, targetCommitish: String? = nil, name: String? = nil,
+        body: String? = nil, draft: Bool = false, prerelease: Bool = false,
+        generateReleaseNotes: Bool = false
+    ) async throws -> GitHubRelease {
+        let release = try await client.createRelease(
+            try await requireRepoID(root: root), tagName: tagName, targetCommitish: targetCommitish,
+            name: name, body: body, draft: draft, prerelease: prerelease,
+            generateReleaseNotes: generateReleaseNotes)
+        await refreshSnapshot(root: root)
+        return release
+    }
+
+    public func listTags(root: String) async throws -> [GitHubTag] {
+        try await client.listTags(try await requireRepoID(root: root))
+    }
+
+    public func listPackages(root: String) async throws -> [GitHubPackage] {
+        try await client.listPackagesForRepository(try await requireRepoID(root: root))
+    }
+
+    public func workflowRunJobs(root: String, runID: Int) async throws -> [GitHubWorkflowJob] {
+        try await client.listWorkflowRunJobs(try await requireRepoID(root: root), runID: runID)
+    }
+
+    public func jobLogs(root: String, jobID: Int) async throws -> String {
+        try await client.jobLogs(try await requireRepoID(root: root), jobID: jobID)
+    }
+
+    public func rerunFailedJobs(root: String, runID: Int) async throws {
+        try await client.rerunFailedJobs(try await requireRepoID(root: root), runID: runID)
+        await refreshSnapshot(root: root)
+    }
+
+    public func runArtifacts(root: String, runID: Int) async throws -> [GitHubArtifact] {
+        try await client.listRunArtifacts(try await requireRepoID(root: root), runID: runID)
+    }
+
+    public func downloadArtifact(root: String, artifactID: Int) async throws -> Data {
+        try await client.downloadArtifact(try await requireRepoID(root: root), artifactID: artifactID)
+    }
+
     public func rerunWorkflowRun(root: String, runID: Int) async throws {
         let id = try await requireRepoID(root: root)
         try await client.rerunWorkflowRun(id, runID: runID)
@@ -284,6 +487,34 @@ public actor GitHubService {
             throw GitHubAPIError.invalidRepoRemote(root)
         }
         return id
+    }
+
+    private func commit(
+        _ snapshot: GitHubProjectSnapshot, root: String, generation: UInt64
+    ) -> GitHubProjectSnapshot? {
+        guard refreshGenerations[root] == generation else { return snapshots[root] }
+        snapshots[root] = snapshot
+        return snapshot
+    }
+
+    private static func partialList<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> [T]
+    ) async throws -> (value: [T], failed: Bool) {
+        do { return (try await operation(), false) }
+        catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            return ([], true)
+        }
+    }
+
+    private static func partialValue<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> (value: T?, failed: Bool) {
+        do { return (try await operation(), false) }
+        catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            return (nil, true)
+        }
     }
 
     // MARK: - Repos (picker / publish)
@@ -373,6 +604,43 @@ public actor GitHubService {
 }
 
 // MARK: - Snapshot
+
+/// The complete, on-demand pull-request inspector payload. `pullRequest` is the only required
+/// request; supporting resources independently degrade to their empty/nil representation and set
+/// `incomplete` when GitHub did not return all of them.
+public struct GitHubPullRequestDetailBundle: Sendable {
+    public let pullRequest: GitHubPullRequest
+    public let files: [GitHubPullRequestFile]
+    public let commits: [GitHubPullRequestCommit]
+    public let issueComments: [GitHubIssueComment]
+    public let reviewComments: [GitHubReviewComment]
+    public let reviews: [GitHubReview]
+    public let requestedReviewers: GitHubRequestedReviewers?
+    public let checks: GitHubCheckSummary?
+    public let incomplete: Bool
+
+    public init(
+        pullRequest: GitHubPullRequest,
+        files: [GitHubPullRequestFile],
+        commits: [GitHubPullRequestCommit],
+        issueComments: [GitHubIssueComment],
+        reviewComments: [GitHubReviewComment],
+        reviews: [GitHubReview],
+        requestedReviewers: GitHubRequestedReviewers?,
+        checks: GitHubCheckSummary?,
+        incomplete: Bool
+    ) {
+        self.pullRequest = pullRequest
+        self.files = files
+        self.commits = commits
+        self.issueComments = issueComments
+        self.reviewComments = reviewComments
+        self.reviews = reviews
+        self.requestedReviewers = requestedReviewers
+        self.checks = checks
+        self.incomplete = incomplete
+    }
+}
 
 /// Why a snapshot's contents are (or aren't) trustworthy right now.
 ///

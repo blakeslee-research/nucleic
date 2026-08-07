@@ -312,6 +312,8 @@ import Testing
             #expect(call.batches[0].purpose == "research")
             #expect(call.batches[0].tasks.count == 2)
             #expect(call.batches[1].tasks.first?.prompt == "write the code")
+            #expect(call.sequences.count == 1)
+            #expect(call.sequences[0].tasks.map(\.task) == ["inspect", "verify"])
             return .dispatched(batches: [
                 OrchestraDispatchedBatch(
                     name: "explore",
@@ -323,6 +325,15 @@ import Testing
                     name: "implement",
                     workers: [
                         OrchestraDispatchedWorker(workerID: SessionID(rawValue: "w3"), task: "build")
+                    ]),
+                OrchestraDispatchedBatch(
+                    name: "pipeline", mode: .sequence,
+                    workers: [
+                        OrchestraDispatchedWorker(
+                            workerID: SessionID(rawValue: "w4"), task: "inspect"),
+                        OrchestraDispatchedWorker(
+                            workerID: SessionID(rawValue: "w5"), task: "verify",
+                            dependsOnWorkerID: SessionID(rawValue: "w4")),
                     ]),
             ])
         }
@@ -338,6 +349,8 @@ import Testing
         let batchItems = planTool?["inputSchema"]?["properties"]?["batches"]?["items"]
         #expect(batchItems?["properties"]?["name"] != nil)
         #expect(batchItems?["properties"]?["tasks"]?["items"]?["properties"]?["prompt"] != nil)
+        let sequenceItems = planTool?["inputSchema"]?["properties"]?["sequences"]?["items"]
+        #expect(sequenceItems?["properties"]?["tasks"]?["items"]?["properties"]?["prompt"] != nil)
 
         let call = try await post(
             [
@@ -359,13 +372,23 @@ import Testing
                                 "tasks": [["task": "build", "prompt": "write the code"]],
                             ],
                         ],
+                        "sequences": [
+                            [
+                                "name": "pipeline", "purpose": "ordered check",
+                                "tasks": [
+                                    ["task": "inspect", "prompt": "inspect it"],
+                                    ["task": "verify", "prompt": "verify the inspection"],
+                                ],
+                            ]
+                        ],
                     ],
                 ],
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
-        #expect(text?.contains(#""total_spawned":3"#) == true)
-        #expect(text?.contains(#""worker_id":"w3""#) == true)
+        #expect(text?.contains(#""total_spawned":5"#) == true)
+        #expect(text?.contains(#""worker_id":"w5""#) == true)
+        #expect(text?.contains(#""depends_on_worker_id":"w4""#) == true)
     }
 
     /// The write scope is the *only* thing separating two Orchestra workers editing one file (their
@@ -550,10 +573,27 @@ import Testing
             return .answered(answers: [(question: "Ship it?", labels: ["Yes"])])
         }
 
-        let names = (try await post(
+        let advertised = try await post(
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "asker")
-            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+            .body?["result"]?["tools"]?.arrayValue ?? []
+        let names = advertised.compactMap { $0["name"]?.stringValue }
         #expect(names.contains("nucleic_ask_user"))
+
+        // Match Claude Code's documented AskUserQuestion contract rather than relying on prose in
+        // the tool description: 1-4 questions, 2-4 options, a 12-character header, and the same
+        // required fields. MCP clients can then validate/generate the native shape consistently.
+        let schema = try #require(
+            advertised.first { $0["name"]?.stringValue == "nucleic_ask_user" }?["inputSchema"])
+        let questionsSchema = try #require(schema["properties"]?["questions"])
+        #expect(questionsSchema["minItems"]?.intValue == 1)
+        #expect(questionsSchema["maxItems"]?.intValue == 4)
+        let questionItem = try #require(questionsSchema["items"])
+        #expect(questionItem["properties"]?["header"]?["maxLength"]?.intValue == 12)
+        #expect(questionItem["properties"]?["options"]?["minItems"]?.intValue == 2)
+        #expect(questionItem["properties"]?["options"]?["maxItems"]?.intValue == 4)
+        let required = Set(
+            (questionItem["required"]?.arrayValue ?? []).compactMap(\.stringValue))
+        #expect(required == ["question", "header", "options", "multiSelect"])
 
         let answered = try await post(
             [
@@ -618,6 +658,48 @@ import Testing
                 "params": ["name": "nucleic_supervise", "arguments": ["batch": "   "]],
             ], port: port, token: "sup")
         #expect(await seen.recorded == ["explore", nil])
+    }
+
+    @Test func archiveSubsessionIsSupervisorOnlyAndPassesWorkerID() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        actor CapturedWorker {
+            private(set) var id: String?
+            func record(_ value: String) { id = value }
+        }
+        let captured = CapturedWorker()
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        await server.register(token: "supervisor") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraArchiveSubsession(token: "supervisor") { workerID in
+            await captured.record(workerID)
+            return .archived(workerID: SessionID(rawValue: workerID))
+        }
+
+        let plainNames = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
+            port: port, token: "plain")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("archive_subsession"))
+
+        let supervisorNames = (try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"],
+            port: port, token: "supervisor")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(supervisorNames.contains("archive_subsession"))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "archive_subsession",
+                    "arguments": ["worker_id": "worker-42"],
+                ],
+            ], port: port, token: "supervisor")
+        #expect(await captured.id == "worker-42")
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"archived":true,"ok":true,"worker_id":"worker-42"}"#)
     }
 
     /// The whole point of `nucleic_ask_user`: a NON-Claude provider gets a real question round-trip.
@@ -749,9 +831,48 @@ import Testing
         let names = Set((listed.body?["result"]?["tools"]?.arrayValue ?? [])
             .compactMap { $0["name"]?.stringValue })
         #expect(names.isSuperset(of: [
-            "host_exec", "mac_vm_exec", "mac_vm_computer", "mac_vm_control",
+            "copy_artifact", "host_exec", "mac_vm_exec", "mac_vm_computer", "mac_vm_control",
             "linux_vm_exec", "linux_vm_computer", "linux_vm_control", "linux_container",
         ]))
+    }
+
+    @Test func advertisesAndServesCopyArtifactOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("copy_artifact"))
+
+        await server.registerCopyArtifact(token: "copy") { call in
+            #expect(call.source == "/tmp/output.xcresult")
+            #expect(call.destination == "artifacts/output.xcresult")
+            return .copied(
+                source: call.source, destination: "/repo/\(call.destination)", byteCount: 42)
+        }
+        let listed = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "copy")
+        let names = (listed.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(names.contains("copy_artifact"))
+
+        let response = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "copy_artifact",
+                    "arguments": [
+                        "source": "/tmp/output.xcresult",
+                        "destination": "artifacts/output.xcresult",
+                    ],
+                ],
+            ], port: port, token: "copy")
+        #expect(response.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"bytes":42,"destination":"/repo/artifacts/output.xcresult","ok":true,"source":"/tmp/output.xcresult"}"#)
     }
 
     @Test func everyMacVMToolTellsTheAgentToFreeTheVMWhenIdle() async throws {

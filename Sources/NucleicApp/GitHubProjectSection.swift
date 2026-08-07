@@ -42,9 +42,10 @@ struct GitHubProjectSection: View {
                 VStack(alignment: .leading, spacing: 12) {
                     statRow(snapshot)
                     GitHubPullRequestCard(root: root, snapshot: snapshot)
-                    if !snapshot.recentWorkflowRuns.isEmpty {
-                        GitHubActionsCard(root: root, snapshot: snapshot)
-                    }
+                    GitHubActionsCard(root: root, snapshot: snapshot)
+                    GitHubBranchesCard(root: root, snapshot: snapshot)
+                    GitHubReleasesCard(root: root, snapshot: snapshot)
+                    GitHubPackagesCard(root: root)
                 }
                 // Last-good data under a non-ready availability: shown, but visibly not current.
                 // Signed out (or with a dead token) it also stops being actionable — every intent

@@ -41,6 +41,21 @@ struct LockManagerTests {
         #expect(await lm.heldPaths(sid("b")) == ["y.swift"])
     }
 
+    @Test func sameSessionOwnershipInAnotherDomainDoesNotSatisfyAnAcquire() async {
+        let other = LockDomain("other")
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("worker"), domain: dev, files: ["x"]) == .granted)
+        #expect(await lm.acquire(sid("holder"), domain: other, files: ["x"]) == .granted)
+        let acquire = Task { await lm.acquire(sid("worker"), domain: other, files: ["x"]) }
+        await waitUntil { await lm.isWaiting(sid("worker")) }
+        #expect(
+            await lm.state(in: other).waiters == [
+                .init(session: sid("worker"), delta: ["x"])
+            ])
+        await lm.release(sid("holder"), paths: ["x"])
+        #expect(await acquire.value == .granted)
+    }
+
     @Test func sameFileBlocksThenGrantsOnRelease() async {
         let lm = LockManager()
         #expect(await lm.acquire(sid("a"), domain: dev, files: ["x"]) == .granted)
@@ -73,6 +88,30 @@ struct LockManagerTests {
         if !afterRelease.waiters.isEmpty { await lm.poll(dev) }
         #expect(await first.value == .granted)
         #expect(await second.value == .granted)
+    }
+
+    /// A parked all-or-nothing request can overlap a later, smaller request from the same chat.
+    /// The smaller request may acquire its free file while the original request remains blocked;
+    /// status and the eventual grant must use only the original request's still-unowned delta.
+    @Test func waiterDeltaShrinksWhenSameSessionAcquiresAQueuedSubset() async {
+        let lm = LockManager()
+        #expect(await lm.acquire(sid("holder"), domain: dev, files: ["blocked"]) == .granted)
+        let batch = Task {
+            await lm.acquire(sid("worker"), domain: dev, files: ["blocked", "free"])
+        }
+        await waitUntil { await lm.isWaiting(sid("worker")) }
+
+        #expect(await lm.acquire(sid("worker"), domain: dev, files: ["free"]) == .granted)
+        let partial = await lm.state(in: dev)
+        #expect(partial.holders.contains(.init(session: sid("worker"), paths: ["free"])))
+        #expect(partial.waiters == [.init(session: sid("worker"), delta: ["blocked"])])
+        let rawWait = await lm.rawState().waits.first { $0.session == sid("worker") }
+        #expect(rawWait?.delta == ["blocked"])
+
+        await lm.release(sid("holder"), paths: ["blocked"])
+        #expect(await batch.value == .granted)
+        #expect(await lm.heldPaths(sid("worker")) == ["blocked", "free"])
+        #expect(await lm.isWaiting(sid("worker")) == false)
     }
 
     /// A fresh session needing {a, b} where b is held holds **neither** while queued — so it

@@ -9,6 +9,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     case vmMonitor
     case subagents
     case nashViewer
+    case plan
 
     var id: String { rawValue }
 
@@ -20,6 +21,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .vmMonitor: "VM Monitor"
         case .subagents: "Subagents"
         case .nashViewer: "Nash Viewer"
+        case .plan: "Plan"
         }
     }
 
@@ -31,6 +33,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .vmMonitor: "display"
         case .subagents: "person.2"
         case .nashViewer: "waveform"
+        case .plan: "list.bullet.clipboard"
         }
     }
 }

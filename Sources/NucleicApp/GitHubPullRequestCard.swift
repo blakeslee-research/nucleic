@@ -51,6 +51,7 @@ private struct GitHubPullRequestRow: View {
     let reviews: GitHubReviewSummary?
 
     @State private var expanded = false
+    @State private var showingDetail = false
     @State private var pending: PendingAction?
     @State private var working = false
 
@@ -64,12 +65,19 @@ private struct GitHubPullRequestRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
-            } label: {
-                summary
+            HStack(alignment: .top, spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+                } label: {
+                    summary
+                }
+                .buttonStyle(.plain)
+                Button { showingDetail = true } label: {
+                    Image(systemName: "arrow.up.right.square")
+                }
+                .buttonStyle(.borderless)
+                .help("Open the full pull request")
             }
-            .buttonStyle(.plain)
             if expanded { detail }
         }
         .padding(.horizontal, 14)
@@ -90,6 +98,9 @@ private struct GitHubPullRequestRow: View {
             Button("Cancel", role: .cancel) { pending = nil }
         } message: {
             Text(confirmMessage)
+        }
+        .sheet(isPresented: $showingDetail) {
+            PullRequestDetailView(root: root, number: pull.number, summary: pull)
         }
     }
 

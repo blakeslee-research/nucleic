@@ -31,6 +31,7 @@ struct CodexRuntimeEnvironmentTests {
         #expect(instructions.contains("not a broken dependency"))
         #expect(instructions.contains("Never try to invoke, install, repair, or diagnose"))
         #expect(instructions.contains("tools actually present in your tool list"))
+        #expect(instructions.contains("`copy_artifact`"))
         #expect(instructions.contains("`linux_container`"))
         #expect(instructions.contains("`host_exec`"))
         #expect(!instructions.contains("`mac_vm_exec`"))
@@ -41,6 +42,7 @@ struct CodexRuntimeEnvironmentTests {
         let names = CodexRuntimeEnvironment.platformToolNames(for: run(
             allowMacVMExec: true, allowLinuxVMComputer: true))
 
+        #expect(names.contains("copy_artifact"))
         #expect(names.contains("mac_vm_exec"))
         #expect(names.contains("mac_vm_control"))
         #expect(names.contains("linux_vm_computer"))

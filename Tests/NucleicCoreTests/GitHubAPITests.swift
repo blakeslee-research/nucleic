@@ -307,7 +307,7 @@ struct GitHubAPITests {
         #expect(limit.remaining == 4987)
         #expect(limit.resetAt == Date(timeIntervalSince1970: 1_700_003_600))
         #expect(limit.observedAt == Date(timeIntervalSince1970: 1_700_000_000))
-        #expect(limit.isExhausted == false)
+        #expect(limit.isExhausted(at: Date(timeIntervalSince1970: 1_700_000_000)) == false)
         #expect(await client.grantedScopes == ["repo", "workflow", "read:org", "read:packages"])
     }
 

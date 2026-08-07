@@ -20,18 +20,37 @@ import Foundation
 // The queue owns *ordering*; the injected integrator closure owns the *git work*. That
 // split keeps the queue pure and unit-testable with no git dependency.
 
+/// Why a request is in the queue — which decides what "still eligible?" means when the
+/// integrator re-validates it (`AppStore.performShip`).
+public enum ShipKind: Sendable, Equatable {
+    /// The chat armed autoship and classified its own turn done (`AppStore.shipIfCompleted`).
+    /// Eligibility is the session's own state: autoship on, idle, last turn `.completed`.
+    case autoship
+    /// A finished subagent handing its worktree's work back to the chat that spawned it
+    /// (LOCKING §11.4). Not user-armed autoship: the worker's run task is the authority that
+    /// the turn is over, and it enqueues this *before* archiving the worker — so the session
+    /// checks autoship asks about (`autoShip`, the classified disposition, `archived`) don't
+    /// apply. What still applies: Nucleic Control, a real worktree, and a non-empty footprint.
+    case subagentHandoff
+}
+
 /// A request to merge one session's branch into a target branch.
 public struct ShipRequest: Sendable, Equatable {
     public let sessionID: SessionID
     public let projectID: ProjectID
     public let target: GitRef
     public let strategy: IntegrationStrategy
+    public let kind: ShipKind
 
-    public init(sessionID: SessionID, projectID: ProjectID, target: GitRef, strategy: IntegrationStrategy) {
+    public init(
+        sessionID: SessionID, projectID: ProjectID, target: GitRef,
+        strategy: IntegrationStrategy, kind: ShipKind = .autoship
+    ) {
         self.sessionID = sessionID
         self.projectID = projectID
         self.target = target
         self.strategy = strategy
+        self.kind = kind
     }
 
     /// Serialization key: requests sharing a key are processed strictly one-at-a-time.

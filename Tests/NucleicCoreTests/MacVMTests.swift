@@ -1699,7 +1699,7 @@ import UniformTypeIdentifiers
     /// prints "Killed: 9"; Finder says "damaged and can't be opened"). Phase 7⅞ met exactly that and
     /// reported it as an unaccepted Xcode LICENSE — sending the operator to run `-license accept`
     /// against a bundle that cannot run at all. A signal death must be diagnosed as damage, at the
-    /// copy, and a plain nonzero exit must still be treated as the license being outstanding.
+    /// copy, while license state must be checked independently against the bundle's declared ID.
     @Test func macOSGuestProvisionerDiagnosesADamagedXcodeRatherThanBlamingTheLicense() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -1711,21 +1711,22 @@ import UniformTypeIdentifiers
         let installed = try #require(script.range(of: "installed $name is DAMAGED"))
         #expect(script.contains(#"|| xcodebuild_rc=$?"#))
         #expect(script.contains(#"if [ "$xcodebuild_rc" -ge 128 ]"#))
-        // …and the later license pass separates a signal from a nonzero exit before it accuses the
-        // license, which it must still go on to accept for the ordinary (exit 1) case.
-        let licenseCheck = try #require(script.range(of: "xcode_run_status()"))
+        // …and the later license pass keeps the signal-only integrity probe separate from the exact
+        // preference-based license check, which still goes on to accept an outstanding license.
+        let licenseCheck = try #require(script.range(of: "xcode_binary_status()"))
         let damaged = try #require(script.range(of: "is DAMAGED: xcodebuild is killed by signal"))
         let licenseAccepted = try #require(script.range(of: "-license accept", options: .backwards))
         #expect(installed.upperBound < licenseCheck.lowerBound)
         #expect(damaged.upperBound < licenseAccepted.lowerBound)
         #expect(script.contains("This is NOT a license problem"))
-        #expect(script.contains(#"xcode_license_ok() { [ "$(xcode_run_status)" -eq 0 ]; }"#))
+        #expect(script.contains("XCODE_LICENSE_INFO"))
+        #expect(script.contains("IDELast${XCODE_LICENSE_TYPE}LicenseAgreedTo"))
     }
 
     /// A copied-in Xcode is unusable until its license is accepted by root, and an agent exec has no
     /// TTY to answer the prompt in — so the provisioner must accept it during the base build, verify
-    /// the acceptance the way a build does, and fall back to driving the interactive prompt with its
-    /// confirmations pre-fed rather than trusting `-license accept`'s exit code.
+    /// the exact license ID recorded system-wide, and fall back to driving the interactive prompt
+    /// with its confirmations pre-fed rather than trusting `-license accept`'s exit code.
     @Test func macOSGuestProvisionerAcceptsTheXcodeLicenseBeforeBuildingAnything() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -1740,8 +1741,13 @@ import UniformTypeIdentifiers
             script.range(of: "printf 'q\\nagree\\nagree\\ny\\n'", options: .backwards))
         #expect(accept.upperBound < interactive.lowerBound)
         #expect(script.contains("sudo \"$XCODE_DEVDIR/usr/bin/xcodebuild\" -license >/dev/null"))
-        // Verified functionally (what a build hits), not by exit code…
+        // Verified against this bundle's exact declared license, not via `-version` (Xcode 27 allows
+        // that informational command while its license is still outstanding) or the accept exit code.
         #expect(script.contains("xcode_license_ok()"))
+        #expect(script.contains("Contents/Resources/LicenseInfo.plist"))
+        #expect(script.contains(#"defaults read /Library/Preferences/com.apple.dt.Xcode"#))
+        #expect(script.contains(#"[ "$agreed" = "$XCODE_LICENSE_ID" ]"#))
+        #expect(!script.contains(#"xcode_license_ok() { [ "$(xcode_binary_status)" -eq 0 ]; }"#))
         // …and everything happens before the Metal download, which needs a licensed xcodebuild.
         let metal = try #require(
             script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
@@ -2962,7 +2968,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 15)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 16)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale

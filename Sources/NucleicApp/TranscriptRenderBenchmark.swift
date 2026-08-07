@@ -60,6 +60,7 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
         case plan
         case gitCommit = "git-commit"
         case hostExec = "host-exec"
+        case orchestraExchange = "orchestra-exchange"
         case subagent
         case delegatedPlan = "delegated-plan"
         case orchestration
@@ -92,14 +93,17 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
         }
 
         func cardKind(call: ToolCall, result: ToolResult?) -> CardKind {
-            if call.name == AskUserQuestion.toolName,
-               result != nil,
-               AskUserQuestion.questions(from: call.input) != nil
+            if AskUserQuestion.matches(toolName: call.name),
+               let result,
+               let questions = AskUserQuestion.questions(from: call.input),
+               !AskUserQuestion.answers(
+                    in: TranscriptRow.resultText(result.content), for: questions
+               ).isEmpty
             {
                 return .answeredQuestion
             }
-            if call.name == ExitPlanMode.toolName,
-               ExitPlanMode.plan(from: call.input) != nil
+            if PlanReview.isPlanTool(call.name),
+               PlanReview.plan(from: call.input) != nil
             {
                 return .plan
             }
@@ -117,13 +121,21 @@ struct TranscriptRenderBenchmarkStatistics: Equatable, Sendable {
             if call.name == MCPApprovalServer.qualifiedOrchestraPlanToolName {
                 return .delegatedPlan
             }
+            switch SandboxToolDisplay.bareName(call.name) {
+            case MCPApprovalServer.orchestraAskSupervisorToolName,
+                 MCPApprovalServer.orchestraReplyToWorkerToolName,
+                 MCPApprovalServer.orchestraSuperviseToolName:
+                return .orchestraExchange
+            default:
+                break
+            }
             if TranscriptRow.isSubagentCall(call) { return .subagent }
             return .generic
         }
 
         func alwaysVisibleCardMarkdownBytes(_ call: ToolCall) -> Int {
-            if call.name == ExitPlanMode.toolName,
-               let plan = ExitPlanMode.plan(from: call.input)
+            if PlanReview.isPlanTool(call.name),
+               let plan = PlanReview.plan(from: call.input)
             {
                 return plan.markdown.utf8.count
             }

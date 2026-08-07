@@ -124,6 +124,28 @@ import NucleicProtocol
 
     // MARK: - Scenarios
 
+    @Test func providerNeutralQuestionUsesAskUserQuestionPresentation() {
+        let input: JSONValue = [
+            "questions": [
+                [
+                    "question": "Ship it?", "header": "Ship", "multiSelect": false,
+                    "options": [
+                        ["label": "Yes", "description": "Release now"],
+                        ["label": "No", "description": "Keep working"],
+                    ],
+                ]
+            ]
+        ]
+        let native = ToolGroup(
+            toolCallID: "native", name: AskUserQuestion.toolName, input: input, result: nil)
+        let bridged = ToolGroup(
+            toolCallID: "bridged", name: AskUserQuestion.qualifiedNucleicToolName,
+            input: input, result: nil)
+
+        #expect(native.isAskUserQuestion)
+        #expect(bridged.isAskUserQuestion)
+    }
+
     @Test func multiTurnStreaming() {
         let s = Stream()
         s.started()
@@ -280,6 +302,37 @@ import NucleicProtocol
         // The untagged release stays top level, not pulled into the subagent's card.
         #expect(topNotes.contains { $0.hasPrefix("Lock released on src/a.swift") })
         #expect(!cardNotes.contains { $0.hasPrefix("Lock released") })
+    }
+
+    /// The phone mirrors the Mac's Orchestra holder presentation: unmatched worker locks belong to
+    /// the supervisor drain card, including when that card has already crossed the seal seam.
+    @Test func orchestraLocksFoldOntoSupervisingCard() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "fan out")
+        s.toolStart("supervise", ToolGroup.orchestraSuperviseToolName)
+        s.toolComplete("supervise", ToolGroup.orchestraSuperviseToolName)
+        s.result("supervise")
+        s.textFinal("m0", "workers done")
+        s.turn()
+        for t in 1...2 {
+            s.user("u\(t)", "follow-up")
+            s.textFinal("m\(t)", "done")
+            s.turn()
+        }
+        s.note("Lock released on Worker.swift.", lockEvent: true,
+               lock: NoteLock(state: .released, paths: ["Worker.swift"]))
+        s.textFinal("m9", "landed")
+        s.turn()
+
+        assertEquivalent(s.events)
+        let items = TranscriptProjection.build(s.events, showRaw: false, showLockEvents: true)
+        #expect(Self.noteTexts(items).isEmpty)
+        let card = items.compactMap { item -> ToolGroup? in
+            if case .tool(let group) = item.kind, group.toolCallID == "supervise" { return group }
+            return nil
+        }.first
+        #expect(card?.lockLines == [NoteLock(state: .released, paths: ["Worker.swift"])])
     }
 
     /// Note texts directly in `items` (not descending into subagent children).
@@ -678,6 +731,22 @@ import NucleicProtocol
         #expect(text == "pondering")
         assertEquivalent(s.events, expectSealing: false)
         assertEquivalent(s.events, showRaw: true, expectSealing: false)
+    }
+
+    @Test func legacyMeshCoordinationIsNotRenderedAsAUserMessage() {
+        let s = Stream()
+        s.user("legacy", "[Mesh message from worker on octopus]\ninternal")
+        s.user("real", "hello")
+
+        let items = TranscriptProjection.build(
+            s.events, showRaw: false, showLockEvents: true)
+        #expect(items.count == 1)
+        guard case .message(let role, let text) = items[0].kind else {
+            Issue.record("expected the real user message to remain"); return
+        }
+        #expect(role == .user)
+        #expect(text == "hello")
+        assertEquivalent(s.events, expectSealing: false)
     }
 }
 

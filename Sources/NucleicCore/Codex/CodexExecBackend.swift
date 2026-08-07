@@ -56,6 +56,12 @@ public actor CodexExecBackend: AgentBackend {
     /// so `linux_container` is how a run gets a *fresh* sandbox.
     private let platformToolRuntime: ClaudeCodeBackend
     private var activeContainerName: String?
+    #if os(macOS)
+    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
+    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
+    /// D2 activity record + expected-activity lease for that exact attachment.
+    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    #endif
     /// Conflict coordinator + approval-server registry. `codex exec` runs
     /// `--ask-for-approval never`, so no approval ever reaches Nucleic — its **acquire** seam is the
     /// container's `PreToolUse` hook instead (``CodexToolGate``, docs/LOCKING.md §4.6), which gates
@@ -136,6 +142,7 @@ public actor CodexExecBackend: AgentBackend {
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)
@@ -174,9 +181,11 @@ public actor CodexExecBackend: AgentBackend {
 
     public func shutdown() async {
         terminating = true
-        guard let handle else { return }
-        handle.closeStdin()
-        await handle.terminate()
+        if let handle {
+            handle.closeStdin()
+            await handle.terminate()
+        }
+        await teardownRunState()
         self.handle = nil
     }
 
@@ -225,6 +234,7 @@ public actor CodexExecBackend: AgentBackend {
             // container branch below so `codex exec` reaches Nucleic's platform tools.
             let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                 ? [] : ["-c", "mcp_servers={}"]
+            let nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(for: run)
             // The `exec` subcommand and its flags (everything after any global `-c` overrides).
             var execArgs: [String] = ["exec"]
             if let resumeSessionID { execArgs += ["resume", resumeSessionID] }
@@ -266,6 +276,20 @@ public actor CodexExecBackend: AgentBackend {
                     spec: cspec, manager: containerManager, server: controlServer)
                 let name = ready.containerName
                 activeContainerName = name
+                #if os(macOS)
+                let registration = await containerManager.registerContainerAttachedRun(
+                    sessionID: run.sessionID, containerName: name
+                ) { [weak self] outcome in
+                    await self?.deliverContainerRestartOutcome(outcome)
+                }
+                attachedContainerRunRegistration = registration
+                if let registration {
+                    let publisher = ContainerTurnActivityPublisher(
+                        manager: containerManager, registration: registration)
+                    containerTurnActivityPublisher = publisher
+                    publisher.start()
+                }
+                #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 // Extra global `codex` args that point it at Nucleic's per-container MCP endpoint (set
                 // once the control server is up), so `codex exec` reaches Nucleic's platform tools.
@@ -334,18 +358,29 @@ public actor CodexExecBackend: AgentBackend {
                     // Isolation and cwd are global options so this shape is valid for both
                     // `codex exec` and `codex exec resume` (resume does not accept --sandbox/-C).
                     argv: [configuration.executable] + externalMCPArgs + mcpArgs + isolationArgs
+                        + nativeSubagentArgs
                         + ["-C", run.worktree] + execArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
                 handle.closeStdin()  // single-shot; no stdin (matches the host .closed mode)
             } else {
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: externalMCPArgs + isolationArgs + ["-C", run.worktree] + execArgs,
+                    args: externalMCPArgs + isolationArgs + nativeSubagentArgs
+                        + ["-C", run.worktree] + execArgs,
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new }, stdinMode: .closed)
                 handle = try await processHost.launch(spec)
             }
             self.handle = handle
+            #if os(macOS)
+            if let containerHandle = handle as? ContainerizedProcessHandle,
+               let publisher = containerTurnActivityPublisher {
+                containerHandle.setRawActivityObserver { [weak publisher] nanos in
+                    publisher?.publish(.rawOutput, at: nanos)
+                }
+            }
+            containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
+            #endif
 
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
@@ -356,6 +391,23 @@ public actor CodexExecBackend: AgentBackend {
             let decoder = CodexExecDecoder()
             for try await line in handle.stdoutLines {
                 for decoded in decoder.decode(line: line) {
+                    #if os(macOS)
+                    let decodedAt = DispatchTime.now().uptimeNanoseconds
+                    containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
+                    switch decoded.kind {
+                    case .sessionStarted, .assistantText, .thinking, .toolResult:
+                        containerTurnActivityPublisher?.publish(
+                            .modelStreamOpen, at: decodedAt, expectsActivity: true)
+                    case .toolCallStarted, .toolCallCompleted:
+                        containerTurnActivityPublisher?.publish(
+                            .pendingControl, at: decodedAt, expectsActivity: false)
+                    case .turnCompleted, .runFinished:
+                        containerTurnActivityPublisher?.publish(
+                            .decodedEvent, at: decodedAt, expectsActivity: false)
+                    default:
+                        break
+                    }
+                    #endif
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
@@ -416,6 +468,16 @@ public actor CodexExecBackend: AgentBackend {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
+        #if os(macOS)
+        switch kind {
+        case .approvalRequested:
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+        case .turnCompleted, .runFinished:
+            containerTurnActivityPublisher?.publish(.decodedEvent, expectsActivity: false)
+        default:
+            break
+        }
+        #endif
         if case .runFinished = kind { sawRunFinished = true }
         provisionalSeq += 1
         continuation?.yield(
@@ -427,6 +489,15 @@ public actor CodexExecBackend: AgentBackend {
 
     /// Release the run's interceptor token + container hold at run end. Idempotent.
     private func teardownRunState() async {
+        #if os(macOS)
+        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
+        containerTurnActivityPublisher?.stop()
+        containerTurnActivityPublisher = nil
+        if let registration = attachedContainerRunRegistration {
+            await containerManager?.unregisterContainerAttachedRun(registration)
+            attachedContainerRunRegistration = nil
+        }
+        #endif
         if let token = interceptorToken {
             await interceptorServer?.unregister(token: token)
             interceptorToken = nil
@@ -437,6 +508,31 @@ public actor CodexExecBackend: AgentBackend {
             activeContainerName = nil
         }
     }
+
+    #if os(macOS)
+    /// Settle an emergency container replacement on the ordinary Codex Exec event surface.
+    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
+        guard let registration = attachedContainerRunRegistration,
+              registration.id == outcome.registrationID,
+              registration.containerName == outcome.containerName,
+              registration.generation.generation == outcome.generation,
+              registration.generation.handleID == outcome.handleID,
+              (outcome.activityEpoch.map {
+                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
+              } ?? true),
+              !sawRunFinished,
+              !interruptRequested, !terminating
+        else { return }
+        interruptRequested = true
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+        emit(
+            .error(AgentError(recoverable: true, message: outcome.message)),
+            nativeType: nil)
+        sawRunFinished = true
+        emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
+    }
+    #endif
 
     // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
 

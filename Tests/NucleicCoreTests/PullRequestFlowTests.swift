@@ -23,8 +23,9 @@ struct PullRequestFlowTests {
     }
 
     // A remote that plainly isn't GitHub (or unresolvable) must fail fast and typed, without ever
-    // reaching the token check or `gh` — fully safe: no credential store, no `gh` subprocess.
-    @Test func failsFastForNonGitHubRemoteAfterPushingTheBranch() async throws {
+    // reaching the push, the token check, or `gh` — fully safe: no push, no credential store, no
+    // `gh` subprocess.
+    @Test func failsFastForNonGitHubRemoteWithoutPushingTheBranch() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let manager = manager()
@@ -44,10 +45,10 @@ struct PullRequestFlowTests {
             _ = try await manager.openPullRequest(
                 wt, draft: PullRequestDraft(title: "t", body: "b", base: "main"))
         }
-        // The push itself already succeeded before the typed failure — the branch really landed.
+        // Remote validation precedes the push, so nothing may have landed on the origin.
         let onOrigin = try await GitRunner().run(
             ["rev-parse", "--verify", "--quiet", "refs/heads/\(wt.branch)"], in: barePath)
-        #expect(onOrigin.ok)
+        #expect(!onOrigin.ok)
     }
 
     // Linux-only: exercising the token-configured (API-first) branch means writing a real token to

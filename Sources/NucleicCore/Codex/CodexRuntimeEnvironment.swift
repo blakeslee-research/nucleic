@@ -70,7 +70,9 @@ enum CodexRuntimeEnvironment {
     /// orchestration have their own standing prompts/tool descriptions and do not belong in this
     /// environment summary.
     static func platformToolNames(for run: RunSpec) -> [String] {
-        var names: [String] = []
+        // `copy_artifact` is part of every Nucleic platform runtime rather than a user-toggleable
+        // capability, but naming it here keeps Codex's compact environment inventory complete.
+        var names: [String] = ["copy_artifact"]
         if run.allowAgentContainers { names.append("linux_container") }
         if run.allowLinuxVMExec { names.append("linux_vm_exec") }
         if run.allowLinuxVMExec || run.allowLinuxVMComputer { names.append("linux_vm_control") }

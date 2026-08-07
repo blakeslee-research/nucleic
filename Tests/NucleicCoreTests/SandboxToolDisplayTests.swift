@@ -217,8 +217,8 @@ struct SandboxToolDisplayTests {
             == "Which schema wins?")
     }
 
-    /// A plan's shape — how much work is fanning out, in how many waves — is what distinguishes
-    /// one plan call from another. The prose is the fallback for a plan that carries no batches.
+    /// A plan's shape distinguishes parallel batches from ordered dependency sequences. The prose
+    /// is the fallback for a plan that carries no work groups.
     @Test func planDetailCountsTheFanOut() {
         func batch(_ name: String, _ tasks: Int) -> JSONValue {
             .object([
@@ -230,7 +230,13 @@ struct SandboxToolDisplayTests {
             for: "nucleic_delegate_plan",
             input: .object(["plan": .string("Split the audit"),
                             "batches": .array([batch("a", 4), batch("b", 3)])]))
-            == "7 tasks in 2 batches")
+            == "7 tasks · 2 batches")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_delegate_plan",
+            input: .object([
+                "batches": .array([batch("parallel", 2)]),
+                "sequences": .array([batch("pipeline", 3)]),
+            ])) == "5 tasks · 1 batch · 1 sequence")
         // One batch needs no wave count, and one task must not read as "1 tasks".
         #expect(SandboxToolDisplay.detail(
             for: "nucleic_delegate_plan", input: .object(["batches": .array([batch("a", 1)])]))
@@ -342,10 +348,12 @@ struct SandboxToolDisplayTests {
             MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName,
             MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName,
             MCPApprovalServer.qualifiedAskUserToolName,
+            MCPApprovalServer.qualifiedPlanReviewToolName,
             MCPApprovalServer.qualifiedMeshSendMessageToolName,
             MCPApprovalServer.qualifiedMeshSubscribeTopicToolName,
             MCPApprovalServer.qualifiedMeshWaitForMessageToolName,
             MCPApprovalServer.qualifiedMonitorToolName,
+            MCPApprovalServer.qualifiedCopyArtifactToolName,
         ]
         for tool in tools {
             #expect(SandboxToolDisplay.label(for: tool) != nil, "\(tool) has no label")
@@ -366,8 +374,10 @@ struct SandboxToolDisplayTests {
             "mac_vm_request_operator", "linux_vm_exec", "linux_vm_control", "linux_vm_computer",
             "linux_container", "nucleic_delegate_plan", "nucleic_supervise",
             "nucleic_reply_to_worker", "nucleic_ask_supervisor", "nucleic_ask_user",
+            "nucleic_review_plan",
             "nucleic_send_message", "nucleic_subscribe_topic", "nucleic_wait_for_message",
             "nucleic_monitor",
+            "copy_artifact",
         ].compactMap { SandboxToolDisplay.family(for: $0)?.key }
         #expect(Set(keys).count == keys.count)
     }

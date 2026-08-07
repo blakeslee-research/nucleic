@@ -14,6 +14,7 @@ struct ToolCardPresentation: Sendable {
         case hostExec
         case subagent
         case delegatedPlan
+        case orchestraExchange
     }
 
     enum Lifecycle: Sendable, Equatable {
@@ -68,6 +69,32 @@ struct ToolCardPresentation: Sendable {
         let planText: String?
     }
 
+    /// A structured exchange on the supervisor/worker channel. These results are JSON envelopes
+    /// for the model, but a transcript should read as a conversation: who asked, what they asked,
+    /// and the reply that unblocked them.
+    struct OrchestraExchange: Sendable {
+        enum Kind: Sendable {
+            case askedSupervisor(question: String, answer: String?, unavailable: Bool)
+            case repliedToWorker(
+                workerID: SessionID, question: Event?, answer: String,
+                delivered: Bool, message: String?)
+            case supervised(events: [Event], remainingRunning: Int)
+        }
+
+        struct Event: Identifiable, Sendable {
+            enum Kind: Sendable, Equatable { case question, completed, failed }
+
+            let workerID: SessionID
+            let task: String
+            let kind: Kind
+            /// The question, completion report, or failure explanation, depending on `kind`.
+            let body: String
+            var id: String { "\(workerID.rawValue)-\(kind)-\(body)" }
+        }
+
+        let kind: Kind
+    }
+
     struct Family: Sendable {
         let verb: String
         let fallbackLine: String
@@ -103,6 +130,7 @@ struct ToolCardPresentation: Sendable {
     let gitCommit: GitCommit?
     let subagent: Subagent?
     let delegatedPlan: DelegatedPlan?
+    let orchestraExchange: OrchestraExchange?
     /// Markdown that is visible while the card is collapsed (plan/commit bodies).
     let alwaysVisibleMarkdown: [String]
 }
@@ -233,6 +261,7 @@ struct TranscriptCardPresentationBuilder {
         let finished: Bool
         let hasResult: Bool
         let resultIsError: Bool
+        let orchestraQuestionFingerprint: UInt64
         let worktreeRoot: String?
         let projectRoot: String?
     }
@@ -256,6 +285,7 @@ struct TranscriptCardPresentationBuilder {
         lockLines: [String: [NoteLock]]
     ) -> TranscriptCardPresentations {
         let revisions = Self.eventRevisions(events)
+        let orchestraReplyQuestions = Self.orchestraReplyQuestions(events)
         var tools: [String: ToolCardPresentation] = [:]
         var groups: [String: ToolGroupPresentation] = [:]
         var nodeRevisions: [String: UInt64] = [:]
@@ -305,6 +335,8 @@ struct TranscriptCardPresentationBuilder {
             let eventRevision = revision(for: call, result: result, finished: finished)
             let inputFingerprint = Self.boundedFingerprint(call.input)
             let resultFingerprint = result.map { Self.boundedFingerprint($0.content) } ?? 0
+            let orchestraQuestion = orchestraReplyQuestions[call.toolCallID]
+            let orchestraQuestionFingerprint = Self.orchestraQuestionFingerprint(orchestraQuestion)
             let key = CallKey(
                 id: call.toolCallID,
                 inputRevision: eventRevision.input,
@@ -314,6 +346,7 @@ struct TranscriptCardPresentationBuilder {
                 finished: finished,
                 hasResult: result != nil,
                 resultIsError: result?.isError == true,
+                orchestraQuestionFingerprint: orchestraQuestionFingerprint,
                 worktreeRoot: worktreeRoot,
                 projectRoot: projectRoot)
             liveCallKeys.insert(key)
@@ -329,7 +362,8 @@ struct TranscriptCardPresentationBuilder {
                     finished: finished,
                     result: result),
                 worktreeRoot: worktreeRoot,
-                projectRoot: projectRoot)
+                projectRoot: projectRoot,
+                orchestraQuestion: orchestraQuestion)
             callCache[key] = value
             coldToolIDs.insert(call.toolCallID)
             return value
@@ -456,7 +490,8 @@ struct TranscriptCardPresentationBuilder {
         finished: Bool,
         revision: UInt64,
         worktreeRoot: String?,
-        projectRoot: String?
+        projectRoot: String?,
+        orchestraQuestion: ToolCardPresentation.OrchestraExchange.Event?
     ) -> ToolCardPresentation {
         let hasOutput = result.map { $0.isError || resultHasText($0.content) } ?? false
         let payload = hasOutput ? result.map {
@@ -481,9 +516,10 @@ struct TranscriptCardPresentationBuilder {
         var gitCommit: ToolCardPresentation.GitCommit?
         var subagent: ToolCardPresentation.Subagent?
         var delegatedPlan: ToolCardPresentation.DelegatedPlan?
+        var orchestraExchange: ToolCardPresentation.OrchestraExchange?
         var markdown: [String] = []
 
-        if call.name == AskUserQuestion.toolName,
+        if AskUserQuestion.matches(toolName: call.name),
            let result, !result.isError,
            let questions = AskUserQuestion.questions(from: call.input) {
             let answers = AskUserQuestion.answers(
@@ -493,8 +529,8 @@ struct TranscriptCardPresentationBuilder {
                 questionAnswer = .init(questions: questions, answers: answers)
             }
         }
-        if kind == .generic, call.name == ExitPlanMode.toolName,
-           let parsed = ExitPlanMode.plan(from: call.input) {
+        if kind == .generic, PlanReview.isPlanTool(call.name),
+           let parsed = PlanReview.plan(from: call.input) {
             kind = .plan
             plan = parsed
             markdown = [parsed.markdown]
@@ -525,6 +561,12 @@ struct TranscriptCardPresentationBuilder {
         if kind == .generic, isDelegatedPlan(call) {
             kind = .delegatedPlan
             delegatedPlan = parseDelegatedPlan(call: call, result: result)
+        }
+        if kind == .generic, let parsed = parseOrchestraExchange(
+            call: call, result: result, replyQuestion: orchestraQuestion)
+        {
+            kind = .orchestraExchange
+            orchestraExchange = parsed
         }
         if kind == .generic, TranscriptRow.isSubagentCall(call) {
             kind = .subagent
@@ -566,6 +608,7 @@ struct TranscriptCardPresentationBuilder {
             gitCommit: gitCommit,
             subagent: subagent,
             delegatedPlan: delegatedPlan,
+            orchestraExchange: orchestraExchange,
             alwaysVisibleMarkdown: markdown)
     }
 
@@ -712,6 +755,136 @@ struct TranscriptCardPresentationBuilder {
         call.name == MCPApprovalServer.qualifiedOrchestraPlanToolName
     }
 
+    /// Parse the MCP result once in the projection worker. This avoids giving SwiftUI a raw JSON
+    /// result to repeatedly decode while a supervisor's transcript is streaming.
+    private static func parseOrchestraExchange(
+        call: ToolCall, result: ToolResult?,
+        replyQuestion: ToolCardPresentation.OrchestraExchange.Event? = nil
+    ) -> ToolCardPresentation.OrchestraExchange? {
+        let name = SandboxToolDisplay.bareName(call.name)
+        switch name {
+        case MCPApprovalServer.orchestraAskSupervisorToolName:
+            guard let question = nonEmpty(call.input["question"]?.stringValue) else { return nil }
+            let envelope = result.flatMap(orchestraEnvelope)
+            let answer = nonEmpty(envelope?["answer"]?.stringValue)
+            let unavailable = envelope?["supervisor_unavailable"]?.boolValue == true
+            return .init(kind: .askedSupervisor(
+                question: question, answer: answer, unavailable: unavailable))
+
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:
+            guard let worker = nonEmpty(call.input["worker_id"]?.stringValue),
+                  let answer = nonEmpty(call.input["reply"]?.stringValue)
+            else { return nil }
+            let envelope = result.flatMap(orchestraEnvelope)
+            let delivered = envelope?["ok"]?.boolValue ?? !(result?.isError ?? false)
+            return .init(kind: .repliedToWorker(
+                workerID: SessionID(rawValue: worker), question: replyQuestion, answer: answer,
+                delivered: delivered,
+                message: nonEmpty(envelope?["message"]?.stringValue)))
+
+        case MCPApprovalServer.orchestraSuperviseToolName:
+            guard let envelope = result.flatMap(orchestraEnvelope),
+                  let rawEvents = envelope["events"]?.arrayValue
+            else { return nil }
+            let events = rawEvents.prefix(24).compactMap(parseOrchestraEvent)
+            let remaining = envelope["remaining_running"]?.intValue ?? 0
+            return .init(kind: .supervised(events: events, remainingRunning: remaining))
+
+        default:
+            return nil
+        }
+    }
+
+    private static func orchestraEnvelope(_ result: ToolResult) -> JSONValue? {
+        if let object = result.content.objectValue { return .object(object) }
+        let text = TranscriptRow.resultText(result.content)
+        return try? JSONValue(parsing: text)
+    }
+
+    private static func parseOrchestraEvent(
+        _ raw: JSONValue
+    ) -> ToolCardPresentation.OrchestraExchange.Event? {
+        guard let worker = nonEmpty(raw["worker_id"]?.stringValue),
+              let rawKind = raw["kind"]?.stringValue
+        else { return nil }
+        let kind: ToolCardPresentation.OrchestraExchange.Event.Kind
+        let body: String?
+        switch rawKind {
+        case "question": kind = .question; body = raw["question"]?.stringValue
+        case "completed": kind = .completed; body = raw["output"]?.stringValue
+        case "failed": kind = .failed; body = raw["message"]?.stringValue
+        default: return nil
+        }
+        guard let body = nonEmpty(body) else { return nil }
+        return .init(
+            workerID: SessionID(rawValue: worker),
+            task: nonEmpty(raw["task"]?.stringValue) ?? "Subagent",
+            kind: kind,
+            body: body)
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : bounded(trimmed, limit: 8_192)
+    }
+
+    /// Match an answer call to the outstanding question that made its worker wait. The source
+    /// events are chronological, so a worker's second question replaces its first only after the
+    /// first reply has already been recorded.
+    private static func orchestraReplyQuestions(
+        _ events: [AgentEvent]
+    ) -> [String: ToolCardPresentation.OrchestraExchange.Event] {
+        var calls: [String: ToolCall] = [:]
+        var pending: [SessionID: ToolCardPresentation.OrchestraExchange.Event] = [:]
+        var replies: [String: ToolCardPresentation.OrchestraExchange.Event] = [:]
+
+        for event in events {
+            switch event.kind {
+            case .toolCallStarted(let call), .toolCallCompleted(let call):
+                calls[call.toolCallID] = call
+                guard SandboxToolDisplay.bareName(call.name)
+                    == MCPApprovalServer.orchestraReplyToWorkerToolName,
+                      let worker = nonEmpty(call.input["worker_id"]?.stringValue)
+                else { continue }
+                if let question = pending[SessionID(rawValue: worker)] {
+                    replies[call.toolCallID] = question
+                }
+
+            case .toolResult(let result):
+                guard let call = calls[result.toolCallID] else { continue }
+                if SandboxToolDisplay.bareName(call.name)
+                    == MCPApprovalServer.orchestraSuperviseToolName,
+                   case let .supervised(events, _) = parseOrchestraExchange(
+                       call: call, result: result)?.kind
+                {
+                    for question in events where question.kind == .question {
+                        pending[question.workerID] = question
+                    }
+                } else if SandboxToolDisplay.bareName(call.name)
+                    == MCPApprovalServer.orchestraReplyToWorkerToolName,
+                          let worker = nonEmpty(call.input["worker_id"]?.stringValue) {
+                    pending[SessionID(rawValue: worker)] = nil
+                }
+
+            default:
+                continue
+            }
+        }
+        return replies
+    }
+
+    private static func orchestraQuestionFingerprint(
+        _ question: ToolCardPresentation.OrchestraExchange.Event?
+    ) -> UInt64 {
+        var hasher = Hasher()
+        hasher.combine(question?.workerID.rawValue)
+        hasher.combine(question?.task)
+        hasher.combine(question?.kind == .question)
+        hasher.combine(question?.body)
+        return UInt64(bitPattern: Int64(hasher.finalize()))
+    }
+
     private static func parseDelegatedPlan(
         call: ToolCall, result: ToolResult?
     ) -> ToolCardPresentation.DelegatedPlan {
@@ -731,7 +904,9 @@ struct TranscriptCardPresentationBuilder {
                 planText: planText)
         }
         var purposes: [String: String] = [:]
-        for batch in call.input["batches"]?.arrayValue ?? [] {
+        for batch in (call.input["batches"]?.arrayValue ?? [])
+            + (call.input["sequences"]?.arrayValue ?? [])
+        {
             guard let name = batch["name"]?.stringValue,
                   let purpose = batch["purpose"]?.stringValue?
                     .trimmingCharacters(in: .whitespacesAndNewlines), !purpose.isEmpty
@@ -765,6 +940,7 @@ struct TranscriptCardPresentationBuilder {
         let base: Int = switch kind {
         case .generic: 1
         case .hostExec, .gitCommit, .answeredQuestion, .plan: 3
+        case .orchestraExchange: 4
         case .subagent, .delegatedPlan: 5
         }
         return base + (hasOutput ? 1 : 0)

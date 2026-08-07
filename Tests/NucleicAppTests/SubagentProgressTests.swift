@@ -16,6 +16,8 @@ struct SubagentProgressTests {
         status: SessionStatus,
         disposition: TurnDisposition? = nil,
         pendingApprovals: Int = 0,
+        sequence: OrchestraSequencePlacement? = nil,
+        batch: OrchestraBatchPlacement? = nil,
         createdAt: TimeInterval
     ) -> SessionSummary {
         let session = Session(
@@ -26,6 +28,8 @@ struct SubagentProgressTests {
             status: status,
             spawnedBySessionID: SessionID(rawValue: "parent"),
             rootSpawnedBySessionID: SessionID(rawValue: "parent"),
+            orchestraSequence: sequence,
+            orchestraBatch: batch,
             transcriptPath: "/tmp/\(name).jsonl",
             lastTurnDisposition: disposition,
             createdAt: Date(timeIntervalSince1970: createdAt),
@@ -33,18 +37,86 @@ struct SubagentProgressTests {
         return SessionSummary(session, pendingApprovalCount: pendingApprovals)
     }
 
-    /// A worker is archived the moment it finishes, so "done" comes from the run's outcome:
-    /// `.finished`, or an `.awaitingInput` turn classified `.completed`. Everything else is still
-    /// working, and an errored or interrupted run failed.
+    /// The panel groups a durable sequence even when creation-time order is interleaved with other
+    /// workers, and uses explicit step numbers rather than adjacency to reconstruct its chain.
+    @Test func panelGroupingBuildsConnectedSequencesInStepOrder() {
+        let sequenceID = "sequence-a"
+        let step2 = worker(
+            "build", status: .running,
+            sequence: OrchestraSequencePlacement(
+                id: sequenceID, name: "pipeline", purpose: "ordered work",
+                step: 2, count: 3, dependsOnWorkerID: SessionID(rawValue: "inspect")),
+            createdAt: 2)
+        let plain = worker("standalone", status: .running, createdAt: 1)
+        let step1 = worker(
+            "inspect", status: .finished,
+            sequence: OrchestraSequencePlacement(
+                id: sequenceID, name: "pipeline", purpose: "ordered work",
+                step: 1, count: 3),
+            createdAt: 3)
+        let step3 = worker(
+            "review", status: .running,
+            sequence: OrchestraSequencePlacement(
+                id: sequenceID, name: "pipeline", purpose: "ordered work",
+                step: 3, count: 3, dependsOnWorkerID: SessionID(rawValue: "build")),
+            createdAt: 4)
+
+        let groups = SubagentPanelGroup.arrange([plain, step2, step1, step3])
+        #expect(groups.count == 2)
+        guard case .worker(let standalone) = groups[0],
+            case .sequence(_, let name, let purpose, let steps) = groups[1]
+        else {
+            Issue.record("expected one standalone row followed by one sequence group")
+            return
+        }
+        #expect(standalone.id == plain.id)
+        #expect(name == "pipeline")
+        #expect(purpose == "ordered work")
+        #expect(steps.map(\.id) == [step1.id, step2.id, step3.id])
+    }
+
+    /// Independent plan batches remain intact even when their workers are interleaved with a
+    /// later batch or a standalone spawn in creation-time order.
+    @Test func panelGroupingKeepsPlanBatchesTogether() {
+        let explore = OrchestraBatchPlacement(
+            id: "batch-explore", name: "explore", purpose: "map the existing code")
+        let implement = OrchestraBatchPlacement(
+            id: "batch-implement", name: "implement", purpose: "make the change")
+        let exploreOne = worker("explore-one", status: .running, batch: explore, createdAt: 1)
+        let standalone = worker("standalone", status: .running, createdAt: 2)
+        let implementOne = worker("implement-one", status: .running, batch: implement, createdAt: 3)
+        let exploreTwo = worker("explore-two", status: .finished, batch: explore, createdAt: 4)
+
+        let groups = SubagentPanelGroup.arrange(
+            [exploreOne, standalone, implementOne, exploreTwo])
+        #expect(groups.count == 3)
+        guard case .batch(_, let exploreName, let explorePurpose, let exploreWorkers) = groups[0],
+            case .worker(let plain) = groups[1],
+            case .batch(_, let implementName, _, let implementWorkers) = groups[2]
+        else {
+            Issue.record("expected the two durable plan batches around the standalone worker")
+            return
+        }
+        #expect(exploreName == "explore")
+        #expect(explorePurpose == "map the existing code")
+        #expect(exploreWorkers.map(\.id) == [exploreOne.id, exploreTwo.id])
+        #expect(plain.id == standalone.id)
+        #expect(implementName == "implement")
+        #expect(implementWorkers.map(\.id) == [implementOne.id])
+    }
+
+    /// A worker reaches Done the moment its autonomous turn finishes, while archival is a separate
+    /// supervisor decision. So "done" comes from the run's outcome: `.finished`, or any
+    /// `.awaitingInput` stop. Everything else is working, and an errored or interrupted run failed.
     @Test func stateReadsTheRunOutcome() {
         #expect(SubagentRunState(summary: worker("a", status: .finished, createdAt: 0)) == .done)
         #expect(
             SubagentRunState(
                 summary: worker("b", status: .awaitingInput, disposition: .completed, createdAt: 0))
                 == .done)
-        // Awaiting input *unclassified* is a worker mid-flight, not one that's done.
+        // An unclassified stop is still Done: subagents do not become interactive chats.
         #expect(
-            SubagentRunState(summary: worker("c", status: .awaitingInput, createdAt: 0)) == .running)
+            SubagentRunState(summary: worker("c", status: .awaitingInput, createdAt: 0)) == .done)
         #expect(SubagentRunState(summary: worker("d", status: .running, createdAt: 0)) == .running)
         #expect(SubagentRunState(summary: worker("e", status: .error, createdAt: 0)) == .failed)
         #expect(SubagentRunState(summary: worker("f", status: .interrupted, createdAt: 0)) == .failed)
@@ -67,6 +139,34 @@ struct SubagentProgressTests {
         #expect(progress.isActive)
         #expect(progress.fraction == 0.5)
         #expect(progress.summary == "2 working · 1 done · 1 failed")
+    }
+
+    /// The composer fallback folds the worker's persisted lock transitions: waiting is represented,
+    /// then acquired/released retire those paths without hiding another path that remains queued.
+    @Test func lockWaitPresentationFollowsLatestLifecycleEvent() throws {
+        let summary = worker("lock worker", status: .running, createdAt: 0)
+        let waiting = try #require(SubagentLockWaitPresentation(
+            summary: summary,
+            lockEvents: [NoteLock(state: .waiting, paths: ["Sources/App.swift"])]))
+        #expect(waiting.id == summary.id)
+        #expect(waiting.title == "lock worker")
+        #expect(waiting.paths == ["Sources/App.swift"])
+
+        #expect(SubagentLockWaitPresentation(
+            summary: summary,
+            lockEvents: [
+                NoteLock(state: .waiting, paths: ["Sources/App.swift"]),
+                NoteLock(state: .acquired, paths: ["Sources/App.swift"]),
+            ]) == nil)
+        let overlapping = try #require(SubagentLockWaitPresentation(
+            summary: summary,
+            lockEvents: [
+                NoteLock(state: .waiting, paths: ["Sources/A.swift"]),
+                NoteLock(state: .waiting, paths: ["Sources/B.swift"]),
+                NoteLock(state: .released, paths: ["Sources/A.swift"]),
+            ]))
+        #expect(overlapping.paths == ["Sources/B.swift"])
+        #expect(SubagentLockWaitPresentation(summary: summary, lockEvents: []) == nil)
     }
 
     /// The card's whole claim is "this turn is waiting on workers", so with nothing running it

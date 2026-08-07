@@ -4,7 +4,8 @@ import NucleicProtocol
 /// Agent/device messaging over the mesh (the "messages" cast channel): sessions publish
 /// app-level messages through host-mediated MCP tools (`nucleic_send_message` /
 /// `nucleic_subscribe_topic`), and the receiving host injects deliveries as ordinary queued
-/// user turns — transcript-visible, auditable by construction.
+/// agent input. The input is deliberately hidden from the user transcript and composer because
+/// it is machine-to-machine coordination, not a user-authored chat turn.
 ///
 /// The host stamps sender provenance from its own session record; tool arguments can name a
 /// destination but never an identity. "Directed" means delivery filtering at the receiving
@@ -59,7 +60,7 @@ public struct MeshMessagingHandlers: Sendable {
     public let subscribe: @Sendable (String) async -> String
     /// `nucleic_wait_for_message`: block until a message arrives for this session (optionally on
     /// a given topic) or the timeout lapses, then return it as the tool result instead of it
-    /// being injected as a user turn. `(topic, timeoutSeconds)`.
+    /// being injected as a hidden agent turn. `(topic, timeoutSeconds)`.
     public let waitForMessage: @Sendable (String?, Int?) async -> String
 
     public init(

@@ -40,6 +40,13 @@ import Testing
         #expect(questions?[1].multiSelect == true)
     }
 
+    @Test func recognizesNativeAndNucleicToolNames() {
+        #expect(AskUserQuestion.matches(toolName: AskUserQuestion.toolName))
+        #expect(AskUserQuestion.matches(toolName: AskUserQuestion.nucleicToolName))
+        #expect(AskUserQuestion.matches(toolName: AskUserQuestion.qualifiedNucleicToolName))
+        #expect(!AskUserQuestion.matches(toolName: "some_other_question_tool"))
+    }
+
     @Test func nonQuestionInputReturnsNil() {
         #expect(AskUserQuestion.questions(from: ["command": "ls"]) == nil)
         #expect(AskUserQuestion.questions(from: ["questions": []]) == nil)
@@ -85,6 +92,29 @@ import Testing
         let answers = AskUserQuestion.answers(in: result, for: questions)
         #expect(answers["How should I format the output?"] == ["Detailed"])
         // Split back into the individual picked options rather than rendered "Intro,Conclusion".
+        #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
+    }
+
+    /// Codex/Grok ask through Nucleic's MCP bridge, whose result is structured JSON rather than
+    /// Claude Code's prose sentence. Transcript replay must recover both shapes so every provider
+    /// gets the same completed Q&A card.
+    @Test func parsesAnswersFromProviderNeutralResultJSON() {
+        let questions = AskUserQuestion.questions(from: input) ?? []
+        let result = #"{"answered":[{"labels":["Detailed"],"question":"How should I format the output?"}],"answers":{"How should I format the output?":"Detailed","Which sections should I include?":["Intro","Conclusion"]},"ok":true}"#
+
+        let answers = AskUserQuestion.answers(in: result, for: questions)
+        #expect(answers["How should I format the output?"] == ["Detailed"])
+        #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
+    }
+
+    /// The public Agent SDK output type represents answer values as strings. Accept its joined
+    /// multi-select form too, even though Nucleic's own bridge uses an array for that answer.
+    @Test func parsesAnswersFromAgentSDKOutputJSON() {
+        let questions = AskUserQuestion.questions(from: input) ?? []
+        let result = #"{"answers":{"How should I format the output?":"Summary","Which sections should I include?":"Intro,Conclusion"},"questions":[]}"#
+
+        let answers = AskUserQuestion.answers(in: result, for: questions)
+        #expect(answers["How should I format the output?"] == ["Summary"])
         #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
     }
 

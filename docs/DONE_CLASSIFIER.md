@@ -64,9 +64,10 @@ few lines of the agent's reply plus a handful of deterministic turn signals.
 6. **No architectural churn:** slots in behind `IntelligenceProviding.classifyTurn`'s
    existing seam; `TurnDisposition`, session plumbing, UI, and wire stay as shipped.
 
-**Non-goals:** classifying the *monitor-armed* background wait (that is structural —
-`RunFinished.waitingOnBackground`, set only by the Claude backend when a `nucleic_monitor`
-outlives the turn — and never reaches classification; §2.1); summarization or any other
+**Non-goals:** classifying a *monitor-armed* background wait (that is structural —
+`RunFinished.waitingOnBackground`, set by the Claude backend for `nucleic_monitor` or by the
+session controller when a queued edit lock outlives its turn — and never reaches classification;
+§2.1); summarization or any other
 soft-AI surface; server-side classification (privacy posture stays local-only); replacing
 the deterministic heuristics (they remain the fallback everywhere, and the shipped
 keyword lists are the L0 corroborator for LOW-confidence verdicts).
@@ -77,8 +78,9 @@ keyword lists are the L0 corroborator for LOW-confidence verdicts).
 
 The runtime path, end to end (`AppStore.classifyDisposition`, ~line 10359):
 
-1. A turn ends (`RunFinished`). If `waitingOnBackground` is set (monitor armed), the
-   disposition is stamped `.waitingBackground` structurally — no classification.
+1. A turn ends (`RunFinished`). If `waitingOnBackground` is set (monitor armed), the session
+   controller persists `.waitingBackground` with that terminal event; the UI host pins background
+   resources and skips classification.
 2. Otherwise `classifyDisposition` extracts the agent's final reply
    (`HeuristicSummary.lastTurn(events).reply`; no reply → stays plain awaiting-input).
 3. **Dead-wait check:** on a clean completion, if `isWaitingPosture(reply)` fires (and

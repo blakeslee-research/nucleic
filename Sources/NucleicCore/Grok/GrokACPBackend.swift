@@ -74,16 +74,27 @@ public actor ACPBackend: AgentBackend {
     /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
     /// container isolation Claude gets. `nil` → always host.
     private let containerManager: ContainerManager?
+    /// Dedicated loopback server for host-run ACP agents. Containerized agents instead share the
+    /// token-multiplexed server vended by `approvalServerRegistry`.
+    private let hostApprovalServer: MCPApprovalServer
     /// Provider-neutral Nucleic MCP handlers shared across every agent backend.
     private let nucleicToolRuntime: ClaudeCodeBackend
     /// Name of the container the current run execs in (for the teardown `finished` callback).
     private var activeContainerName: String?
+    #if os(macOS)
+    /// Generation-scoped D4 attachment. The manager snapshots this callback before emergency stop.
+    private var attachedContainerRunRegistration: ContainerAttachedRunRegistration?
+    /// D2 activity record + expected-activity lease for that exact attachment.
+    private var containerTurnActivityPublisher: ContainerTurnActivityPublisher?
+    #endif
     /// Vends the shared, token-multiplexed Nucleic MCP server for a control container. Native ACP
     /// approvals still use session/request_permission; Nucleic-owned tools use this MCP server.
     private let approvalServerRegistry: ApprovalServerRegistry?
     /// The interceptor server + token for the current containerized run (for teardown unregister).
     private var interceptorServer: MCPApprovalServer?
     private var interceptorToken: String?
+    private var nucleicMCPURL: String?
+    private var ownsInterceptorServer = false
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -117,6 +128,7 @@ public actor ACPBackend: AgentBackend {
         conflictCoordinator: ConflictCoordinator? = nil,
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
+        approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
@@ -125,6 +137,7 @@ public actor ACPBackend: AgentBackend {
         self.conflictCoordinator = conflictCoordinator
         self.approvalServerRegistry = approvalServerRegistry
         self.containerManager = containerManager
+        self.hostApprovalServer = approvalServer
         self.nucleicToolRuntime = ClaudeCodeBackend(
             processHost: processHost, approvals: approvals,
             containerManager: containerManager, macVMManager: macVMManager,
@@ -165,6 +178,7 @@ public actor ACPBackend: AgentBackend {
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)
@@ -277,16 +291,31 @@ public actor ACPBackend: AgentBackend {
                     spec: cspec, manager: containerManager, server: controlServer)
                 let name = ready.containerName
                 activeContainerName = name
+                #if os(macOS)
+                let registration = await containerManager.registerContainerAttachedRun(
+                    sessionID: run.sessionID, containerName: name
+                ) { [weak self] outcome in
+                    await self?.deliverContainerRestartOutcome(outcome)
+                }
+                attachedContainerRunRegistration = registration
+                if let registration {
+                    let publisher = ContainerTurnActivityPublisher(
+                        manager: containerManager, registration: registration)
+                    containerTurnActivityPublisher = publisher
+                    publisher.start()
+                }
+                #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 // Git/gh/command interceptor: Grok's in-container shims POST observed ops to the
                 // shared per-container approval server (over the relayed socket, via the in-guest
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
-                // same observation Claude gets. Grok's approvals stay native ACP, so only the report
-                // routes are registered, not the MCP approve tool.
+                // same observation Claude gets. File/command approvals stay native ACP, while
+                // Nucleic-owned capability and human-decision tools use the MCP route below.
                 if let server = controlServer {
                     let token = UUID().uuidString
                     interceptorServer = server
                     interceptorToken = token
+                    nucleicMCPURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
                     await server.registerGitReport(token: token) { [weak self] call in
                         Task { await self?.handleGitReport(call) }
                     }
@@ -317,6 +346,18 @@ public actor ACPBackend: AgentBackend {
                     argv: [configuration.executable] + configuration.agent.launchArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
+                let token = UUID().uuidString
+                let port = try await hostApprovalServer.start(host: "127.0.0.1")
+                interceptorServer = hostApprovalServer
+                interceptorToken = token
+                nucleicMCPURL = "http://127.0.0.1:\(port)/mcp"
+                ownsInterceptorServer = true
+                await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
+                    [weak self] kind, nativeType in
+                    Task { await self?.emit(kind, nativeType: nativeType) }
+                }
+                await nucleicToolRuntime.registerNucleicTools(
+                    on: hostApprovalServer, token: token, run: run)
                 let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: configuration.agent.launchArgs,
@@ -326,6 +367,14 @@ public actor ACPBackend: AgentBackend {
                 handle = try await processHost.launch(spec)
             }
             self.handle = handle
+            #if os(macOS)
+            if let containerHandle = handle as? ContainerizedProcessHandle,
+               let publisher = containerTurnActivityPublisher {
+                containerHandle.setRawActivityObserver { [weak publisher] nanos in
+                    publisher?.publish(.rawOutput, at: nanos)
+                }
+            }
+            #endif
 
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
@@ -390,6 +439,9 @@ public actor ACPBackend: AgentBackend {
             // 5. Run the turn. ACP's terminal is the session/prompt *response* (a stopReason), not
             //    a notification — so await it, then end the notification stream and let the drain
             //    deliver every buffered update before we settle (no trailing chunk dropped).
+            #if os(macOS)
+            containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
+            #endif
             let promptResult = try? await rpc.request(
                 "session/prompt",
                 params: .object([
@@ -485,8 +537,7 @@ public actor ACPBackend: AgentBackend {
     /// Advertise Nucleic MCP only inside a Control container. The in-guest HTTP endpoint is the
     /// control bridge, which relays over the session's vsock/Unix-socket control plane.
     private func nucleicMCPServers() -> JSONValue {
-        guard let token = interceptorToken else { return .array([]) }
-        let url = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
+        guard let token = interceptorToken, let url = nucleicMCPURL else { return .array([]) }
         return .array([
             .object([
                 "type": .string("http"),
@@ -506,6 +557,23 @@ public actor ACPBackend: AgentBackend {
     /// isolation boundary).
     private func handleNotification(_ note: JSONRPCConnection.Notification) {
         for decoded in decoder.decode(method: note.method, params: note.params) {
+            #if os(macOS)
+            let decodedAt = DispatchTime.now().uptimeNanoseconds
+            containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
+            switch decoded.kind {
+            case .sessionStarted, .assistantText, .thinking, .toolResult:
+                containerTurnActivityPublisher?.publish(
+                    .modelStreamOpen, at: decodedAt, expectsActivity: true)
+            case .toolCallStarted, .toolCallCompleted:
+                containerTurnActivityPublisher?.publish(
+                    .pendingControl, at: decodedAt, expectsActivity: false)
+            case .turnCompleted, .runFinished:
+                containerTurnActivityPublisher?.publish(
+                    .decodedEvent, at: decodedAt, expectsActivity: false)
+            default:
+                break
+            }
+            #endif
             emit(decoded.kind, nativeType: decoded.nativeType)
         }
     }
@@ -529,6 +597,15 @@ public actor ACPBackend: AgentBackend {
     /// Tear down the just-finished turn's process + connection. `acpSessionID`/`backendSessionID`
     /// persist so the next `resume` reattaches the same session.
     private func teardownTurn() async {
+        #if os(macOS)
+        (handle as? ContainerizedProcessHandle)?.setRawActivityObserver(nil)
+        containerTurnActivityPublisher?.stop()
+        containerTurnActivityPublisher = nil
+        if let registration = attachedContainerRunRegistration {
+            await containerManager?.unregisterContainerAttachedRun(registration)
+            attachedContainerRunRegistration = nil
+        }
+        #endif
         if let rpc { await rpc.close() }
         self.rpc = nil
         if let handle {
@@ -541,13 +618,40 @@ public actor ACPBackend: AgentBackend {
             // other sessions in the box.
             await interceptorServer?.unregister(token: token)
             interceptorToken = nil
-            interceptorServer = nil
         }
+        if ownsInterceptorServer { await interceptorServer?.stop() }
+        ownsInterceptorServer = false
+        interceptorServer = nil
+        nucleicMCPURL = nil
         if let name = activeContainerName {
             await containerManager?.finished(name: name)
             activeContainerName = nil
         }
     }
+
+    #if os(macOS)
+    /// Settle an emergency container replacement on the ordinary ACP event surface.
+    private func deliverContainerRestartOutcome(_ outcome: ContainerRestartOutcome) {
+        guard let registration = attachedContainerRunRegistration,
+              registration.id == outcome.registrationID,
+              registration.containerName == outcome.containerName,
+              registration.generation.generation == outcome.generation,
+              registration.generation.handleID == outcome.handleID,
+              (outcome.activityEpoch.map {
+                  containerTurnActivityPublisher?.isCurrentExhaustion($0) == true
+              } ?? true),
+              !sawRunFinished,
+              !interruptRequested, !terminating
+        else { return }
+        interruptRequested = true
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+        emit(
+            .error(AgentError(recoverable: true, message: outcome.message)),
+            nativeType: nil)
+        finishRun(outcome: .errored)
+    }
+    #endif
 
     // MARK: - Interceptor reporting (Nucleic Control containers)
 
@@ -597,6 +701,9 @@ public actor ACPBackend: AgentBackend {
         guard let rpc else { return }
         switch request.method {
         case "session/request_permission":
+            #if os(macOS)
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+            #endif
             await handlePermissionRequest(request, rpc: rpc)
         case "fs/read_text_file", "fs/write_text_file":
             // We advertised clientCapabilities.fs = false, so the agent shouldn't call these; if it
@@ -809,6 +916,16 @@ public actor ACPBackend: AgentBackend {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
+        #if os(macOS)
+        switch kind {
+        case .approvalRequested:
+            containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
+        case .turnCompleted, .runFinished:
+            containerTurnActivityPublisher?.publish(.decodedEvent, expectsActivity: false)
+        default:
+            break
+        }
+        #endif
         provisionalSeq += 1
         continuation?.yield(
             AgentEvent(

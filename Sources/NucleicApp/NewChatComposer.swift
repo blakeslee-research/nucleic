@@ -1116,6 +1116,23 @@ struct NewChatComposer: View {
             resolution: routedResolution)
     }
 
+    /// Snapshot automatic-routing inputs at Send time when classification has not resolved yet.
+    /// The classifier may finish after this view is dismissed, so activation must not read any
+    /// later composer/provider state.
+    private var pendingAutomaticSelectionRequest: NewChatAutomaticSelectionRequest? {
+        guard intelligenceLevelPreview == nil, orchestraPreviewActive == nil,
+              intelligenceRoutingActive, !orchestraSelected,
+              composerModelOverride == nil, !hasRoutedManualSelection,
+              purposeService != nil
+        else { return nil }
+        return NewChatAutomaticSelectionRequest(
+            prompt: routingPrompt, level: intelligenceLevel,
+            connected: store.connectedProviders, pinned: pinnedProvider,
+            degraded: degradedProviders, limits: store.intelligenceRoutingLimits,
+            codexPro: store.isCodexPro, fallbackModel: defaultModel,
+            fallbackEffort: defaultEffort)
+    }
+
     /// Auto-approve mode for the chat about to be started; defaults to the app-wide setting
     /// until the user toggles it, but is forced on for a Nucleic Control project — those chats
     /// run autonomously and Auto is locked on there. Mirrors the in-session button.
@@ -1244,7 +1261,7 @@ struct NewChatComposer: View {
     private var canStart: Bool {
         guard routedRouteAvailable else { return false }
         guard displayedStartSelection(composerOverride: composerModelOverride?.selection) != nil
-        else { return false }
+                || pendingAutomaticSelectionRequest != nil else { return false }
         let prompt = composerModelOverride?.promptText(in: draft) ?? draft
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // An ephemeral chat has no project and no attachments — text is the only requirement.
@@ -1391,8 +1408,15 @@ struct NewChatComposer: View {
             return
         }
         let typedOverride = composerModelOverride
-        guard let picked = displayedStartSelection(composerOverride: typedOverride?.selection)
-        else { return }
+        let picked = displayedStartSelection(composerOverride: typedOverride?.selection)
+        let pendingRequest = picked == nil ? pendingAutomaticSelectionRequest : nil
+        let selectionService = purposeService
+        guard picked != nil || pendingRequest != nil else { return }
+        let pendingSelection = pendingRequest.map { request in
+            Task { @MainActor in
+                await request.resolve(using: selectionService!)
+            }
+        }
         let trimmed = (typedOverride?.promptText(in: draft) ?? draft)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // Ephemeral, out-of-project (Scratch) chat: no project/branch/worktree/ship — it runs the
@@ -1405,9 +1429,17 @@ struct NewChatComposer: View {
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
-                if let id = await store.startEphemeralChat(
-                    message: text, model: picked.model, effort: picked.effort,
-                    routing: picked.routing, auto: auto) {
+                let id: SessionID?
+                if let picked {
+                    id = await store.startEphemeralChat(
+                        message: text, model: picked.model, effort: picked.effort,
+                        routing: picked.routing, auto: auto)
+                } else {
+                    id = await store.startEphemeralChatAwaitingModelSelection(
+                        message: text, auto: auto,
+                        resolveModel: { PendingChatModelSelection(await pendingSelection!.value) })
+                }
+                if let id {
                     EphemeralChatWindowController.shared.open(sessionID: id, store: store)
                 }
             }
@@ -1431,10 +1463,13 @@ struct NewChatComposer: View {
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
+                let resolved: NewChatStartSelection
+                if let picked { resolved = picked }
+                else { resolved = await pendingSelection!.value }
                 // The wire start carries only the concrete strings; the routing note stays
                 // local (the owner records its own if it routes).
                 await store.startRemoteChat(
-                    in: summary, message: text, model: picked.model, effort: picked.effort,
+                    in: summary, message: text, model: resolved.model, effort: resolved.effort,
                     auto: auto)
             }
             if floating { closeFloatingPanel(holdingDraft: false) }
@@ -1454,9 +1489,12 @@ struct NewChatComposer: View {
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
+                let resolved: NewChatStartSelection
+                if let picked { resolved = picked }
+                else { resolved = await pendingSelection!.value }
                 await store.dispatchChatToMesh(
-                    project: project, message: text, model: picked.model,
-                    effort: picked.effort, auto: auto)
+                    project: project, message: text, model: resolved.model,
+                    effort: resolved.effort, auto: auto)
             }
             if floating { closeFloatingPanel(holdingDraft: false) }
             return
@@ -1477,11 +1515,18 @@ struct NewChatComposer: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
-            await store.startChat(
-                in: project, message: text, model: picked.model, effort: picked.effort,
-                routing: picked.routing,
-                base: base, useWorktree: worktree, auto: auto, autoShip: ship, attachments: pending,
-                reveal: reveal)
+            if let picked {
+                await store.startChat(
+                    in: project, message: text, model: picked.model, effort: picked.effort,
+                    routing: picked.routing,
+                    base: base, useWorktree: worktree, auto: auto, autoShip: ship,
+                    attachments: pending, reveal: reveal)
+            } else {
+                await store.startChatAwaitingModelSelection(
+                    in: project, message: text, base: base, useWorktree: worktree,
+                    auto: auto, autoShip: ship, attachments: pending, reveal: reveal,
+                    resolveModel: { PendingChatModelSelection(await pendingSelection!.value) })
+            }
         }
         // Close the floating panel once started. In reveal mode startChat opens the new chat so
         // it's revealed underneath; in background mode it stays on the current view.
@@ -1517,6 +1562,51 @@ struct NewChatStartSelection: Sendable, Equatable {
                 purpose: resolution.purpose,
                 level: resolution.level,
                 reason: "\(resolution.reason). \(verdict.routingClassificationDescription)"))
+    }
+
+    static func resolvedAutomatic(
+        verdict: PurposeVerdict, resolution: IntelligenceRouter.Resolution
+    ) -> Self {
+        Self(
+            model: resolution.model,
+            effort: resolution.effort,
+            routing: RoutingNote(
+                purpose: resolution.purpose,
+                level: resolution.level,
+                reason: "\(resolution.reason). \(verdict.routingClassificationDescription)"))
+    }
+}
+
+extension PendingChatModelSelection {
+    init(_ selection: NewChatStartSelection) {
+        self.init(
+            model: selection.model, effort: selection.effort, routing: selection.routing)
+    }
+}
+
+/// Send-time snapshot for an automatic route that is still classifying. This value outlives the
+/// composer and deliberately contains every live routing input, so a provider/quota/settings change
+/// after Send cannot change which model eventually activates the already-opened chat.
+struct NewChatAutomaticSelectionRequest: Sendable, Equatable {
+    var prompt: String
+    var level: IntelligenceLevel
+    var connected: Set<BackendID>
+    var pinned: BackendID?
+    var degraded: Set<BackendID>
+    var limits: IntelligenceRouter.Limits
+    var codexPro: Bool
+    var fallbackModel: String
+    var fallbackEffort: String
+
+    @MainActor
+    func resolve(using service: PromptPurposeService) async -> NewChatStartSelection {
+        let verdict = await service.resolveForSend(prompt)
+        let resolution = IntelligenceRouter.route(
+            purpose: verdict.purpose, level: level,
+            connected: connected, pinned: pinned, degraded: degraded,
+            limits: limits, codexPro: codexPro,
+            fallback: (fallbackModel, fallbackEffort))
+        return .resolvedAutomatic(verdict: verdict, resolution: resolution)
     }
 }
 

@@ -85,7 +85,7 @@ public enum NucleicHeadless {
             await claudeCredentialBroker.freshAccessToken()
         }
         #endif
-        return AppStore(
+        let store = AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
             containerManager: containerManager,
             // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): a headless host brokers the
@@ -134,6 +134,10 @@ public enum NucleicHeadless {
                     approvalServerRegistry: approvalServerRegistry)
             }
         }
+        // Headless runners accumulate the same per-session build output as the cockpit. Start the
+        // process-lifetime minute sweep here because they have no NucleicApp initializer.
+        InactiveWorktreeArtifactSweeper(database: database, worktrees: worktrees).start()
+        return store
     }
 
     /// The same startup choreography as the cockpit's `.task`, minus UI concerns: arbitration,

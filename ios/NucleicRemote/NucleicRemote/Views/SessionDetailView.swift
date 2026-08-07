@@ -408,14 +408,24 @@ struct SessionDetailView: View {
                         // than being sent and silently ignored.
                         set: { on in if on { store.setSessionOrchestra(sessionID) } }),
                     catalog: store.intelligenceCatalog,
-                    enabled: store.connectivity.isLive && !summary.archived,
+                    // Locked once the chat is in Orchestra, matching the Mac's composer: from
+                    // there its model is the supervisor configured on the host, not a stop on
+                    // this rail, and the host refuses a level for it anyway
+                    // (`setSessionIntelligence`) — so the rail parks on the node rather than
+                    // offering moves that would bounce.
+                    enabled: store.connectivity.isLive && !summary.archived && !sessionOrchestra,
                     // Always offered — no Nucleic Control gate. See the new-chat composer.
                     orchestraAvailable: store.intelligenceCatalog.orchestraAvailable,
                     composerText: draft,
                     routeDescription: sessionRouteDescription,
                     unavailableReason: summary.archived
                         ? "This chat is archived."
-                        : (store.connectivity.isLive ? nil : "The Mac that owns this chat is offline."),
+                        : !store.connectivity.isLive
+                            ? "The Mac that owns this chat is offline."
+                            : (sessionOrchestra
+                                ? "This chat runs Orchestra — its supervisor model is set on the "
+                                    + "Mac and stays fixed for the life of the chat."
+                                : nil),
                     onPreviewChanged: { intelligencePreview = $0 })
                 IntelligenceRouteLine(
                     level: level,
@@ -628,10 +638,10 @@ struct SessionDetailView: View {
                 {
                     AskUserQuestionCardView(
                         approval: approval, questions: questions, availableHeight: availableHeight)
-                } else if approval.toolName == ExitPlanMode.toolName {
+                } else if PlanReview.isPlanTool(approval.toolName) {
                     ExitPlanModeApprovalCardView(
                         approval: approval,
-                        plan: ExitPlanMode.plan(from: approval.input),
+                        plan: PlanReview.plan(from: approval.input),
                         availableHeight: availableHeight)
                 } else {
                     ApprovalCardView(approval: approval, availableHeight: availableHeight)
@@ -850,7 +860,7 @@ struct SessionDetailView: View {
         if let approval = store.openApprovals.first {
             switch approval.toolName {
             case AskUserQuestion.toolName: return "Waiting for answers…"
-            case ExitPlanMode.toolName: return "Waiting for plan review…"
+            case ExitPlanMode.toolName, PlanReview.toolName: return "Waiting for plan review…"
             default: return "Waiting for approval…"
             }
         }

@@ -232,6 +232,10 @@ struct NucleicApp: App {
             // NewItemShortcutMonitor). The commands below keep their shortcuts for the menu's
             // display and as a fallback; a matched keystroke is consumed here first.
             NewItemShortcutMonitor.install(store: store)
+            // Build output can dwarf a linked checkout during one turn. Sweep inactive/archived
+            // session worktrees every minute, independently of the day-scale archive policy.
+            InactiveWorktreeArtifactSweeper(
+                database: database, worktrees: worktrees).start()
             _store = State(initialValue: store)
         } catch {
             fatalError("Could not open the Nucleic store at \(support.path): \(error)")

@@ -55,9 +55,14 @@ struct RootView: View {
     /// Shared editing buffer for the Editor pane, so its header controls and body
     /// drive the same state.
     @State private var editor = EditorModel()
-    /// Current sidebar width, used to drop the second trailing swipe action (Delete)
-    /// when the column is too narrow to fit both buttons without clipping.
-    @State private var sidebarWidth: CGFloat = 0
+    /// Whether the trailing swipe offers Delete beside Archive — dropped when the column is too
+    /// narrow to fit both buttons without clipping.
+    ///
+    /// A latched boolean rather than the raw width on purpose: changing a row's swipe action set
+    /// while that row sits swiped open is one of the things AppKit throws on (see
+    /// ``afterSwipeDismissal``), and gating directly on live geometry re-evaluated the set on every
+    /// drag tick — so a column parked near the threshold flipped it continuously.
+    @State private var showsDeleteSwipeAction = false
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
     @State private var sidebarColumn = SidebarColumnController()
@@ -114,6 +119,33 @@ struct RootView: View {
         DispatchQueue.main.async { MainActor.assumeIsolated(mutate) }
     }
 
+    /// How long AppKit takes to slide a swiped row closed once its action has fired. Generous
+    /// against the ~0.25s the settle animation actually runs, since overshooting only delays the
+    /// row's departure by a frame or two while undershooting reintroduces the crash below.
+    private let swipeSettleDelay: TimeInterval = 0.35
+
+    /// Runs a swipe action's model change *after* AppKit has finished closing the swipe.
+    ///
+    /// Every swipe action in ``sessionRow`` removes or moves the very row it was invoked on:
+    /// Delete drops it, Archive filters it out of `summaries(for:)` and into a group that is
+    /// collapsed by default, Favorite re-sorts it up into the pinned block. Firing that straight
+    /// from the button lands the table update *inside* the swipe's closing animation, and when
+    /// `-[NSTableRowData(AnimationDelegate) animationDidEnd:]` then runs against a row view that
+    /// has already been removed or recycled, `_updateActionButtonPositionsForRowView:edge:` throws.
+    ///
+    /// That throw is unsurvivable in a way the popover and window-ordering ones are not: it comes
+    /// out of a display-link callback with none of our frames on the stack, so there is no call
+    /// site to wrap in ``GuardedWindowOrdering``-style protection and nothing between it and
+    /// `_objc_terminate`. Canary build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`).
+    ///
+    /// Waiting the animation out keeps the row alive until AppKit is done with it, and reads better
+    /// besides: the swipe closes, *then* the row leaves, rather than vanishing mid-slide.
+    private func afterSwipeDismissal(_ mutate: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + swipeSettleDelay) {
+            MainActor.assumeIsolated(mutate)
+        }
+    }
+
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
@@ -133,8 +165,10 @@ struct RootView: View {
             .background {
                 GeometryReader { proxy in
                     Color.clear
-                        .onAppear { sidebarWidth = proxy.size.width }
-                        .onChange(of: proxy.size.width) { _, new in sidebarWidth = new }
+                        .onAppear { updateDeleteSwipeAction(forSidebarWidth: proxy.size.width) }
+                        .onChange(of: proxy.size.width) { _, new in
+                            updateDeleteSwipeAction(forSidebarWidth: new)
+                        }
                 }
             }
             // Back the column with Safari's sidebar material (see `WindowGlassBackground`).
@@ -830,9 +864,13 @@ struct RootView: View {
         return runningNames.contains { names.contains($0) }
     }
 
-    /// Below this sidebar width, the trailing swipe shows Archive only (no Delete),
-    /// so neither button clips. Above the 320 `minWidth` to leave a comfortable margin.
-    private let narrowSidebarThreshold: CGFloat = 360
+    /// Latches ``showsDeleteSwipeAction`` from the live column width, through
+    /// ``SidebarSwipeActionPolicy`` — which holds the hysteresis band keeping a drag at the
+    /// boundary from flipping the swipe action set on every tick.
+    private func updateDeleteSwipeAction(forSidebarWidth width: CGFloat) {
+        showsDeleteSwipeAction = SidebarSwipeActionPolicy.showsDelete(
+            atSidebarWidth: width, current: showsDeleteSwipeAction)
+    }
 
     /// A move with no real progress (no phase change / download-shrink / copy-growth) for this
     /// long is shown as stalled. Deliberately generous: the pipeline now emits a liveness
@@ -1357,11 +1395,19 @@ struct RootView: View {
                     Task { await store.deleteSession(summary) }
                 }
             }
-            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            // Both edges route their work through `afterSwipeDismissal` — each of these actions
+            // pulls its own row out from under the swipe that invoked it, which AppKit throws on
+            // if it lands before the row finishes closing.
+            //
+            // A tombstone has no leading action at all, so it also drops `allowsFullSwipe`: a full
+            // swipe commits the first button in the set, and on an empty set there isn't one.
+            .swipeActions(edge: .leading, allowsFullSwipe: summary.movedTo == nil) {
                 // Favoriting a moved-away tombstone (mesh P5) would no-op (no controller) — omit it.
                 if summary.movedTo == nil {
                     Button {
-                        Task { await store.setSessionFavorite(summary, !summary.favorite) }
+                        afterSwipeDismissal {
+                            Task { await store.setSessionFavorite(summary, !summary.favorite) }
+                        }
                     } label: {
                         Label(summary.favorite ? "Unfavorite" : "Favorite",
                               systemImage: summary.favorite ? "star.slash" : "star")
@@ -1372,10 +1418,11 @@ struct RootView: View {
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 // In a narrow sidebar both buttons can't fit, so the second one
                 // (Delete) clips off-screen. Keep only Archive there; Delete is
-                // still reachable from the context menu.
-                if sidebarWidth >= narrowSidebarThreshold {
+                // still reachable from the context menu. Latched with hysteresis rather than read
+                // from the live width — see `showsDeleteSwipeAction`.
+                if showsDeleteSwipeAction {
                     Button(role: .destructive) {
-                        Task { await store.deleteSession(summary) }
+                        afterSwipeDismissal { Task { await store.deleteSession(summary) } }
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
@@ -1383,7 +1430,9 @@ struct RootView: View {
                 // A moved tombstone can't be (un)archived from here — it lives on another Mac.
                 if summary.movedTo == nil {
                     Button {
-                        Task { await store.setSessionArchived(summary, !summary.archived) }
+                        afterSwipeDismissal {
+                            Task { await store.setSessionArchived(summary, !summary.archived) }
+                        }
                     } label: {
                         Label(summary.archived ? "Unarchive" : "Archive",
                               systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
@@ -1478,6 +1527,16 @@ struct SessionRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let summary: SessionSummary
     var isSelected: Bool = false
+    /// Whether a user-blocked session receives the sidebar's animated attention wash. Some
+    /// embedded surfaces have their own lifecycle and status treatment.
+    var showsAttention: Bool = true
+    /// Whether this surface treats a newly completed session as unread. The sidebar does; the
+    /// Subagents panel already reports completion inline and must stay visually quiet once a
+    /// worker stops.
+    var showsUnseenCompletion: Bool = true
+    /// A surface-specific status label. Subagents use their single-turn lifecycle here, where an
+    /// idle worker is Done rather than an interactive chat waiting for another prompt.
+    var statusLabel: String? = nil
     /// Blocked in the `LockManager` queue — the status dot becomes an hourglass so the
     /// sidebar reads "waiting" at a glance, matching the open session's "Waiting for
     /// access" label.
@@ -1534,7 +1593,8 @@ struct SessionRow: View {
                     Text(summary.title).lineLimit(1)
                         // A completed chat the user hasn't opened reads as "unread" —
                         // emphasize its title alongside the trailing dot below.
-                        .fontWeight(summary.unseenCompletion ? .semibold : .regular)
+                        .fontWeight(
+                            showsUnseenCompletion && summary.unseenCompletion ? .semibold : .regular)
                     // A session that arrived from another Mac (mesh P5) carries a subtle inbound
                     // marker; the source name rides its tooltip so it doesn't crowd the row.
                     if let arrivedFromName {
@@ -1563,7 +1623,7 @@ struct SessionRow: View {
                         Text("Moved to \(movedToName)")
                             .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
                     } else {
-                        Text(summary.statusLabel)
+                        Text(statusLabel ?? summary.statusLabel)
                             .font(.caption2).foregroundStyle(AppTheme.softText)
                     }
                     if movedToName == nil, let foldedHost = summary.foldedHostLabel {
@@ -1627,7 +1687,7 @@ struct SessionRow: View {
                 Text("+\(diff.added) −\(diff.removed)")
                     .font(.caption2.monospaced()).foregroundStyle(AppTheme.softText)
             }
-            if movedToName == nil, summary.unseenCompletion {
+            if movedToName == nil, showsUnseenCompletion, summary.unseenCompletion {
                 // Unread dot: the chat finished its work and the user hasn't opened it
                 // yet. Cleared the moment they do. It keeps the semantic accent on the soft
                 // light selection and switches to white on the deeper dark selection (the row
@@ -1660,9 +1720,9 @@ struct SessionRow: View {
                                          style: .continuous)
                             .fill(AppTheme.selection)
                     }
-                    if summary.needsAttention {
+                    if showsAttention && summary.needsAttention {
                         AttentionPulseFill()
-                    } else if summary.unseenCompletion {
+                    } else if showsUnseenCompletion, summary.unseenCompletion {
                         UnseenCompletionFill()
                     }
                 }

@@ -72,8 +72,8 @@ public struct SubscriptionUsage: Sendable, Equatable {
 }
 
 /// The account metadata `GET /api/oauth/usage` doesn't carry: which plan the subscription is
-/// on. Needed because a percentage consumed only means something against the size of the
-/// plan it's a percentage of — see `SubscriptionPlan`.
+/// on. Kept alongside quota telemetry for account presentation and diagnostics; routing uses
+/// the percentage's pace through its own period rather than comparing plan sizes.
 ///
 /// Sourced from the sibling `GET /api/oauth/profile` endpoint, reachable with the same
 /// subscription token (Nucleic's OAuth already requests the `user:profile` scope). Like the
@@ -92,7 +92,7 @@ public struct ClaudeProfile: Sendable, Equatable {
     }
 
     /// The plan tier, preferring the direct subscription label over the rate-limit tier.
-    /// Nil when the response carried neither, so plan weighting stays neutral rather than
+    /// Nil when the response carried neither, so account metadata stays unknown rather than
     /// guessing a tier.
     public var plan: SubscriptionPlan? {
         guard let identifier = [subscriptionType, rateLimitTier]

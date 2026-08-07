@@ -64,6 +64,80 @@ public struct ContainerResourceSample: Sendable, Equatable {
     }
 }
 
+enum FreshChannelPingResult: Sendable {
+    case responsive
+    case failed(String)
+    case staleGeneration
+}
+
+/// Lock-backed references for the health/stop escape lane. Reads and hard-stop requests do not
+/// queue on `ContainerEngine` actor work, which may itself be suspended in a failed lifecycle call.
+private final class ContainerEmergencyRegistry: @unchecked Sendable {
+    struct Entry: Sendable {
+        let handle: EmergencyVMHandle
+        let vm: VZVirtualMachineInstance
+        let container: LinuxContainer
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    func install(_ entry: Entry, name: String) {
+        lock.lock(); entries[name] = entry; lock.unlock()
+    }
+
+    func entry(name: String, generation: ContainerEmergencyGeneration? = nil) -> Entry? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[name] else { return nil }
+        if let generation {
+            guard entry.handle.id == generation.handleID,
+                  entry.handle.generation == generation.generation
+            else { return nil }
+        }
+        return entry
+    }
+
+    func remove(name: String, generation: ContainerEmergencyGeneration) {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[name], entry.handle.id == generation.handleID,
+              entry.handle.generation == generation.generation
+        else { return }
+        entries[name] = nil
+    }
+}
+
+/// Cancellation state for an exec which may not have returned its process object yet. Registering
+/// after cancellation immediately contains the late process, closing the cancellation race.
+private final class ContainerExecCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var process: LinuxProcess?
+
+    func register(_ process: LinuxProcess) {
+        lock.lock()
+        self.process = process
+        let shouldContain = cancelled
+        lock.unlock()
+        if shouldContain { contain(process) }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let process = process
+        lock.unlock()
+        if let process { contain(process) }
+    }
+
+    private func contain(_ process: LinuxProcess) {
+        Task {
+            try? await process.killProcessGroup(Signal(rawValue: SIGKILL))
+            try? await process.kill(Signal(rawValue: SIGKILL))
+            try? await process.delete()
+        }
+    }
+}
+
 /// Post-mortem of an abnormal (137 / SIGKILL) agent exit, gathered by probing the container the
 /// instant it happens. Distinguishes the three things that all surface as "status 137" but want
 /// opposite responses: the whole container went down (→ every session in it dies at once, not an
@@ -118,10 +192,18 @@ public struct ContainerKillDiagnosis: Sendable, Equatable {
 /// > Nucleic's `ContainerManager` is the policy actor, and this engine drives `LinuxContainer`
 /// > directly (mirroring how `apple/container`'s `RuntimeService` consumes the framework).
 public actor ContainerEngine {
+    /// Independent of this actor's executor so confirmed-dead recovery can still request VZ stop.
+    nonisolated private let emergencyVMs = ContainerEmergencyRegistry()
+
     /// One live container the engine is currently running.
     struct LiveContainer {
         let container: LinuxContainer
         let gateway: String
+        /// Retained before this entry is published, so confirmed-dead recovery never needs to
+        /// rediscover the VM through `LinuxContainer.state`.
+        let emergencyHandle: EmergencyVMHandle
+        /// Direct VM reference used only to open a brand-new, deadline-bound health channel.
+        let recoveryVM: VZVirtualMachineInstance
         /// True when the rootfs clone was freshly created (so seeding must run); false when an
         /// existing clone was reused (idle-restart / relaunch — instrumentation already installed).
         let freshlyCloned: Bool
@@ -682,8 +764,20 @@ public actor ContainerEngine {
             throw ContainerError.startFailed(String(describing: error))
         }
 
+        // Capture both independent recovery capabilities before publishing the live container.
+        // This is the last allowed `LinuxContainer.state` lookup for the emergency lane.
+        let recoveryVM = try await container.withVirtualMachineInstance { vm in
+            guard let vm = vm as? VZVirtualMachineInstance else {
+                throw ContainerError.startFailed("VM does not expose the VZ emergency lane")
+            }
+            return vm
+        }
+        let emergencyHandle = recoveryVM.emergencyStopHandle(generation: container.generation)
+        emergencyVMs.install(
+            .init(handle: emergencyHandle, vm: recoveryVM, container: container), name: spec.name)
         live[spec.name] = LiveContainer(
-            container: container, gateway: gateway, freshlyCloned: freshlyCloned, balloon: balloon,
+            container: container, gateway: gateway, emergencyHandle: emergencyHandle,
+            recoveryVM: recoveryVM, freshlyCloned: freshlyCloned, balloon: balloon,
             memoryCeilingBytes: memoryBytes)
         syncBackgroundActivity()
         if balloon != nil { startBalloonLoopIfNeeded() }
@@ -718,30 +812,54 @@ public actor ContainerEngine {
     ) async throws -> any ProcessHandle {
         guard let live = live[name] else { throw ContainerError.notRunning(name) }
 
+        var childEnv = env
+        let spawnAttemptID = childEnv.removeValue(forKey: ContainerSpawnPhaseHooks.environmentKey)
+        let childEnvironment = childEnv
+        let generation = live.container.generation
+        ContainerSpawnPhaseHooks.shared.report(
+            id: spawnAttemptID, phase: .reserving, generation: generation)
+
         let (outStream, outCont) = AsyncThrowingStream<Data, Error>.makeStream()
         let (errStream, errCont) = AsyncThrowingStream<Data, Error>.makeStream()
         let stdin = StreamReader()
         let outWriter = StreamWriter(outCont)
         let errWriter = StreamWriter(errCont)
         let execID = "exec-\(UUID().uuidString.prefix(8))"
+        let cancellation = ContainerExecCancellation()
 
-        let process = try await live.container.exec(execID) { p in
-            p.arguments = argv  // argv[0] is the executable
-            p.environmentVariables = env.map { "\($0)=\($1)" }
-            p.workingDirectory = workdir
-            p.user = ContainerizationOCI.User(uid: UInt32(uid ?? 0), gid: UInt32(gid ?? 0))
-            p.terminal = false  // pipe mode: keep stdout and stderr separable
-            p.stdin = stdin
-            p.stdout = outWriter
-            p.stderr = errWriter
-            // Hard per-exec memory ceiling → the guest applies it as this exec's own cgroup memory.max
-            // (vendored containerization patch #9 + follow-up). nil = inherit the container's ceiling.
-            p.memoryLimitInBytes = memoryLimitBytes
+        return try await withTaskCancellationHandler {
+            ContainerSpawnPhaseHooks.shared.report(
+                id: spawnAttemptID, phase: .dialing, generation: generation)
+            let process = try await live.container.exec(execID) { p in
+                p.arguments = argv  // argv[0] is the executable
+                p.environmentVariables = childEnvironment.map { "\($0)=\($1)" }
+                p.workingDirectory = workdir
+                p.user = ContainerizationOCI.User(uid: UInt32(uid ?? 0), gid: UInt32(gid ?? 0))
+                p.terminal = false  // pipe mode: keep stdout and stderr separable
+                p.stdin = stdin
+                p.stdout = outWriter
+                p.stderr = errWriter
+                // Hard per-exec memory ceiling → the guest applies it as this exec's own cgroup memory.max
+                // (vendored containerization patch #9 + follow-up). nil = inherit the container's ceiling.
+                p.memoryLimitInBytes = memoryLimitBytes
+            }
+            cancellation.register(process)
+            try Task.checkCancellation()
+            // LinuxProcess.start currently combines createProcess, three stdio connections, and
+            // startProcess. Report that limitation explicitly as the coarse `starting` phase.
+            ContainerSpawnPhaseHooks.shared.report(
+                id: spawnAttemptID, phase: .starting, generation: generation)
+            try await process.start()
+            try Task.checkCancellation()
+            return ContainerizedProcessHandle(
+                process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
+                stdoutLines: outStream, stderrLines: errStream)
+        } onCancel: {
+            stdin.finish()
+            try? outWriter.close()
+            try? errWriter.close()
+            cancellation.cancel()
         }
-        try await process.start()
-        return ContainerizedProcessHandle(
-            process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
-            stdoutLines: outStream, stderrLines: errStream)
     }
 
     /// Run `argv` to completion in the named **running** container (as `uid`/`gid`), draining and
@@ -781,8 +899,16 @@ public actor ContainerEngine {
     /// `ensureRunning` recreates it fast and skips re-seeding. Drops the registry entry; best-effort.
     public func stop(name: String) async {
         guard let entry = live[name] else { return }
+        let emergencyGeneration = ContainerEmergencyGeneration(
+            generation: entry.emergencyHandle.generation, handleID: entry.emergencyHandle.id)
         try? await entry.container.stop()
+        // A late graceful stop from the retired generation must not erase a replacement which was
+        // published while this await was suspended.
+        guard let current = live[name], current.emergencyHandle.id == emergencyGeneration.handleID,
+              current.emergencyHandle.generation == emergencyGeneration.generation
+        else { return }
         live[name] = nil
+        emergencyVMs.remove(name: name, generation: emergencyGeneration)
         // Release the container's vmnet address allocation so the same name can get a fresh
         // interface on the next `ensureRunning`. The allocator keys reservations by container id;
         // without this release it still holds `name`, and the recreate's `createInterface(name)`
@@ -826,6 +952,84 @@ public actor ContainerEngine {
         return (try? await ensureRunning(spec)) != nil
     }
 
+    // MARK: - Independent emergency recovery lane
+
+    /// Current retained emergency identity for `name`; no guest RPC or container state lookup.
+    nonisolated func emergencyGeneration(name: String) -> ContainerEmergencyGeneration? {
+        guard let handle = emergencyVMs.entry(name: name)?.handle else { return nil }
+        return ContainerEmergencyGeneration(generation: handle.generation, handleID: handle.id)
+    }
+
+    /// Issue one liveness RPC on a newly dialed agent/vsock channel. The retained direct VM
+    /// reference means this never enters `LinuxContainer.state` or adopts an existing gRPC channel.
+    nonisolated func freshChannelPing(
+        name: String, generation: ContainerEmergencyGeneration, deadline: Duration
+    ) async -> FreshChannelPingResult {
+        guard let entry = emergencyVMs.entry(name: name, generation: generation) else {
+            return .staleGeneration
+        }
+
+        var bounds = DeadlinePolicy.Bounds()
+        bounds.dial = deadline
+        bounds.filesystem = deadline
+        bounds.agentClose = deadline
+        let policy = DeadlinePolicy(bounds: bounds)
+        do {
+            let agent = try await entry.vm.dialFreshAgent(deadlinePolicy: policy)
+            do {
+                _ = try await agent.getenv(key: "PATH")
+                try await agent.close()
+            } catch {
+                try? await agent.close()
+                throw error
+            }
+            guard emergencyVMs.entry(name: name, generation: generation) != nil else {
+                return .staleGeneration
+            }
+            return .responsive
+        } catch {
+            return .failed(String(describing: error))
+        }
+    }
+
+    /// Request the retained hard-stop lane without entering this actor. This bypasses
+    /// `LinuxContainer.stop`, its state gate, guest RPCs, statistics, and normal lifecycle actors.
+    nonisolated func requestEmergencyStop(
+        name: String, generation: ContainerEmergencyGeneration
+    ) -> Bool {
+        guard let entry = emergencyVMs.entry(name: name, generation: generation) else { return false }
+        // Kill admission before the lock-free VZ request is enqueued. Every exec which reserved
+        // this generation but has not committed will now fail with `staleGeneration`.
+        entry.container.markGenerationDead()
+        return entry.handle.requestStop()
+    }
+
+    /// Await the retained handle's bounded Virtualization stop-completion signal without entering
+    /// the engine actor, container state gate, or VM instance lifecycle lock.
+    nonisolated func waitForEmergencyStop(
+        name: String, generation: ContainerEmergencyGeneration,
+        deadline: ContinuousClock.Instant
+    ) async -> Bool {
+        guard let entry = emergencyVMs.entry(name: name, generation: generation) else { return false }
+        return await entry.handle.waitUntilStopped(deadline: deadline)
+    }
+
+    /// Actor-isolated registry/network cleanup after the nonisolated stop request is already on VZ's
+    /// queue. It intentionally does not call `LinuxContainer.stop` or wait on its state gate.
+    func retireEmergencyGeneration(
+        name: String, generation: ContainerEmergencyGeneration, force: Bool
+    ) -> Bool {
+        guard let entry = live[name], entry.emergencyHandle.id == generation.handleID,
+              entry.emergencyHandle.generation == generation.generation
+        else { return false }
+        guard force || entry.emergencyHandle.hasStopped else { return false }
+        live[name] = nil
+        emergencyVMs.remove(name: name, generation: generation)
+        try? network?.releaseInterface(name)
+        syncBackgroundActivity()
+        return true
+    }
+
     /// Rebuild the one vmnet NAT shared by every container in this app process. A normal container
     /// restart intentionally reuses `network`; that is why a wedged vmnet DNS proxy used to survive
     /// every agent retry and only quitting Nucleic fixed it. `ContainerManager` invokes this behind
@@ -867,16 +1071,33 @@ public actor ContainerEngine {
 
     // MARK: - Resource usage
 
+    /// Each statistics round trip is independently bounded; two reads plus the interval stay inside
+    /// `ContainerManager`'s 4.5-second per-container budget.
+    private static let resourceStatisticsDeadlineSeconds: TimeInterval = 2
+    private static let resourceSampleIntervalNanoseconds: UInt64 = 200_000_000
+
     /// Sample the container's live CPU and memory for the Control panel's resource monitor. CPU is a
     /// real delta: two `statistics()` reads around a ~200 ms sleep, normalized across the container's
     /// cores to 0…100. Best-effort: `nil` when the container isn't running or the probe fails.
     public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
         guard let entry = live[name] else { return nil }
-        guard let s1 = try? await entry.container.statistics() else { return nil }
+        let container = entry.container
+        let generation = container.generation
+        guard let s1 = await withTimeout(Self.resourceStatisticsDeadlineSeconds, {
+            try? await container.statistics()
+        }) else { return nil }
         let t1 = DispatchTime.now().uptimeNanoseconds
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        guard let s2 = try? await entry.container.statistics() else { return nil }
+        do {
+            try await Task.sleep(nanoseconds: Self.resourceSampleIntervalNanoseconds)
+        } catch {
+            return nil
+        }
+        guard let s2 = await withTimeout(Self.resourceStatisticsDeadlineSeconds, {
+            try? await container.statistics()
+        }) else { return nil }
         let t2 = DispatchTime.now().uptimeNanoseconds
+        guard let current = live[name], current.container === container,
+              container.generation == generation else { return nil }
 
         // `cpu.usageUsec` is cumulative CPU time across all cores. Busy fraction over the window,
         // normalized by the core count, gives an aggregate 0…100 utilization. Divide by the ACTUAL
@@ -884,7 +1105,7 @@ public actor ContainerEngine {
         // under load the real interval is longer, and assuming 200 ms over-reads (a true 60% can
         // show as 100%). Guard against a zero/negative interval.
         let windowUsec = max(1.0, Double(t2 &- t1) / 1000.0)
-        let cores = Double(max(1, entry.container.cpus))
+        let cores = Double(max(1, container.cpus))
         let deltaUsec = max(0, Double(s2.cpu?.usageUsec ?? 0) - Double(s1.cpu?.usageUsec ?? 0))
         let cpuPercent = deltaUsec / (windowUsec * cores) * 100
         return ContainerResourceSample(

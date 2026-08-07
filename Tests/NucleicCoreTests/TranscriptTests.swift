@@ -299,6 +299,23 @@ import Testing
             ToolCall(toolCallID: id, name: name, input: ["file_path": .string(path)])))
     }
 
+    @Test func hidesLegacyMeshCoordinationUserRows() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 1, kind: .userText(TextChunk(
+                messageID: "legacy-mesh",
+                text: "[Mesh message from \"File Lock Deadlock Alert\" on octopus]\ninternal",
+                isPartial: false))),
+            makeEvent(seq: 2, kind: .userText(TextChunk(
+                messageID: "actual-user", text: "hello", isPartial: false))),
+        ])
+
+        #expect(items.count == 1)
+        guard case .event(let event) = items[0], case .userText(let chunk) = event.kind else {
+            Issue.record("expected the real user message to remain"); return
+        }
+        #expect(chunk.text == "hello")
+    }
+
     @Test func coalescesConsecutiveToolCallsIntoOneGroup() {
         let items = TranscriptProjection.items([
             toolEvent(0, "t1", "Read", "A.swift"),
@@ -596,6 +613,32 @@ import Testing
 
     // MARK: - Subagent (orchestration) nesting
 
+    /// The supervisor channel is a conversation, not generic tool output. Its calls must stay
+    /// separate even when the model issues a reply and then immediately resumes supervision.
+    @Test func orchestraConversationCallsStayOutOfGenericToolGroups() {
+        let items = TranscriptProjection.items([
+            makeEvent(seq: 0, kind: .toolCallCompleted(
+                ToolCall(
+                    toolCallID: "reply", name: MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName,
+                    input: ["worker_id": "worker", "reply": "Proceed."]))),
+            makeEvent(seq: 1, kind: .toolCallCompleted(
+                ToolCall(
+                    toolCallID: "supervise", name: MCPApprovalServer.qualifiedOrchestraSuperviseToolName,
+                    input: [:]))),
+            makeEvent(seq: 2, kind: .toolCallCompleted(
+                ToolCall(toolCallID: "read", name: "Read", input: ["file_path": "README.md"]))),
+        ])
+
+        #expect(items.count == 3)
+        for (item, expectedID) in zip(items, ["reply", "supervise", "read"]) {
+            guard case .tool(let id, _, _, _, _) = item else {
+                Issue.record("expected a standalone orchestra/consecutive tool card")
+                return
+            }
+            #expect(id == expectedID)
+        }
+    }
+
     /// A spawned subagent's inner tool calls arrive in this same stream tagged with a
     /// `parentToolCallID`. They must be scoped out of the top level — so the parent `Task`
     /// spawns stay adjacent and the orchestration card forms from them alone, rather than
@@ -839,6 +882,24 @@ import Testing
               note.lock?.state == .released else {
             Issue.record("expected the unmatched lock note to remain a standalone row"); return
         }
+    }
+
+    /// Orchestra workers edit in separate session transcripts while their supervisor owns the
+    /// lock. With no worker edit card to path-match in the parent chat, the lifecycle belongs to
+    /// the supervisor's drain card rather than becoming an anonymous standalone line.
+    @Test func orchestraWorkerLockFoldsOntoSupervisingCard() {
+        let (items, lockLines) = TranscriptProjection.items([
+            toolEvent(
+                0, "supervise-1", MCPApprovalServer.qualifiedOrchestraSuperviseToolName, ""),
+            lockNote(1, .waiting, ["Worker.swift"]),
+            lockNote(2, .acquired, ["Worker.swift"]),
+        ], worktreeRoot: nil)
+        #expect(items.count == 1)
+        guard case .tool(_, let call, _, _, _) = items[0] else {
+            Issue.record("expected only the supervising card to remain"); return
+        }
+        #expect(call.toolCallID == "supervise-1")
+        #expect(lockLines["supervise-1"]?.map(\.state) == [.waiting, .acquired])
     }
 
     /// A tool call's `file_path` is often absolute; the note's paths are repo-relative. Stripping

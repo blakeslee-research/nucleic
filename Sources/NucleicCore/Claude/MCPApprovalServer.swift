@@ -1,63 +1,5 @@
 import Foundation
-
-// Network.framework carries the TCP listener on Darwin; on Linux the TCP path is a BSD-socket
-// mirror of the AF_UNIX path below (CLOUD_RUNTIME §3.1's approval-server seam) — same accept
-// source, same `ByteConn` pipeline, so the HTTP/JSON-RPC dispatch is byte-identical. On
-// Windows the TCP path rides SwiftNIO instead (docs/WINDOWS_PORT.md §4.3 — Winsock SOCKETs
-// aren't POSIX fds, so the BSD mirror can't serve there), and the AF_UNIX transport doesn't
-// exist at all: the control plane is gateway TCP end-to-end (§5).
-#if canImport(Network)
-import Network
-#endif
-#if canImport(Glibc)
-import Glibc
-#elseif canImport(Musl)
-import Musl
-#endif
-#if os(Windows)
 import NIOCore
-import NIOPosix
-#endif
-
-// The libc socket surface differs in spelling across platforms; alias the few call sites the
-// server needs so both bind paths read the same. `bind`/`close` are qualified through helpers
-// because actor methods (`bind(host:)`) and connection methods (`close()`) shadow them.
-// Three C libraries: Darwin (Apple), Glibc (Linux distro builds), Musl (the static-linux SDK —
-// the runner image's fully-static amd64 build). Windows has none of them and needs none: every
-// caller of these helpers is a BSD-socket or AF_UNIX path that `#if !os(Windows)` already
-// excludes there, so the whole ladder is skipped rather than falling into the Glibc arm.
-#if os(Windows)
-// (no POSIX socket helpers — the Windows transport is NIO, see `performNIOBind`)
-#elseif canImport(Darwin)
-private let sockStreamType: Int32 = SOCK_STREAM
-private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
-    Darwin.bind(fd, addr, len)
-}
-private func posixCloseFD(_ fd: Int32) { _ = Darwin.close(fd) }
-private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
-    write(fd, buf, count)  // SO_NOSIGPIPE is set on the fd at init
-}
-#elseif canImport(Musl)
-private let sockStreamType: Int32 = Int32(SOCK_STREAM)
-private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
-    Musl.bind(fd, addr, len)
-}
-private func posixCloseFD(_ fd: Int32) { _ = Musl.close(fd) }
-private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
-    // Linux has no SO_NOSIGPIPE; MSG_NOSIGNAL per send is the localized equivalent.
-    send(fd, buf, count, Int32(MSG_NOSIGNAL))
-}
-#else
-private let sockStreamType = Int32(SOCK_STREAM.rawValue)
-private func posixBind(_ fd: Int32, _ addr: UnsafePointer<sockaddr>, _ len: socklen_t) -> Int32 {
-    Glibc.bind(fd, addr, len)
-}
-private func posixCloseFD(_ fd: Int32) { _ = Glibc.close(fd) }
-private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
-    // Linux has no SO_NOSIGPIPE; MSG_NOSIGNAL per send is the localized equivalent.
-    send(fd, buf, count, Int32(MSG_NOSIGNAL))
-}
-#endif
 
 /// Localhost HTTP MCP server hosted inside the app (ADAPTERS §1.2). Claude Code
 /// is pointed at it via `--mcp-config` + `--permission-prompt-tool`; it exposes a
@@ -130,6 +72,43 @@ public actor MCPApprovalServer {
                     "exit_code": .number(Double(exitCode)),
                     "stdout": .string(stdout),
                     "stderr": .string(stderr),
+                ]).canonicalString()
+            }
+        }
+    }
+
+    /// A dedicated host-file import. Unlike `host_exec`, this cannot execute a command or write
+    /// anywhere except the run's worktree; unlike an in-container `cp`, it can reach a source file
+    /// that is not mounted into the agent environment.
+    public struct CopyArtifactCall: Sendable {
+        public let source: String
+        public let destination: String
+        public init(source: String, destination: String) {
+            self.source = source
+            self.destination = destination
+        }
+    }
+
+    public enum CopyArtifactReply: Sendable {
+        case denied(message: String)
+        case failed(message: String)
+        case copied(source: String, destination: String, byteCount: Int64)
+
+        public func wireJSON() -> String {
+            switch self {
+            case .denied(let message):
+                JSONValue.object([
+                    "denied": .bool(true), "message": .string(message),
+                ]).canonicalString()
+            case .failed(let message):
+                JSONValue.object([
+                    "ok": .bool(false), "message": .string(message),
+                ]).canonicalString()
+            case .copied(let source, let destination, let byteCount):
+                JSONValue.object([
+                    "ok": .bool(true), "source": .string(source),
+                    "destination": .string(destination),
+                    "bytes": .number(Double(byteCount)),
                 ]).canonicalString()
             }
         }
@@ -428,15 +407,19 @@ public actor MCPApprovalServer {
         }
     }
 
-    /// A supervisor's `nucleic_delegate_plan` call: the plan prose plus every delegated task, grouped
-    /// into batches. Parsed from the tool's input schema, which is what makes the orchestrator's plan a
-    /// *structured* output on every provider (no provider-specific JSON-schema support needed).
+    /// A supervisor's `nucleic_delegate_plan` call: plan prose plus independent batches and ordered
+    /// dependency sequences. Parsed from the tool's input schema, which is what makes the plan a
+    /// structured output on every provider (no provider-specific schema support needed).
     public struct OrchestraPlanCall: Sendable {
         public let plan: String
         public let batches: [OrchestraPlanBatch]
-        public init(plan: String, batches: [OrchestraPlanBatch]) {
+        public let sequences: [OrchestraPlanSequence]
+        public init(
+            plan: String, batches: [OrchestraPlanBatch], sequences: [OrchestraPlanSequence] = []
+        ) {
             self.plan = plan
             self.batches = batches
+            self.sequences = sequences
         }
     }
 
@@ -449,6 +432,17 @@ public actor MCPApprovalServer {
         public let input: JSONValue
         public init(questions: [AskUserQuestion.Question], input: JSONValue) {
             self.questions = questions
+            self.input = input
+        }
+    }
+
+    /// A `nucleic_review_plan` call. The original input is preserved so the approval and
+    /// transcript surfaces render exactly what the agent submitted.
+    public struct PlanReviewCall: Sendable {
+        public let plan: PlanReview.Plan
+        public let input: JSONValue
+        public init(plan: PlanReview.Plan, input: JSONValue) {
+            self.plan = plan
             self.input = input
         }
     }
@@ -757,6 +751,7 @@ public actor MCPApprovalServer {
 
     public typealias Handler = @Sendable (ApprovalCall) async -> Reply
     public typealias HostExecHandler = @Sendable (HostExecCall) async -> HostExecReply
+    public typealias CopyArtifactHandler = @Sendable (CopyArtifactCall) async -> CopyArtifactReply
     public typealias MacVMExecHandler = @Sendable (MacVMExecCall) async -> MacVMExecReply
     public typealias MacVMComputerHandler = @Sendable (MacVMComputerCall) async -> MacVMComputerReply
     /// Runs an ordered batch of computer-use actions against the VM in one call (see
@@ -772,11 +767,16 @@ public actor MCPApprovalServer {
     public typealias OrchestraPlanServerHandler = @Sendable (OrchestraPlanCall) async -> OrchestraPlanResult
     /// `nucleic_ask_user` — surfaces the questions to the human and blocks for their answer.
     public typealias AskUserServerHandler = @Sendable (AskUserCall) async -> AskUserResult
+    /// `nucleic_review_plan` — surfaces a Markdown plan and blocks for Accept / Revise / Deny.
+    public typealias PlanReviewServerHandler = @Sendable (PlanReviewCall) async -> PlanReviewResult
     /// Supervisor-side: `nucleic_supervise` — blocks until worker events arrive (or the named batch
     /// finishes), then drains them. The argument is the optional batch to wait on.
     public typealias OrchestraSuperviseServerHandler = @Sendable (String?) async -> OrchestraSuperviseResult
     /// Supervisor-side: `nucleic_reply_to_worker` — answers a worker's pending question.
     public typealias OrchestraReplyToWorkerServerHandler = @Sendable (OrchestraReplyToWorkerCall) async -> OrchestraReplyResult
+    /// Supervisor-side: `archive_subsession` — retires one settled worker chat by id.
+    public typealias OrchestraArchiveSubsessionServerHandler =
+        @Sendable (String) async -> OrchestraArchiveSubsessionResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
     public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
     /// Mesh messaging: `nucleic_send_message` — publish an app-level message onto the mesh
@@ -861,6 +861,8 @@ public actor MCPApprovalServer {
     /// directly (the handler is the sole gate); never routed through Claude's permission path,
     /// so `auto` mode can't auto-approve it. Only advertised when a handler is registered.
     public static let qualifiedHostExecToolName = "mcp__nucleic__host_exec"
+    public static let copyArtifactToolName = "copy_artifact"
+    public static let qualifiedCopyArtifactToolName = "mcp__nucleic__copy_artifact"
     /// Appended to EVERY macOS-VM tool description. Concurrent macOS guests are hard-capped by macOS
     /// itself (``MacVMSettings/maxConcurrentVMs``), so one agent parking an idle VM starves every
     /// other agent's boot — that cap is why this notice rides on the tools that *use* the VM, not
@@ -966,14 +968,20 @@ public actor MCPApprovalServer {
     /// Provider-neutral counterpart to Claude Code's built-in `AskUserQuestion`: ask the human a
     /// multiple-choice question and block for their answer. Available on every provider, so an
     /// orchestrator can clarify intent regardless of which model is driving.
-    public static let askUserToolName = "nucleic_ask_user"
-    public static let qualifiedAskUserToolName = "mcp__nucleic__nucleic_ask_user"
+    public static let askUserToolName = AskUserQuestion.nucleicToolName
+    public static let qualifiedAskUserToolName = AskUserQuestion.qualifiedNucleicToolName
+    /// Provider-neutral counterpart to Claude Code's built-in `ExitPlanMode`.
+    public static let planReviewToolName = PlanReview.toolName
+    public static let qualifiedPlanReviewToolName = PlanReview.qualifiedToolName
     /// Supervisor drive loop: block until worker events arrive, then drain them.
     public static let orchestraSuperviseToolName = "nucleic_supervise"
     public static let qualifiedOrchestraSuperviseToolName = "mcp__nucleic__nucleic_supervise"
     /// Supervisor answers a worker's `nucleic_ask_supervisor`.
     public static let orchestraReplyToWorkerToolName = "nucleic_reply_to_worker"
     public static let qualifiedOrchestraReplyToWorkerToolName = "mcp__nucleic__nucleic_reply_to_worker"
+    /// Supervisor explicitly retires a settled worker subsession after consuming its result.
+    public static let orchestraArchiveSubsessionToolName = "archive_subsession"
+    public static let qualifiedOrchestraArchiveSubsessionToolName = "mcp__nucleic__archive_subsession"
     /// Worker asks its supervisor and blocks for the reply.
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
@@ -991,18 +999,7 @@ public actor MCPApprovalServer {
     public static let monitorToolName = "nucleic_monitor"
     public static let qualifiedMonitorToolName = "mcp__nucleic__nucleic_monitor"
 
-    #if canImport(Network)
-    private var listener: NWListener?
-    #elseif os(Windows)
-    /// The live NIO server channel (the Windows mirror of `listener` — docs/WINDOWS_PORT.md
-    /// §4.3). Bound only to the WSL-facing interface, never 0.0.0.0 (§5).
-    private var nioServerChannel: Channel?
-    #else
-    /// The listening TCP socket fd + its accept source (the Linux BSD-socket mirror of
-    /// `listener`; same shape as the AF_UNIX pair below).
-    private var tcpListenFD: Int32?
-    private var tcpAcceptSource: DispatchSourceRead?
-    #endif
+    private var controlTransport: ControlSocketServer?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
     /// control-container server via ``ApprovalServerRegistry``) join the SAME bind and all receive
     /// the real bound port. Without this, a second caller entering while the first is mid-bind saw a
@@ -1017,6 +1014,7 @@ public actor MCPApprovalServer {
     private(set) var boundTCPHost: String?
     private var handlers: [String: Handler] = [:]
     private var hostExecHandlers: [String: HostExecHandler] = [:]
+    private var copyArtifactHandlers: [String: CopyArtifactHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
     private var macVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var macVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
@@ -1029,8 +1027,11 @@ public actor MCPApprovalServer {
     private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
     private var orchestraPlanHandlers: [String: OrchestraPlanServerHandler] = [:]
     private var askUserHandlers: [String: AskUserServerHandler] = [:]
+    private var planReviewHandlers: [String: PlanReviewServerHandler] = [:]
     private var orchestraSuperviseHandlers: [String: OrchestraSuperviseServerHandler] = [:]
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
+    private var orchestraArchiveSubsessionHandlers:
+        [String: OrchestraArchiveSubsessionServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
@@ -1054,17 +1055,6 @@ public actor MCPApprovalServer {
     /// SSH/host command) keeps running in its disposable VM/host — Skip abandons the *wait*, not the OS
     /// process, which is the right thing for a hang the user just wants the agent to stop blocking on.
     private var skipHandlers: [String: [UUID: @Sendable () -> Void]] = [:]
-    private var connectionTasks: [Int: Task<Void, Never>] = [:]
-    private var nextConnectionID = 0
-    /// In-flight `handle(_:)` tasks — one per request being served — indexed by id and by the
-    /// request's bearer token. Handlers can suspend for a long time (an `approve` awaiting a human,
-    /// a `nucleic_subagent` spawn awaiting a whole worker session), so when their session's run ends
-    /// — the connection closes or the token unregisters — the task must be CANCELLED, not merely
-    /// awaited: nobody can receive the response anymore, and a parked subagent spawn would otherwise
-    /// go on to create and run a full worker for a dead supervisor. Entries remove themselves when
-    /// the task finishes.
-    private var handlerTasks: [UUID: Task<Void, Never>] = [:]
-    private var handlerTaskIDsByToken: [String: Set<UUID>] = [:]
     /// How often an SSE-streamed `tools/call` response emits a keepalive comment while its handler
     /// is still running. A gated tool call can block for many minutes (a human answering `approve`,
     /// a `nucleic_subagent` spawn awaiting a whole worker session); the spawned CLI's HTTP client
@@ -1078,18 +1068,6 @@ public actor MCPApprovalServer {
     /// The bound unix-socket path when started via ``start(unixSocketPath:)`` (nil for a TCP
     /// bind). Recorded so ``stop()`` can unlink the socket file it created.
     public private(set) var boundUnixSocketPath: String?
-    #if !os(Windows)
-    /// The listening AF_UNIX socket fd + its accept source, for the unix-socket transport.
-    /// (No unix-socket transport on Windows — the control plane is gateway TCP, §5.)
-    private var unixListenFD: Int32?
-    private var unixAcceptSource: DispatchSourceRead?
-    /// `(dev, ino)` of the bound unix socket node, captured at bind time. Compared against the live
-    /// file on each ``start(unixSocketPath:)`` to detect the socket being unlinked (a `/tmp`-style
-    /// reaper, a container teardown) or replaced by a different inode — the desync that used to
-    /// permanently brick a shared control server. Nil when no unix socket is bound.
-    private var boundUnixSocketInode: (dev: dev_t, ino: ino_t)?
-    #endif
-
     /// `sseKeepaliveInterval` defaults to the production cadence; a test passes a short value to see
     /// several keepalive frames within its window (see ``sseKeepaliveInterval``).
     public init(sseKeepaliveInterval: Duration = .seconds(20)) {
@@ -1101,466 +1079,83 @@ public actor MCPApprovalServer {
     /// `claude` can reach the approval server over the VM gateway (bearer-token gated).
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
-        #if canImport(Network)
-        // Self-heal (the TCP mirror of `start(unixSocketPath:)`). The shared control-container
-        // server is long-lived — on the default (non-vsock) transport it serves EVERY session in
-        // the container over this one TCP bind — so it must not trust its first bind forever.
-        // Keep the cached listener only while it is still `.ready` AND already serves the
-        // requested interface (a wildcard bind serves loopback too; the reverse does not — a
-        // loopback bind is unreachable from a containerized child over the VM gateway). A
-        // listener that died post-`.ready` (network-stack transition, external cancel) would
-        // otherwise keep publishing its stale port, which every new session baked into an
-        // unreachable MCP config — surfacing as the CLI's opaque "Available MCP tools: none" and
-        // poisoning ALL new sessions sharing the server until an app restart.
-        if let existing = listener {
+        // Actor reentrancy lets another caller enter while the first bind is suspended. Join that
+        // exact attempt before inspecting listener state; treating "not active yet" as dead would
+        // cancel the shared in-flight bind and make every concurrent caller fail.
+        if let task = tcpStartTask { return try await task.value }
+        if let transport = controlTransport {
             let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
-            if existing.state == .ready, port != 0, servesHost { return port }
-            invalidateTCPListener(existing)  // dead or too-narrow bind — rebind below
+            if transport.isTCPListening, port != 0, servesHost { return port }
+            transport.stopTCP()
+            port = 0
+            boundTCPHost = nil
         }
-        if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
-        let task = Task { [self] in try await bind(host: host) }
+        let transport = transportServer()
+        let task = Task { try await transport.startTCP(host: host) }
         tcpStartTask = task
-        defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
-        return try await task.value
-        #elseif os(Windows)
-        // Windows (docs/WINDOWS_PORT.md §4.3): same self-heal contract over a NIO listener.
-        // A set channel is live only while `isActive`; a channel that died post-bind (network
-        // stack reset) rebinds here instead of publishing its stale port.
-        if let existing = nioServerChannel {
-            let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
-            if existing.isActive, port != 0, servesHost { return port }
-            invalidateNIOListener(existing)  // dead or too-narrow bind — rebind below
-        }
-        if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
-        let task = Task { [self] in try await performNIOBind(host: host) }
-        tcpStartTask = task
-        defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
-        return try await task.value
-        #else
-        // Linux (runner): same self-heal contract over a BSD listener — the fd is only ever
-        // closed by stop()/teardownTCPListener(), so a set fd is live; rebind when the cached
-        // bind is missing or narrower than the run needs.
-        if tcpListenFD != nil {
-            let servesHost = boundTCPHost == host || boundTCPHost == "0.0.0.0"
-            if port != 0, servesHost { return port }
-            teardownTCPListener()  // too-narrow bind — rebind below
-        }
-        if let task = tcpStartTask { return try await task.value }  // bind in flight → join it
-        let task = Task { [self] in try performTCPBind(host: host) }
-        tcpStartTask = task
-        defer { tcpStartTask = nil }  // settle the single-flight (success or throw); allow a retry
-        return try await task.value
-        #endif
-    }
-
-    #if canImport(Network)
-    /// Drop the cached TCP bind because its listener is no longer usable — it died after `.ready`
-    /// (`.failed` on a network-stack transition, an out-from-under cancel) or it's bound to a
-    /// narrower interface than the run needs. Clears `listener`/`port`/`boundTCPHost` so the next
-    /// ``start(host:)`` rebinds fresh instead of returning the stale port. Identity-checked so a
-    /// listener that was already replaced (``stop()``, an earlier self-heal) can't clobber its
-    /// successor's live bind. Established connections are independent of the listener and unaffected.
-    private func invalidateTCPListener(_ dead: NWListener) {
-        guard listener === dead else { return }
-        listener = nil
-        port = 0
-        boundTCPHost = nil
-        dead.cancel()
-    }
-    #elseif os(Windows)
-    /// Windows counterpart of `invalidateTCPListener`: close the dead/too-narrow NIO server
-    /// channel and clear the cached bind so the next ``start(host:)`` rebinds. Identity-checked
-    /// like the Darwin path so a replaced listener can't clobber its successor.
-    private func invalidateNIOListener(_ dead: Channel) {
-        guard nioServerChannel === dead else { return }
-        nioServerChannel = nil
-        port = 0
-        boundTCPHost = nil
-        dead.close(promise: nil)
-    }
-
-    /// One shared event-loop group for the approval servers' listeners + connections; sized
-    /// small — the control plane is a handful of long-lived connections per container.
-    private static let nioGroup = MultiThreadedEventLoopGroup(numberOfThreads: 2)
-
-    /// NIO TCP bind (the Windows mirror of `bind(host:)`/`performTCPBind(host:)`): every
-    /// accepted child channel becomes an ``NIOByteConn`` driving the same transport-agnostic
-    /// `adopt` → `serve` HTTP/JSON-RPC pipeline. Publishes `nioServerChannel`/`port`/
-    /// `boundTCPHost` only after the bind resolves, so no caller observes a half-bound state.
-    private func performNIOBind(host: String) async throws -> UInt16 {
-        let bootstrap = ServerBootstrap(group: Self.nioGroup)
-            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-            .childChannelInitializer { channel in
-                let conn = NIOByteConn(channel: channel)
-                return channel.pipeline.addHandler(NIOByteConnHandler(conn: conn)).map {
-                    [weak self] in
-                    guard let self else {
-                        channel.close(promise: nil)
-                        return
-                    }
-                    Task { await self.adopt(conn) }
-                }
-            }
-        let channel = try await bootstrap.bind(host: host, port: 0).get()
-        guard let boundPort = channel.localAddress?.port, boundPort > 0 else {
-            channel.close(promise: nil)
-            throw UnixSocketError("NIO bind(\(host):0) resolved with no local port")
-        }
-        nioServerChannel = channel
-        port = UInt16(boundPort)
-        boundTCPHost = host
-        return UInt16(boundPort)
-    }
-    #else
-    /// Linux counterpart of `invalidateTCPListener`: cancel the accept source (its cancel handler
-    /// closes the listening fd) and clear the cached bind so the next ``start(host:)`` rebinds.
-    private func teardownTCPListener() {
-        tcpAcceptSource?.cancel()
-        tcpAcceptSource = nil
-        tcpListenFD = nil
-        port = 0
-        boundTCPHost = nil
-    }
-
-    /// BSD-socket TCP bind for Linux — the same primitives (and the same accept-source → adopt
-    /// pipeline) as ``performUnixBind(path:)``, pointed at `host`:ephemeral. Returns the bound
-    /// port. Synchronous, like the unix bind, so the actor never exposes a half-bound listener.
-    private func performTCPBind(host: String) throws -> UInt16 {
-        let fd = socket(AF_INET, sockStreamType, 0)
-        guard fd >= 0 else {
-            throw UnixSocketError("socket() failed: \(String(cString: strerror(errno)))")
-        }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-
-        let raw = inet_addr(host)
-        guard raw != in_addr_t(0xFFFF_FFFF) else {
-            posixCloseFD(fd)
-            throw UnixSocketError("bad bind host: \(host)")
-        }
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(0).bigEndian  // ephemeral
-        addr.sin_addr = in_addr(s_addr: raw)
-        let bindRC = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                posixBind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindRC == 0 else {
-            let err = String(cString: strerror(errno))
-            posixCloseFD(fd)
-            throw UnixSocketError("bind(\(host):0) failed: \(err)")
-        }
-        guard listen(fd, SOMAXCONN) == 0 else {
-            let err = String(cString: strerror(errno))
-            posixCloseFD(fd)
-            throw UnixSocketError("listen(\(host)) failed: \(err)")
-        }
-        var bound = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRC = withUnsafeMutablePointer(to: &bound) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
-        }
-        guard nameRC == 0 else {
-            let err = String(cString: strerror(errno))
-            posixCloseFD(fd)
-            throw UnixSocketError("getsockname failed: \(err)")
-        }
-        let boundPort = UInt16(bigEndian: bound.sin_port)
-
-        let source = DispatchSource.makeReadSource(
-            fileDescriptor: fd, queue: .global(qos: .userInitiated))
-        source.setEventHandler { [weak self] in
-            let client = accept(fd, nil, nil)
-            guard client >= 0 else { return }
-            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-            guard let self else {
-                posixCloseFD(client)
-                return
-            }
-            Task { await self.adopt(UnixSocketByteConn(fd: client)) }
-        }
-        source.setCancelHandler { posixCloseFD(fd) }
-        source.resume()
-
-        tcpListenFD = fd
-        tcpAcceptSource = source
+        defer { tcpStartTask = nil }
+        let boundPort = try await task.value
         port = boundPort
         boundTCPHost = host
         return boundPort
     }
-    #endif
 
-    /// Bind the server to a **unix domain socket** instead of a TCP port — the transport for a
-    /// sandboxed agent, whose connection is relayed in over vsock (the framework's
-    /// `UnixSocketConfiguration`). No IP listener means macOS raises no incoming-connection /
-    /// local-network prompts. The HTTP/JSON-RPC dispatch is byte-for-byte identical to the TCP
-    /// path; only the listening socket differs.
-    ///
-    /// A real `AF_UNIX` listener (not `NWListener` with a `.unix` endpoint, which Network.framework
-    /// matches in-process and never materializes on disk) so the framework's host-side relay — an
-    /// ordinary socket client — can connect to it. Any stale socket file at `path` (e.g. left by a
-    /// crash) is removed first, since `bind` fails if the path already exists. Returns the bound path.
     @discardableResult
     public func start(unixSocketPath path: String) async throws -> String {
         #if os(Windows)
-        // No vsock-relayed unix socket on Windows — the control plane is gateway TCP
-        // (docs/WINDOWS_PORT.md §5); backends take the `start(host:)` path there.
         throw UnixSocketError("the unix-socket control transport does not exist on Windows")
         #else
-        // Self-heal (the core fix). A control container's approval server is long-lived and shared by
-        // every session in the box, reached through this ONE socket; a single desync used to brick the
-        // whole container — every new session's `claude` failing MCP init ("Available MCP tools: none")
-        // and every running session stalling on its next gated call — until an app restart, because the
-        // cached server trusted its first bind forever. So RE-VALIDATE on every call: keep the existing
-        // listener ONLY when it's still a live listening socket AND the file at `path` is still the exact
-        // socket node we bound. If the file was unlinked (a `/tmp`-style reaper, a container teardown) or
-        // replaced by a different inode, or the fd died, drop the orphaned listener and rebind so this
-        // call converges on a working socket. No `await` runs before the rebind, so concurrent callers on
-        // this actor can't interleave a half-bound state.
-        if unixListenFD != nil {
-            if boundUnixSocketPath == path, unixListenerIsHealthy(path: path) {
-                return path
-            }
-            teardownUnixListener()  // stale / desynced — rebind below
+        let transport = transportServer()
+        if transport.isUnixListening(at: path) {
+            boundUnixSocketPath = path
+            return path
         }
-        try performUnixBind(path: path)
-        return path
+        let bound = try await transport.startUnix(path: path)
+        boundUnixSocketPath = bound
+        return bound
         #endif
     }
 
-    #if !os(Windows)
-    /// Bind + listen a fresh AF_UNIX socket at `path` and wire its accept source, publishing
-    /// `unixListenFD` / `unixAcceptSource` / `boundUnixSocketPath` / `boundUnixSocketInode`. The
-    /// single bind site for both the first `start(unixSocketPath:)` and every self-heal rebind, so
-    /// they can't drift. Synchronous (no suspension) so the actor never exposes a half-bound listener.
-    private func performUnixBind(path: String) throws {
-        let fm = FileManager.default
-        try? fm.createDirectory(
-            atPath: (path as NSString).deletingLastPathComponent,
-            withIntermediateDirectories: true)
-        try? fm.removeItem(atPath: path)  // a bind fails if the path already exists
-
-        let fd = socket(AF_UNIX, sockStreamType, 0)
-        guard fd >= 0 else {
-            throw UnixSocketError("socket() failed: \(String(cString: strerror(errno)))")
-        }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(path.utf8)
-        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
-        guard pathBytes.count < capacity else {
-            close(fd)
-            throw UnixSocketError("socket path too long (\(pathBytes.count) ≥ \(capacity)): \(path)")
-        }
-        withUnsafeMutablePointer(to: &addr.sun_path) { raw in
-            raw.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
-                for (i, byte) in pathBytes.enumerated() { dst[i] = CChar(bitPattern: byte) }
-                dst[pathBytes.count] = 0
-            }
-        }
-        let bindRC = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                posixBind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bindRC == 0 else {
-            let err = String(cString: strerror(errno))
-            close(fd)
-            throw UnixSocketError("bind(\(path)) failed: \(err)")
-        }
-        // Only the host-side relay connects here; lock the socket to the owner.
-        chmod(path, 0o600)
-        // Backlog sized for the shared control container: EVERY session in the box reaches us
-        // through this one socket, and the traffic is connection-churny by design — each SSE-
-        // streamed tools/call closes its connection, and every intercepted git/gh/command event is
-        // a short-lived POST — so parallel sessions easily burst past the old backlog of 16.
-        // Overflow makes the relay's connect(2) fail ECONNREFUSED, surfacing to the agent as MCP
-        // errors during the burst. SOMAXCONN (128) absorbs bursts; the kernel clamps it anyway.
-        guard listen(fd, SOMAXCONN) == 0 else {
-            let err = String(cString: strerror(errno))
-            close(fd)
-            try? fm.removeItem(atPath: path)
-            throw UnixSocketError("listen(\(path)) failed: \(err)")
-        }
-
-        // Accept off a background source so the actor never blocks; each accepted fd drives the same
-        // HTTP/JSON-RPC serve loop as a TCP connection.
-        let source = DispatchSource.makeReadSource(
-            fileDescriptor: fd, queue: .global(qos: .userInitiated))
-        source.setEventHandler { [weak self] in
-            let client = accept(fd, nil, nil)
-            guard client >= 0 else { return }
-            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-            guard let self else {
-                close(client)
-                return
-            }
-            Task { await self.adopt(UnixSocketByteConn(fd: client)) }
-        }
-        source.setCancelHandler { close(fd) }
-        source.resume()
-
-        unixListenFD = fd
-        unixAcceptSource = source
-        boundUnixSocketPath = path
-        boundUnixSocketInode = Self.inode(ofPath: path)
-    }
-
-    /// Whether a unix-socket control endpoint is currently bound and listening at `path`. The
-    /// containerized spawn path checks this (mirroring the TCP path's `port != 0` guard) so a
-    /// desynced control socket fails the run loudly and retryably instead of surfacing only as the
-    /// CLI's opaque "Available MCP tools: none" — and poisoning every session sharing the container.
     public func isUnixSocketListening(atPath path: String) -> Bool {
-        boundUnixSocketPath == path && unixListenerIsHealthy(path: path)
-    }
-    #else
-    /// Windows: no unix-socket transport exists, so nothing is ever listening at a path.
-    public func isUnixSocketListening(atPath path: String) -> Bool { false }
-    #endif
-
-    #if !os(Windows)
-
-    /// Whether the current unix listener is still usable for `path`: we hold the listening fd AND the
-    /// file at `path` is still the very socket node we bound (not unlinked, not replaced). The fd
-    /// itself is only ever closed by ``stop()`` / ``teardownUnixListener()``, both of which also clear
-    /// `unixListenFD`, so a set fd is always live — the failure modes that actually occur are the file
-    /// being reaped (stat fails) or replaced by a fresh inode (identity mismatch), which is exactly
-    /// what this checks. Cheap enough to run on every `start(unixSocketPath:)` so a shared server
-    /// converges on a live socket instead of trusting a first bind a reaper or teardown may have voided.
-    private func unixListenerIsHealthy(path: String) -> Bool {
-        guard unixListenFD != nil, let bound = boundUnixSocketInode else { return false }
-        guard let current = Self.inode(ofPath: path) else { return false }  // unlinked (reaped/torn down)
-        return current == bound  // false → the path now points at a different socket node
+        #if os(Windows)
+        false
+        #else
+        boundUnixSocketPath == path && controlTransport?.isUnixListening(at: path) == true
+        #endif
     }
 
-    /// Tear down the current unix listener without binding a replacement — cancels the accept source
-    /// (its cancel handler closes the fd) and clears the bound-socket bookkeeping. Leaves any file at
-    /// the path for ``performUnixBind(path:)`` to remove, so a rebind starts clean.
-    private func teardownUnixListener() {
-        unixAcceptSource?.cancel()
-        unixAcceptSource = nil
-        unixListenFD = nil
-        boundUnixSocketInode = nil
-    }
-
-    /// `(st_dev, st_ino)` identity of the filesystem node at `path`, or nil if it doesn't exist.
-    /// Used to detect a socket file unlinked or replaced out from under a live listener.
-    private static func inode(ofPath path: String) -> (dev: dev_t, ino: ino_t)? {
-        var st = stat()
-        guard stat(path, &st) == 0 else { return nil }
-        return (st.st_dev, st.st_ino)
-    }
-    #endif
-
-    #if canImport(Network)
-    /// Bind a TCP listener and resume once it is `.ready` (or throw on failure). The connection-
-    /// serving pipeline (``adopt(_:)`` → ``serve(_:)``) is transport-agnostic, so this drives the
-    /// exact same HTTP/JSON-RPC dispatch as the unix-socket path. Returns the bound ephemeral port.
-    ///
-    /// `self.listener` and `self.port` are published only AFTER `.ready` — never before the await —
-    /// so a concurrent caller can't observe a half-bound listener with a 0 port, and a `.failed`
-    /// bind leaves both unset (no stale listener pinning a permanent port 0). The connection handler
-    /// is wired before `start`; it captures `self` directly, so it works whether or not
-    /// `self.listener` is assigned yet.
-    private func bind(host: String) async throws -> UInt16 {
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(host), port: .any)
-        let listener = try NWListener(using: parameters)
-
-        listener.newConnectionHandler = { [weak self] connection in
+    private func transportServer() -> ControlSocketServer {
+        if let controlTransport { return controlTransport }
+        let transport = ControlSocketServer(
+            policy: .approval,
+            onPressure: {
+                claudeAuthLog.notice(
+                    "health_event=mcp_approval_transport_pressure result=rejected status=503")
+            }
+        ) { [weak self] request, writer in
             guard let self else {
-                connection.cancel()
+                await writer.finish(close: true)
                 return
             }
-            Task { await self.adopt(NWByteConn(connection)) }
+            await self.serve(request, writer: writer)
         }
-
-        let resumeOnce = OnceBox()
-        // The handler stays installed for the listener's whole life: first it settles the bind
-        // (resuming the continuation exactly once), then it keeps watching so a post-`.ready`
-        // death — `.failed` on a network-stack transition, an out-from-under `.cancelled` —
-        // invalidates the cached bind and the next `start(host:)` rebinds, instead of the dead
-        // listener's stale port poisoning every new session that shares this server.
-        do {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                listener.stateUpdateHandler = { [weak self, weak listener] state in
-                    switch state {
-                    case .ready:
-                        if resumeOnce.claim() { cont.resume() }
-                    case .waiting(let error):
-                        // Only a bind-time failure; post-`.ready` waiting may recover — leave it.
-                        if resumeOnce.claim() { cont.resume(throwing: error) }
-                    case .failed(let error):
-                        if resumeOnce.claim() {
-                            cont.resume(throwing: error)
-                        } else if let self, let listener {
-                            Task { await self.invalidateTCPListener(listener) }
-                        }
-                    case .cancelled:
-                        if resumeOnce.claim() {
-                            cont.resume(throwing: CancellationError())
-                        } else if let self, let listener {
-                            Task { await self.invalidateTCPListener(listener) }
-                        }
-                    default:
-                        break
-                    }
-                }
-                listener.start(queue: .global(qos: .userInitiated))
-            }
-        } catch {
-            // A `.waiting` bind failure leaves the listener alive and able to become ready later —
-            // cancel it so an unpublished listener can't linger holding a socket nobody knows about.
-            listener.cancel()
-            throw error
-        }
-        // Ready and bound: publish atomically (no suspension between these and the return).
-        self.listener = listener
-        self.port = listener.port?.rawValue ?? 0
-        self.boundTCPHost = host
-        return self.port
+        controlTransport = transport
+        return transport
     }
-    #endif
 
     public func stop() {
         tcpStartTask?.cancel()
         tcpStartTask = nil
-        #if canImport(Network)
-        listener?.cancel()
-        listener = nil
-        #elseif os(Windows)
-        nioServerChannel?.close(promise: nil)
-        nioServerChannel = nil
-        #else
-        tcpAcceptSource?.cancel()  // its cancel handler closes the listening fd
-        tcpAcceptSource = nil
-        tcpListenFD = nil
-        #endif
+        controlTransport?.stop()
+        controlTransport = nil
+        port = 0
         boundTCPHost = nil
-        #if !os(Windows)
-        unixAcceptSource?.cancel()  // its cancel handler closes the listening fd
-        unixAcceptSource = nil
-        unixListenFD = nil
-        boundUnixSocketInode = nil
-        #endif
-        if let path = boundUnixSocketPath {
-            try? FileManager.default.removeItem(atPath: path)
-            boundUnixSocketPath = nil
-        }
-        for task in connectionTasks.values { task.cancel() }
-        connectionTasks.removeAll()
-        for task in handlerTasks.values { task.cancel() }
-        handlerTasks.removeAll()
-        handlerTaskIDsByToken.removeAll()
+        boundUnixSocketPath = nil
         handlers.removeAll()
+        planReviewHandlers.removeAll()
         preToolUseHandlers.removeAll()
         hostExecHandlers.removeAll()
+        copyArtifactHandlers.removeAll()
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
         macVMOperatorHandlers.removeAll()
@@ -1569,24 +1164,14 @@ public actor MCPApprovalServer {
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
         shellReportHandlers.removeAll()
-        // Any Skip waiters whose handler was cancelled mid-flight (so its own teardown never ran) go
-        // with the reset — the calls they belonged to can no longer complete.
         skipHandlers.removeAll()
     }
 
-    /// TEST-ONLY seam: cancel the live TCP listener *out from under* the cached bind — simulating
-    /// the post-`.ready` death (a network-stack `.failed`, an external cancel) that the state
-    /// watcher and ``start(host:)``'s re-validation exist to heal. Does NOT clear the cached
-    /// `listener`/`port`, so tests can observe the watcher doing that itself. Internal for
-    /// `@testable` access; never called from production code.
+    /// TEST-ONLY seam: close the current TCP listener without tearing down the server object.
     func debugCancelTCPListenerOutFromUnder() {
-        #if canImport(Network)
-        listener?.cancel()
-        #elseif os(Windows)
-        nioServerChannel?.close(promise: nil)
-        #else
-        tcpAcceptSource?.cancel()
-        #endif
+        controlTransport?.stopTCP()
+        port = 0
+        boundTCPHost = nil
     }
 
     public func register(token: String, handler: @escaping Handler) {
@@ -1597,6 +1182,12 @@ public actor MCPApprovalServer {
     /// in `tools/list` for this token and routes calls to the host runner (HOST_EXEC).
     public func registerHostExec(token: String, handler: @escaping HostExecHandler) {
         hostExecHandlers[token] = handler
+    }
+
+    /// Register the per-session `copy_artifact` handler. The handler owns the explicit approval
+    /// and destination confinement; registration only advertises and routes the call.
+    public func registerCopyArtifact(token: String, handler: @escaping CopyArtifactHandler) {
+        copyArtifactHandlers[token] = handler
     }
 
     /// Register the per-session `mac_vm_exec` handler. Registering it both advertises the tool in
@@ -1679,6 +1270,12 @@ public actor MCPApprovalServer {
         askUserHandlers[token] = handler
     }
 
+    /// Register the cross-provider plan review tool. Like `nucleic_ask_user`, the handler owns
+    /// the blocking human round-trip; registration only advertises and routes the call.
+    public func registerPlanReview(token: String, handler: @escaping PlanReviewServerHandler) {
+        planReviewHandlers[token] = handler
+    }
+
     /// Register the supervisor-side `nucleic_supervise` handler — advertises the tool and, on call,
     /// blocks until the supervisor's workers report events, then returns the drained batch.
     public func registerOrchestraSupervise(
@@ -1693,6 +1290,14 @@ public actor MCPApprovalServer {
         token: String, handler: @escaping OrchestraReplyToWorkerServerHandler
     ) {
         orchestraReplyToWorkerHandlers[token] = handler
+    }
+
+    /// Register the supervisor-side `archive_subsession` handler. The tool is deliberately absent
+    /// from worker and ordinary-chat runs; only the parent that owns a subsession can retire it.
+    public func registerOrchestraArchiveSubsession(
+        token: String, handler: @escaping OrchestraArchiveSubsessionServerHandler
+    ) {
+        orchestraArchiveSubsessionHandlers[token] = handler
     }
 
     /// Register the worker-side `nucleic_ask_supervisor` handler — advertises the tool and, on call,
@@ -1818,10 +1423,11 @@ public actor MCPApprovalServer {
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
         // connection may well stay open — on a shared control-container server it carries other
         // sessions' traffic — so token unregistration, not connection close, is this signal.
-        cancelHandlerTasks(token: token)
+        controlTransport?.cancel(token: token)
         handlers.removeValue(forKey: token)
         preToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
+        copyArtifactHandlers.removeValue(forKey: token)
         macVMExecHandlers.removeValue(forKey: token)
         macVMComputerHandlers.removeValue(forKey: token)
         macVMClearNotificationsHandlers.removeValue(forKey: token)
@@ -1832,8 +1438,10 @@ public actor MCPApprovalServer {
         orchestraSubagentHandlers.removeValue(forKey: token)
         orchestraPlanHandlers.removeValue(forKey: token)
         askUserHandlers.removeValue(forKey: token)
+        planReviewHandlers.removeValue(forKey: token)
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
+        orchestraArchiveSubsessionHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
@@ -1866,106 +1474,10 @@ public actor MCPApprovalServer {
 
     // MARK: - Connection handling
 
-    private func adopt(_ conn: any ByteConn) {
-        let id = nextConnectionID
-        nextConnectionID += 1
-        let task = Task {
-            await self.serve(conn)
-            self.forget(id)
-        }
-        connectionTasks[id] = task
-    }
-
-    private func forget(_ id: Int) {
-        connectionTasks.removeValue(forKey: id)
-    }
-
-    private func serve(_ conn: any ByteConn) async {
-        defer { conn.close() }
-        var buffer = Data()
-        // Requests are read serially (HTTP framing on one socket is inherently ordered), but each is
-        // *handled* on its own task so a long-running call — most importantly a `nucleic_subagent`
-        // spawn that blocks until its worker finishes — doesn't stall later requests pipelined on the
-        // same keep-alive connection. That is what lets an Orchestra supervisor's parallel subagent
-        // calls actually run in parallel instead of one-at-a-time. Responses must still leave in
-        // request order (HTTP/1.1 has no response IDs), so each handler awaits the previous one's
-        // send before writing its own; `previous` retains the in-flight chain for draining on close.
-        var previous: Task<Void, Never>? = nil
-        // Ids of every handler task spawned on this connection. Finished tasks removed themselves
-        // from `handlerTasks`, so cancelling by id at teardown only reaches the still-running ones.
-        var spawned: [UUID] = []
-        while !Task.isCancelled {
-            guard let request = await nextRequest(on: conn, buffer: &buffer) else { break }
-            let close = request.headers["connection"]?.lowercased() == "close"
-            let prior = previous
-            let taskID = UUID()
-            let token = Self.bearerToken(of: request)
-            // A gated `tools/call` from an SSE-capable client is answered as a keepalive'd event
-            // stream (``respondStreamingToolCall``) so a handler that blocks for minutes never goes
-            // byte-silent long enough for the client to abort the request. Everything else keeps the
-            // buffered single-response path. Decided here on the actor (cheap: header-gated before any
-            // parse) so the streaming branch inherits the same per-request task registration, ordering
-            // (`await prior?.value`), and cancellation as the buffered one.
-            let streaming = streamableToolCall(from: request)
-            let task = Task {
-                if streaming {
-                    await prior?.value
-                    await self.respondStreamingToolCall(request, on: conn)
-                } else {
-                    let response = await self.handle(request)
-                    await prior?.value
-                    try? await self.sendResponse(response, on: conn)
-                }
-                self.handlerTaskFinished(taskID, token: token)
-            }
-            previous = task
-            spawned.append(taskID)
-            // No suspension since the Task was created (this actor still holds `serve`), so the
-            // task can't have reached `handlerTaskFinished` yet — registration never races removal.
-            registerHandlerTask(task, id: taskID, token: token)
-            if close { break }
-        }
-        // The connection is dead (client hung up, `Connection: close`, or the server is stopping):
-        // no response can be delivered anymore, so CANCEL the still-running handlers instead of
-        // letting them keep working for a peer that's gone — this is what unwinds an in-flight
-        // `nucleic_subagent` spawn when its supervisor is killed. Cancellation is cooperative;
-        // handlers that finish anyway just flush into the closed socket harmlessly.
-        for id in spawned { handlerTasks[id]?.cancel() }
-        // Let outstanding handlers unwind and flush (in order) before `defer` closes the socket.
-        await previous?.value
-    }
-
-    /// The request's bearer token (empty when absent/malformed) — the key handler tasks are
-    /// indexed under so `unregister(token:)` can cancel a dead session's in-flight calls.
-    private static func bearerToken(of request: HTTPRequest) -> String {
-        let authorization = request.headers["authorization"] ?? ""
-        return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
-    }
-
-    private func registerHandlerTask(_ task: Task<Void, Never>, id: UUID, token: String) {
-        handlerTasks[id] = task
-        if !token.isEmpty { handlerTaskIDsByToken[token, default: []].insert(id) }
-    }
-
-    private func handlerTaskFinished(_ id: UUID, token: String) {
-        handlerTasks.removeValue(forKey: id)
-        if !token.isEmpty, var ids = handlerTaskIDsByToken[token] {
-            ids.remove(id)
-            handlerTaskIDsByToken[token] = ids.isEmpty ? nil : ids
-        }
-    }
-
-    /// Cancel every in-flight handler task authenticated by `token` — the session's run has ended
-    /// (teardown/shutdown unregisters its token), so its suspended calls must unwind now rather
-    /// than survive their supervisor. Entries clean themselves up as the cancelled tasks finish.
-    private func cancelHandlerTasks(token: String) {
-        for id in handlerTaskIDsByToken[token] ?? [] { handlerTasks[id]?.cancel() }
-    }
-
     private struct HTTPRequest: Sendable {
         let method: String
         let path: String
-        let headers: [String: String]  // lowercased keys
+        let headers: [String: String]
         let body: Data
     }
 
@@ -1976,91 +1488,52 @@ public actor MCPApprovalServer {
         let body: Data
     }
 
-    /// Hard ceiling on a single request's bytes (headers + body). The only clients are our own
-    /// in-container shims/tracer over loopback/VM-gateway, but a compromised agent shares the
-    /// per-session token, so cap the buffer to bound memory: a request that grows past this drops
-    /// the connection rather than letting an attacker stream gigabytes into `Data`. Generous enough
-    /// for a full command-event batch (capped at the source too) plus the largest MCP payload.
     static let maxRequestBytes = 4 * 1024 * 1024
 
-    private func nextRequest(on conn: any ByteConn, buffer: inout Data) async -> HTTPRequest? {
-        while true {
-            if let request = Self.parseRequest(from: &buffer) { return request }
-            // Bound memory: an over-long request (or a lying Content-Length) drops the connection.
-            if buffer.count > Self.maxRequestBytes { return nil }
-            do {
-                guard let chunk = try await conn.receive(maxLength: 1 << 16) else { return nil }
-                buffer.append(chunk)
-            } catch {
-                return nil
-            }
+    private func serve(
+        _ incoming: ControlSocketRequest, writer: ControlSocketResponseWriter
+    ) async {
+        let body: Data
+        do {
+            body = try await incoming.body.collect()
+        } catch {
+            await writer.finish(close: true)
+            return
+        }
+        let request = HTTPRequest(
+            method: incoming.method, path: incoming.path,
+            headers: incoming.headers, body: body)
+        if streamableToolCall(from: request) {
+            await respondStreamingToolCall(request, writer: writer)
+        } else {
+            let response = await handle(request)
+            try? await sendResponse(response, writer: writer)
+            await writer.finish(close: incoming.requestsConnectionClose)
         }
     }
 
-    private static func parseRequest(from buffer: inout Data) -> HTTPRequest? {
-        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else { return nil }
-        let headerData = buffer.subdata(in: buffer.startIndex..<headerEnd.lowerBound)
-        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            headers[key] = value
-        }
-
-        let contentLength = headers["content-length"].flatMap(Int.init) ?? 0
-        let bodyStart = headerEnd.upperBound
-        guard buffer.distance(from: bodyStart, to: buffer.endIndex) >= contentLength else {
-            return nil
-        }
-        let body = buffer.subdata(in: bodyStart..<buffer.index(bodyStart, offsetBy: contentLength))
-        buffer.removeSubrange(buffer.startIndex..<buffer.index(bodyStart, offsetBy: contentLength))
-
-        return HTTPRequest(
-            method: String(parts[0]), path: String(parts[1]), headers: headers, body: body)
+    private static func bearerToken(of request: HTTPRequest) -> String {
+        let authorization = request.headers["authorization"] ?? ""
+        return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
     }
 
-    private func sendResponse(_ response: HTTPResponse, on conn: any ByteConn) async throws {
-        var head = "HTTP/1.1 \(response.status) \(response.statusText)\r\n"
+    private func sendResponse(
+        _ response: HTTPResponse, writer: ControlSocketResponseWriter
+    ) async throws {
+        var headers: [(String, String)] = []
         if let contentType = response.contentType {
-            head += "Content-Type: \(contentType)\r\n"
+            headers.append(("Content-Type", contentType))
         }
-        head += "Content-Length: \(response.body.count)\r\nConnection: keep-alive\r\n\r\n"
-        var payload = Data(head.utf8)
-        payload.append(response.body)
-        try await conn.send(payload)
-    }
-
-    // MARK: - SSE streaming for long-running tool calls
-
-    /// Response head for an SSE-streamed `tools/call` (see ``respondStreamingToolCall(_:on:)``).
-    /// No `Content-Length` — the body streams — and `Connection: close`, since the stream carries a
-    /// single JSON-RPC result and ends the connection right after it.
-    private static let sseResponseHead = Data(
-        ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            + "Cache-Control: no-cache\r\nConnection: close\r\n\r\n").utf8)
-    /// One SSE keepalive frame — a `:`-prefixed comment the client ignores as an MCP message but
-    /// which still puts bytes on the wire, resetting the client's body timeout and every relay's
-    /// idle clock between here and the CLI.
-    private static let sseKeepaliveFrame = Data(": keepalive\n\n".utf8)
-
-    private enum StreamOutcome: Sendable {
-        case handled(HTTPResponse)
-        case keepaliveEnded
+        headers.append(("Content-Length", String(response.body.count)))
+        headers.append(("Connection", "keep-alive"))
+        try await writer.writeHead(
+            status: response.status, reason: response.statusText, headers: headers)
+        try await writer.writeBody(response.body)
     }
 
     /// Whether `request` is a gated `tools/call` from an SSE-capable client — the calls that can
     /// block for minutes and so must be answered as a keepalive'd stream rather than a byte-silent
-    /// buffered response. Cheap-gates on method + `Accept` before parsing the body, and requires a
-    /// registered tool for the token so an unauthorized request falls to the buffered path (which
-    /// returns the proper 401) instead of a 200 stream. A body that doesn't parse also falls back —
-    /// the buffered path emits the correct `-32700`.
+    /// buffered response.
     private func streamableToolCall(from request: HTTPRequest) -> Bool {
         guard request.method == "POST" else { return false }
         guard (request.headers["accept"] ?? "").contains("text/event-stream") else { return false }
@@ -2069,47 +1542,36 @@ public actor MCPApprovalServer {
         return message["method"]?.stringValue == "tools/call"
     }
 
-    /// Answer a `tools/call` as an MCP Streamable-HTTP SSE response: flush the head immediately (so
-    /// the client's headers timeout is satisfied at once), emit a keepalive comment every
-    /// ``sseKeepaliveInterval`` while the handler runs, then deliver the JSON-RPC result as a single
-    /// `data:` event and close. Runs inside the caller's registered per-request task; the handler is
-    /// awaited through a structured task group so cancellation (token unregister / connection close)
-    /// still unwinds a parked spawn, and the keepalive child is cancelled and fully drained before
-    /// the result is written so the two never interleave on the socket.
-    private func respondStreamingToolCall(_ request: HTTPRequest, on conn: any ByteConn) async {
-        try? await conn.send(Self.sseResponseHead)
-        try? await conn.send(Self.sseKeepaliveFrame)
-
-        let interval = sseKeepaliveInterval
-        let response: HTTPResponse = await withTaskGroup(of: StreamOutcome.self) { group in
-            group.addTask { .handled(await self.handle(request)) }
-            group.addTask {
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: interval) } catch { break }  // cancelled → stop
-                    if Task.isCancelled { break }
-                    try? await conn.send(Self.sseKeepaliveFrame)
-                }
-                return .keepaliveEnded
-            }
-            var result: HTTPResponse?
-            for await outcome in group {
-                if case .handled(let r) = outcome {
-                    result = r
-                    group.cancelAll()  // stop keepalives; keep draining so the child fully returns
-                }
-            }
-            // Unreachable in practice (`handle` always returns), but keep the stream well-formed.
-            return result
-                ?? HTTPResponse(
-                    status: 200, statusText: "OK", contentType: "application/json",
-                    body: Data("{}".utf8))
-        }
+    /// Streams the response head immediately and uses the transport's event-loop timer for bounded
+    /// keepalives. The handler remains a suspended Swift task and parks no socket-reader thread.
+    private func respondStreamingToolCall(
+        _ request: HTTPRequest, writer: ControlSocketResponseWriter
+    ) async {
+        // Unlike an ordinary request/response, an SSE stream has no useful cancellation reply:
+        // token teardown must close it immediately without waiting for a final flush (§6.A1).
+        writer.closeImmediatelyOnTokenCancellation()
+        try? await writer.writeHead(
+            status: 200, reason: "OK",
+            headers: [
+                ("Content-Type", "text/event-stream"),
+                ("Cache-Control", "no-cache"),
+                ("Connection", "close"),
+            ])
+        let keepaliveFrame = Data(": keepalive\n\n".utf8)
+        try? await writer.writeBody(keepaliveFrame)
+        let components = sseKeepaliveInterval.components
+        let nanoseconds = components.seconds * 1_000_000_000
+            + components.attoseconds / 1_000_000_000
+        let keepalive = writer.scheduleKeepalives(
+            every: .nanoseconds(Int64(nanoseconds)), bytes: keepaliveFrame)
+        let response = await handle(request)
+        keepalive.cancel()
 
         var event = Data("data: ".utf8)
-        event.append(response.body)  // compact single-line JSON-RPC — one `data:` line is valid SSE
+        event.append(response.body)
         event.append(Data("\n\n".utf8))
-        try? await conn.send(event)
-        conn.close()  // single-response stream: close so the connection/thread frees immediately
+        try? await writer.writeBody(event)
+        await writer.finish(close: true)
     }
 
     // MARK: - MCP / JSON-RPC dispatch
@@ -2119,6 +1581,7 @@ public actor MCPApprovalServer {
     /// handler in `tools/list` + `tools/call`, so a token only sees what it registered.
     private func hasRegisteredMCPTool(_ token: String) -> Bool {
         handlers[token] != nil || hostExecHandlers[token] != nil
+            || copyArtifactHandlers[token] != nil
             || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
             || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
@@ -2126,8 +1589,10 @@ public actor MCPApprovalServer {
             || orchestraSubagentHandlers[token] != nil
             || orchestraPlanHandlers[token] != nil
             || askUserHandlers[token] != nil
+            || planReviewHandlers[token] != nil
             || orchestraSuperviseHandlers[token] != nil
             || orchestraReplyToWorkerHandlers[token] != nil
+            || orchestraArchiveSubsessionHandlers[token] != nil
             || orchestraAskSupervisorHandlers[token] != nil
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
@@ -2274,6 +1739,38 @@ public actor MCPApprovalServer {
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
+                        ]),
+                    ]))
+            }
+            if copyArtifactHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.copyArtifactToolName),
+                        "description": .string(
+                            "Copy one file from an absolute path elsewhere on the host system into "
+                                + "this agent's environment. Use this when the source is not mounted "
+                                + "in the environment; do NOT request host_exec merely to run `cp`. "
+                                + "This tool runs no command. `source` must be an absolute path to a "
+                                + "regular file. `destination` must be a relative path inside the "
+                                + "current worktree; parent directories are created, symlink escapes "
+                                + "are rejected, and an existing destination is never overwritten. "
+                                + "Because the source may be any host path, every call requires an "
+                                + "explicit one-off user approval. Returns {ok, source, destination, "
+                                + "bytes} on success."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "source": .object([
+                                    "type": .string("string"),
+                                    "description": .string("Absolute path of the host file to copy."),
+                                ]),
+                                "destination": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Destination file path relative to the current worktree."),
+                                ]),
+                            ]),
+                            "required": .array([.string("source"), .string("destination")]),
                         ]),
                     ]))
             }
@@ -2771,6 +2268,11 @@ public actor MCPApprovalServer {
                         + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
                         + "self-contained instructions the worker should execute. For independent "
                         + "subtasks, issue multiple calls in one message to run them in parallel. "
+                        + "The worker edits in a checkout of its own, forked from THIS chat's "
+                        + "branch, and Nucleic merges its edits back into this chat when it "
+                        + "finishes — so its work is in your working tree by the time this call "
+                        + "returns, and `output` says where it landed or, if the merge hit a "
+                        + "conflict, which files clash and that its branch is left intact. "
                         + "Returns {ok, worker_id, status:\"completed\", title, model, output} or "
                         + "{denied:true, message}.")
                 // The write-scope argument is a supervisor-only contract: an Orchestra supervisor
@@ -2839,18 +2341,24 @@ public actor MCPApprovalServer {
                         "description": .string(
                             "Submit your delegation plan and dispatch it in one call — the primary way "
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
-                                + "to the user) and `batches`: an ordered list of {name, purpose, "
-                                + "tasks:[{task, prompt, files}]}. Nucleic spawns a worker session for EVERY "
-                                + "task immediately (the user's worker cap queues the excess, so "
-                                + "nothing is dropped) and returns {ok, total_spawned, batches:[{batch, "
-                                + "spawned, workers:[{worker_id, task}], rejected}]}. NON-BLOCKING. "
+                                + "to the user), plus `batches` for independent tasks and/or `sequences` "
+                                + "for ordered chains; both contain {name, purpose, tasks:[{task, prompt, "
+                                + "files}]}. Every task becomes an observed worker session immediately. "
+                                + "Batch workers run independently. Within a sequence, only its first "
+                                + "worker runs immediately; each later worker waits for the one before "
+                                + "it and receives that worker's terminal report in its prompt. Sequences "
+                                + "may be arbitrarily long, and separate groups still fan out subject to "
+                                + "the user's worker cap. Returns {ok, total_spawned, batches:[{batch, "
+                                + "mode, spawned, workers:[{worker_id, task, "
+                                + "depends_on_worker_id?}], rejected}]}. NON-BLOCKING. "
                                 + "A batch is a group whose results you can act on WITHOUT the rest — "
                                 + "typically an explore/research batch that shapes the work you "
                                 + "dispatch next. Wait for one with `nucleic_supervise` {batch:\"name\"}: "
                                 + "you are woken when that whole group has reported, while the other "
                                 + "batches keep running, and you may then submit another plan (or call "
                                 + "`nucleic_subagent`) based on what it found. Each `prompt` must be "
-                                + "complete and self-contained — the worker sees only that text — and "
+                                + "complete and self-contained; a dependent sequence task additionally "
+                                + "receives its predecessor's report — and "
                                 + "each writing task needs a `files` write scope, since this chat "
                                 + "holds the file locks on its workers' behalf and the scope is what "
                                 + "keeps two workers in one file off each other's lines. "
@@ -2868,9 +2376,8 @@ public actor MCPApprovalServer {
                                 "batches": .object([
                                     "type": .string("array"),
                                     "description": .string(
-                                        "Ordered batches of delegated tasks. Use one batch when every "
-                                            + "task is independent; use several when an earlier group's "
-                                            + "results should shape what you dispatch next."),
+                                        "Groups of independent delegated tasks. Every task in every "
+                                            + "batch is eligible to run immediately."),
                                     "items": .object([
                                         "type": .string("object"),
                                         "properties": .object([
@@ -2915,8 +2422,59 @@ public actor MCPApprovalServer {
                                         "required": .array([.string("name"), .string("tasks")]),
                                     ]),
                                 ]),
+                                "sequences": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "Ordered dependency chains. Sequences run in parallel with "
+                                            + "other groups, but each task within one sequence waits "
+                                            + "for and receives the terminal report of the task before it."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Short sequence name; it labels the connected "
+                                                        + "chain in the Subagents panel."),
+                                            ]),
+                                            "purpose": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "What this dependency chain accomplishes. Shown "
+                                                        + "to the user."),
+                                            ]),
+                                            "tasks": .object([
+                                                "type": .string("array"),
+                                                "description": .string(
+                                                    "Tasks in execution order. Each task after the "
+                                                        + "first consumes its predecessor's report."),
+                                                "items": .object([
+                                                    "type": .string("object"),
+                                                    "properties": .object([
+                                                        "task": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Short label for the worker session."),
+                                                        ]),
+                                                        "prompt": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Instructions for this step. A prior "
+                                                                    + "step's report is injected automatically."),
+                                                        ]),
+                                                        "files": Self.fileScopeSchema,
+                                                    ]),
+                                                    "required": .array([
+                                                        .string("task"), .string("prompt"),
+                                                    ]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        "required": .array([.string("name"), .string("tasks")]),
+                                    ]),
+                                ]),
                             ]),
-                            "required": .array([.string("plan"), .string("batches")]),
+                            "required": .array([.string("plan")]),
                         ]),
                     ]))
             }
@@ -2946,6 +2504,8 @@ public actor MCPApprovalServer {
                                 "questions": .object([
                                     "type": .string("array"),
                                     "description": .string("The questions to ask (1-4)."),
+                                    "minItems": .number(1),
+                                    "maxItems": .number(4),
                                     "items": .object([
                                         "type": .string("object"),
                                         "properties": .object([
@@ -2956,6 +2516,7 @@ public actor MCPApprovalServer {
                                             ]),
                                             "header": .object([
                                                 "type": .string("string"),
+                                                "maxLength": .number(12),
                                                 "description": .string(
                                                     "Very short label shown as a chip (max 12 chars)."),
                                             ]),
@@ -2968,6 +2529,8 @@ public actor MCPApprovalServer {
                                                 "type": .string("array"),
                                                 "description": .string(
                                                     "The choices (2-4). Each {label, description}."),
+                                                "minItems": .number(2),
+                                                "maxItems": .number(4),
                                                 "items": .object([
                                                     "type": .string("object"),
                                                     "properties": .object([
@@ -2983,17 +2546,52 @@ public actor MCPApprovalServer {
                                                                     + "tradeoffs."),
                                                         ]),
                                                     ]),
-                                                    "required": .array([.string("label")]),
+                                                    "required": .array([
+                                                        .string("label"), .string("description"),
+                                                    ]),
+                                                    "additionalProperties": .bool(false),
                                                 ]),
                                             ]),
                                         ]),
                                         "required": .array([
-                                            .string("question"), .string("options"),
+                                            .string("question"), .string("header"),
+                                            .string("options"), .string("multiSelect"),
                                         ]),
+                                        "additionalProperties": .bool(false),
                                     ]),
                                 ]),
                             ]),
                             "required": .array([.string("questions")]),
+                            "additionalProperties": .bool(false),
+                        ]),
+                    ]))
+            }
+            // Plan review — the same blocking three-way decision on every provider. It is
+            // deliberately separate from Orchestra's `nucleic_delegate_plan`: this tool asks the
+            // human to authorize implementation; the Orchestra tool dispatches approved work.
+            if planReviewHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.planReviewToolName),
+                        "description": .string(
+                            "Present a complete Markdown plan to the USER and BLOCK for their review "
+                                + "before implementation. Use this when planning is complete and user "
+                                + "approval is required. Pass the full plan in `plan`. Nucleic shows it "
+                                + "in the composer and Plan side panel with Accept, Revise, and Deny. "
+                                + "Returns decision=`approved`, `revise` (with feedback), or `denied`. "
+                                + "Only begin implementation after `approved`; on `revise`, update the "
+                                + "plan and call this tool again; on `denied`, do not implement it."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "plan": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "The complete proposed plan in Markdown, including validation "
+                                            + "and important risks or tradeoffs."),
+                                ]),
+                            ]),
+                            "required": .array([.string("plan")]),
                         ]),
                     ]))
             }
@@ -3060,6 +2658,30 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Supervisor retires a worker only after its terminal result has been incorporated.
+            if orchestraArchiveSubsessionHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraArchiveSubsessionToolName),
+                        "description": .string(
+                            "Archive one of your settled Orchestra worker chats after you have "
+                                + "fully incorporated its result and no longer expect to re-bind it. "
+                                + "Pass the `worker_id` returned by delegation/supervision. Do not "
+                                + "call this merely because the worker reached Done: keep it active "
+                                + "when follow-up work may reuse its conversation. A running or "
+                                + "blocked worker is refused. Returns {ok, worker_id, archived}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "worker_id": .object([
+                                    "type": .string("string"),
+                                    "description": .string("The settled worker chat to archive."),
+                                ])
+                            ]),
+                            "required": .array([.string("worker_id")]),
+                        ]),
+                    ]))
+            }
             // Worker-only: ask the supervisor. Advertised only for machine-spawned worker sessions.
             if orchestraAskSupervisorHandlers[token] != nil {
                 tools.append(
@@ -3101,8 +2723,9 @@ public actor MCPApprovalServer {
                                 + "sessions subscribed via nucleic_subscribe_topic), or `to` (a "
                                 + "host's name or id) with optional `session` (a session id on "
                                 + "that host). `body` is markdown text (max 16 KiB). Delivery is "
-                                + "asynchronous and best-effort: the message lands as a user turn "
-                                + "in the target session's transcript, attributed to this session. "
+                                + "asynchronous and best-effort: the target agent receives the "
+                                + "message as hidden coordination input attributed to this session; "
+                                + "it is not shown in the user's transcript or composer. "
                                 + "Your identity is attached by Nucleic automatically and cannot "
                                 + "be spoofed via arguments."),
                         "inputSchema": .object([
@@ -3133,8 +2756,8 @@ public actor MCPApprovalServer {
                         "description": .string(
                             "Subscribe this session to a mesh message topic. Messages other "
                                 + "sessions/devices broadcast on that topic (nucleic_send_message "
-                                + "with `topic`) are then delivered into this session as user "
-                                + "turns. The subscription lasts for this session's lifetime. "
+                                + "with `topic`) are then delivered to this agent as hidden "
+                                + "coordination input. The subscription lasts for this session's lifetime. "
                                 + "Pass `topic`."),
                         "inputSchema": .object([
                             "type": .string("object"),
@@ -3312,6 +2935,19 @@ public actor MCPApprovalServer {
                     name: toolName ?? Self.hostExecToolName, command: call.command,
                     work: { await hostExecHandler(call) },
                     skipped: HostExecReply.denied(message: Self.skippedReplyMessage))
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.copyArtifactToolName:
+                let call = CopyArtifactCall(
+                    source: arguments?["source"]?.stringValue ?? "",
+                    destination: arguments?["destination"]?.stringValue ?? "")
+                guard let copyArtifactHandler = copyArtifactHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: CopyArtifactReply.denied(
+                            message: "Artifact copying is not enabled in this session.").wireJSON())
+                }
+                let reply = await copyArtifactHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.macVMExecToolName:
@@ -3520,6 +3156,26 @@ public actor MCPApprovalServer {
                 let reply = await askUserHandler(AskUserCall(questions: questions, input: input))
                 return toolResult(id: id, text: reply.wireJSON())
 
+            case Self.planReviewToolName:
+                let input = arguments ?? .object([:])
+                guard let planReviewHandler = planReviewHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: PlanReviewResult.denied(
+                            message: "Plan review is not available in this session; do not treat the plan as approved.")
+                            .wireJSON())
+                }
+                guard let plan = PlanReview.plan(from: input) else {
+                    return toolResult(
+                        id: id,
+                        text: PlanReviewResult.denied(
+                            message: "No plan was submitted. Pass a non-empty Markdown `plan` and request review again.")
+                            .wireJSON())
+                }
+                // Suspends until the human accepts, requests a revision, or denies the plan.
+                let reply = await planReviewHandler(PlanReviewCall(plan: plan, input: input))
+                return toolResult(id: id, text: reply.wireJSON())
+
             case Self.orchestraSuperviseToolName:
                 let awaitedBatch = Self.trimmedNonEmpty(arguments?["batch"]?.stringValue)
                 guard let superviseHandler = orchestraSuperviseHandlers[token] else {
@@ -3545,6 +3201,18 @@ public actor MCPApprovalServer {
                             .wireJSON())
                 }
                 let reply = await replyHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraArchiveSubsessionToolName:
+                let workerID = arguments?["worker_id"]?.stringValue ?? ""
+                guard let archiveHandler = orchestraArchiveSubsessionHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraArchiveSubsessionResult.denied(
+                            message: "Orchestra supervision is not enabled for this session.")
+                            .wireJSON())
+                }
+                let reply = await archiveHandler(workerID)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraAskSupervisorToolName:
@@ -4119,30 +3787,40 @@ public actor MCPApprovalServer {
         return trimmed
     }
 
-    /// Parse a `nucleic_delegate_plan` call into an ``OrchestraPlanCall``. Tolerant by design — a model
-    /// that omits a batch `name` still gets its tasks dispatched (the batch is named positionally,
-    /// `batch-1`, `batch-2`, …) rather than having the plan rejected — while tasks with no usable
-    /// `prompt` are dropped here, since a worker cannot be given nothing to do. An empty `batches` list
-    /// yields no batches, which the handler reports as `denied`.
+    /// Parse a `nucleic_delegate_plan` call into an ``OrchestraPlanCall``. Tolerant by design:
+    /// unnamed groups are named positionally and promptless tasks are dropped. Sequences use array
+    /// order as their dependency graph, making arbitrary-length chains cycle-free by construction.
     static func parsePlanCall(_ arguments: JSONValue?) -> OrchestraPlanCall {
-        let rawBatches = arguments?["batches"]?.arrayValue ?? []
-        var batches: [OrchestraPlanBatch] = []
-        for (index, raw) in rawBatches.enumerated() {
-            let tasks = (raw["tasks"]?.arrayValue ?? []).compactMap { element -> OrchestraPlanTask? in
+        func tasks(in raw: JSONValue) -> [OrchestraPlanTask] {
+            (raw["tasks"]?.arrayValue ?? []).compactMap { element -> OrchestraPlanTask? in
                 guard let prompt = trimmedNonEmpty(element["prompt"]?.stringValue) else { return nil }
                 let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
                 return OrchestraPlanTask(
                     task: label, prompt: prompt, files: parseFileScopes(element["files"]))
             }
-            guard !tasks.isEmpty else { continue }
+        }
+        var batches: [OrchestraPlanBatch] = []
+        for (index, raw) in (arguments?["batches"]?.arrayValue ?? []).enumerated() {
+            let parsedTasks = tasks(in: raw)
+            guard !parsedTasks.isEmpty else { continue }
             batches.append(
                 OrchestraPlanBatch(
                     name: trimmedNonEmpty(raw["name"]?.stringValue) ?? "batch-\(index + 1)",
                     purpose: trimmedNonEmpty(raw["purpose"]?.stringValue),
-                    tasks: tasks))
+                    tasks: parsedTasks))
+        }
+        var sequences: [OrchestraPlanSequence] = []
+        for (index, raw) in (arguments?["sequences"]?.arrayValue ?? []).enumerated() {
+            let parsedTasks = tasks(in: raw)
+            guard !parsedTasks.isEmpty else { continue }
+            sequences.append(
+                OrchestraPlanSequence(
+                    name: trimmedNonEmpty(raw["name"]?.stringValue) ?? "sequence-\(index + 1)",
+                    purpose: trimmedNonEmpty(raw["purpose"]?.stringValue),
+                    tasks: parsedTasks))
         }
         return OrchestraPlanCall(
-            plan: arguments?["plan"]?.stringValue ?? "", batches: batches)
+            plan: arguments?["plan"]?.stringValue ?? "", batches: batches, sequences: sequences)
     }
 
     /// Parse a task's `files` write scope (LOCKING §11.2). Tolerant like the rest of the plan parse:
@@ -4259,281 +3937,6 @@ public actor MCPApprovalServer {
             body: (try? body.encodedData()) ?? Data())
     }
 }
-
-// MARK: - Transport abstraction
-
-/// A bidirectional byte stream the HTTP/JSON-RPC serve loop drives, so the same dispatch runs over
-/// either a Network.framework TCP connection (host loopback) or a raw unix-domain socket (the
-/// vsock-relayed control plane). `receive` returns nil at EOF; `close` is idempotent.
-private protocol ByteConn: Sendable {
-    func receive(maxLength: Int) async throws -> Data?
-    func send(_ data: Data) async throws
-    func close()
-}
-
-#if canImport(Network)
-/// ``ByteConn`` over a Network.framework connection (the TCP transport). Started on creation so the
-/// serve loop can receive immediately.
-private final class NWByteConn: ByteConn, @unchecked Sendable {
-    private let connection: NWConnection
-    init(_ connection: NWConnection) {
-        self.connection = connection
-        connection.start(queue: .global(qos: .userInitiated))
-    }
-    func receive(maxLength: Int) async throws -> Data? {
-        try await withCheckedThrowingContinuation { cont in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) {
-                data, _, isComplete, error in
-                if let error {
-                    cont.resume(throwing: error)
-                } else if let data, !data.isEmpty {
-                    cont.resume(returning: data)
-                } else if isComplete {
-                    cont.resume(returning: nil)
-                } else {
-                    cont.resume(returning: Data())
-                }
-            }
-        }
-    }
-    func send(_ data: Data) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            connection.send(
-                content: data,
-                completion: .contentProcessed { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                })
-        }
-    }
-    func close() { connection.cancel() }
-}
-#endif
-
-/// ``ByteConn`` over an accepted `AF_UNIX` stream socket (the vsock-relayed transport). Reads/writes
-/// are blocking POSIX calls offloaded to a background queue, so the actor never blocks and a turn
-/// suspended on an approval holds no thread (no read is in flight between request and response). The
-/// control plane's live connection count is small (one MCP connection plus short-lived interceptor
-/// posts per container), so a thread parked on `read` per live connection is acceptable.
-///
-/// **fd lifetime (load-bearing).** `close()` only `shutdown(2)`s the socket; the descriptor itself
-/// is released exactly once, in `deinit`, and every offloaded read/write block captures `self` — so
-/// the fd *number* cannot be recycled while any block that could still pass it to the kernel is in
-/// flight. A straggler `receive`/`send` after `close()` sees the shut-down socket (instant EOF /
-/// EPIPE), never a stranger's descriptor. The previous revision `close(2)`d in `close()`: the serve
-/// loop's next `receive` — dispatched concurrently with an SSE handler's mid-loop `close()` (see
-/// `respondStreamingToolCall`) — could then issue a blocking `read(2)` on a number the kernel had
-/// already handed to a NEW fd (another session's MCP socket, a container's stdio channel…), parking
-/// a global-queue thread forever on — and stealing bytes from — an unrelated stream. Those zombie
-/// threads/reads accumulated until every container session's stdio stalled at once (the "produced
-/// no output within 60s / stdio transport stalled" lockup).
-#if !os(Windows)
-private final class UnixSocketByteConn: ByteConn, @unchecked Sendable {
-    private let fd: Int32
-    private let lock = NSLock()
-    private var closed = false
-    init(fd: Int32) {
-        self.fd = fd
-        // A client that dies mid-call (a killed supervisor's CLI) closes its end while a response
-        // may still be in flight; without this, that write raises SIGPIPE and kills the WHOLE app
-        // rather than surfacing as a plain EPIPE from `write` (handled in `send`). Linux has no
-        // SO_NOSIGPIPE; there `writeNoSigpipe` passes MSG_NOSIGNAL on every send instead.
-        #if canImport(Darwin)
-        var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        #endif
-    }
-
-    deinit {
-        // The sole close(2) of the descriptor. Every offloaded block strongly captures `self`, so
-        // deinit is ordered after the last kernel call that could reference this fd number.
-        posixCloseFD(fd)
-    }
-
-    private var isClosed: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return closed
-    }
-
-    func receive(maxLength: Int) async throws -> Data? {
-        // Fast EOF once closed (the serve loop re-enters receive after an SSE handler's mid-loop
-        // close). Racing closes are safe regardless: the fd stays valid until deinit, and shutdown
-        // makes a late read return 0.
-        guard !isClosed else { return nil }
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    var buffer = [UInt8](repeating: 0, count: maxLength)
-                    while true {
-                        let n = buffer.withUnsafeMutableBytes {
-                            read(self.fd, $0.baseAddress, maxLength)
-                        }
-                        if n > 0 {
-                            cont.resume(returning: Data(buffer[0..<n]))
-                        } else if n == 0 {
-                            cont.resume(returning: nil)
-                        } else if errno == EINTR {
-                            continue
-                        } else {
-                            cont.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
-                        }
-                        return
-                    }
-                }
-            }
-        } onCancel: {
-            // Task cancellation (server stop / connection teardown) can't interrupt a blocking
-            // read(2); shutting the socket down wakes the parked read with EOF so the serve loop
-            // actually exits instead of stranding the thread until the peer hangs up.
-            self.close()
-        }
-    }
-
-    func send(_ data: Data) async throws {
-        guard !isClosed else { throw POSIXError(.EPIPE) }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result: Result<Void, Error> = data.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return .success(()) }
-                    var offset = 0
-                    while offset < raw.count {
-                        let n = writeNoSigpipe(self.fd, base + offset, raw.count - offset)
-                        if n > 0 {
-                            offset += n
-                        } else if n < 0 && errno == EINTR {
-                            continue
-                        } else {
-                            return .failure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
-                        }
-                    }
-                    return .success(())
-                }
-                cont.resume(with: result)
-            }
-        }
-    }
-
-    func close() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed else { return }
-        closed = true
-        // Wakes any parked read with EOF and fails later writes with EPIPE/ENOTCONN. Deliberately
-        // NO close(2) here — deinit releases the descriptor (see the class comment).
-        shutdown(fd, Int32(SHUT_RDWR))  // Glibc spells the constant as Int; Int32 on both platforms
-    }
-}
-#endif
-
-#if os(Windows)
-/// ``ByteConn`` over an accepted NIO child channel (the Windows TCP transport —
-/// docs/WINDOWS_PORT.md §4.3). ``NIOByteConnHandler`` feeds inbound bytes from the event
-/// loop; `receive` drains the buffer or parks exactly one waiter; channel-inactive is EOF.
-/// The serve loop issues one receive at a time, so a single waiter slot suffices.
-private final class NIOByteConn: ByteConn, @unchecked Sendable {
-    private let channel: Channel
-    private let lock = NSLock()
-    private var buffered = Data()
-    private var eof = false
-    private var pendingError: Error?
-    private var waiter: CheckedContinuation<Data?, Error>?
-
-    init(channel: Channel) {
-        self.channel = channel
-    }
-
-    func receive(maxLength: Int) async throws -> Data? {
-        try await withCheckedThrowingContinuation { cont in
-            lock.lock()
-            if !buffered.isEmpty {
-                let chunk = Data(buffered.prefix(maxLength))
-                buffered.removeFirst(chunk.count)
-                lock.unlock()
-                cont.resume(returning: chunk)
-            } else if let error = pendingError {
-                pendingError = nil
-                lock.unlock()
-                cont.resume(throwing: error)
-            } else if eof {
-                lock.unlock()
-                cont.resume(returning: nil)
-            } else {
-                waiter = cont
-                lock.unlock()
-            }
-        }
-    }
-
-    func send(_ data: Data) async throws {
-        var buffer = channel.allocator.buffer(capacity: data.count)
-        buffer.writeBytes(data)
-        try await channel.writeAndFlush(buffer).get()
-    }
-
-    func close() {
-        channel.close(promise: nil)
-    }
-
-    // Fed by the handler on the channel's event loop.
-
-    func push(_ data: Data) {
-        lock.lock()
-        if let cont = waiter {
-            waiter = nil
-            lock.unlock()
-            cont.resume(returning: data)
-            return
-        }
-        buffered.append(data)
-        lock.unlock()
-    }
-
-    func pushEOF() {
-        lock.lock()
-        eof = true
-        let cont = waiter
-        waiter = nil
-        lock.unlock()
-        cont?.resume(returning: nil)
-    }
-
-    func pushError(_ error: Error) {
-        lock.lock()
-        let cont = waiter
-        waiter = nil
-        if cont == nil { pendingError = error }
-        lock.unlock()
-        cont?.resume(throwing: error)
-    }
-}
-
-/// Pipeline handler pairing one accepted channel with its ``NIOByteConn``.
-private final class NIOByteConnHandler: ChannelInboundHandler, @unchecked Sendable {
-    typealias InboundIn = ByteBuffer
-    private let conn: NIOByteConn
-
-    init(conn: NIOByteConn) {
-        self.conn = conn
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        var buffer = unwrapInboundIn(data)
-        if let bytes = buffer.readBytes(length: buffer.readableBytes) {
-            conn.push(Data(bytes))
-        }
-    }
-
-    func channelInactive(context: ChannelHandlerContext) {
-        conn.pushEOF()
-        context.fireChannelInactive()
-    }
-
-    func errorCaught(context: ChannelHandlerContext, error: Error) {
-        conn.pushError(error)
-        context.close(promise: nil)
-    }
-}
-#endif
 
 /// Failure binding/listening the control-plane socket (unix on Darwin/Linux, NIO TCP on Windows).
 private struct UnixSocketError: Error, CustomStringConvertible {

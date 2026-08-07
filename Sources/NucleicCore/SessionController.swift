@@ -43,6 +43,7 @@ public actor SessionController {
     /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
     private let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     private let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
+    private let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
     /// Worker-side Orchestra handler — exposed as `nucleic_ask_supervisor`. Supplied ONLY for a
     /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
     /// both the worker briefing and the tool). See `orchestraRole`.
@@ -93,6 +94,10 @@ public actor SessionController {
     /// True once this run's terminal event has arrived, even if its stream is still closing. A
     /// queue appearing in that close window needs no interruption — it is already about to drain.
     private var currentRunFinished = false
+    /// True between a turn ending on a queued edit lock and its recovery turn beginning. Lock
+    /// reconciliation reads this to preserve locks acquired earlier in the same logical edit
+    /// sequence; ordinary `nucleic_monitor` waits leave it false.
+    private var lockWaitRecoveryActive = false
     /// Set while the queue's Interrupt action is stopping the current turn. The backend still
     /// reports the ordinary `.interrupted` lifecycle outcome; the controller annotates that one
     /// terminal event so transcript surfaces can distinguish this intent from the standalone Stop.
@@ -115,6 +120,7 @@ public actor SessionController {
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
+        orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -136,6 +142,7 @@ public actor SessionController {
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
+        self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
         self.monitorEventSink = monitorEventSink
@@ -411,6 +418,9 @@ public actor SessionController {
     private var activeOrchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? {
         orchestraActive ? orchestraReplyToWorkerHandler : nil
     }
+    private var activeOrchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? {
+        orchestraActive ? orchestraArchiveSubsessionHandler : nil
+    }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
     /// nvrsion version-control guidance (when this chat edits the shared trunk), and — for an
@@ -485,6 +495,12 @@ public actor SessionController {
             NOT have is Xcode or any Apple SDK: a target that imports SwiftUI, AppKit, UIKit or \
             another Apple framework — and anything needing `xcodebuild`, `xcrun` or `codesign` — \
             cannot be built here, however much Swift is installed.
+
+            A host file that is not mounted into this environment does not require a host shell. \
+            Use the dedicated `copy_artifact` tool with its absolute host `source` and a relative \
+            worktree `destination`; it copies that one reviewed file into the environment without \
+            running `cp` through `host_exec`. It never overwrites an existing destination, and each \
+            call asks the user to approve the exact source and destination.
             """
         // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
         // body below, so the agent learns it has an isolated Mac available for end-to-end work.
@@ -1237,6 +1253,7 @@ public actor SessionController {
         guard runTask == nil, !preparingTurn, !switchingEngine else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
@@ -1266,6 +1283,7 @@ public actor SessionController {
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
@@ -1282,6 +1300,7 @@ public actor SessionController {
               let backendSessionID = session.backendSessionID else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
@@ -1306,6 +1325,7 @@ public actor SessionController {
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
@@ -1321,6 +1341,7 @@ public actor SessionController {
         // one-shot run left behind.
         fanoutFinished = false
         currentRunFinished = false
+        lockWaitRecoveryActive = false
         runTask = Task {
             if let userChunk {
                 await ingest(synthetic(.userText(userChunk)))
@@ -1463,6 +1484,7 @@ public actor SessionController {
         _ input: AgentInput, restartingAfterAutoship: Bool
     ) async {
         preparingTurn = true
+        await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
@@ -1486,6 +1508,7 @@ public actor SessionController {
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+                orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
@@ -1509,12 +1532,26 @@ public actor SessionController {
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+                orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt)
             consume(backend.start(run), injectingUserChunk: nil)
         }
+    }
+
+    /// Deliver a machine-generated continuation after the current backend stream has fully closed.
+    /// A terminal event reaches observers slightly before `finishRun` clears `runTask`; queuing an
+    /// automatic wake in that gap is normally fine, but an errored run deliberately discards its
+    /// pending queue. Awaiting the captured run makes monitor and lock wakes reliable after any
+    /// ending. If another turn starts in the handoff window, ordinary `sendInput` semantics queue
+    /// this continuation behind it instead of racing it.
+    public func sendInputAfterCurrentRun(
+        _ input: AgentInput, echoToTranscript: Bool = true
+    ) async throws {
+        if let activeRun = runTask { await activeRun.value }
+        try await sendInput(input, echoToTranscript: echoToTranscript)
     }
 
     // MARK: - In-place engine switch
@@ -1826,6 +1863,7 @@ public actor SessionController {
     /// next message", not "session over".
     private func derivedStatus(_ current: SessionStatus, _ kind: AgentEvent.Kind) -> SessionStatus {
         if conversational, case .runFinished(let finished) = kind {
+            if finished.waitingOnBackground { return .awaitingInput }
             switch finished.outcome {
             case .completed, .interrupted, .maxTurns: return .awaitingInput
             case .errored: return .error
@@ -1890,6 +1928,41 @@ public actor SessionController {
 
     // MARK: - Config (applies to subsequent turns)
 
+    /// Finish configuring a newly-created chat whose automatic model route was still pending when
+    /// the user pressed Send. The transcript/controller already exist so the UI can reveal them,
+    /// but no user event or backend run may have started yet. Replacing the provisional backend in
+    /// that narrow window makes the resolved model the chat's creation-time engine rather than a
+    /// context switch.
+    func configureUnstartedSession(
+        model: String?, effort: String?, backendID: BackendID,
+        backend newBackend: any AgentBackend, routingNote: RoutingNote?
+    ) async -> Bool {
+        guard runTask == nil, !preparingTurn, history.isEmpty,
+              userTurnCount == 0, session.backendSessionID == nil
+        else {
+            return false
+        }
+
+        // This is still creation-time configuration, so keep line 0 truthful. `truncate` also
+        // leaves the writer positioned immediately after the rewritten header for the first event.
+        try? await transcript.truncate(to: [], header: SessionHeader(
+            sessionID: session.id, backend: backendID,
+            worktree: session.worktreePath ?? "", model: model,
+            createdAt: session.createdAt, revertEpoch: session.revertEpoch))
+
+        await backend.shutdown()
+        backend = newBackend
+        session.setBackendFromController(backendID)
+        session.model = model
+        session.effort = effort
+        session.routedPurpose = routingNote?.purpose.rawValue
+        session.routedLevel = routingNote?.level.rawValue
+        session.routedReason = routingNote?.reason
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+        return true
+    }
+
     public func rename(_ title: String) async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1899,7 +1972,16 @@ public actor SessionController {
     }
 
     /// Set the model (alias or full id; nil = CLI default) for the next turn.
+    ///
+    /// Refused while this chat is running Orchestra: a supervisor's model is a mode-wide setting
+    /// (Settings › Agents › supervisor), not a per-chat pick, and `enterOrchestra` is its only
+    /// writer. Enforced here rather than in each composer because every surface that can move a
+    /// chat's model funnels through this one method — the Mac's Intelligence rail and its fallback
+    /// menus, a typed `/override:`, a paired phone's rail, a peer Mac holding the session — so a
+    /// gate here is one a surface can't forget. Without it, a chat opened at the supervisor model
+    /// silently drifted onto whatever the rail resolved on its next turn.
     public func setModel(_ model: String?) async {
+        guard !orchestraActive else { return }
         session.model = model
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
@@ -1907,15 +1989,41 @@ public actor SessionController {
 
     /// Set the reasoning effort (low/medium/high/xhigh/max; nil = default) for the next turn.
     ///
-    /// Orchestra can be switched for the next turn, but only on a Nucleic Control project.
-    /// The current model becomes its supervisor, which is what makes the slider's resisted
-    /// overrun read as "this Max agent, plus managed subagents." Leaving Orchestra simply
-    /// restores an ordinary effort. Enforced here so local and remote surfaces share the gate.
+    /// Orchestra is entered through `enterOrchestra` (which applies the configured supervisor
+    /// model and this sentinel together) and, once entered, is fixed for the life of the chat:
+    /// its workers, worktree scopes and consent were all granted for a fan-out, so dropping back
+    /// to a plain effort mid-conversation would leave that arrangement behind. An ordinary effort
+    /// aimed at an Orchestra chat is therefore ignored, as is the sentinel on a project that
+    /// isn't Nucleic Control (the fan-out's hardened path). Enforced here so local and remote
+    /// surfaces share the gate.
     public func setEffort(_ effort: String?) async {
         if OrchestrationMode.isOrchestra(effort), project?.isNucleicControlled != true {
             return
         }
+        if orchestraActive, !OrchestrationMode.isOrchestra(effort) { return }
         session.effort = effort
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Put this chat into Orchestra at the host's configured supervisor selection — model and
+    /// sentinel applied together, in one save.
+    ///
+    /// The single writer of a supervisor's model: `setModel` refuses while Orchestra is on, so
+    /// this is the only way the Settings choice reaches the session. Callers resolve that choice
+    /// once (`AppStore.orchestraSupervisorSelection`) and both entry points — a chat created in
+    /// Orchestra and a chat switched into it later — pass through the same pair, which is what
+    /// keeps the model the composer shows equal to the model the supervisor runs.
+    ///
+    /// `model: nil` leaves the current model in place (a store that never received Settings has
+    /// no supervisor to apply). `effortSentinel` is normalized so a caller can't park a
+    /// non-Orchestra effort here and end up with a chat that claims the mode without being in it.
+    /// Control-gated exactly like `setEffort`.
+    public func enterOrchestra(model: String?, effortSentinel: String) async {
+        guard project?.isNucleicControlled == true else { return }
+        if let model { session.model = model }
+        session.effort = OrchestrationMode.isOrchestra(effortSentinel)
+            ? effortSentinel : OrchestrationMode.effortSentinel
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -1968,6 +2076,17 @@ public actor SessionController {
         guard session.status == .awaitingInput else { return }
         guard session.lastTurnDisposition != disposition else { return }
         session.lastTurnDisposition = disposition
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Settle a prepared Orchestra worker whose supervisor disappeared while it was queued for a
+    /// concurrency slot. No backend run ever started, so there is no terminal event to derive this
+    /// state from; leaving the creation-time `.running` value behind would create a permanently
+    /// active ghost chat. The worker remains unarchived for inspection or explicit retirement.
+    public func setUnstartedSubsessionInterrupted() async {
+        guard runTask == nil, session.status.hasTurnInFlight else { return }
+        session.status = .interrupted
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -2105,6 +2224,7 @@ public actor SessionController {
     }
 
     public func shutdown() async {
+        await LockWaitRecoveryMonitor.shared.unregister(session.id)
         runTask?.cancel()
         await backend.shutdown()
         if !session.status.isTerminal {
@@ -2324,7 +2444,8 @@ public actor SessionController {
     }
 
     private func ingest(_ incoming: AgentEvent) async {
-        let event = eventMarkingQueuedInterruption(incoming)
+        let queuedEvent = eventMarkingQueuedInterruption(incoming)
+        let event = await eventMarkingLockWait(queuedEvent)
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
         let canonical: AgentEvent
         do {
@@ -2337,6 +2458,17 @@ public actor SessionController {
         let statusBefore = session.status
         session.status = derivedStatus(session.status, canonical.kind)
         session.lastSeq = canonical.seq
+        // Background waiting is structural, not an AI classification. Persist it at the same
+        // single-writer boundary as the terminal event itself so monitor-backed turns never spend
+        // a durability/UI window looking like an ordinary unclassified completion. AppStore still
+        // handles resource pins and broadcasts when it observes this event; the canonical session
+        // record is already truthfully "Monitoring…" even if that observer is delayed or detached.
+        if case .runFinished(let finished) = canonical.kind, finished.waitingOnBackground {
+            session.lastTurnDisposition = .waitingBackground
+        }
+        if case .runFinished(let finished) = canonical.kind, finished.waitingOnLock {
+            lockWaitRecoveryActive = true
+        }
         // Canonical freshness (`lastSeq`) and sidebar-visible freshness (`updatedAt`) are
         // deliberately separate (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 3): a streaming
         // delta advances `lastSeq` without restamping `updatedAt`, so a token burst no
@@ -2443,8 +2575,31 @@ public actor SessionController {
                 outcome: finished.outcome, finalText: finished.finalText,
                 totalUsage: finished.totalUsage, durationMs: finished.durationMs,
                 waitingOnBackground: finished.waitingOnBackground,
+                waitingOnLock: finished.waitingOnLock,
                 interruptionReason: .sendQueuedMessages)))
     }
+
+    /// A blocking edit gate can outlive the provider turn which called it. Convert that turn-end
+    /// into the same structural background-wait signal used by `nucleic_monitor`; AppStore then
+    /// suppresses Done/autoship/teardown while the lock queue watches for the availability edge.
+    private func eventMarkingLockWait(_ event: AgentEvent) async -> AgentEvent {
+        guard case .runFinished(let finished) = event.kind,
+              await LockWaitRecoveryMonitor.shared.turnStopped(sessionID: session.id)
+        else { return event }
+        return AgentEvent(
+            sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+            nativeType: event.nativeType,
+            kind: .runFinished(RunFinished(
+                outcome: finished.outcome, finalText: finished.finalText,
+                totalUsage: finished.totalUsage, durationMs: finished.durationMs,
+                waitingOnBackground: true,
+                waitingOnLock: true,
+                interruptionReason: finished.interruptionReason)))
+    }
+
+    /// Whether lock reconciliation must preserve this session's existing locks while a stopped
+    /// edit gate watches for its queued lock. The flag clears only when the recovery run begins.
+    var retainingLocksForLockWait: Bool { lockWaitRecoveryActive }
 
     /// Resolve every approval still pending now that the run has ended. With the backend
     /// stream closed there is no live waiter left to answer — the request cards are orphaned
