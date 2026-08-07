@@ -248,6 +248,10 @@ struct RootView: View {
                 Group {
                     if store.openSessionID != nil {
                         PaneledChatView()
+                    } else if let pending = store.openPendingNewChat {
+                        // A chat sent moments ago whose worktree is still being cut: its shell,
+                        // put up on the send itself, until the real session lands under it.
+                        NewChatPreparingView(pending: pending)
                     } else if let pending = store.openPendingCovalence {
                         // A Covalence chat still waiting for a runner (item 5): live provisioning
                         // progress until the real session lands and replaces this view.

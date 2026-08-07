@@ -493,8 +493,13 @@ public final class AppStore: ConflictArbiter {
             // readiness so that stale work for the same raw SessionID cannot raise the new
             // selection's gate early; `reloadOpen` checks cancellation again at its commit edge.
             reloadTask?.cancel()
-            // Opening a real session supersedes any pending-Covalence provisioning view (item 5).
-            if openSessionID != nil { openPendingCovalence = nil }
+            // Opening a real session supersedes any pending-Covalence provisioning view (item 5)
+            // and any "preparing" stand-in the composer put up on send: the session it was standing
+            // in for now exists, so the real view takes over under the same title.
+            if openSessionID != nil {
+                openPendingCovalence = nil
+                openPendingNewChat = nil
+            }
             // Tear down any open *remote* session subscription (mesh session sync): stop consuming
             // the peer's stream and unsubscribe on it. `openHostID` resets to local; a remote open
             // re-sets it right after assigning `openSessionID` (see `openRemoteSession`).
@@ -1425,6 +1430,12 @@ public final class AppStore: ConflictArbiter {
     /// The pending Covalence dispatch currently shown in the detail pane (its provisioning view), or
     /// `nil` when an ordinary session (or nothing) is open. Cleared whenever a real session opens.
     public internal(set) var openPendingCovalence: PendingCovalenceDispatch?
+    /// The local chat the user just sent, shown in the detail pane while its worktree/transcript are
+    /// still being cut (`PendingNewChat`). Registered synchronously by the composer on send, so the
+    /// pane changes on the keystroke rather than seconds later; cleared by `openSessionID` the
+    /// instant the real session is registered — or left in place carrying `failure` if creation
+    /// failed. `nil` at every other moment.
+    public private(set) var openPendingNewChat: PendingNewChat?
     /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
     var presencePublishTask: Task<Void, Never>?
     /// The session's shared composer draft as other devices left it (mesh composer streaming) —
@@ -4764,29 +4775,74 @@ public final class AppStore: ConflictArbiter {
         return await newSession(in: project)
     }
 
+    /// Put up the "preparing" stand-in for a chat that is about to be created, and return the title
+    /// it reserved — hand that title to `startChat`/`startChatAwaitingModelSelection` so the real
+    /// session is born with it and the pane never retitles on the swap.
+    ///
+    /// Called *synchronously* from the composer's send, before the creation Task is even spawned:
+    /// that is the whole point, since everything downstream of it has to await a git worktree. Any
+    /// currently-open session is closed here, because the stand-in is what the detail pane must show
+    /// now — the same thing the real open would do a few seconds later.
+    @discardableResult
+    public func beginPendingNewChat(
+        in project: Project, message: String, attachmentCount: Int = 0
+    ) -> String {
+        let title = RandomName.generate()
+        openSessionID = nil
+        openPendingCovalence = nil
+        openPendingNewChat = PendingNewChat(
+            projectID: project.id, title: title,
+            message: message.trimmingCharacters(in: .whitespacesAndNewlines),
+            attachmentCount: attachmentCount, startedAt: now())
+        return title
+    }
+
+    /// Take the stand-in down without a session to replace it — the creation failed (the pane keeps
+    /// it up carrying `failure`) or the user dismissed the failure.
+    public func clearPendingNewChat() { openPendingNewChat = nil }
+
+    private func failPendingNewChat(_ reason: String) {
+        guard openPendingNewChat != nil else { return }
+        openPendingNewChat?.failure = reason
+    }
+
     /// Start a new chat in `project` seeded with `message` (the first turn begins
     /// immediately). Used by the home dashboard's chat bar. An empty message just opens a
     /// fresh idle chat. `reveal` navigates to the new session (the default); pass `false` to
     /// start it in the background and leave the user on their current view.
+    ///
+    /// A revealing start navigates as soon as the session is *registered* — its record, summary and
+    /// controller exist — rather than after `createSession` has also run the opening turn's
+    /// preparation (container spec, credential broker). Those are the agent's business, not the
+    /// view's, and waiting on them held an otherwise-ready chat off screen.
     @discardableResult
     public func startChat(
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         routing: RoutingNote? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
-        attachments: [PendingAttachment] = [], reveal: Bool = true,
+        attachments: [PendingAttachment] = [], reveal: Bool = true, title: String? = nil,
         covalenceOriginDeviceID: String? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        var onRegistered: (@MainActor (SessionID) -> Void)?
+        if reveal {
+            onRegistered = { [weak self] id in
+                guard let self else { return }
+                self.openSessionID = id
+            }
+        }
         do {
             let id = try await createSession(
-                in: project, title: RandomName.generate(), prompt: text, base: base,
+                in: project, title: title ?? RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, routing: routing,
                 useWorktree: useWorktree, auto: auto, autoShip: autoShip,
-                attachments: attachments, covalenceOriginDeviceID: covalenceOriginDeviceID)
+                attachments: attachments, covalenceOriginDeviceID: covalenceOriginDeviceID,
+                onRegistered: onRegistered)
             if reveal { openSessionID = id }
             return id
         } catch {
             lastError = "New chat failed: \(error)"
+            failPendingNewChat("New chat failed: \(error)")
             return nil
         }
     }
@@ -4950,12 +5006,19 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Return to the home dashboard.
-    public func goHome() { openSessionID = nil; openProjectID = nil }
+    public func goHome() {
+        openSessionID = nil
+        openProjectID = nil
+        // Navigating away dismisses the new-chat stand-in — it's a view of work in flight, not a
+        // destination, and the chat itself goes on being created either way.
+        openPendingNewChat = nil
+    }
 
     /// Show the project overview page in the detail pane (closing any open chat).
     public func openProject(_ id: ProjectID) {
         openSessionID = nil
         openProjectID = id
+        openPendingNewChat = nil
     }
 
     /// Full session records for a project, most-recent first, for the overview
@@ -8710,6 +8773,10 @@ public final class AppStore: ConflictArbiter {
     /// no `baseSHA` of its own (it has no fork point — the donor's is the only one). Orchestra uses
     /// this for workers (LOCKING §11.1): the supervisor holds every lock, so the workers must write
     /// into the *supervisor's* tree for "has this work landed in the parent?" to have an answer.
+    ///
+    /// `onRegistered` fires the moment the session is real to the rest of the app (record, summary,
+    /// controller, transcript) and *before* the opening turn is prepared and started — the edge a
+    /// revealing caller navigates on, so the chat appears as soon as it exists.
     @discardableResult
     public func createSession(
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
@@ -8720,7 +8787,8 @@ public final class AppStore: ConflictArbiter {
         spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil,
         inheritWorktreeFrom: Session? = nil,
         orchestraSequence: OrchestraSequencePlacement? = nil,
-        orchestraBatch: OrchestraBatchPlacement? = nil
+        orchestraBatch: OrchestraBatchPlacement? = nil,
+        onRegistered: (@MainActor (SessionID) -> Void)? = nil
     ) async throws -> SessionID {
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
         // must never run against not-yet-rebuilt lock state. Free once the gate completes.
@@ -8955,6 +9023,11 @@ public final class AppStore: ConflictArbiter {
             broadcast(.sessionUpdated(wireSummary(for: session)))
         }
 
+        // The session now exists as far as the rest of the app is concerned — record, summary and
+        // controller are all in place, and the transcript is open. Everything below is about the
+        // *opening turn*, which the UI has no reason to wait on, so a caller that means to navigate
+        // here (`startChat`'s reveal) is let go now rather than after the backend has been prepared.
+        onRegistered?(sessionID)
         await observe(controller, sessionID)
         // `startRun: false` creates the session and its controller but leaves the opening turn
         // unstarted — the caller drives `controller.start` itself later. Orchestra worker spawns use
@@ -18923,12 +18996,13 @@ extension AppStore {
         in project: Project, message: String,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, attachments: [PendingAttachment] = [], reveal: Bool = true,
+        title: String? = nil,
         resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
     ) async -> SessionID? {
         await createChatAwaitingModelSelection(
             in: project, message: message, base: base, useWorktree: useWorktree,
             auto: auto, autoShip: autoShip, attachments: attachments,
-            ephemeral: false, reveal: reveal, resolveModel: resolveModel)
+            ephemeral: false, reveal: reveal, title: title, resolveModel: resolveModel)
     }
 
     /// Scratch-chat counterpart of `startChatAwaitingModelSelection`. It returns as soon as the
@@ -18948,15 +19022,22 @@ extension AppStore {
         in project: Project, message: String, base: GitRef? = nil,
         useWorktree: Bool, auto: Bool?, autoShip: Bool?,
         attachments: [PendingAttachment] = [], ephemeral: Bool,
-        reveal: Bool,
+        reveal: Bool, title: String? = nil,
         resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
     ) async -> SessionID? {
         let selectionTask = Task { @MainActor in await resolveModel() }
         do {
             let id = try await createSession(
-                in: project, title: RandomName.generate(), prompt: "", base: base,
+                in: project, title: title ?? RandomName.generate(), prompt: "", base: base,
                 useWorktree: useWorktree, auto: auto, autoShip: autoShip,
-                ephemeral: ephemeral)
+                ephemeral: ephemeral,
+                // Park the prompt and navigate at the registration edge, in that order: the chat is
+                // on screen before `createSession` finishes, and it is already known to be awaiting
+                // its model, so nothing the user can do in that window races the activation.
+                onRegistered: { [weak self] id in
+                    self?.sessionsAwaitingModelSelection.insert(id)
+                    if reveal { self?.openSessionID = id }
+                })
             sessionsAwaitingModelSelection.insert(id)
             if reveal { openSessionID = id }
             Task { @MainActor [weak self] in
@@ -18968,9 +19049,11 @@ extension AppStore {
             return id
         } catch {
             selectionTask.cancel()
-            lastError = ephemeral
+            let reason = ephemeral
                 ? "New scratch chat failed: \(error)"
                 : "New chat failed: \(error)"
+            lastError = reason
+            failPendingNewChat(reason)
             return nil
         }
     }

@@ -1266,10 +1266,28 @@ public actor SessionController {
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
         if prompt.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
+        // Echo the user's turn *before* the preparation awaits below, not after them. Preparing a
+        // turn can take seconds (a parent-branch merge, a container spec whose credential broker may
+        // hit the network), and until this lands the transcript is empty — so a chat opened on send
+        // showed a blank pane and the message appeared to arrive late. Routing provenance is
+        // snapshotted here for the same reason it used to be snapshotted below: a model change after
+        // this point must not rewrite what this prompt actually ran with.
+        if let userChunk = prompt.plainText.flatMap({ $0.isEmpty ? nil : makeUserChunk($0) }) {
+            // A new run reopens the fan-out (`consume` does this too, and does it again below): the
+            // echo must reach live subscribers even when a preceding one-shot run closed it.
+            fanoutFinished = false
+            await ingest(synthetic(.userText(userChunk)))
+        }
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
         preparingTurn = false
-        guard runTask == nil, !session.status.isTerminal else { return }
+        guard runTask == nil, !session.status.isTerminal else {
+            // Abandoning the turn after reopening the fan-out above: with no run to feed them,
+            // subscribers would park forever, so close them — unless another run took over during
+            // the preparation, in which case they are its to finish.
+            if runTask == nil { finishSubscribers() }
+            return
+        }
         let run = RunSpec(
             sessionID: session.id,
             worktree: worktreePath,
@@ -1297,10 +1315,9 @@ public actor SessionController {
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt)
-        // Snapshot routing provenance before the asynchronous stream task begins. A slider/model
-        // change after launch must not rewrite what this prompt actually ran with.
-        let userChunk = prompt.plainText.flatMap { $0.isEmpty ? nil : makeUserChunk($0) }
-        consume(backend.start(run), injectingUserChunk: userChunk)
+        // The user's turn is already in the transcript (echoed above, before the preparation
+        // awaits), so nothing is injected here.
+        consume(backend.start(run), injectingUserChunk: nil)
     }
 
     /// Reattach to the backend's native session and continue from `lastSeq + 1`.

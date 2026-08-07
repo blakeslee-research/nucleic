@@ -1512,6 +1512,13 @@ struct NewChatComposer: View {
         // The inline home bar always reveals the new chat; the floating panel follows into the new
         // session on ⌘Return and stays put (background) on ⌘⇧Return.
         let reveal = !floating || !background
+        // Put the chat's shell on screen *now*, on this same runloop turn — creating it has to cut a
+        // worktree first, and the pane used to sit on the previous view for as long as that took.
+        // The stand-in reserves the title the session is then created with, so when the real view
+        // takes over it does so under the same header, with the same message already in place.
+        let reservedTitle = reveal
+            ? store.beginPendingNewChat(in: project, message: trimmed, attachmentCount: staged.count)
+            : nil
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
@@ -1520,11 +1527,12 @@ struct NewChatComposer: View {
                     in: project, message: text, model: picked.model, effort: picked.effort,
                     routing: picked.routing,
                     base: base, useWorktree: worktree, auto: auto, autoShip: ship,
-                    attachments: pending, reveal: reveal)
+                    attachments: pending, reveal: reveal, title: reservedTitle)
             } else {
                 await store.startChatAwaitingModelSelection(
                     in: project, message: text, base: base, useWorktree: worktree,
                     auto: auto, autoShip: ship, attachments: pending, reveal: reveal,
+                    title: reservedTitle,
                     resolveModel: { PendingChatModelSelection(await pendingSelection!.value) })
             }
         }
