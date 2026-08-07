@@ -3065,6 +3065,29 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Kill every armed monitor because the *user* said so — the composer's Stop button on a chat
+    /// parked "Monitoring…" (``AgentBackend/stopArmedMonitors()``). Same teardown as
+    /// ``teardownMonitors()``, and silent for the same reason: the session isn't going away, but the
+    /// person ending the wait is looking right at the chat, so re-invoking the agent to tell it the
+    /// watches are gone would spend a whole turn on something the next thing they type will say
+    /// anyway. Parked administrative notices go with them — they were only waiting for another watch
+    /// to carry them out, and with none left they'd sit until the backstop fires and buy a turn to
+    /// report a wait that is already over. Returns each stopped watch's description so the host can
+    /// name them in the transcript.
+    public func stopArmedMonitors() async -> [String] {
+        pendingNoticeTask?.cancel()
+        pendingNoticeTask = nil
+        pendingMonitorNotices.removeAll()
+        var stopped: [String] = []
+        for id in Array(activeMonitors.keys) {  // snapshot: each claim mutates `activeMonitors`
+            guard let run = claimMonitor(id: id) else { continue }
+            await terminateMonitorSource(run)
+            await releaseMonitorContainer(run)
+            stopped.append(run.description)
+        }
+        return stopped
+    }
+
     // MARK: - Host exec bridge (HOST_EXEC)
 
     /// Review and import one host file into the agent worktree. This deliberately does not consult

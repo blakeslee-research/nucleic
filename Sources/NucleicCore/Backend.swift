@@ -1250,6 +1250,14 @@ public protocol AgentBackend: Sendable {
     /// backend).
     func resolveProcessStall(stallID: String, kill: Bool) async
 
+    /// Tear down every background watch (`nucleic_monitor`) this session has armed, returning each
+    /// stopped watch's label. This is the user's deliberate end to a wait: a turn that ended with a
+    /// watch armed leaves the chat parked "Monitoring…" until the watch fires, and this is the Stop
+    /// that ends it. Silent by design — the person pressing Stop is looking at the chat, so waking
+    /// the agent for a turn that only says "your watches were stopped" buys nothing. Returns an
+    /// empty array when nothing was armed.
+    func stopArmedMonitors() async -> [String]
+
     /// Terminate the process/connection and release resources.
     func shutdown() async
 }
@@ -1262,6 +1270,10 @@ extension AgentBackend {
     /// Default: no host-command stall alerts to resolve. Backends that don't run host commands
     /// inherit this no-op.
     public func resolveProcessStall(stallID: String, kill: Bool) async {}
+
+    /// Default: nothing armed. Only the Claude backend owns `nucleic_monitor` watches; every other
+    /// backend inherits this no-op.
+    public func stopArmedMonitors() async -> [String] { [] }
 }
 
 public enum BackendError: Error, Sendable {

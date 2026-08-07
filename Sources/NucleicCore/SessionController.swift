@@ -1904,6 +1904,28 @@ public actor SessionController {
         await backend.resolveProcessStall(stallID: stallID, kill: kill)
     }
 
+    /// End a background wait on the user's say-so: tear down every armed `nucleic_monitor` watch and
+    /// settle the turn that was parked on them. Returns each stopped watch's label (empty when none
+    /// were armed) so the caller can name them in the transcript.
+    ///
+    /// The disposition move is the point. A turn that ended waiting on a watch is stamped
+    /// `.waitingBackground` — "Monitoring…", neither done nor blocked on you — and nothing else would
+    /// ever clear it once the watches are gone: the disposition classifier is skipped for a background
+    /// wait, and the watch that would have re-invoked the agent no longer exists. Re-stamping it
+    /// `.completed` here is what retires the sidebar label and the composer's card. Only that exact
+    /// disposition is touched, so a turn that has since moved on (a new run, a fresh classification)
+    /// is left alone.
+    public func stopBackgroundWatches() async -> [String] {
+        let stopped = await backend.stopArmedMonitors()
+        guard session.status == .awaitingInput,
+              session.lastTurnDisposition == .waitingBackground
+        else { return stopped }
+        session.lastTurnDisposition = .completed
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+        return stopped
+    }
+
     // MARK: - Config (applies to subsequent turns)
 
     /// Finish configuring a newly-created chat whose automatic model route was still pending when

@@ -10038,6 +10038,28 @@ public final class AppStore: ConflictArbiter {
         await resolveProcessStall(stallID, kill: kill, inSession: sessionID)
     }
 
+    /// Stop the open chat's armed background watches — the composer's Stop button while the chat
+    /// reads "Monitoring…". The wait ends here: the watches are torn down, the parked turn settles as
+    /// done (`SessionController.stopBackgroundWatches`), and the guests pinned *for* the wait go back
+    /// on the ordinary idle-stop / auto-kill policy they'd have been on had the turn simply finished.
+    /// A note records what was stopped, so the transcript still explains why a chat that was watching
+    /// something no longer is.
+    ///
+    /// Owner-only: the watches are processes on the host that armed them, so a mirrored peer chat has
+    /// nothing here to stop.
+    public func stopOpenSessionMonitors() async {
+        guard openHostID == nil, let sessionID = openSessionID else { return }
+        var stopped: [String] = []
+        await mutateOpenSession { stopped = await $0.stopBackgroundWatches() }
+        guard !stopped.isEmpty else { return }
+        await containerManager?.releaseBackgroundWait(sessionID)
+        await macVMManager?.releaseBackgroundWait(sessionID)
+        let what = stopped.count == 1
+            ? "“\(stopped[0])”"
+            : "\(stopped.count) watches (\(stopped.map { "“\($0)”" }.joined(separator: ", ")))"
+        await controllers[sessionID]?.note("Stopped watching \(what).", icon: "binoculars")
+    }
+
     public func renameOpenSession(to title: String) async {
         if await sendToOpenSessionOwner({ .renameSession($0, title) },
             onSent: { if var s = openSession { s.title = title; openSession = s } }) { return }
