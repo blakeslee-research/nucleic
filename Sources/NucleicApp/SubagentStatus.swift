@@ -131,16 +131,43 @@ struct SubagentProgress: Equatable, Sendable {
 
     private init() {}
 
-    /// Just the wave still in flight: the workers created at or after the *earliest* one that's
-    /// still running. A long-lived chat accumulates every worker it ever spawned, and counting
-    /// those would report "2 working · 47 done" for a fan-out of three — a progress number that
-    /// only ever goes up is no progress number at all.
+    /// Just the wave still in flight: the trailing run of workers whose activity chains together
+    /// without a quiet gap, ending at whichever workers are still running. A long-lived chat
+    /// accumulates every worker it ever spawned, and counting those would report "2 working · 47
+    /// done" for a fan-out of three — a progress number that only ever goes up is no progress
+    /// number at all.
+    ///
+    /// This is deliberately *not* "workers created at or after the earliest still-running one":
+    /// under a concurrency cap, siblings spawned in the same burst settle out of order, and once
+    /// the earliest-launched among them finishes, that boundary would slide past its already-done
+    /// siblings and silently drop them from the count — a fan-out of five reporting "2 of 5" would
+    /// reset to "0 of 2" the moment a third worker landed, with nothing having actually changed.
+    /// Chaining on temporal proximity instead keeps a finished sibling in the wave as long as
+    /// nothing went quiet before the next one picked up.
     ///
     /// Returns an all-zero (inactive) progress when nothing is running.
     static func currentWave(_ summaries: [SessionSummary]) -> SubagentProgress {
-        let running = summaries.filter { SubagentRunState(summary: $0).isRunning }
-        guard let start = running.map(\.createdAt).min() else { return SubagentProgress() }
-        return SubagentProgress(summaries.filter { $0.createdAt >= start })
+        let sorted = summaries.sorted { $0.createdAt < $1.createdAt }
+        guard !sorted.isEmpty, sorted.contains(where: { SubagentRunState(summary: $0).isRunning })
+        else { return SubagentProgress() }
+
+        // A worker starts a new wave once its launch trails every worker seen so far by more than
+        // this grace period — i.e. the fan-out went quiet before picking back up. Comfortably
+        // longer than any real concurrency-queue delay between siblings spawned in one burst, but
+        // short enough to still separate a genuinely later, unrelated fan-out.
+        let grace: TimeInterval = 60
+        var waveStart = sorted.startIndex
+        var waveEnd = sorted[waveStart].updatedAt
+        for index in sorted.indices.dropFirst() {
+            let worker = sorted[index]
+            if worker.createdAt > waveEnd.addingTimeInterval(grace) {
+                waveStart = index
+                waveEnd = worker.updatedAt
+            } else {
+                waveEnd = max(waveEnd, worker.updatedAt)
+            }
+        }
+        return SubagentProgress(Array(sorted[waveStart...]))
     }
 }
 

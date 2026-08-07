@@ -196,4 +196,23 @@ struct SubagentProgressTests {
         #expect(progress.done == 1)
         #expect(progress.summary == "2 working · 1 done")
     }
+
+    /// Reproduces the reported regression: a fan-out of five spawned together, where a
+    /// concurrency cap means the fastest-launched siblings finish before the slowest ones even
+    /// start. The card must keep reporting the whole wave ("2 of 5") rather than having its
+    /// boundary chase whichever worker happens to still be running and drop the ones that
+    /// already reported back ("0 of 2").
+    @Test func waveSurvivesSiblingsSettlingOutOfLaunchOrder() {
+        let progress = SubagentProgress.currentWave([
+            worker("a", status: .finished, createdAt: 0),
+            worker("b", status: .finished, createdAt: 1),
+            worker("c", status: .running, createdAt: 2),
+            worker("d", status: .running, createdAt: 3),
+            worker("e", status: .running, createdAt: 4),
+        ])
+        #expect(progress.total == 5)
+        #expect(progress.running == 3)
+        #expect(progress.done == 2)
+        #expect(progress.summary == "3 working · 2 done")
+    }
 }
