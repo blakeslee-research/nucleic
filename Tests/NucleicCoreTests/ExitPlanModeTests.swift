@@ -51,6 +51,62 @@ import Testing
         #expect(ExitPlanMode.rejectionReason.contains("Stay in plan mode"))
     }
 
+    // MARK: - Goal
+
+    /// The transcript card collapses to the plan's Goal section, so extraction has to find the
+    /// section wherever the agent put it — and return nil (card stays fully expanded) when the
+    /// plan states no goal at all.
+
+    @Test func goalHeadingBodyRunsToTheNextHeading() {
+        let plan = ExitPlanMode.Plan(
+            markdown: """
+                ## Goal
+
+                Make plan cards collapsible so only the goal shows.
+
+                ## Steps
+
+                1. Parse the goal.
+                """,
+            filePath: nil)
+        #expect(plan.goal == "Make plan cards collapsible so only the goal shows.")
+    }
+
+    @Test func titleHeadingIsSkippedRatherThanTreatedAsTheGoal() {
+        let markdown = """
+            # Collapsible plan cards
+
+            Some preamble prose.
+
+            ### Goal:
+            Ship the card.
+
+            ### Risks
+            None.
+            """
+        #expect(ExitPlanMode.goal(inMarkdown: markdown) == "Ship the card.")
+    }
+
+    @Test func goalStatedOnTheHeadingOrAsALabelledLine() {
+        #expect(ExitPlanMode.goal(inMarkdown: "## Goal: ship the card\n\nDetails.") == "ship the card")
+        #expect(ExitPlanMode.goal(inMarkdown: "**Goal:** ship the card\n\n## Steps") == "ship the card")
+        #expect(ExitPlanMode.goal(inMarkdown: "Objective: ship the card") == "ship the card")
+    }
+
+    @Test func planWithoutAGoalSectionHasNoGoal() {
+        #expect(ExitPlanMode.goal(inMarkdown: "# Plan\n\n- Step one\n- Step two") == nil)
+        // An empty section states nothing, and a "Goal:" line buried under a later heading is
+        // that section's prose, not the plan's headline.
+        #expect(ExitPlanMode.goal(inMarkdown: "## Goal\n\n## Steps\n\n- Step one") == nil)
+        #expect(ExitPlanMode.goal(inMarkdown: "## Steps\n\nGoal: finish step one") == nil)
+    }
+
+    @Test func longGoalIsClippedForTheCollapsedCard() {
+        let goal = ExitPlanMode.goal(inMarkdown: "## Goal\n\n" + String(repeating: "a", count: 900))
+        #expect(goal?.count == 601)
+        #expect(goal?.hasSuffix("…") == true)
+    }
+
     @Test func revisionCarriesTrimmedFeedbackAndKeepsPlanning() {
         let reason = ExitPlanMode.revisionReason(feedback: "  Add rollback steps. \n")
         #expect(reason?.contains("Add rollback steps.") == true)

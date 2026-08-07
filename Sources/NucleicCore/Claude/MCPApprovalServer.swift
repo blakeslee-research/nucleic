@@ -2576,7 +2576,10 @@ public actor MCPApprovalServer {
                         "description": .string(
                             "Present a complete Markdown plan to the USER and BLOCK for their review "
                                 + "before implementation. Use this when planning is complete and user "
-                                + "approval is required. Pass the full plan in `plan`. Nucleic shows it "
+                                + "approval is required. Pass the full plan in `plan`, opening it with "
+                                + "a `## Goal` section that states the outcome in a sentence or two: "
+                                + "the transcript card collapses to that Goal, so a plan without one "
+                                + "sits in the transcript at full length. Nucleic shows the plan "
                                 + "in the composer and Plan side panel with Accept, Revise, and Deny. "
                                 + "Returns decision=`approved`, `revise` (with feedback), or `denied`. "
                                 + "Only begin implementation after `approved`; on `revise`, update the "
@@ -2587,7 +2590,8 @@ public actor MCPApprovalServer {
                                 "plan": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "The complete proposed plan in Markdown, including validation "
+                                        "The complete proposed plan in Markdown, starting with a "
+                                            + "`## Goal` section, and including validation "
                                             + "and important risks or tradeoffs."),
                                 ]),
                             ]),

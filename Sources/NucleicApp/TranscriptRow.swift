@@ -367,7 +367,7 @@ struct TranscriptRow: View, Equatable {
         } else if let exchange = presentation?.orchestraExchange {
             OrchestraExchangeCard(exchange: exchange)
         } else if let plan = presentation?.plan {
-            ExitPlanModeCard(plan: plan)
+            ExitPlanModeCard(plan: plan, collapsible: true)
         } else if presentation == nil, let card = planCard(call: call) {
             card
         } else if let git = presentation?.gitCommit {
@@ -474,12 +474,13 @@ struct TranscriptRow: View, Equatable {
     /// of plan mode, rendered as formatted Markdown rather than the escaped-JSON blob the generic
     /// tool card would show. Nil for any other tool (which keeps the normal row) and for a call
     /// carrying no plan text. The plan is on the call input, so the card shows whether or not the
-    /// user has approved it yet.
+    /// user has approved it yet. In the transcript the card collapses to the plan's Goal section
+    /// (when it states one), so a page-long plan doesn't bury the turns around it.
     private func planCard(call: ToolCall) -> ExitPlanModeCard? {
         guard PlanReview.isPlanTool(call.name),
               let plan = PlanReview.plan(from: call.input)
         else { return nil }
-        return ExitPlanModeCard(plan: plan)
+        return ExitPlanModeCard(plan: plan, collapsible: true)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's

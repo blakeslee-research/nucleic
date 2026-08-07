@@ -68,10 +68,18 @@ struct PaneledChatView: View {
         case .nashViewer:
             nashViewerSubtitle
         case .plan:
-            PlanPanel.latestPlan(
-                events: store.openTranscript, approvals: store.openApprovals) == nil
-                ? "No plan presented" : "Current proposal"
+            planSubtitle
         }
+    }
+
+    /// The Plan header's status line. A plan still waiting on Accept / Revise / Deny says so —
+    /// the panel carries those buttons, so the header is what tells the user they're live.
+    private var planSubtitle: String {
+        guard PlanPanel.latestPlan(
+            events: store.openTranscript, approvals: store.openApprovals) != nil
+        else { return "No plan presented" }
+        let pending = store.openApprovals.contains { PlanReview.isPlanTool($0.toolName) }
+        return pending ? "Awaiting your review" : "Current proposal"
     }
 
     /// The Nash Viewer header's status line: how many shell emissions this chat has produced (the

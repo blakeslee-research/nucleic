@@ -15,25 +15,67 @@ struct ExitPlanModeCard: View {
     /// pushing the review actions off-screen. Transcript cards leave this nil and retain their
     /// existing, fully expanded presentation.
     var maxContentHeight: CGFloat? = nil
+    /// Transcript cards collapse to the plan's Goal (see `collapsedGoal`), since a full plan is
+    /// pages long and would otherwise bury the turns around it. The approval popup passes false:
+    /// there the plan is the thing being decided on, so it is never hidden behind a disclosure.
+    var collapsible: Bool = false
 
     @State private var contentHeight: CGFloat = 0
+    @State private var expanded = false
+
+    /// The goal this card collapses to, or nil when it doesn't collapse at all — either because
+    /// this is the approval popup's copy, or because the plan states no explicit Goal section. A
+    /// plan without one keeps its previous, fully expanded presentation rather than being hidden
+    /// behind a summary the agent never wrote.
+    private var collapsedGoal: String? {
+        guard collapsible else { return nil }
+        return plan.goal
+    }
 
     var body: some View {
+        let goal = collapsedGoal
+        let showsGoalOnly = goal != nil && !expanded
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "list.bullet.clipboard")
-                    .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
-                Text("Plan")
-                    .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-                Spacer(minLength: 0)
+            header(collapsible: goal != nil)
+            if let goal, showsGoalOnly {
+                MarkdownText(markdown: goal, bodySize: 13)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                planBody
             }
-            planBody
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.accent.opacity(0.06))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.accent.opacity(0.14), lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// The "Plan" title row. When the card collapses, the whole row is the toggle — matching
+    /// `OrchestraExchangeCard` and the tool rows, where the header is what you click to reveal
+    /// the body.
+    @ViewBuilder
+    private func header(collapsible: Bool) -> some View {
+        let row = HStack(spacing: 8) {
+            Image(systemName: "list.bullet.clipboard")
+                .font(.caption).foregroundStyle(palette.accent).frame(width: 15)
+            Text("Plan")
+                .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+            Spacer(minLength: 0)
+            if collapsible {
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        if collapsible {
+            row
+                .contentShape(Rectangle())
+                .onTapGesture { expanded.toggle() }  // un-animated: see ToolCallRow's tap handler
+                .help(expanded ? "Hide the full plan" : "Show the full plan")
+        } else {
+            row
+        }
     }
 
     @ViewBuilder

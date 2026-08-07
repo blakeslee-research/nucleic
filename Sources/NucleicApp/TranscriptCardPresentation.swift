@@ -533,7 +533,10 @@ struct TranscriptCardPresentationBuilder {
            let parsed = PlanReview.plan(from: call.input) {
             kind = .plan
             plan = parsed
-            markdown = [parsed.markdown]
+            // A plan that states a Goal renders collapsed to it, so only the goal is Markdown the
+            // mount has to typeset; the body stays cold until the card is expanded. A plan without
+            // a Goal section renders in full, and so is measured and prewarmed in full.
+            markdown = [parsed.goal ?? parsed.markdown]
         }
         if kind == .generic, call.name == "Bash",
            let command = call.input["command"]?.stringValue,
