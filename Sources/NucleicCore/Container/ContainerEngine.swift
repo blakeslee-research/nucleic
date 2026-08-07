@@ -1048,9 +1048,8 @@ public actor ContainerEngine {
     public func remove(name: String) async -> Bool {
         await stop(name: name)
         lastSpec[name] = nil
-        let clone = instanceRootfsURL(for: name)
-        try? FileManager.default.removeItem(at: clone)
-        return !FileManager.default.fileExists(atPath: clone.path)
+        removeInstanceClone(named: name)
+        return !FileManager.default.fileExists(atPath: instanceRootfsURL(for: name).path)
     }
 
     /// True if the named container is currently running in this process.

@@ -903,4 +903,68 @@ struct ContainerSandboxTests {
         #expect(gateway.contains("http://192.168.64.1:5050/mcp"))
         #expect(gateway.contains("Bearer tok"))
     }
+
+    // MARK: - instances/ disk GC (no VM required)
+
+    private func withTempStorageRoot(_ body: (ContainerEngine, URL) async throws -> Void) async rethrows {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-container-gc-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = ContainerEngine(storageRoot: root)
+        try await body(engine, root.appendingPathComponent("instances", isDirectory: true))
+    }
+
+    private func ownedName(_ base: String) -> String { base + ContainerManager.channelSuffix }
+
+    /// `remove(name:)` must delete the rootfs clone **and** its `.seed` sidecar together — leaving
+    /// the sidecar behind is exactly the leak that accumulated stray files under `instances/`
+    /// (nothing else ever revisits an orphaned `.seed`).
+    @Test func removeDeletesCloneAndSeedSidecarTogether() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let name = ownedName("nucleic-abc123")
+            try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
+            try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
+            try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
+
+            let removed = await engine.remove(name: name)
+            #expect(removed)
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
+            #expect(remaining.isEmpty)
+        }
+    }
+
+    /// A `.seed` file already orphaned on disk (no matching `.ext4` — e.g. left over from a run
+    /// before clone+sidecar were removed together) must be swept by `reconcileDisk`, not left to
+    /// accumulate forever.
+    @Test func reconcileDiskSweepsOrphanedSeedSidecar() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let name = ownedName("nucleic-orphan1")
+            try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
+            try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
+
+            await engine.reconcileDisk(keepNames: [])
+
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
+            #expect(remaining.isEmpty)
+        }
+    }
+
+    /// `reconcileDisk` still keeps a live session's clone + sidecar pair, and still drops a dead
+    /// session's pair — the orphan sweep must not disturb ordinary GC behavior.
+    @Test func reconcileDiskKeepsLiveSessionDropsDeadSession() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let live = ownedName("nucleic-live1")
+            let dead = ownedName("nucleic-dead1")
+            try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
+            for name in [live, dead] {
+                try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
+                try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
+            }
+
+            await engine.reconcileDisk(keepNames: [live])
+
+            let remaining = Set((try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? [])
+            #expect(remaining == [live + ".ext4", live + ".seed"])
+        }
+    }
 }

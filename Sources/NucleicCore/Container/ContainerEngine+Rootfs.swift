@@ -49,6 +49,17 @@ extension ContainerEngine {
         instancesDir.appendingPathComponent(name + ".ext4")
     }
 
+    /// Delete a container's on-disk rootfs clone **and** its `.seed` sidecar together. The two
+    /// always live and die as a pair — a caller that removes only the `.ext4` (as ``remove(name:)``
+    /// used to) leaves the sidecar behind with no clone left to pair it with, and
+    /// ``reconcileDisk(keepNames:)`` only ever visits `.seed` files alongside the `.ext4` it's
+    /// actively deleting, so an already-orphaned sidecar is never revisited. That leak is what
+    /// accumulates stray files under `instances/`. Best-effort.
+    func removeInstanceClone(named name: String) {
+        try? FileManager.default.removeItem(at: instanceRootfsURL(for: name))
+        try? FileManager.default.removeItem(at: instanceSeedRecipeURL(for: name))
+    }
+
     /// Host-side sidecar recording the ``seedRecipe`` a reused clone was last seeded under, so a
     /// relaunch after an app update that changed the seed instrumentation (the `git`/`gh` interceptor
     /// shims, the command interceptor) can re-seed the clone in place — the container analogue of the
@@ -321,12 +332,24 @@ extension ContainerEngine {
                     try? FileManager.default.removeItem(at: clone)
                     continue
                 }
+                if clone.pathExtension == "seed" {
+                    // An orphaned sidecar whose `.ext4` is already gone (e.g. a prior run's
+                    // `remove(name:)` deleted only the clone before this pairing existed) — the
+                    // `.ext4` branch below never revisits it, so sweep it here directly.
+                    let name = clone.deletingPathExtension().lastPathComponent
+                    guard ContainerManager.ownsContainer(named: name) else { continue }
+                    if !keepNames.contains(name),
+                        !FileManager.default.fileExists(atPath: instanceRootfsURL(for: name).path)
+                    {
+                        try? FileManager.default.removeItem(at: clone)
+                    }
+                    continue
+                }
                 guard clone.pathExtension == "ext4" else { continue }
                 let name = clone.deletingPathExtension().lastPathComponent
                 guard ContainerManager.ownsContainer(named: name) else { continue }  // not our channel
                 if !keepNames.contains(name) {
-                    try? FileManager.default.removeItem(at: clone)
-                    try? FileManager.default.removeItem(at: instanceSeedRecipeURL(for: name))
+                    removeInstanceClone(named: name)
                 }
             }
         }
