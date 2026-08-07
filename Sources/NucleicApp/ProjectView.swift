@@ -255,6 +255,10 @@ struct RemoteProjectView: View {
             $0.status == .awaitingApproval
                 || ($0.status == .awaitingInput && $0.disposition != .completed
                     && $0.disposition != .waitingBackground)
+                // An Orchestra supervisor reads as running while a worker of its own sits blocked
+                // on an approval or question — one only answerable here, since the worker has no
+                // row anywhere. See `SessionSummary.subagentApprovalCount`.
+                || $0.subagentApprovalCount > 0
         }
     }
     private var recent: [SessionSummary] { Array(active.prefix(8)) }

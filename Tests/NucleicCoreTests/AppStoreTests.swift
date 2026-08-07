@@ -543,6 +543,80 @@ struct AppStoreTests {
         #expect(await store.liveSnapshot(nested)?.pendingApprovals.isEmpty == true)
     }
 
+    /// A blocked Orchestra worker has to light up its supervisor's sidebar row. The worker is
+    /// hidden from the list (`isSubagent`) and its request is answered in the supervisor's
+    /// composer, so the supervisor's row is the *only* place the run can read as "waiting on you" —
+    /// and before `subagentApprovalCount` it read "Running" with no attention wash, because the
+    /// summary only ever counted a chat's own pending approvals.
+    @Test func supervisorRowSignalsAttentionWhileItsWorkerIsBlocked() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        // Holds the supervisor's own turn open for the whole test, so it sits `.running` — the
+        // state a real supervisor is in while it waits on a worker, and one that carries no
+        // attention of its own. Anything the row shows below therefore came from the worker.
+        let supervisorTurn = TestGate()
+        defer { Task { await supervisorTurn.open() } }
+        let store = AppStore(
+            database: try! GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
+                .appendingPathComponent("transcripts")),
+            now: now
+        ) { session in
+            let isWorker = session.spawnedBySessionID != nil
+            return ScriptedBackend { e, approvals in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-worker-block", model: "m",
+                    cwd: session.worktreePath ?? "/tmp", toolNames: ["Write"])))
+                if isWorker {
+                    let request = ApprovalRequest(
+                        id: .generate(), sessionID: e.sessionID, toolCallID: "t1",
+                        toolName: "Write", input: .object(["path": .string("a.txt")]),
+                        title: "Write a.txt", risk: .write, createdAt: now())
+                    e.emit(.approvalRequested(request))
+                    let resolved = await approvals.waitForDecision(request)
+                    e.emit(.approvalResolved(resolved))
+                } else {
+                    await supervisorTurn.wait()
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let supervisor = try await store.createSession(
+            in: project, title: "supervisor", prompt: "delegate this")
+        await waitFor { store.summaries.first { $0.id == supervisor }?.status == .running }
+        // A supervisor mid-turn pulls no eye on its own — the baseline the assertions below move.
+        #expect(store.summaries.first { $0.id == supervisor }?.needsAttention == false)
+        let worker = try await store.createSession(
+            in: project, title: "worker", prompt: "write", spawnedBy: supervisor)
+
+        // Nothing is open: the row markers are maintained for every parent, not just the open one.
+        await waitFor { store.summaries.first { $0.id == supervisor }?.subagentApprovalCount == 1 }
+        let blocked = try #require(store.summaries.first { $0.id == supervisor })
+        #expect(blocked.status == .running)  // its *own* state still reads as working
+        #expect(blocked.pendingApprovalCount == 0)  // the request belongs to the worker
+        #expect(blocked.blockingApprovalCount == 1)  // …but the user answers it here
+        #expect(blocked.needsAttention)  // the amber wash + pause icon the sidebar draws
+        #expect(blocked.statusLabel == "Worker Needs Approval")  // instead of "Running"
+
+        // Answering in the supervisor's composer retires the markers with the card, on the click —
+        // not on the backend round-trip, or the row keeps pulsing at an already-answered user.
+        store.openSessionID = supervisor
+        await waitFor { store.openApprovals.first?.sessionID == worker }
+        let requestID = try #require(store.openApprovals.first?.id)
+        await store.respondToOpenApproval(requestID, .allow())
+
+        let answered = try #require(store.summaries.first { $0.id == supervisor })
+        #expect(answered.subagentApprovalCount == 0)
+        #expect(!answered.needsAttention)
+        await waitForAsync { await store.liveSnapshot(worker)?.pendingApprovals.isEmpty == true }
+        #expect(store.summaries.first { $0.id == supervisor }?.subagentApprovalCount == 0)
+    }
+
     /// The observer must be attached to the controller's fan-out *before* the opening turn
     /// starts. `createSession` calls `observe` and then `controller.start`, and `subscribe()`
     /// never replays — so when the attach happened asynchronously, a run that finished first
@@ -4619,7 +4693,7 @@ struct AppStoreTests {
         #expect(!summary(.provisioning).isCompleted)
     }
 
-    @Test func subagentCompletionSoundIsMuted() {
+    @Test func subagentCuesAreMutedInFavourOfTheParent() {
         func summary(spawnedBySessionID: SessionID?) -> SessionSummary {
             let session = Session(
                 id: .generate(), projectID: .generate(), backend: .claudeCode,
@@ -4632,8 +4706,8 @@ struct AppStoreTests {
             return SessionSummary(session, pendingApprovalCount: 0)
         }
 
-        #expect(AppStore.shouldPlayDoneSound(for: summary(spawnedBySessionID: nil)))
-        #expect(!AppStore.shouldPlayDoneSound(for: summary(spawnedBySessionID: .generate())))
+        #expect(AppStore.announcesCue(for: summary(spawnedBySessionID: nil)))
+        #expect(!AppStore.announcesCue(for: summary(spawnedBySessionID: .generate())))
     }
 
     @Test func needsAttentionFlagsChatsBlockedOnTheUser() {

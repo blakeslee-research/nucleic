@@ -1276,6 +1276,9 @@ struct RootView: View {
         let needsYou = recents.filter {
             $0.status == .awaitingApproval
                 || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
+                // A supervisor whose worker is blocked reads as working, but the answer has to
+                // come from the user here — count it with the rest of the "needs you" rollup.
+                || $0.subagentApprovalCount > 0
         }.count
         // The count is every unarchived chat touched in the last 24h — not the (eight-row)
         // listed set — so it reflects the day's real activity, not just what's on screen.
@@ -1684,7 +1687,9 @@ struct SessionRow: View {
                         ? "Autoship failed — turned off"
                         : "Autoship conflict — needs attention, still armed")
             }
-            if summary.pendingApprovalCount > 0 {
+            if summary.blockingApprovalCount > 0 {
+                // Its own pending requests *and* any its Orchestra workers raised — those are
+                // answered in this chat's composer, and the worker has no row of its own.
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)
             }
             if let diff = summary.diffStat, diff.filesChanged > 0 {

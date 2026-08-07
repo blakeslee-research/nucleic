@@ -126,6 +126,17 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// Asked" label (plural for a multi-question call). `nil` when the pending block
     /// isn't a question (a plain approval) or there's none.
     public var pendingQuestionCount: Int?
+    /// How many requests raised by this chat's Orchestra *workers* are presented in **its**
+    /// composer (see `AppStore.presentedApprovals`). A blocked worker is hidden from the sidebar
+    /// (`isSubagent`), so without this the supervisor row — the only one the user can see — read
+    /// "Running" and carried no attention wash while the whole run sat waiting on an answer.
+    /// Maintained by `AppStore.refreshSubagentAttention(of:)`; 0 for a chat with no blocked
+    /// workers, and for a remote summary (subagents aren't carried on the wire).
+    public var subagentApprovalCount: Int = 0
+    /// The question count of the oldest *worker* request when that request is an
+    /// `AskUserQuestion` — the `pendingQuestionCount` analogue for `subagentApprovalCount`, so a
+    /// supervisor's row can name the block a question rather than a plain approval.
+    public var subagentQuestionCount: Int?
     public var auto: Bool
     /// The session's selected reasoning effort, or the orchestra sentinel when orchestration
     /// mode is on — raw per-session state (not default-resolved), so `nil` means the chat
@@ -311,6 +322,15 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         if let pendingQuestionCount {
             return pendingQuestionCount > 1 ? "Questions Asked" : "Question Asked"
         }
+        // A blocked Orchestra worker is answered in *this* chat's composer, and the worker itself
+        // has no sidebar row — so name that block here rather than letting the supervisor's own
+        // (usually `.running`) state hide a run that's actually waiting on the user.
+        if pendingApprovalCount == 0, subagentApprovalCount > 0 {
+            if let subagentQuestionCount {
+                return subagentQuestionCount > 1 ? "Worker Questions" : "Worker Question"
+            }
+            return subagentApprovalCount > 1 ? "Workers Need Approval" : "Worker Needs Approval"
+        }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
         if status == .awaitingInput, disposition == .waitingBackground { return "Monitoring…" }
@@ -329,16 +349,22 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         }
     }
 
+    /// Every request the user answers in *this* chat's composer: its own pending approvals plus
+    /// the ones projected up from its Orchestra workers. The two sets are disjoint (a request
+    /// belongs to exactly one session), so the sum matches `AppStore.presentedApprovals`' size.
+    public var blockingApprovalCount: Int { pendingApprovalCount + subagentApprovalCount }
+
     /// Whether this chat is *blocked on the user* and should pull their eye in the
     /// sidebar (drives the row's attention pulse). True when it's waiting on a decision
-    /// (a pending approval, or status `.awaitingApproval`), ended its last turn asking
+    /// (a pending approval — its own or a worker's — or status `.awaitingApproval`), ended
+    /// its last turn asking
     /// the user something (`.awaitingInput` not classified `.completed`), or autoship
     /// stalled needing a hand (a hard failure, or an armed-but-conflicted merge). A chat
     /// that simply *finished* its work is not "needs attention" — it carries the unread
     /// dot (`unseenCompletion`) instead. Mirrors `ProjectView`'s home "Needs your
     /// attention" predicate, widened with the approval/autoship markers the row shows.
     public var needsAttention: Bool {
-        if pendingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
+        if blockingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
         switch status {
         case .awaitingApproval: return true
         // `.waitingBackground` is waiting on a monitor, not on the user — it carries no attention
@@ -2768,6 +2794,9 @@ public final class AppStore: ConflictArbiter {
             + movedTombstones.map {
                 SessionSummary($0, pendingApprovalCount: 0, movedTo: movedDestination(for: $0))
             })
+        // A worker that was blocked when the app last quit is restored blocked; its supervisor's
+        // row has to say so from the first paint, since the worker itself has no row.
+        refreshAllSubagentAttention()
 
         // Recovery normalization is metadata-only. Persist it now: an on-demand session may not
         // decode during this process lifetime, so tying this write to controller installation would
@@ -10075,15 +10104,64 @@ public final class AppStore: ConflictArbiter {
         for request in ownPending ?? persistedPendingApprovals[sessionID] ?? [] {
             byID[request.id] = request
         }
+        for request in subagentApprovals(for: sessionID) { byID[request.id] = request }
+        return visibleApprovals(Array(byID.values)).sorted(by: Self.approvalQueueOrder)
+    }
+
+    /// The worker half of `presentedApprovals` on its own: every still-visible request raised by
+    /// `sessionID`'s spawn tree, in the same stable queue order. Split out because the sidebar
+    /// needs the *count* of these on every parent row (`SessionSummary.subagentApprovalCount`),
+    /// not just on the open chat — a blocked worker has no row of its own to light up.
+    private func subagentApprovals(for sessionID: SessionID) -> [ApprovalRequest] {
+        var byID: [ApprovalID: ApprovalRequest] = [:]
         for worker in subagentSummaries(for: sessionID) {
             for request in persistedPendingApprovals[worker.id] ?? [] {
                 byID[request.id] = request
             }
         }
-        return visibleApprovals(Array(byID.values)).sorted {
-            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
-            return $0.id.rawValue < $1.id.rawValue
-        }
+        guard !byID.isEmpty else { return [] }
+        return visibleApprovals(Array(byID.values)).sorted(by: Self.approvalQueueOrder)
+    }
+
+    /// Oldest first, id as the tiebreak — so several workers asking at once produce one stable
+    /// queue rather than a set-ordered shuffle that reorders on every rebuild.
+    private static func approvalQueueOrder(_ a: ApprovalRequest, _ b: ApprovalRequest) -> Bool {
+        if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+        return a.id.rawValue < b.id.rawValue
+    }
+
+    /// Refresh the "a worker of mine is blocked on you" markers on the chats that present
+    /// `workerID`'s requests — its direct spawner and its lineage root, matching which sessions
+    /// `presentedApprovals` projects it into. A no-op for a chat that isn't a worker.
+    private func refreshSubagentAttention(from workerID: SessionID) {
+        guard let worker = summaries.first(where: { $0.id == workerID }), worker.isSubagent
+        else { return }
+        refreshSubagentAttention(of: [worker.spawnedBySessionID, worker.rootSpawnedBySessionID])
+    }
+
+    private func refreshSubagentAttention(of sessionIDs: [SessionID?]) {
+        for sessionID in Set(sessionIDs.compactMap { $0 }) { refreshSubagentAttention(of: sessionID) }
+    }
+
+    /// Recompute one chat's worker-block markers from its workers' pending sets and publish the
+    /// row if they moved. Routed through `upsertSummary`, so the supervisor row picks up the
+    /// attention wash *and* the blocked/quiet cue the hidden worker can't raise itself.
+    private func refreshSubagentAttention(of sessionID: SessionID) {
+        guard let index = summaries.firstIndex(where: { $0.id == sessionID }) else { return }
+        let requests = subagentApprovals(for: sessionID)
+        var updated = summaries[index]
+        updated.subagentApprovalCount = requests.count
+        updated.subagentQuestionCount = SessionSummary.questionCount(of: requests.first)
+        guard updated != summaries[index] else { return }
+        upsertSummary(updated)
+    }
+
+    /// Recompute the worker-block markers across the whole list — for bulk loads (launch
+    /// recovery), where per-worker refreshes would each rescan every summary.
+    private func refreshAllSubagentAttention() {
+        refreshSubagentAttention(
+            of: summaries.filter(\.isSubagent)
+                .flatMap { [$0.spawnedBySessionID, $0.rootSpawnedBySessionID] })
     }
 
     /// The worker title shown above a request that has been projected into its parent chat.
@@ -10108,8 +10186,12 @@ public final class AppStore: ConflictArbiter {
     /// Record that the local user just answered `id`, and retire its card now. The authoritative
     /// `approvalResolved` clears the record when it lands (see `ingestUI` / the remote stream).
     private func markApprovalAnswered(_ id: ApprovalID) {
+        // Captured before the removal: an answered *worker* request has to stop counting against
+        // its supervisor's row now too, or the sidebar keeps pulsing through the round-trip.
+        let owner = openApprovals.first { $0.id == id }?.sessionID
         answeredApprovalIDs.insert(id)
         openApprovals.removeAll { $0.id == id }
+        if let owner { refreshSubagentAttention(from: owner) }
     }
 
     /// Undo `markApprovalAnswered` after the answer failed to reach the backend, so the card
@@ -10122,6 +10204,9 @@ public final class AppStore: ConflictArbiter {
         // Refresh its cached pending set, then rebuild the whole parent queue so a failed reply
         // restores the exact worker card the user just acted on.
         persistedPendingApprovals[snapshot.session.id] = snapshot.pendingApprovals
+        // The row markers were retired alongside the card in `markApprovalAnswered`; put them back
+        // for the same reason the card comes back.
+        refreshSubagentAttention(from: snapshot.session.id)
         guard sessionID == openSessionID else { return }
         openApprovals = presentedApprovals(for: sessionID)
     }
@@ -10780,7 +10865,13 @@ public final class AppStore: ConflictArbiter {
         try? FileManager.default.removeItem(
             at: SessionStorageArchiver.archiveURL(forSessionDir: sessionDir))
         await mirrorStore.remove(id)
+        // Which chats presented this one's requests, read while its row still exists.
+        let presenters = summaries.first { $0.id == id }
+            .map { [$0.spawnedBySessionID, $0.rootSpawnedBySessionID] } ?? []
         summaries.removeAll { $0.id == id }
+        // Deleting a blocked worker retires its requests with it — drop them from the supervisor
+        // row's markers, which would otherwise pulse for a chat that no longer exists.
+        refreshSubagentAttention(of: presenters)
         updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
         broadcastSessionListChanged()
@@ -11580,16 +11671,21 @@ public final class AppStore: ConflictArbiter {
         // worker viewer. Child ingestion normally has no reason to touch the selected chat's
         // display state, so explicitly rebuild the parent's lightweight request queue whenever
         // the child's pending set changes. Prose/tool streaming stays on the existing fast path.
-        if batch.contains(where: {
+        let approvalsChanged = batch.contains(where: {
             if case .approvalRequested = $0.kind { return true }
             if case .approvalResolved = $0.kind { return true }
             return false
-        }), let openID = openSessionID, openID != sessionID, openHostID == nil,
+        })
+        if approvalsChanged, let openID = openSessionID, openID != sessionID, openHostID == nil,
            subagentSummaries(for: openID).contains(where: { $0.id == sessionID })
         {
             let approvals = presentedApprovals(for: openID)
             if openApprovals != approvals { openApprovals = approvals }
         }
+        // …and the same change on the *sidebar* side, which needs it for every parent, not just an
+        // open one: a blocked worker is hidden from the list, so its supervisor's row is the only
+        // place the run can read as "waiting on you".
+        if approvalsChanged { refreshSubagentAttention(from: sessionID) }
         // The Subagents panel's live line: what this worker is doing *right now*, folded out of the
         // batch we already have in hand. Workers only — a chat you're looking at narrates itself in
         // the transcript, and a value written per streamed chunk for every session would wake every
@@ -12859,22 +12955,25 @@ public final class AppStore: ConflictArbiter {
         // Any transition *out* of blocked clears it; opening the chat clears it separately
         // (`openSessionID`'s `didSet`).
         if new == .blocked {
-            if s.id != openSessionID { updateAlarm(adding: s.id) }
+            if s.id != openSessionID, Self.announcesCue(for: s) { updateAlarm(adding: s.id) }
         } else if old == .blocked {
             updateAlarm(clearing: s.id)
         }
 
+        guard Self.announcesCue(for: s) else { return }
         switch new {
-        case .done:
-            if Self.shouldPlayDoneSound(for: s) { chatStatusSoundHook?(.done) }
+        case .done: chatStatusSoundHook?(.done)
         case .blocked: chatStatusSoundHook?(.blocked)
         case .quiet, .pending: break
         }
     }
 
-    /// A subagent's parent owns the user-facing completion cue. Muting only this edge avoids a
-    /// burst of sounds as a fan-out settles while preserving a worker's blocked/approval cue.
-    nonisolated static func shouldPlayDoneSound(for summary: SessionSummary) -> Bool {
+    /// Whether a chat announces its own cues. A subagent doesn't: its parent owns the
+    /// user-facing sound and alarm for the whole fan-out — the worker has no sidebar row, and its
+    /// requests are answered in the parent's composer, which carries the matching
+    /// `subagentApprovalCount` markers. Muting here is what keeps a blocked worker to one cue
+    /// (the parent's) instead of two, and a settling fan-out to one "done" instead of a burst.
+    nonisolated static func announcesCue(for summary: SessionSummary) -> Bool {
         !summary.isSubagent
     }
 
