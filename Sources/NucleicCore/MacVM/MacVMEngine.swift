@@ -131,6 +131,12 @@ public actor MacVMEngine {
     /// is handed a factory-fresh guest while still believing its work survived. An os_log line is not
     /// a contract — whoever was promised the state has to be told it's gone.
     private var restoreFailures: [String: String] = [:]
+    /// Managed Git env for each guest that has had the key installed, keyed by name — see
+    /// ``MacVMEngine/gitCredentialEnv(name:)``. Installing writes files into the guest, so it happens
+    /// once per VM and the resulting env is replayed onto every later exec. `[:]` is a legitimate
+    /// cached value (Managed Git is off), which is why absence rather than emptiness means "not yet
+    /// installed". Dropped with the rest of the VM's state when it stops, so a fresh clone re-installs.
+    var gitCredentialEnvCache: [String: [String: String]] = [:]
     /// In-flight boots keyed by name, so concurrent `ensureRunning` for the SAME name join the one
     /// boot instead of racing into a second `VZVirtualMachine` on the same writable disk. Also counted
     /// toward the concurrency ceiling so a burst of distinct-name boots can't overshoot it.
@@ -595,6 +601,10 @@ public actor MacVMEngine {
         guard let entry = live[name] else { return }
         live[name] = nil
         pauseFrames[name] = nil
+        // The guest is gone, and `/tmp` doesn't survive its next boot — so the Managed Git key it
+        // held is gone too. Forget the env or the reboot would run with paths that no longer exist.
+        // (Deliberately NOT cleared on suspend-to-disk: that restores the guest's whole filesystem.)
+        gitCredentialEnvCache[name] = nil
         syncBackgroundActivity()
         signalSlotFreed()
         emitRegistryChanged()
@@ -658,6 +668,11 @@ public actor MacVMEngine {
         name: String, workdir: String?, env: [String: String], argv: [String]
     ) async throws -> any ProcessHandle {
         let body = argv.map(Self.shQuote).joined(separator: " ")
+        // Agent-run command: give it Nucleic's Managed Git identity, installing the key into the guest
+        // on first use. The caller's own env wins, so a call site that provisioned explicitly keeps its
+        // configuration. See ``gitCredentialEnv(name:)``.
+        var env = env
+        env.merge(await gitCredentialEnv(name: name)) { existing, _ in existing }
         return try await execHandle(name: name, workdir: workdir, env: env, remoteBody: body)
     }
 
@@ -681,6 +696,12 @@ public actor MacVMEngine {
         name: String, command: String, workdir: String?, env: [String: String] = [:],
         tap: Bool = false, timeoutNanos: UInt64? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        // Managed Git for the user-facing tool path only. `tap` is exactly the "this is a real
+        // `mac_vm_exec`/`linux_vm_exec`" discriminator (internal housekeeping leaves it false), so a VM
+        // booted only for probes or a screenshot never has the key written into it. The caller's own env
+        // wins. See ``gitCredentialEnv(name:)``.
+        var env = env
+        if tap { env.merge(await gitCredentialEnv(name: name)) { existing, _ in existing } }
         let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
         guard tap else {
             // Untapped (internal) run: just drain both streams concurrently, no background-log echo.
@@ -819,6 +840,7 @@ public actor MacVMEngine {
         #endif
         live[name] = nil
         pauseFrames[name] = nil
+        gitCredentialEnvCache[name] = nil  // see `handleGuestStopped`
         clearBackgroundLog(name: name)
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
@@ -1248,7 +1270,9 @@ public actor MacVMEngine {
     ///
     /// Each exec gets its OWN vsock connection (the agent listener is one thread per connection), so a
     /// multi-minute build never blocks the control channel and concurrent execs don't interfere.
-    private func execHandle(
+    /// `internal` rather than `private` so ``MacVMEngine/installGuestSecrets(name:from:)`` can dispatch
+    /// the Managed Git install without going through `run`, which would recurse back into it.
+    func execHandle(
         name: String, workdir: String?, env: [String: String], remoteBody: String
     ) async throws -> any ProcessHandle {
         #if arch(arm64)

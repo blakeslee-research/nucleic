@@ -546,7 +546,16 @@ public actor NvrsionTrunk {
             // is the merge-base not advancing this round — the next promote re-squashes (idempotent,
             // content-based), shipping nothing for already-shipped files. The clean-merge path is
             // unchanged, so base→trunk propagation still happens whenever the resync merges cleanly.
-            let resync = try? await git.run(["merge", "--no-edit", base], in: trunkPath)
+            // A non-fast-forward resync writes a merge commit, so it takes the same commit config as
+            // the five `commit` sites around it — `.forceOff` included, so that without a managed key
+            // the merge stays deterministically unsigned rather than picking up the host's ambient
+            // signing key. (`GitRunner` would otherwise auto-provision this with the `.ambient`
+            // default, which is right for a session branch but not for the internal trunk.)
+            let (resyncFlags, resyncEnv, resyncCleanup) =
+                GitHubCredentialProvisioner.commitConfig(unsignedFallback: .forceOff)
+            defer { resyncCleanup() }
+            let resync = try? await git.run(
+                resyncFlags + ["merge", "--no-edit", base], in: trunkPath, env: resyncEnv)
             if resync?.ok != true {
                 // `merge --abort` restores the working tree + index to pre-merge HEAD (no commits
                 // touched); a no-op "no merge to abort" when the merge was merely refused (dirty tree).
