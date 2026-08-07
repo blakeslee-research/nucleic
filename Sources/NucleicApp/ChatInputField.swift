@@ -216,7 +216,15 @@ struct ChatInputField: NSViewRepresentable {
         // event — so the height pass (a full `ensureLayout`) runs only when this update
         // actually replaced the text. Typing recomputes via `textDidChange`, and window
         // resizes via the scroll view's `onLayout`; nothing else can change the height.
-        if textChanged { context.coordinator.recomputeHeight() }
+        //
+        // This path only ever fires for a *replacement* the user didn't type — a chat
+        // switch, a reverted message, a clear-after-send, a mesh draft landing — never for
+        // organic growth while typing. Write the resulting height back without animation:
+        // the ancestor `.animation(value: composerHeight)` in `SessionDetailView` otherwise
+        // still applies its spring to a same-frame write, and an unrelated timing race with
+        // that view's own settle window intermittently let a session switch's height jump
+        // ride the spring, visibly sliding the field instead of snapping to the new chat's.
+        if textChanged { context.coordinator.recomputeHeight(animated: false) }
     }
 
     /// Push the current SwiftUI-side configuration onto the text view. Called from
@@ -326,7 +334,12 @@ struct ChatInputField: NSViewRepresentable {
 
         /// Report the fitted height: one line at rest, growing with the text, capped
         /// at half the window's height (beyond which the text view scrolls).
-        func recomputeHeight() {
+        ///
+        /// `animated` distinguishes organic growth (typing, a window resize) — which should
+        /// ride whatever spring the caller has armed for `composerHeight` — from a height
+        /// change caused by text the user didn't type (see the `updateNSView` call site),
+        /// which must snap instantly regardless of that ambient animation.
+        func recomputeHeight(animated: Bool = true) {
             guard let textView,
                   let layoutManager = textView.layoutManager,
                   let container = textView.textContainer else { return }
@@ -364,7 +377,16 @@ struct ChatInputField: NSViewRepresentable {
             // Defer the binding write: recompute can fire from inside a SwiftUI
             // update (updateNSView) or AppKit layout pass.
             DispatchQueue.main.async { [weak self] in
-                self?.parent.height = clamped
+                guard let self else { return }
+                guard animated else {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        self.parent.height = clamped
+                    }
+                    return
+                }
+                self.parent.height = clamped
             }
         }
     }
