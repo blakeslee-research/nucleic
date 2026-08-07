@@ -213,4 +213,116 @@ struct OrchestraRebindTests {
         #expect(message.contains("was not spawned by this supervisor"))
         #expect(turns.get()[workerID] == 1)
     }
+
+    /// A worker is dispatched for one task and one task only (LOCKING §11.6). Adjacent work in the
+    /// same subsystem is still a different task, so re-binding under a different label is refused —
+    /// and the supervisor's recourse, an ordinary spawn, hands back a genuinely separate worker
+    /// rather than the accumulated context it tried to recycle.
+    @Test func rebindUnderADifferentTaskIsDeniedAndNewWorkIsGivenANewWorker() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let turns = LockedBox<[SessionID: Int]>([:])
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
+            transcriptsDir: URL(fileURLWithPath: repo.container).appendingPathComponent("transcripts"),
+            now: now, backendFactory: { Self.backend(for: $0, turns: turns) })
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let supervisorID = try await store.createSession(
+            in: project, title: "supervisor", effort: OrchestrationMode.effortSentinel)
+        let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
+
+        let spawned = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "audit the parser", prompt: "find the bugs"),
+            parent: supervisor, project: project)
+        guard case .spawned(let workerID, _, _) = spawned else {
+            Issue.record("expected initial worker spawn, got \(spawned)")
+            return
+        }
+        await waitFor {
+            store.summaries.first { $0.id == workerID }?.disposition == .completed
+        }
+        await waitFor { !store.hasLiveOrchestraWorkers(supervisorID) }
+
+        let denied = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(
+                task: "fix the parser", prompt: "now apply the fixes you found",
+                rebindWorkerID: workerID),
+            parent: supervisor, project: project)
+        guard case .denied(let message) = denied else {
+            Issue.record("expected mismatched-task rebind denial, got \(denied)")
+            return
+        }
+        // The denial has to be actionable: it names both labels so the supervisor can see which
+        // task the worker actually holds, and points at the spawn that does what it wanted.
+        #expect(message.contains("audit the parser"))
+        #expect(message.contains("fix the parser"))
+        #expect(message.contains("nucleic_subagent"))
+        #expect(turns.get()[workerID] == 1)
+
+        let replacement = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "fix the parser", prompt: "apply the fixes"),
+            parent: supervisor, project: project)
+        guard case .spawned(let replacementID, _, _) = replacement else {
+            Issue.record("expected a fresh worker for the new task, got \(replacement)")
+            return
+        }
+        #expect(replacementID != workerID)
+        await waitFor {
+            store.summaries.first { $0.id == replacementID }?.disposition == .completed
+        }
+        #expect(turns.get()[workerID] == 1)
+        #expect(turns.get()[replacementID] == 1)
+    }
+
+    /// The gate is equality under light normalization, not string identity. Whitespace and case are
+    /// how the *same* label gets retyped a turn later, and stranding a legitimate recovery over a
+    /// stray capital would be a worse failure than the recycling the rule exists to stop.
+    @Test func rebindAcceptsTheSameTaskRetypedWithDifferentCaseAndSpacing() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let turns = LockedBox<[SessionID: Int]>([:])
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
+            transcriptsDir: URL(fileURLWithPath: repo.container).appendingPathComponent("transcripts"),
+            now: now, backendFactory: { Self.backend(for: $0, turns: turns) })
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let supervisorID = try await store.createSession(
+            in: project, title: "supervisor", effort: OrchestrationMode.effortSentinel)
+        let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
+
+        let spawned = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(task: "audit the parser", prompt: "find the bugs"),
+            parent: supervisor, project: project)
+        guard case .spawned(let workerID, _, _) = spawned else {
+            Issue.record("expected initial worker spawn, got \(spawned)")
+            return
+        }
+        await waitFor {
+            store.summaries.first { $0.id == workerID }?.disposition == .completed
+        }
+        await waitFor { !store.hasLiveOrchestraWorkers(supervisorID) }
+        await store.teardownOrchestra(supervisor: supervisorID)
+
+        let rebound = await store.spawnOrchestraSubagent(
+            OrchestraSubagentRequest(
+                task: "  Audit   The Parser ", prompt: "one clarification on your report",
+                rebindWorkerID: workerID),
+            parent: supervisor, project: project)
+        guard case .spawned(let reboundID, _, _) = rebound else {
+            Issue.record("expected the same task to rebind, got \(rebound)")
+            return
+        }
+        #expect(reboundID == workerID)
+        let result = await store.superviseOrchestra(supervisor: supervisorID)
+        #expect(result.events.contains { event in
+            if case .completed(let id, _, _, _, let output) = event {
+                return id == workerID && output == "worker reply 2"
+            }
+            return false
+        })
+        #expect(turns.get()[workerID] == 2)
+        #expect(store.subagentSummaries(for: supervisorID).map(\.id) == [workerID])
+    }
 }

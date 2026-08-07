@@ -2359,11 +2359,19 @@ public actor MCPApprovalServer {
                         + "worker model, and routes it through Nucleic Control/sandboxing, tracking "
                         + "its transcript and approvals. NON-BLOCKING: it returns as soon as the "
                         + "worker starts, with a `worker_id` to track it — it does NOT wait "
-                        + "for the worker to finish. To continue one of THIS supervisor chat's "
-                        + "existing worker conversations after a system crash or chat restart, pass "
-                        + "its prior `worker_id`; Nucleic re-binds that chat to the new live "
-                        + "supervision channel and sends `prompt` as its next turn instead of "
-                        + "creating a blank worker. Otherwise omit `worker_id`. Pass `task`: a short "
+                        + "for the worker to finish. ONE WORKER, ONE TASK: every task, and every "
+                        + "new request or event that arrives mid-run, gets its own newly created "
+                        + "worker — never a second task to a worker that already exists, however "
+                        + "related the work (same file, same subsystem, obvious next step). "
+                        + "`worker_id` continues THE SAME task a worker already has and nothing "
+                        + "else: pass one of THIS supervisor chat's prior `worker_id`s, with the "
+                        + "SAME `task` label it was dispatched with, to resume a task cut short by "
+                        + "a crash or chat restart or to follow up directly on that worker's own "
+                        + "output; Nucleic re-binds that chat to the new live supervision channel "
+                        + "and sends `prompt` as its next turn instead of creating a blank worker. "
+                        + "A re-bind naming a different task is REFUSED — spawn a new worker for it "
+                        + "and put whatever it needs from the earlier one in its prompt. Otherwise "
+                        + "omit `worker_id`. Pass `task`: a short "
                         + "label, and `prompt`: "
                         + "the complete self-contained instructions the worker should execute; "
                         + "`files`: the write scope it is allowed (required for any worker that "
@@ -2424,13 +2432,29 @@ public actor MCPApprovalServer {
                 if isSupervisor {
                     subagentProperties["files"] = Self.fileScopeSchema
                     subagentProperties.merge(Self.taskIntentProperties) { current, _ in current }
+                    // For a supervisor the label is not just a caption: it is the worker's
+                    // identity, and the only thing a later re-bind is checked against
+                    // (LOCKING §11.6). Say so here as well as under `worker_id`, since this is
+                    // the field being filled in at spawn time, long before the re-bind exists.
+                    subagentProperties["task"] = .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Short label for the worker session, naming the one task it is being "
+                                + "dispatched for. It is that worker's identity for the rest of "
+                                + "its life: re-binding it later with `worker_id` requires this "
+                                + "same label."),
+                    ])
                     subagentProperties["worker_id"] = .object([
                         "type": .string("string"),
                         "description": .string(
-                            "Optional id of an existing worker chat spawned by this supervisor. "
-                                + "Pass it after a crash/restart to continue that worker's existing "
-                                + "conversation and re-bind it to this supervision loop; omit to "
-                                + "create a new worker."),
+                            "Optional id of an existing worker chat spawned by this supervisor, to "
+                                + "continue THE SAME task it already has — resuming a task cut "
+                                + "short by a crash or chat restart, or following up directly on "
+                                + "that worker's own output. Pass the SAME `task` label it was "
+                                + "dispatched with: Nucleic refuses the re-bind when `task` names "
+                                + "different work, and a worker is never reused for a second task "
+                                + "however related. Omit to create a new worker — which is what "
+                                + "every new task and event gets."),
                     ])
                 }
                 // `purpose` is required of a supervisor: stating it is the whole point of asking,

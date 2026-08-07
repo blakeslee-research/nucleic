@@ -324,6 +324,11 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
     /// this after a host crash or supervisor-chat restart: the worker keeps its native conversation
     /// context and transcript, but is registered in the supervisor's new live coordinator before its
     /// next turn starts. `nil` is the ordinary fresh-spawn path.
+    ///
+    /// Only ever continues the task that worker already has — `task` must name it, and
+    /// `AppStore.rebindOrchestraSubagent` refuses the re-bind otherwise (LOCKING §11.6). A second,
+    /// merely-related task is new work and gets a new worker, so this is not a way to spend an
+    /// existing worker's accumulated context.
     public let rebindWorkerID: SessionID?
 
     public init(

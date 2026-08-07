@@ -1209,6 +1209,51 @@ the supervisor already holds every lock in the fan-out (§11.1) and its workers 
 its checkout, so a grant only redistributes access the supervisor has all along — exactly like the
 `files` it named at spawn time.
 
+### 11.6 One worker, one task (2026-08-07)
+
+**A worker chat is only ever re-bound to continue its own task.** Re-bind exists because
+`OrchestraWorkerCoordinator` is torn down at the end of every supervisor turn: a worker that
+outlives that turn — through a host crash, a chat restart, or simply a supervisor that came back
+for its answer — has a live conversation but no live supervision channel, and passing its
+`worker_id` to `nucleic_subagent` re-registers it. What it is *not* is a way to spend a worker's
+accumulated context on the next piece of work. A supervisor that has read a worker's transcript is
+strongly drawn to do exactly that — the worker already has the file open, already knows the
+subsystem, and spawning costs a model call — and the result is one long-lived chat accreting
+unrelated tasks, with the write scope, batch tally, and Subagents row of the first one.
+
+So the task label is the worker's identity:
+
+- **It is recorded at spawn and never rewritten.** `Session.orchestraTask` (column
+  `session.orchestra_task`, migration `v41-orchestra-task`) holds the label exactly as the
+  supervisor wrote it, trimmed. It is persisted rather than derived from the session title because
+  the title is a display concern the user may edit, while this is a contract — and because re-bind
+  exists to survive a crash, so the check has to outlive the in-memory coordinator that a crash
+  destroys.
+- **A re-bind must name the same task.** `AppStore.rebindOrchestraSubagent` compares the incoming
+  `task` against it and denies a mismatch, quoting the original label back and pointing at spawning
+  a new worker with the context it needs in its prompt. An empty label is refused for the same
+  reason: it names nothing.
+- **The comparison is equality under light normalization** (`AppStore.sameOrchestraTask`:
+  whitespace collapsed, case folded). Whitespace and capitalization are how the *same* label gets
+  retyped, so tolerating them avoids refusing a genuine recovery over a stray capital. Nothing
+  fuzzier — "similar enough" matching is precisely the recycling this rule exists to stop, and a
+  refusal is cheap.
+- **Workers spawned before the column existed fall back to their title.** Their `orchestra_task` is
+  NULL, so the gate compares `orchestraWorkerTitle(for: task)` against the stored title — the same
+  label produced that title — which keeps a fan-out that was in flight across the upgrade
+  recoverable.
+
+A worker that returns stays available for a direct follow-up on that same task (its patch broke the
+build, its report needs one thing clarified); that is continuing the task, not starting another.
+Everything else — a new request, a follow-on decision, an event arriving mid-run, the obvious next
+step in the same file — gets a newly created worker.
+
+Mechanical enforcement can only key on task identity, so a supervisor could still pass the *same*
+label with a prompt about different work. The prompt wording carries that last mile:
+`OrchestrationMode.consentPrompt` and the `nucleic_subagent` tool description both state the rule,
+and both say the check exists — a model that knows a mismatched label is refused spawns a new
+worker rather than relabeling to slip past it.
+
 ---
 
 ## 12. Rollout / phasing

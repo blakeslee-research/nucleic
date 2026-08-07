@@ -93,6 +93,13 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Placement inside an independent Orchestra delegation-plan batch. Nil for ordinary workers,
     /// direct subagent spawns, and sequence steps.
     public var orchestraBatch: OrchestraBatchPlacement?
+    /// The exact task label an Orchestra worker was dispatched with, recorded at spawn and never
+    /// rewritten. It is the worker's identity: `AppStore.rebindOrchestraSubagent` re-binds a
+    /// persisted worker chat only when the incoming `task` matches this, so a supervisor cannot
+    /// recycle a worker's accumulated context for a second, merely-related task (LOCKING §11.6).
+    /// Persisted rather than derived from `title` because the title is a display concern the user
+    /// may edit, while this is a contract. `nil` for user-started chats and non-Orchestra sessions.
+    public var orchestraTask: String?
     /// Model alias or full id passed via `--model` (nil = CLI default).
     public var model: String?
     /// Reasoning effort passed via `--effort` (low/medium/high/xhigh/max; nil = default).
@@ -250,6 +257,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         rootSpawnedBySessionID: SessionID? = nil,
         orchestraSequence: OrchestraSequencePlacement? = nil,
         orchestraBatch: OrchestraBatchPlacement? = nil,
+        orchestraTask: String? = nil,
         model: String? = nil,
         effort: String? = nil,
         routedPurpose: String? = nil,
@@ -306,6 +314,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.rootSpawnedBySessionID = rootSpawnedBySessionID
         self.orchestraSequence = orchestraSequence
         self.orchestraBatch = orchestraBatch
+        self.orchestraTask = orchestraTask
         self.model = model
         self.effort = effort
         self.routedPurpose = routedPurpose

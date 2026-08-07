@@ -412,6 +412,14 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // columns. Existing workers stay as ungrouped rows.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN orchestra_batch TEXT;")
         }
+        migrator.registerMigration("v41-orchestra-task") { db in
+            // The exact task label an Orchestra worker was dispatched with — the identity a
+            // re-bind must match (LOCKING §11.6). Durable because re-binding exists to survive a
+            // crash or chat restart, so the check has to outlive the in-memory coordinator.
+            // Workers spawned before this column exists read NULL and fall back to their title,
+            // which the same label produced.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN orchestra_task TEXT;")
+        }
         return migrator
     }
 
@@ -766,6 +774,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var root_spawned_by_session_id: String?
     var orchestra_sequence: String?
     var orchestra_batch: String?
+    var orchestra_task: String?
     var model: String?
     var effort: String?
     var routed_purpose: String?
@@ -827,6 +836,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         orchestra_batch = s.orchestraBatch.flatMap {
             (try? JSONEncoder().encode($0)).map { String(decoding: $0, as: UTF8.self) }
         }
+        orchestra_task = s.orchestraTask
         model = s.model
         effort = s.effort
         routed_purpose = s.routedPurpose
@@ -895,6 +905,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
                 try? JSONDecoder().decode(
                     OrchestraBatchPlacement.self, from: Data(json.utf8))
             },
+            orchestraTask: orchestra_task,
             model: model,
             effort: effort,
             routedPurpose: routed_purpose,

@@ -8817,6 +8817,7 @@ public final class AppStore: ConflictArbiter {
         inheritWorktreeFrom: Session? = nil,
         orchestraSequence: OrchestraSequencePlacement? = nil,
         orchestraBatch: OrchestraBatchPlacement? = nil,
+        orchestraTask: String? = nil,
         onRegistered: (@MainActor (SessionID) -> Void)? = nil
     ) async throws -> SessionID {
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
@@ -8936,6 +8937,7 @@ public final class AppStore: ConflictArbiter {
             rootSpawnedBySessionID: spawnedByRoot,
             orchestraSequence: orchestraSequence,
             orchestraBatch: orchestraBatch,
+            orchestraTask: orchestraTask,
             model: resolvedModel, effort: resolvedEffort ?? defaultEffort,
             routedPurpose: routing?.purpose.rawValue,
             routedLevel: routing?.level.rawValue,
@@ -9395,7 +9397,11 @@ public final class AppStore: ConflictArbiter {
                 routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
                 spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent,
-                orchestraSequence: sequence, orchestraBatch: batch)
+                orchestraSequence: sequence, orchestraBatch: batch,
+                // The task label is this worker's identity for the rest of its life: a later
+                // re-bind is refused unless it names the same task (LOCKING §11.6). Stored raw,
+                // as the supervisor wrote it, so a denial can quote it back verbatim.
+                orchestraTask: request.task.trimmingCharacters(in: .whitespacesAndNewlines))
         } catch {
             return (nil, "Worker session could not be created: \(error)")
         }
@@ -9452,6 +9458,14 @@ public final class AppStore: ConflictArbiter {
     /// callers cannot adopt another supervisor's worker merely by learning its id. This is the
     /// restart-recovery counterpart to ``spawnOrchestraSubagent`` — it creates no session and keeps
     /// the worker's transcript/provider context intact.
+    ///
+    /// **One worker, one task** (LOCKING §11.6). A re-bind continues the task the worker was
+    /// already given; it is not a way to spend a worker's accumulated context on a second piece of
+    /// work. So the incoming `task` must name the same task the worker was dispatched with, and a
+    /// mismatch is refused with a pointer at spawning a new worker instead. Everything a supervisor
+    /// legitimately re-binds for — resuming after a crash or chat restart, a direct follow-up on
+    /// this worker's own output — carries the same label; anything that needs a different label is
+    /// a different task and deserves its own worker.
     private func rebindOrchestraSubagent(
         _ request: OrchestraSubagentRequest, parent: Session, project: Project
     ) async -> OrchestraSubagentResult {
@@ -9461,6 +9475,13 @@ public final class AppStore: ConflictArbiter {
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
             return .denied(message: "Worker prompt is required when re-binding a worker chat.")
+        }
+        let task = request.task.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !task.isEmpty else {
+            return .denied(
+                message: "A `task` is required to re-bind a worker chat: it must name the same "
+                    + "task the worker was dispatched with. Omit `worker_id` to start a new "
+                    + "worker for new work.")
         }
         guard let summary = summaries.first(where: { $0.id == workerID }) else {
             return .denied(message: "No persisted worker chat \(workerID.rawValue) exists.")
@@ -9486,14 +9507,30 @@ public final class AppStore: ConflictArbiter {
                 message: "The worker no longer shares this supervisor's working tree and cannot "
                     + "be re-bound safely.")
         }
+        // The task gate. `orchestraTask` is the label recorded at spawn; a worker created before
+        // that column existed reads nil, so fall back to its title, which the same label produced
+        // through `orchestraWorkerTitle` — matching the incoming label the same way keeps a
+        // fan-out that was in flight across the upgrade recoverable.
+        let originalTask = snapshot.session.orchestraTask?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchesTask = originalTask.map { Self.sameOrchestraTask(task, $0) }
+            ?? (Self.orchestraWorkerTitle(for: task) == summary.title)
+        guard matchesTask else {
+            let named = (originalTask?.isEmpty == false) ? originalTask! : summary.title
+            return .denied(
+                message: "Worker \(workerID.rawValue) was dispatched for “\(named)”, not "
+                    + "“\(task)”. A worker chat is only ever re-bound to continue its own task — "
+                    + "recovering it after a crash or restart, or following up directly on what it "
+                    + "produced. This is different work, however related: call `nucleic_subagent` "
+                    + "again WITHOUT `worker_id` to start a new worker for it, and put any context "
+                    + "it needs from “\(named)” in its prompt.")
+        }
 
         let briefing = Self.orchestraScopeBriefing(request.files)
         let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
-        let task = request.task.trimmingCharacters(in: .whitespacesAndNewlines)
         let coordinator = orchestraCoordinator(for: parent.id)
         orchestraWorkerScopes[workerID] = request.files
-        await coordinator.register(
-            workerID: workerID, task: task.isEmpty ? summary.title : task, batch: request.batch)
+        await coordinator.register(workerID: workerID, task: task, batch: request.batch)
         // An explicitly archived worker can still be reactivated by its supervisor. Bring the same
         // chat back before its resumed turn so snapshots, activity, and resources all read as live.
         if summary.archived { await setSessionArchived(workerID, false) }
@@ -10067,6 +10104,20 @@ public final class AppStore: ConflictArbiter {
         for workerID in liveWorkers {
             orchestraWorkerRunTasks[workerID]?.cancel()
         }
+    }
+
+    /// Whether two Orchestra task labels name the same task (LOCKING §11.6). Deliberately an
+    /// equality test under light normalization — whitespace and letter case are how the *same*
+    /// label gets retyped, so tolerating them avoids refusing a genuine recovery over a stray
+    /// capital. Nothing fuzzier: "similar enough" matching is precisely the recycling the rule
+    /// exists to stop, and a refusal is cheap (the supervisor spawns a fresh worker).
+    static func sameOrchestraTask(_ lhs: String, _ rhs: String) -> Bool {
+        func normalized(_ value: String) -> String {
+            value.split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+                .lowercased()
+        }
+        return !lhs.isEmpty && normalized(lhs) == normalized(rhs)
     }
 
     private static func orchestraWorkerTitle(for task: String) -> String {
