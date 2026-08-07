@@ -1953,7 +1953,7 @@ private struct OrchestraExchangeCard: View {
                 remainingRunning == 0 ? "All subagents have reported." : "No new subagent updates."
             } else {
                 Self.oneLine(
-                    events.map { "\($0.task) — \(eventLabel($0.kind).lowercased())" }
+                    events.map { "\($0.task) — \(Self.eventLabel($0.kind).lowercased())" }
                         .joined(separator: ", "))
             }
         }
@@ -1961,13 +1961,21 @@ private struct OrchestraExchangeCard: View {
 
     /// Collapses a multi-line body to its first non-empty line for the one-line preview; `Text`
     /// with `lineLimit(1)` would otherwise show a leading blank line as an empty preview.
-    private static func oneLine(_ text: String) -> String? {
+    fileprivate static func oneLine(_ text: String) -> String? {
         let line = text.split(whereSeparator: \.isNewline)
             .lazy
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty }
         guard let line, !line.isEmpty else { return nil }
         return line
+    }
+
+    fileprivate static func eventLabel(_ kind: ToolCardPresentation.OrchestraExchange.Event.Kind) -> String {
+        switch kind {
+        case .question: "Question"
+        case .completed: "Report"
+        case .failed: "Failed"
+        }
     }
 
     @ViewBuilder
@@ -2005,30 +2013,11 @@ private struct OrchestraExchangeCard: View {
             } else {
                 ForEach(Array(events.enumerated()), id: \.offset) { index, event in
                     if index > 0 { Divider().overlay(accent.opacity(0.14)) }
-                    eventRow(event)
+                    OrchestraEventRow(
+                        event: event, accent: accent,
+                        workerRow: { AnyView(workerRow(workerID: $0, fallbackTask: $1)) })
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private func eventRow(_ event: ToolCardPresentation.OrchestraExchange.Event) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            workerRow(workerID: event.workerID, fallbackTask: event.task)
-            exchangeBody(
-                label: eventLabel(event.kind),
-                text: event.body,
-                danger: event.kind == .failed,
-                compact: true)
-        }
-        .padding(.vertical, 9)
-    }
-
-    private func eventLabel(_ kind: ToolCardPresentation.OrchestraExchange.Event.Kind) -> String {
-        switch kind {
-        case .question: "Question"
-        case .completed: "Report"
-        case .failed: "Failed"
         }
     }
 
@@ -2078,6 +2067,68 @@ private struct OrchestraExchangeCard: View {
             if elided > 0 { TruncatedOutputNote(elided: elided) }
         }
         .padding(.horizontal, 12).padding(.vertical, compact ? 0 : 10)
+    }
+}
+
+/// One event within a "Subagent updates" card — a worker's question, report, or failure. A
+/// supervised wave can carry a dozen of these, each a paragraph long, so like the enclosing card
+/// this collapses to a single header line (worker + one-line preview) and reveals the full body
+/// only on tap.
+private struct OrchestraEventRow: View {
+    @Environment(\.appPalette) private var palette
+    let event: ToolCardPresentation.OrchestraExchange.Event
+    let accent: Color
+    let workerRow: (SessionID, String) -> AnyView
+
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 8) {
+                workerRow(event.workerID, event.task)
+                Spacer(minLength: 6)
+                Text(eventLabel.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(
+                        event.kind == .failed ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.trailing, 12)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                expanded.toggle()  // un-animated: see ToolCallRow's tap handler
+            }
+            if expanded {
+                exchangeBody
+            } else if let preview = OrchestraExchangeCard.oneLine(event.body) {
+                Text(preview)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 12)
+            }
+        }
+        .padding(.vertical, 9)
+    }
+
+    private var eventLabel: String { OrchestraExchangeCard.eventLabel(event.kind) }
+
+    private var exchangeBody: some View {
+        // Bounded like a tool result body: a worker report can be enormous, and an uncapped Text
+        // would stall the visible segment the moment the row is expanded.
+        let (shown, elided) = TranscriptRow.cappedOutput(event.body)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(shown)
+                .font(.callout)
+                .foregroundStyle(
+                    event.kind == .failed ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            if elided > 0 { TruncatedOutputNote(elided: elided) }
+        }
+        .padding(.horizontal, 12)
     }
 }
 
