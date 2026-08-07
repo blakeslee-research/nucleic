@@ -2439,6 +2439,95 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - GitHub repos end
 
+    // MARK: - Git remotes
+
+    /// Every remote configured on `root`, in git's order — the Project Settings ▸ Remotes list.
+    /// Empty when the path isn't a repo; a settings list shows "no remotes", not an error.
+    public func gitRemotes(root: String) async -> [GitRemote] {
+        await GitRemoteManager().list(in: root)
+    }
+
+    /// `git remote add`. `false` with `lastError` set on failure (a duplicate name, an
+    /// argv-unsafe value), matching `githubPublishProject`'s convention.
+    public func addGitRemote(root: String, name: String, url: String) async -> Bool {
+        await gitRemoteMutation(root: root, failure: "Couldn’t add the remote") {
+            try await GitRemoteManager().add(name: name, url: url, in: root)
+        }
+    }
+
+    /// `git remote rename` — also rewrites the tracking refs and any branch that tracked it.
+    public func renameGitRemote(root: String, from old: String, to new: String) async -> Bool {
+        await gitRemoteMutation(root: root, failure: "Couldn’t rename the remote") {
+            try await GitRemoteManager().rename(old, to: new, in: root)
+        }
+    }
+
+    /// `git remote set-url` — repoint an existing remote.
+    public func setGitRemoteURL(root: String, name: String, url: String) async -> Bool {
+        await gitRemoteMutation(root: root, failure: "Couldn’t change the remote URL") {
+            try await GitRemoteManager().setURL(name, url: url, in: root)
+        }
+    }
+
+    /// `git remote remove`, dropping the remote's tracking refs with it.
+    public func removeGitRemote(root: String, name: String) async -> Bool {
+        await gitRemoteMutation(root: root, failure: "Couldn’t remove the remote") {
+            try await GitRemoteManager().remove(name, in: root)
+        }
+    }
+
+    /// `git fetch --prune <name>` — the one network operation in this group. Not routed through
+    /// `gitRemoteMutation` because a fetch changes no remote's identity, so it skips the GitHub
+    /// cache invalidation.
+    public func fetchGitRemote(root: String, name: String) async -> Bool {
+        do {
+            try await GitRemoteManager().fetch(name, in: root)
+            return true
+        } catch {
+            lastError = "Couldn’t fetch “\(name)”: \(AppStore.gitRemoteErrorMessage(error))"
+            return false
+        }
+    }
+
+    /// Run a remote-config mutation and, on success, invalidate everything keyed off what the
+    /// remotes *were*.
+    ///
+    /// The invalidation is the non-obvious part. `GitHubService` memoizes both "this root is repo
+    /// X" and "this root isn't GitHub at all" (`nonGitHubRoots`), so without `forget` a project
+    /// re-pointed at a different GitHub repo would keep showing the old one — or, worse, a project
+    /// that just gained a GitHub `origin` would stay permanently un-GitHub. It runs after *any*
+    /// mutation, not just ones naming `origin`, because a rename can make some other remote
+    /// become `origin`.
+    private func gitRemoteMutation(
+        root: String, failure: String, _ body: () async throws -> Void
+    ) async -> Bool {
+        do {
+            try await body()
+        } catch {
+            lastError = "\(failure): \(AppStore.gitRemoteErrorMessage(error))"
+            return false
+        }
+        await githubService?.forget(root: root)
+        githubSnapshots[root] = nil
+        await refreshGitHub(root: root)
+        return true
+    }
+
+    /// git's own stderr where there is any — it names the actual problem ("remote origin already
+    /// exists") far better than the wrapping error's `description`.
+    private static func gitRemoteErrorMessage(_ error: any Error) -> String {
+        switch error as? GitError {
+        case .commandFailed(_, _, let stderr) where !stderr.isEmpty:
+            return stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .spawnFailed(let message):
+            return message
+        default:
+            return String(describing: error)
+        }
+    }
+
+    // MARK: - Git remotes end
+
     public init(
         database: any SessionMetadataStore,
         worktrees: any WorktreeManaging,

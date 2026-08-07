@@ -445,6 +445,8 @@ struct ProjectSettingsSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
             }
 
+            ProjectRemotesSection(root: project.rootPath)
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
