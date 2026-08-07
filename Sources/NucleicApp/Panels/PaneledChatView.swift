@@ -106,9 +106,12 @@ struct PaneledChatView: View {
     }
 
     /// The Subagents header's status line: a live count of the workers this chat has spawned.
+    /// Anchored the same way the panel body is — for a worker session that's the root of its
+    /// lineage, not the worker itself — so the header never disagrees with what's shown below it.
     private var subagentsSubtitle: String {
         guard let id = session?.id else { return "No chat open" }
-        let count = store.subagentSummaries(for: id).count
+        let anchor = store.subagentAnchor(for: id)
+        let count = store.subagentSummaries(for: anchor).count
         switch count {
         case 0: return "No subagents"
         case 1: return "1 subagent"

@@ -140,13 +140,6 @@ struct SubagentsPanel: View {
                 if index < workers.count - 1 { Divider().padding(.leading, 9) }
             }
         }
-        .background(AppTheme.orchestra.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(AppTheme.orchestra.opacity(0.18), lineWidth: 1)
-        )
-        .padding(.horizontal, 5)
-        .padding(.vertical, 4)
     }
 
     /// A sequence reads as one connected unit instead of a coincidental run of rows: the header
@@ -195,13 +188,6 @@ struct SubagentsPanel: View {
                 }
             }
         }
-        .background(AppTheme.orchestra.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(AppTheme.orchestra.opacity(0.18), lineWidth: 1)
-        )
-        .padding(.horizontal, 5)
-        .padding(.vertical, 4)
     }
 
     private func waitingOnTitle(
