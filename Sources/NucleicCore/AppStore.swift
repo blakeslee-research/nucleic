@@ -872,13 +872,14 @@ public final class AppStore: ConflictArbiter {
     /// underlying API effort varies. `nil` keeps the historical fixed `xhigh`.
     public var defaultSupervisorEffort: String?
     /// The worker model for Orchestra fan-out — a SKU, or
-    /// `OrchestrationMode.intelligentWorkerModel` for **Intelligent**, which classifies each
-    /// worker's task and routes it (see `orchestraWorkerSelection`).
+    /// `OrchestrationMode.intelligentWorkerModel` for **Intelligent**, which routes each worker
+    /// from its task's purpose and effort (see `orchestraWorkerSelection`).
     public var defaultOrchestraWorkerModel: String?
     /// The Intelligence level routed workers are resolved at (set by the app from Settings). Level
-    /// is the ambition/budget knob the classifier's purpose is combined with — Orchestra's own
+    /// is the ambition/budget knob a task's purpose is combined with — Orchestra's own
     /// thoroughness lives in the supervisor and the fan-out, so workers route at the user's
-    /// ordinary default rather than being forced to the top of the ladder.
+    /// ordinary default rather than being forced to the top of the ladder. A supervisor that
+    /// states a task's `effort` overrides it for that task alone (``OrchestraTaskIntent``).
     public var defaultIntelligenceLevel: IntelligenceLevel = .fallback
     /// Whether Intelligence routing is on at all (the Settings toggle; set by the app). Off means
     /// the Mac shows its manual Model + Effort menus — and this host projects an **empty**
@@ -9204,29 +9205,42 @@ public final class AppStore: ConflictArbiter {
     /// The model + effort one worker should run at, and the routing provenance when the Intelligence
     /// router chose them.
     ///
-    /// With a SKU pinned in Settings, every worker runs it. With **Intelligent**, the worker's own
-    /// task is classified (`HeuristicPurposeClassifier` — deterministic and sub-millisecond, so it's
-    /// safe on this synchronous spawn path, unlike the model-backed layers a composer can await)
-    /// and `IntelligenceRouter` picks the model and effort that suit
-    /// *that* subtask: a typo fix lands on a cheap model, a backend feature on a strong one. That is
-    /// the whole point of the fan-out's cost story — the expensive model supervises, and each worker
-    /// costs what its own task deserves.
+    /// With a SKU pinned in Settings, every worker runs it. With **Intelligent**, `IntelligenceRouter`
+    /// picks the model and effort that suit *that* subtask: a typo fix lands on a cheap model, a
+    /// backend feature on a strong one. That is the whole point of the fan-out's cost story — the
+    /// expensive model supervises, and each worker costs what its own task deserves.
+    ///
+    /// The router's two inputs come from the supervisor whenever it stated them
+    /// (``OrchestraTaskIntent``, carried on the spawn request). It wrote the decomposition, so its
+    /// `purpose` *is* the original intent — reading it beats classifying its own prose back into a
+    /// label, which spends work re-deriving something we were handed and can only lose fidelity
+    /// against it. `HeuristicPurposeClassifier` stays as the fallback for a task that arrives without
+    /// one — a blocking (non-Orchestra) subagent, a supervisor that omitted it, an off-menu label —
+    /// and is deterministic and sub-millisecond, so it's safe on this synchronous spawn path (unlike
+    /// the model-backed layers a composer can await). The level works the same way: the supervisor's
+    /// stated effort, else the Settings-wide default.
+    ///
+    /// What the supervisor cannot state is a model. That stays entirely with the router, the only
+    /// place that can weigh the user's connected providers, pin, and live quota — see
+    /// ``OrchestraTaskIntent``.
     ///
     /// `fallbackEffort` is what a pinned-SKU worker runs at (Orchestra's `xhigh` for a supervised
     /// worker, the parent's effort for a blocking subagent); a routed worker uses the router's effort
     /// instead. Always returns a concrete SKU — the Intelligent sentinel must never reach a backend.
     func orchestraWorkerSelection(
-        task: String, prompt: String, parent: Session, fallbackEffort: String?
+        task: String, prompt: String, parent: Session, fallbackEffort: String?,
+        intent: OrchestraTaskIntent = .unspecified
     ) -> (model: String?, effort: String?, routing: RoutingNote?) {
         guard OrchestrationMode.isIntelligentWorkerModel(defaultOrchestraWorkerModel) else {
             return (defaultOrchestraWorkerModel ?? parent.model, fallbackEffort, nil)
         }
-        // The short label plus the full instructions: the label carries the supervisor's own summary
-        // of the subtask, which is often the clearest statement of what the work *is*.
-        let verdict = HeuristicPurposeClassifier.classify([task, prompt].joined(separator: "\n"))
+        // Fallback classification reads the short label plus the full instructions: the label carries
+        // the supervisor's own summary of the subtask, often the clearest statement of the work.
+        let purpose = intent.purpose
+            ?? HeuristicPurposeClassifier.classify([task, prompt].joined(separator: "\n")).purpose
         let resolution = IntelligenceRouter.route(
-            purpose: verdict.purpose,
-            level: defaultIntelligenceLevel,
+            purpose: purpose,
+            level: intent.level ?? defaultIntelligenceLevel,
             connected: connectedProviders,
             limits: intelligenceRoutingLimits,
             codexPro: isCodexPro,
@@ -9266,7 +9280,7 @@ public final class AppStore: ConflictArbiter {
         let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
         let selection = orchestraWorkerSelection(
             task: request.task, prompt: prompt, parent: parent,
-            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort)
+            fallbackEffort: OrchestrationMode.resolvedOrchestraEffort, intent: request.intent)
         let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let coordinator = orchestraCoordinator(for: parent.id)
@@ -9422,7 +9436,8 @@ public final class AppStore: ConflictArbiter {
             for task in batch.tasks {
                 let result = await spawnOrchestraSubagent(
                     OrchestraSubagentRequest(
-                        task: task.task, prompt: task.prompt, batch: batch.name, files: task.files),
+                        task: task.task, prompt: task.prompt, batch: batch.name, files: task.files,
+                        intent: task.intent),
                     parent: parent, project: project, batch: placement)
                 switch result {
                 case .spawned(let workerID, _, _):
@@ -9452,7 +9467,7 @@ public final class AppStore: ConflictArbiter {
                 let prepared = await prepareOrchestraSubagent(
                     OrchestraSubagentRequest(
                         task: task.task, prompt: task.prompt, batch: sequence.name,
-                        files: task.files),
+                        files: task.files, intent: task.intent),
                     parent: parent, project: project, sequence: placement)
                 guard let worker = prepared.worker else {
                     rejected.append(
@@ -9708,7 +9723,8 @@ public final class AppStore: ConflictArbiter {
         // Same worker-model resolution as the Orchestra spawn, so an Intelligent selection routes a
         // blocking subagent too — and, critically, so the sentinel is never passed through as a SKU.
         let selection = orchestraWorkerSelection(
-            task: request.task, prompt: prompt, parent: parent, fallbackEffort: parent.effort)
+            task: request.task, prompt: prompt, parent: parent, fallbackEffort: parent.effort,
+            intent: request.intent)
         let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let workerID: SessionID

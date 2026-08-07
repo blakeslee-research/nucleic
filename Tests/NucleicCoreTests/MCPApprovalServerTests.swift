@@ -503,6 +503,151 @@ import Testing
         #expect(blockingProps?["worker_id"] == nil)
     }
 
+    /// The supervisor states each task's purpose and effort and Nucleic routes the worker's model
+    /// from them — so both must survive the wire on both dispatch paths, and neither tool may hint
+    /// at which model a pair buys. Off-menu values parse to "unstated" rather than failing the
+    /// spawn: the classifier fallback is what catches them.
+    @Test func orchestraDispatchToolsCarrySupervisorStatedPurposeAndEffort() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let spawnedIntent = LockedBox<OrchestraTaskIntent?>(nil)
+        let plannedIntents = LockedBox<[OrchestraTaskIntent]>([])
+        await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSupervise(token: "orchestra") { _ in
+            OrchestraSuperviseResult(events: [], remainingRunning: 0)
+        }
+        await server.registerOrchestraSubagent(token: "orchestra") { call in
+            spawnedIntent.set(call.intent)
+            return .spawned(workerID: SessionID(rawValue: "w1"), title: "t", model: "m")
+        }
+        await server.registerOrchestraPlan(token: "orchestra") { call in
+            plannedIntents.set(
+                call.batches.flatMap { $0.tasks.map(\.intent) }
+                    + call.sequences.flatMap { $0.tasks.map(\.intent) })
+            return .dispatched(batches: [])
+        }
+
+        let tools = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
+            .body?["result"]?["tools"]?.arrayValue ?? [])
+        let purposeEnum = JSONValue.array(
+            PromptPurpose.classifiable.map { .string($0.classifierToken) })
+        let effortEnum = JSONValue.array(EffortLadder.efforts.map { .string($0) })
+
+        // The single-spawn tool. `purpose` is required of a supervisor — omitting it costs the
+        // inference trip this whole path exists to avoid.
+        let subagentTool = tools.first { $0["name"]?.stringValue == "nucleic_subagent" }
+        let subagentSchema = subagentTool?["inputSchema"]
+        #expect(subagentSchema?["properties"]?["purpose"]?["enum"] == purposeEnum)
+        #expect(subagentSchema?["properties"]?["effort"]?["enum"] == effortEnum)
+        #expect(subagentSchema?["required"]?.arrayValue?.contains(.string("purpose")) == true)
+        #expect(subagentSchema?["required"]?.arrayValue?.contains(.string("effort")) == false)
+
+        // …and every task of the plan tool, batches and sequences alike: one plan routinely mixes a
+        // throwaway lookup with the hard work that consumes it.
+        let planSchema = tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }?[
+            "inputSchema"]
+        for group in ["batches", "sequences"] {
+            let taskItems = planSchema?["properties"]?[group]?["items"]?["properties"]?["tasks"]?[
+                "items"]
+            #expect(taskItems?["properties"]?["purpose"]?["enum"] == purposeEnum)
+            #expect(taskItems?["properties"]?["effort"]?["enum"] == effortEnum)
+            #expect(taskItems?["required"]?.arrayValue?.contains(.string("purpose")) == true)
+        }
+
+        // The supervisor states intent, never a SKU, and is never shown what its labels resolve to
+        // — the mapping depends on the user's providers, pin, and quota, and a supervisor that
+        // could reason about models would optimize for them instead of describing the work.
+        for tool in [subagentTool, tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }] {
+            let json = String(decoding: try #require(tool).encodedData(), as: UTF8.self).lowercased()
+            for sku in ["claude-", "gpt-", "grok", "opus", "sonnet", "haiku", "fable", "gemini"] {
+                #expect(!json.contains(sku), "\(sku) leaked into a dispatch tool's schema")
+            }
+        }
+
+        // On the wire, spawn path: effort words map onto the routing ladder.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_subagent",
+                    "arguments": [
+                        "task": "trace it", "prompt": "find why the build hangs",
+                        "purpose": "DEBUGGING", "effort": "xhigh",
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(spawnedIntent.get() == OrchestraTaskIntent(purpose: .debugging, level: .deep))
+
+        // Off-menu on either field degrades to unstated for that field alone, never a failed spawn.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_subagent",
+                    "arguments": [
+                        "task": "t", "prompt": "p", "purpose": "MAGIC", "effort": "turbo",
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(spawnedIntent.get() == .unspecified)
+
+        // And on the plan path, per task, in both group kinds.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_delegate_plan",
+                    "arguments": [
+                        "plan": "look, then build",
+                        "batches": [
+                            [
+                                "name": "explore",
+                                "tasks": [
+                                    [
+                                        "task": "skim", "prompt": "read the module",
+                                        "purpose": "REVIEW", "effort": "low",
+                                    ],
+                                    ["task": "silent", "prompt": "no intent stated"],
+                                ],
+                            ]
+                        ],
+                        "sequences": [
+                            [
+                                "name": "build",
+                                "tasks": [
+                                    [
+                                        "task": "api", "prompt": "write the endpoint",
+                                        "purpose": "BACKEND", "effort": "max",
+                                    ]
+                                ],
+                            ]
+                        ],
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(plannedIntents.get() == [
+            OrchestraTaskIntent(purpose: .review, level: .quick),
+            .unspecified,
+            OrchestraTaskIntent(purpose: .backendImpl, level: .max),
+        ])
+
+        // A blocking subagent inherits its parent's model, so it has nothing to route: asking it for
+        // a purpose would be a question with no consumer.
+        await server.register(token: "blocking") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSubagent(token: "blocking") { _ in
+            .spawned(workerID: SessionID(rawValue: "b1"), title: "t", model: "m")
+        }
+        let blockingProps = (try await post(
+            ["jsonrpc": "2.0", "id": 5, "method": "tools/list"], port: port, token: "blocking")
+            .body?["result"]?["tools"]?.arrayValue ?? [])
+            .first { $0["name"]?.stringValue == "nucleic_subagent" }?["inputSchema"]?["properties"]
+        #expect(blockingProps?["purpose"] == nil)
+        #expect(blockingProps?["effort"] == nil)
+    }
+
     /// The shared platform-tool runtime is the adapter seam used by Claude, Codex, and ACP agents.
     /// Pin the optional worker id through that second hop too — parsing it in MCPApprovalServer is
     /// insufficient if the backend drops it while constructing `OrchestraSubagentRequest`.

@@ -110,7 +110,7 @@ public enum OrchestrationMode {
     /// Orchestra shipped with, so the fallback is the behavior users already knew.
     public static let intelligentWorkerFallbackModel = "claude-sonnet-5"
 
-    /// Whether the worker-model setting selects Intelligent (classifier-chosen) rather than a SKU.
+    /// Whether the worker-model setting selects Intelligent (routed per task) rather than a SKU.
     public static func isIntelligentWorkerModel(_ model: String?) -> Bool {
         model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == intelligentWorkerModel
     }
@@ -130,6 +130,11 @@ public enum OrchestrationMode {
     /// built-in equivalent. The write-scope paragraph is load-bearing for locking (LOCKING §11):
     /// because this chat holds every lock in the fan-out, sibling workers can't be kept apart by
     /// the lock manager, so the per-task `files`/`region` scopes are the only separation there is.
+    /// The purpose/effort paragraph is load-bearing for worker model selection: the supervisor
+    /// already knows each subtask's intent, so it states it and Nucleic routes on it directly
+    /// instead of spending an inference trip classifying the prompt back into one
+    /// (``OrchestraTaskIntent``). It says what the work is worth and is deliberately told nothing
+    /// about which model that buys — that depends on the user's providers, pin, and quota.
     public static let consentPrompt = """
         Orchestra (orchestration mode) is on. Your role this session is SUPERVISOR, never an \
         implementer. Your only work is to understand the user's request, plan and delegate it, \
@@ -163,6 +168,18 @@ public enum OrchestrationMode {
         out in parallel. The user's worker cap queues excess runnable work, so decompose along the \
         problem's natural structure rather than to a number. Use `nucleic_subagent` for a one-off \
         follow-up worker.
+
+        Tell Nucleic what each task is worth. Every task takes a `purpose` — what kind of work it \
+        is (PLANNING, BACKEND, FRONTEND, QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING) — and an \
+        `effort` — how much capability it deserves, from `low` for a throwaway lookup or trivial \
+        edit up through `max` for the genuinely hardest pieces. You decomposed the work, so you \
+        already know both; state them per task rather than leaving Nucleic to guess them from your \
+        prompt, and vary them within a plan, since one batch routinely mixes a cheap lookup with \
+        the hard work that depends on it. Omit `effort` to accept the user's configured default. \
+        These describe the work, not a product: Nucleic alone selects each worker's model, from \
+        your labels plus the user's providers, pins, and remaining quota — none of which you can \
+        see. Do not name, request, or reason about specific models; spend `effort` where the work \
+        is genuinely hard and save it where it isn't, because every worker bills separately.
 
         Worker chats survive process crashes and chat restarts. If this supervisor turn resumes \
         after either one, do not abandon useful worker context or create duplicate workers: call \

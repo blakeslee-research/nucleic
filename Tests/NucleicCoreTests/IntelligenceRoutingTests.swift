@@ -879,6 +879,34 @@ import Testing
     }
 }
 
+/// `IntelligenceLevel.effortToken` is the vocabulary an Orchestra supervisor states a delegated
+/// task's ambition in: it names a rung in words every provider already speaks, and Nucleic reads it
+/// back as a routing level. That only works while the two ladders stay aligned — a token that isn't
+/// on `EffortLadder.efforts` would read as a plausible effort to the model and route nowhere, and a
+/// reordering would quietly route every delegated task one stop off.
+@Suite struct IntelligenceLevelEffortTokenTests {
+    @Test func tokensAreTheEffortLadderInOrder() {
+        #expect(IntelligenceLevel.allCases.map(\.effortToken) == EffortLadder.efforts)
+    }
+
+    @Test func everyTokenRoundTrips() {
+        for level in IntelligenceLevel.allCases {
+            #expect(IntelligenceLevel.fromEffortToken(level.effortToken) == level)
+            // Whatever the model types around it, an on-ladder word still lands.
+            #expect(IntelligenceLevel.fromEffortToken("  \(level.effortToken.uppercased()) ") == level)
+        }
+    }
+
+    /// Off-ladder input is nil rather than a nearest guess, so callers fall back explicitly instead
+    /// of silently landing on a stop the supervisor never asked for. `ultra` is deliberately absent:
+    /// it's Codex's Pro-only wire value, which the router grants — not something a task requests.
+    @Test func offLadderTokensAreRejected() {
+        for token in ["", "ultra", "auto", "highest", "extreme", "1"] {
+            #expect(IntelligenceLevel.fromEffortToken(token) == nil)
+        }
+    }
+}
+
 /// The labeled prompt set shared by the routing and classifier suites.
 enum PurposeFixtures {
     struct Fixture: Decodable {

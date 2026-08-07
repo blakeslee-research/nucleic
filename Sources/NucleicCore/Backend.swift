@@ -271,18 +271,55 @@ public struct OrchestraFileScope: Sendable, Equatable {
     }
 }
 
+/// What a delegated task is *for* and how much capability it deserves, **as stated by the
+/// supervisor that wrote it** — the routing key for Intelligent worker selection.
+///
+/// The supervisor decomposed the work, so it already knows each subtask's intent. Classifying its
+/// own prose back into a purpose spends an inference trip re-deriving something we were told, and
+/// can only lose fidelity against the original. So the supervisor states it directly and
+/// `AppStore.orchestraWorkerSelection` skips `HeuristicPurposeClassifier` entirely.
+///
+/// It states intent, never a model. `purpose` and `level` are exactly the two inputs
+/// `IntelligenceRouter` routes on, and the supervisor is deliberately never shown the matrix that
+/// turns them into a SKU: which model a purpose at a level buys depends on the user's providers,
+/// pins, and live quota, all of which have to stay with the router — and a supervisor that could
+/// reason about SKUs would start optimizing for them instead of describing the work. `level`
+/// arrives from the supervisor as an effort token (see ``IntelligenceLevel/effortToken``).
+///
+/// Both fields are optional: a supervisor that omits them — or names something off-menu, or isn't
+/// the one dispatching at all — falls back to exactly the old behavior, classifying the task text
+/// and routing at the Settings-wide default level.
+public struct OrchestraTaskIntent: Sendable, Equatable {
+    /// The supervisor's own label for the subtask, or nil when it named none.
+    public let purpose: PromptPurpose?
+    /// How much capability the supervisor thinks the subtask deserves, or nil for the
+    /// Settings-wide default level.
+    public let level: IntelligenceLevel?
+
+    /// Nothing stated — route exactly as Orchestra did before the supervisor could say.
+    public static let unspecified = OrchestraTaskIntent()
+
+    public init(purpose: PromptPurpose? = nil, level: IntelligenceLevel? = nil) {
+        self.purpose = purpose
+        self.level = level
+    }
+}
+
 /// A single Orchestra worker spawn, as requested by the agent's `nucleic_subagent` tool call.
 /// `task` is the short label shown in the UI; `prompt` is the full instruction for the worker.
 /// `batch` names the group this worker belongs to, so the supervisor can wait on — and act on — one
 /// group's results while the rest keep running (`nucleic_supervise`'s `batch` argument). `nil` for a
 /// worker dispatched outside any batch. `files` is the worker's write scope (see
 /// ``OrchestraFileScope``); empty means the supervisor named no scope, and the worker is trusted
-/// with the whole tree exactly as it was before scopes existed.
+/// with the whole tree exactly as it was before scopes existed. `intent` is the supervisor's
+/// statement of what this subtask is for (see ``OrchestraTaskIntent``), which routes the worker's
+/// model when the user's worker setting is Intelligent.
 public struct OrchestraSubagentRequest: Sendable, Equatable {
     public let task: String
     public let prompt: String
     public let batch: String?
     public let files: [OrchestraFileScope]
+    public let intent: OrchestraTaskIntent
     /// An existing worker chat to continue instead of creating a new one. Orchestra supervisors use
     /// this after a host crash or supervisor-chat restart: the worker keeps its native conversation
     /// context and transcript, but is registered in the supervisor's new live coordinator before its
@@ -291,12 +328,14 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
 
     public init(
         task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+        intent: OrchestraTaskIntent = .unspecified,
         rebindWorkerID: SessionID? = nil
     ) {
         self.task = task
         self.prompt = prompt
         self.batch = batch
         self.files = files
+        self.intent = intent
         self.rebindWorkerID = rebindWorkerID
     }
 }
@@ -311,11 +350,19 @@ public struct OrchestraPlanTask: Sendable, Equatable {
     /// The files (and the region of each) this task's worker may modify — see ``OrchestraFileScope``.
     /// Empty when the supervisor named none.
     public let files: [OrchestraFileScope]
+    /// What this task is for and how much it deserves, in the supervisor's words — see
+    /// ``OrchestraTaskIntent``. Per task, not per group: one batch routinely mixes a throwaway
+    /// lookup with the work that depends on it.
+    public let intent: OrchestraTaskIntent
 
-    public init(task: String, prompt: String, files: [OrchestraFileScope] = []) {
+    public init(
+        task: String, prompt: String, files: [OrchestraFileScope] = [],
+        intent: OrchestraTaskIntent = .unspecified
+    ) {
         self.task = task
         self.prompt = prompt
         self.files = files
+        self.intent = intent
     }
 }
 

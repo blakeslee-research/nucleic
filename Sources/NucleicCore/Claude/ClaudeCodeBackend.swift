@@ -1031,6 +1031,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             await server.registerOrchestraSubagent(token: token) { call in
                 let request = OrchestraSubagentRequest(
                     task: call.task, prompt: call.prompt, batch: call.batch, files: call.files,
+                    intent: call.intent,
                     rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)))
                 return await spawner(request)
             }

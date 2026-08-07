@@ -258,8 +258,8 @@ enum ModelCatalog {
     static let intelligentWorkerDisplayName = "Intelligent"
 
     static let intelligentWorkerBlurb =
-        "Classifies each worker's task and routes it to the model that suits it, so a quick fix "
-        + "runs cheap and a hard subtask runs strong."
+        "Routes each worker to the model that suits its task — from the purpose and effort the "
+        + "supervisor states for it — so a quick fix runs cheap and a hard subtask runs strong."
 
     /// Workers default to Intelligent: a fan-out's subtasks vary far more in difficulty than one
     /// chat's turns do, so per-task routing is a better default than any single pinned SKU.

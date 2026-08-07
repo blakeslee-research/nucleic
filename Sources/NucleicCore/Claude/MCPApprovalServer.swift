@@ -393,16 +393,22 @@ public actor MCPApprovalServer {
         /// The files (and the region of each) the supervisor is allowing this worker to modify.
         /// Empty = unscoped. Supervisor-only: the blocking subagent shape never advertises it.
         public let files: [OrchestraFileScope]
+        /// What the supervisor says this subtask is for and how much it deserves — the model
+        /// routing key (``OrchestraTaskIntent``). Supervisor-only, and `.unspecified` when the
+        /// supervisor named neither.
+        public let intent: OrchestraTaskIntent
         /// Existing worker chat to continue after a crash/restart. Nil creates a fresh worker.
         public let rebindWorkerID: String?
         public init(
             task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+            intent: OrchestraTaskIntent = .unspecified,
             rebindWorkerID: String? = nil
         ) {
             self.task = task
             self.prompt = prompt
             self.batch = batch
             self.files = files
+            self.intent = intent
             self.rebindWorkerID = rebindWorkerID
         }
     }
@@ -998,6 +1004,57 @@ public actor MCPApprovalServer {
             "required": .array([.string("path")]),
         ]),
     ])
+    /// JSON Schema for a delegated task's `purpose` — the supervisor's own statement of what the
+    /// subtask is, and half the key Nucleic routes the worker's model on (``OrchestraTaskIntent``).
+    /// Shared by `nucleic_delegate_plan`'s per-task object and the supervisor's `nucleic_subagent`
+    /// so the two can't drift.
+    ///
+    /// The supervisor is asked for intent and told, in the description, that it does not choose the
+    /// model. That is not politeness — the mapping depends on the user's connected providers, their
+    /// pinned lane, and live quota, none of which the supervisor can see, and naming SKUs would
+    /// invite it to optimize for a model instead of describing the work. Nothing here reveals which
+    /// model any pair produces (see `IntelligenceRouter`).
+    ///
+    /// `GENERAL` is not offered: a supervisor with no strong signal should omit the field, which
+    /// falls back to classifying the task text, rather than pin the deliberately mid-tier general row.
+    static let taskPurposeSchema: JSONValue = .object([
+        "type": .string("string"),
+        "enum": .array(PromptPurpose.classifiable.map { .string($0.classifierToken) }),
+        "description": .string(
+            "What kind of work this task IS — the single best fit: PLANNING (architecture, "
+                + "design, strategy), BACKEND (server, API, data, algorithms), FRONTEND (UI, "
+                + "views, styling), QUICKFIX (a typo, a one-liner, a contained tweak), REFACTOR "
+                + "(restructuring with no behavior change), DEBUGGING (diagnosing a failure), "
+                + "REVIEW (reading, explaining, auditing, exploring, researching), WRITING "
+                + "(docs and prose). You decomposed the work, so you already know this; state it "
+                + "rather than making Nucleic infer it from your prompt. Nucleic picks the "
+                + "worker's model from it — you do not choose models, and the same label can "
+                + "resolve differently depending on the user's providers and quota."),
+    ])
+    /// JSON Schema for a delegated task's `effort` — the other half of the routing key: how much
+    /// capability the supervisor thinks the subtask deserves.
+    ///
+    /// It deliberately reuses the API-effort words every model already knows rather than Nucleic's
+    /// internal level names; ``IntelligenceLevel/effortToken`` maps them back onto the routing ladder.
+    /// Like `purpose`, it says how much the work is worth and never which model that buys.
+    static let taskEffortSchema: JSONValue = .object([
+        "type": .string("string"),
+        "enum": .array(IntelligenceLevel.allCases.map { .string($0.effortToken) }),
+        "description": .string(
+            "How much capability this task deserves — low for throwaway lookups and trivial "
+                + "edits, medium for routine work, high for ordinary substantive work, xhigh "
+                + "for hard or far-reaching work, max for the genuinely hardest pieces. This is "
+                + "a budget for THIS subtask, not your own effort: spend it where the work is "
+                + "hard and save it where it isn't, since every worker bills separately. It "
+                + "combines with `purpose` to select the worker's model and its reasoning "
+                + "level; omit to use the user's configured default."),
+    ])
+    /// The intent pair as a property map, for merging into a property map built at runtime. They sit
+    /// beside `task`/`prompt` as plain per-task fields rather than nested under a key of their own.
+    static let taskIntentProperties: [String: JSONValue] = [
+        "purpose": taskPurposeSchema, "effort": taskEffortSchema,
+    ]
+
     /// JSON Schema for how a mid-run scope grant folds into what the worker already holds
     /// (LOCKING §11.5), shared by `nucleic_reply_to_worker` and `nucleic_update_worker`.
     static let scopeModeSchema: JSONValue = .object([
@@ -2311,8 +2368,10 @@ public actor MCPApprovalServer {
                         + "the complete self-contained instructions the worker should execute; "
                         + "`files`: the write scope it is allowed (required for any worker that "
                         + "will edit code — this chat holds its locks, so the scope is what keeps "
-                        + "concurrent workers in one file apart); optionally `batch` to group it "
-                        + "with siblings you want to wait on "
+                        + "concurrent workers in one file apart); `purpose` and `effort`: what "
+                        + "kind of work this is and how much capability it deserves, from which "
+                        + "Nucleic picks the worker's model (you never name a model); optionally "
+                        + "`batch` to group it with siblings you want to wait on "
                         + "together. For independent subtasks, issue multiple calls in one message "
                         + "to fan out (bounded by the user's worker cap). After dispatching, call "
                         + "`nucleic_supervise` to receive worker questions and results, and "
@@ -2357,8 +2416,14 @@ public actor MCPApprovalServer {
                                 + "on the group's results while other batches run."),
                     ]),
                 ]
+                // `purpose`/`effort` are supervisor-only for the same structural reason: the
+                // supervisor decomposed the work and can state each subtask's intent directly, so
+                // Nucleic routes the worker's model from it instead of re-deriving one by
+                // classifying the prompt. A blocking subagent is spawned by a worker that inherits
+                // its parent's model, so the shape has nothing to route and doesn't advertise them.
                 if isSupervisor {
                     subagentProperties["files"] = Self.fileScopeSchema
+                    subagentProperties.merge(Self.taskIntentProperties) { current, _ in current }
                     subagentProperties["worker_id"] = .object([
                         "type": .string("string"),
                         "description": .string(
@@ -2368,6 +2433,12 @@ public actor MCPApprovalServer {
                                 + "create a new worker."),
                     ])
                 }
+                // `purpose` is required of a supervisor: stating it is the whole point of asking,
+                // and an omission silently costs an inference trip to classify prose we were
+                // already handed. `effort` stays optional — omitting it is a real answer ("use the
+                // user's default budget"), unlike omitting what the task is for.
+                var subagentRequired: [JSONValue] = [.string("task"), .string("prompt")]
+                if isSupervisor { subagentRequired.append(.string("purpose")) }
                 tools.append(
                     .object([
                         "name": .string(Self.orchestraSubagentToolName),
@@ -2386,7 +2457,7 @@ public actor MCPApprovalServer {
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object(subagentProperties),
-                            "required": .array([.string("task"), .string("prompt")]),
+                            "required": .array(subagentRequired),
                         ]),
                     ]))
             }
@@ -2403,7 +2474,8 @@ public actor MCPApprovalServer {
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
                                 + "to the user), plus `batches` for independent tasks and/or `sequences` "
                                 + "for ordered chains; both contain {name, purpose, tasks:[{task, prompt, "
-                                + "files}]}. Every task becomes an observed worker session immediately. "
+                                + "files, purpose, effort}]}. Every task becomes an observed worker "
+                                + "session immediately. "
                                 + "Batch workers run independently. Within a sequence, only its first "
                                 + "worker runs immediately; each later worker waits for the one before "
                                 + "it and receives that worker's terminal report in its prompt. Sequences "
@@ -2422,6 +2494,12 @@ public actor MCPApprovalServer {
                                 + "each writing task needs a `files` write scope, since this chat "
                                 + "holds the file locks on its workers' behalf and the scope is what "
                                 + "keeps two workers in one file off each other's lines. "
+                                + "Give every task its own `purpose` (what kind of work it is) and, "
+                                + "where it differs from the user's default, an `effort` (how much "
+                                + "capability it deserves): Nucleic selects each worker's model from "
+                                + "that pair, per task, so a throwaway lookup and the hard piece it "
+                                + "feeds can run on different models in one plan. You state what the "
+                                + "work is worth; you never name a model. "
                                 + "Returns {denied:true, message} if the plan carries no usable tasks."),
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
@@ -2472,9 +2550,12 @@ public actor MCPApprovalServer {
                                                                     + "for this worker."),
                                                         ]),
                                                         "files": Self.fileScopeSchema,
+                                                        "purpose": Self.taskPurposeSchema,
+                                                        "effort": Self.taskEffortSchema,
                                                     ]),
                                                     "required": .array([
                                                         .string("task"), .string("prompt"),
+                                                        .string("purpose"),
                                                     ]),
                                                 ]),
                                             ]),
@@ -2523,9 +2604,12 @@ public actor MCPApprovalServer {
                                                                     + "step's report is injected automatically."),
                                                         ]),
                                                         "files": Self.fileScopeSchema,
+                                                        "purpose": Self.taskPurposeSchema,
+                                                        "effort": Self.taskEffortSchema,
                                                     ]),
                                                     "required": .array([
                                                         .string("task"), .string("prompt"),
+                                                        .string("purpose"),
                                                     ]),
                                                 ]),
                                             ]),
@@ -3241,6 +3325,7 @@ public actor MCPApprovalServer {
                     prompt: arguments?["prompt"]?.stringValue ?? "",
                     batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
                     files: Self.parseFileScopes(arguments?["files"]),
+                    intent: Self.parseTaskIntent(arguments),
                     rebindWorkerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue))
                 guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
                     return toolResult(
@@ -3945,7 +4030,8 @@ public actor MCPApprovalServer {
                 guard let prompt = trimmedNonEmpty(element["prompt"]?.stringValue) else { return nil }
                 let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
                 return OrchestraPlanTask(
-                    task: label, prompt: prompt, files: parseFileScopes(element["files"]))
+                    task: label, prompt: prompt, files: parseFileScopes(element["files"]),
+                    intent: parseTaskIntent(element))
             }
         }
         var batches: [OrchestraPlanBatch] = []
@@ -3970,6 +4056,24 @@ public actor MCPApprovalServer {
         }
         return OrchestraPlanCall(
             plan: arguments?["plan"]?.stringValue ?? "", batches: batches, sequences: sequences)
+    }
+
+    /// Parse a delegated task's `purpose`/`effort` — the supervisor's own statement of what the
+    /// subtask is for and how much capability it deserves, which routes the worker's model
+    /// (``OrchestraTaskIntent``). Reads them off the task object (a plan task) or the call arguments
+    /// (a lone `nucleic_subagent`); the two carry identical keys.
+    ///
+    /// Tolerant like the rest of the plan parse, and for the same reason plus one more: an
+    /// unrecognized label must fall back to classifying the task text, never fail the spawn or land
+    /// on some arbitrary purpose. `GENERAL` is off-menu here as everywhere — a supervisor that means
+    /// "no strong signal" should omit the field, which routes through the classifier rather than
+    /// pinning the deliberately mid-tier general row.
+    static func parseTaskIntent(_ raw: JSONValue?) -> OrchestraTaskIntent {
+        OrchestraTaskIntent(
+            purpose: trimmedNonEmpty(raw?["purpose"]?.stringValue)
+                .flatMap(PromptPurpose.fromClassifierToken),
+            level: trimmedNonEmpty(raw?["effort"]?.stringValue)
+                .flatMap(IntelligenceLevel.fromEffortToken))
     }
 
     /// Parse a task's `files` write scope (LOCKING §11.2). Tolerant like the rest of the plan parse:

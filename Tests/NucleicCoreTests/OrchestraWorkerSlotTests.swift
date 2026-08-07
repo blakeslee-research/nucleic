@@ -296,6 +296,68 @@ struct OrchestraWorkerSlotTests {
         #expect(pinned.routing == nil)
     }
 
+    /// The supervisor decomposed the work, so when it states a task's purpose and effort those are
+    /// what route the worker — the classifier is not consulted at all. The task text here is chosen
+    /// to classify *against* the stated intent, so a route matching the supervisor can only mean its
+    /// word won.
+    @Test func supervisorStatedIntentRoutesInsteadOfTheClassifier() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
+        store.defaultIntelligenceLevel = .light
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        // Text a classifier reads as a trivial typo fix; the supervisor knows better.
+        let task = "fix typo"
+        let prompt = "Fix the typo in the README heading."
+        let classified = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil)
+        #expect(classified.routing?.purpose == .quickFix)  // …and it does read it that way
+        #expect(classified.routing?.level == .light)  // omitted effort → the Settings-wide default
+
+        let stated = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil,
+            intent: OrchestraTaskIntent(purpose: .debugging, level: .max))
+        // Same task text, opposite routing key — the supervisor's word, not the prose, chose it.
+        // (What SKU that key buys is the router's business and depends on the user's connected
+        // providers; `IntelligenceRoutingTests` owns the matrix.)
+        #expect(stated.routing?.purpose == .debugging)
+        #expect(stated.routing?.level == .max)
+
+        // Either field alone is honored; the other still falls back.
+        let purposeOnly = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil,
+            intent: OrchestraTaskIntent(purpose: .writing))
+        #expect(purposeOnly.routing?.purpose == .writing)
+        #expect(purposeOnly.routing?.level == .light)
+        let levelOnly = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil,
+            intent: OrchestraTaskIntent(level: .deep))
+        #expect(levelOnly.routing?.purpose == .quickFix)  // back to the classifier
+        #expect(levelOnly.routing?.level == .deep)
+
+        // Stating intent never smuggles a model past the sentinel resolution.
+        for selection in [stated, purposeOnly, levelOnly] {
+            let model = try #require(selection.model)
+            #expect(model != OrchestrationMode.intelligentWorkerModel)
+            #expect(BackendID.forModel(model) != nil)
+        }
+
+        // A pinned worker SKU still wins outright: intent routes Intelligent, it doesn't override
+        // an explicit choice the user made in Settings.
+        store.defaultOrchestraWorkerModel = "claude-haiku-4-5"
+        let pinned = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: "low",
+            intent: OrchestraTaskIntent(purpose: .debugging, level: .max))
+        #expect(pinned.model == "claude-haiku-4-5")
+        #expect(pinned.effort == "low")
+        #expect(pinned.routing == nil)
+    }
+
     /// A spawned worker actually runs the routed model — the selection reaches the created session,
     /// not just the return value.
     @Test func spawnedWorkerSessionUsesTheRoutedModel() async throws {
