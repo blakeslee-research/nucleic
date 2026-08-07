@@ -1,15 +1,29 @@
 # Nucleic — Multi-Device Mesh + Session Transfer
 
-> **Status (2026-07-04): in progress.** Phases 1, 2 & 4 done — the relay data path is live
-> end-to-end against the deployed `nucleic-edge` Worker; **Phase 5 feature-complete** except the two-Mac memory-carry spike (engine +
-> destination + source-driver/UI + moved-session visibility + relaunch recovery + bulk hand-off +
-> arrived-from provenance + stranded-arrival "activate anyway"); **Phase 3 in progress** —
-> iOS build unbroken (was failing since the P4/P5 merge) + `IdentityStore` multi-host registry +
-> migration + host switcher + the *simultaneous* `[HostID: HostConnection]` multiplexer (compiles +
-> demo-verified; live two-Mac test + host-qualified notifications remain). Test counts below are green as of this writing (Swift:
-> 775 core + 107 protocol; edge: 50). The iOS app builds + runs in the simulator (`xcodebuild`). Design
-> derived from a 6-lane code explore + 3 design passes + adversarial critique; full working notes in
-> the session plan `lively-puzzling-cloud.md`.
+> **Status (doc updated 2026-08-07): shipped; multi-host is load-bearing.** Phases 1–5 are
+> built and depended on by the rest of the app. The relay data path is live end-to-end against
+> the deployed `nucleic-edge` Worker; the *simultaneous* `[HostID: HostConnection]` multiplexer
+> is no longer a spike but the iPhone's normal state (`RemoteStore.connections`, fan-out to
+> every live connection, per-host presence/runner cards), on top of the `IdentityStore`
+> multi-host registry + migration + host switcher. Session transfer is likewise shipped:
+> capabilities `canListPeers` / `canUpdateAddresses` / `canReceiveSessionTransfer`
+> ([`WireMessages.swift:140,144,148`](../Sources/NucleicProtocol/Sync/WireMessages.swift)) and
+> `canTransferOnRequest` (`:254`), `SessionTransferLock`
+> ([`Sources/NucleicCore/Persistence/SessionTransferLock.swift`](../Sources/NucleicCore/Persistence/SessionTransferLock.swift)),
+> and the `session_transfer` table
+> ([`GRDBMetadataStore.swift:214`](../Sources/NucleicCore/Persistence/GRDBMetadataStore.swift)).
+>
+> **Genuinely still open** (not code-complete, so don't read this as "done"):
+> **host-qualified notifications** on iOS — `Notifications.swift` still carries no `hostID`, so
+> a banner doesn't say *which* Mac it came from; the **two-Mac memory-carry spike**; and a
+> **live two-Mac transfer run** (the engine, destination, source-driver/UI, moved-session
+> visibility, relaunch recovery, bulk hand-off, arrived-from provenance and stranded-arrival
+> "activate anyway" paths are all built, but have only been demo-verified).
+>
+> Test counts quoted below are from the 2026-07-04 pass (Swift: 775 core + 107 protocol;
+> edge: 50) — re-run rather than trusting them. Design derived from a 6-lane code explore +
+> 3 design passes + adversarial critique; full working notes in the session plan
+> `lively-puzzling-cloud.md`.
 
 ## Goal
 

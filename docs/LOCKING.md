@@ -10,8 +10,13 @@ property of a live `git diff` (`AppStore.gatherActiveWork` over `SessionControll
 worktrees** (a session whose parent is another session) and the cascade behavior that keeps
 the tree consistent as work lands upward.
 
-**Status:** design draft. Amends WORKTREE_MANAGER §1 (adds a parent pointer; "one session ↔
-one worktree ↔ one branch" still holds) and §4, and RUNTIME §4 (two new tables). Git commands
+**Status:** shipped; doc updated 2026-08-07. The system is live — the actor is
+`CarbonLockManager` (`Sources/NucleicCore/Carbon/CarbonLockManager.swift:119`) and the parent
+pointer landed as migration `v14-parent-refs`. Amends WORKTREE_MANAGER §1 (adds a parent
+pointer; "one session ↔ one worktree ↔ one branch" still holds) and §4. (Lock state itself is
+*not* a SQLite table: it lives in Carbon's replicated per-domain lock ledger — see the
+amendment below — so the "two new tables" this line once promised RUNTIME §4 never landed;
+`v14-parent-refs` added the parent columns to `session` instead.) Git commands
 are spelled out so the plumbing is reviewable; the Swift surface (§7) is the stable contract.
 
 > **Amended 2026-07-21 — the locking system moves into Carbon and becomes mesh-wide.** See
@@ -840,12 +845,14 @@ same landed-sweep that reconstruction gets for free.)
 
 ## 7. Swift surface (the stable contract)
 
-*(2026-07-21: home is now `Sources/NucleicCore/Carbon/CarbonLockManager.swift`; the contract
+*(2026-07-21: home is now `Sources/NucleicCore/Carbon/CarbonLockManager.swift`, and the actor
+is named `CarbonLockManager` (`CarbonLockManager.swift:119`); the contract
 below is unchanged, plus ledger-append/fold collaborators and the authority proxy —
-CARBON_SHARDING §17.5, §17.7.)*
+CARBON_SHARDING §17.5, §17.7. Elsewhere in this doc `LockManager` names the *role*, not the
+Swift type.)*
 
 ```swift
-public actor LockManager {
+public actor CarbonLockManager {
     // Wiring (set once by AppStore, mirrors MergeQueue.setIntegrator).
     public func setCollaborators(
         context: @escaping @Sendable (SessionID) async -> LockContext?,

@@ -2,7 +2,8 @@
 
 The VM service (`Sources/NucleicCore/MacVM/`, see [MACOS_VM.md](MACOS_VM.md)) boots **Linux** guests as
 well as macOS ones, directly on Apple's Virtualization framework. A Linux guest is a full GUI VM the
-agent can both `exec` into (`mac_vm_exec`) and **see + drive** (`mac_vm_computer`) — a real Linux
+agent can both `exec` into (`linux_vm_exec`) and **see + drive** (`linux_vm_computer` /
+`linux_vm_computer_batch`) — a real Linux
 desktop, isolated per session, the counterpart to the macOS guest.
 
 It is a *sibling* of the macOS path, not a fork: `MacVMEngine` / `MacVMManager` / `MacVMSpec` are one
@@ -203,5 +204,8 @@ Landed: the guest-OS kind + Linux VZ config, the vsock agent (protocol-tested), 
 build + bootstrap, computer-use reuse, and `MacVMManager` plumbing. The end-to-end base build (booting
 real VMs + the `apt` desktop install) requires validation on a real Mac and is expected to need
 iteration on the desktop/session specifics. The app-surface wiring — the SettingsView "Build Linux
-base image" panel and per-session OS selection that exposes `mac_vm_exec`/`mac_vm_computer` against a
-Linux VM — mirrors the existing macOS wiring and is the remaining integration step.
+base image" panel and per-session OS selection that exposes the Linux guest's own tools
+(`linux_vm_exec` / `linux_vm_computer` / `linux_vm_computer_batch` / `linux_vm_control`, registered
+in [`MCPApprovalServer.swift:938,942,946,958`](../Sources/NucleicCore/Claude/MCPApprovalServer.swift)
+— they are *distinct* tool names from the macOS guest's `mac_vm_*`, not the same tools pointed at a
+Linux VM) — mirrors the existing macOS wiring.

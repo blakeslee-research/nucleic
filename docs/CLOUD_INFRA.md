@@ -1,20 +1,41 @@
 # Nucleic Cloud Infrastructure Plan (Cloudflare)
 
-> **Status (2026-06-26):** Phase A shipped (DAI heartbeat both platforms + Sparkle→R2). Phase
-> B/C **cloud infrastructure is built and tested** in `cloud/nucleic-edge/` (relay Worker +
-> `Room` Durable Object + APNS sender + two-tier relay tokens; typecheck + unit tests + dry-run
-> green), and the iOS push-registration client is in place (`PushRegistrar`, entitlements, token
-> wired into `Hello.pushToken`). **Remaining:** account provisioning (R2 bucket/custom domain,
-> KV namespaces, secrets, APNS `.p8` + deploy); the iOS **Push Notifications capability** (manual
-> Xcode step) + an `xcodebuild` pass; and the **host-side relay client** — transport
-> selection (LAN↔relay) and relayToken issuance at pairing — which is gated on LAN sync (M4).
+> **Status (doc updated 2026-08-07):** Phase A shipped (DAI heartbeat both platforms +
+> Sparkle→R2). Phase B **is built and deployed**: `wrangler.jsonc` routes `nucleic-edge` onto
+> `relay.nucleic.blakeslee.xyz` / `api.nucleic.blakeslee.xyz` as custom domains (relay Worker +
+> `Room` Durable Object + two-tier relay tokens + host self-enrolment —
+> `cloud/nucleic-edge/src/{room,relayEnroll,relayToken}.ts`), and the host-side relay client and
+> transport selection shipped (`RelayTransport` — whose `defaultBaseURL` is that relay host —
+> `RelayAccess`, `SyncHost`). The runner path is written against it end-to-end (see
+> [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §0 and
+> [REMOTE_AGENT_LOGIN.md](REMOTE_AGENT_LOGIN.md) §10 — Linux runners enrol, pair and stream
+> turns through the relay). Phase C **push is shipped code-side**: worker
+> `src/{push,apns}.ts`, host `PushRelayClient` (`Sources/NucleicCore/Sync/PushRelayClient.swift`),
+> iOS registration + entitlements + Live Activities.
+>
+> **Remaining is credentialed / device-side, not code** — the runbook is
+> [PUSH_SETUP.md](PUSH_SETUP.md):
+> 1. Apple Developer portal: create the APNS auth key, download the `.p8` once (PUSH_SETUP §1).
+>    Note the topic is the **real** bundle id `xyz.blakeslee.nucleic-remote` (dash), not the
+>    `xyz.blakeslee.nucleic.remote` written elsewhere in this doc.
+> 2. Set the APNS worker secrets (`APNS_KEY_P8` / `APNS_KEY_ID` / `APNS_TEAM_ID` / `APNS_TOPIC` /
+>    `APNS_ENV`) and redeploy; smoke-test `/v1/push/register` + `/v1/push/notify` (§3).
+> 3. Xcode one-click **Push Notifications capability** on the `NucleicRemote` target — it
+>    registers server-side on the App ID — plus a provisioning-refreshing `xcodebuild` (§2).
+> 4. On-device verification on a physical iPhone (permission prompt, banner actions, routing,
+>    Live Activity, remote wake) — the simulator can't do it (§5), then TestFlight (§6).
+>
 > See [Suggested build phasing](#suggested-build-phasing).
 
 ## Context
 
+> **Historical (2026-06).** This section records the starting position the plan was written
+> against; the status block above supersedes it. The bundle id below is also a typo for the real
+> `xyz.blakeslee.nucleic-remote`.
+
 Nucleic is a local-first macOS host app (orchestrates Claude Code / Codex / Grok agents in
 git worktrees) with an iOS companion (`NucleicRemote`, `xyz.blakeslee.nucleic.remote`, Team `L7UDTQ6F5W`)
-that answers approval prompts. Today there is **no cloud infrastructure**:
+that answers approval prompts. When this was written there was **no cloud infrastructure**:
 
 - **Sparkle** auto-update (v2.9.3, channels dev/canary/beta/rc/stable) is wired to host appcasts on
   **GitHub Releases** (`NUCLEIC_FEED_BASE`, `scripts/package-app.sh:137`,

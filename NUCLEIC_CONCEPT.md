@@ -7,17 +7,21 @@
 > exists in the codebase today — don't invent features beyond what's listed, and respect the
 > "status" notes in §13 so the site never over-promises.
 >
-> **Maintainer's note.** This brief was rewritten against the shipping code (June 2026). The
-> live website at `website/index.html` predates the Grok backend, Orchestra, and nvrsion, and
-> still describes only "Claude Code + Codex" — treat *this document*, not the current site, as
-> the source of truth, and reconcile the site from here.
+> **Maintainer's note.** This brief was rewritten against the shipping code (June 2026) and
+> fact-checked against it again on **2026-08-07**. The live site has since caught up on the Grok
+> backend, Orchestra, and nvrsion (`website/technologies/` now carries a page each for Orchestra,
+> nvrsion, Carbon, Covalence, Control, agents, and more). What it still under-sells is the **ACP
+> agent family** (OpenCode, OpenClaw, Hermes, Cursor Agent, and a user-configured custom ACP
+> agent) — see §5. Treat *this document*, not the current site, as the source of truth, and
+> reconcile the site from here.
 
 ---
 
 ## 1. One-liner
 
 **Nucleic is mission control for a fleet of AI coding agents.** It runs many Claude Code, Codex,
-and Grok sessions in parallel — each sealed in its own git worktree and branch — and gives you one
+and Grok sessions in parallel — plus any ACP agent (OpenCode, OpenClaw, Hermes, Cursor Agent, or
+your own) — each sealed in its own git worktree and branch, and gives you one
 native Mac cockpit to start them, watch them, approve what they do, and merge their work back. A
 companion iPhone app lets you approve and unblock agents from anywhere on your network.
 
@@ -49,7 +53,9 @@ Nucleic is built around exactly these three problems.
 ## 3. What Nucleic is
 
 A **native macOS app** (Swift 6.2 + SwiftUI, strict concurrency) that wraps the `claude`, `codex`,
-and `grok` command-line agents as managed subprocesses and orchestrates many of them at once. The
+and `grok` command-line agents — plus a family of ACP agents (`opencode`, `openclaw`, `hermes`,
+`cursor-agent`, and a custom one you configure) — as managed subprocesses and orchestrates many of
+them at once. The
 Mac is the **host** — it does all the real work: spawning the agents, owning the repos, running
 git, holding the authoritative state. The **iPhone app** (NucleicRemote) is a thin, secure remote
 control: monitor sessions and answer approvals on the go.
@@ -59,7 +65,7 @@ The mental model is small and consistent:
 - **Project** — a git repo you've registered (with optional per-project setup script, default
   backend, and approval defaults).
 - **Session** — one agent run. It belongs to a project, owns a worktree, has a backend (Claude,
-  Codex, or Grok), a live status, and a transcript. *(In the app's UI these are labeled "chats";
+  Codex, Grok, or one of the ACP agents), a live status, and a transcript. *(In the app's UI these are labeled "chats";
   this brief calls them "sessions" for clarity — they're the same thing.)*
 - **Worktree** — the isolated git worktree + branch a session works in. This is the magic: every
   session gets its own real checkout, so ten agents can edit the same repo simultaneously without
@@ -79,31 +85,40 @@ Under the product, Nucleic is organized into three named layers. They're a usefu
 about the system and a consistent vocabulary for docs and UI; most users never need them, but they
 map cleanly onto the codebase.
 
-- **Carbon — the data layer ("Carbon Copy").** Everything that *is* your work as durable data: the
-  append-only JSONL transcripts, the queryable SQLite metadata (GRDB — session lists, status,
-  resume pointers, the approval queue, the activity cache), and the session **replica** that gets
-  copied between hosts (`SessionCarbonCopy`). Carbon is the source of truth on disk; the name
-  evokes a *carbon copy* — the faithful, replicable record of what happened.
-- **Covalence — the network layer (sync, mesh).** The fabric that moves Carbon data and intents
-  between devices: the Noise/CBOR sync protocol, the LAN/Tailnet transports, pairing, the relay,
-  the mesh **dispatch/work queue** and session **transfer** (a Covalence transport carrying a
-  Carbon Copy), and the headless **Covalence Cloud Runner**. Covalence is how two renderers stay
-  one source of truth, and how a job can run "anywhere on the mesh but here."
-- **Control — the system-control layer (the "brain").** Virtualization and system control: the
-  managed Linux/macOS **VMs and containers** (Apple's containerization framework), the observed-git
-  interceptors and vsock control plane, MDM, and **Autoship**/the merge queue. This is the
-  hardened, Nucleic-managed execution path — **Nucleic Control** projects — where unattended work
-  (Autoship, Orchestra's pre-allowed fan-out) is allowed to run because Nucleic owns and sandboxes
-  the environment. Logically it's the brain that decides *where and how* agents run.
+- **Carbon — the data-durability layer ("Carbon Copy").** Everything that *is* your work as durable
+  data: the append-only JSONL transcripts, the queryable SQLite metadata (GRDB — session lists,
+  status, resume pointers, the approval queue, the activity cache), the snapshot/restore history,
+  and the session **replica** that gets copied between hosts (`SessionCarbonCopy`). Carbon is
+  **mandatory** — its producer runs whenever the app runs, and *a mesh of one still snapshots
+  locally* (that alone powers the restore browser); replication activates once peers exist. It also
+  now owns **file locking**: locks are Carbon-native events (`appendLockEvent` → `lockFold` →
+  `makeLockFence`), which is why locking can't sit behind a feature flag. The name evokes a *carbon
+  copy* — the faithful, replicable record of what happened.
+- **Covalence — the always-on mesh/network fabric.** The whole networking layer, and like Carbon
+  it's mandatory (a mesh of one is simply quiet): pairing, presence, the Noise/CBOR sync protocol,
+  the LAN/Tailnet/relay transports, **casts**, the mesh **dispatch/work queue** and session
+  **transfer**, Carbon **replication**, iPhone sync, and the headless **Covalence Cloud Runners**.
+  Covalence is how two renderers stay one source of truth, and how a job can run "anywhere on the
+  mesh but here." ("Here" vs "Covalence" stays a per-chat *run-target* choice — mandatory means the
+  subsystem, not the routing.)
+- **Control — the per-project managed designation.** **Nucleic Control** is a property of a
+  *project*: its repo lives under `~/.nucleic/control/` and it runs on the hardened, Nucleic-managed
+  path — the shared sandbox container, the observed-git interceptors and vsock control plane,
+  **Autoship**/the merge queue, **Orchestra**'s pre-allowed fan-out, and **nvrsion**. That
+  designation is what gates unattended work: Nucleic owns and sandboxes the environment, so the
+  agent may be trusted with it. As of the shipping build Control is **on for every new project**
+  — the create/clone paths hardcode it and the settings pane states it as a fact rather than
+  offering a toggle. Note that the managed **VMs and containers** you drive yourself are *not*
+  gated by Control; they live under **Systems** alongside Carbon and Covalence.
 
-A one-line mnemonic: **Carbon is what you have, Covalence is how it travels, Control is where it
-runs.**
+A one-line mnemonic: **Carbon is what you keep, Covalence is how it travels, Control is the managed
+path it runs on.**
 
 ---
 
 ## 4. How it works (the 60-second version)
 
-1. **Start a session.** Pick a project, a base branch, a backend (Claude, Codex, or Grok), a model,
+1. **Start a session.** Pick a project, a base branch, a backend (Claude, Codex, Grok, or an ACP agent), a model,
    and type a prompt. Nucleic spins up a fresh git worktree (`git worktree add … -b nucleic/<name>`),
    runs your optional setup script (e.g. `npm install`) in it, and launches the agent.
 2. **Watch it work.** A live transcript streams the agent's prose, thinking, and tool calls; a
@@ -130,8 +145,9 @@ agents against the same repository at the same time** and they physically cannot
 other's edits. No stashing, no branch-juggling, no "wait for the other one to finish." This is the
 core insight the whole product is built on, and it's what no single-terminal workflow can give you.
 
-### ⭐ Three agents, one cockpit (Claude Code, Codex, **and** Grok)
-Nucleic wraps three genuinely different CLI agents behind one normalized backend protocol:
+### ⭐ Many agents, one cockpit (Claude Code, Codex, **and** Grok — plus the ACP family)
+Nucleic wraps genuinely different CLI agents behind one normalized backend protocol. Three are
+first-class, purpose-built integrations:
 - **Claude Code** — via stream-json, with interactive approvals through an in-process MCP
   permission server.
 - **Codex** — two backends against the same contract: `codex app-server` (the default; interactive
@@ -139,11 +155,19 @@ Nucleic wraps three genuinely different CLI agents behind one normalized backend
 - **Grok** — xAI's agent through its first-class headless CLI (`grok -p`), with streaming JSON,
   `--reasoning-effort`, resumable sessions, and interactive approvals bridged through PreToolUse.
 
+Behind those sits an **ACP family** on one shared generic backend — any agent that speaks the Agent
+Client Protocol (JSON-RPC 2.0 over stdio), with approvals answered through the same
+`session/request_permission` seam. Four ship as built-in profiles — **OpenCode** (`opencode acp`),
+**OpenClaw** (`openclaw acp`, a bridge to a running OpenClaw Gateway rather than a self-contained
+harness), **Hermes** (Nous Research), and **Cursor Agent** — plus a **custom ACP** profile you point
+at any other compatible executable. They're host-only today.
+
 They have genuinely different approval models, output formats, and session semantics — Nucleic
 normalizes all of it into a single event stream and a single approval flow. Pick the backend per
 task right from the model picker (the SKU routes it: a `claude-*` model runs Claude; a `gpt-*`,
-`o3*`, `o4*`, or `*codex*` model runs Codex; a `grok-*` model runs Grok). Run them side by side and
-review them the same way.
+`o3*`, `o4*`, or `*codex*` model runs Codex; a `grok-*` model runs Grok; and `opencode` /
+`openclaw` / `hermes` / `cursor-agent` / `acp-agent` each select their ACP profile). Run them side
+by side and review them the same way.
 
 ### ⭐ Real interactive approvals (not TTY scraping)
 Most "agent UIs" either run agents fully autonomous (scary) or screen-scrape a terminal (fragile).
@@ -159,12 +183,20 @@ it's already resolved.
 ### ⭐ Orchestra — standing consent to fan out
 **Orchestra** is Nucleic's orchestration mode, picked from the effort menu like any other level. It
 runs the agent at maximum thoroughness (`xhigh` effort) and rides a standing-consent instruction in
-on every turn that grants the agent blanket permission to spin up its *own* parallel subagents (its
-`Task`/`Agent` tools), with those spawn tools pre-allowed so the fan-out isn't a wall of approvals.
-It's a one-way latch within a session and is marked with a gold sparkle. Orchestra's full power —
-pre-allowed multi-agent fan-out — is reserved for **Nucleic Control** projects (the hardened path
-described below) and is most developed for Claude Code today. (Nucleic doesn't spawn the subagents itself; it grants the
-consent and the agent decides how to use it.)
+on every turn that grants the agent blanket permission to fan out into *its own* parallel workers,
+with those spawn tools pre-allowed so the fan-out isn't a wall of approvals. It's a one-way latch
+within a session — the UI offers no way back out, because the fan-out's workers and write scopes
+were granted for the chat's lifetime — and is marked with a gold sparkle. Orchestra's full power is
+reserved for **Nucleic Control** projects (the hardened path described below) and is most developed
+for Claude Code today.
+
+Nucleic no longer merely *grants* the consent: it **spawns and owns the workers itself**. The
+supervisor calls Nucleic's own MCP tools — `nucleic_subagent` (spawn one worker),
+`nucleic_delegate_plan` (spawn a worker per task in a plan, in independent batches and ordered
+stages), and `nucleic_supervise` (block until worker events arrive, optionally for one batch) —
+instead of the agent's native `Task`/`Agent` tools, so each worker is an ordinary observed Nucleic
+session with its own transcript, approvals, and file-lock write scope, sequenced and batched in
+Nucleic's own database.
 
 ### ⭐ Approve from your phone (the iPhone remote)
 The companion iOS app (NucleicRemote) turns "an agent is blocked waiting on me" into something you
@@ -201,8 +233,8 @@ the hardened treatment:
 - **Sandboxed.** Their sessions run inside a managed Linux container built on Apple's in-process
   **containerization framework** (daemonless VMs bounded by the app process), so agents run
   contained, not loose on your machine. By default all Control sessions share one **primary**
-  container; an optional per-backend split (separate Claude/Codex/Grok containers) avoids agents
-  killing each other's processes. The whole container service is opt-in via an app-wide switch.
+  container; an optional per-backend split (the Codex/GPT-family agents bucketed away from
+  Claude/Grok) avoids agents killing each other's processes. The whole container service is opt-in via an app-wide switch.
 - **Git observed with certainty.** Inside the container a `git` interceptor shim (plus `gh` and an
   opt-in command tracer) sits ahead of the real tools on PATH: it runs them transparently and
   reports each mutating operation back to Nucleic, so merges and conflicts are detected as
@@ -302,7 +334,8 @@ designed and partly built but not yet deployed (§13).
 
 - **Individual developers** who've outgrown one-agent-at-a-time and want to parallelize: kick off a
   refactor, a test-fixing pass, a docs sweep, and a spike — all at once, all reviewable.
-- **Power users of Claude Code / Codex / Grok** who want orchestration, isolation, and a real review
+- **Power users of Claude Code / Codex / Grok** (and of the ACP agents — OpenCode, OpenClaw, Hermes,
+  Cursor Agent) who want orchestration, isolation, and a real review
   surface instead of juggling terminals and branches by hand.
 - **People who don't want to be chained to the desk** — start work in the morning, approve from your
   phone over coffee, merge from the cockpit.
@@ -319,7 +352,7 @@ Primary persona: a productive engineer who already trusts AI agents for real wor
 | One agent per terminal; you babysit each | Many agents in one cockpit; triage by who needs you |
 | Agents collide on the same working dir | Each agent isolated in its own worktree + branch |
 | Stash/branch-juggle to run two things | Spin up parallel sessions; merge each back independently |
-| Locked to one agent vendor | Claude Code, Codex, *and* Grok behind one protocol |
+| Locked to one agent vendor | Claude Code, Codex, *and* Grok behind one protocol — plus any ACP agent |
 | Approvals = a terminal you can't leave | Real approval prompts, on Mac and phone, first-responder-wins |
 | Tied to your desk | Approve and unblock from your iPhone, end-to-end encrypted |
 | Merge each branch yourself | Optional Autoship merges finished work for you, safely queued |
@@ -329,14 +362,16 @@ Primary persona: a productive engineer who already trusts AI agents for real wor
 
 ## 12. Platform & requirements
 
-- **Host:** macOS 26 (Tahoe) on **Apple Silicon** (required by the in-process containerization
-  framework). Native Swift 6.2 / SwiftUI app; updates via Sparkle.
-- **Remote:** iPhone app (NucleicRemote), iOS 17+, pairs to the Mac over the local network today;
-  an encrypted cloud relay is planned so it works from anywhere.
-- **Agents:** bring your own CLIs and accounts — `claude` (Claude Code), `codex`, and `grok`. Auth
-  is the agent's own: Claude via `ANTHROPIC_API_KEY`/OAuth, Grok via `XAI_API_KEY` or a `grok` CLI
-  login. Grok is the newest backend and runs on the host by default; running it inside Nucleic
-  Control's sandbox container is still being finished.
+- **Host:** macOS 27 on **Apple Silicon** (the app depends on macOS 27-only features; the
+  in-process containerization framework needs Apple Silicon). Native Swift 6.2 / SwiftUI app;
+  updates via Sparkle.
+- **Remote:** iPhone app (NucleicRemote), **iOS 18.1+** (TailscaleKit's floor), pairs to the Mac
+  over LAN, Tailnet, or the encrypted Covalence relay.
+- **Agents:** bring your own CLIs and accounts — `claude` (Claude Code), `codex`, `grok`, and any of
+  the ACP agents (`opencode`, `openclaw`, `hermes`, `cursor-agent`, or your own). Auth is the
+  agent's own: Claude via `ANTHROPIC_API_KEY`/OAuth, Grok via `XAI_API_KEY` or a `grok` CLI login,
+  each ACP agent via its own key or login. Claude, Codex, and Grok all run inside Nucleic Control's
+  sandbox container as well as on the host; the ACP agents are **host-only** today.
 - **Optional:** the `gh` CLI for PR creation; Nucleic Control's sandbox pulls its Linux sandbox and
   kernel images on first use.
 
@@ -349,8 +384,9 @@ aspirational about the vision, but must not misrepresent availability. Current r
 
 **Working today (confirmed in the codebase):**
 - Parallel, worktree-isolated sessions on macOS.
-- Three backends — Claude Code, Codex (interactive `app-server` + unattended `exec`), and Grok
-  (the newest; runs on the host by default).
+- Three flagship backends — Claude Code, Codex (interactive `app-server` + unattended `exec`), and
+  Grok (host or Control container) — plus the ACP family on a shared generic backend: OpenCode,
+  OpenClaw, Hermes, Cursor Agent, and a user-configured custom ACP agent (all host-only).
 - Live transcript, diff tracking, interactive risk-aware approvals (Mac + iPhone over LAN),
   always-allow rules, modify-and-allow.
 - Autoship + merge queue, and Orchestra (both gated to Nucleic Control projects).
@@ -360,8 +396,8 @@ aspirational about the vision, but must not misrepresent availability. Current r
 - nvrsion (**Beta**, Control-only, opt-in).
 - The idea inbox (⌘T capture + dispatch), multi-panel workspace, Build & Run panel, quota gauges,
   on-device summaries, activity/streaks, accessibility modes.
-- The iPhone remote over LAN (monitor, approve, send input; control scope adds start/integrate/
-  interrupt/model-effort changes), end-to-end encrypted.
+- The iPhone remote over LAN, Tailnet, or the live Covalence relay (monitor, approve, send input;
+  control scope adds start/integrate/interrupt/model-effort changes), end-to-end encrypted.
 - Local-first storage (JSONL transcripts + SQLite metadata).
 
 **Partial / still maturing (don't present as finished):**
@@ -373,22 +409,35 @@ aspirational about the vision, but must not misrepresent availability. Current r
 - Per-session sandbox containers for *non-Control* projects (the toggle exists but isn't
   user-settable yet; Control sessions share the primary container).
 - The idea inbox's AI impact-ranking/triage.
-- Codex/Grok parity *inside* the Control container (sandbox/auth/interceptor end-to-end is pending
-  on-hardware verification; Claude is the proven path there).
+- Nucleic's own MCP **platform tools** inside the Control container (`host_exec`, the VM and
+  disposable-container tools, the Orchestra/mesh tools). Claude and Codex both get the full set —
+  `codex exec` and `codex app-server` are at parity with Claude here. **Grok gets none of them**: it
+  registers only the PreToolUse approval bridge, so a Grok session can code in the container but
+  can't reach the host, spin up a VM or scratch container, or drive Orchestra/mesh.
 
 **Planned / not yet implemented (frame as roadmap):**
 - **Menu-bar item and native push notifications on the Mac** — not implemented yet. Don't claim a
   menu-bar agent or OS notifications.
-- **Cloud relay + remote push** — the Cloudflare Worker/Durable-Object edge (`nucleic-edge`:
-  ciphertext relay, relay-token lifecycle, APNs push) is built and unit-tested but **not deployed**,
-  and the host-side relay transport isn't wired. So the phone is **LAN-only end to end today**;
-  present "approve from anywhere" / push as roadmap, not shipped.
+- **Remote push notifications** — the APNs path is shipped code-side (worker `src/{push,apns}.ts`,
+  the host's `PushRelayClient`, iOS registration + Live Activities) but the remaining setup is
+  credentialed/device-side, so don't promise push until it's verified on hardware.
+  *(Superseded 2026-08-07: the **cloud relay** this bullet used to list as undeployed is now live.
+  The Cloudflare Worker/Durable-Object edge — `nucleic-edge`: ciphertext relay room, relay-token
+  lifecycle, host self-enrolment — is deployed (`wrangler.jsonc` routes `api.` and
+  `relay.nucleic.blakeslee.xyz` onto it as custom domains, and `RelayTransport.defaultBaseURL`
+  points the host at the latter), and the host side is
+  wired: `SyncTransportHint` offers `lan` / `tailnet` / `relay`, and `PeerDialer` dials a peer's
+  relay room as its address-independent last-resort path. The phone is **no longer LAN-only**.)*
 
-**Distribution is not yet public.** There is no public download, App Store, or TestFlight release.
-The release *pipeline* is fully wired and exercised on Beta — five channels (dev/canary/beta/rc/stable) with
-distinct bundle IDs that coexist, Developer ID signing + notarization + DMG + Sparkle appcasts on
-Cloudflare R2, and an iOS App Store Connect path — but nothing has shipped to the public. **Do not
-present a live "Download" button.** The primary CTA must be a **waitlist / "Request early access"**
+**Distribution is not yet public *on the Mac*.** There is no public Mac download or App Store
+release. The release *pipeline* is fully wired and exercised on Beta — five channels
+(dev/canary/beta/rc/stable) with distinct bundle IDs that coexist, Developer ID signing +
+notarization + DMG + Sparkle appcasts on Cloudflare R2 — but nothing has shipped publicly.
+*(Corrected 2026-08-07: iOS is further along than this section used to say — **two live TestFlight
+channels** ship today, `make ios-release-beta` and `make ios-release-canary`, against separate App
+Store Connect records `xyz.blakeslee.nucleic-remote.beta` and `…​.canary`. The bare
+`xyz.blakeslee.nucleic-remote` stable store record is still the unshipped one.)* **Do not present a
+live Mac "Download" button.** The primary CTA must be a **waitlist / "Request early access"**
 capture. Mark the product **Beta · pre-1.0** throughout, and **don't quote an exact version number**
 (the `VERSION` file lags the actual Beta builds).
 
@@ -418,8 +467,10 @@ A single-page marketing site + a download/early-access section works well. Sugge
    isolation works, what's the phone for, when can I get it).
 10. **CTA / footer** — early-access capture, repeated.
 
-When you update the live site, fold in what it's currently missing: the **Grok** backend (three
-agents, not two), **Orchestra**, and the **nvrsion (Beta)** option.
+When you update the live site, fold in what it's currently missing: the **ACP agent family**
+(OpenCode, OpenClaw, Hermes, Cursor Agent, and a custom ACP profile) alongside the three flagship
+backends. *(The Grok backend, Orchestra, and nvrsion — listed here as missing in June 2026 — have
+since landed on the site, including a page each under `website/technologies/`.)*
 
 ---
 
@@ -437,9 +488,12 @@ agents, not two), **Orchestra**, and the **nvrsion (Beta)** option.
 - **Avoid:** "magic," "10x," "revolutionary," "AGI," and any claim of full unattended autonomy — the
   whole point is *control*. Don't promise the agent does it all unattended; promise you can *run
   many and stay in command.*
-- **Backends:** say "Claude Code, Codex, and Grok" (three). If you go deeper, note Codex has both an
-  interactive and an unattended mode and that Grok is host-only today; don't claim cross-agent parity
-  for Orchestra (it's most developed for Claude Code).
+- **Backends:** lead with "Claude Code, Codex, and Grok" — the three flagship agents — and name the
+  **ACP family** (OpenCode, OpenClaw, Hermes, Cursor Agent, plus a custom ACP profile) as the
+  second tier, not as an equal fourth headline. If you go deeper: Codex has both an interactive and
+  an unattended mode; the **ACP agents** are host-only today (Grok is not — it runs in the Control
+  container too); and don't claim cross-agent parity for Orchestra (it's most developed for Claude
+  Code) or for Nucleic's platform tools (Grok doesn't get them).
 - **Recurring proof-points to weave in:** isolation (worktrees), parallelism (the fleet), control
   (real approvals), reach (phone), trust (E2EE, local-first, sandboxed Control).
 
@@ -455,8 +509,9 @@ Use, adapt, or rewrite — these capture the positioning.
   your phone, too."
 - **Worktree section:** "Ten agents. One repo. Zero collisions. Every session works in its own git
   worktree and branch, so concurrent agents never touch each other's files."
-- **Backends section:** "Three agents, one cockpit. Claude Code, Codex, and Grok behind one
-  approval flow — pick the right one per task and review them the same way."
+- **Backends section:** "Every agent, one cockpit. Claude Code, Codex, and Grok behind one approval
+  flow — plus OpenCode, OpenClaw, Hermes, Cursor Agent, or any agent that speaks ACP. Pick the right
+  one per task and review them all the same way."
 - **Approvals section:** "Agents ask. You decide. Real per-action approval prompts — on your Mac and
   pushed to your phone — gate every command and edit. First to answer wins."
 - **Phone section:** "An agent's blocked. You stepped away. Approve it from your phone,
@@ -474,6 +529,6 @@ Use, adapt, or rewrite — these capture the positioning.
 
 *Source of truth for this brief: Nucleic's shipping codebase and internal design docs
 (PLAN.md, RUNTIME_ARCHITECTURE, BACKEND_PROTOCOL, ADAPTERS, WORKTREE_MANAGER, LOCKING,
-SYNC_PROTOCOL, CLOUD_INFRA, VSOCK_CONTROL_PLANE, NVRSION, UX_MACOS, UX_IOS, BUILD.md), as of
-June 2026. When in doubt about a claim, prefer the capability that demonstrably exists in code over
-the roadmap item, and honor the status notes in §13.*
+SYNC_PROTOCOL, CLOUD_INFRA, VSOCK_CONTROL_PLANE, NVRSION, UX_MACOS, UX_IOS, BUILD.md), written
+June 2026 and fact-checked against the code on 2026-08-07. When in doubt about a claim, prefer the
+capability that demonstrably exists in code over the roadmap item, and honor the status notes in §13.*

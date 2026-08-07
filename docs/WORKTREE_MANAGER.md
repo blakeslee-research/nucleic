@@ -4,8 +4,18 @@ The Conductor-defining feature: each session runs in an isolated `git worktree` 
 many agents work the same repo in parallel without colliding. This component owns worktree
 lifecycle, diffing, and integration (merge / rebase / squash / PR) back to the main line.
 
-**Status:** design draft. Git commands are spelled out so the plumbing is reviewable; they're
-the adapter detail, the Swift surface (§7) is the stable contract.
+**Status:** shipped; doc updated 2026-08-07. Git commands are spelled out so the plumbing is
+reviewable; they're the adapter detail, the Swift surface (§7) is the stable contract. Code
+lives in `Sources/NucleicCore/Git/WorktreeManager.swift` — that file is authoritative for exact
+signatures.
+
+**Beyond this doc's scope.** Three systems grew on top of the manager and are documented
+elsewhere: **session transfer** (bundling a branch for another Mac on the mesh —
+`createTransferBundle` / `createFromTransfer` / `discardAfterTransfer` / `presentSHAs`, see
+MESH_TRANSFER.md), the **merge queue** (`Sources/NucleicCore/MergeQueue.swift`, which serializes
+autoship integrations per target branch — RUNTIME §3.1), and **nvrsion trunk mode**
+(`Sources/NucleicCore/NvrsionTrunk.swift`, NVRSION.md), which changes what "integrate" means for
+a shared-trunk project.
 
 ---
 
@@ -155,16 +165,29 @@ Confirm if the branch has unmerged commits or a dirty tree, then
 
 ## 7. Swift surface
 
+The protocol is `WorktreeManaging`; the shipping implementation is `actor GitWorktreeManager`
+(`Git/WorktreeManager.swift:198` and `:244`). Abridged — the real protocol also carries
+`unmergedFiles`, `blobSHAs`, `operationInProgress`, `updateFromParent` (the LOCKING §4.4 inputs),
+`cleanBuildArtifacts`/`reclaim`/`restore`, and the session-transfer group named above:
+
 ```swift
-protocol WorktreeManager: Sendable {
-    func create(for s: SessionID, in p: Project, base: GitRef, slug: String) async throws -> Worktree
-    func status(of w: Worktree) async throws -> WorktreeStatus
-    func diff(of w: Worktree, _ opts: DiffOptions) async throws -> Diff
-    func finalize(_ w: Worktree, commit: CommitOption) async throws
-    func integrate(_ w: Worktree, into target: GitRef, strategy: IntegrationStrategy) async throws -> IntegrationResult
-    func openPullRequest(_ w: Worktree, draft: PullRequestDraft) async throws -> OpenedPullRequest
-    func discard(_ w: Worktree, force: Bool) async throws
-    func reconcile(_ p: Project) async throws -> [Orphan]   // startup cleanup (§8)
+public protocol WorktreeManaging: Sendable {
+    func create(for session: SessionID, in project: Project, base: GitRef, slug: String) async throws -> Worktree
+    func status(of worktree: Worktree) async throws -> WorktreeStatus
+    func diff(of worktree: Worktree, _ options: DiffOptions) async throws -> Diff
+    func finalize(_ worktree: Worktree, commit: CommitOption,
+                  onCommit: (@Sendable () async -> Void)?) async throws
+    // The progress callbacks are the UI's only window into a long integration:
+    // stash → sync-from-target → commit-signed.
+    func integrate(_ worktree: Worktree, in project: Project, into target: GitRef,
+                   strategy: IntegrationStrategy, message: String?,
+                   onStash: (@Sendable () async -> Void)?,
+                   onSync: (@Sendable () async -> Void)?,
+                   onSigned: (@Sendable (String) async -> Void)?) async throws -> IntegrationResult
+    func openPullRequest(_ worktree: Worktree, draft: PullRequestDraft,
+                         githubClient: GitHubAPIClient?) async throws -> OpenedPullRequest
+    func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
+    func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]   // startup cleanup (§8)
 }
 
 struct Worktree: Sendable, Codable {

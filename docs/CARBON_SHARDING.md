@@ -1,6 +1,14 @@
 # Nucleic — Carbon Sharding (logical carbon copies across the Covalence mesh)
 
-> **Status (2026-07-13): implementation-grade spec; nothing built.** Every Nucleic Control
+> **Status (doc updated 2026-08-07): built and shipped.** The layer described below is
+> implemented — `Sources/NucleicCore/Carbon/` (14 files: `CarbonService`, `CarbonShardStore`,
+> `CarbonCrypto`, `CarbonKeyCustody`, `CarbonManifest`, `CarbonPayload`, `CarbonPlacement`,
+> `CarbonRestore`, `CarbonSnapshotter`, `CarbonSyncCoordinator`, `CarbonCadence`,
+> `CarbonLockManager`, `CarbonLockLedger`, `CarbonLockFence`), the `v29-carbon` migration in
+> `GRDBMetadataStore.swift`, the `canServeCarbon` wire capability
+> ([`WireMessages.swift:259`](../Sources/NucleicProtocol/Sync/WireMessages.swift)), 10 test files
+> in `Tests/NucleicCarbonTests/`, and the Carbon Viewer window + Settings pane. Read the rest of
+> this doc as the normative spec for what ships, not as a plan. Every Nucleic Control
 > project's repo data — git history the origin doesn't have, plus each live session's
 > *uncommitted* working-tree and index state — is decomposed into small, content-addressed,
 > encrypted, immutable **shards** and replicated to a deterministic **replica set** across the
@@ -706,7 +714,13 @@ IDs rather than invent a parallel format. Total-device-loss recovery then = iClo
 
 ---
 
-## 12. Settings & UI (D15) — Settings ▸ Covalence ▸ Carbon
+## 12. Settings & UI (D15) — Settings ▸ Carbon
+
+Carbon is its own **top-level Settings tab** (symbol `atom`), a *sibling* of Covalence and
+Control in the "Core" section — not a pane nested under Covalence
+([`SettingsView.swift:161,179,214`](../Sources/NucleicApp/SettingsView.swift)). The Carbon
+Viewer window is likewise the sibling of the Covalence Mesh Viewer
+([`CarbonViewerWindow.swift:74-75`](../Sources/NucleicApp/Panels/CarbonViewerWindow.swift)).
 
 - **No master toggle, no per-project opt-out — Carbon is mandatory (D17, 2026-07-21).** Every
   project enrolls; the only non-enrolled states are honest *inabilities* (repo shape, disk

@@ -6,9 +6,11 @@ input. The wire protocol is a **projection of the backend layer**: it ships `Age
 and the approval round-trip from [BACKEND_PROTOCOL.md](BACKEND_PROTOCOL.md) across a secure
 channel.
 
-**Status:** design draft. The application message set is the stable contract. The two
-transports (LAN now, Cloudflare relay later) sit behind one `SecureChannel` so the message
-layer is transport-agnostic.
+**Status:** shipped; doc updated 2026-08-07. The application message set is the stable
+contract — and it is defined in code, not here:
+`Sources/NucleicProtocol/Sync/MessageEnvelope.swift` (see §5). Three transports —
+**LAN**, **tailnet**, and the **Cloudflare relay** (all deployed), plus the relay's direct
+upgrade — sit behind one `SecureChannel` so the message layer is transport-agnostic.
 
 ---
 
@@ -44,7 +46,7 @@ layer is transport-agnostic.
 ├─────────────────────────────────────────────┤
 │ SecureChannel  (Noise XX/IK, §4)              │  ← E2EE, mutual device auth, framing
 ├─────────────────────────────────────────────┤
-│ Transport (§3): LAN (Network.framework) │ Relay (WS via Cloudflare DO, later) │
+│ Transport (§3): LAN (Network.framework) │ tailnet │ Relay (WS, Cloudflare DO) │ direct │
 └─────────────────────────────────────────────┘
 ```
 
@@ -62,9 +64,21 @@ a dumb pipe and LAN gets the same guarantees. Swapping transports never touches 
 - Client browses, resolves, opens an `NWConnection` (TCP). Then the `SecureChannel` handshake
   (§4) runs over it. **TLS is not relied on for secrecy** — Noise provides E2EE and mutual
   auth; the TCP layer is just bytes.
-- Works only when co-located. No server to run. This is the entire v1 networking story.
+- Works only when co-located. No server to run. This was the entire v1 networking story; it is
+  now one of three transports (`SyncTransportHint` — `lan`, `tailnet`, `relay`, plus the runtime
+  `direct` state; `Sync/SyncTransportHint.swift`).
 
-### 3.2 Relay (later, Cloudflare)
+### 3.1a Tailnet
+
+- Both devices run an embedded tsnet node (`NucleicTailnet`) and the phone dials the Mac's
+  tailnet IP — so it works from anywhere the tailnet reaches, with no relay in the path.
+- Dialed as a `PeerEndpoint.tailnet(host:port:)` candidate alongside `.lan`, `.bonjour`, and
+  `.relay` (`Sync/PeerDialer.swift`); a pairing QR can name it as its transport hint.
+
+### 3.2 Relay (Cloudflare — deployed)
+
+Shipped as `cloud/nucleic-edge` — the room Durable Object is `src/room.ts`, token minting and
+verification `src/relayToken.ts`, enrollment `src/relayEnroll.ts`.
 
 - A Worker upgrades a WebSocket and routes it to a **Durable Object** keyed by `roomID`
   (derived from the pairing group / host identity). The DO holds the host's and clients'
@@ -162,12 +176,22 @@ CBOR-encoded (compact for the event-heavy path; `AgentEvent` is already `Codable
 enums, both `Sendable`. Identifiers (`SessionID`, `ApprovalID`, `Decision`, `AgentEvent`)
 are exactly the backend-protocol types.
 
-### 5.1 Client → Host
+> **The authoritative contract is `Sources/NucleicProtocol/Sync/MessageEnvelope.swift`**, not
+> the listings below. It has grown well past the handful of cases this section was written
+> around: **65 `ClientMsg` cases and 53 `HostMsg` cases** as of 2026-08-07, covering to-dos,
+> the dashboard, projects, pairing, casting, mesh transfer, Live Activities, direct-connect
+> signaling, and the rest of the phone's control surface. What follows is a **representative
+> core subset** — the subscribe/stream/approve spine every other message is layered around.
+> Read it for the shape and the invariants; read the source for the roster. (Adding a case is
+> routine and non-breaking: unknown tags decode to `.unknown` rather than throwing, §9.)
+
+### 5.1 Client → Host (core subset)
 
 ```swift
 enum ClientMsg: Codable {
     case hello(Hello)                       // proto version, device id, scope claim
     case listSessions
+    case listDashboard                      // Home/Projects/To-Dos state
     case subscribe(Subscribe)               // sessionID + sinceSeq (+ verbosity)
     case unsubscribe(SessionID)
     case approvalRespond(ApprovalID, Decision)
@@ -176,7 +200,9 @@ enum ClientMsg: Codable {
     case fetchDiff(SessionID)               // full worktree patch on demand (read-only; gate
                                             // on WireCapabilities.canFetchDiff)
     case ping
-    // reserved for scope=control / later: startSession, mergeSession, discardSession …
+    // …and ~55 more at scope=control: startSession, markSessionDone, integrate/discard,
+    // to-do CRUD + triage, project management, pairing-code relay, Live Activity
+    // registration, mesh dispatch/transfer, directOffer/directSelect …
 }
 
 struct Subscribe: Codable {
@@ -188,20 +214,23 @@ struct Subscribe: Codable {
 enum Verbosity: String, Codable { case statusOnly, coalesced, full }
 ```
 
-### 5.2 Host → Client
+### 5.2 Host → Client (core subset)
 
 ```swift
 enum HostMsg: Codable {
     case welcome(Welcome)                   // accepted scope, host info, capabilities
     case sessionList([SessionSummary])
     case snapshot(SessionSnapshot)          // status + metadata + recent events + cursor
-    case events(SessionID, [AgentEvent])    // ordered batch; carries seq range
+    case events(EventBatch)                 // ordered batch; carries seq range
     case approvalRequested(ApprovalRequest) // pushed to all subscribers
     case approvalResolved(ApprovalResolved) // dismiss on other clients (first wins)
     case sessionUpdated(SessionSummary)     // status/diff-stat changes
     case sessionDiff(WireSessionDiff)       // fetchDiff's answer: files + capped unified patch
     case error(WireError)
     case pong
+    // …and ~42 more: dashboard/project/to-do projections, pairing codes, cast frames,
+    // transfer progress, direct-connect answers, usage + status-feed rollups …
+    case unknown                            // forward compatibility (§9)
 }
 
 // `sessionList` is not only the `listSessions` answer: the host also PUSHES it unsolicited
@@ -285,15 +314,23 @@ asked for without affecting others or the canonical transcript.
 
 ## 6. Push notifications (wake the phone)
 
-When a session enters `awaitingApproval` or `awaitingInput` and the target device has no
-foreground subscription, the host triggers an **APNs** push (directly if it has creds, else
-via the relay/push service later). Payload is **deliberately minimal** — session title +
-reason, *no code or diff content* — for privacy and because the push path isn't the E2EE
-channel. Tapping the notification opens the app, which establishes the `SecureChannel` and
-pulls the actual `ApprovalRequest` over the encrypted link.
+**Shipped.** When a session enters `awaitingApproval` or `awaitingInput` and the target device
+has no foreground subscription, the host triggers an **APNs** push through the edge worker
+(`cloud/nucleic-edge/src/push.ts` + `src/apns.ts`, driven host-side by
+`Sync/PushRelayClient.swift`). Payload is **deliberately minimal** — session title + reason,
+*no code or diff content* — for privacy and because the push path isn't the E2EE channel.
+Tapping the notification opens the app, which establishes the `SecureChannel` and pulls the
+actual `ApprovalRequest` over the encrypted link.
 
-Device push tokens are registered with the host at pairing/connect; the relay (later) stores
-only `deviceID → pushToken`, never content.
+Live Activities ride the same path and are **capability-gated in two steps**, because
+push-to-start (iOS 17.2+) is a strictly later addition than plain updates: the phone must not
+send `registerLiveActivity` unless the host advertised `canPushLiveActivity`, nor
+`registerPushToStartToken` unless it advertised `canPushToStartLiveActivity`
+(`Sync/WireMessages.swift`; an older host throws on the unknown tag). See PUSH_SETUP.md and
+UX_IOS §5.3.
+
+Device push tokens are registered with the host at pairing/connect; the relay stores only
+`deviceID → pushToken`, never content.
 
 ---
 
@@ -326,8 +363,12 @@ enum Code: String, Codable {
     case unsupported         // e.g. interrupt on a non-control scope
     case backpressure        // host overloaded; client should back off
     case protocolVersion     // version mismatch; client must upgrade
+    case channelMismatch     // remote/host built from incompatible release channels
+    case malformed           // undecodable frame
 }
 ```
+
+(`WireError.Code` in `Sources/NucleicProtocol/Sync/WireMessages.swift`.)
 
 ---
 
@@ -339,15 +380,20 @@ enum Code: String, Codable {
 
 ## 10. Open questions
 
-1. **Noise pattern choice** — XX for pairing + IK for reconnect is the plan; confirm against a
-   vetted Swift Noise implementation (or wrap libsodium / use CryptoKit primitives directly).
-2. **APNs ownership** — does the Mac host hold APNs credentials directly (needs an app server /
-   provider token), or is push delegated entirely to the Cloudflare relay phase? Likely the
-   latter, which means **no remote push until M5** (LAN clients only get in-app/local alerts).
-3. **Relay token model** — issuance, rotation, and revocation of `relayToken`; how the room is
-   provisioned at pairing before the relay exists (forward-compat field in the QR).
+1. **Noise pattern choice** — **settled and shipped as planned:** XX for pairing, IK for
+   reconnect, over CryptoKit primitives.
+2. **APNs ownership** — **settled: delegated to the edge**, as the "likely" said. The worker
+   holds the provider credentials (`cloud/nucleic-edge/src/apns.ts`) and the host talks to it via
+   `PushRelayClient`; remote push (including Live Activities) is live — see §6 and PUSH_SETUP.md.
+3. **Relay token model** — **settled: two tiers**, both stateless HMAC-signed so the Worker
+   verifies with no KV read on the hot path, with a small KV denylist for revocation
+   (`cloud/nucleic-edge/src/relayToken.ts`). A long-lived **membership** token (`"m"`, minted by
+   the host at pairing: "this device belongs to room R with role X") is traded for a short-lived
+   **connection** token (`"c"`) immediately before each WebSocket upgrade — so a leaked token has
+   a small blast radius.
 4. **History paging** — finalize `loadBefore` semantics + how far back the phone can scroll vs.
    what stays Mac-only.
-5. **Control scope on iPhone** — v1 is `approve`-only; decide when/if to expose
-   `startSession`/`merge`/`discard` from the phone (`scope=control`), which expands the
-   message set in §5.1.
+5. **Control scope on iPhone** — **settled: exposed.** `scope=control` drives start / mark-done /
+   integrate / discard, to-do and project management, pairing, and transfer from the phone. The
+   "expands the message set in §5.1" this anticipated is exactly why that section is now 65 cases
+   and defers to the source.

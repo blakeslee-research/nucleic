@@ -74,7 +74,9 @@ The answer to "what needs me?" across every project. A density-first grid of ses
 
 ## 3. Session detail
 
-Header: title, project, backend badge (Claude/Codex), branch, status, controls
+Header: title, project, backend badge (`BackendID` — Claude Code, Codex app-server, Codex
+`exec`, Grok, OpenCode, OpenClaw, Hermes, Cursor Agent, or a user-configured ACP agent), branch,
+status, controls
 (`Interrupt`, `Resume`, `⋯`). Body is three tabs over one shared bottom action area.
 
 ### 3.1 Transcript tab (default)
@@ -110,8 +112,8 @@ Raw stdio / native event tail for debugging an adapter or a stuck session. Power
 
 ## 4. Approval flow (the defining interaction)
 
-When a session hits `awaitingApproval`, the approval bar slides in (and a notification fires
-if the app/session isn't foreground):
+When a session hits `awaitingApproval`, the approval bar slides in (and the ambient cues of §7
+fire if the app/session isn't foreground):
 
 ```
 ┌─ ⚠ Permission requested ──────────────────────────────────────────────┐
@@ -127,8 +129,10 @@ if the app/session isn't foreground):
 
 - **Risk-aware emphasis:** `destructive`/`network` requests are visually loud and *cannot* be
   answered from the dashboard — they require opening detail (deliberate friction).
-- **`Allow always`** writes an `always_rule` (RUNTIME §5) at the chosen scope; future matches
-  auto-resolve silently. **Not offered on `destructive` requests** (rm, force-push, `reset
+- **`Allow always`** records an always-rule (RUNTIME §5) at the chosen scope; future matches
+  auto-resolve silently. Rules live **in memory in the `ApprovalCoordinator`** for the life of
+  the process — nothing is persisted, so they don't survive a relaunch (matching the menu, whose
+  every scope is worded "this session"). **Not offered on `destructive` requests** (rm, force-push, `reset
   --hard`, …): each must be a deliberate, one-off `Allow`, and a destructive call is never
   satisfied by a pre-existing broader rule either — the `ApprovalCoordinator` re-surfaces it.
 - **Modify-and-allow** (Claude only; `canModifyToolInput`) reveals an editable input field.
@@ -185,14 +189,36 @@ Review diff (Diff tab)  →  choose:
 
 - **Devices screen:** paired iPhones (label, scope, last seen), pairing via a displayed QR
   (SYNC §4.2), and **revoke**.
-- **Menu-bar item:** count of "needs you" sessions; click → mini list jumping into approvals.
-- **Notifications:** on `awaitingApproval`/`awaitingInput`; actionable (Allow/Deny) for
-  low-risk; clicking opens the session.
-- **Dock badge:** total attention count.
+
+**Built.** Attention is raised in-window (the ⚠ sort and counts of §1/§2) plus three
+sound/Dock cues, each with its own switch in Settings ▸ Chats and each fired only on a live
+transition — never on launch or resume:
+
+- **One-shot cues** (`ChatStatusSounds`, both on by default): "Funk" when a chat finishes,
+  "Pop" when one starts needing you.
+- **Escalating alarm** (`ChatAlarm`, opt-in / off by default): repeats "Submarine" until you
+  open the chat that needs you.
+- **Dock bounce** (`DockBounce`, on by default): a chat that stays blocked-and-unviewed for
+  60s starts a critical attention request; macOS stops it when the app is foregrounded, and we
+  cancel it early if the chat resolves first.
+
+**Not built (planned).** A **menu-bar item** with a "needs you" count, **macOS notifications**
+(including actionable Allow/Deny banners), and a numeric **Dock badge**: there is no
+`MenuBarExtra` in `Sources/`, and nothing imports `UserNotifications`. The phone is currently
+the only surface that delivers a real push notification (UX_IOS §5.1).
 
 ---
 
 ## 8. Mapping to the runtime
+
+> **Status note (2026-08-07):** §8 and §9 describe the original three-column app and are
+> *incomplete*, not wrong — the surfaces they map still exist and still hold no canonical state,
+> but the shipped app has grown several more that this doc has never covered: the panel system
+> (Orchestra/subagents, VM monitor + PiP, terminal, editor, file explorer, plan, Nash viewer,
+> Carbon and mesh viewers — `Sources/NucleicApp/Panels/`), the **Intelligence rail/slider**
+> (`IntelligenceSlider.swift`; see UX_IOS §4.1 for the phone port), **quota cards**
+> (`QuotaIndicator.swift`), and **nvrsion** ([NVRSION.md](NVRSION.md)). Each is documented in its
+> own doc; re-documenting them here is deferred rather than forgotten.
 
 | UI surface | Source | Intent it sends |
 | --- | --- | --- |
