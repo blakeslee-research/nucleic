@@ -5507,6 +5507,7 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 struct BoundedComposerReveal: ViewModifier {
     let maxHeight: CGFloat
     @State private var contentHeight: CGFloat = 0
+    @State private var topFadeDepth: CGFloat = 0
 
     func body(content: Content) -> some View {
         ScrollView(.vertical) {
@@ -5530,6 +5531,29 @@ struct BoundedComposerReveal: ViewModifier {
         .defaultScrollAnchor(.bottom)
         .scrollBounceBehavior(.basedOnSize)
         .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
+        // Only the first few points of scroll matter, so the clamp lives in the transform and the
+        // action stops firing once the fade is at depth.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            ComposerRevealLayout.topFadeDepth(
+                scrollOffset: geometry.contentOffset.y + geometry.contentInsets.top)
+        } action: { _, depth in
+            topFadeDepth = depth
+        }
+        // The overflowing card scrolls up under the card's own top edge. Slicing it there cuts
+        // glyphs in half against the glass; dissolving it instead reads as content passing
+        // *beneath* the edge — the same treatment the transcript gets where it runs under the
+        // floating composer. The fade ramps in over the first few points of scroll, so a card
+        // parked at its top keeps a crisp edge and never looks gratuitously dimmed at rest.
+        .mask(alignment: .top) { revealTopFade }
+    }
+
+    private var revealTopFade: some View {
+        VStack(spacing: 0) {
+            LinearGradient(
+                colors: [.black.opacity(0), .black], startPoint: .top, endPoint: .bottom)
+                .frame(height: topFadeDepth)
+            Color.black
+        }
     }
 }
 
@@ -5538,6 +5562,17 @@ struct BoundedComposerReveal: ViewModifier {
 enum ComposerRevealLayout {
     static func height(contentHeight: CGFloat, maxHeight: CGFloat) -> CGFloat {
         min(max(0, contentHeight), max(0, maxHeight))
+    }
+
+    /// How deep the top dissolve reaches for a given scroll offset. Zero while the card is parked
+    /// at its top (nothing is hidden up there, so nothing should be softened), growing to
+    /// `maxTopFadeDepth` over the first few points of scroll — the fade arrives with the first
+    /// content that goes under the edge rather than snapping on. Overscroll bounce reads negative;
+    /// it clamps to zero.
+    static let maxTopFadeDepth: CGFloat = 22
+
+    static func topFadeDepth(scrollOffset: CGFloat) -> CGFloat {
+        min(maxTopFadeDepth, max(0, scrollOffset))
     }
 }
 
