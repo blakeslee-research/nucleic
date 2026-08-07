@@ -88,7 +88,7 @@ struct OrchestraWorkerCoordinatorTests {
         #expect(result.remainingRunning == 1)  // still running — parked awaiting the reply
 
         let replyResult = await coord.reply(workerID: w, reply: "the left one")
-        #expect(replyResult == .ok)
+        #expect(replyResult == .ok())
 
         let answer = await asked.value
         #expect(answer == .answered("the left one"))
@@ -249,5 +249,62 @@ struct OrchestraWorkerCoordinatorTests {
         let json = result.wireJSON()
         #expect(!json.contains("batches"))
         #expect(!json.contains("awaited_batch"))
+    }
+
+    // MARK: - Reassignment
+
+    /// Re-planning mid-fan-out: a still-running worker moves to another batch, and from then on it
+    /// counts under the new name. The old batch, having lost its last runner, reads as complete.
+    @Test func reassignMovesARunningWorkerBetweenBatches() async {
+        let coord = OrchestraWorkerCoordinator()
+        let w = worker("w1")
+        await coord.register(workerID: w, task: "scan", batch: "explore")
+
+        #expect(await coord.reassign(workerID: w, batch: "implement"))
+        #expect(await coord.isBatchCompleteForTesting("explore"))
+        #expect(await coord.isBatchCompleteForTesting("implement") == false)
+
+        await coord.complete(workerID: w, model: "m", output: "done")
+        let result = await coord.supervise(batch: "implement")
+        #expect(result.awaitedBatchComplete == true)
+        #expect(result.events.first?.batch == "implement")
+        let implement = result.batches.first { $0.name == "implement" }
+        #expect(implement?.completed == 1)
+        // The worker never reported under "explore", so that batch's tally stays empty.
+        let explore = result.batches.first { $0.name == "explore" }
+        #expect(explore?.completed == 0)
+        #expect(explore?.running == 0)
+    }
+
+    /// A supervisor already parked in `supervise(batch:)` must be woken by the reassignment itself:
+    /// the batch became complete by losing its last runner, so no event will ever fire to release it.
+    @Test func reassignWakesAWaiterWhoseBatchJustEmptied() async {
+        let coord = OrchestraWorkerCoordinator()
+        let stay = worker("stay"), leave = worker("leave")
+        await coord.register(workerID: stay, task: "other", batch: "implement")
+        await coord.register(workerID: leave, task: "scan", batch: "explore")
+
+        let waiting = Task { await coord.supervise(batch: "explore") }
+        // Give the waiter a chance to park before the batch empties out from under it.
+        await Task.yield()
+        #expect(await coord.reassign(workerID: leave, batch: "implement"))
+
+        let result = await waiting.value
+        #expect(result.awaitedBatch == "explore")
+        #expect(result.awaitedBatchComplete == true)
+        #expect(result.events.isEmpty)  // nothing terminal happened — the batch just emptied
+        #expect(result.remainingRunning == 2)
+    }
+
+    /// Reassigning a worker the coordinator doesn't know (or one that already reported) fails rather
+    /// than minting a phantom handle, so the supervisor gets a denial instead of a silent no-op.
+    @Test func reassignRejectsUnknownAndSettledWorkers() async {
+        let coord = OrchestraWorkerCoordinator()
+        #expect(await coord.reassign(workerID: worker("ghost"), batch: "explore") == false)
+
+        let done = worker("done")
+        await coord.register(workerID: done, task: "scan", batch: "explore")
+        await coord.complete(workerID: done, model: "m", output: "ok")
+        #expect(await coord.reassign(workerID: done, batch: "implement") == false)
     }
 }

@@ -977,6 +977,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 18 | **Codex edit acquires** (2026-07-30) | A `PreToolUse` `apply_patch` call locks the envelope's paths before the patch applies; a contended path parks the tool call and it proceeds once the holder's work lands |
 | 18b | **Orchestra siblings share a file** (2026-08-05) | Two workers of one supervisor editing the same path both proceed with no queue; the lock is recorded against the **supervisor**, and an unrelated chat in the domain still queues behind it (§11.1) |
 | 18c | Orchestra scope refusal | A worker editing a path outside its assigned `files` comes back `.cancelled` with a `denialNotice` naming the refused path and restating the assignment, and nothing is locked for it; a directory scope covers files beneath it; a worker with no scope is unrestricted. The relay is asserted at the shared shell gate (`arbitrateShellWrites` prefers the notice over the contention text on both refusal shapes); the six provider gates repeat that one pattern (§11.3) |
+| 18c-2 | **Orchestra scope widening** (2026-08-07) | A supervisor's `nucleic_reply_to_worker` carrying `files` re-scopes the parked worker *before* it resumes, so the edit refused by 18c now arbitrates clean and the worker's original entries survive; `scope_mode:"replace"` drops them instead; `nucleic_update_worker` does the same for a worker that isn't asking, and moves a running worker between batches (waking a `supervise(batch:)` waiter whose batch just lost its last runner). A worker of a *different* supervisor, a worker with no live run task, and a batch change on a sequence step are each denied (§11.5) |
 | 18d | Orchestra release fail-closed | A supervisor whose turn ended with live workers keeps its locks; a worker reaching Done or later archived by `archive_subsession` releases nothing (it held nothing) (§11.1) |
 | 18e | Orchestra worktree inheritance | A spawned worker's `worktreePath`/`branch`/`parentRef`/`rootRef` equal its supervisor's, its `baseSHA` is `nil`, and no worktree is cut for it — so discard/reclaim paths skip it (§11.1) |
 | 18f | **Subagent work goes home** (2026-08-05) | A blocking subagent's edit is in the *parent's* worktree, on the parent's branch, when its run returns, and the parent's tool result says where it landed; the worker forked from the parent branch with `shipBranch`/`parentRef`/`rootRef`/`parentSessionID` wired to it; a subagent that edited nothing merges nothing; an inheriting Orchestra worker's handoff is a no-op even with edits in the shared checkout; a parent branch that moved under the subagent yields a reported conflict with both branches intact and the parent's tree clean (§11.4) |
@@ -1152,6 +1153,54 @@ so the parent's uncommitted work is not visible to it and can conflict with the 
 strictly better than the previous behaviour (fork from the project default, then abandon the
 branch), and the conflict is reported rather than resolved — the two-worktree shape is the
 non-Orchestra one, where the parent is idle while the subagent runs anyway.
+
+### 11.5 Widening a scope mid-run (2026-08-07)
+
+**A scope is not write-once.** §11.3's refusal tells the worker to ask its supervisor for the file
+rather than route around the block — but for that to be more than advice, the supervisor has to be
+able to say yes in a way the machine hears. It couldn't: `orchestraWorkerScopes` was written only
+at spawn and at re-bind, and re-bind requires the worker to be *between turns*, which a worker
+parked in `nucleic_ask_supervisor` is not. A supervisor answering "yes, go ahead" in prose changed
+nothing, the worker's retry hit the same refusal, and the pair could loop until the turn ended.
+
+Two supervisor-only tools close it, both landing in `AppStore.updateOrchestraWorker`:
+
+- **`nucleic_reply_to_worker` takes `files`** — the grant rides along with the answer, for the
+  worker that is asking. This is the common case.
+- **`nucleic_update_worker`** — `worker_id` plus `files` and/or `batch`, for a worker that hasn't
+  asked but that the supervisor has decided needs a different scope or group.
+
+The rules:
+
+- **`path` enforcement is unchanged.** A grant edits the same `orchestraWorkerScopes` entry
+  §11.3 reads; it adds no new gate and removes none. `region` stays advisory prose.
+- **Only the supervisor that spawned the worker may change it**, checked against
+  `spawnedBySessionID` in the database — knowing a worker's id is not enough.
+- **Additive by default.** `scope_mode: "replace"` sets the scope outright, which is the only way
+  to *narrow* a worker; `add` unions on the normalized path, so re-naming a path rewords its
+  `region` instead of duplicating the entry (`AppStore.mergedOrchestraScope`).
+- **The grant is applied before the worker resumes.** `coordinator.reply` resumes the parked
+  continuation and the worker's next move is usually to retry the refused edit, so granting after
+  replying would race it against a stale map. A reply that grants also appends
+  `orchestraScopeBriefing` of the worker's *full* new scope, in the wording it was briefed with —
+  otherwise the worker has no way to learn what it now holds.
+- **A settled worker is refused.** Scopes are cleared when the run task ends (§11.3), so a change
+  there would be a silent no-op; the denial points at re-binding with `nucleic_subagent` instead.
+- **A sequence step cannot change batch.** Its coordinator batch name *is* the chain name that
+  `nucleic_supervise {sequenceName}` waits on. Its scope can still change.
+
+Batch reassignment (`OrchestraWorkerCoordinator.reassign`) moves only a *running* worker, so it has
+contributed to no `batchTallies` yet and the old batch's history stays true. It wakes the supervise
+waiters, because losing its last runner can make the OLD batch complete — a supervisor parked in
+`supervise(batch: old)` would otherwise hang on a condition that became true with no event. The
+placement is persisted through `SessionController.setOrchestraBatch`, reusing a sibling's
+`OrchestraBatchPlacement.id` when the name already exists so the Subagents panel (which groups on
+the id) folds the row into the existing group.
+
+This is a coordination affordance, not a privilege escalation, and so has no human approval gate:
+the supervisor already holds every lock in the fan-out (§11.1) and its workers already write into
+its checkout, so a grant only redistributes access the supervisor has all along — exactly like the
+`files` it named at spawn time.
 
 ---
 

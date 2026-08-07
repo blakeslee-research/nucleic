@@ -702,6 +702,116 @@ import Testing
             == #"{"archived":true,"ok":true,"worker_id":"worker-42"}"#)
     }
 
+    /// A scope grant has to survive the wire in both shapes the supervisor can send it: riding along
+    /// on a `nucleic_reply_to_worker` answer (the unblock-in-one-round-trip case), and on its own via
+    /// `nucleic_update_worker` — which, like every other supervisor tool, is advertised only to a
+    /// token that registered it (LOCKING §11.5).
+    @Test func scopeGrantsRideOnRepliesAndOnTheStandaloneUpdateTool() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        actor Captured {
+            private(set) var reply: MCPApprovalServer.OrchestraReplyToWorkerCall?
+            private(set) var update: MCPApprovalServer.OrchestraUpdateWorkerCall?
+            func record(reply value: MCPApprovalServer.OrchestraReplyToWorkerCall) {
+                reply = value
+            }
+            func record(update value: MCPApprovalServer.OrchestraUpdateWorkerCall) {
+                update = value
+            }
+        }
+        let captured = Captured()
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        await server.register(token: "supervisor") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraReplyToWorker(token: "supervisor") { call in
+            await captured.record(reply: call)
+            return .ok(grantedScope: call.files)
+        }
+        await server.registerOrchestraUpdateWorker(token: "supervisor") { call in
+            await captured.record(update: call)
+            return .updated(
+                workerID: SessionID(rawValue: call.workerID), files: call.files, batch: call.batch)
+        }
+
+        let plainNames = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("nucleic_update_worker"))
+
+        let supervisorTools = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "supervisor")
+            .body?["result"]?["tools"]?.arrayValue ?? []
+        let supervisorNames = supervisorTools.compactMap { $0["name"]?.stringValue }
+        #expect(supervisorNames.contains("nucleic_update_worker"))
+        // The grant is optional on a reply — a supervisor that only answers a question sends neither.
+        let replySchema = try #require(
+            supervisorTools.first { $0["name"]?.stringValue == "nucleic_reply_to_worker" }?[
+                "inputSchema"])
+        #expect(replySchema["properties"]?["files"] != nil)
+        #expect(replySchema["properties"]?["scope_mode"] != nil)
+        let replyRequired = Set(
+            (replySchema["required"]?.arrayValue ?? []).compactMap(\.stringValue))
+        #expect(replyRequired == ["worker_id", "reply"])
+
+        // A reply carrying a grant, in both file shapes `parseFileScopes` accepts.
+        let replied = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_reply_to_worker",
+                    "arguments": [
+                        "worker_id": "w1", "reply": "yes, go ahead",
+                        "files": [
+                            "bare/path.txt",
+                            ["path": "Sources/mine.swift", "region": "the parser"],
+                        ],
+                    ],
+                ],
+            ], port: port, token: "supervisor")
+        let replyCall = try #require(await captured.reply)
+        #expect(replyCall.workerID == "w1")
+        #expect(replyCall.files.map(\.path) == ["bare/path.txt", "Sources/mine.swift"])
+        #expect(replyCall.files.last?.region == "the parser")
+        #expect(replyCall.scopeMode == .add)  // the default when the model omits it
+        // The result restates what was granted, so the supervisor sees the resulting scope.
+        #expect(replied.body?["result"]?["content"]?[0]?["text"]?.stringValue?
+            .contains(#""path":"Sources/mine.swift""#) == true)
+
+        // The standalone tool, with an explicit replace and a batch move.
+        let updated = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_update_worker",
+                    "arguments": [
+                        "worker_id": "w2", "scope_mode": "replace",
+                        "files": [["path": "docs"]],
+                        "batch": "  implement  ", "batch_purpose": "   ",
+                    ],
+                ],
+            ], port: port, token: "supervisor")
+        let updateCall = try #require(await captured.update)
+        #expect(updateCall.workerID == "w2")
+        #expect(updateCall.scopeMode == .replace)
+        #expect(updateCall.files.map(\.path) == ["docs"])
+        #expect(updateCall.batch == "implement")  // trimmed
+        #expect(updateCall.batchPurpose == nil)  // blank reads as absent, not as an empty purpose
+        #expect(updated.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"batch":"implement","ok":true,"scope":[{"path":"docs"}],"worker_id":"w2"}"#)
+
+        // Unregistered, the tool refuses rather than 404ing the supervisor into a retry loop.
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_update_worker", "arguments": ["worker_id": "w3"],
+                ],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue?
+            .contains("not enabled") == true)
+    }
+
     /// The whole point of `nucleic_ask_user`: a NON-Claude provider gets a real question round-trip.
     /// Driven exactly as Codex/Grok drive it — through the shared platform-tool runtime, with the
     /// backend's own `ApprovalCoordinator` — this pins the mechanism end to end: the tool call raises an

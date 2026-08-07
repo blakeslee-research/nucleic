@@ -44,6 +44,9 @@ public actor SessionController {
     private let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     private let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     private let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
+    /// Supervisor-side: change a LIVE worker's write scope or batch (`nucleic_update_worker`,
+    /// LOCKING §11.5), so a worker refused an out-of-scope edit can be unblocked mid-run.
+    private let orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?
     /// Worker-side Orchestra handler — exposed as `nucleic_ask_supervisor`. Supplied ONLY for a
     /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
     /// both the worker briefing and the tool). See `orchestraRole`.
@@ -121,6 +124,7 @@ public actor SessionController {
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
+        orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -143,6 +147,7 @@ public actor SessionController {
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
+        self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
         self.monitorEventSink = monitorEventSink
@@ -420,6 +425,9 @@ public actor SessionController {
     }
     private var activeOrchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? {
         orchestraActive ? orchestraArchiveSubsessionHandler : nil
+    }
+    private var activeOrchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? {
+        orchestraActive ? orchestraUpdateWorkerHandler : nil
     }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
@@ -1284,6 +1292,7 @@ public actor SessionController {
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
@@ -1326,6 +1335,7 @@ public actor SessionController {
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             monitorEventSink: monitorEventSink,
@@ -1509,6 +1519,7 @@ public actor SessionController {
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+                orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
@@ -1533,6 +1544,7 @@ public actor SessionController {
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+                orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 monitorEventSink: monitorEventSink,
@@ -2096,6 +2108,15 @@ public actor SessionController {
         // Autoship can't run without auto-approval (an agent that blocks on every tool
         // call never reaches a clean "done" to ship from); turning auto off turns it off.
         if !auto { session.autoShip = false }
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Move this Orchestra worker into a different batch group (LOCKING §11.5) — the persisted half
+    /// of `OrchestraWorkerCoordinator.reassign`, so the Subagents panel regroups the row and the
+    /// change survives a relaunch rather than living only in the supervisor's live coordinator.
+    public func setOrchestraBatch(_ placement: OrchestraBatchPlacement?) async {
+        session.orchestraBatch = placement
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

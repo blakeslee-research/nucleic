@@ -109,6 +109,7 @@ public actor GrokBuildBackend: AgentBackend {
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging, monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)

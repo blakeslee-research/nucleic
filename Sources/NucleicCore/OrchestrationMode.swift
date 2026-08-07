@@ -183,6 +183,19 @@ public enum OrchestrationMode {
         Split one file across workers only when the parts really are independent — when a change \
         has to be made coherently, give the whole file to one worker.
 
+        A scope you set is not final — you can widen it mid-run, and often must. A worker refused \
+        an out-of-scope edit stops and asks you for the file. Answering "yes, go ahead" in prose \
+        changes nothing: its scope is unchanged, its retry is refused again, and the two of you can \
+        loop until this turn ends. Grant the file for real — pass `files` on the same \
+        `nucleic_reply_to_worker` call that answers it, or call `nucleic_update_worker` for a worker \
+        that hasn't asked but that you have decided needs another file. Grants are additive by \
+        default (the worker keeps what it had); pass `scope_mode:"replace"` to set a scope outright, \
+        which is the only way to narrow a worker that is straying. Before you widen, check that the \
+        new file (or region) isn't already another running worker's — the whole point of scopes is \
+        that nothing else keeps two workers off the same lines. If it is, the better move is usually \
+        to hand that piece to the worker who owns it. `nucleic_update_worker` also moves a running \
+        worker into a different batch when re-planning changes which group you want to wait on.
+
         Use batches for what you can act on early. A batch is a group whose results stand on \
         their own — typically explore/research/audit work whose findings shape what you dispatch \
         next, kept separate from the implementation or verification it informs. Wait for one with \
@@ -252,7 +265,10 @@ public enum OrchestrationMode {
         boundaries keeps you from overwriting its work — so make surgical edits, and don't \
         reformat, reorder, or tidy code outside your region. Read anything you like. Nucleic \
         refuses an edit to a file outside your list; if the task genuinely needs one, ask for it \
-        with `nucleic_ask_supervisor` rather than working around the refusal.
+        with `nucleic_ask_supervisor` rather than working around the refusal. The supervisor can \
+        widen your scope, and its reply will restate your full scope when it has — so read the \
+        reply, then retry the edit if the file you asked for is now listed. Your scope can also \
+        change without you asking; an edit refused earlier may simply succeed on a later attempt.
 
         If you need a decision, missing context, or clarification, or you hit a blocker or \
         discover something that may change the plan, call `nucleic_ask_supervisor` with your \

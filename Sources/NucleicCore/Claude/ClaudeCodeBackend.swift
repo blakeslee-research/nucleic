@@ -1090,13 +1090,23 @@ public actor ClaudeCodeBackend: AgentBackend {
         if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
             await server.registerOrchestraReplyToWorker(token: token) { call in
                 let request = OrchestraReplyRequest(
-                    workerID: SessionID(rawValue: call.workerID), reply: call.reply)
+                    workerID: SessionID(rawValue: call.workerID), reply: call.reply,
+                    files: call.files, scopeMode: call.scopeMode)
                 return await replyToWorker(request)
             }
         }
         if run.orchestraActive, let archiveSubsession = run.orchestraArchiveSubsessionHandler {
             await server.registerOrchestraArchiveSubsession(token: token) { workerID in
                 await archiveSubsession(SessionID(rawValue: workerID))
+            }
+        }
+        if run.orchestraActive, let updateWorker = run.orchestraUpdateWorkerHandler {
+            await server.registerOrchestraUpdateWorker(token: token) { call in
+                let request = OrchestraWorkerUpdateRequest(
+                    workerID: SessionID(rawValue: call.workerID), files: call.files,
+                    scopeMode: call.scopeMode, batch: call.batch,
+                    batchPurpose: call.batchPurpose)
+                return await updateWorker(request)
             }
         }
         // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
@@ -1167,6 +1177,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             monitorEventSink: resume.monitorEventSink,
@@ -1635,6 +1646,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             if run.orchestraActive, run.orchestraArchiveSubsessionHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraArchiveSubsessionToolName)
+            }
+            if run.orchestraActive, run.orchestraUpdateWorkerHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraUpdateWorkerToolName)
             }
             // Worker-side ask tool — pre-allowed for a machine-spawned worker.
             if run.orchestraAskSupervisorHandler != nil {

@@ -75,9 +75,13 @@ struct ToolCardPresentation: Sendable {
     struct OrchestraExchange: Sendable {
         enum Kind: Sendable {
             case askedSupervisor(question: String, answer: String?, unavailable: Bool)
+            /// `grantedScope` is the worker's full write scope after a reply that widened it
+            /// (LOCKING §11.5) — empty for an ordinary answer. Shown because a scope change is
+            /// otherwise invisible in the transcript, and it is the one thing in this exchange that
+            /// alters what a worker is allowed to do to the user's files.
             case repliedToWorker(
                 workerID: SessionID, question: Event?, answer: String,
-                delivered: Bool, message: String?)
+                delivered: Bool, message: String?, grantedScope: [String])
             case supervised(events: [Event], remainingRunning: Int)
         }
 
@@ -780,10 +784,17 @@ struct TranscriptCardPresentationBuilder {
             else { return nil }
             let envelope = result.flatMap(orchestraEnvelope)
             let delivered = envelope?["ok"]?.boolValue ?? !(result?.isError ?? false)
+            // Read the granted scope off the RESULT, not the call: the result is the scope the
+            // worker actually ended up with (existing entries plus the grant), which is what the
+            // user cares about, and it is absent when the grant was refused.
+            let granted = (envelope?["scope"]?.arrayValue ?? []).compactMap {
+                nonEmpty($0["path"]?.stringValue)
+            }
             return .init(kind: .repliedToWorker(
                 workerID: SessionID(rawValue: worker), question: replyQuestion, answer: answer,
                 delivered: delivered,
-                message: nonEmpty(envelope?["message"]?.stringValue)))
+                message: nonEmpty(envelope?["message"]?.stringValue),
+                grantedScope: granted))
 
         case MCPApprovalServer.orchestraSuperviseToolName:
             guard let envelope = result.flatMap(orchestraEnvelope),

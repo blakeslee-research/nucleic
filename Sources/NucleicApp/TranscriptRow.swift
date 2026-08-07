@@ -2038,8 +2038,10 @@ private struct OrchestraExchangeCard: View {
             if unavailable { return ("Supervisor unavailable", true) }
             return answer == nil ? ("Waiting", false) : nil
 
-        case .repliedToWorker(_, _, _, let delivered, _):
-            return delivered ? nil : ("Not delivered", true)
+        case .repliedToWorker(_, _, _, let delivered, _, let grantedScope):
+            if !delivered { return ("Not delivered", true) }
+            // A widened scope is the badge-worthy part of an otherwise ordinary reply.
+            return grantedScope.isEmpty ? nil : ("Scope \(grantedScope.count)", false)
 
         case .supervised(let events, let remainingRunning):
             var parts: [String] = []
@@ -2059,7 +2061,7 @@ private struct OrchestraExchangeCard: View {
         case .askedSupervisor(let question, _, _):
             Self.oneLine(question)
 
-        case .repliedToWorker(_, _, let answer, _, _):
+        case .repliedToWorker(_, _, let answer, _, _, _):
             Self.oneLine(answer)
 
         case .supervised(let events, let remainingRunning):
@@ -2106,7 +2108,9 @@ private struct OrchestraExchangeCard: View {
                     .padding(.horizontal, 12).padding(.vertical, 10)
             }
 
-        case .repliedToWorker(let workerID, let question, let answer, let delivered, let message):
+        case .repliedToWorker(
+            let workerID, let question, let answer, let delivered, let message,
+            let grantedScope):
             workerRow(workerID: workerID, fallbackTask: question?.task ?? "Subagent")
             if let question {
                 Divider().overlay(accent.opacity(0.14))
@@ -2114,6 +2118,11 @@ private struct OrchestraExchangeCard: View {
             }
             Divider().overlay(accent.opacity(0.14))
             exchangeBody(label: delivered ? "Answer" : "Reply not delivered", text: answer)
+            if !grantedScope.isEmpty {
+                Divider().overlay(accent.opacity(0.14))
+                exchangeBody(
+                    label: "Write scope now", text: grantedScope.joined(separator: "\n"))
+            }
             if let message {
                 Divider().overlay(accent.opacity(0.14))
                 exchangeBody(label: "Details", text: message, danger: true)

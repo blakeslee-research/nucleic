@@ -3302,6 +3302,7 @@ public final class AppStore: ConflictArbiter {
             orchestraSuperviseHandler: orchestra.supervise,
             orchestraReplyToWorkerHandler: orchestra.replyToWorker,
             orchestraArchiveSubsessionHandler: orchestra.archiveSubsession,
+            orchestraUpdateWorkerHandler: orchestra.updateWorker,
             orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
@@ -8805,6 +8806,12 @@ public final class AppStore: ConflictArbiter {
             return await self.archiveOrchestraSubsession(
                 supervisor: sessionID, worker: workerID)
         }
+        let updateWorkerHandler: OrchestraUpdateWorkerHandler = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available.")
+            }
+            return await self.updateOrchestraWorker(supervisor: sessionID, request: request)
+        }
         // Worker-side Orchestra channel: reach back up to the supervisor. Injected ONLY for a
         // machine-spawned worker (`spawnedBy != nil`); its presence is what marks this run as a
         // worker (drives the worker briefing + the `nucleic_ask_supervisor` tool).
@@ -8830,6 +8837,7 @@ public final class AppStore: ConflictArbiter {
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraArchiveSubsessionHandler: archiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: updateWorkerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
             monitorEventSink: monitorEventSink(for: sessionID),
@@ -9027,6 +9035,42 @@ public final class AppStore: ConflictArbiter {
             listed, call `nucleic_ask_supervisor` to ask for it rather than editing anyway; the \
             supervisor can widen your scope or hand that work to the worker who owns the file.
             """
+    }
+
+    /// Fold a supervisor's mid-run grant into a worker's existing scope (LOCKING §11.5).
+    ///
+    /// `.add` — the default, and the shape a scope refusal actually calls for — unions the two,
+    /// keyed on the normalized path so `./src/a.swift` and `src/a.swift` are one entry rather than
+    /// two. Existing order is preserved and a granted entry overwrites the matching existing one, so
+    /// the supervisor can re-word a `region` (narrowing a worker to one function after it strayed)
+    /// without the file appearing twice in the briefing.
+    ///
+    /// `.replace` returns the grant verbatim — full reassignment, including handing a worker a
+    /// strictly *smaller* scope, which the additive form deliberately cannot express.
+    ///
+    /// Note that replacing with an EMPTY list makes the worker unscoped rather than frozen: an empty
+    /// scope means "unscoped" everywhere else in this file (`orchestraScopeDenial` returns nil), and
+    /// this stays consistent with that rather than inventing a second meaning for the same value.
+    static func mergedOrchestraScope(
+        _ existing: [OrchestraFileScope], with granted: [OrchestraFileScope],
+        mode: OrchestraScopeMode
+    ) -> [OrchestraFileScope] {
+        guard mode == .add else { return granted }
+        var merged = existing
+        var indexByPath: [String: Int] = [:]
+        for (index, entry) in merged.enumerated() {
+            indexByPath[ConflictDetector.normalize(entry.path)] = index
+        }
+        for entry in granted {
+            let key = ConflictDetector.normalize(entry.path)
+            if let index = indexByPath[key] {
+                merged[index] = entry
+            } else {
+                indexByPath[key] = merged.count
+                merged.append(entry)
+            }
+        }
+        return merged
     }
 
     /// The scope block prepended to a scoped worker's opening prompt (LOCKING §11.2) — the user's
@@ -9654,14 +9698,118 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Supervisor side (`nucleic_reply_to_worker`): deliver an answer to a worker waiting in
-    /// `nucleic_ask_supervisor`.
+    /// `nucleic_ask_supervisor`, optionally widening that worker's write scope in the same call.
+    ///
+    /// The scope is applied BEFORE the reply (LOCKING §11.5). `coordinator.reply` resumes the parked
+    /// worker's continuation, and the worker's very next move is usually to retry the edit that was
+    /// refused — so granting after replying would race the worker against a stale scope map and it
+    /// could be refused a second time for a file it had just been given.
+    ///
+    /// A grant also rewrites the reply text to restate the worker's complete new scope in the same
+    /// wording it was originally briefed with: "yes, go ahead" alone leaves the worker guessing at
+    /// exactly which paths it now holds, and this is the one channel that can tell it.
     func replyToOrchestraWorker(
         supervisor: SessionID, request: OrchestraReplyRequest
     ) async -> OrchestraReplyResult {
         guard let coordinator = orchestraCoordinators[supervisor] else {
             return .unknown(message: "No active supervision for this session.")
         }
-        return await coordinator.reply(workerID: request.workerID, reply: request.reply)
+        var reply = request.reply
+        var granted: [OrchestraFileScope] = []
+        if !request.files.isEmpty || request.scopeMode == .replace {
+            let update = await updateOrchestraWorker(
+                supervisor: supervisor,
+                request: OrchestraWorkerUpdateRequest(
+                    workerID: request.workerID, files: request.files,
+                    scopeMode: request.scopeMode))
+            switch update {
+            case .updated(_, let files, _):
+                granted = files
+                let briefing = Self.orchestraScopeBriefing(files)
+                if !briefing.isEmpty {
+                    reply = reply.isEmpty ? briefing : "\(reply)\n\n\(briefing)"
+                }
+            case .denied(let message):
+                // Say so in the reply rather than silently dropping the grant: the worker is about
+                // to resume and would otherwise retry an edit its supervisor believes it may make.
+                reply = reply.isEmpty
+                    ? "Your scope was NOT changed: \(message)"
+                    : "\(reply)\n\nNote: your scope was NOT changed — \(message)"
+            }
+        }
+        let result = await coordinator.reply(workerID: request.workerID, reply: reply)
+        guard case .ok = result else { return result }
+        return .ok(grantedScope: granted)
+    }
+
+    /// Supervisor side (`nucleic_update_worker`): change a live worker's write scope, and/or move it
+    /// into a different batch, without waiting for the worker to ask (LOCKING §11.5).
+    ///
+    /// This is a coordination affordance, not a privilege escalation: the supervisor already holds
+    /// every file lock in the fan-out and its workers already write into its checkout, so a grant
+    /// only redistributes access the supervisor has all along. It is applied directly, exactly like
+    /// the scope the same supervisor named at spawn time.
+    func updateOrchestraWorker(
+        supervisor: SessionID, request: OrchestraWorkerUpdateRequest
+    ) async -> OrchestraWorkerUpdateResult {
+        let workerID = request.workerID
+        guard let summary = summaries.first(where: { $0.id == workerID }) else {
+            return .denied(message: "No worker chat \(workerID.rawValue) exists.")
+        }
+        // Lineage from the database, as everywhere else: knowing a worker's id must not be enough to
+        // re-scope another supervisor's worker.
+        guard summary.spawnedBySessionID == supervisor else {
+            return .denied(
+                message: "Worker \(workerID.rawValue) was not spawned by this supervisor.")
+        }
+        guard orchestraWorkerRunTasks[workerID] != nil else {
+            return .denied(
+                message: "Worker \(workerID.rawValue) has no run in flight, so a scope change would "
+                    + "have no effect — its scope is dropped when its run task ends. Re-bind it with "
+                    + "`nucleic_subagent` (`worker_id` plus the `files` you want it to hold) to give "
+                    + "it a new scope and more work in one call.")
+        }
+        let batch = request.batch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let batch, !batch.isEmpty, summary.orchestraSequence != nil {
+            // A sequence step is registered under the CHAIN's name, which is what
+            // `nucleic_supervise {sequenceName}` waits on. Renaming it would strand that wait.
+            return .denied(
+                message: "Worker \(workerID.rawValue) is step "
+                    + "\(summary.orchestraSequence?.step ?? 0) of sequence "
+                    + "'\(summary.orchestraSequence?.name ?? "")' and cannot be moved to another "
+                    + "batch; `nucleic_supervise` waits on the chain by that name. Its scope can "
+                    + "still be changed.")
+        }
+
+        var scope = orchestraWorkerScopes[workerID] ?? []
+        if !request.files.isEmpty || request.scopeMode == .replace {
+            scope = Self.mergedOrchestraScope(
+                scope, with: request.files, mode: request.scopeMode)
+            orchestraWorkerScopes[workerID] = scope
+        }
+
+        var placedBatch: String?
+        if let batch, !batch.isEmpty {
+            guard let coordinator = orchestraCoordinators[supervisor],
+                await coordinator.reassign(workerID: workerID, batch: batch)
+            else {
+                return .denied(
+                    message: "Worker \(workerID.rawValue) is no longer tracked by this supervisor's "
+                        + "coordinator and cannot be regrouped.")
+            }
+            // Reuse a sibling's placement id when the name already exists, so the Subagents panel —
+            // which groups on `orchestraBatch.id`, not the name — folds this worker into the
+            // existing group rather than drawing a second one with the same heading.
+            let existing = subagentSummaries(for: supervisor)
+                .compactMap(\.orchestraBatch)
+                .first { $0.name == batch }
+            let placement = OrchestraBatchPlacement(
+                id: existing?.id ?? UUID().uuidString, name: batch,
+                purpose: request.batchPurpose ?? existing?.purpose)
+            await mutateSession(workerID) { await $0.setOrchestraBatch(placement) }
+            placedBatch = batch
+        }
+        return .updated(workerID: workerID, files: scope, batch: placedBatch)
     }
 
     /// Explicitly retire one settled worker after its supervisor has incorporated the result.

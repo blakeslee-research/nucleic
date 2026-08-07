@@ -297,13 +297,14 @@ struct TranscriptCardPresentationTests {
             Issue.record("Expected a parsed ask-supervisor exchange")
         }
 
-        if case let .repliedToWorker(workerID, question, answer, delivered, message)? =
+        if case let .repliedToWorker(workerID, question, answer, delivered, message, grantedScope)? =
             snapshot.tools[reply.toolCallID]?.orchestraExchange?.kind {
             #expect(workerID == SessionID(rawValue: "worker-42"))
             #expect(question?.body == "Which migration should I use?")
             #expect(answer == "Use the additive migration.")
             #expect(delivered == true)
             #expect(message == nil)
+            #expect(grantedScope.isEmpty)  // a plain answer widened nothing
         } else {
             Issue.record("Expected a parsed reply-to-worker exchange")
         }
@@ -319,5 +320,45 @@ struct TranscriptCardPresentationTests {
         } else {
             Issue.record("Expected a parsed supervision exchange")
         }
+    }
+
+    /// A reply that widens a worker's write scope is a real change to what that worker may touch, so
+    /// it has to be visible in the transcript rather than buried in the reply prose. The paths come
+    /// off the RESULT (the scope the store actually applied), not off the call's arguments.
+    @Test func replyToWorkerCardSurfacesAGrantedScope() {
+        let reply = ToolCall(
+            toolCallID: "reply-worker",
+            name: MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName,
+            input: [
+                "worker_id": "worker-42", "reply": "Yes — go ahead.",
+                "files": [["path": "Sources/Loader.swift"]],
+            ])
+        let result = ToolResult(
+            toolCallID: reply.toolCallID,
+            content: .string(
+                #"{"ok":true,"scope":[{"path":"Sources/mine.swift","region":"the parser"},{"path":"Sources/Loader.swift"}]}"#
+            ),
+            isError: false)
+        let item = TranscriptItem.tool(
+            id: reply.toolCallID, call: reply, result: result, finished: true, children: [])
+
+        var builder = TranscriptCardPresentationBuilder()
+        let snapshot = builder.update(
+            items: [item],
+            events: [
+                event(1, .toolCallCompleted(reply)), event(2, .toolResult(result)),
+            ],
+            worktreeRoot: nil, projectRoot: nil, lockLines: [:])
+
+        guard case let .repliedToWorker(_, _, answer, delivered, _, grantedScope)? =
+            snapshot.tools[reply.toolCallID]?.orchestraExchange?.kind
+        else {
+            Issue.record("Expected a parsed reply-to-worker exchange")
+            return
+        }
+        #expect(delivered == true)
+        #expect(answer == "Yes — go ahead.")
+        // The worker's FULL new scope, not just the file that rode in on this call.
+        #expect(grantedScope == ["Sources/mine.swift", "Sources/Loader.swift"])
     }
 }

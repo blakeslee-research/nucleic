@@ -452,9 +452,39 @@ public actor MCPApprovalServer {
     public struct OrchestraReplyToWorkerCall: Sendable {
         public let workerID: String
         public let reply: String
-        public init(workerID: String, reply: String) {
+        /// Optional write-scope grant delivered with the answer (LOCKING §11.5) — how a supervisor
+        /// unblocks a worker that asked for a file it isn't scoped to. Empty for a plain answer.
+        public let files: [OrchestraFileScope]
+        public let scopeMode: OrchestraScopeMode
+        public init(
+            workerID: String, reply: String, files: [OrchestraFileScope] = [],
+            scopeMode: OrchestraScopeMode = .add
+        ) {
             self.workerID = workerID
             self.reply = reply
+            self.files = files
+            self.scopeMode = scopeMode
+        }
+    }
+
+    /// A supervisor's `nucleic_update_worker` call: re-scope and/or regroup a worker that is running
+    /// right now, without waiting for it to ask (LOCKING §11.5).
+    public struct OrchestraUpdateWorkerCall: Sendable {
+        public let workerID: String
+        public let files: [OrchestraFileScope]
+        public let scopeMode: OrchestraScopeMode
+        public let batch: String?
+        public let batchPurpose: String?
+        public init(
+            workerID: String, files: [OrchestraFileScope] = [],
+            scopeMode: OrchestraScopeMode = .add, batch: String? = nil,
+            batchPurpose: String? = nil
+        ) {
+            self.workerID = workerID
+            self.files = files
+            self.scopeMode = scopeMode
+            self.batch = batch
+            self.batchPurpose = batchPurpose
         }
     }
 
@@ -777,6 +807,9 @@ public actor MCPApprovalServer {
     /// Supervisor-side: `archive_subsession` — retires one settled worker chat by id.
     public typealias OrchestraArchiveSubsessionServerHandler =
         @Sendable (String) async -> OrchestraArchiveSubsessionResult
+    /// Supervisor-side: `nucleic_update_worker` — re-scopes or regroups a live worker.
+    public typealias OrchestraUpdateWorkerServerHandler =
+        @Sendable (OrchestraUpdateWorkerCall) async -> OrchestraWorkerUpdateResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
     public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
     /// Mesh messaging: `nucleic_send_message` — publish an app-level message onto the mesh
@@ -965,6 +998,18 @@ public actor MCPApprovalServer {
             "required": .array([.string("path")]),
         ]),
     ])
+    /// JSON Schema for how a mid-run scope grant folds into what the worker already holds
+    /// (LOCKING §11.5), shared by `nucleic_reply_to_worker` and `nucleic_update_worker`.
+    static let scopeModeSchema: JSONValue = .object([
+        "type": .string("string"),
+        "enum": .array([.string("add"), .string("replace")]),
+        "description": .string(
+            "How `files` combines with the worker's current scope. \"add\" (default) grants these "
+                + "on top of what it already holds — the right choice for unblocking a refused "
+                + "edit. \"replace\" makes `files` the worker's entire scope, which is how you "
+                + "NARROW a worker or reassign it to different work; anything not listed is then "
+                + "refused."),
+    ])
     /// Provider-neutral counterpart to Claude Code's built-in `AskUserQuestion`: ask the human a
     /// multiple-choice question and block for their answer. Available on every provider, so an
     /// orchestrator can clarify intent regardless of which model is driving.
@@ -982,6 +1027,10 @@ public actor MCPApprovalServer {
     /// Supervisor explicitly retires a settled worker subsession after consuming its result.
     public static let orchestraArchiveSubsessionToolName = "archive_subsession"
     public static let qualifiedOrchestraArchiveSubsessionToolName = "mcp__nucleic__archive_subsession"
+    /// Supervisor widens (or reassigns) a running worker's write scope, and/or moves it between
+    /// batches — the mid-run counterpart to the `files` it named at spawn time.
+    public static let orchestraUpdateWorkerToolName = "nucleic_update_worker"
+    public static let qualifiedOrchestraUpdateWorkerToolName = "mcp__nucleic__nucleic_update_worker"
     /// Worker asks its supervisor and blocks for the reply.
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
@@ -1032,6 +1081,7 @@ public actor MCPApprovalServer {
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
     private var orchestraArchiveSubsessionHandlers:
         [String: OrchestraArchiveSubsessionServerHandler] = [:]
+    private var orchestraUpdateWorkerHandlers: [String: OrchestraUpdateWorkerServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
@@ -1300,6 +1350,14 @@ public actor MCPApprovalServer {
         orchestraArchiveSubsessionHandlers[token] = handler
     }
 
+    /// Register the supervisor-side `nucleic_update_worker` handler — advertises the tool that
+    /// changes a live worker's write scope or batch (LOCKING §11.5). Supervisor runs only.
+    public func registerOrchestraUpdateWorker(
+        token: String, handler: @escaping OrchestraUpdateWorkerServerHandler
+    ) {
+        orchestraUpdateWorkerHandlers[token] = handler
+    }
+
     /// Register the worker-side `nucleic_ask_supervisor` handler — advertises the tool and, on call,
     /// routes the worker's question to its supervisor and blocks until the supervisor replies (or the
     /// supervisor's run ends). Registered only for machine-spawned worker sessions.
@@ -1442,6 +1500,7 @@ public actor MCPApprovalServer {
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
         orchestraArchiveSubsessionHandlers.removeValue(forKey: token)
+        orchestraUpdateWorkerHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
@@ -1593,6 +1652,7 @@ public actor MCPApprovalServer {
             || orchestraSuperviseHandlers[token] != nil
             || orchestraReplyToWorkerHandlers[token] != nil
             || orchestraArchiveSubsessionHandlers[token] != nil
+            || orchestraUpdateWorkerHandlers[token] != nil
             || orchestraAskSupervisorHandlers[token] != nil
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
@@ -2645,7 +2705,16 @@ public actor MCPApprovalServer {
                                 + "the question event) and `reply` (your answer/decision — relay the "
                                 + "user's choice here if you escalated via AskUserQuestion). The worker "
                                 + "resumes with your reply. Returns {ok:true} or {ok:false, message} if "
-                                + "no worker with that id is currently waiting."),
+                                + "no worker with that id is currently waiting.\n\nIf the worker asked "
+                                + "for a file it is not scoped to, answering \"yes, go ahead\" in prose "
+                                + "changes NOTHING — its write scope is unchanged and its retry is "
+                                + "refused again, which can loop until your turn ends. To actually "
+                                + "grant it, pass `files` on THIS call: the scope is applied before the "
+                                + "worker resumes, and your reply restates its full new scope. Grants "
+                                + "are additive (the worker keeps what it had) unless you pass "
+                                + "`scope_mode:\"replace\"`. Keep same-file scopes disjoint across "
+                                + "workers when you widen one — that discipline is all that keeps two "
+                                + "workers off each other's lines."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2657,8 +2726,65 @@ public actor MCPApprovalServer {
                                     "type": .string("string"),
                                     "description": .string("Your answer to the worker's question."),
                                 ]),
+                                "files": Self.fileScopeSchema,
+                                "scope_mode": Self.scopeModeSchema,
                             ]),
                             "required": .array([.string("worker_id"), .string("reply")]),
+                        ]),
+                    ]))
+            }
+            // Supervisor re-scopes or regroups a worker that is running right now.
+            if orchestraUpdateWorkerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraUpdateWorkerToolName),
+                        "description": .string(
+                            "Change a RUNNING worker's write scope and/or its batch, without waiting "
+                                + "for it to ask you. Pass `worker_id` plus `files` (the paths to "
+                                + "grant) and/or `batch` (the group to move it into).\n\nUse this when "
+                                + "you decide a worker needs another file — because you re-read the "
+                                + "plan, or because a sibling's result changed what this one must "
+                                + "touch — but it has not paused to ask. A worker that IS paused in "
+                                + "`nucleic_ask_supervisor` should be granted on the "
+                                + "`nucleic_reply_to_worker` call instead, so the grant and the answer "
+                                + "arrive together.\n\n`files` is additive by default: the worker "
+                                + "keeps its current scope and gains these. Pass "
+                                + "`scope_mode:\"replace\"` to set the scope outright — the only way "
+                                + "to NARROW a worker that is straying. Naming a path already in scope "
+                                + "with a new `region` rewords that entry rather than duplicating "
+                                + "it.\n\nThe change takes effect on the worker's next edit; there is "
+                                + "no channel to tell it mid-turn, so it learns the new scope from its "
+                                + "next attempt succeeding (or from your reply, if it asks). A worker "
+                                + "with no run in flight is refused — re-bind it with "
+                                + "`nucleic_subagent` (its `worker_id` plus new `files`) instead. A "
+                                + "step of a sequence cannot change batch. Returns {ok, worker_id, "
+                                + "scope, batch} or {ok:false, message}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "worker_id": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "The running worker to change, from the spawn ack or a "
+                                            + "`nucleic_supervise` event."),
+                                ]),
+                                "files": Self.fileScopeSchema,
+                                "scope_mode": Self.scopeModeSchema,
+                                "batch": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Move the worker into this batch, so `nucleic_supervise` "
+                                            + "waiting on that name waits for this worker too. Omit "
+                                            + "to leave its grouping alone."),
+                                ]),
+                                "batch_purpose": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "What that batch is for, shown beside its name. Only used "
+                                            + "when `batch` names a group that doesn't exist yet."),
+                                ]),
+                            ]),
+                            "required": .array([.string("worker_id")]),
                         ]),
                     ]))
             }
@@ -3196,7 +3322,9 @@ public actor MCPApprovalServer {
             case Self.orchestraReplyToWorkerToolName:
                 let call = OrchestraReplyToWorkerCall(
                     workerID: arguments?["worker_id"]?.stringValue ?? "",
-                    reply: arguments?["reply"]?.stringValue ?? "")
+                    reply: arguments?["reply"]?.stringValue ?? "",
+                    files: Self.parseFileScopes(arguments?["files"]),
+                    scopeMode: OrchestraScopeMode.parse(arguments?["scope_mode"]?.stringValue))
                 guard let replyHandler = orchestraReplyToWorkerHandlers[token] else {
                     return toolResult(
                         id: id,
@@ -3217,6 +3345,23 @@ public actor MCPApprovalServer {
                             .wireJSON())
                 }
                 let reply = await archiveHandler(workerID)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraUpdateWorkerToolName:
+                let call = OrchestraUpdateWorkerCall(
+                    workerID: arguments?["worker_id"]?.stringValue ?? "",
+                    files: Self.parseFileScopes(arguments?["files"]),
+                    scopeMode: OrchestraScopeMode.parse(arguments?["scope_mode"]?.stringValue),
+                    batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
+                    batchPurpose: Self.trimmedNonEmpty(arguments?["batch_purpose"]?.stringValue))
+                guard let updateHandler = orchestraUpdateWorkerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraWorkerUpdateResult.denied(
+                            message: "Orchestra supervision is not enabled for this session.")
+                            .wireJSON())
+                }
+                let reply = await updateHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraAskSupervisorToolName:

@@ -261,6 +261,14 @@ public struct OrchestraFileScope: Sendable, Equatable {
     public var briefingLine: String {
         region.map { "- \(path) — \($0)" } ?? "- \(path) — the whole file"
     }
+
+    /// The scope entry as the supervisor reads it back off a tool result — the same `{path, region}`
+    /// shape it submits, so what it sends and what it sees agree.
+    public func wireJSON() -> JSONValue {
+        var object: [String: JSONValue] = ["path": .string(path)]
+        if let region, !region.isEmpty { object["region"] = .string(region) }
+        return .object(object)
+    }
 }
 
 /// A single Orchestra worker spawn, as requested by the agent's `nucleic_subagent` tool call.
@@ -709,29 +717,124 @@ public struct OrchestraSuperviseResult: Sendable, Equatable {
     }
 }
 
+/// How a supervisor-supplied `files` list combines with the scope a worker already has (LOCKING
+/// §11.5). `add` is the default everywhere: a supervisor answering "yes, you may also edit X" names
+/// only X, and must not thereby revoke the files it assigned the worker in the first place.
+public enum OrchestraScopeMode: Sendable, Equatable {
+    /// Union the supplied files into the worker's existing scope.
+    case add
+    /// The supplied files become the worker's entire scope — an explicit reassignment.
+    case replace
+
+    /// Parse the tool's `scope_mode` argument. Anything unrecognized (including nil) is `add`, the
+    /// safe direction: a typo widens rather than silently stripping a worker's assignment.
+    public static func parse(_ raw: String?) -> OrchestraScopeMode {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "replace"
+            ? .replace : .add
+    }
+
+    public var wireName: String {
+        switch self {
+        case .add: "add"
+        case .replace: "replace"
+        }
+    }
+}
+
 /// A supervisor's answer to a worker's `nucleic_ask_supervisor`, addressed by `workerID`.
+///
+/// `files` is the scope change riding along with the answer (LOCKING §11.5). A worker that asked
+/// because Nucleic refused an out-of-scope edit cannot be unblocked by prose: the answer has to
+/// change `AppStore.orchestraWorkerScopes`, or the worker's retry is refused identically. Empty =
+/// no scope change, the original shape of this request.
 public struct OrchestraReplyRequest: Sendable, Equatable {
     public let workerID: SessionID
     public let reply: String
+    public let files: [OrchestraFileScope]
+    public let scopeMode: OrchestraScopeMode
 
-    public init(workerID: SessionID, reply: String) {
+    public init(
+        workerID: SessionID, reply: String, files: [OrchestraFileScope] = [],
+        scopeMode: OrchestraScopeMode = .add
+    ) {
         self.workerID = workerID
         self.reply = reply
+        self.files = files
+        self.scopeMode = scopeMode
     }
 }
 
 /// The outcome of a `nucleic_reply_to_worker` call: `ok` when the reply reached a waiting worker,
 /// `unknown` when no worker with that id is currently awaiting an answer (already answered, finished,
 /// or a bad id).
+///
+/// `ok`'s `grantedScope` is the worker's **complete** scope after any change the reply carried — not
+/// just the delta — so the supervisor reads back the state it just created rather than having to
+/// reconstruct it. Empty when the reply changed no scope.
 public enum OrchestraReplyResult: Sendable, Equatable {
-    case ok
+    case ok(grantedScope: [OrchestraFileScope] = [])
     case unknown(message: String)
 
     public func wireJSON() -> String {
         switch self {
-        case .ok:
-            return JSONValue.object(["ok": .bool(true)]).canonicalString()
+        case .ok(let grantedScope):
+            var object: [String: JSONValue] = ["ok": .bool(true)]
+            if !grantedScope.isEmpty {
+                object["scope"] = .array(grantedScope.map { $0.wireJSON() })
+            }
+            return JSONValue.object(object).canonicalString()
         case .unknown(let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
+/// A supervisor's `nucleic_update_worker` call: change the parameters a live worker runs under
+/// (LOCKING §11.5). Every field is optional beyond `workerID`; a call that changes nothing is
+/// answered with the worker's current state rather than an error.
+public struct OrchestraWorkerUpdateRequest: Sendable, Equatable {
+    public let workerID: SessionID
+    /// The scope change. Empty leaves the worker's scope untouched.
+    public let files: [OrchestraFileScope]
+    public let scopeMode: OrchestraScopeMode
+    /// A batch to move this worker into, so `nucleic_supervise {batch}` waits on the right group
+    /// after a re-plan. `nil` leaves it where it is.
+    public let batch: String?
+    /// The moved-into batch's purpose, used only when that batch is new to this fan-out.
+    public let batchPurpose: String?
+
+    public init(
+        workerID: SessionID, files: [OrchestraFileScope] = [],
+        scopeMode: OrchestraScopeMode = .add, batch: String? = nil, batchPurpose: String? = nil
+    ) {
+        self.workerID = workerID
+        self.files = files
+        self.scopeMode = scopeMode
+        self.batch = batch
+        self.batchPurpose = batchPurpose
+    }
+}
+
+/// The outcome of `nucleic_update_worker`. `updated` reports the worker's full post-change state so
+/// the supervisor never has to track the merge itself.
+public enum OrchestraWorkerUpdateResult: Sendable, Equatable {
+    case updated(workerID: SessionID, files: [OrchestraFileScope], batch: String?)
+    case denied(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .updated(let workerID, let files, let batch):
+            var object: [String: JSONValue] = [
+                "ok": .bool(true),
+                "worker_id": .string(workerID.rawValue),
+                "scope": .array(files.map { $0.wireJSON() }),
+            ]
+            if let batch { object["batch"] = .string(batch) }
+            return JSONValue.object(object).canonicalString()
+        case .denied(let message):
             return JSONValue.object([
                 "ok": .bool(false),
                 "message": .string(message),
@@ -915,6 +1018,11 @@ public typealias OrchestraReplyToWorkerHandler =
 public typealias OrchestraArchiveSubsessionHandler =
     @MainActor @Sendable (SessionID) async -> OrchestraArchiveSubsessionResult
 
+/// Supervisor side: changes what a still-running worker is allowed to do — its write scope, and the
+/// batch it is grouped under (LOCKING §11.5).
+public typealias OrchestraUpdateWorkerHandler =
+    @MainActor @Sendable (OrchestraWorkerUpdateRequest) async -> OrchestraWorkerUpdateResult
+
 /// Worker side: routes a worker's question up to its supervisor and blocks until the reply.
 /// Injected only for machine-spawned worker sessions; its presence is what marks a run as a worker.
 public typealias OrchestraAskSupervisorHandler =
@@ -1032,6 +1140,8 @@ public struct RunSpec: Sendable {
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     /// Supervisor-side explicit worker retirement: exposes `archive_subsession`.
     public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
+    /// Supervisor-side live worker reconfiguration: exposes `nucleic_update_worker`.
+    public let orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?
     /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
     /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
@@ -1072,6 +1182,7 @@ public struct RunSpec: Sendable {
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
+        orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -1102,6 +1213,7 @@ public struct RunSpec: Sendable {
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
+        self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.monitorEventSink = monitorEventSink
@@ -1153,6 +1265,7 @@ public struct ResumeSpec: Sendable {
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
+    public let orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?
     /// Worker-side ask handler for this resumed turn (present only for worker sessions). See `RunSpec`.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
     /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
@@ -1179,6 +1292,7 @@ public struct ResumeSpec: Sendable {
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
+        orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -1206,6 +1320,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
+        self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.monitorEventSink = monitorEventSink
