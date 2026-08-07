@@ -116,6 +116,124 @@ struct LockLineRow: View {
     }
 }
 
+/// The whole lock trail folded onto one tool card.
+///
+/// A short trail stays literal — an ordinary edit's waiting → acquired → released on one file
+/// reads better in full than folded to its end state. A long one does not: a supervising turn
+/// holds the lock for every file its workers touch, and one `Locked · <path>` row per event
+/// turned that card into a hundred-line wall of the same eight words. Past `inlineLimit` the
+/// trail collapses to a single summary line ("38 files held · 12 released") that expands into a
+/// `LockDigest`: one entry per path at its latest state, written under its directory so a shared
+/// prefix appears once instead of on every row.
+struct LockLinesSection: View {
+    let locks: [NoteLock]
+    /// Trails at or below this many events render as plain lines (the common edit card).
+    /// The Subagents panel passes 0: its column is narrow and stacks every worker, so even a
+    /// one-file trail reads better folded than as three near-identical lines.
+    var inlineLimit: Int = Self.defaultInlineLimit
+    /// Who holds these locks, for the disclosure's tooltip — "this call" on a tool card,
+    /// "this worker" in the Subagents panel.
+    var subject: String = "this call"
+    static let defaultInlineLimit = 4
+    @State private var expanded = false
+
+    var body: some View {
+        if locks.count <= inlineLimit {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
+                    LockLineRow(lock: lock)
+                }
+            }
+        } else {
+            let digest = LockDigest(locks)
+            VStack(alignment: .leading, spacing: 5) {
+                summary(digest)
+                if expanded { LockDigestBody(digest: digest) }
+            }
+        }
+    }
+
+    private func summary(_ digest: LockDigest) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: LockLineStyle.icon(digest.dominantState))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .frame(width: 15)
+            Text(digest.headline)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .rotationEffect(.degrees(expanded ? 90 : 0))
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        // Deliberately un-animated, like every other transcript disclosure — see `ToolCallRow`'s
+        // tap handler for why a height animation isn't worth its cost here.
+        .onTapGesture { expanded.toggle() }
+        .help(expanded ? "Hide the files \(subject) locked" : "Show the files \(subject) locked")
+    }
+}
+
+/// The expanded lock digest: a block per state, and within it one line per directory carrying
+/// that directory's basenames. A directory holding a single file collapses back to its full path.
+private struct LockDigestBody: View {
+    let digest: LockDigest
+
+    var body: some View {
+        let sections = digest.sections
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(sections, id: \.state) { section in
+                VStack(alignment: .leading, spacing: 3) {
+                    // With one state the summary line above already names it; only a mixed
+                    // trail needs each block labelled.
+                    if sections.count > 1 { heading(section) }
+                    ForEach(section.directories, id: \.directory) { directory in
+                        group(directory)
+                    }
+                }
+            }
+        }
+        .padding(.leading, 21)
+    }
+
+    private func heading(_ section: LockDigest.Section) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: LockLineStyle.icon(section.state))
+                .font(.system(size: 9))
+                .foregroundStyle(.tertiary)
+            Text("\(LockDigest.sectionTitle(section.state)) · \(section.count)")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func group(_ directory: LockDigest.Directory) -> some View {
+        if let path = directory.singlePath {
+            Text(path)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        } else {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(directory.directory.isEmpty ? "./" : "\(directory.directory)/")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(directory.files.joined(separator: ", "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 10)
+            }
+        }
+    }
+}
+
 /// Constant-height substitute used by the transcript renderer A/B. It deliberately reads no tool
 /// input, result, or child collection; the enclosing `ForEach` retains the production row identity.
 private struct TranscriptBenchmarkCardSkeleton: View {
@@ -1609,13 +1727,9 @@ private struct ToolCallRow: View {
                     expanded.toggle()
                 }
             if !locks.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
-                        LockLineRow(lock: lock)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
+                LockLinesSection(locks: locks)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
             }
             // The full result string is built only here, for the one row actually opened.
             if expanded, let payload = presentation?.payload {
