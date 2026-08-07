@@ -812,16 +812,23 @@ extension ToolGroup {
     var hostCommand: String? { input["command"]?.stringValue }
     /// The tool name as shown to the user — the host-exec gate reads as a clean "Host" tag, and
     /// the VM/container tools as where they run ("macOS VM"), rather than their raw
-    /// `mcp__nucleic__…` wire names.
+    /// `mcp__nucleic__…` wire names. A tool from some *other* MCP server has no entry in that
+    /// table, so it falls back to the readable form of its wire name ("Create issue") instead of
+    /// putting `mcp__github__create_issue` in the transcript.
+    ///
+    /// Transcript rows only — the approval gate keeps the exact wire name via
+    /// `SandboxToolDisplay.gateLabel`, since granting a permission means knowing precisely which
+    /// tool you granted it to.
     var displayName: String {
         if isHostExec { return "Host" }
-        return SandboxToolDisplay.label(for: name) ?? name
+        return SandboxToolDisplay.label(for: name) ?? ToolDisplayName.prettify(name)
     }
 
     /// The one-line body beside the name: the sandbox tools parse their own arguments (a shell
-    /// line as `$ command`, a computer-use step as "left click (120, 400)"); everything else keeps
-    /// the generic JSON gist.
+    /// line as `$ command`, a computer-use step as "left click (120, 400)"); everything else takes
+    /// the generic gist, which names the field that identifies the call rather than listing the
+    /// input's keys.
     var displayDetail: String {
-        SandboxToolDisplay.detail(for: name, input: input) ?? input.compactSummary
+        SandboxToolDisplay.detail(for: name, input: input) ?? ToolDetail.gist(input)
     }
 }

@@ -698,9 +698,28 @@ extension JSONValue {
         }
     }
 
+    /// Human-readable tool-result text: a plain string, the joined text of an MCP content array,
+    /// or the canonical JSON as a last resort. Mirrors the Mac's `TranscriptRow.resultText`, so an
+    /// answered-question card and a git-commit card read the result the same way on both platforms.
+    /// Lives here rather than with the row views so the pure presentation helpers (which unwrap the
+    /// `{exit_code, stdout, stderr}` envelope out of an MCP content array) can reach it.
+    var resultText: String {
+        if let string = stringValue { return string }
+        if let array = arrayValue {
+            let texts = array.compactMap { $0["text"]?.stringValue }
+            if !texts.isEmpty { return texts.joined(separator: "\n") }
+        }
+        let canonical = canonicalString()
+        return canonical == "null" ? "" : canonical
+    }
+
     /// A one-line gist of a tool input/result for the collapsed row. Lives here (not with the
     /// row views) because the projection folds it into `.raw` bodies, and this file also builds
     /// standalone as the host-testable `NucleicRemoteProjection` SwiftPM target.
+    ///
+    /// Deliberately unchanged for objects it doesn't recognise (a sorted list of key names): the
+    /// projection bakes it into `.raw` bodies that the cross-platform ABI carries verbatim. Row
+    /// views want `ToolDetail.gist` instead, which says what the call actually does.
     var compactSummary: String {
         switch self {
         case .string(let s): return s

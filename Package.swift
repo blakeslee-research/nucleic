@@ -127,6 +127,12 @@ let projectionTarget: Target = .target(
         "TranscriptProjection.swift",
         "IncrementalTranscriptProjection.swift",
         "TranscriptProjectionABI.swift",
+        // Display-time grouping over already-projected rows (gathering lock-note runs). Pure
+        // model code like the projection itself, and tested here for the same reason.
+        "TranscriptDisplayRows.swift",
+        // How a tool call names itself, summarises its input, and unwraps the sandbox tools'
+        // exec envelope. Pure, and the part of the row views actually worth testing.
+        "ToolPresentation.swift",
     ])
 
 // The macOS cockpit + its build plugin and the de-risking spikes do not compile (or make sense)
