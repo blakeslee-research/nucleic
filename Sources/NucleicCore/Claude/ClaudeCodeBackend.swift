@@ -682,6 +682,16 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// find and tree-kill exactly that command. An entry exists only between the alert firing and its
     /// resolution (kill/dismiss/exit/resume).
     private var stalledHostHandles: [String: any ProcessHandle] = [:]
+    /// Whether a confirmed hang should be reaped without asking. Set per run from
+    /// ``RunSpec/isUnattendedOrchestraRun``: an Orchestra supervisor and its machine-spawned workers
+    /// have no one watching their transcript, so the Kill button would go unanswered and the wedged
+    /// command would hold the fan-out until the wall-clock ceiling. Ordinary chats keep the
+    /// interactive alert (Kill / keep waiting) — a human is right there to judge it.
+    private var autoKillStalledHostCommands = false
+    /// Stall ids this backend killed on its own, drained by the ``runOnHost`` call that owns each so
+    /// its tool result explains the termination. The transcript note lands for the user; without
+    /// this the *agent* would see only a signalled exit code and no reason for it.
+    private var autoKilledStalls: Set<String> = []
     /// Name of the container the current run executes in (for the `finished` callback).
     private var activeContainerName: String?
     #if os(macOS)
@@ -912,6 +922,11 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     /// Register the host, VM, computer-use, lifecycle, and disposable-container MCP tools.
     func registerPlatformTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
+        // Hang policy for this run's host commands: an unattended Orchestra run (supervisor or
+        // machine-spawned worker) reaps a confirmed-wedged command itself rather than raising an
+        // alert no one is there to answer. Refreshed every run, so a chat that leaves Orchestra
+        // mode goes back to the interactive alert on its next turn.
+        autoKillStalledHostCommands = run.isUnattendedOrchestraRun
         // Purpose-built host-file import. The handler is a one-off user gate and can only write
         // below this run's worktree; it never grants the agent a host shell.
         await server.registerCopyArtifact(token: token) { [weak self] call in
@@ -4539,7 +4554,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Watch for a hang: if this command goes silent with near-zero CPU, raise an in-transcript
             // alert with a Kill button (``reportHostStall``) so the user isn't stuck waiting out the
             // 30-minute wall-clock timeout below. The monitor never touches the process — it only
-            // observes and reports; the Kill button (``resolveProcessStall``) does the tree-kill.
+            // observes and reports; the Kill button (``resolveProcessStall``) does the tree-kill. The
+            // one exception is an unattended Orchestra run, where `reportHostStall` reaps the tree
+            // itself because there is no user in front of that transcript to press the button.
             let stallID = UUID().uuidString
             let stallLabel = Self.hostCommandLabel(command)
             let cpuSampler: (@Sendable () -> UInt64)?
@@ -4578,6 +4595,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 stallMonitor.cancel()
                 resolveHostStallInternal(
                     stallID: stallID, resolution: StallResolution.exited.rawValue)
+                // Runs after the return value is built, so the auto-kill note below still sees its
+                // entry; this only keeps the set from growing on the paths that don't drain it.
+                autoKilledStalls.remove(stallID)
             }
 
             // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
@@ -4595,7 +4615,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // has independently confirmed wedged — output-silent AND under both the CPU and disk-I/O
             // thresholds, sustained. A command that is merely slow gets another window, re-checked on the
             // same terms, for as long as it keeps doing work; the user still sees the stall alert (with
-            // its Kill button) and Stop, which are the interactive ways out.
+            // its Kill button) and Stop, which are the interactive ways out. On an unattended Orchestra
+            // run the alert has already done the reaping, so this ceiling is only ever the backstop for
+            // a command whose stall was never confirmed.
             let timeout = configuration.hostCommandTimeoutNanos
             var waited: UInt64 = 0
             var window = timeout
@@ -4621,6 +4643,17 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             let code = await handle.wait()
             let (stdout, stderr) = await (out, err)
+            // If the hang policy reaped this command (unattended Orchestra run), say so — otherwise
+            // the agent sees a signalled exit with no cause and reads it as its own command failing.
+            if autoKilledStalls.remove(stallID) != nil {
+                let note = "… host command went idle — no output and near-zero CPU and disk I/O — so "
+                    + "it was treated as wedged and terminated automatically (its process tree was "
+                    + "killed). Nothing partial was salvaged. Re-run with a narrower scope, or use a "
+                    + "command that reports progress so a slow run isn't mistaken for a hung one."
+                return .ran(
+                    exitCode: code, stdout: stdout,
+                    stderr: stderr.isEmpty ? note : stderr + "\n" + note)
+            }
             return .ran(exitCode: code, stdout: stdout, stderr: stderr)
         } catch {
             return .ran(
@@ -4665,12 +4698,35 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// The stall monitor observed this host command go silent + idle-CPU: raise the in-transcript
     /// alert (a distinct note the UI renders with a Kill button) and remember the handle so the Kill
     /// button can find it. Runs on the actor (the monitor hops here).
+    ///
+    /// On an unattended Orchestra run (``autoKillStalledHostCommands``) there is no Kill button to
+    /// press — the supervisor and its workers run machine-to-machine — so the verdict the monitor
+    /// already reached is acted on directly: the process tree is reaped here and the note lands
+    /// pre-resolved, never opening an alert that would sit unanswered while the fan-out waits.
     private func reportHostStall(
         stallID: String, label: String, handle: any ProcessHandle, idleSeconds: Int
     ) {
         guard stalledHostHandles[stallID] == nil else { return }  // already alerted (re-arm no-op)
-        stalledHostHandles[stallID] = handle
         let pidCount = 1 + hostDescendantPIDs(of: handle.processID).count
+        guard !autoKillStalledHostCommands else {
+            // Same detached, self-bounding SIGTERM→SIGKILL over the whole tree the Kill button uses.
+            // `runOnHost`'s `waitForExit` then returns and drains `autoKilledStalls` to tell the
+            // agent why its command died.
+            autoKilledStalls.insert(stallID)
+            Task { await handle.terminateTree() }
+            emit(
+                .note(NoteEvent(
+                    text: "Host command “\(label)” looks hung — no output for \(idleSeconds)s and "
+                        + "near-zero CPU and disk I/O. Nothing is watching this Orchestra run, so "
+                        + "its process tree was killed automatically.",
+                    icon: "xmark.octagon",
+                    processStall: ProcessStallNote(
+                        id: stallID, label: label, pidCount: pidCount, idleSeconds: idleSeconds,
+                        resolution: "killed"))),
+                nativeType: nil)
+            return
+        }
+        stalledHostHandles[stallID] = handle
         let text = "Host command “\(label)” looks hung — no output for \(idleSeconds)s and near-zero "
             + "CPU. It may be wedged; kill it, or keep waiting."
         emit(

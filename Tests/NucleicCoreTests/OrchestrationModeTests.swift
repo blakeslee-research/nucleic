@@ -178,6 +178,53 @@ struct OrchestrationModeTests {
         #expect(NativeSubagentPolicy.grokLaunchArguments(for: run).isEmpty)
     }
 
+    // MARK: - Unattended hang policy
+
+    /// Both Orchestra sides run with no one watching their transcript, so a confirmed-hung host
+    /// command is reaped automatically instead of raising a Kill button nobody will press (see
+    /// `ClaudeCodeBackend.reportHostStall`). The supervisor half is `orchestraActive`.
+    @Test func supervisorRunsAreUnattended() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "orchestra-supervisor"), worktree: "/repo",
+            prompt: AgentInput(parts: []), orchestraActive: true)
+
+        #expect(run.isUnattendedOrchestraRun)
+    }
+
+    /// The worker half: a machine-spawned session is marked by its ask-supervisor handler, and runs
+    /// at `xhigh` rather than the sentinel — so `orchestraActive` is false for it and the handler is
+    /// the only thing that can identify it.
+    @Test func spawnedWorkerRunsAreUnattended() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "orchestra-worker"), worktree: "/repo",
+            prompt: AgentInput(parts: []), effort: "xhigh",
+            orchestraActive: false,
+            orchestraAskSupervisorHandler: { _ in .answered("carry on") })
+
+        #expect(run.isUnattendedOrchestraRun)
+    }
+
+    /// An ordinary chat keeps the interactive alert — the user is right there to judge whether a
+    /// quiet command is wedged or just slow, and killing it out from under them would be worse.
+    @Test func ordinaryChatsKeepTheInteractiveHangAlert() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "ordinary-chat"), worktree: "/repo",
+            prompt: AgentInput(parts: []))
+
+        #expect(!run.isUnattendedOrchestraRun)
+    }
+
+    /// A chat that merely *spawns* blocking subagents is still a chat the user is watching: the
+    /// spawner handler alone must not flip the policy for the parent's own host commands.
+    @Test func blockingSubagentParentIsStillAttended() {
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "blocking-parent"), worktree: "/repo",
+            prompt: AgentInput(parts: []),
+            blockingSubagentSpawner: { _ in .denied(message: "not used") })
+
+        #expect(!run.isUnattendedOrchestraRun)
+    }
+
     /// The upgraded loop: take the user's request, clarify intent before committing, submit a batched
     /// delegation plan as a structured tool call, then act on batches as they land and re-plan.
     @Test func consentDirectsPlanFirstDelegationLoop() {

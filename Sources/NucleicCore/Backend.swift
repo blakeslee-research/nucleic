@@ -1269,6 +1269,17 @@ public struct RunSpec: Sendable {
         self.extraEnv = extraEnv
         self.extraArgs = extraArgs
     }
+
+    /// Whether this run is machine-driven Orchestra rather than a chat a human is watching: an
+    /// active supervisor (`orchestraActive`), or a machine-spawned worker — the ask-supervisor
+    /// handler is injected only for one, so its presence is the worker marker. Both sides run
+    /// unattended, which is why hang handling keys off this: an in-transcript "looks hung" alert
+    /// waiting on a Kill button nobody is looking at would hold the whole fan-out until the
+    /// wall-clock ceiling, so a confirmed-wedged host command is reaped automatically instead
+    /// (see `ClaudeCodeBackend.reportHostStall`).
+    public var isUnattendedOrchestraRun: Bool {
+        orchestraActive || orchestraAskSupervisorHandler != nil
+    }
 }
 
 public struct ResumeSpec: Sendable {
