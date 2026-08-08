@@ -26,12 +26,12 @@ public enum ShipKind: Sendable, Equatable {
     /// The chat armed autoship and classified its own turn done (`AppStore.shipIfCompleted`).
     /// Eligibility is the session's own state: autoship on, idle, last turn `.completed`.
     case autoship
-    /// A finished subagent handing its worktree's work back to the chat that spawned it
+    /// A finished worker handing its worktree's work back to the chat that spawned it
     /// (LOCKING §11.4). Not user-armed autoship: the worker's run task is the authority that
     /// the turn is over, and it enqueues this *before* archiving the worker — so the session
     /// checks autoship asks about (`autoShip`, the classified disposition, `archived`) don't
     /// apply. What still applies: Nucleic Control, a real worktree, and a non-empty footprint.
-    case subagentHandoff
+    case workerHandoff
 }
 
 /// A request to merge one session's branch into a target branch.

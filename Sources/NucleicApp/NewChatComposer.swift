@@ -689,7 +689,7 @@ struct NewChatComposer: View {
                 }
             }
             // Orchestra sits below the API levels, set apart: it isn't an effort level but an
-            // orchestration mode (xhigh + standing consent to fan out to subagents). It's a
+            // orchestration mode (xhigh + standing consent to fan out to workers). It's a
             // Nucleic Control capability, so it's only selectable for a Control project — shown
             // but disabled (with the reason) otherwise so the requirement is discoverable.
             Divider()

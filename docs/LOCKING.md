@@ -988,7 +988,7 @@ CARBON_SHARDING §17.4.)*
 
 Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `AutoshipMergeTests`,
 `MergeQueueTests`, `ConflictDetectorTests`). New: `LockManagerTests`, `NestedWorktreeTests`,
-`OrchestraSupervisorLockTests`, `SubagentHandoffTests`.
+`OrchestraSupervisorLockTests`, `WorkerHandoffTests`.
 
 | # | Scenario | Asserts |
 | --- | --- | --- |
@@ -1096,7 +1096,7 @@ files: [{ path: "Sources/NucleicCore/AppStore.swift", region: "the arbitrate fun
 
 `path` is a worktree-relative file the worker may modify; `region` is what in that file the
 worker owns, in the supervisor's own words. It rides on `nucleic_delegate_plan`'s per-task object
-and on the supervisor's `nucleic_subagent` (the blocking, non-Orchestra subagent shape doesn't
+and on the supervisor's `nucleic_worker` (the blocking, non-Orchestra subagent shape doesn't
 take it — it locks under its own session as any chat does). `OrchestraFileScope` carries it
 through `Backend.swift`; a bare string is accepted in place of an object and read as
 "the whole file".
@@ -1140,13 +1140,13 @@ The scope is cleared when the worker's run task finishes, alongside its run-task
 ends.** A subagent session is archived a line after it finishes; anything it wrote that is not in
 the parent's tree by then is stranded on a branch nothing will ever open again. So there is one
 guarantee for both spawn shapes — the parent ends up holding the work — reached two different
-ways, decided in one place, `AppStore.landSubagentWork(_:)`:
+ways, decided in one place, `AppStore.landWorkerWork(_:)`:
 
 - **It shares the parent's checkout** — the Orchestra worker (§11.1, `inheritWorktreeFrom`). Its
   edits are already in the supervisor's worktree, on the supervisor's branch. There is no branch
-  of its own to merge and nothing to report: `landSubagentWork` returns `nil`. This is the
+  of its own to merge and nothing to report: `landWorkerWork` returns `nil`. This is the
   structural half of the guarantee, and it is why the inheritance is not a convenience.
-- **It cut its own worktree** — the blocking subagent (`runBlockingSubagent`), including one an
+- **It cut its own worktree** — the blocking subagent (`runBlockingWorker`), including one an
   Orchestra worker spawned in turn. It forks from the parent chat's branch and squash-merges back
   into it: `base:` and `shipBranch:` are both the parent's branch at creation.
 
@@ -1159,7 +1159,7 @@ project that ships to `staging` would send its subagents' work to `staging` too.
 parent's branch as `base` also makes the worker a nested child in the lock model (§3.2) — same
 `rootRef`, so it contends with its parent's tree rather than forming a tree of its own.
 
-The merge goes through the same `MergeQueue` autoship uses, tagged `ShipKind.subagentHandoff`.
+The merge goes through the same `MergeQueue` autoship uses, tagged `ShipKind.workerHandoff`.
 The queue gives it what autoship gets: FIFO per target, so several subagents coming home to one
 parent land one at a time against the live tip, and `GitWorktreeManager.integrate` semantics, so
 the merge happens in the target branch's *own checkout* (the parent's worktree), local dirt is
@@ -1172,8 +1172,8 @@ checkout of its own. The Control gate and the non-empty-footprint check still ap
 
 Two ordering rules make it work:
 
-1. **Ship before archive.** Every ship path skips an archived session, so `landSubagentWork` runs
-   *before* `setSessionArchived` in `runBlockingSubagent`, `runOrchestraWorker`, and
+1. **Ship before archive.** Every ship path skips an archived session, so `landWorkerWork` runs
+   *before* `setSessionArchived` in `runBlockingWorker`, `runOrchestraWorker`, and
    `runReboundOrchestraWorker`.
 2. **Land on every ending.** Completed, errored, or interrupted — a worker that made edits and
    then failed still made them. Handing them to the parent, which can read, keep, or revert them,
@@ -1222,7 +1222,7 @@ The rules:
   `orchestraScopeBriefing` of the worker's *full* new scope, in the wording it was briefed with —
   otherwise the worker has no way to learn what it now holds.
 - **A settled worker is refused.** Scopes are cleared when the run task ends (§11.3), so a change
-  there would be a silent no-op; the denial points at re-binding with `nucleic_subagent` instead.
+  there would be a silent no-op; the denial points at re-binding with `nucleic_worker` instead.
 - **A sequence step cannot change batch.** Its coordinator batch name *is* the chain name that
   `nucleic_supervise {sequenceName}` waits on. Its scope can still change.
 

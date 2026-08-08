@@ -86,7 +86,7 @@ extension RemoteStore {
     }
 
     /// Turn Orchestra on for an open chat. It rides the existing effort sentinel rather than a
-    /// stop of its own (the host resolves the sentinel to xhigh plus standing subagent consent),
+    /// stop of its own (the host resolves the sentinel to xhigh plus standing worker consent),
     /// so this is the ordinary effort verb — which also means an older host honors it.
     func setSessionOrchestra(_ id: SessionID) {
         setSessionEffort(id, modelCatalog.orchestraSentinelOrFallback)
@@ -169,7 +169,7 @@ extension RemoteStore {
             defaultLevel: 3,
             orchestraDisplayName: "Orchestra",
             orchestraBlurb:
-                "Max, plus managed subagents: the work fans out to parallel workers and one "
+                "Max, plus managed workers: the work fans out in parallel and one "
                 + "supervisor pulls the results together. Nucleic Control projects only.",
             orchestraAvailable: true)
     }

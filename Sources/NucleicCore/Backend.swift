@@ -230,7 +230,7 @@ public struct ContainerSpec: Sendable, Equatable {
 }
 
 
-// MARK: - Nucleic-managed Orchestra subagents
+// MARK: - Nucleic-managed Orchestra workers
 
 /// One file an Orchestra worker is allowed to modify, and the part of it the supervisor's plan
 /// assigns to that worker (LOCKING §11).
@@ -305,7 +305,7 @@ public struct OrchestraTaskIntent: Sendable, Equatable {
     }
 }
 
-/// A single Orchestra worker spawn, as requested by the agent's `nucleic_subagent` tool call.
+/// A single Orchestra worker spawn, as requested by the agent's `nucleic_worker` tool call.
 /// `task` is the short label shown in the UI; `prompt` is the full instruction for the worker.
 /// `batch` names the group this worker belongs to, so the supervisor can wait on — and act on — one
 /// group's results while the rest keep running (`nucleic_supervise`'s `batch` argument). `nil` for a
@@ -314,7 +314,7 @@ public struct OrchestraTaskIntent: Sendable, Equatable {
 /// with the whole tree exactly as it was before scopes existed. `intent` is the supervisor's
 /// statement of what this subtask is for (see ``OrchestraTaskIntent``), which routes the worker's
 /// model when the user's worker setting is Intelligent.
-public struct OrchestraSubagentRequest: Sendable, Equatable {
+public struct OrchestraWorkerRequest: Sendable, Equatable {
     public let task: String
     public let prompt: String
     public let batch: String?
@@ -326,7 +326,7 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
     /// next turn starts. `nil` is the ordinary fresh-spawn path.
     ///
     /// Only ever continues the task that worker already has — `task` must name it, and
-    /// `AppStore.rebindOrchestraSubagent` refuses the re-bind otherwise (LOCKING §11.6). A second,
+    /// `AppStore.rebindOrchestraWorker` refuses the re-bind otherwise (LOCKING §11.6). A second,
     /// merely-related task is new work and gets a new worker, so this is not a way to spend an
     /// existing worker's accumulated context.
     public let rebindWorkerID: SessionID?
@@ -348,7 +348,7 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
 // MARK: - Orchestra delegation plans
 
 /// One delegated task in an Orchestra plan: the same (label, instructions) pair a single
-/// `nucleic_subagent` call carries, submitted as part of a batch rather than one call at a time.
+/// `nucleic_worker` call carries, submitted as part of a batch rather than one call at a time.
 public struct OrchestraPlanTask: Sendable, Equatable {
     public let task: String
     public let prompt: String
@@ -390,7 +390,7 @@ public struct OrchestraPlanBatch: Sendable, Equatable {
 }
 
 /// How one worker session sits inside an independent delegation-plan batch. Stored with the
-/// session so the Subagents panel can reconstruct a plan's parallel groups after relaunch,
+/// session so the Workers panel can reconstruct a plan's parallel groups after relaunch,
 /// rather than relying on the supervisor's transient tool result.
 public struct OrchestraBatchPlacement: Sendable, Codable, Equatable {
     /// Unique per submitted batch; display names are intentionally allowed to repeat across plans.
@@ -454,7 +454,7 @@ public struct OrchestraPlanRequest: Sendable, Equatable {
     }
 }
 
-/// How one worker session sits inside a plan sequence. Stored with the session so the Subagents
+/// How one worker session sits inside a plan sequence. Stored with the session so the Workers
 /// panel can reconstruct the chain after relaunch, rather than relying on a transient tool result.
 public struct OrchestraSequencePlacement: Sendable, Codable, Equatable {
     /// Unique per submitted sequence; display names are intentionally allowed to repeat.
@@ -583,23 +583,23 @@ public enum OrchestraPlanResult: Sendable, Equatable {
     }
 }
 
-/// The result of a `nucleic_subagent` spawn, serialized back to the caller via ``wireJSON()``.
+/// The result of a `nucleic_worker` spawn, serialized back to the caller via ``wireJSON()``.
 ///
 /// Two spawn shapes share this type:
 /// - **Orchestra (supervisor)**: **non-blocking** — the tool returns `.spawned` as soon as the worker
 ///   is registered and started, so the supervisor gets a `worker_id` to track (and drive via
 ///   `nucleic_supervise` / `nucleic_reply_to_worker`) rather than the worker's final output; the
 ///   worker's completion, failure, and questions arrive later as ``OrchestraWorkerEvent``s.
-/// - **Managed subagent (non-Orchestra, Control projects)**: **blocking** — the tool runs the worker
+/// - **Managed worker (non-Orchestra, Control projects)**: **blocking** — the tool runs the worker
 ///   to completion and returns `.completed` with the worker's final reply inline, a drop-in for the
-///   provider-native `Task`/`Agent` subagent (which Nucleic blocks so every subagent is an observed
-///   session that shows in the Subagents panel).
+///   provider-native `Task`/`Agent` subagent (which Nucleic blocks so every delegation is an observed
+///   session that shows in the Workers panel).
 ///
 /// `denied` means the spawn was refused (feature off / app unavailable / worker errored).
-public enum OrchestraSubagentResult: Sendable, Equatable {
+public enum OrchestraWorkerResult: Sendable, Equatable {
     case denied(message: String)
     case spawned(workerID: SessionID, title: String, model: String?)
-    /// A blocking subagent that ran to completion; `output` is the worker's final reply, returned
+    /// A blocking worker that ran to completion; `output` is the worker's final reply, returned
     /// inline as the tool result so the caller reads it like a `Task` subagent's report.
     case completed(workerID: SessionID, title: String, model: String?, output: String)
 
@@ -1049,8 +1049,8 @@ public enum PlanReviewResult: Sendable, Equatable {
 }
 
 /// Spawns a worker for the supervisor and returns immediately with a tracking id (non-blocking).
-public typealias OrchestraSubagentSpawner =
-    @MainActor @Sendable (OrchestraSubagentRequest) async -> OrchestraSubagentResult
+public typealias OrchestraWorkerSpawner =
+    @MainActor @Sendable (OrchestraWorkerRequest) async -> OrchestraWorkerResult
 
 /// Submits a whole delegation plan: Nucleic spawns every task in every batch and reports the
 /// worker ids per batch. Non-blocking, like the single spawner.
@@ -1167,26 +1167,26 @@ public struct RunSpec: Sendable {
     public let allowAgentContainers: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
-    /// uses it to expose Nucleic's managed subagent tool; other backends ignore it. The fan-out
+    /// uses it to expose Nucleic's managed worker tool; other backends ignore it. The fan-out
     /// consent itself rides in separately on `appendSystemPrompt`.
     public let orchestraActive: Bool
-    /// Nucleic-managed subagent spawner for Orchestra. When present, the backend exposes a
+    /// Nucleic-managed worker spawner for Orchestra. When present, the backend exposes a
     /// Nucleic MCP tool whose calls create ordinary observed Nucleic sessions using the configured
     /// worker model, rather than letting the provider's opaque background subagent mechanism choose.
-    public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
-    /// Nucleic-managed **blocking** subagent spawner, used outside Orchestra on Nucleic Control
-    /// projects. When present, the backend exposes the same `nucleic_subagent` MCP tool but in its
+    public let orchestraWorkerSpawner: OrchestraWorkerSpawner?
+    /// Nucleic-managed **blocking** worker spawner, used outside Orchestra on Nucleic Control
+    /// projects. When present, the backend exposes the same `nucleic_worker` MCP tool but in its
     /// blocking shape (the call runs a worker session to completion and returns its final reply
-    /// inline) and blocks the provider-native `Task`/`Agent` tools — so every subagent is an observed
-    /// Nucleic session that shows in the Subagents panel. Mutually exclusive with
-    /// `orchestraSubagentSpawner` (a run is either an Orchestra supervisor or a blocking-subagent run).
-    public let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// inline) and blocks the provider-native `Task`/`Agent` tools — so every delegation is an observed
+    /// Nucleic session that shows in the Workers panel. Mutually exclusive with
+    /// `orchestraWorkerSpawner` (a run is either an Orchestra supervisor or a blocking-worker run).
+    public let blockingWorkerSpawner: OrchestraWorkerSpawner?
     /// Supervisor-side Orchestra plan handler: exposes `nucleic_delegate_plan`, which takes the
     /// orchestrator's whole batched task list in one call and spawns a worker per task. Present
-    /// alongside `orchestraSubagentSpawner` for a supervisor run.
+    /// alongside `orchestraWorkerSpawner` for a supervisor run.
     public let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side Orchestra drive handler: exposes `nucleic_supervise` (drain worker events).
-    /// Present alongside `orchestraSubagentSpawner` for a supervisor run.
+    /// Present alongside `orchestraWorkerSpawner` for a supervisor run.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     /// Supervisor-side Orchestra reply handler: exposes `nucleic_reply_to_worker`.
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
@@ -1232,8 +1232,8 @@ public struct RunSpec: Sendable {
         allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
-        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
-        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
+        blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
@@ -1264,8 +1264,8 @@ public struct RunSpec: Sendable {
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
-        self.orchestraSubagentSpawner = orchestraSubagentSpawner
-        self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraWorkerSpawner = orchestraWorkerSpawner
+        self.blockingWorkerSpawner = blockingWorkerSpawner
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
@@ -1323,11 +1323,11 @@ public struct ResumeSpec: Sendable {
     /// across `--resume`), since every follow-up Claude turn is a fresh single-shot `--resume` run.
     /// See `RunSpec.orchestraActive`.
     public let orchestraActive: Bool
-    /// Nucleic-managed subagent spawner for this resumed turn. See `RunSpec`.
-    public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
-    /// Nucleic-managed **blocking** subagent spawner for this resumed turn, re-applied each turn (the
-    /// CLI doesn't persist `--allowedTools` across `--resume`). See `RunSpec.blockingSubagentSpawner`.
-    public let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// Nucleic-managed worker spawner for this resumed turn. See `RunSpec`.
+    public let orchestraWorkerSpawner: OrchestraWorkerSpawner?
+    /// Nucleic-managed **blocking** worker spawner for this resumed turn, re-applied each turn (the
+    /// CLI doesn't persist `--allowedTools` across `--resume`). See `RunSpec.blockingWorkerSpawner`.
+    public let blockingWorkerSpawner: OrchestraWorkerSpawner?
     /// Supervisor-side plan handler for this resumed turn, re-applied each turn. See `RunSpec`.
     public let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side drive/reply handlers for this resumed turn, re-applied each turn. See `RunSpec`.
@@ -1358,8 +1358,8 @@ public struct ResumeSpec: Sendable {
         allowMacVMComputer: Bool = false, allowLinuxVMExec: Bool = false,
         allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
-        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
-        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
+        blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
@@ -1387,8 +1387,8 @@ public struct ResumeSpec: Sendable {
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
-        self.orchestraSubagentSpawner = orchestraSubagentSpawner
-        self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraWorkerSpawner = orchestraWorkerSpawner
+        self.blockingWorkerSpawner = blockingWorkerSpawner
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler

@@ -60,7 +60,7 @@ struct SessionDetailView: View {
     /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
     /// parent composer. This survives the lock reconciler folding the queue entry onto the
     /// supervisor (the holder of record), which otherwise makes a worker's waiting popup vanish.
-    @State private var subagentLockWaits: [SubagentLockWaitPresentation] = []
+    @State private var workerLockWaits: [WorkerLockWaitPresentation] = []
     /// Drives the composer's orchestra glow, which announces the mode when you switch a chat into
     /// orchestra and then retires once you've actually run a turn under it — a permanent halo
     /// would just be noise. `orchestraGlowSession` ties the flags to the open chat so switching
@@ -499,7 +499,7 @@ struct SessionDetailView: View {
         // blocker and avoids turning every streamed event into parent-view bookkeeping.
         .task(id: store.openSessionID) {
             while !Task.isCancelled {
-                await refreshSubagentLockWaits()
+                await refreshWorkerLockWaits()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -827,7 +827,7 @@ struct SessionDetailView: View {
                 }
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
-            // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
+            // canonical efforts (xhigh + standing consent to fan out to parallel workers).
             // Switching it affects the next turn and remains gated to Control projects. It goes
             // through the store's Orchestra verb rather than setting an effort, so entering the
             // mode here applies the supervisor model from Settings — the same pair a chat created
@@ -1044,7 +1044,7 @@ struct SessionDetailView: View {
             purpose: routedPurpose,
             level: .max,
             reason: "\(routedPurpose.displayName) · Orchestra — the supervisor from Settings, "
-                + "with managed subagents"))
+                + "with managed workers"))
     }
 
     /// Whether the chat's own lane is inside a reached quota window right now — the
@@ -1712,7 +1712,7 @@ struct SessionDetailView: View {
 
     private var header: some View {
         HStack {
-            // A worker chat is reached by clicking into it from its parent's Subagents panel, and
+            // A worker chat is reached by clicking into it from its parent's Workers panel, and
             // it's hidden from the sidebar — so without this there is no way back out except
             // finding the parent by hand. Sits where a navigation back button would.
             if let parent = spawningParent {
@@ -1731,7 +1731,7 @@ struct SessionDetailView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(session?.title ?? "Session").font(.headline)
-                    if spawningParent != nil { subagentBadge }
+                    if spawningParent != nil { workerBadge }
                 }
                 if let s = session {
                     HStack(spacing: 6) {
@@ -1766,7 +1766,7 @@ struct SessionDetailView: View {
 
     /// The chat that spawned this one, when the open session is an Orchestra worker
     /// (`spawnedBySessionID`). Nil for a user-started chat — which is what hides the back button
-    /// and the badge everywhere else. Subagent lineage isn't carried on the wire, so this only
+    /// and the badge everywhere else. Worker lineage isn't carried on the wire, so this only
     /// ever resolves for a local worker, exactly the one you can navigate to.
     private var spawningParent: SessionSummary? {
         guard let parent = session?.spawnedBySessionID else { return nil }
@@ -1775,8 +1775,8 @@ struct SessionDetailView: View {
 
     /// Names what this chat is, since a worker session otherwise looks like any other chat while
     /// being invisible in the sidebar and owned by a parent turn.
-    private var subagentBadge: some View {
-        Text("Subagent")
+    private var workerBadge: some View {
+        Text("Worker")
             .font(.caption2.weight(.medium))
             .foregroundStyle(AppTheme.orchestra)
             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -2912,7 +2912,7 @@ struct SessionDetailView: View {
                 ? nil
                 : { call in Task { await store.skipOpenSessionToolCall(call) } },
             // A plan can dispatch more workers than its card lists inline.
-            onOpenSubagents: { panels.revealSubagents() })
+            onOpenWorkers: { panels.revealWorkers() })
             .equatable()
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -2945,7 +2945,7 @@ struct SessionDetailView: View {
     private var visibleContextSwitchOffer: ContextSwitchOffer? {
         guard !isArchived, store.openHostID == nil,
               store.openApprovals.first == nil, openLockWait == nil,
-              visibleSubagentLockWait == nil, openStall == nil,
+              visibleWorkerLockWait == nil, openStall == nil,
               let sessionID = session?.id,
               let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
         else { return nil }
@@ -2964,12 +2964,12 @@ struct SessionDetailView: View {
 
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
     /// a hang alert, a lock-contention card, a context-switch offer, a wrong-project alert, a
-    /// subagent fan-out in flight, a background watch being kept, or any combination.
+    /// worker fan-out in flight, a background watch being kept, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
-            || visibleSubagentLockWait != nil || visibleContextSwitchOffer != nil
+            || visibleWorkerLockWait != nil || visibleContextSwitchOffer != nil
             || visibleProjectMisroute != nil
-            || visibleSubagentProgress != nil || isMonitoring
+            || visibleWorkerProgress != nil || isMonitoring
     }
 
     /// Whether this chat's last turn ended parked on an armed background watch (`nucleic_monitor`)
@@ -2991,45 +2991,45 @@ struct SessionDetailView: View {
 
     /// This chat's in-flight Orchestra workers, or nil when none are running.
     ///
-    /// Scoped to the *current wave* (see `SubagentProgress.currentWave`) so a long-lived chat
+    /// Scoped to the *current wave* (see `WorkerProgress.currentWave`) so a long-lived chat
     /// that has spawned workers all afternoon reports on the fan-out happening now. A peer-owned
-    /// chat is excluded: subagent lineage isn't carried on the wire, so a remote chat's workers
+    /// chat is excluded: worker lineage isn't carried on the wire, so a remote chat's workers
     /// aren't ours to count or to open.
-    private var workingSubagents: SubagentProgress? {
+    private var workingWorkers: WorkerProgress? {
         guard !isArchived, store.openHostID == nil, let id = session?.id else { return nil }
-        let progress = SubagentProgress.currentWave(store.subagentSummaries(for: id))
+        let progress = WorkerProgress.currentWave(store.workerSummaries(for: id))
         return progress.isActive ? progress : nil
     }
 
-    /// The in-flight subagent progress to keep visible until the current wave settles.
-    private var visibleSubagentProgress: SubagentProgress? { workingSubagents }
+    /// The in-flight worker progress to keep visible until the current wave settles.
+    private var visibleWorkerProgress: WorkerProgress? { workingWorkers }
 
     /// The oldest worker lock wait is the one shown in the single composer reveal card. A count on
     /// that card represents any additional waiting workers without letting a wide fan-out grow an
     /// unbounded stack of popups.
-    private var visibleSubagentLockWait: SubagentLockWaitPresentation? {
-        subagentLockWaits.first
+    private var visibleWorkerLockWait: WorkerLockWaitPresentation? {
+        workerLockWaits.first
     }
 
-    private func refreshSubagentLockWaits() async {
+    private func refreshWorkerLockWaits() async {
         guard !isArchived, store.openHostID == nil, isOrchestra,
               let sessionID = session?.id
         else {
-            if !subagentLockWaits.isEmpty { subagentLockWaits = [] }
+            if !workerLockWaits.isEmpty { workerLockWaits = [] }
             return
         }
-        let workers = store.subagentSummaries(for: sessionID).filter {
-            SubagentRunState(summary: $0).isRunning
+        let workers = store.workerSummaries(for: sessionID).filter {
+            WorkerRunState(summary: $0).isRunning
         }
-        var waits: [SubagentLockWaitPresentation] = []
+        var waits: [WorkerLockWaitPresentation] = []
         for worker in workers {
-            let events = await store.subagentLockEvents(for: worker.id)
-            if let wait = SubagentLockWaitPresentation(summary: worker, lockEvents: events) {
+            let events = await store.workerLockEvents(for: worker.id)
+            if let wait = WorkerLockWaitPresentation(summary: worker, lockEvents: events) {
                 waits.append(wait)
             }
         }
         guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-        if waits != subagentLockWaits { subagentLockWaits = waits }
+        if waits != workerLockWaits { workerLockWaits = waits }
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3112,7 +3112,7 @@ struct SessionDetailView: View {
 
     /// Turns a tool name into a present-progressive status line — "Read" → "Reading…",
     /// mirroring the past-tense families in `ConversationIntelligence`. The table lives in
-    /// `SessionActivity` because the Subagents panel's per-worker line needs the same words: the
+    /// `SessionActivity` because the Workers panel's per-worker line needs the same words: the
     /// chat you're looking at and the workers listed beside it should describe a `Bash` call
     /// identically.
     private static func gerund(for name: String) -> String {
@@ -3232,17 +3232,17 @@ struct SessionDetailView: View {
                 VStack(spacing: 8) {
                     // Also informational, and the calmest thing in this stack: nothing is blocked,
                     // the chat is simply still on the job. Furthest from the composer for the same
-                    // reason as the subagent card — everything below it wants an answer.
+                    // reason as the workers bar — everything below it wants an answer.
                     if isMonitoring {
                         MonitoringBar()
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // Informational, so it sits furthest from the composer: anything below it in
                     // this stack is something the turn is actually blocked on.
-                    if let progress = visibleSubagentProgress {
-                        SubagentsWorkingBar(
+                    if let progress = visibleWorkerProgress {
+                        WorkersWorkingBar(
                             progress: progress,
-                            onView: { panels.revealSubagents() })
+                            onView: { panels.revealWorkers() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let offer = visibleContextSwitchOffer {
@@ -3285,11 +3285,11 @@ struct SessionDetailView: View {
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
-                    if let wait = visibleSubagentLockWait {
-                        SubagentLockWaitBanner(
+                    if let wait = visibleWorkerLockWait {
+                        WorkerLockWaitBanner(
                             wait: wait,
-                            additionalWaiterCount: max(0, subagentLockWaits.count - 1),
-                            onView: { panels.revealSubagents() })
+                            additionalWaiterCount: max(0, workerLockWaits.count - 1),
+                            onView: { panels.revealWorkers() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let wait = openLockWait, let id = session?.id {
@@ -3376,7 +3376,7 @@ struct SessionDetailView: View {
             value: openLockWait != nil)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: visibleSubagentLockWait?.id)
+            value: visibleWorkerLockWait?.id)
         // As does the hang alert, which can arrive and retire mid-turn on its own.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
@@ -3400,11 +3400,11 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
-        // The subagent card grows and retires the same glass as a wave starts and finishes; its
+        // The workers bar grows and retires the same glass as a wave starts and finishes; its
         // counts change constantly while it's up, so the animation keys on presence, not content.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: visibleSubagentProgress != nil)
+            value: visibleWorkerProgress != nil)
         // The monitoring card arrives as a turn ends and retires when the watch fires or is
         // stopped — both moments the user is looking at the composer, so both get the spring.
         .animation(
@@ -4580,7 +4580,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     var onLogin: (() -> Void)?
     var onOpenVMMonitor: (() -> Void)?
     var onSkip: ((ToolCall) -> Void)?
-    var onOpenSubagents: (() -> Void)?
+    var onOpenWorkers: (() -> Void)?
 
     nonisolated static func == (
         lhs: TranscriptRenderSegmentView, rhs: TranscriptRenderSegmentView
@@ -4597,7 +4597,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
                 && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-                && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
+                && (lhs.onOpenWorkers == nil) == (rhs.onOpenWorkers == nil)
         }
     }
 
@@ -4618,7 +4618,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
             onLogin: onLogin,
             onOpenVMMonitor: onOpenVMMonitor,
             onSkip: onSkip,
-            onOpenSubagents: onOpenSubagents)
+            onOpenWorkers: onOpenWorkers)
             .equatable()
             .id(item.id)
     }
@@ -4958,9 +4958,9 @@ struct MonitoringBar: View {
 
 /// Composer card for an Orchestra worker whose persisted lock lifecycle is still waiting. The
 /// worker is hidden from the sidebar, so its parent composer must carry this otherwise-invisible
-/// blocker; the Subagents button leads to the detailed worker row and transcript.
-struct SubagentLockWaitBanner: View {
-    let wait: SubagentLockWaitPresentation
+/// blocker; the Workers button leads to the detailed worker row and transcript.
+struct WorkerLockWaitBanner: View {
+    let wait: WorkerLockWaitPresentation
     let additionalWaiterCount: Int
     let onView: () -> Void
 
@@ -4971,14 +4971,14 @@ struct SubagentLockWaitBanner: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Subagent “\(wait.title)” is waiting for file access", systemImage: "hourglass")
+            Label("Worker “\(wait.title)” is waiting for file access", systemImage: "hourglass")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(AppTheme.orchestra)
             Text(
                 "Waiting for \(fileList). It resumes automatically when the lock becomes available."
                     + (additionalWaiterCount > 0
                         ? " \(additionalWaiterCount) other "
-                            + (additionalWaiterCount == 1 ? "subagent is" : "subagents are")
+                            + (additionalWaiterCount == 1 ? "worker is" : "workers are")
                             + " also waiting."
                         : ""))
                 .font(.caption)
@@ -4987,7 +4987,7 @@ struct SubagentLockWaitBanner: View {
             HStack {
                 Spacer()
                 Button(action: onView) {
-                    Label("View subagents", systemImage: "sidebar.right")
+                    Label("View workers", systemImage: "sidebar.right")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
@@ -5080,7 +5080,7 @@ struct LockContentionBanner: View {
 /// closes the alert and lets the command run on. The alert also retires itself if the command
 /// starts producing output again or exits before the user answers.
 /// The composer's "your workers are out there" card: shown while this chat has Orchestra
-/// subagents in flight, in the same glass slot as a permission request.
+/// workers in flight, in the same glass slot as a permission request.
 ///
 /// A fan-out is the one kind of work whose progress is invisible from the chat it was launched
 /// from — the parent turn sits blocked in `nucleic_supervise` with nothing to say, while the real
@@ -5090,16 +5090,16 @@ struct LockContentionBanner: View {
 ///
 /// Unlike the other reveal cards it asks for nothing, and it retires by itself when the last
 /// worker settles.
-struct SubagentsWorkingBar: View {
+struct WorkersWorkingBar: View {
     @Environment(\.appPalette) private var palette
-    let progress: SubagentProgress
+    let progress: WorkerProgress
     let onView: () -> Void
 
     private let accent = AppTheme.orchestra
 
     private var headline: String {
         progress.running == 1
-            ? "A subagent is working" : "\(progress.running) subagents are working in parallel"
+            ? "A worker is working" : "\(progress.running) workers are working in parallel"
     }
 
     var body: some View {
@@ -5134,13 +5134,13 @@ struct SubagentsWorkingBar: View {
                     .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 8)
                 Button(action: onView) {
-                    Label("View subagents", systemImage: "sidebar.right")
+                    Label("View workers", systemImage: "sidebar.right")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(accent)
-                .help("Open the Subagents panel and watch them work")
+                .help("Open the Workers panel and watch them work")
             }
         }
         .padding(12)
@@ -5417,8 +5417,8 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
-                    if let subagent = store.subagentTitle(for: request) {
-                        Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+                    if let worker = store.workerTitle(for: request) {
+                        Label("From worker: \(worker)", systemImage: "person.2.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(AppTheme.orchestra)
                     }
@@ -5789,8 +5789,8 @@ struct AskUserQuestionBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let subagent = store.subagentTitle(for: request) {
-                Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+            if let worker = store.workerTitle(for: request) {
+                Label("From worker: \(worker)", systemImage: "person.2.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(AppTheme.orchestra)
             }

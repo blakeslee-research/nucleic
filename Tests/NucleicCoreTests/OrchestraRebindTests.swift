@@ -53,8 +53,8 @@ struct OrchestraRebindTests {
             in: project, title: "supervisor", effort: OrchestrationMode.effortSentinel)
         let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
 
-        let first = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "inspect", prompt: "first pass"),
+        let first = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "inspect", prompt: "first pass"),
             parent: supervisor, project: project)
         guard case .spawned(let workerID, _, _) = first else {
             Issue.record("expected initial worker spawn, got \(first)")
@@ -69,8 +69,8 @@ struct OrchestraRebindTests {
 
         // A supervisor turn ending destroys the live coordinator. The worker chat itself remains.
         await store.teardownOrchestra(supervisor: supervisorID)
-        let rebound = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let rebound = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "inspect", prompt: "continue from your prior findings",
                 rebindWorkerID: workerID),
             parent: supervisor, project: project)
@@ -88,7 +88,7 @@ struct OrchestraRebindTests {
         #expect(completedID == workerID)
         #expect(output == "worker reply 2")
         #expect(turns.get()[workerID] == 2)
-        #expect(store.subagentSummaries(for: supervisorID).map(\.id) == [workerID])
+        #expect(store.workerSummaries(for: supervisorID).map(\.id) == [workerID])
     }
 
     @Test func relaunchedStoreRestoresSupervisorToolsAndCanRebindPersistedWorker() async throws {
@@ -114,8 +114,8 @@ struct OrchestraRebindTests {
                 store.summaries.first { $0.id == supervisorID }?.status == .awaitingInput
             }
             let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
-            let spawned = await store.spawnOrchestraSubagent(
-                OrchestraSubagentRequest(task: "inspect", prompt: "first pass"),
+            let spawned = await store.spawnOrchestraWorker(
+                OrchestraWorkerRequest(task: "inspect", prompt: "first pass"),
                 parent: supervisor, project: project)
             guard case .spawned(let id, _, _) = spawned else {
                 Issue.record("expected initial worker spawn, got \(spawned)")
@@ -149,15 +149,15 @@ struct OrchestraRebindTests {
             restored.summaries.first { $0.id == supervisorID }?.status == .awaitingInput
         }
         let supervisorResume = try #require(restoredBackends.get()[supervisorID]?.lastResume)
-        #expect(supervisorResume.orchestraSubagentSpawner != nil)
+        #expect(supervisorResume.orchestraWorkerSpawner != nil)
         #expect(supervisorResume.orchestraPlanHandler != nil)
         #expect(supervisorResume.orchestraSuperviseHandler != nil)
         #expect(supervisorResume.orchestraReplyToWorkerHandler != nil)
         #expect(supervisorResume.orchestraArchiveSubsessionHandler != nil)
 
         let supervisor = try #require(await restored.liveSnapshot(supervisorID)).session
-        let rebound = await restored.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let rebound = await restored.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "inspect", prompt: "recover after the host crash",
                 rebindWorkerID: workerID),
             parent: supervisor, project: project)
@@ -193,8 +193,8 @@ struct OrchestraRebindTests {
             in: project, title: "stranger", effort: OrchestrationMode.effortSentinel)
         let owner = try #require(await store.liveSnapshot(ownerID)).session
         let stranger = try #require(await store.liveSnapshot(strangerID)).session
-        let spawned = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "private", prompt: "work"),
+        let spawned = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "private", prompt: "work"),
             parent: owner, project: project)
         guard case .spawned(let workerID, _, _) = spawned else { return }
         await waitFor {
@@ -202,8 +202,8 @@ struct OrchestraRebindTests {
         }
         await waitFor { !store.hasLiveOrchestraWorkers(ownerID) }
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "steal", prompt: "continue", rebindWorkerID: workerID),
             parent: stranger, project: project)
         guard case .denied(let message) = result else {
@@ -232,8 +232,8 @@ struct OrchestraRebindTests {
             in: project, title: "supervisor", effort: OrchestrationMode.effortSentinel)
         let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
 
-        let spawned = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "audit the parser", prompt: "find the bugs"),
+        let spawned = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "audit the parser", prompt: "find the bugs"),
             parent: supervisor, project: project)
         guard case .spawned(let workerID, _, _) = spawned else {
             Issue.record("expected initial worker spawn, got \(spawned)")
@@ -244,8 +244,8 @@ struct OrchestraRebindTests {
         }
         await waitFor { !store.hasLiveOrchestraWorkers(supervisorID) }
 
-        let denied = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let denied = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "fix the parser", prompt: "now apply the fixes you found",
                 rebindWorkerID: workerID),
             parent: supervisor, project: project)
@@ -257,11 +257,11 @@ struct OrchestraRebindTests {
         // task the worker actually holds, and points at the spawn that does what it wanted.
         #expect(message.contains("audit the parser"))
         #expect(message.contains("fix the parser"))
-        #expect(message.contains("nucleic_subagent"))
+        #expect(message.contains("nucleic_worker"))
         #expect(turns.get()[workerID] == 1)
 
-        let replacement = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "fix the parser", prompt: "apply the fixes"),
+        let replacement = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "fix the parser", prompt: "apply the fixes"),
             parent: supervisor, project: project)
         guard case .spawned(let replacementID, _, _) = replacement else {
             Issue.record("expected a fresh worker for the new task, got \(replacement)")
@@ -292,8 +292,8 @@ struct OrchestraRebindTests {
             in: project, title: "supervisor", effort: OrchestrationMode.effortSentinel)
         let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
 
-        let spawned = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "audit the parser", prompt: "find the bugs"),
+        let spawned = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "audit the parser", prompt: "find the bugs"),
             parent: supervisor, project: project)
         guard case .spawned(let workerID, _, _) = spawned else {
             Issue.record("expected initial worker spawn, got \(spawned)")
@@ -305,8 +305,8 @@ struct OrchestraRebindTests {
         await waitFor { !store.hasLiveOrchestraWorkers(supervisorID) }
         await store.teardownOrchestra(supervisor: supervisorID)
 
-        let rebound = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let rebound = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "  Audit   The Parser ", prompt: "one clarification on your report",
                 rebindWorkerID: workerID),
             parent: supervisor, project: project)
@@ -323,6 +323,6 @@ struct OrchestraRebindTests {
             return false
         })
         #expect(turns.get()[workerID] == 2)
-        #expect(store.subagentSummaries(for: supervisorID).map(\.id) == [workerID])
+        #expect(store.workerSummaries(for: supervisorID).map(\.id) == [workerID])
     }
 }

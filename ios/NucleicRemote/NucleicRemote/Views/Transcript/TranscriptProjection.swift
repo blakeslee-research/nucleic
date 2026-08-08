@@ -107,18 +107,26 @@ struct ToolGroup: Equatable {
 
     struct FilePatch: Equatable { let path: String; let change: FileChange.ChangeKind }
 
-    /// Nucleic's own Orchestra worker spawn — the qualified `nucleic_subagent` MCP wire name.
+    /// Nucleic's own Orchestra worker spawn — the qualified `nucleic_worker` MCP wire name.
     /// Unlike a `Task` subagent, a worker runs as its own observed session, so it carries no
     /// nested `children` here; its card shows the final output it returned instead.
-    static let orchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
+    static let orchestraWorkerToolName = "mcp__nucleic__nucleic_worker"
+    /// The pre-rename wire name for the same spawn, still matched so worker cards in transcripts
+    /// recorded before the rename keep their gold card instead of falling back to a generic row.
+    static let legacyOrchestraWorkerToolName = "mcp__nucleic__nucleic_subagent"
     /// The supervisor's blocking worker-event drain. Holder-level Orchestra lock notes that have
     /// no edit card in the parent transcript fold onto this card.
     static let orchestraSuperviseToolName = "mcp__nucleic__nucleic_supervise"
 
-    /// Subagent orchestration — a `Task`/`Agent` spawn or a `nucleic_subagent` worker — gets the
-    /// gold card treatment, like the Mac.
+    /// Whether this call is a Nucleic-managed worker spawn, under either wire name.
+    var isManagedWorker: Bool {
+        name == Self.orchestraWorkerToolName || name == Self.legacyOrchestraWorkerToolName
+    }
+
+    /// Delegation — a `Task`/`Agent` subagent spawn or a `nucleic_worker` worker — gets the gold
+    /// card treatment, like the Mac.
     var isOrchestration: Bool {
-        name == "Task" || name == "Agent" || name == Self.orchestraSubagentToolName
+        name == "Task" || name == "Agent" || isManagedWorker
     }
     var isAskUserQuestion: Bool { AskUserQuestion.matches(toolName: name) }
     var isExitPlanMode: Bool { PlanReview.isPlanTool(name) }

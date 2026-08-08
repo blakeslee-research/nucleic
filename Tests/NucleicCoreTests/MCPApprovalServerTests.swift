@@ -231,7 +231,7 @@ import Testing
         #expect(text == #"{"behavior":"allow","updatedInput":{"command":"rm -rf build/"}}"#)
     }
 
-    @Test func advertisesAndServesOrchestraSubagentOnlyWhenRegistered() async throws {
+    @Test func advertisesAndServesOrchestraWorkerOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
         defer { Task { await server.stop() } }
@@ -241,19 +241,19 @@ import Testing
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
         let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
             .compactMap { $0["name"]?.stringValue }
-        #expect(!plainNames.contains("nucleic_subagent"))
+        #expect(!plainNames.contains("nucleic_worker"))
 
         let refused = try await post(
             [
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": ["name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"]],
+                "params": ["name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"]],
             ], port: port, token: "plain")
         #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
-            == #"{"denied":true,"message":"Nucleic-managed Orchestra subagents are not enabled."}"#)
+            == #"{"denied":true,"message":"Nucleic-managed Orchestra workers are not enabled."}"#)
 
         let childID = SessionID(rawValue: "child-1")
         await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
-        await server.registerOrchestraSubagent(token: "orchestra") { call in
+        await server.registerOrchestraWorker(token: "orchestra") { call in
             #expect(call.task == "scan")
             #expect(call.prompt == "check it")
             return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
@@ -262,21 +262,57 @@ import Testing
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
         let orchestraTools = orchestraList.body?["result"]?["tools"]?.arrayValue ?? []
         let orchestraNames = orchestraTools.compactMap { $0["name"]?.stringValue }
-        #expect(orchestraNames.contains("nucleic_subagent"))
+        #expect(orchestraNames.contains("nucleic_worker"))
         // The concurrency contract: Claude Code parallelizes an MCP tool's calls only when the
-        // tool advertises `readOnlyHint`. Without it, several nucleic_subagent calls in one
+        // tool advertises `readOnlyHint`. Without it, several nucleic_worker calls in one
         // assistant block execute one-at-a-time and the Orchestra fan-out serializes.
-        let subagentTool = orchestraTools.first { $0["name"]?.stringValue == "nucleic_subagent" }
-        #expect(subagentTool?["annotations"]?["readOnlyHint"] == .bool(true))
+        let workerTool = orchestraTools.first { $0["name"]?.stringValue == "nucleic_worker" }
+        #expect(workerTool?["annotations"]?["readOnlyHint"] == .bool(true))
 
         let call = try await post(
             [
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": ["name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"]],
+                "params": ["name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"]],
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
             == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
+    }
+
+    /// The spawn's pre-rename wire name still dispatches. A CLI resumed from a session recorded
+    /// before the Workers rename can have `nucleic_subagent` in its allow-list and in flight; the
+    /// alias is accepted so that call spawns a worker instead of being refused as unknown. It is
+    /// deliberately *not* advertised — new turns only ever learn the current name.
+    @Test func servesTheLegacySpawnNameWithoutAdvertisingIt() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let childID = SessionID(rawValue: "child-legacy")
+        await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraWorker(token: "orchestra") { call in
+            #expect(call.task == "scan")
+            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
+        }
+
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
+        let names = (list.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(names.contains(MCPApprovalServer.orchestraWorkerToolName))
+        #expect(!names.contains(MCPApprovalServer.legacyOrchestraWorkerToolName))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": .string(MCPApprovalServer.legacyOrchestraWorkerToolName),
+                    "arguments": ["task": "scan", "prompt": "check it"],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(call.status == 200)
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-legacy"}"#)
     }
 
     /// The plan tool is the supervisor's primary dispatch path: advertised only for a supervisor run,
@@ -394,14 +430,14 @@ import Testing
     /// The write scope is the *only* thing separating two Orchestra workers editing one file (their
     /// locks are the supervisor's, LOCKING §11), so it has to survive the wire: declared on both
     /// dispatch tools, parsed per task, and tolerant of the bare-string form a model will inevitably
-    /// send. It stays off the blocking subagent shape, which locks under its own session.
+    /// send. It stays off the blocking worker shape, which locks under its own session.
     @Test func orchestraDispatchToolsCarryPerWorkerFileScopes() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
         defer { Task { await server.stop() } }
 
-        // A supervisor run: subagent + plan + supervise registered together (a `supervise` handler
-        // is what marks the token as the supervisor rather than the blocking-subagent shape).
+        // A supervisor run: worker + plan + supervise registered together (a `supervise` handler
+        // is what marks the token as the supervisor rather than the blocking-worker shape).
         let spawnedScopes = LockedBox<[OrchestraFileScope]>([])
         let reboundWorkerID = LockedBox<String?>(nil)
         let plannedScopes = LockedBox<[[OrchestraFileScope]]>([])
@@ -409,7 +445,7 @@ import Testing
         await server.registerOrchestraSupervise(token: "orchestra") { _ in
             OrchestraSuperviseResult(events: [], remainingRunning: 0)
         }
-        await server.registerOrchestraSubagent(token: "orchestra") { call in
+        await server.registerOrchestraWorker(token: "orchestra") { call in
             spawnedScopes.set(call.files)
             reboundWorkerID.set(call.rebindWorkerID)
             return .spawned(workerID: SessionID(rawValue: "w1"), title: "scan", model: "m")
@@ -429,11 +465,11 @@ import Testing
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
             .body?["result"]?["tools"]?.arrayValue ?? [])
         // Declared on the single-spawn tool…
-        let subagentTool = tools.first { $0["name"]?.stringValue == "nucleic_subagent" }
-        let subagentProps = subagentTool?["inputSchema"]?["properties"]
-        #expect(subagentProps?["files"]?["type"]?.stringValue == "array")
-        #expect(subagentProps?["files"]?["items"]?["properties"]?["region"] != nil)
-        #expect(subagentProps?["worker_id"]?["type"]?.stringValue == "string")
+        let workerTool = tools.first { $0["name"]?.stringValue == "nucleic_worker" }
+        let workerProps = workerTool?["inputSchema"]?["properties"]
+        #expect(workerProps?["files"]?["type"]?.stringValue == "array")
+        #expect(workerProps?["files"]?["items"]?["properties"]?["region"] != nil)
+        #expect(workerProps?["worker_id"]?["type"]?.stringValue == "string")
         // …and on every task of the plan tool, which is the primary dispatch path.
         let planTool = tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }
         let batchItems = planTool?["inputSchema"]?["properties"]?["batches"]?["items"]
@@ -445,7 +481,7 @@ import Testing
             [
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": [
-                    "name": "nucleic_subagent",
+                    "name": "nucleic_worker",
                     "arguments": [
                         "task": "scan", "prompt": "check it",
                         "worker_id": "old-worker",
@@ -487,16 +523,16 @@ import Testing
             [],  // no scope named → unrestricted, as before
         ])
 
-        // The blocking (Task-drop-in) subagent has no supervisor holding its locks, so it must not
+        // The blocking (Task-drop-in) worker has no supervisor holding its locks, so it must not
         // advertise a scope it can't be held to.
         await server.register(token: "blocking") { _ in .deny(message: "n/a") }
-        await server.registerOrchestraSubagent(token: "blocking") { _ in
+        await server.registerOrchestraWorker(token: "blocking") { _ in
             .spawned(workerID: SessionID(rawValue: "b1"), title: "t", model: "m")
         }
         let blockingTools = (try await post(
             ["jsonrpc": "2.0", "id": 4, "method": "tools/list"], port: port, token: "blocking")
             .body?["result"]?["tools"]?.arrayValue ?? [])
-        let blockingTool = blockingTools.first { $0["name"]?.stringValue == "nucleic_subagent" }
+        let blockingTool = blockingTools.first { $0["name"]?.stringValue == "nucleic_worker" }
         let blockingProps = blockingTool?["inputSchema"]?["properties"]
         #expect(blockingProps?["prompt"] != nil)
         #expect(blockingProps?["files"] == nil)
@@ -518,7 +554,7 @@ import Testing
         await server.registerOrchestraSupervise(token: "orchestra") { _ in
             OrchestraSuperviseResult(events: [], remainingRunning: 0)
         }
-        await server.registerOrchestraSubagent(token: "orchestra") { call in
+        await server.registerOrchestraWorker(token: "orchestra") { call in
             spawnedIntent.set(call.intent)
             return .spawned(workerID: SessionID(rawValue: "w1"), title: "t", model: "m")
         }
@@ -538,12 +574,12 @@ import Testing
 
         // The single-spawn tool. `purpose` is required of a supervisor — omitting it costs the
         // inference trip this whole path exists to avoid.
-        let subagentTool = tools.first { $0["name"]?.stringValue == "nucleic_subagent" }
-        let subagentSchema = subagentTool?["inputSchema"]
-        #expect(subagentSchema?["properties"]?["purpose"]?["enum"] == purposeEnum)
-        #expect(subagentSchema?["properties"]?["effort"]?["enum"] == effortEnum)
-        #expect(subagentSchema?["required"]?.arrayValue?.contains(.string("purpose")) == true)
-        #expect(subagentSchema?["required"]?.arrayValue?.contains(.string("effort")) == false)
+        let workerTool = tools.first { $0["name"]?.stringValue == "nucleic_worker" }
+        let workerSchema = workerTool?["inputSchema"]
+        #expect(workerSchema?["properties"]?["purpose"]?["enum"] == purposeEnum)
+        #expect(workerSchema?["properties"]?["effort"]?["enum"] == effortEnum)
+        #expect(workerSchema?["required"]?.arrayValue?.contains(.string("purpose")) == true)
+        #expect(workerSchema?["required"]?.arrayValue?.contains(.string("effort")) == false)
 
         // …and every task of the plan tool, batches and sequences alike: one plan routinely mixes a
         // throwaway lookup with the hard work that consumes it.
@@ -560,7 +596,7 @@ import Testing
         // The supervisor states intent, never a SKU, and is never shown what its labels resolve to
         // — the mapping depends on the user's providers, pin, and quota, and a supervisor that
         // could reason about models would optimize for them instead of describing the work.
-        for tool in [subagentTool, tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }] {
+        for tool in [workerTool, tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }] {
             let json = String(decoding: try #require(tool).encodedData(), as: UTF8.self).lowercased()
             for sku in ["claude-", "gpt-", "grok", "opus", "sonnet", "haiku", "fable", "gemini"] {
                 #expect(!json.contains(sku), "\(sku) leaked into a dispatch tool's schema")
@@ -572,7 +608,7 @@ import Testing
             [
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": [
-                    "name": "nucleic_subagent",
+                    "name": "nucleic_worker",
                     "arguments": [
                         "task": "trace it", "prompt": "find why the build hangs",
                         "purpose": "DEBUGGING", "effort": "xhigh",
@@ -586,7 +622,7 @@ import Testing
             [
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": [
-                    "name": "nucleic_subagent",
+                    "name": "nucleic_worker",
                     "arguments": [
                         "task": "t", "prompt": "p", "purpose": "MAGIC", "effort": "turbo",
                     ],
@@ -634,23 +670,23 @@ import Testing
             OrchestraTaskIntent(purpose: .backendImpl, level: .max),
         ])
 
-        // A blocking subagent inherits its parent's model, so it has nothing to route: asking it for
+        // A blocking worker inherits its parent's model, so it has nothing to route: asking it for
         // a purpose would be a question with no consumer.
         await server.register(token: "blocking") { _ in .deny(message: "n/a") }
-        await server.registerOrchestraSubagent(token: "blocking") { _ in
+        await server.registerOrchestraWorker(token: "blocking") { _ in
             .spawned(workerID: SessionID(rawValue: "b1"), title: "t", model: "m")
         }
         let blockingProps = (try await post(
             ["jsonrpc": "2.0", "id": 5, "method": "tools/list"], port: port, token: "blocking")
             .body?["result"]?["tools"]?.arrayValue ?? [])
-            .first { $0["name"]?.stringValue == "nucleic_subagent" }?["inputSchema"]?["properties"]
+            .first { $0["name"]?.stringValue == "nucleic_worker" }?["inputSchema"]?["properties"]
         #expect(blockingProps?["purpose"] == nil)
         #expect(blockingProps?["effort"] == nil)
     }
 
     /// The shared platform-tool runtime is the adapter seam used by Claude, Codex, and ACP agents.
     /// Pin the optional worker id through that second hop too — parsing it in MCPApprovalServer is
-    /// insufficient if the backend drops it while constructing `OrchestraSubagentRequest`.
+    /// insufficient if the backend drops it while constructing `OrchestraWorkerRequest`.
     @Test func orchestraRuntimeForwardsWorkerIDForRebinding() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
@@ -660,7 +696,7 @@ import Testing
         let run = RunSpec(
             sessionID: SessionID(rawValue: "supervisor"), worktree: "/repo",
             prompt: AgentInput(parts: []), orchestraActive: true,
-            orchestraSubagentSpawner: { request in
+            orchestraWorkerSpawner: { request in
                 rebound.set(request.rebindWorkerID)
                 return .spawned(
                     workerID: request.rebindWorkerID ?? SessionID(rawValue: "new"),
@@ -675,7 +711,7 @@ import Testing
             [
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": [
-                    "name": "nucleic_subagent",
+                    "name": "nucleic_worker",
                     "arguments": [
                         "task": "continue", "prompt": "resume the audit",
                         "worker_id": "persisted-worker",
@@ -1938,13 +1974,13 @@ import Testing
         }
     }
 
-    /// Register a `nucleic_subagent` handler that parks for far longer than any test timeout and
+    /// Register a `nucleic_worker` handler that parks for far longer than any test timeout and
     /// reports (via the probes) when it starts and when task cancellation reaches it — the stand-in
     /// for a real spawn blocked on a whole worker session.
-    private func registerParkingSubagentHandler(
+    private func registerParkingWorkerHandler(
         on server: MCPApprovalServer, token: String, started: HandlerProbe, cancelled: HandlerProbe
     ) async {
-        await server.registerOrchestraSubagent(token: token) { _ in
+        await server.registerOrchestraWorker(token: token) { _ in
             await started.trip()
             do {
                 try await Task.sleep(for: .seconds(60))
@@ -1957,7 +1993,7 @@ import Testing
     }
 
     /// A run's teardown unregisters its bearer token; that must CANCEL the token's in-flight
-    /// handler tasks — a `nucleic_subagent` spawn parked inside the server must not keep working
+    /// handler tasks — a `nucleic_worker` spawn parked inside the server must not keep working
     /// for a supervisor whose run has ended. (The connection itself stays open: on a shared
     /// control-container server it carries other sessions' traffic.)
     @Test func unregisterCancelsThatTokensInFlightHandlerTask() async throws {
@@ -1967,7 +2003,7 @@ import Testing
 
         let started = HandlerProbe()
         let cancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "orch", started: started, cancelled: cancelled)
 
         let call = Task {
@@ -1975,7 +2011,7 @@ import Testing
                 [
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": [
-                        "name": "nucleic_subagent",
+                        "name": "nucleic_worker",
                         "arguments": ["task": "scan", "prompt": "check it"],
                     ],
                 ], port: port, token: "orch")
@@ -2000,17 +2036,17 @@ import Testing
 
         let victimStarted = HandlerProbe()
         let victimCancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "dying", started: victimStarted, cancelled: victimCancelled)
         let survivorStarted = HandlerProbe()
         let survivorCancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "living", started: survivorStarted, cancelled: survivorCancelled)
 
         let body: JSONValue = [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": [
-                "name": "nucleic_subagent", "arguments": ["task": "t", "prompt": "p"],
+                "name": "nucleic_worker", "arguments": ["task": "t", "prompt": "p"],
             ],
         ]
         let dyingCall = Task { try await self.post(body, port: port, token: "dying") }
@@ -2058,7 +2094,7 @@ import Testing
 
     /// When the CLIENT vanishes mid-call — a killed supervisor's `claude` process taking its
     /// connection with it — the dropped connection must cancel the in-flight handler task: the
-    /// response is undeliverable and a parked `nucleic_subagent` spawn must die with its caller.
+    /// response is undeliverable and a parked `nucleic_worker` spawn must die with its caller.
     @Test func connectionCloseCancelsInFlightHandlerTask() async throws {
         let socket = "/tmp/nuc-cxl-\(UUID().uuidString.prefix(8)).sock"
         let server = MCPApprovalServer()
@@ -2067,14 +2103,14 @@ import Testing
 
         let started = HandlerProbe()
         let cancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "orch", started: started, cancelled: cancelled)
 
         // Raw client: send the tools/call, but NEVER read the response — then hang up.
         let request: JSONValue = [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": [
-                "name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"],
+                "name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"],
             ],
         ]
         let bodyData = try request.encodedData()
@@ -2121,10 +2157,10 @@ import Testing
 
     // MARK: - SSE keepalive for long-running tool calls
 
-    /// A gated `tools/call` can block for minutes (a `nucleic_subagent` spawn awaiting a whole
+    /// A gated `tools/call` can block for minutes (a `nucleic_worker` spawn awaiting a whole
     /// worker session, a human answering `approve`). For an SSE-capable client the server must NOT
     /// go byte-silent that whole time — the spawned CLI's HTTP client aborts a response that stalls
-    /// past its ~300s headers/body timeout, which is what made `nucleic_subagent` "disconnect
+    /// past its ~300s headers/body timeout, which is what made `nucleic_worker` "disconnect
     /// mid-session." Instead it flushes the head at once, streams `: keepalive` comments while the
     /// handler runs, then delivers the JSON-RPC result as a terminal `data:` event.
     @Test func streamingToolCallEmitsKeepalivesThenResult() async throws {
@@ -2136,7 +2172,7 @@ import Testing
 
         let started = HandlerProbe()
         let release = HandlerProbe()
-        await server.registerOrchestraSubagent(token: "orch") { _ in
+        await server.registerOrchestraWorker(token: "orch") { _ in
             await started.trip()
             _ = await release.tripped(withinMs: 5000)  // park until the test releases us
             return .spawned(workerID: SessionID(rawValue: "worker-1"), title: "scan", model: "m")
@@ -2145,7 +2181,7 @@ import Testing
         let request: JSONValue = [
             "jsonrpc": "2.0", "id": 7, "method": "tools/call",
             "params": [
-                "name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"],
+                "name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"],
             ],
         ]
         let bodyData = try request.encodedData()

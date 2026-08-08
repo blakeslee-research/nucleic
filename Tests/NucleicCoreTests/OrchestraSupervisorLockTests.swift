@@ -73,13 +73,13 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let first = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let first = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "top", prompt: "edit the top",
                 files: [OrchestraFileScope(path: "shared.txt", region: "the header")]),
             parent: supervisor, project: project)
-        let second = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let second = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "bottom", prompt: "edit the bottom",
                 files: [OrchestraFileScope(path: "shared.txt", region: "the footer")]),
             parent: supervisor, project: project)
@@ -116,15 +116,15 @@ struct OrchestraSupervisorLockTests {
     }
 
     /// Although the supervisor is the holder of record, the initiating worker keeps a persisted,
-    /// edit-tagged copy of the lifecycle so its Subagents-panel row can name the lock it caused.
+    /// edit-tagged copy of the lifecycle so its Workers-panel row can name the lock it caused.
     @Test func workerLockLifecycleIsAttributedBackToTheWorker() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "edit", prompt: "edit it",
                 files: [OrchestraFileScope(path: "Worker.swift")]),
             parent: supervisor, project: project)
@@ -136,9 +136,9 @@ struct OrchestraSupervisorLockTests {
         #expect(await store.arbitrate(
             sessionID: workerID, task: "edit", files: ["Worker.swift"],
             toolUseID: "worker-edit").resolution == .proceed)
-        await waitForAsync { !(await store.subagentLockEvents(for: workerID)).isEmpty }
+        await waitForAsync { !(await store.workerLockEvents(for: workerID)).isEmpty }
 
-        let locks = await store.subagentLockEvents(for: workerID)
+        let locks = await store.workerLockEvents(for: workerID)
         #expect(locks == [NoteLock(state: .acquired, paths: ["Worker.swift"])])
         let snapshot = try #require(await store.snapshot(workerID, sinceSeq: 0))
         let attributed = snapshot.recentEvents.compactMap { event -> NoteEvent? in
@@ -161,8 +161,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "work", prompt: "do it"),
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "work", prompt: "do it"),
             parent: supervisor, project: project)
         guard case .spawned(let workerID, _, _) = result else {
             Issue.record("expected .spawned, got \(result)")
@@ -193,8 +193,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "work", prompt: "do it",
                 files: [OrchestraFileScope(path: "shared.txt")]),
             parent: supervisor, project: project)
@@ -231,8 +231,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "scoped", prompt: "do it",
                 files: [OrchestraFileScope(path: "Sources/mine.swift", region: "the parser")]),
             parent: supervisor, project: project)
@@ -270,8 +270,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "unscoped", prompt: "do it"),
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "unscoped", prompt: "do it"),
             parent: supervisor, project: project)
         guard case .spawned(let workerID, _, _) = result else {
             Issue.record("expected .spawned, got \(result)")
@@ -299,8 +299,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "docs", prompt: "do it",
                 files: [OrchestraFileScope(path: "docs", region: "everything in here")]),
             parent: supervisor, project: project)
@@ -404,8 +404,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let spawn = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let spawn = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "scoped", prompt: "do it",
                 files: [OrchestraFileScope(path: "mine.txt", region: "the parser")]),
             parent: supervisor, project: project)
@@ -465,8 +465,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let spawn = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let spawn = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "scoped", prompt: "do it",
                 files: [OrchestraFileScope(path: "mine.txt", region: "the parser")]),
             parent: supervisor, project: project)
@@ -509,8 +509,8 @@ struct OrchestraSupervisorLockTests {
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let spawn = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(
+        let spawn = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
                 task: "scoped", prompt: "do it",
                 files: [OrchestraFileScope(path: "mine.txt")]),
             parent: supervisor, project: project)
@@ -540,22 +540,22 @@ struct OrchestraSupervisorLockTests {
             return
         }
         #expect(message.contains("no run in flight"))
-        #expect(message.contains("nucleic_subagent"))  // the lane that does work here
+        #expect(message.contains("nucleic_worker"))  // the lane that does work here
 
         await store.teardownOrchestra(supervisor: supervisorID)
     }
 
     /// Re-planning mid-fan-out: a still-running worker joins another batch, so `nucleic_supervise`
     /// waits on the right set. The batch it left is complete at once (it lost its last runner), and
-    /// the persisted placement follows so the Subagents panel redraws it under the new heading.
+    /// the persisted placement follows so the Workers panel redraws it under the new heading.
     @Test func batchReassignmentMovesALiveWorkerAndPersistsItsPlacement() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
 
-        let spawn = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "scan", prompt: "do it", batch: "explore"),
+        let spawn = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "scan", prompt: "do it", batch: "explore"),
             parent: supervisor, project: project)
         guard case .spawned(let workerID, _, _) = spawn else {
             Issue.record("expected .spawned, got \(spawn)")

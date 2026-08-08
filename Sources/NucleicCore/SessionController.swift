@@ -32,20 +32,20 @@ public actor SessionController {
     /// store failure never corrupts the canonical transcript or the live fan-out.
     private let metadataStore: (any SessionMetadataStore)?
     /// Optional Nucleic-managed worker spawner for Orchestra. The app supplies this so the
-    /// backend's MCP tool can create ordinary observed Nucleic sessions for subagents.
-    private let orchestraSubagentSpawner: OrchestraSubagentSpawner?
-    /// Optional Nucleic-managed **blocking** subagent spawner. Supplied for every session; exposed as
-    /// the `nucleic_subagent` tool (blocking shape) only when this session is on a Nucleic Control
-    /// project and is NOT an active Orchestra supervisor — see `activeBlockingSubagentSpawner`. Lets
-    /// ordinary (non-Orchestra) sessions route their subagents through observed Nucleic sessions too.
-    private let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// backend's MCP tool can create ordinary observed Nucleic sessions for workers.
+    private let orchestraWorkerSpawner: OrchestraWorkerSpawner?
+    /// Optional Nucleic-managed **blocking** worker spawner. Supplied for every session; exposed as
+    /// the `nucleic_worker` tool (blocking shape) only when this session is on a Nucleic Control
+    /// project and is NOT an active Orchestra supervisor — see `activeBlockingWorkerSpawner`. Lets
+    /// ordinary (non-Orchestra) sessions route their delegated work through observed Nucleic sessions too.
+    private let blockingWorkerSpawner: OrchestraWorkerSpawner?
     /// Supervisor-side Orchestra plan handler — exposed as `nucleic_delegate_plan` while this session
     /// is an active supervisor. Takes the orchestrator's whole batched task list and spawns a worker
     /// per task. Supplied for every session; gated by `orchestraActive` like the spawner.
     private let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side Orchestra drive/reply handlers — exposed as `nucleic_supervise` /
     /// `nucleic_reply_to_worker` while this session is an active supervisor. Supplied for every
-    /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
+    /// session; gated by `orchestraActive` like `orchestraWorkerSpawner`.
     private let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     private let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     private let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
@@ -131,8 +131,8 @@ public actor SessionController {
         worktree: Worktree? = nil,
         metadataStore: (any SessionMetadataStore)? = nil,
         conversational: Bool = false,
-        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
-        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
+        blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
@@ -156,8 +156,8 @@ public actor SessionController {
         self.worktree = worktree
         self.metadataStore = metadataStore
         self.conversational = conversational
-        self.orchestraSubagentSpawner = orchestraSubagentSpawner
-        self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraWorkerSpawner = orchestraWorkerSpawner
+        self.blockingWorkerSpawner = blockingWorkerSpawner
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
@@ -411,26 +411,26 @@ public actor SessionController {
         return nil
     }
 
-    /// The subagent spawner to hand the backend this turn: the injected `orchestraSubagentSpawner`
+    /// The worker spawner to hand the backend this turn: the injected `orchestraWorkerSpawner`
     /// only while Orchestra is active (selected, on a Control project), otherwise `nil` so the
-    /// backend exposes no `nucleic_subagent` tool. Gated by `orchestraActive` for the same reason.
-    private var activeOrchestraSubagentSpawner: OrchestraSubagentSpawner? {
-        orchestraActive ? orchestraSubagentSpawner : nil
+    /// backend exposes no `nucleic_worker` tool. Gated by `orchestraActive` for the same reason.
+    private var activeOrchestraWorkerSpawner: OrchestraWorkerSpawner? {
+        orchestraActive ? orchestraWorkerSpawner : nil
     }
 
-    /// The **blocking** subagent spawner to hand the backend this turn — exposed as the
-    /// `nucleic_subagent` tool (blocking shape, a native-Task drop-in) on any Nucleic Control run that
-    /// is NOT an active Orchestra supervisor. That covers ordinary chats (so their subagents become
-    /// observed Nucleic sessions in the Subagents panel) and worker sessions (so a worker's own nested
-    /// subagents are managed too). `nil` for an active supervisor (it uses the non-blocking spawner
+    /// The **blocking** worker spawner to hand the backend this turn — exposed as the
+    /// `nucleic_worker` tool (blocking shape, a native-Task drop-in) on any Nucleic Control run that
+    /// is NOT an active Orchestra supervisor. That covers ordinary chats (so their delegated work becomes
+    /// observed Nucleic sessions in the Workers panel) and worker sessions (so a worker's own nested
+    /// delegations are managed too). `nil` for an active supervisor (it uses the non-blocking spawner
     /// with the supervise loop) and off-Control (native Task/Agent stay untouched there).
-    private var activeBlockingSubagentSpawner: OrchestraSubagentSpawner? {
+    private var activeBlockingWorkerSpawner: OrchestraWorkerSpawner? {
         guard project?.isNucleicControlled == true, !orchestraActive else { return nil }
-        return blockingSubagentSpawner
+        return blockingWorkerSpawner
     }
 
     /// The supervisor-side drive/reply handlers to hand the backend this turn — exposed only while
-    /// Orchestra is active, alongside the subagent spawner.
+    /// Orchestra is active, alongside the worker spawner.
     private var activeOrchestraPlanHandler: OrchestraPlanHandler? {
         orchestraActive ? orchestraPlanHandler : nil
     }
@@ -1357,8 +1357,8 @@ public actor SessionController {
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
-            orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-            blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
@@ -1401,8 +1401,8 @@ public actor SessionController {
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
-            orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-            blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
@@ -1587,8 +1587,8 @@ public actor SessionController {
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
-                orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-                blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+                blockingWorkerSpawner: activeBlockingWorkerSpawner,
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
@@ -1613,8 +1613,8 @@ public actor SessionController {
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
-                orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-                blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+                blockingWorkerSpawner: activeBlockingWorkerSpawner,
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
@@ -2189,7 +2189,7 @@ public actor SessionController {
     }
 
     /// Move this Orchestra worker into a different batch group (LOCKING §11.5) — the persisted half
-    /// of `OrchestraWorkerCoordinator.reassign`, so the Subagents panel regroups the row and the
+    /// of `OrchestraWorkerCoordinator.reassign`, so the Workers panel regroups the row and the
     /// change survives a relaunch rather than living only in the supervisor's live coordinator.
     public func setOrchestraBatch(_ placement: OrchestraBatchPlacement?) async {
         session.orchestraBatch = placement

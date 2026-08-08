@@ -3,23 +3,23 @@ import Testing
 
 @testable import NucleicApp
 
-/// The Subagents panel follows the chat: it retracts while the open one has no workers to list and
+/// The Workers panel follows the chat: it retracts while the open one has no workers to list and
 /// comes back when the user returns to one that does. What makes that feel like help rather than
 /// interference is the asymmetry — the driver may only ever *re*-open a panel it closed itself — so
 /// these pin both halves, plus the hand-close that has to stand against it.
-@Suite("Subagents panel auto-hide")
+@Suite("Workers panel auto-hide")
 @MainActor
-struct SubagentsPanelAutoHideTests {
+struct WorkersPanelAutoHideTests {
 
     private func store() -> PanelLayoutStore { PanelLayoutStore(defaults: MemoryDefaults()) }
 
-    private func hasSubagentsPanel(_ store: PanelLayoutStore) -> Bool {
-        subagentsInstance(store) != nil
+    private func hasWorkersPanel(_ store: PanelLayoutStore) -> Bool {
+        workersInstance(store) != nil
     }
 
-    private func subagentsInstance(_ store: PanelLayoutStore) -> PanelInstance? {
+    private func workersInstance(_ store: PanelLayoutStore) -> PanelInstance? {
         PanelSlot.allCases.lazy
-            .compactMap { store.working.instances(in: $0).first { $0.kind == .subagents } }
+            .compactMap { store.working.instances(in: $0).first { $0.kind == .workers } }
             .first
     }
 
@@ -27,68 +27,68 @@ struct SubagentsPanelAutoHideTests {
     /// back.
     @Test func hidesOnAChatWithoutWorkersAndRestoresOnOneWithThem() {
         let panels = store()
-        panels.revealSubagents()
-        #expect(hasSubagentsPanel(panels))
+        panels.revealWorkers()
+        #expect(hasWorkersPanel(panels))
 
-        panels.syncSubagents(hasSubagents: false)
-        #expect(!hasSubagentsPanel(panels))
+        panels.syncWorkers(hasWorkers: false)
+        #expect(!hasWorkersPanel(panels))
 
-        panels.syncSubagents(hasSubagents: true)
-        #expect(hasSubagentsPanel(panels))
+        panels.syncWorkers(hasWorkers: true)
+        #expect(hasWorkersPanel(panels))
     }
 
     /// The load-bearing half: a chat full of workers must not *open* a panel the user never had.
     /// Only a panel this driver hid is owed back.
     @Test func neverOpensAPanelTheUserDidNotHave() {
         let panels = store()
-        panels.syncSubagents(hasSubagents: true)
-        #expect(!hasSubagentsPanel(panels))
+        panels.syncWorkers(hasWorkers: true)
+        #expect(!hasWorkersPanel(panels))
         // Nor does passing through a chat without workers manufacture a debt — there was nothing
         // to hide.
-        panels.syncSubagents(hasSubagents: false)
-        panels.syncSubagents(hasSubagents: true)
-        #expect(!hasSubagentsPanel(panels))
+        panels.syncWorkers(hasWorkers: false)
+        panels.syncWorkers(hasWorkers: true)
+        #expect(!hasWorkersPanel(panels))
     }
 
     /// Closing the panel by hand is a decision, not a retraction: the next chat with workers leaves
     /// it closed. Without this the close button would look broken on the very next click.
     @Test func handCloseStandsThroughLaterChats() throws {
         let panels = store()
-        panels.revealSubagents()
-        panels.remove(try #require(subagentsInstance(panels)).id)
-        #expect(!hasSubagentsPanel(panels))
+        panels.revealWorkers()
+        panels.remove(try #require(workersInstance(panels)).id)
+        #expect(!hasWorkersPanel(panels))
 
-        panels.syncSubagents(hasSubagents: true)
-        #expect(!hasSubagentsPanel(panels))
+        panels.syncWorkers(hasWorkers: true)
+        #expect(!hasWorkersPanel(panels))
     }
 
     /// A hand-close *after* the driver re-docked the panel also stands — closing it has to retire
     /// the flag that owed it back, not merely the next hide.
     @Test func handCloseAfterARestoreAlsoStands() throws {
         let panels = store()
-        panels.revealSubagents()
-        panels.syncSubagents(hasSubagents: false)
-        panels.syncSubagents(hasSubagents: true)
-        panels.remove(try #require(subagentsInstance(panels)).id)
+        panels.revealWorkers()
+        panels.syncWorkers(hasWorkers: false)
+        panels.syncWorkers(hasWorkers: true)
+        panels.remove(try #require(workersInstance(panels)).id)
 
-        panels.syncSubagents(hasSubagents: false)
-        panels.syncSubagents(hasSubagents: true)
-        #expect(!hasSubagentsPanel(panels))
+        panels.syncWorkers(hasWorkers: false)
+        panels.syncWorkers(hasWorkers: true)
+        #expect(!hasWorkersPanel(panels))
     }
 
     /// The panel comes back where the user put it — same column, same place in it — rather than
     /// drifting to the bottom of the right column every time they click between chats.
     @Test func restoresToWhereItStood() {
         let panels = store()
-        panels.add(.subagents, to: .left)
+        panels.add(.workers, to: .left)
         panels.add(.fileExplorer, to: .left)
-        #expect(panels.working.instances(in: .left).map(\.kind) == [.subagents, .fileExplorer])
+        #expect(panels.working.instances(in: .left).map(\.kind) == [.workers, .fileExplorer])
 
-        panels.syncSubagents(hasSubagents: false)
+        panels.syncWorkers(hasWorkers: false)
         #expect(panels.working.instances(in: .left).map(\.kind) == [.fileExplorer])
 
-        panels.syncSubagents(hasSubagents: true)
-        #expect(panels.working.instances(in: .left).map(\.kind) == [.subagents, .fileExplorer])
+        panels.syncWorkers(hasWorkers: true)
+        #expect(panels.working.instances(in: .left).map(\.kind) == [.workers, .fileExplorer])
         #expect(panels.working.instances(in: .right).isEmpty)
     }
 
@@ -96,10 +96,10 @@ struct SubagentsPanelAutoHideTests {
     /// no second copy, no reshuffle.
     @Test func aChatWithWorkersLeavesAnOpenPanelAlone() throws {
         let panels = store()
-        panels.revealSubagents()
-        let instance = try #require(subagentsInstance(panels))
-        panels.syncSubagents(hasSubagents: true)
-        #expect(subagentsInstance(panels)?.id == instance.id)
+        panels.revealWorkers()
+        let instance = try #require(workersInstance(panels))
+        panels.syncWorkers(hasWorkers: true)
+        #expect(workersInstance(panels)?.id == instance.id)
         #expect(panels.working.instances(in: .right).count == 1)
     }
 
@@ -108,28 +108,28 @@ struct SubagentsPanelAutoHideTests {
     @Test func theDebtOutlivesALaunch() {
         let defaults = MemoryDefaults()
         let first = PanelLayoutStore(defaults: defaults)
-        first.revealSubagents()
-        first.syncSubagents(hasSubagents: false)
-        #expect(!hasSubagentsPanel(first))
+        first.revealWorkers()
+        first.syncWorkers(hasWorkers: false)
+        #expect(!hasWorkersPanel(first))
 
         let relaunched = PanelLayoutStore(defaults: defaults)
-        #expect(!hasSubagentsPanel(relaunched))
-        relaunched.syncSubagents(hasSubagents: true)
-        #expect(hasSubagentsPanel(relaunched))
+        #expect(!hasWorkersPanel(relaunched))
+        relaunched.syncWorkers(hasWorkers: true)
+        #expect(hasWorkersPanel(relaunched))
     }
 
     /// An explicit reveal settles the question the other way: the panel is open because the user
     /// asked for it, so nothing is owed back until the driver hides it again.
     @Test func explicitRevealTakesOverFromTheDriver() {
         let panels = store()
-        panels.revealSubagents()
-        panels.syncSubagents(hasSubagents: false)
-        #expect(!hasSubagentsPanel(panels))
+        panels.revealWorkers()
+        panels.syncWorkers(hasWorkers: false)
+        #expect(!hasWorkersPanel(panels))
 
-        panels.revealSubagents()
-        #expect(hasSubagentsPanel(panels))
-        panels.syncSubagents(hasSubagents: true)
-        #expect(hasSubagentsPanel(panels))
+        panels.revealWorkers()
+        #expect(hasWorkersPanel(panels))
+        panels.syncWorkers(hasWorkers: true)
+        #expect(hasWorkersPanel(panels))
     }
 }
 

@@ -13,7 +13,7 @@ import Foundation
 /// * **Grouped by directory** inside each state, so a shared prefix (`Sources/RunnerCore/`) is
 ///   written once with its basenames beside it instead of retyped down the card.
 ///
-/// Pure data with no UI in it, so the Mac transcript, the phone transcript, and the Subagents
+/// Pure data with no UI in it, so the Mac transcript, the phone transcript, and the Workers
 /// panel all fold identically (and it's testable off any of them).
 public struct LockDigest: Equatable, Sendable {
     /// One path and the state of the last lock event that mentioned it.

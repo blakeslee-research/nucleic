@@ -9,8 +9,8 @@ extension AppStore {
     /// supervise, reply to, or re-bind any of them. A restored worker similarly lost its route back
     /// to the supervisor.
     struct RestoredOrchestraHandlers {
-        let subagent: OrchestraSubagentSpawner
-        let blockingSubagent: OrchestraSubagentSpawner
+        let worker: OrchestraWorkerSpawner
+        let blockingWorker: OrchestraWorkerSpawner
         let plan: OrchestraPlanHandler
         let supervise: OrchestraSuperviseHandler
         let replyToWorker: OrchestraReplyToWorkerHandler
@@ -22,17 +22,17 @@ extension AppStore {
     func restoredOrchestraHandlers(
         for session: Session, in project: Project
     ) -> RestoredOrchestraHandlers {
-        let subagent: OrchestraSubagentSpawner = { [weak self] request in
+        let worker: OrchestraWorkerSpawner = { [weak self] request in
             guard let self else {
                 return .denied(message: "Nucleic is no longer available to spawn a worker.")
             }
-            return await self.spawnOrchestraSubagent(request, parent: session, project: project)
+            return await self.spawnOrchestraWorker(request, parent: session, project: project)
         }
-        let blockingSubagent: OrchestraSubagentSpawner = { [weak self] request in
+        let blockingWorker: OrchestraWorkerSpawner = { [weak self] request in
             guard let self else {
-                return .denied(message: "Nucleic is no longer available to spawn a subagent.")
+                return .denied(message: "Nucleic is no longer available to spawn a worker.")
             }
-            return await self.runBlockingSubagent(request, parent: session, project: project)
+            return await self.runBlockingWorker(request, parent: session, project: project)
         }
         let plan: OrchestraPlanHandler = { [weak self] request in
             guard let self else {
@@ -75,7 +75,7 @@ extension AppStore {
             askSupervisor = nil
         }
         return RestoredOrchestraHandlers(
-            subagent: subagent, blockingSubagent: blockingSubagent, plan: plan,
+            worker: worker, blockingWorker: blockingWorker, plan: plan,
             supervise: supervise, replyToWorker: replyToWorker,
             archiveSubsession: archiveSubsession, updateWorker: updateWorker,
             askSupervisor: askSupervisor)

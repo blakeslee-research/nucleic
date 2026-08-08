@@ -120,7 +120,7 @@ struct OrchestrationModeTests {
         let consent = OrchestrationMode.consentPrompt.lowercased()
         #expect(consent.contains("standing consent"))
         #expect(consent.contains("supervisor"))
-        #expect(consent.contains("nucleic_subagent"))
+        #expect(consent.contains("nucleic_worker"))
         #expect(consent.contains("nucleic_supervise"))
         #expect(consent.contains("nucleic_reply_to_worker"))
         // The supervisor escalates genuinely user-facing decisions to the human directly — through
@@ -214,13 +214,13 @@ struct OrchestrationModeTests {
         #expect(!run.isUnattendedOrchestraRun)
     }
 
-    /// A chat that merely *spawns* blocking subagents is still a chat the user is watching: the
+    /// A chat that merely *spawns* blocking workers is still a chat the user is watching: the
     /// spawner handler alone must not flip the policy for the parent's own host commands.
-    @Test func blockingSubagentParentIsStillAttended() {
+    @Test func blockingWorkerParentIsStillAttended() {
         let run = RunSpec(
             sessionID: SessionID(rawValue: "blocking-parent"), worktree: "/repo",
             prompt: AgentInput(parts: []),
-            blockingSubagentSpawner: { _ in .denied(message: "not used") })
+            blockingWorkerSpawner: { _ in .denied(message: "not used") })
 
         #expect(!run.isUnattendedOrchestraRun)
     }

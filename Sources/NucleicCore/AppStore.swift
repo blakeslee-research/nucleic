@@ -128,15 +128,15 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     public var pendingQuestionCount: Int?
     /// How many requests raised by this chat's Orchestra *workers* are presented in **its**
     /// composer (see `AppStore.presentedApprovals`). A blocked worker is hidden from the sidebar
-    /// (`isSubagent`), so without this the supervisor row — the only one the user can see — read
+    /// (`isWorker`), so without this the supervisor row — the only one the user can see — read
     /// "Running" and carried no attention wash while the whole run sat waiting on an answer.
-    /// Maintained by `AppStore.refreshSubagentAttention(of:)`; 0 for a chat with no blocked
-    /// workers, and for a remote summary (subagents aren't carried on the wire).
-    public var subagentApprovalCount: Int = 0
+    /// Maintained by `AppStore.refreshWorkerAttention(of:)`; 0 for a chat with no blocked
+    /// workers, and for a remote summary (workers aren't carried on the wire).
+    public var workerApprovalCount: Int = 0
     /// The question count of the oldest *worker* request when that request is an
-    /// `AskUserQuestion` — the `pendingQuestionCount` analogue for `subagentApprovalCount`, so a
+    /// `AskUserQuestion` — the `pendingQuestionCount` analogue for `workerApprovalCount`, so a
     /// supervisor's row can name the block a question rather than a plain approval.
-    public var subagentQuestionCount: Int?
+    public var workerQuestionCount: Int?
     public var auto: Bool
     /// The session's selected reasoning effort, or the orchestra sentinel when orchestration
     /// mode is on — raw per-session state (not default-resolved), so `nil` means the chat
@@ -180,13 +180,13 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// identically; the UI differentiates only by a globe. Remote summaries are built from the
     /// peer's mirrored `WireSessionSummary` (see `init(wire:hostID:)`).
     public var hostID: String?
-    /// Set when this session is a machine-spawned subagent (Orchestra's `nucleic_subagent` tool) —
-    /// the spawning parent session's id. Drives `isSubagent`: hidden from the sidebar, listed under
-    /// its parent's Subagents panel. `nil` for a user-started chat. Not carried on the wire, so a
+    /// Set when this session is a machine-spawned worker (Orchestra's `nucleic_worker` tool) —
+    /// the spawning parent session's id. Drives `isWorker`: hidden from the sidebar, listed under
+    /// its parent's Workers panel. `nil` for a user-started chat. Not carried on the wire, so a
     /// remote summary always reads `nil` (see the Mesh caveat).
     public var spawnedBySessionID: SessionID?
-    /// The root of this subagent's spawn lineage — the top-level chat every worker in the tree
-    /// descends from (a subagent may itself spawn subagents). Lets a root chat's Subagents panel
+    /// The root of this worker's spawn lineage — the top-level chat every worker in the tree
+    /// descends from (a worker may itself spawn workers). Lets a root chat's Workers panel
     /// roll up its *entire* descendant tree, not just its direct workers. `nil` for a user-started
     /// chat; like `spawnedBySessionID`, not carried on the wire. See `Session.rootSpawnedBySessionID`.
     public var rootSpawnedBySessionID: SessionID?
@@ -302,9 +302,9 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         return questions.count
     }
 
-    /// Whether this chat is a machine-spawned subagent (Orchestra worker) — the marker the sidebar
-    /// filters on and the Subagents panel lists by. See `spawnedBySessionID`.
-    public var isSubagent: Bool { spawnedBySessionID != nil }
+    /// Whether this chat is a machine-spawned worker (Orchestra worker) — the marker the sidebar
+    /// filters on and the Workers panel lists by. See `spawnedBySessionID`.
+    public var isWorker: Bool { spawnedBySessionID != nil }
 
     /// Whether the user has selected orchestra (orchestration) mode for this chat — the *raw*
     /// per-session effort, not control-gated. This stays true for a stray "orchestra" effort on a
@@ -325,11 +325,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         // A blocked Orchestra worker is answered in *this* chat's composer, and the worker itself
         // has no sidebar row — so name that block here rather than letting the supervisor's own
         // (usually `.running`) state hide a run that's actually waiting on the user.
-        if pendingApprovalCount == 0, subagentApprovalCount > 0 {
-            if let subagentQuestionCount {
-                return subagentQuestionCount > 1 ? "Worker Questions" : "Worker Question"
+        if pendingApprovalCount == 0, workerApprovalCount > 0 {
+            if let workerQuestionCount {
+                return workerQuestionCount > 1 ? "Worker Questions" : "Worker Question"
             }
-            return subagentApprovalCount > 1 ? "Workers Need Approval" : "Worker Needs Approval"
+            return workerApprovalCount > 1 ? "Workers Need Approval" : "Worker Needs Approval"
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
@@ -352,7 +352,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// Every request the user answers in *this* chat's composer: its own pending approvals plus
     /// the ones projected up from its Orchestra workers. The two sets are disjoint (a request
     /// belongs to exactly one session), so the sum matches `AppStore.presentedApprovals`' size.
-    public var blockingApprovalCount: Int { pendingApprovalCount + subagentApprovalCount }
+    public var blockingApprovalCount: Int { pendingApprovalCount + workerApprovalCount }
 
     /// Whether this chat is *blocked on the user* and should pull their eye in the
     /// sidebar (drives the row's attention pulse). True when it's waiting on a decision
@@ -479,7 +479,7 @@ public final class AppStore: ConflictArbiter {
     public private(set) var summaries: [SessionSummary] = []
 
     /// Every local turn that must keep executing continuously, including provisioning, approval
-    /// waits, subagents, and Scratch chats. The app's Smart Sleep policy observes this count and
+    /// waits, workers, and Scratch chats. The app's Smart Sleep policy observes this count and
     /// leases the closed-lid override while it is nonzero.
     public var localTurnInFlightCount: Int {
         summaries.lazy.filter { $0.hostID == nil && $0.status.hasTurnInFlight }.count
@@ -845,7 +845,7 @@ public final class AppStore: ConflictArbiter {
     public var purposeModelClassifier: (any PurposeModelClassifying)?
     /// Installed by NucleicApp to play a macOS system sound the moment a normal chat's
     /// displayed status settles to "Done" (`.done`) or any chat "needs you" (`.blocked`).
-    /// Subagent completion is intentionally silent because its parent owns the user-facing run.
+    /// Worker completion is intentionally silent because its parent owns the user-facing run.
     /// Called on the main actor; the per-cue on/off switches live in the app layer.
     /// Left `nil` in tests/headless, where firing is a no-op.
     public var chatStatusSoundHook: (@MainActor (ChatStatusSound) -> Void)?
@@ -994,8 +994,8 @@ public final class AppStore: ConflictArbiter {
     /// catalog over a metered relay (see `refreshRemoteIntelligenceCatalog`).
     var lastBroadcastIntelligenceCatalog: WireIntelligenceCatalog?
     /// Cap on how many Orchestra workers one supervisor may run concurrently (set by the app from
-    /// Settings). `<= 0` means unlimited. Enforced by `spawnOrchestraSubagent`, which parks a
-    /// worker's `nucleic_subagent` call until a slot frees, so an over-eager fan-out queues rather
+    /// Settings). `<= 0` means unlimited. Enforced by `spawnOrchestraWorker`, which parks a
+    /// worker's `nucleic_worker` call until a slot frees, so an over-eager fan-out queues rather
     /// than launching an unbounded wave. Defaults to a modest cap so a headless/test store that's
     /// never configured still bounds concurrency.
     public var defaultOrchestraMaxConcurrentWorkers: Int = 4
@@ -1941,7 +1941,7 @@ public final class AppStore: ConflictArbiter {
     /// repo-relative) path. For an ordinary chat holder == requester. For Orchestra, the holder is
     /// the supervisor and requester is the worker; `recordLockEvent` uses that split to keep the
     /// supervisor's lock note under its supervision card while arbitration mirrors the structured
-    /// lifecycle into the associated worker's persisted transcript for the Subagents panel.
+    /// lifecycle into the associated worker's persisted transcript for the Workers panel.
     /// Keyed by exactly the `ConflictDetector.normalize`d path the `LockManager` reports back.
     /// Bounded by the files a live session has touched; cleared wholesale in `forgetShipState`.
     private var editToolUseByPath: [SessionID: [String: LockEditAttribution]] = [:]
@@ -2862,7 +2862,7 @@ public final class AppStore: ConflictArbiter {
             })
         // A worker that was blocked when the app last quit is restored blocked; its supervisor's
         // row has to say so from the first paint, since the worker itself has no row.
-        refreshAllSubagentAttention()
+        refreshAllWorkerAttention()
 
         // Recovery normalization is metadata-only. Persist it now: an on-demand session may not
         // decode during this process lifetime, so tying this write to controller installation would
@@ -2943,8 +2943,8 @@ public final class AppStore: ConflictArbiter {
 
     /// Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
     /// deletion cascaded to workers, or through a path that bypassed the cascade — is
-    /// unreachable from every surface (`isSubagent` hides it from the sidebar, and the
-    /// Subagents panel that listed it died with the supervisor), yet it still costs a
+    /// unreachable from every surface (`isWorker` hides it from the sidebar, and the
+    /// Workers panel that listed it died with the supervisor), yet it still costs a
     /// reconstructed controller + transcript read every launch, counts toward active-chat
     /// rollups, and holds a worktree. Finish the interrupted cascade: delete it (recursively
     /// taking any workers of its own). Scoped to sessions that have a live controller, so the
@@ -3519,8 +3519,8 @@ public final class AppStore: ConflictArbiter {
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
-            orchestraSubagentSpawner: orchestra.subagent,
-            blockingSubagentSpawner: orchestra.blockingSubagent,
+            orchestraWorkerSpawner: orchestra.worker,
+            blockingWorkerSpawner: orchestra.blockingWorker,
             orchestraPlanHandler: orchestra.plan,
             orchestraSuperviseHandler: orchestra.supervise,
             orchestraReplyToWorkerHandler: orchestra.replyToWorker,
@@ -5585,17 +5585,17 @@ public final class AppStore: ConflictArbiter {
             guard session.autoShip, !session.archived,
                   session.status == .awaitingInput, session.lastTurnDisposition == .completed
             else { return .skipped("session no longer eligible to ship") }
-        case .subagentHandoff:
-            // A subagent's work goes home when its run ends — not when a classifier calls the
+        case .workerHandoff:
+            // A worker's work goes home when its run ends — not when a classifier calls the
             // turn done, and not because anyone armed autoship (LOCKING §11.4). Its run task is
             // the authority that the turn is over, so none of the autoship state applies. What
             // must still hold: this really is a spawned worker, and it has a checkout of its
             // own — without one there is no branch to merge.
             guard session.spawnedBySessionID != nil else {
-                return .skipped("not a subagent session")
+                return .skipped("not a worker session")
             }
             guard await controller.hasWorktree else {
-                return .skipped("subagent has no worktree of its own")
+                return .skipped("worker has no worktree of its own")
             }
         }
         // Last-line control gate: a project that lost Nucleic Control while a request sat in
@@ -5659,27 +5659,27 @@ public final class AppStore: ConflictArbiter {
         return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
-    /// Land a finished subagent's edits in the chat that spawned it, and report what happened in one
+    /// Land a finished worker's edits in the chat that spawned it, and report what happened in one
     /// line the parent's agent can read (LOCKING §11.4). `nil` when there was nothing to land.
     ///
-    /// A subagent is a slice of its parent's work, so its edits belong in the parent's tree the
+    /// A worker is a slice of its parent's work, so its edits belong in the parent's tree the
     /// moment its run ends — not on an abandoned branch. Which of the two shapes it is decides how
     /// they get there, and this is the one place that decides:
     ///
     /// - **It shares the parent's checkout** (the Orchestra worker — `inheritWorktreeFrom`, §11.1).
     ///   The edits are already in the parent's tree; there is no branch of its own to merge and
     ///   nothing to report. Returns `nil`.
-    /// - **It cut its own worktree** (the blocking subagent, including one an Orchestra worker
+    /// - **It cut its own worktree** (the blocking worker, including one an Orchestra worker
     ///   spawned in turn). Its branch is squash-merged into the parent chat's branch — the
     ///   `shipBranch` set at spawn — through the same merge queue autoship uses, so several
-    ///   subagents coming home to one supervisor land one at a time against the live tip, and a
+    ///   workers coming home to one supervisor land one at a time against the live tip, and a
     ///   clash is reported as a conflict with both branches intact rather than clobbering.
     ///
     /// Called *before* any explicit worker archival (an archived session is skipped by every ship path),
     /// and on every ending — completed, errored, or interrupted. A worker that made edits and then
     /// failed still made them; leaving them stranded on a branch nothing will ever open again is
     /// strictly worse than handing them to the parent, which can see, keep, or revert them.
-    func landSubagentWork(_ workerID: SessionID) async -> String? {
+    func landWorkerWork(_ workerID: SessionID) async -> String? {
         guard let controller = controllers[workerID] else { return nil }
         let session = await controller.snapshot.session
         guard let project = projectsByID[session.projectID] else { return nil }
@@ -5692,17 +5692,17 @@ public final class AppStore: ConflictArbiter {
         guard await hasShippableChanges(controller, session) else { return nil }
         let status = await ship(ShipRequest(
             sessionID: workerID, projectID: project.id, target: target,
-            strategy: .squash, kind: .subagentHandoff))
+            strategy: .squash, kind: .workerHandoff))
         switch status {
         case .merged(let commit):
-            return "Nucleic merged this subagent's edits into \(target.value) (\(commit.prefix(7)))."
+            return "Nucleic merged this worker's edits into \(target.value) (\(commit.prefix(7)))."
         case .conflicted(let paths):
             let list = paths.prefix(5).joined(separator: ", ")
-            return "Nucleic could NOT merge this subagent's edits into \(target.value) — conflicts "
+            return "Nucleic could NOT merge this worker's edits into \(target.value) — conflicts "
                 + "in \(list)\(paths.count > 5 ? "…" : "") on branch \(session.branch ?? "?"), which "
                 + "is left intact. Reconcile those files before relying on this work."
         case .failed(let reason):
-            return "Nucleic could NOT merge this subagent's edits into \(target.value) — \(reason). "
+            return "Nucleic could NOT merge this worker's edits into \(target.value) — \(reason). "
                 + "Its branch \(session.branch ?? "?") is left intact."
         case .skipped, .queued, .merging:
             return nil
@@ -5714,7 +5714,7 @@ public final class AppStore: ConflictArbiter {
     /// observer still sees every update, so the transcript notes and UI state are unchanged —
     /// this only gives the caller the answer as well.
     private func ship(_ request: ShipRequest) async -> ShipStatus {
-        // Deliberately unstructured: a subagent's handoff runs on a task that is cancelled when the
+        // Deliberately unstructured: a worker's handoff runs on a task that is cancelled when the
         // parent's turn ends, and cancelling an `AsyncStream` iteration ends it — so awaiting the
         // updates directly would report a failure for a merge the queue goes on to land. The queue
         // owns the merge either way; this only decides whether we hear the answer.
@@ -8522,7 +8522,7 @@ public final class AppStore: ConflictArbiter {
     /// Chats that have never received a user message fall back to their creation time.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
         Self.sidebarOrder(
-            summaries.filter { $0.projectID == projectID && !$0.archived && !$0.isSubagent })
+            summaries.filter { $0.projectID == projectID && !$0.archived && !$0.isWorker })
     }
 
     /// The origin-aware variant the unified sidebar renders through (mesh session sync): a
@@ -8531,7 +8531,7 @@ public final class AppStore: ConflictArbiter {
     /// Macs holding the same id (a migrated app database) can't cross their session lists.
     /// Same shape, same comparator, either origin.
     public func summaries(for project: ProjectSummary) -> [SessionSummary] {
-        Self.sidebarOrder(sessionPool(of: project).filter { !$0.archived && !$0.isSubagent })
+        Self.sidebarOrder(sessionPool(of: project).filter { !$0.archived && !$0.isWorker })
     }
 
     /// Favorites pinned on top, then newest user message (falling back to creation) first.
@@ -8714,14 +8714,14 @@ public final class AppStore: ConflictArbiter {
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
         summaries
-            .filter { $0.projectID == projectID && $0.archived && !$0.isSubagent }
+            .filter { $0.projectID == projectID && $0.archived && !$0.isWorker }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     /// Origin-aware variant for the unified sidebar — see `summaries(for project:)`.
     public func archivedSummaries(for project: ProjectSummary) -> [SessionSummary] {
         sessionPool(of: project)
-            .filter { $0.archived && !$0.isSubagent }
+            .filter { $0.archived && !$0.isWorker }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
@@ -8731,7 +8731,7 @@ public final class AppStore: ConflictArbiter {
     /// section, which shows the session title with its project name as subtext.
     public func recentSummaries(limit: Int = 8) -> [SessionSummary] {
         (summaries + remoteSummaries())
-            .filter { !$0.archived && !$0.isSubagent }
+            .filter { !$0.archived && !$0.isWorker }
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(limit)
             .map { $0 }
@@ -8762,7 +8762,7 @@ public final class AppStore: ConflictArbiter {
     /// reflects the true count of the day's chats rather than just the rows on screen.
     public func recentCount(within window: TimeInterval = 24 * 3600, now: Date = Date()) -> Int {
         (summaries + remoteSummaries())
-            .filter { !$0.archived && !$0.isSubagent && now.timeIntervalSince($0.updatedAt) < window }
+            .filter { !$0.archived && !$0.isWorker && now.timeIntervalSince($0.updatedAt) < window }
             .count
     }
 
@@ -8845,8 +8845,8 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The subagents under `sessionID` (Orchestra workers), oldest first — the list behind a chat's
-    /// Subagents panel. These are hidden from the sidebar (`isSubagent`) but stay in `summaries`, so
+    /// The workers under `sessionID` (Orchestra workers), oldest first — the list behind a chat's
+    /// Workers panel. These are hidden from the sidebar (`isWorker`) but stay in `summaries`, so
     /// this reads straight off it and updates live as workers spawn and finish.
     ///
     /// Rolls the whole spawn tree up under its root: a worker spawned by another worker carries the
@@ -8854,17 +8854,17 @@ public final class AppStore: ConflictArbiter {
     /// descendant tree — not just its direct workers. Querying an intermediate worker still returns
     /// its own direct children (via `spawnedBySessionID`), so each node's panel stays meaningful.
     /// The two clauses coincide for a root's direct workers; `filter` yields each match once.
-    public func subagentSummaries(for sessionID: SessionID) -> [SessionSummary] {
+    public func workerSummaries(for sessionID: SessionID) -> [SessionSummary] {
         summaries
             .filter { $0.rootSpawnedBySessionID == sessionID || $0.spawnedBySessionID == sessionID }
             .sorted { $0.createdAt < $1.createdAt }
     }
 
     /// The persisted lock lifecycle attributed to one Orchestra worker, for its row in the
-    /// Subagents panel. Worker copies are persisted by arbitration/release handling even though the
+    /// Workers panel. Worker copies are persisted by arbitration/release handling even though the
     /// supervisor owns the actual lock; reading the transcript here means the list survives panel
     /// closes and app relaunches instead of depending on ephemeral UI bookkeeping.
-    public func subagentLockEvents(for sessionID: SessionID) async -> [NoteLock] {
+    public func workerLockEvents(for sessionID: SessionID) async -> [NoteLock] {
         guard summaries.first(where: { $0.id == sessionID })?.spawnedBySessionID != nil,
               let controller = await ensureController(for: sessionID, prioritizing: false)
         else { return [] }
@@ -8874,26 +8874,26 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The session whose workers a chat's Subagents panel should list: its own id for an ordinary
-    /// chat, and the *root* of the lineage for a worker — so drilling into a subagent keeps showing
+    /// The session whose workers a chat's Workers panel should list: its own id for an ordinary
+    /// chat, and the *root* of the lineage for a worker — so drilling into a worker keeps showing
     /// the whole fan-out (its siblings included) rather than emptying the panel out.
-    public func subagentAnchor(for sessionID: SessionID) -> SessionID {
+    public func workerAnchor(for sessionID: SessionID) -> SessionID {
         guard let summary = summaries.first(where: { $0.id == sessionID }) else { return sessionID }
         return summary.rootSpawnedBySessionID ?? summary.spawnedBySessionID ?? sessionID
     }
 
-    /// Whether the open chat has a Subagents panel worth showing — it spawned workers, or it *is*
+    /// Whether the open chat has a Workers panel worth showing — it spawned workers, or it *is*
     /// one (in which case the panel lists its lineage). Drives the panel's auto-hide/restore as the
-    /// user clicks between chats; see `PanelLayoutStore.syncSubagents(hasSubagents:)`.
-    public var openSessionHasSubagents: Bool {
+    /// user clicks between chats; see `PanelLayoutStore.syncWorkers(hasWorkers:)`.
+    public var openSessionHasWorkers: Bool {
         guard let openSessionID else { return false }
-        let anchor = subagentAnchor(for: openSessionID)
+        let anchor = workerAnchor(for: openSessionID)
         return summaries.contains {
             $0.rootSpawnedBySessionID == anchor || $0.spawnedBySessionID == anchor
         }
     }
 
-    /// What each *subagent* session is doing right now — the live line the Subagents panel shows
+    /// What each *worker* session is doing right now — the live line the Workers panel shows
     /// per worker, folded from the event batches already flowing through `ingestUI`. Only workers
     /// are tracked: the open chat narrates itself through the transcript, and writing a value per
     /// streamed chunk for every session would wake every observer of the store for lines nobody
@@ -8967,7 +8967,7 @@ public final class AppStore: ConflictArbiter {
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
         // model rather than the composer's pick (its workers run the worker model — see
-        // `spawnOrchestraSubagent`). The same selection applies however the chat reaches the mode:
+        // `spawnOrchestraWorker`). The same selection applies however the chat reaches the mode:
         // switching into it in-session goes through `setOpenSessionOrchestra`, which resolves it
         // from the same helper, so a supervisor's model is always the one in Settings. Gated to
         // Control projects, where Orchestra actually runs (`orchestraActive`); the supervisor
@@ -9051,7 +9051,7 @@ public final class AppStore: ConflictArbiter {
         // nvrsion sessions all live on the shared trunk branch (their lock domain, NVRSION §10);
         // they have no fork point (`baseSHA`) and no nesting — the trunk is the one shared base.
         let nvrsionBranch = nvrsionTrunkPath != nil ? project.nvrsion?.trunkBranch : nil
-        // Root of the spawn lineage (Orchestra nesting): a subagent inherits its spawner's root, so
+        // Root of the spawn lineage (Orchestra nesting): a worker inherits its spawner's root, so
         // a worker spawned by another worker still rolls up under the one top-level chat. When the
         // spawner is itself a top-level chat it has no root of its own, so it *is* the root. Read off
         // the spawner's live summary; a direct caller that names a `spawnedBy` we don't know falls
@@ -9086,7 +9086,7 @@ public final class AppStore: ConflictArbiter {
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
             // A ship destination fixed at creation, for a session whose target isn't the project's
-            // (a subagent ships home to the chat that spawned it — LOCKING §11.4). Set here rather
+            // (a worker ships home to the chat that spawned it — LOCKING §11.4). Set here rather
             // than after the fact so it is already in place before the first turn can edit anything:
             // it also steers update-on-grant, which reconciles against the ship target (§4.5).
             shipBranch: shipBranch,
@@ -9096,20 +9096,20 @@ public final class AppStore: ConflictArbiter {
         // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
         // Injected into every session's controller, but only exposed as tools while the session is
         // an active Orchestra supervisor (`SessionController.orchestraActive`).
-        let subagentSpawner: OrchestraSubagentSpawner = { [weak self] request in
+        let workerSpawner: OrchestraWorkerSpawner = { [weak self] request in
             guard let self else {
                 return .denied(message: "Nucleic is no longer available to spawn a worker.")
             }
-            return await self.spawnOrchestraSubagent(request, parent: session, project: project)
+            return await self.spawnOrchestraWorker(request, parent: session, project: project)
         }
-        // Blocking subagent spawner: the non-Orchestra counterpart, exposed on Control-project runs
-        // that aren't an active supervisor (`SessionController.activeBlockingSubagentSpawner`). Runs
+        // Blocking worker spawner: the non-Orchestra counterpart, exposed on Control-project runs
+        // that aren't an active supervisor (`SessionController.activeBlockingWorkerSpawner`). Runs
         // the worker to completion and returns its final reply inline — a drop-in for native Task.
-        let blockingSubagentSpawner: OrchestraSubagentSpawner = { [weak self] request in
+        let blockingWorkerSpawner: OrchestraWorkerSpawner = { [weak self] request in
             guard let self else {
-                return .denied(message: "Nucleic is no longer available to spawn a subagent.")
+                return .denied(message: "Nucleic is no longer available to spawn a worker.")
             }
-            return await self.runBlockingSubagent(request, parent: session, project: project)
+            return await self.runBlockingWorker(request, parent: session, project: project)
         }
         // Plan delegation: the supervisor submits its whole batched task list in one call and Nucleic
         // spawns a worker per task (`nucleic_delegate_plan`).
@@ -9164,8 +9164,8 @@ public final class AppStore: ConflictArbiter {
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
-            orchestraSubagentSpawner: subagentSpawner,
-            blockingSubagentSpawner: blockingSubagentSpawner,
+            orchestraWorkerSpawner: workerSpawner,
+            blockingWorkerSpawner: blockingWorkerSpawner,
             orchestraPlanHandler: planHandler,
             orchestraSuperviseHandler: superviseHandler,
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
@@ -9208,8 +9208,8 @@ public final class AppStore: ConflictArbiter {
         await observe(controller, sessionID)
         // `startRun: false` creates the session and its controller but leaves the opening turn
         // unstarted — the caller drives `controller.start` itself later. Orchestra worker spawns use
-        // this so `nucleic_subagent` can return a `worker_id` immediately while the worker's run is
-        // deferred until it acquires a concurrency slot (see `spawnOrchestraSubagent`).
+        // this so `nucleic_worker` can return a `worker_id` immediately while the worker's run is
+        // deferred until it acquires a concurrency slot (see `spawnOrchestraWorker`).
         if startRun, !trimmedPrompt.isEmpty {
             await controller.start(prompt: AgentInput(text: trimmedPrompt))
             maybeNameSession(sessionID, firstMessage: trimmedPrompt)
@@ -9219,11 +9219,11 @@ public final class AppStore: ConflictArbiter {
 
 
     /// Live count of Orchestra workers currently occupying a concurrency slot, and the FIFO queue
-    /// of `nucleic_subagent` calls parked waiting for one. Both are `@MainActor`-isolated, so their
+    /// of `nucleic_worker` calls parked waiting for one. Both are `@MainActor`-isolated, so their
     /// mutations never race. See `defaultOrchestraMaxConcurrentWorkers`. Internal (not private)
     /// only so tests can observe the gate.
     private(set) var orchestraWorkersRunning = 0
-    /// Per-supervisor live worker channel: the actor that bridges `nucleic_subagent` /
+    /// Per-supervisor live worker channel: the actor that bridges `nucleic_worker` /
     /// `nucleic_supervise` / `nucleic_reply_to_worker` (supervisor side) and `nucleic_ask_supervisor`
     /// (worker side). Keyed by SUPERVISOR session id, created lazily on the supervisor's first spawn,
     /// and torn down when the supervisor's turn ends (`teardownOrchestra`). Only supervisors that have
@@ -9233,7 +9233,7 @@ public final class AppStore: ConflictArbiter {
     /// its worker — unparking a still-queued slot acquire, or interrupting a running turn (see
     /// `runOrchestraWorker`). Removed when the worker's run task finishes.
     private var orchestraWorkerRunTasks: [SessionID: Task<Void, Never>] = [:]
-    /// One parked `nucleic_subagent` spawn. Identified so a cancelled supervisor can pull ITS
+    /// One parked `nucleic_worker` spawn. Identified so a cancelled supervisor can pull ITS
     /// waiter back out of the queue — a queued spawn must die with its supervisor, not go on to
     /// create and run a worker whose result nobody will read.
     private struct OrchestraWorkerWaiter {
@@ -9300,7 +9300,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The live worker channel for `supervisor`, created on first use. One coordinator per supervisor
-    /// session bridges that supervisor's `nucleic_subagent` / `nucleic_supervise` /
+    /// session bridges that supervisor's `nucleic_worker` / `nucleic_supervise` /
     /// `nucleic_reply_to_worker` tools and its workers' `nucleic_ask_supervisor` calls.
     private func orchestraCoordinator(for supervisor: SessionID) -> OrchestraWorkerCoordinator {
         if let existing = orchestraCoordinators[supervisor] { return existing }
@@ -9328,7 +9328,7 @@ public final class AppStore: ConflictArbiter {
     /// release sound: the workers write into the supervisor's worktree, so the supervisor is the
     /// session whose divergence-from-parent actually answers "has this work landed?".
     ///
-    /// `nil` for anything else — a top-level chat, a blocking (non-Orchestra) subagent, or a worker
+    /// `nil` for anything else — a top-level chat, a blocking (non-Orchestra) worker, or a worker
     /// whose root supervisor is gone — and the caller locks under its own id, unchanged.
     /// Whether `supervisor` still has Orchestra workers with a live run task — spawned and not yet
     /// finished, including ones parked for a concurrency slot. Any of them may be about to write
@@ -9414,7 +9414,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The scope block prepended to a scoped worker's opening prompt (LOCKING §11.2) — the user's
-    /// "tell the subagent which files it may modify and what in each" made concrete, in-context,
+    /// "tell the worker which files it may modify and what in each" made concrete, in-context,
     /// before the worker's first tool call rather than only as a denial after it. Empty for an
     /// unscoped worker, whose prompt is passed through untouched.
     static func orchestraScopeBriefing(_ scope: [OrchestraFileScope]) -> String {
@@ -9465,7 +9465,7 @@ public final class AppStore: ConflictArbiter {
     /// `purpose` *is* the original intent — reading it beats classifying its own prose back into a
     /// label, which spends work re-deriving something we were handed and can only lose fidelity
     /// against it. `HeuristicPurposeClassifier` stays as the fallback for a task that arrives without
-    /// one — a blocking (non-Orchestra) subagent, a supervisor that omitted it, an off-menu label —
+    /// one — a blocking (non-Orchestra) worker, a supervisor that omitted it, an off-menu label —
     /// and is deterministic and sub-millisecond, so it's safe on this synchronous spawn path (unlike
     /// the model-backed layers a composer can await). The level works the same way: the supervisor's
     /// stated effort, else the Settings-wide default.
@@ -9475,7 +9475,7 @@ public final class AppStore: ConflictArbiter {
     /// ``OrchestraTaskIntent``.
     ///
     /// `fallbackEffort` is what a pinned-SKU worker runs at (Orchestra's `xhigh` for a supervised
-    /// worker, the parent's effort for a blocking subagent); a routed worker uses the router's effort
+    /// worker, the parent's effort for a blocking worker); a routed worker uses the router's effort
     /// instead. Always returns a concrete SKU — the Intelligent sentinel must never reach a backend.
     func orchestraWorkerSelection(
         task: String, prompt: String, parent: Session, fallbackEffort: String?,
@@ -9518,8 +9518,8 @@ public final class AppStore: ConflictArbiter {
     /// Create and register the non-running half of an Orchestra worker. Keeping preparation separate
     /// from execution is what lets a plan acknowledge every sequence step (with real session ids)
     /// immediately while still withholding a dependent worker's turn until its predecessor reports.
-    private func prepareOrchestraSubagent(
-        _ request: OrchestraSubagentRequest, parent: Session, project: Project,
+    private func prepareOrchestraWorker(
+        _ request: OrchestraWorkerRequest, parent: Session, project: Project,
         sequence: OrchestraSequencePlacement? = nil,
         batch: OrchestraBatchPlacement? = nil
     ) async -> (worker: PreparedOrchestraWorker?, error: String?) {
@@ -9573,18 +9573,18 @@ public final class AppStore: ConflictArbiter {
     /// as `nucleic_supervise` events. The app retains the full child lifecycle: sidebar row,
     /// transcript, approvals, sandbox/container command observation, and model.
     ///
-    /// Concurrency: the supervisor may fan out several `nucleic_subagent` calls in one turn; each
+    /// Concurrency: the supervisor may fan out several `nucleic_worker` calls in one turn; each
     /// returns at once, and its worker parks on `acquireOrchestraWorkerSlot` *inside* its detached run
     /// task — so the cap (`defaultOrchestraMaxConcurrentWorkers`) bounds how many run at once without
     /// ever blocking the spawn call itself (blocking it would deadlock a fan-out wider than the cap).
-    func spawnOrchestraSubagent(
-        _ request: OrchestraSubagentRequest, parent: Session, project: Project,
+    func spawnOrchestraWorker(
+        _ request: OrchestraWorkerRequest, parent: Session, project: Project,
         batch: OrchestraBatchPlacement? = nil
-    ) async -> OrchestraSubagentResult {
+    ) async -> OrchestraWorkerResult {
         if request.rebindWorkerID != nil {
-            return await rebindOrchestraSubagent(request, parent: parent, project: project)
+            return await rebindOrchestraWorker(request, parent: parent, project: project)
         }
-        let prepared = await prepareOrchestraSubagent(
+        let prepared = await prepareOrchestraWorker(
             request, parent: parent, project: project, batch: batch)
         guard let worker = prepared.worker else {
             return .denied(message: prepared.error ?? "Worker session could not be prepared.")
@@ -9602,7 +9602,7 @@ public final class AppStore: ConflictArbiter {
     /// Reattach one of `parent`'s persisted worker chats to a fresh live Orchestra coordinator and
     /// continue its native conversation with a new prompt. The database lineage is the authority:
     /// callers cannot adopt another supervisor's worker merely by learning its id. This is the
-    /// restart-recovery counterpart to ``spawnOrchestraSubagent`` — it creates no session and keeps
+    /// restart-recovery counterpart to ``spawnOrchestraWorker`` — it creates no session and keeps
     /// the worker's transcript/provider context intact.
     ///
     /// **One worker, one task** (LOCKING §11.6). A re-bind continues the task the worker was
@@ -9612,9 +9612,9 @@ public final class AppStore: ConflictArbiter {
     /// legitimately re-binds for — resuming after a crash or chat restart, a direct follow-up on
     /// this worker's own output — carries the same label; anything that needs a different label is
     /// a different task and deserves its own worker.
-    private func rebindOrchestraSubagent(
-        _ request: OrchestraSubagentRequest, parent: Session, project: Project
-    ) async -> OrchestraSubagentResult {
+    private func rebindOrchestraWorker(
+        _ request: OrchestraWorkerRequest, parent: Session, project: Project
+    ) async -> OrchestraWorkerResult {
         guard let workerID = request.rebindWorkerID else {
             return .denied(message: "A worker id is required to re-bind a worker chat.")
         }
@@ -9667,7 +9667,7 @@ public final class AppStore: ConflictArbiter {
                 message: "Worker \(workerID.rawValue) was dispatched for “\(named)”, not "
                     + "“\(task)”. A worker chat is only ever re-bound to continue its own task — "
                     + "recovering it after a crash or restart, or following up directly on what it "
-                    + "produced. This is different work, however related: call `nucleic_subagent` "
+                    + "produced. This is different work, however related: call `nucleic_worker` "
                     + "again WITHOUT `worker_id` to start a new worker for it, and put any context "
                     + "it needs from “\(named)” in its prompt.")
         }
@@ -9719,8 +9719,8 @@ public final class AppStore: ConflictArbiter {
             var workers: [OrchestraDispatchedWorker] = []
             var rejected: [OrchestraRejectedTask] = []
             for task in batch.tasks {
-                let result = await spawnOrchestraSubagent(
-                    OrchestraSubagentRequest(
+                let result = await spawnOrchestraWorker(
+                    OrchestraWorkerRequest(
                         task: task.task, prompt: task.prompt, batch: batch.name, files: task.files,
                         intent: task.intent),
                     parent: parent, project: project, batch: placement)
@@ -9749,8 +9749,8 @@ public final class AppStore: ConflictArbiter {
                     id: sequenceID, name: sequence.name, purpose: sequence.purpose,
                     step: index + 1, count: sequence.tasks.count,
                     dependsOnWorkerID: predecessor)
-                let prepared = await prepareOrchestraSubagent(
-                    OrchestraSubagentRequest(
+                let prepared = await prepareOrchestraWorker(
+                    OrchestraWorkerRequest(
                         task: task.task, prompt: task.prompt, batch: sequence.name,
                         files: task.files, intent: task.intent),
                     parent: parent, project: project, sequence: placement)
@@ -9891,7 +9891,7 @@ public final class AppStore: ConflictArbiter {
         // no-op returning `nil`; one that cut a worktree of its own (nvrsion off is the inheriting
         // case, so this is the exception) squash-merges home before reporting, so the supervisor
         // learns whether the work landed.
-        let landing = await landSubagentWork(workerID)
+        let landing = await landWorkerWork(workerID)
         func reported(_ text: String) -> String {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
@@ -9924,7 +9924,7 @@ public final class AppStore: ConflictArbiter {
         return .completed(report)
     }
 
-    /// Run the next turn of a persisted worker chat after ``rebindOrchestraSubagent`` registered it
+    /// Run the next turn of a persisted worker chat after ``rebindOrchestraWorker`` registered it
     /// with the supervisor's new coordinator. Unlike a fresh worker this uses `sendInput`, which
     /// resumes the worker's native provider session when one exists. Outcome inspection is limited
     /// to events after `baselineSeq`, so an error from the pre-crash turn cannot poison a successful
@@ -9960,7 +9960,7 @@ public final class AppStore: ConflictArbiter {
         let events = await controller.transcriptSoFar().filter { $0.seq > baselineSeq }
         // Same handoff as a fresh worker (LOCKING §11.4) — a recovered worker's second turn edits
         // just as much as its first, so its work goes home before reporting too.
-        let landing = await landSubagentWork(workerID)
+        let landing = await landWorkerWork(workerID)
         func reported(_ text: String) -> String {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
@@ -9985,35 +9985,35 @@ public final class AppStore: ConflictArbiter {
                 output?.isEmpty == false ? output! : "Worker completed without a final reply."))
     }
 
-    /// Run one **blocking** managed subagent to completion and return its final reply, the
-    /// non-Orchestra counterpart of `spawnOrchestraSubagent` used on Control projects. Unlike the
+    /// Run one **blocking** managed worker to completion and return its final reply, the
+    /// non-Orchestra counterpart of `spawnOrchestraWorker` used on Control projects. Unlike the
     /// Orchestra spawn (non-blocking, driven by a supervise loop), this awaits the whole worker turn
-    /// so the `nucleic_subagent` tool call returns the worker's report inline — a drop-in for the
+    /// so the `nucleic_worker` tool call returns the worker's report inline — a drop-in for the
     /// provider-native `Task`/`Agent` subagent, which Nucleic blocks so the worker is an observed
-    /// session (sidebar-hidden, surfaced in the Subagents panel like an Orchestra worker).
+    /// session (sidebar-hidden, surfaced in the Workers panel like an Orchestra worker).
     ///
     /// The worker runs at the configured worker model (`defaultOrchestraWorkerModel ?? parent.model`)
     /// and inherits the parent's effort. It does NOT take an Orchestra concurrency slot: a blocking
-    /// parent holds no slot to deadlock against its child, and nested subagents (a worker spawning its
+    /// parent holds no slot to deadlock against its child, and nested workers (a worker spawning its
     /// own) must be free to descend. Claude bounds concurrent tool calls, so a parent's parallel fan-out
     /// is naturally capped. This runs on the MCP handler's task, which is cancelled if the parent's turn
     /// ends — that interrupts the worker (its report would have nowhere to go).
-    func runBlockingSubagent(
-        _ request: OrchestraSubagentRequest, parent: Session, project: Project
-    ) async -> OrchestraSubagentResult {
+    func runBlockingWorker(
+        _ request: OrchestraWorkerRequest, parent: Session, project: Project
+    ) async -> OrchestraWorkerResult {
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
-            return .denied(message: "Subagent prompt is required.")
+            return .denied(message: "Worker prompt is required.")
         }
         // Same worker-model resolution as the Orchestra spawn, so an Intelligent selection routes a
-        // blocking subagent too — and, critically, so the sentinel is never passed through as a SKU.
+        // blocking worker too — and, critically, so the sentinel is never passed through as a SKU.
         let selection = orchestraWorkerSelection(
             task: request.task, prompt: prompt, parent: parent, fallbackEffort: parent.effort,
             intent: request.intent)
         let workerModel = selection.model
         let title = Self.orchestraWorkerTitle(for: request.task)
         let workerID: SessionID
-        // This subagent cuts a worktree of its own, so it forks from the chat that spawned it and
+        // This worker cuts a worktree of its own, so it forks from the chat that spawned it and
         // ships back into that chat's branch rather than the project default (LOCKING §11.4): its
         // work is a slice of the parent's work and belongs nowhere else. Naming the parent's branch
         // as the base also makes this a nested child in the lock model (§3.2) — same `rootRef`, so
@@ -10030,10 +10030,10 @@ public final class AppStore: ConflictArbiter {
                 shipBranch: handoffBranch,
                 spawnedBy: parent.id, startRun: false)
         } catch {
-            return .denied(message: "Subagent session could not be created: \(error)")
+            return .denied(message: "Worker session could not be created: \(error)")
         }
         guard let controller = controllers[workerID] else {
-            return .denied(message: "Subagent session was created but its controller is unavailable.")
+            return .denied(message: "Worker session was created but its controller is unavailable.")
         }
         await controller.start(prompt: AgentInput(text: prompt))
         // Block until the worker's turn ends. If the parent's run ends first, our handler task is
@@ -10045,13 +10045,13 @@ public final class AppStore: ConflictArbiter {
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
-        // Hand the subagent's edits back to the parent chat's branch (LOCKING §11.4) — before the
+        // Hand the worker's edits back to the parent chat's branch (LOCKING §11.4) — before the
         // archive below, which would make every ship path skip it, and on every ending: an errored
-        // or interrupted subagent that already wrote files has work that still belongs to the parent.
-        let landing = await landSubagentWork(workerID)
-        // Nothing resumes a subagent session (each spawn is fresh), so archive it now — it otherwise
+        // or interrupted worker that already wrote files has work that still belongs to the parent.
+        let landing = await landWorkerWork(workerID)
+        // Nothing resumes a worker session (each spawn is fresh), so archive it now — it otherwise
         // rests at `.awaitingInput` and counts as an active chat forever, holding its sandbox. Spared
-        // only when it's the chat the user has open (peeking via the Subagents panel).
+        // only when it's the chat the user has open (peeking via the Workers panel).
         if workerID != openSessionID { await setSessionArchived(workerID, true) }
         // Whatever the outcome, the parent is told where the work went (or why it didn't) — a
         // conflict it never hears about is a silently half-finished task.
@@ -10059,7 +10059,7 @@ public final class AppStore: ConflictArbiter {
             [text, landing].compactMap { $0 }.joined(separator: "\n\n")
         }
         if Task.isCancelled {
-            return .denied(message: reported("The parent run ended; the subagent was interrupted."))
+            return .denied(message: reported("The parent run ended; the worker was interrupted."))
         }
         let lastError = events.reversed().compactMap { event -> AgentError? in
             if case .error(let error) = event.kind { return error }
@@ -10072,7 +10072,7 @@ public final class AppStore: ConflictArbiter {
         return .completed(
             workerID: workerID, title: title, model: snapshot.session.model,
             output: reported(
-                output?.isEmpty == false ? output! : "Subagent completed without a final reply."))
+                output?.isEmpty == false ? output! : "Worker completed without a final reply."))
     }
 
     /// Supervisor side (`nucleic_supervise`): block until this supervisor's workers report events — or,
@@ -10156,7 +10156,7 @@ public final class AppStore: ConflictArbiter {
             return .denied(
                 message: "Worker \(workerID.rawValue) has no run in flight, so a scope change would "
                     + "have no effect — its scope is dropped when its run task ends. Re-bind it with "
-                    + "`nucleic_subagent` (`worker_id` plus the `files` you want it to hold) to give "
+                    + "`nucleic_worker` (`worker_id` plus the `files` you want it to hold) to give "
                     + "it a new scope and more work in one call.")
         }
         let batch = request.batch?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -10187,10 +10187,10 @@ public final class AppStore: ConflictArbiter {
                     message: "Worker \(workerID.rawValue) is no longer tracked by this supervisor's "
                         + "coordinator and cannot be regrouped.")
             }
-            // Reuse a sibling's placement id when the name already exists, so the Subagents panel —
+            // Reuse a sibling's placement id when the name already exists, so the Workers panel —
             // which groups on `orchestraBatch.id`, not the name — folds this worker into the
             // existing group rather than drawing a second one with the same heading.
-            let existing = subagentSummaries(for: supervisor)
+            let existing = workerSummaries(for: supervisor)
                 .compactMap(\.orchestraBatch)
                 .first { $0.name == batch }
             let placement = OrchestraBatchPlacement(
@@ -10287,9 +10287,9 @@ public final class AppStore: ConflictArbiter {
     /// Pending interactive requests presented in `sessionID`'s composer. A spawned worker owns
     /// its backend approval waiter, but its parent chat is where the user is supervising the
     /// Orchestra run; making the parent show only its own controller's requests forced the user
-    /// to discover the blocked worker in the Subagents panel and drill into its viewer.
+    /// to discover the blocked worker in the Workers panel and drill into its viewer.
     ///
-    /// Root supervisors include their entire spawn tree (matching `subagentSummaries(for:)`), while
+    /// Root supervisors include their entire spawn tree (matching `workerSummaries(for:)`), while
     /// an intermediate parent includes its direct children. The original `ApprovalRequest` remains
     /// unchanged — especially `sessionID`, which is how the response is routed back to the worker
     /// that is actually suspended. Requests are globally ordered by creation time so several
@@ -10301,17 +10301,17 @@ public final class AppStore: ConflictArbiter {
         for request in ownPending ?? persistedPendingApprovals[sessionID] ?? [] {
             byID[request.id] = request
         }
-        for request in subagentApprovals(for: sessionID) { byID[request.id] = request }
+        for request in workerApprovals(for: sessionID) { byID[request.id] = request }
         return visibleApprovals(Array(byID.values)).sorted(by: Self.approvalQueueOrder)
     }
 
     /// The worker half of `presentedApprovals` on its own: every still-visible request raised by
     /// `sessionID`'s spawn tree, in the same stable queue order. Split out because the sidebar
-    /// needs the *count* of these on every parent row (`SessionSummary.subagentApprovalCount`),
+    /// needs the *count* of these on every parent row (`SessionSummary.workerApprovalCount`),
     /// not just on the open chat — a blocked worker has no row of its own to light up.
-    private func subagentApprovals(for sessionID: SessionID) -> [ApprovalRequest] {
+    private func workerApprovals(for sessionID: SessionID) -> [ApprovalRequest] {
         var byID: [ApprovalID: ApprovalRequest] = [:]
-        for worker in subagentSummaries(for: sessionID) {
+        for worker in workerSummaries(for: sessionID) {
             for request in persistedPendingApprovals[worker.id] ?? [] {
                 byID[request.id] = request
             }
@@ -10330,41 +10330,41 @@ public final class AppStore: ConflictArbiter {
     /// Refresh the "a worker of mine is blocked on you" markers on the chats that present
     /// `workerID`'s requests — its direct spawner and its lineage root, matching which sessions
     /// `presentedApprovals` projects it into. A no-op for a chat that isn't a worker.
-    private func refreshSubagentAttention(from workerID: SessionID) {
-        guard let worker = summaries.first(where: { $0.id == workerID }), worker.isSubagent
+    private func refreshWorkerAttention(from workerID: SessionID) {
+        guard let worker = summaries.first(where: { $0.id == workerID }), worker.isWorker
         else { return }
-        refreshSubagentAttention(of: [worker.spawnedBySessionID, worker.rootSpawnedBySessionID])
+        refreshWorkerAttention(of: [worker.spawnedBySessionID, worker.rootSpawnedBySessionID])
     }
 
-    private func refreshSubagentAttention(of sessionIDs: [SessionID?]) {
-        for sessionID in Set(sessionIDs.compactMap { $0 }) { refreshSubagentAttention(of: sessionID) }
+    private func refreshWorkerAttention(of sessionIDs: [SessionID?]) {
+        for sessionID in Set(sessionIDs.compactMap { $0 }) { refreshWorkerAttention(of: sessionID) }
     }
 
     /// Recompute one chat's worker-block markers from its workers' pending sets and publish the
     /// row if they moved. Routed through `upsertSummary`, so the supervisor row picks up the
     /// attention wash *and* the blocked/quiet cue the hidden worker can't raise itself.
-    private func refreshSubagentAttention(of sessionID: SessionID) {
+    private func refreshWorkerAttention(of sessionID: SessionID) {
         guard let index = summaries.firstIndex(where: { $0.id == sessionID }) else { return }
-        let requests = subagentApprovals(for: sessionID)
+        let requests = workerApprovals(for: sessionID)
         var updated = summaries[index]
-        updated.subagentApprovalCount = requests.count
-        updated.subagentQuestionCount = SessionSummary.questionCount(of: requests.first)
+        updated.workerApprovalCount = requests.count
+        updated.workerQuestionCount = SessionSummary.questionCount(of: requests.first)
         guard updated != summaries[index] else { return }
         upsertSummary(updated)
     }
 
     /// Recompute the worker-block markers across the whole list — for bulk loads (launch
     /// recovery), where per-worker refreshes would each rescan every summary.
-    private func refreshAllSubagentAttention() {
-        refreshSubagentAttention(
-            of: summaries.filter(\.isSubagent)
+    private func refreshAllWorkerAttention() {
+        refreshWorkerAttention(
+            of: summaries.filter(\.isWorker)
                 .flatMap { [$0.spawnedBySessionID, $0.rootSpawnedBySessionID] })
     }
 
     /// The worker title shown above a request that has been projected into its parent chat.
     /// Returns nil for the selected chat's own request (and for a stale/unknown session), keeping
     /// ordinary approval cards unchanged.
-    public func subagentTitle(for approval: ApprovalRequest) -> String? {
+    public func workerTitle(for approval: ApprovalRequest) -> String? {
         guard approval.sessionID != openSessionID,
               let worker = summaries.first(where: { $0.id == approval.sessionID })
         else { return nil }
@@ -10388,7 +10388,7 @@ public final class AppStore: ConflictArbiter {
         let owner = openApprovals.first { $0.id == id }?.sessionID
         answeredApprovalIDs.insert(id)
         openApprovals.removeAll { $0.id == id }
-        if let owner { refreshSubagentAttention(from: owner) }
+        if let owner { refreshWorkerAttention(from: owner) }
     }
 
     /// Undo `markApprovalAnswered` after the answer failed to reach the backend, so the card
@@ -10397,13 +10397,13 @@ public final class AppStore: ConflictArbiter {
         answeredApprovalIDs.remove(id)
         guard let sessionID = openSessionID else { return }
         let snapshot = await controller.snapshot
-        // `controller` may be a projected subagent rather than the selected chat's controller.
+        // `controller` may be a projected worker rather than the selected chat's controller.
         // Refresh its cached pending set, then rebuild the whole parent queue so a failed reply
         // restores the exact worker card the user just acted on.
         persistedPendingApprovals[snapshot.session.id] = snapshot.pendingApprovals
         // The row markers were retired alongside the card in `markApprovalAnswered`; put them back
         // for the same reason the card comes back.
-        refreshSubagentAttention(from: snapshot.session.id)
+        refreshWorkerAttention(from: snapshot.session.id)
         guard sessionID == openSessionID else { return }
         openApprovals = presentedApprovals(for: sessionID)
     }
@@ -10934,11 +10934,11 @@ public final class AppStore: ConflictArbiter {
             }
             await reapSharedControlContainerIfUnused()
             // Orchestra cascade: putting a supervisor away puts its (still-active) workers away
-            // too — they're reachable only through its Subagents panel, so left active they'd
+            // too — they're reachable only through its Workers panel, so left active they'd
             // keep counting toward active-chat rollups and holding containers. Recursive for a
             // worker that itself supervised. Deliberately not mirrored on unarchive: workers
             // are one-shot and done; restoring the supervisor shouldn't resurrect their
-            // containers (the Subagents panel lists archived workers regardless).
+            // containers (the Workers panel lists archived workers regardless).
             let workerIDs = summaries.filter { $0.spawnedBySessionID == id && !$0.archived }.map(\.id)
             for workerID in workerIDs {
                 await setSessionArchived(workerID, true)
@@ -11012,8 +11012,8 @@ public final class AppStore: ConflictArbiter {
         // Deletion needs canonical controller semantics to finalize/discard a worktree. This is an
         // explicit demand edge for a settled session, not launch-time speculative hydration.
         _ = await ensureController(for: id, prioritizing: true)
-        // Orchestra cascade: a supervisor's workers are reachable only through its Subagents
-        // panel (the sidebar hides them — `isSubagent`), so they'd be stranded invisible if the
+        // Orchestra cascade: a supervisor's workers are reachable only through its Workers
+        // panel (the sidebar hides them — `isWorker`), so they'd be stranded invisible if the
         // supervisor went away alone. Delete them with it, recursively covering a worker that
         // itself supervised. Ids are snapshotted first because each delete mutates `summaries`.
         let workerIDs = summaries.filter { $0.spawnedBySessionID == id }.map(\.id)
@@ -11073,7 +11073,7 @@ public final class AppStore: ConflictArbiter {
         summaries.removeAll { $0.id == id }
         // Deleting a blocked worker retires its requests with it — drop them from the supervisor
         // row's markers, which would otherwise pulse for a chat that no longer exists.
-        refreshSubagentAttention(of: presenters)
+        refreshWorkerAttention(of: presenters)
         updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
         broadcastSessionListChanged()
@@ -11372,7 +11372,7 @@ public final class AppStore: ConflictArbiter {
     /// sat untouched longer than `autoArchiveIdleInterval`. The chat you currently have
     /// open is spared, and anything that still needs you (a turn that ended asking a
     /// question, a pending approval, or a turn not yet classified) is deliberately left
-    /// alone so nothing requiring a reply gets buried. Subagent chats are also excluded:
+    /// alone so nothing requiring a reply gets buried. Worker chats are also excluded:
     /// Orchestra retires them only through the supervisor's `archive_subsession` call or the
     /// parent-chat archive cascade.
     ///
@@ -11388,7 +11388,7 @@ public final class AppStore: ConflictArbiter {
         let stale = summaries.filter { summary in
             summary.isCompleted && !summary.archived
                 && summary.id != openSessionID && summary.updatedAt <= cutoff
-                && !summary.isSubagent
+                && !summary.isWorker
                 // Ephemeral (Scratch) chats have their own discard-on-close lifecycle — never
                 // auto-archive them (they don't live in the sidebar this sweep tidies).
                 && summary.projectID != Self.ephemeralProjectID
@@ -11879,7 +11879,7 @@ public final class AppStore: ConflictArbiter {
             return false
         })
         if approvalsChanged, let openID = openSessionID, openID != sessionID, openHostID == nil,
-           subagentSummaries(for: openID).contains(where: { $0.id == sessionID })
+           workerSummaries(for: openID).contains(where: { $0.id == sessionID })
         {
             let approvals = presentedApprovals(for: openID)
             if openApprovals != approvals { openApprovals = approvals }
@@ -11887,8 +11887,8 @@ public final class AppStore: ConflictArbiter {
         // …and the same change on the *sidebar* side, which needs it for every parent, not just an
         // open one: a blocked worker is hidden from the list, so its supervisor's row is the only
         // place the run can read as "waiting on you".
-        if approvalsChanged { refreshSubagentAttention(from: sessionID) }
-        // The Subagents panel's live line: what this worker is doing *right now*, folded out of the
+        if approvalsChanged { refreshWorkerAttention(from: sessionID) }
+        // The Workers panel's live line: what this worker is doing *right now*, folded out of the
         // batch we already have in hand. Workers only — a chat you're looking at narrates itself in
         // the transcript, and a value written per streamed chunk for every session would wake every
         // observer of the store for lines nobody reads. The fold keeps the existing value when the
@@ -13170,13 +13170,13 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Whether a chat announces its own cues. A subagent doesn't: its parent owns the
+    /// Whether a chat announces its own cues. A worker doesn't: its parent owns the
     /// user-facing sound and alarm for the whole fan-out — the worker has no sidebar row, and its
     /// requests are answered in the parent's composer, which carries the matching
-    /// `subagentApprovalCount` markers. Muting here is what keeps a blocked worker to one cue
+    /// `workerApprovalCount` markers. Muting here is what keeps a blocked worker to one cue
     /// (the parent's) instead of two, and a settling fan-out to one "done" instead of a burst.
     nonisolated static func announcesCue(for summary: SessionSummary) -> Bool {
-        !summary.isSubagent
+        !summary.isWorker
     }
 
     /// Classify the just-finished turn (asking vs. done) from the agent's last reply
@@ -13948,7 +13948,7 @@ public final class AppStore: ConflictArbiter {
             // shrinks that staleness window to ~nothing (and the sweep's own in-flight guard
             // fails closed if it loses the race anyway).
             await self.releaseCompletedSessionLocks(sessionID)
-            // A managed subagent owns one autonomous turn. A clean return is therefore Done, not
+            // A managed worker owns one autonomous turn. A clean return is therefore Done, not
             // an invitation for user input, regardless of whether its final report contains a
             // question or advisory next steps. This also bypasses the shared classifier queue:
             // several workers can finish together, and none should remain unclassified merely

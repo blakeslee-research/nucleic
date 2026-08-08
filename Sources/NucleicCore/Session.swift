@@ -70,31 +70,31 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Set when `parentRef` is another session's branch — the parent session's id. Drives the
     /// dependency tree and cascade (LOCKING §5). nil when the parent is a project branch.
     public var parentSessionID: SessionID?
-    /// Set when this session was spawned as a *subagent* by another session's MCP `nucleic_subagent`
+    /// Set when this session was spawned as a *worker* by another session's MCP `nucleic_worker`
     /// tool (Orchestra) — the value is the spawning (parent) session's id. Distinct from
     /// `parentSessionID`, which also marks ordinary nested forks and is `nil` for nvrsion sessions:
     /// this field means *only* "machine-spawned worker of session X". Drives hiding the worker from
-    /// the sidebar and listing it under its parent's Subagents panel. `nil` for a user-started chat.
+    /// the sidebar and listing it under its parent's Workers panel. `nil` for a user-started chat.
     public var spawnedBySessionID: SessionID?
-    /// The *root* of this subagent's spawn lineage — the top-level (user-started) chat every worker
-    /// in the tree ultimately descends from. A subagent may itself spawn subagents (Orchestra
+    /// The *root* of this worker's spawn lineage — the top-level (user-started) chat every worker
+    /// in the tree ultimately descends from. A worker may itself spawn workers (Orchestra
     /// nesting): `spawnedBySessionID` records the *direct* spawner, while this records the topmost
     /// supervisor, so the whole descendant tree — however deep — rolls up under the one root chat's
-    /// Subagents panel and tag. Set at spawn by inheriting the parent's root (or, for a direct
+    /// Workers panel and tag. Set at spawn by inheriting the parent's root (or, for a direct
     /// worker of a top-level chat, the parent's id). For a direct worker it equals
     /// `spawnedBySessionID`; for a deeper worker the two diverge. `nil` iff `spawnedBySessionID` is
-    /// (a user-started chat is its own root, not a subagent). Never `nil` while `spawnedBySessionID`
+    /// (a user-started chat is its own root, not a worker). Never `nil` while `spawnedBySessionID`
     /// is set. Like `spawnedBySessionID`, not carried on the wire (a remote summary reads `nil`).
     public var rootSpawnedBySessionID: SessionID?
     /// Placement inside an Orchestra delegation-plan sequence. Nil for ordinary workers and chats.
     /// Kept on the worker session (rather than only in the supervisor's tool result) so the
-    /// Subagents panel can render durable connected chains after a relaunch.
+    /// Workers panel can render durable connected chains after a relaunch.
     public var orchestraSequence: OrchestraSequencePlacement?
     /// Placement inside an independent Orchestra delegation-plan batch. Nil for ordinary workers,
-    /// direct subagent spawns, and sequence steps.
+    /// direct worker spawns, and sequence steps.
     public var orchestraBatch: OrchestraBatchPlacement?
     /// The exact task label an Orchestra worker was dispatched with, recorded at spawn and never
-    /// rewritten. It is the worker's identity: `AppStore.rebindOrchestraSubagent` re-binds a
+    /// rewritten. It is the worker's identity: `AppStore.rebindOrchestraWorker` re-binds a
     /// persisted worker chat only when the incoming `task` matches this, so a supervisor cannot
     /// recycle a worker's accumulated context for a second, merely-related task (LOCKING §11.6).
     /// Persisted rather than derived from `title` because the title is a display concern the user

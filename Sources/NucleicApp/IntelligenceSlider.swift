@@ -6,7 +6,7 @@ private func intelligenceShimmerPeriod(fraction: Double) -> Double {
     3.0 - 2.1 * fraction
 }
 
-/// The subagent constellation just beyond Max. It selects the existing Orchestra backend mode
+/// The worker constellation just beyond Max. It selects the existing Orchestra backend mode
 /// while keeping the single-agent capability level at Max.
 enum IntelligenceOrchestraTier: Int, CaseIterable, Identifiable {
     case orchestra
@@ -121,7 +121,7 @@ struct IntelligenceSlider: View {
     @Binding var level: IntelligenceLevel
     @Binding var orchestraTier: IntelligenceOrchestraTier?
     var enabled: Bool = true
-    /// The constellation remains visible only where subagent routing can actually run.
+    /// The constellation remains visible only where worker routing can actually run.
     var orchestraAvailable: Bool = false
     /// Off until the mounting composer has settled its first layout
     /// (`NewChatComposer.layoutAnimationsEnabled`) — the shimmer stays absent before that.
@@ -306,7 +306,7 @@ struct IntelligenceSlider: View {
             + "Command Option with an arrow key adjusts this from the message field. "
             + "Type slash override colon model dash level to lock a concrete selection."
         if orchestraAvailable {
-            hint += " The stop past Max is Orchestra, which fans work out to parallel subagents."
+            hint += " The stop past Max is Orchestra, which fans work out to parallel workers."
         }
         return hint
     }
@@ -323,7 +323,7 @@ struct IntelligenceSlider: View {
             + "(⌘⌥→/⌘⌥←) while typing. Type /override:<model>-<level> to lock a "
             + "concrete model and effort."
         if orchestraAvailable {
-            text += " The node past Max is Orchestra: parallel subagents."
+            text += " The node past Max is Orchestra: parallel workers."
         }
         return text
     }
