@@ -109,7 +109,7 @@ the app offers a like-for-like default on the other. The canonical list is
 
 ## MCP tool surface
 
-27 tools, served by the in-app MCP server. A host run reaches it over a bearer-token-gated
+31 tools, served by the in-app MCP server. A host run reaches it over a bearer-token-gated
 loopback HTTP port; a containerized run reaches it through an in-guest loopback bridge relayed
 over vsock to a host unix socket, so no gateway TCP is involved. By group:
 
@@ -126,6 +126,15 @@ over vsock to a host unix socket, so no gateway TCP is involved. By group:
 - **Mesh** — `nucleic_send_message`, `nucleic_subscribe_topic`, `nucleic_wait_for_message`.
 - **Session** — `nucleic_monitor` (event-driven wakeups), `nucleic_ask_user`,
   `nucleic_review_plan`.
+- **Project knowledge** — `nucleic_knowledge_search`, `nucleic_knowledge_get`,
+  `nucleic_knowledge_add`, `nucleic_knowledge_edit`.
+
+Every project gets a **knowledge graph**: typed entities with atomic observations, directed
+relations, and file anchors, in a per-project SQLite file outside every worktree — so concurrent
+sessions and worktrees share it instantly with no merge conflicts and no repo churn. Sessions are
+told to query it before a repo-wide grep, and to write back what they learned when it misses; a
+digest of it rides in the environment briefing. See
+[`docs/KNOWLEDGE_GRAPH.md`](docs/KNOWLEDGE_GRAPH.md).
 
 Handlers live in
 [`Sources/NucleicCore/Claude/MCPApprovalServer.swift`](Sources/NucleicCore/Claude/MCPApprovalServer.swift);

@@ -1,5 +1,10 @@
 import Foundation
 
+/// Reads the project knowledge graph's digest, already rendered as briefing text. `nil` means the
+/// digest could not be read this turn — the caller simply omits the section rather than blocking
+/// the run on a store that isn't answering.
+public typealias KnowledgeDigestProvider = @Sendable () async -> String?
+
 /// The hub for ONE session and the **single writer** of its state (RUNTIME §1-2).
 ///
 /// It consumes the backend's `AgentEvent` stream on one task, stamps each event
@@ -59,6 +64,14 @@ public actor SessionController {
     /// when supplied. The app supplies it unconditionally; the backend uses it to re-invoke this
     /// session as a fresh turn when an armed monitor fires. See `MonitorEventSink`.
     private let monitorEventSink: MonitorEventSink?
+    /// Project knowledge-graph tool bridge — exposed as `nucleic_knowledge_search` / `_get` /
+    /// `_add` / `_edit` on every run when supplied. The app supplies it for any chat on a real,
+    /// persisted project; a Scratch chat gets `nil` and sees none of the four tools.
+    private let knowledgeHandlers: KnowledgeToolHandlers?
+    /// Reads the project graph's digest for the environment briefing, rendered ready to append.
+    /// Supplied alongside ``knowledgeHandlers``; returns `nil` when the digest can't be read, which
+    /// simply omits the section for that turn.
+    private let knowledgeDigestProvider: KnowledgeDigestProvider?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
 
@@ -128,6 +141,8 @@ public actor SessionController {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
+        knowledgeHandlers: KnowledgeToolHandlers? = nil,
+        knowledgeDigestProvider: KnowledgeDigestProvider? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
         initialPendingApprovals: [ApprovalRequest] = [],
@@ -151,6 +166,8 @@ public actor SessionController {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
         self.monitorEventSink = monitorEventSink
+        self.knowledgeHandlers = knowledgeHandlers
+        self.knowledgeDigestProvider = knowledgeDigestProvider
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
         self.latestContextSwitchDividerSeq = initialHistory.last(
@@ -431,14 +448,23 @@ public actor SessionController {
     }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
-    /// nvrsion version-control guidance (when this chat edits the shared trunk), and — for an
-    /// Orchestra run — the standing prompt for its role (the supervisor's consent or the worker's
-    /// briefing). Re-applied on every start / resume because the CLI doesn't persist
+    /// nvrsion version-control guidance (when this chat edits the shared trunk), the project
+    /// knowledge-graph briefing (when this chat has a graph), and — for an Orchestra run — the
+    /// standing prompt for its role (the supervisor's consent or the worker's briefing).
+    /// Re-applied on every start / resume because the CLI doesn't persist
     /// `--append-system-prompt`, which keeps these in effect as the per-turn reminders.
-    private var appendedSystemPrompt: String? {
-        // Build + version-control guidance both describe this run's environment; join them as the
-        // `environment` paragraph(s) the orchestration combiner appends the role prompt after.
-        let environment = [environmentSystemPrompt, nvrsionSystemPrompt]
+    ///
+    /// `knowledgeBriefing` is passed in rather than read here because fetching the digest is
+    /// asynchronous and this is not: the callers take it at the same async point they prepare the
+    /// container spec (``knowledgeBriefingText()``).
+    private func appendedSystemPrompt(knowledgeBriefing: String? = nil) -> String? {
+        // Build + version-control guidance and the knowledge digest all describe this run's
+        // environment; join them as the `environment` paragraph(s) the orchestration combiner
+        // appends the role prompt after.
+        let environment = [
+            environmentSystemPrompt, nvrsionSystemPrompt,
+            Self.knowledgeSystemPrompt(briefing: knowledgeBriefing),
+        ]
             .compactMap { $0 }
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
@@ -446,6 +472,30 @@ public actor SessionController {
             environment: environment.isEmpty ? nil : environment,
             role: orchestraRole)
     }
+
+    /// The knowledge-graph paragraph of the environment briefing, or `nil` when there is nothing to
+    /// say. `KnowledgeDigest.renderBriefing()` already names the tools and carries the doctrine —
+    /// including for an empty graph, which is exactly the case that most needs telling — so this
+    /// adds no framing of its own beyond making the paragraph its own block. A `nil` or blank
+    /// briefing (the digest fetch failed) omits the section entirely; nothing here can throw or
+    /// block a turn.
+    static func knowledgeSystemPrompt(briefing: String?) -> String? {
+        guard let briefing, !briefing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return briefing
+    }
+
+    /// Fetch this turn's knowledge briefing, or `nil` when the session has no graph or the store
+    /// doesn't answer in time. Bounded by ``knowledgeDigestTimeout`` for the same reason the
+    /// provider swallows its errors: a wedged SQLite handle must cost the briefing a paragraph, not
+    /// cost the user their turn.
+    private func knowledgeBriefingText() async -> String? {
+        guard knowledgeHandlers != nil, let knowledgeDigestProvider else { return nil }
+        return await withTimeout(Self.knowledgeDigestTimeout) { await knowledgeDigestProvider() }
+    }
+
+    /// How long a turn will wait on the knowledge digest before starting without it.
+    static let knowledgeDigestTimeout: TimeInterval = 3
 
     /// Whether this chat edits the project's shared **nvrsion** trunk (NVRSION) rather than a
     /// private per-session worktree — its working dir *is* the trunk. Mirrors
@@ -1280,6 +1330,9 @@ public actor SessionController {
         }
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        // The same async seam the container spec uses: the knowledge digest is read once per turn,
+        // here, and threaded into the (synchronous) briefing assembly below.
+        let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else {
             // Abandoning the turn after reopening the fan-out above: with no run to feed them,
@@ -1313,8 +1366,9 @@ public actor SessionController {
             orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            knowledge: knowledgeHandlers,
             monitorEventSink: monitorEventSink,
-            appendSystemPrompt: appendedSystemPrompt)
+            appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         // The user's turn is already in the transcript (echoed above, before the preparation
         // awaits), so nothing is injected here.
         consume(backend.start(run), injectingUserChunk: nil)
@@ -1332,6 +1386,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
         let spec = ResumeSpec(
@@ -1355,8 +1410,9 @@ public actor SessionController {
             orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            knowledge: knowledgeHandlers,
             monitorEventSink: monitorEventSink,
-            appendSystemPrompt: appendedSystemPrompt)
+            appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         consume(backend.resume(spec), injectingUserChunk: nil)
     }
 
@@ -1516,6 +1572,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
         if let backendSessionID = session.backendSessionID {
@@ -1539,8 +1596,9 @@ public actor SessionController {
                 orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                knowledge: knowledgeHandlers,
                 monitorEventSink: monitorEventSink,
-                appendSystemPrompt: appendedSystemPrompt)
+                appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
             // No turn has run yet → this message starts the session.
@@ -1564,8 +1622,9 @@ public actor SessionController {
                 orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                knowledge: knowledgeHandlers,
                 monitorEventSink: monitorEventSink,
-                appendSystemPrompt: appendedSystemPrompt)
+                appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.start(run), injectingUserChunk: nil)
         }
     }

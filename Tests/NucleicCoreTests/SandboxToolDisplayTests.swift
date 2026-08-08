@@ -326,6 +326,99 @@ struct SandboxToolDisplayTests {
         #expect(SandboxToolDisplay.gerund(for: "nucleic_monitor") == "Arming a monitor…")
     }
 
+    // MARK: - Project knowledge
+
+    /// The knowledge quartet is named in both forms like every other tool. Spelled as wire names
+    /// here, the way the other tools' assertions are, so a constant renamed out from under the
+    /// display layer still fails this test.
+    @Test func knowledgeToolsReadAsProjectKnowledge() {
+        #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_knowledge_search")
+            == "Search project knowledge")
+        #expect(SandboxToolDisplay.label(for: "nucleic_knowledge_get") == "Read project knowledge")
+        #expect(SandboxToolDisplay.label(for: "nucleic_knowledge_add") == "Add project knowledge")
+        #expect(SandboxToolDisplay.label(for: "nucleic_knowledge_edit") == "Edit project knowledge")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_knowledge_search")
+            == "Searching project knowledge…")
+        #expect(SandboxToolDisplay.gerund(for: "mcp__nucleic__nucleic_knowledge_add")
+            == "Adding to project knowledge…")
+        #expect(SandboxToolDisplay.icon(for: "nucleic_knowledge_get")
+            == "point.3.connected.trianglepath.dotted")
+    }
+
+    /// All four share one bucket the way `Edit`/`MultiEdit` do, so a turn that searches, reads and
+    /// then writes back reads as one run against one store rather than four unrelated families.
+    @Test func knowledgeToolsShareOneFamily() {
+        let keys = ["nucleic_knowledge_search", "nucleic_knowledge_get", "nucleic_knowledge_add",
+                    "nucleic_knowledge_edit"].compactMap { SandboxToolDisplay.family(for: $0)?.key }
+        #expect(keys == ["knowledge", "knowledge", "knowledge", "knowledge"])
+        #expect(SandboxToolDisplay.family(for: "nucleic_knowledge_add")?.verb
+            == "Added project knowledge")
+    }
+
+    /// Each of the four surfaces the argument that says what the call does: the query (with the
+    /// documented empty-query overview named rather than left blank), the entities asked for, and —
+    /// for the writes, whose payload is arrays — how much is being written.
+    @Test func knowledgeDetailsShowTheSubject() {
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_search", input: .object(["query": .string("retry policy")]))
+            == "retry policy")
+        // An absent or blank query is the overview request, not a malformed search.
+        #expect(SandboxToolDisplay.detail(for: "nucleic_knowledge_search", input: .object([:]))
+            == "overview")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_search", input: .object(["query": .string("  ")])) == "overview")
+        #expect(SandboxToolDisplay.detail(
+            for: "mcp__nucleic__nucleic_knowledge_get",
+            input: .object(["names": .array([.string("Retry policy"), .string("Backoff")])]))
+            == "Retry policy, Backoff")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_get", input: .object([:])) == nil)
+        // Observations nested under an entity count too, so a nested add doesn't read as writing none.
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_add",
+            input: .object([
+                "entities": .array([
+                    .object(["name": .string("Retry policy"),
+                             "observations": .array([.string("o1"), .string("o2")])]),
+                    .object(["name": .string("Backoff")]),
+                ]),
+                "relations": .array([.object(["from": .string("a"), "to": .string("b")])]),
+            ]))
+            == "2 entities, 2 observations, 1 relation")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_add",
+            input: .object(["anchors": .array([.object(["path": .string("a.swift")])])]))
+            == "1 anchor")
+        // Anchors nested under an entity are the only place the tool schema puts them, so they have
+        // to count — and they add to any top-level bucket rather than replacing it.
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_add",
+            input: .object([
+                "entities": .array([
+                    .object(["name": .string("Retry policy"),
+                             "anchors": .array([
+                                .object(["path": .string("a.swift")]),
+                                .object(["path": .string("b.swift")]),
+                             ])]),
+                    .object(["name": .string("Backoff"),
+                             "anchors": .array([.object(["path": .string("c.swift")])])]),
+                ]),
+                "anchors": .array([.object(["path": .string("d.swift")])]),
+            ]))
+            == "2 entities, 4 anchors")
+        #expect(SandboxToolDisplay.detail(for: "nucleic_knowledge_add", input: .object([:])) == nil)
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_edit",
+            input: .object(["renames": .array([.object(["from": .string("a")])]),
+                            "delete_observations": .array([.string("o1"), .string("o2")])]))
+            == "3 operations")
+        #expect(SandboxToolDisplay.detail(
+            for: "nucleic_knowledge_edit",
+            input: .object(["renames": .array([.object(["from": .string("a")])])]))
+            == "1 operation")
+        #expect(SandboxToolDisplay.detail(for: "nucleic_knowledge_edit", input: .object([:])) == nil)
+    }
+
     /// The backstop against a new tool shipping as a raw `mcp__nucleic__…` row: every tool the
     /// approval server advertises must have all four presentations. `approve` is excluded (it is the
     /// gate itself, never rendered as a call) and so is `host_exec`, which has its own card.
@@ -354,6 +447,10 @@ struct SandboxToolDisplayTests {
             MCPApprovalServer.qualifiedMeshWaitForMessageToolName,
             MCPApprovalServer.qualifiedMonitorToolName,
             MCPApprovalServer.qualifiedCopyArtifactToolName,
+            MCPApprovalServer.qualifiedKnowledgeSearchToolName,
+            MCPApprovalServer.qualifiedKnowledgeGetToolName,
+            MCPApprovalServer.qualifiedKnowledgeAddToolName,
+            MCPApprovalServer.qualifiedKnowledgeEditToolName,
         ]
         for tool in tools {
             #expect(SandboxToolDisplay.label(for: tool) != nil, "\(tool) has no label")
@@ -367,7 +464,8 @@ struct SandboxToolDisplayTests {
 
     /// Family keys are what group a run of calls into one headline — two tools sharing a key by
     /// accident would silently merge unrelated work under one verb. (`nucleic_subagent` shares
-    /// `Task`'s bucket on purpose; that pairing is pinned by its own test below.)
+    /// `Task`'s bucket on purpose, and the four knowledge tools share one of their own; both
+    /// pairings are pinned by their own tests, so only one knowledge tool stands in here.)
     @Test func familyKeysAreDistinct() {
         let keys = [
             "mac_vm_exec", "mac_vm_control", "mac_vm_computer", "mac_vm_clear_notifications",
@@ -378,6 +476,7 @@ struct SandboxToolDisplayTests {
             "nucleic_send_message", "nucleic_subscribe_topic", "nucleic_wait_for_message",
             "nucleic_monitor",
             "copy_artifact",
+            "nucleic_knowledge_search",
         ].compactMap { SandboxToolDisplay.family(for: $0)?.key }
         #expect(Set(keys).count == keys.count)
     }

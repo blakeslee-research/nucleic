@@ -395,6 +395,59 @@ public struct TodoGroup: Identifiable, Sendable, Equatable {
     }
 }
 
+/// Builds a session's knowledge-graph bridge: the four `nucleic_knowledge_*` tool closures the
+/// backend exposes, and the digest fetch the environment briefing reads.
+///
+/// Free-standing — and taking store *resolution* as a closure rather than reaching for
+/// ``KnowledgeStoreManager/shared`` itself — so the wiring AppStore installs is the wiring the
+/// tests exercise, without standing up an AppStore. Resolution is deferred to each call rather
+/// than done once at session creation: opening a project's SQLite file is not something making a
+/// chat should block on, and a store that refuses to open then surfaces as a readable `.failed`
+/// tool result instead of a session born without its tools.
+enum KnowledgeWiring {
+    /// Hands back the project's store, opening (and migrating) it on first use.
+    typealias StoreResolver = @Sendable () async throws -> KnowledgeStore
+
+    /// The four tool closures for one session. None of them throw: a store failure becomes
+    /// `.failed(message:)`, because the MCP server serializes whatever comes back and an agent
+    /// deserves a readable tool result rather than a transport error. Adds and edits carry
+    /// `sessionID` so every observation and relation records who learned it.
+    static func handlers(
+        resolveStore: @escaping StoreResolver, sessionID: SessionID
+    ) -> KnowledgeToolHandlers {
+        let session = sessionID.rawValue
+        return KnowledgeToolHandlers(
+            search: { request in
+                do { return .result(try await resolveStore().search(request)) }
+                catch { return .failed(message: "\(error)") }
+            },
+            get: { request in
+                do { return .result(try await resolveStore().get(request)) }
+                catch { return .failed(message: "\(error)") }
+            },
+            add: { request in
+                do { return .result(try await resolveStore().add(request, sessionID: session)) }
+                catch { return .failed(message: "\(error)") }
+            },
+            edit: { request in
+                do { return .result(try await resolveStore().edit(request, sessionID: session)) }
+                catch { return .failed(message: "\(error)") }
+            })
+    }
+
+    /// The briefing text for the session environment, or `nil` when the digest can't be read. Nil
+    /// means "say nothing this turn": the briefing is re-applied on every start/resume, so a
+    /// momentary failure costs one turn's section rather than the run.
+    static func digestProvider(
+        resolveStore: @escaping StoreResolver
+    ) -> KnowledgeDigestProvider {
+        {
+            do { return try await resolveStore().digest().renderBriefing() }
+            catch { return nil }
+        }
+    }
+}
+
 /// The top-level UI state and object-graph root (RUNTIME §1). `@MainActor` +
 /// `@Observable`: it owns the projects/session list and spawns/owns a
 /// `SessionController` per live session, observing each one's canonical event
@@ -3405,6 +3458,32 @@ public final class AppStore: ConflictArbiter {
         return (messages, messagesByDay, tokens, tokensByDay)
     }
 
+    /// The knowledge-graph bridge for one session: the four tool closures, and the digest the
+    /// environment briefing reads. `(nil, nil)` means this chat sees no knowledge tools and no
+    /// briefing section.
+    ///
+    /// Eligibility is a property of the *project*, not the chat: every session on a real,
+    /// persisted project gets the graph — Orchestra workers included, since a worker runs on its
+    /// supervisor's project and what it learns belongs in the same graph. The one exclusion is the
+    /// reserved ephemeral pseudo-project (``ephemeralProjectID``), which has no DB row and whose
+    /// chats are throwaway scratch dirs: handing them a store would accrue one orphan graph per
+    /// Scratch window, filed under a project that does not exist and that nothing ever deletes.
+    ///
+    /// The store is resolved lazily inside the closures (see ``KnowledgeWiring``), so creating a
+    /// session never waits on — or fails from — opening the project's SQLite file.
+    func knowledgeWiring(
+        for sessionID: SessionID, in project: Project
+    ) -> (handlers: KnowledgeToolHandlers?, digest: KnowledgeDigestProvider?) {
+        guard project.id != Self.ephemeralProjectID else { return (nil, nil) }
+        let projectID = project.id
+        let resolveStore: KnowledgeWiring.StoreResolver = {
+            try await KnowledgeStoreManager.shared.store(for: projectID)
+        }
+        return (
+            KnowledgeWiring.handlers(resolveStore: resolveStore, sessionID: sessionID),
+            KnowledgeWiring.digestProvider(resolveStore: resolveStore))
+    }
+
     private func reconstructController(
         for session: Session, in project: Project, events: [AgentEvent],
         pendingApprovals: [ApprovalRequest] = []
@@ -3422,6 +3501,7 @@ public final class AppStore: ConflictArbiter {
                 baseSHA: baseSHA, createdAt: session.createdAt)
         }
         let orchestra = restoredOrchestraHandlers(for: session, in: project)
+        let knowledge = knowledgeWiring(for: session.id, in: project)
         return SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
@@ -3436,6 +3516,8 @@ public final class AppStore: ConflictArbiter {
             orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
+            knowledgeHandlers: knowledge.handlers,
+            knowledgeDigestProvider: knowledge.digest,
             claudeCredentialBroker: claudeCredentialBroker,
             initialHistory: events, initialPendingApprovals: pendingApprovals, now: now)
     }
@@ -4362,6 +4444,11 @@ public final class AppStore: ConflictArbiter {
             try? await meshDispatchStore?.removeMeshDispatches(projectID: id)
             await refreshQueuedDispatchCount()
             projectDescriptorCache[id] = nil
+            // The project's knowledge graph is its own artifact in its own data directory, so it
+            // goes with the project. Deletion only — archiving keeps the graph, which is the whole
+            // point of unarchiving. Best-effort inside the manager: a file that won't unlink must
+            // not abort the delete.
+            await KnowledgeStoreManager.shared.removeStore(for: id)
             // A Nucleic Control repo lives entirely inside `~/.nucleic/control/` — Nucleic owns
             // that tree, so deleting the project removes its directory and everything under it
             // (the `.nucleic/worktrees` checkouts included). Re-check the canonical path is
@@ -9016,6 +9103,9 @@ public final class AppStore: ConflictArbiter {
         } else {
             askSupervisorHandler = nil
         }
+        // Project knowledge graph: the four `nucleic_knowledge_*` tools plus the digest the
+        // environment briefing carries. Absent for a Scratch chat — see `knowledgeWiring`.
+        let knowledge = knowledgeWiring(for: sessionID, in: project)
         let controller = SessionController(
             session: session, backend: backendFactory(session), transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
@@ -9030,6 +9120,8 @@ public final class AppStore: ConflictArbiter {
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
             monitorEventSink: monitorEventSink(for: sessionID),
+            knowledgeHandlers: knowledge.handlers,
+            knowledgeDigestProvider: knowledge.digest,
             claudeCredentialBroker: claudeCredentialBroker, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"

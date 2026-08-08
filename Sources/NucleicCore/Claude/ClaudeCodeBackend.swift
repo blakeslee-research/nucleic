@@ -1142,6 +1142,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 subscribe: { topic in await mesh.subscribe(topic) },
                 waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
         }
+        // Project knowledge-graph bridge: `nucleic_knowledge_search` / `_get` / `_add` / `_edit`.
+        // One registration serves all four, so a session either has the project's graph or has none
+        // of the tools. Present only when the app wired this run to a project-backed store.
+        if let knowledge = run.knowledge {
+            await server.registerKnowledge(token: token, handlers: knowledge)
+        }
         // Monitor bridge: `nucleic_monitor` — arm a background watch whose output re-invokes this
         // session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
         // Present whenever the host wired an event sink. Capture how to spawn the watch in the same
@@ -1172,7 +1178,15 @@ public actor ClaudeCodeBackend: AgentBackend {
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
         var args = ["--resume", resume.backendSessionID]
         if resume.fork { args.append("--fork-session") }
-        let run = RunSpec(
+        return makeStream(run: Self.runSpec(forResume: resume), resumeArgs: args)
+    }
+
+    /// The `RunSpec` a resumed turn runs as. Every capability the CLI does not persist across
+    /// `--resume` has to be re-derived from the `ResumeSpec` here, so this mapping is the resume
+    /// path's whole contract with the launch-argument assembly below; it is a separate function so
+    /// tests can assert on it without spawning a CLI.
+    static func runSpec(forResume resume: ResumeSpec) -> RunSpec {
+        RunSpec(
             sessionID: resume.sessionID,
             worktree: resume.worktree,
             prompt: resume.prompt ?? AgentInput(parts: []),
@@ -1196,9 +1210,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            knowledge: resume.knowledge,
             monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
-        return makeStream(run: run, resumeArgs: args)
+    }
+
+    /// The knowledge-graph tool names a run contributes to `--allowedTools`.
+    ///
+    /// Gated on the same `run.knowledge` condition as the single `registerKnowledge` call, so the
+    /// advertised set and the allowlist can never disagree. Re-applied on every turn — including
+    /// resumed ones — because the CLI does not persist `--allowedTools` across `--resume`.
+    static func knowledgeAllowedToolNames(for run: RunSpec) -> [String] {
+        guard run.knowledge != nil else { return [] }
+        return [
+            MCPApprovalServer.qualifiedKnowledgeSearchToolName,
+            MCPApprovalServer.qualifiedKnowledgeGetToolName,
+            MCPApprovalServer.qualifiedKnowledgeAddToolName,
+            MCPApprovalServer.qualifiedKnowledgeEditToolName,
+        ]
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -1677,6 +1706,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                 allowedTools.append(MCPApprovalServer.qualifiedMeshSubscribeTopicToolName)
                 allowedTools.append(MCPApprovalServer.qualifiedMeshWaitForMessageToolName)
             }
+            // Knowledge-graph tools — pre-allowed with no gating (they only touch the app-owned
+            // per-project store). Gated on the same `run.knowledge` condition as the single
+            // registration above, so the advertised set and the allowlist can never disagree.
+            allowedTools += Self.knowledgeAllowedToolNames(for: run)
             // Pre-allow `nucleic_monitor` so an arm request reaches our handler directly (it only
             // starts a benign, agent-chosen watch; the handler is the sole gate). Re-applied each
             // turn since the CLI doesn't persist `--allowedTools` across `--resume`.

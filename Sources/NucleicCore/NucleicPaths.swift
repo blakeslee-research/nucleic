@@ -75,6 +75,19 @@ public enum NucleicPaths {
         dataRoot.appendingPathComponent("Secrets", isDirectory: true)
     }
 
+    /// Per-project state that is too big, too churny, or too project-specific to live in the
+    /// shared metadata store — currently each project's knowledge graph. One directory per
+    /// project id, so removing a project is a single recursive delete.
+    public static var projectsDirectory: URL {
+        dataRoot.appendingPathComponent("projects", isDirectory: true)
+    }
+
+    /// This project's data directory. Takes the raw project id (a generated opaque string), so
+    /// the caller's `ProjectID` type doesn't have to be imported here.
+    public static func projectDataDirectory(for projectID: String) -> URL {
+        projectsDirectory.appendingPathComponent(projectID, isDirectory: true)
+    }
+
     /// The platform's Application Support base. Falls back to the temp dir on the (effectively
     /// impossible) empty-search-path case rather than trapping on `[0]` the way the inline call
     /// sites did — a headless host must not crash at startup over a path lookup.

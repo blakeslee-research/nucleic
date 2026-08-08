@@ -78,6 +78,12 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.meshSubscribeTopicToolName:      "Mesh topic"
         case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message"
         case MCPApprovalServer.monitorToolName:                 "Monitor"
+        // "project knowledge" rather than "knowledge graph" — the graph is an implementation
+        // detail, what the user cares about is that it's this project's.
+        case MCPApprovalServer.knowledgeSearchToolName:         "Search project knowledge"
+        case MCPApprovalServer.knowledgeGetToolName:            "Read project knowledge"
+        case MCPApprovalServer.knowledgeAddToolName:            "Add project knowledge"
+        case MCPApprovalServer.knowledgeEditToolName:           "Edit project knowledge"
         default:                                                 nil
         }
     }
@@ -127,6 +133,12 @@ public enum SandboxToolDisplay {
         // Arming returns immediately — the watch itself runs outside the turn — so this is a
         // moment, not a wait.
         case MCPApprovalServer.monitorToolName:                 "Arming a monitor…"
+        // All four are local reads and writes against the project's own store — none of them waits
+        // on anything, so they read as momentary work rather than as a block.
+        case MCPApprovalServer.knowledgeSearchToolName:         "Searching project knowledge…"
+        case MCPApprovalServer.knowledgeGetToolName:            "Reading project knowledge…"
+        case MCPApprovalServer.knowledgeAddToolName:            "Adding to project knowledge…"
+        case MCPApprovalServer.knowledgeEditToolName:           "Editing project knowledge…"
         default:                                                 nil
         }
     }
@@ -162,6 +174,14 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.meshSubscribeTopicToolName:      ("meshsubscribe", "Subscribed to a topic")
         case MCPApprovalServer.meshWaitForMessageToolName:      ("meshwait", "Waited for a mesh message")
         case MCPApprovalServer.monitorToolName:                 ("monitor", "Armed a monitor")
+        // One bucket for all four, the way `Edit`/`MultiEdit`/`NotebookEdit` share "edit": a turn
+        // that searches, reads and then writes back is one piece of work on one store, and reads as
+        // one headline. A mixed run takes the first call's verb, which is the same trade the edit
+        // family already makes.
+        case MCPApprovalServer.knowledgeSearchToolName:         ("knowledge", "Searched project knowledge")
+        case MCPApprovalServer.knowledgeGetToolName:            ("knowledge", "Read project knowledge")
+        case MCPApprovalServer.knowledgeAddToolName:            ("knowledge", "Added project knowledge")
+        case MCPApprovalServer.knowledgeEditToolName:           ("knowledge", "Edited project knowledge")
         default:                                                 nil
         }
     }
@@ -196,6 +216,12 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.meshSubscribeTopicToolName:      "dot.radiowaves.left.and.right"
         case MCPApprovalServer.meshWaitForMessageToolName:      "tray.and.arrow.down"
         case MCPApprovalServer.monitorToolName:                 "waveform.path.ecg"
+        // The read pair carries the graph glyph — the connected nodes are the store itself — and the
+        // write pair carries what it does to it, so a write never looks like a lookup.
+        case MCPApprovalServer.knowledgeSearchToolName:         "magnifyingglass"
+        case MCPApprovalServer.knowledgeGetToolName:            "point.3.connected.trianglepath.dotted"
+        case MCPApprovalServer.knowledgeAddToolName:            "note.text.badge.plus"
+        case MCPApprovalServer.knowledgeEditToolName:           "square.and.pencil"
         default:                                                 nil
         }
     }
@@ -307,6 +333,22 @@ public enum SandboxToolDisplay {
 
         case MCPApprovalServer.monitorToolName:
             return monitorSummary(input)
+
+        // The query is the whole call. An empty one isn't a degenerate search — it's the documented
+        // way to ask for the overview — so it says so rather than going blank.
+        case MCPApprovalServer.knowledgeSearchToolName:
+            return arg("query").map(singleLine) ?? "overview"
+
+        case MCPApprovalServer.knowledgeGetToolName:
+            return entityNames(input)
+
+        // Writes are shaped as arrays, so the row is what they add rather than the first element of
+        // whichever array happened to be non-empty.
+        case MCPApprovalServer.knowledgeAddToolName:
+            return addSummary(input)
+
+        case MCPApprovalServer.knowledgeEditToolName:
+            return editSummary(input)
 
         default:
             return nil
@@ -479,6 +521,53 @@ public enum SandboxToolDisplay {
         if let command = arg("command") { return "$ \(singleLine(command))" }
         if let url = input["ws"]?["url"]?.stringValue, !url.isEmpty { return url }
         return nil
+    }
+
+    /// The entities a `nucleic_knowledge_get` asked for, joined — the names *are* the call. Accepts
+    /// either the array or a lone `name`, since fetching one entity is the common case.
+    private static func entityNames(_ input: JSONValue) -> String? {
+        let names = (input["names"]?.arrayValue ?? [])
+            .compactMap { ($0.stringValue ?? $0["name"]?.stringValue) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !names.isEmpty else {
+            guard let name = input["name"]?.stringValue else { return nil }
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return clip(names.joined(separator: ", "), limit: 60)
+    }
+
+    /// What a write puts into the graph — "2 entities, 3 relations" — counted per bucket, since the
+    /// arrays are the payload and a single name plucked out of one of them would misrepresent the
+    /// rest. Observations carried inside an entity count toward the observation total, so an add
+    /// that nests them doesn't read as if it wrote none — and so do anchors, which the tool schema
+    /// only ever nests, so counting the top-level bucket alone would report every anchor as zero.
+    private static func addSummary(_ input: JSONValue) -> String? {
+        let entities = input["entities"]?.arrayValue ?? []
+        let nested = entities.reduce(0) { $0 + ($1["observations"]?.arrayValue?.count ?? 0) }
+        let nestedAnchors = entities.reduce(0) { $0 + ($1["anchors"]?.arrayValue?.count ?? 0) }
+        let buckets: [(singular: String, plural: String, count: Int)] = [
+            ("entity", "entities", entities.count),
+            ("observation", "observations",
+             (input["observations"]?.arrayValue?.count ?? 0) + nested),
+            ("relation", "relations", input["relations"]?.arrayValue?.count ?? 0),
+            ("anchor", "anchors",
+             (input["anchors"]?.arrayValue?.count ?? 0) + nestedAnchors),
+        ]
+        let parts = buckets.filter { $0.count > 0 }
+            .map { "\($0.count) \($0.count == 1 ? $0.singular : $0.plural)" }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
+    /// An edit as how much it changes — "3 operations". The call carries several independent buckets
+    /// (renames, observation updates, deletions), and which of them a mixed edit used says less in a
+    /// one-line row than how many changes are about to land, so they're summed.
+    private static func editSummary(_ input: JSONValue) -> String? {
+        let operations = (input.objectValue ?? [:]).values
+            .reduce(0) { $0 + ($1.arrayValue?.count ?? 0) }
+        guard operations > 0 else { return nil }
+        return "\(operations) operation\(operations == 1 ? "" : "s")"
     }
 
     /// A VM lifecycle op as a phrase rather than a bare verb, so "suspend" reads as an action

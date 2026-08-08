@@ -2573,3 +2573,410 @@ import Testing
         #expect(MacVMAgentWire.ShellEvents.decodeBatches(base64: "not valid base64!!!").isEmpty)
     }
 }
+
+/// The four `nucleic_knowledge_*` tools: one registration gates all of them, the wire shapes come
+/// straight from ``KnowledgeTypes``, and the argument parsers are exercised on their own so a
+/// snake_case slip or a lenient-drop regression fails here rather than in an agent's tool call.
+@Suite struct MCPKnowledgeToolTests {
+    func post(_ body: JSONValue, port: UInt16, token: String?) async throws -> (
+        status: Int, body: JSONValue?
+    ) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mcp")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try body.encodedData()
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        return (status, try? JSONValue(parsing: data))
+    }
+
+    private static let toolNames = [
+        "nucleic_knowledge_search", "nucleic_knowledge_get",
+        "nucleic_knowledge_add", "nucleic_knowledge_edit",
+    ]
+
+    /// Records the request each closure saw, so the routing assertions can prove the *call* reached
+    /// the right closure rather than merely that some JSON came back.
+    private actor Seen {
+        var search: KnowledgeSearchRequest?
+        var get: KnowledgeGetRequest?
+        var add: KnowledgeAddRequest?
+        var edit: KnowledgeEditRequest?
+        func record(_ v: KnowledgeSearchRequest) { search = v }
+        func record(_ v: KnowledgeGetRequest) { get = v }
+        func record(_ v: KnowledgeAddRequest) { add = v }
+        func record(_ v: KnowledgeEditRequest) { edit = v }
+    }
+
+    private func stubHandlers(seen: Seen) -> KnowledgeToolHandlers {
+        KnowledgeToolHandlers(
+            search: { request in
+                await seen.record(request)
+                return .result(KnowledgeSearchResult(matches: [], totalEntityCount: 12))
+            },
+            get: { request in
+                await seen.record(request)
+                return .result(
+                    KnowledgeGetResult(entries: [
+                        .notFound(name: "MergeQeue", suggestions: ["MergeQueue"])
+                    ]))
+            },
+            add: { request in
+                await seen.record(request)
+                return .result(
+                    KnowledgeAddResult(
+                        createdEntities: ["MergeQueue"], autoCreatedEntities: ["WorktreeMerge"],
+                        addedObservations: 2, skippedDuplicateObservations: 1, addedRelations: 1,
+                        addedAnchors: 1))
+            },
+            edit: { request in
+                await seen.record(request)
+                return .result(
+                    KnowledgeEditResult(outcomes: [.applied(description: "renamed A -> B")]))
+            })
+    }
+
+    @Test func advertisesAndServesKnowledgeToolsOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // (a) A token with no knowledge registration: none of the four are advertised, and a direct
+        // call to each comes back as the contract's `denied` envelope rather than an RPC error.
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        for name in Self.toolNames { #expect(!plainNames.contains(name)) }
+
+        let denied = #"{"denied":true,"message":"Project knowledge tools are not enabled in this session."}"#
+        for (index, name) in Self.toolNames.enumerated() {
+            let refused = try await post(
+                [
+                    "jsonrpc": "2.0", "id": .number(Double(10 + index)), "method": "tools/call",
+                    "params": ["name": .string(name), "arguments": ["names": ["X"]]],
+                ], port: port, token: "plain")
+            #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue == denied)
+        }
+
+        // (b) After registerKnowledge all four are advertised, search/get carry readOnlyHint, and
+        // calls route to the matching closure.
+        let seen = Seen()
+        await server.register(token: "kg") { _ in .deny(message: "n/a") }
+        await server.registerKnowledge(token: "kg", handlers: stubHandlers(seen: seen))
+
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "kg")
+        let tools = list.body?["result"]?["tools"]?.arrayValue ?? []
+        let names = tools.compactMap { $0["name"]?.stringValue }
+        for name in Self.toolNames { #expect(names.contains(name)) }
+
+        func tool(_ name: String) -> JSONValue? { tools.first { $0["name"]?.stringValue == name } }
+        // Reading the graph is read-only, so the CLI may run it beside sibling calls; writing is not.
+        #expect(tool("nucleic_knowledge_search")?["annotations"]?["readOnlyHint"]?.boolValue == true)
+        #expect(tool("nucleic_knowledge_get")?["annotations"]?["readOnlyHint"]?.boolValue == true)
+        #expect(tool("nucleic_knowledge_add")?["annotations"] == nil)
+        #expect(tool("nucleic_knowledge_edit")?["annotations"] == nil)
+        // The doctrine that makes the graph worth having must survive into the advertised text.
+        let searchDescription = tool("nucleic_knowledge_search")?["description"]?.stringValue ?? ""
+        #expect(searchDescription.contains("QUERY THIS FIRST"))
+        #expect(searchDescription.contains("nucleic_knowledge_add"))
+        #expect(tool("nucleic_knowledge_get")?["inputSchema"]?["required"] == .array([.string("names")]))
+
+        // search: snake_case arguments land on the request, and the reply is the contract's wire shape.
+        let search = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_search",
+                    "arguments": [
+                        "query": "merge queue", "entity_type": "component",
+                        "path": "Sources/NucleicCore", "limit": 5,
+                    ],
+                ],
+            ], port: port, token: "kg")
+        #expect(search.status == 200)
+        let seenSearch = await seen.search
+        #expect(
+            seenSearch
+                == KnowledgeSearchRequest(
+                    query: "merge queue", entityType: "component", path: "Sources/NucleicCore",
+                    limit: 5))
+        #expect(
+            search.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"match_count":0,"matches":[],"ok":true,"total_entity_count":12}"#)
+
+        // get: the pinned end-to-end wire string, including the not-found + suggestions shape.
+        let get = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_get",
+                    "arguments": ["names": ["MergeQeue", "  "]],
+                ],
+            ], port: port, token: "kg")
+        let seenGet = await seen.get
+        #expect(seenGet == KnowledgeGetRequest(names: ["MergeQeue"]))
+        #expect(
+            get.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"entities":[{"found":false,"name":"MergeQeue","suggestions":["MergeQueue"]}],"ok":true}"#)
+
+        // add: entities + relations thread through, and the counts round-trip on the wire.
+        let add = try await post(
+            [
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_add",
+                    "arguments": [
+                        "entities": [
+                            [
+                                "name": "MergeQueue", "type": "component",
+                                "observations": ["Serializes worktree merges."],
+                                "anchors": [["path": "Sources/NucleicCore/MergeQueue.swift"]],
+                            ]
+                        ],
+                        "relations": [
+                            ["from": "MergeQueue", "to": "WorktreeMerge", "type": "serializes"]
+                        ],
+                    ],
+                ],
+            ], port: port, token: "kg")
+        let seenAdd = await seen.add
+        #expect(seenAdd?.entities.first?.name == "MergeQueue")
+        #expect(seenAdd?.relations == [
+            KnowledgeRelationUpsert(from: "MergeQueue", to: "WorktreeMerge", type: "serializes")
+        ])
+        #expect(
+            add.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"added_anchors":1,"added_observations":2,"added_relations":1,"auto_created_entities":["WorktreeMerge"],"created_entities":["MergeQueue"],"existing_entities":[],"ok":true,"skipped_duplicate_observations":1,"skipped_duplicate_relations":0}"#)
+
+        // edit: a readable operation reaches the closure and the per-operation outcome comes back.
+        let edit = try await post(
+            [
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": [
+                        "operations": [["op": "rename_entity", "name": "A", "new_name": "B"]]
+                    ],
+                ],
+            ], port: port, token: "kg")
+        let seenEdit = await seen.edit
+        #expect(seenEdit
+            == KnowledgeEditRequest(operations: [.renameEntity(name: "A", newName: "B")]))
+        #expect(
+            edit.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"applied_count":1,"failed_count":0,"ok":true,"operations":[{"description":"renamed A -> B","ok":true}]}"#)
+    }
+
+    /// A batch whose operations are ALL unreadable must never reach the store as an empty request —
+    /// `{"ok":true,"applied_count":0}` would read to the agent as "nothing needed doing".
+    @Test func knowledgeEditDeniesABatchWithNoReadableOperations() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let seen = Seen()
+        await server.register(token: "kg") { _ in .deny(message: "n/a") }
+        await server.registerKnowledge(token: "kg", handlers: stubHandlers(seen: seen))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": [
+                        "operations": [
+                            ["op": "teleport_entity", "name": "A"],
+                            ["op": "rename_entity", "name": "A"],
+                        ]
+                    ],
+                ],
+            ], port: port, token: "kg")
+        #expect(
+            call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"denied":true,"message":"No usable operations: every entry was missing `op`, named an unknown `op`, or omitted a field that op requires."}"#)
+        let neverAsked = await seen.edit
+        #expect(neverAsked == nil)  // the store was never asked
+
+        // No `operations` key at all — a single op flattened to the top level. That is a different
+        // mistake from unusable entries, and saying "every entry was missing `op`" would invite the
+        // same retry, so it gets the shape message instead.
+        let flattened = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": ["op": "delete_entity", "name": "Stale"],
+                ],
+            ], port: port, token: "kg")
+        #expect(
+            flattened.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"denied":true,"message":"`operations` must be a non-empty array of edit operations — wrap each op object in the `operations` array."}"#
+        )
+        // An empty array has no entries to have been unusable, so it reads the same way.
+        let empty = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": ["operations": []],
+                ],
+            ], port: port, token: "kg")
+        #expect(
+            empty.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"denied":true,"message":"`operations` must be a non-empty array of edit operations — wrap each op object in the `operations` array."}"#
+        )
+        let stillNeverAsked = await seen.edit
+        #expect(stillNeverAsked == nil)
+    }
+
+    /// Unregistering a token takes the graph with it, so a settled run's tools stop being advertised.
+    @Test func unregisterRemovesTheKnowledgeRegistration() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.registerKnowledge(token: "kg", handlers: stubHandlers(seen: Seen()))
+        // The graph alone authenticates the token — no other tool is registered.
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "kg")
+        #expect((list.body?["result"]?["tools"]?.arrayValue ?? []).count == 4)
+
+        await server.unregister(token: "kg")
+        let after = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "kg")
+        #expect(after.status == 401)
+    }
+
+    // MARK: - Parsers
+
+    @Test func parsesKnowledgeSearchArgumentsAndDelegatesClamping() {
+        let full = MCPApprovalServer.parseKnowledgeSearchRequest(
+            [
+                "query": "  merge queue  ", "entity_type": " component ",
+                "path": " Sources/App ", "limit": 7,
+            ])
+        #expect(full.query == "merge queue")
+        #expect(full.entityType == "component")
+        #expect(full.path == "Sources/App")
+        #expect(full.limit == 7)
+        #expect(full.isOverview == false)
+
+        // Absent everything is overview mode at the contract's default page size.
+        let bare = MCPApprovalServer.parseKnowledgeSearchRequest(nil)
+        #expect(bare.query == nil)
+        #expect(bare.isOverview)
+        #expect(bare.limit == KnowledgeSearchRequest.defaultLimit)
+
+        // A blank query is overview mode too, not a search for the empty string.
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["query": "   "]).isOverview)
+
+        // Clamping is the request type's job; the parser just hands the raw value over.
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["limit": 5000]).limit
+            == KnowledgeSearchRequest.maxLimit)
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["limit": 0]).limit == 1)
+        // A non-integer limit falls back to the default rather than to zero.
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["limit": "lots"]).limit
+            == KnowledgeSearchRequest.defaultLimit)
+    }
+
+    @Test func parsesKnowledgeGetNamesAndDropsBlanks() {
+        #expect(
+            MCPApprovalServer.parseKnowledgeGetRequest(
+                ["names": [" MergeQueue ", "", "   ", "WorktreeMerge", 7]]
+            ).names == ["MergeQueue", "WorktreeMerge"])
+        #expect(MCPApprovalServer.parseKnowledgeGetRequest(nil).names.isEmpty)
+    }
+
+    @Test func parsesKnowledgeAddAndDropsMalformedEntries() {
+        let request = MCPApprovalServer.parseKnowledgeAddRequest([
+            "entities": [
+                [
+                    "name": " MergeQueue ", "type": " component ",
+                    "observations": [" Serializes worktree merges. ", "   "],
+                    "anchors": [
+                        ["path": " Sources/NucleicCore/MergeQueue.swift ", "detail": " enqueue() "],
+                        ["detail": "no path, dropped"],
+                    ],
+                ],
+                ["type": "component"],  // no name — dropped
+                ["name": "  "],  // blank name — dropped
+                ["name": "Bare"],  // no type/observations/anchors is fine
+            ],
+            "relations": [
+                ["from": " MergeQueue ", "to": " WorktreeMerge ", "type": " serializes "],
+                ["from": "MergeQueue", "type": "serializes"],  // missing `to` — dropped
+                ["from": "MergeQueue", "to": "WorktreeMerge"],  // missing `type` — dropped
+            ],
+        ])
+        #expect(request.entities.count == 2)
+        let first = request.entities[0]
+        #expect(first.name == "MergeQueue")
+        #expect(first.type == "component")
+        #expect(first.observations == ["Serializes worktree merges."])
+        #expect(first.anchors == [
+            KnowledgeAnchorUpsert(path: "Sources/NucleicCore/MergeQueue.swift", detail: "enqueue()")
+        ])
+        #expect(request.entities[1] == KnowledgeEntityUpsert(name: "Bare"))
+        #expect(request.relations == [
+            KnowledgeRelationUpsert(from: "MergeQueue", to: "WorktreeMerge", type: "serializes")
+        ])
+
+        let empty = MCPApprovalServer.parseKnowledgeAddRequest(nil)
+        #expect(empty.entities.isEmpty)
+        #expect(empty.relations.isEmpty)
+    }
+
+    @Test func parsesEveryKnowledgeEditOperationVariant() {
+        let request = MCPApprovalServer.parseKnowledgeEditRequest([
+            "operations": [
+                ["op": "rename_entity", "name": " MergeQueue ", "new_name": " MergeCoordinator "],
+                ["op": "set_entity_type", "name": "MergeQueue", "type": "component"],
+                ["op": "delete_entity", "name": "Stale"],
+                ["op": "update_observation", "id": 7, "text": " Now true. "],
+                ["op": "delete_observation", "id": 9],
+                ["op": "delete_relation", "from": "A", "to": "B", "type": "depends_on"],
+                ["op": "add_anchor", "entity": "MergeQueue", "path": "Sources/A.swift",
+                 "detail": "enqueue()"],
+                ["op": "add_anchor", "entity": "MergeQueue", "path": "Sources/B.swift"],
+                ["op": "remove_anchor", "entity": "MergeQueue", "path": "Sources/C.swift"],
+            ]
+        ])
+        #expect(request.operations == [
+            .renameEntity(name: "MergeQueue", newName: "MergeCoordinator"),
+            .setEntityType(name: "MergeQueue", type: "component"),
+            .deleteEntity(name: "Stale"),
+            .updateObservation(id: 7, text: "Now true."),
+            .deleteObservation(id: 9),
+            .deleteRelation(from: "A", to: "B", type: "depends_on"),
+            .addAnchor(entity: "MergeQueue", path: "Sources/A.swift", detail: "enqueue()"),
+            .addAnchor(entity: "MergeQueue", path: "Sources/B.swift", detail: nil),
+            .removeAnchor(entity: "MergeQueue", path: "Sources/C.swift"),
+        ])
+    }
+
+    /// Lenient by design: one unreadable operation is dropped so its siblings still run. The
+    /// wholly-unreadable batch is denied at the call site (see
+    /// `knowledgeEditDeniesABatchWithNoReadableOperations`), not here.
+    @Test func dropsUnreadableKnowledgeEditOperationsAndKeepsTheRest() {
+        let request = MCPApprovalServer.parseKnowledgeEditRequest([
+            "operations": [
+                ["op": "teleport_entity", "name": "A"],  // unknown op
+                ["name": "A", "new_name": "B"],  // no op at all
+                ["op": "rename_entity", "name": "A"],  // missing new_name
+                ["op": "update_observation", "text": "no id"],  // missing id
+                ["op": "update_observation", "id": 3],  // missing text
+                ["op": "delete_relation", "from": "A", "to": "B"],  // missing type
+                ["op": "add_anchor", "entity": "A"],  // missing path
+                ["op": "delete_entity", "name": "Stale"],  // the one good one
+            ]
+        ])
+        #expect(request.operations == [.deleteEntity(name: "Stale")])
+        #expect(MCPApprovalServer.parseKnowledgeEditRequest(nil).operations.isEmpty)
+    }
+}

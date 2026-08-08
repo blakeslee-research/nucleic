@@ -1202,6 +1202,10 @@ public struct RunSpec: Sendable {
     /// app-level messages with sessions/devices across the mesh, host-mediated (provenance is
     /// stamped host-side). Present only when the user enabled agent messaging in Settings.
     public let meshMessaging: MeshMessagingHandlers?
+    /// Project knowledge-graph bridge. When present, the backend exposes `nucleic_knowledge_search`
+    /// / `_get` / `_add` / `_edit` and routes them to this project's store; nil means the session has
+    /// no project-backed knowledge graph and sees none of the four tools.
+    public let knowledge: KnowledgeToolHandlers?
     /// Monitor event delivery bridge. When present, the backend exposes the `nucleic_monitor` tool
     /// (a working replacement for the provider-native `Monitor`, which is blocked) and calls this
     /// sink to re-invoke the session whenever an armed monitor fires. See `MonitorEventSink`.
@@ -1237,6 +1241,7 @@ public struct RunSpec: Sendable {
         orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
+        knowledge: KnowledgeToolHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
@@ -1268,6 +1273,7 @@ public struct RunSpec: Sendable {
         self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
+        self.knowledge = knowledge
         self.monitorEventSink = monitorEventSink
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
@@ -1334,6 +1340,9 @@ public struct ResumeSpec: Sendable {
     /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.meshMessaging`.
     public let meshMessaging: MeshMessagingHandlers?
+    /// Project knowledge-graph bridge for this resumed turn, re-applied each turn (the CLI doesn't
+    /// persist `--allowedTools` across `--resume`). See `RunSpec.knowledge`.
+    public let knowledge: KnowledgeToolHandlers?
     /// Monitor event delivery bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.monitorEventSink`.
     public let monitorEventSink: MonitorEventSink?
@@ -1358,6 +1367,7 @@ public struct ResumeSpec: Sendable {
         orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
+        knowledge: KnowledgeToolHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         appendSystemPrompt: String? = nil
     ) {
@@ -1386,6 +1396,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
+        self.knowledge = knowledge
         self.monitorEventSink = monitorEventSink
         self.appendSystemPrompt = appendSystemPrompt
     }

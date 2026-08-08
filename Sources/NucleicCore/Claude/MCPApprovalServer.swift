@@ -1104,6 +1104,24 @@ public actor MCPApprovalServer {
     /// working replacement for the provider-native `Monitor`, which Nucleic blocks).
     public static let monitorToolName = "nucleic_monitor"
     public static let qualifiedMonitorToolName = "mcp__nucleic__nucleic_monitor"
+    /// Project knowledge graph: read the graph — free-text search, or the whole-graph overview when
+    /// the query is omitted. All four knowledge tools gate on ONE registration
+    /// (``registerKnowledge(token:handlers:)``), so a session either has the graph or has none of it.
+    public static let knowledgeSearchToolName = "nucleic_knowledge_search"
+    public static let qualifiedKnowledgeSearchToolName = "mcp__nucleic__nucleic_knowledge_search"
+    /// Project knowledge graph: fetch named entities in full (observations with editable ids,
+    /// relations both ways, anchors).
+    public static let knowledgeGetToolName = "nucleic_knowledge_get"
+    public static let qualifiedKnowledgeGetToolName = "mcp__nucleic__nucleic_knowledge_get"
+    /// Project knowledge graph: append entities, observations, anchors, and relations.
+    public static let knowledgeAddToolName = "nucleic_knowledge_add"
+    public static let qualifiedKnowledgeAddToolName = "mcp__nucleic__nucleic_knowledge_add"
+    /// Project knowledge graph: curate — rename, reclassify, retract, delete.
+    public static let knowledgeEditToolName = "nucleic_knowledge_edit"
+    public static let qualifiedKnowledgeEditToolName = "mcp__nucleic__nucleic_knowledge_edit"
+    /// The `.denied` message every knowledge tool returns for a token with no graph registered.
+    /// Shared so a direct call to a hidden tool reads the same whichever of the four it was.
+    static let knowledgeUnavailableMessage = "Project knowledge tools are not enabled in this session."
 
     private var controlTransport: ControlSocketServer?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -1146,6 +1164,9 @@ public actor MCPApprovalServer {
     private var monitorHandlers: [String: MonitorHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
+    /// ONE bundle serving all four `nucleic_knowledge_*` tools — the graph is a single capability, so
+    /// a session that can read it can also write it, and none of the four exist without it.
+    private var knowledgeHandlers: [String: KnowledgeToolHandlers] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
@@ -1271,6 +1292,7 @@ public actor MCPApprovalServer {
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
         shellReportHandlers.removeAll()
+        knowledgeHandlers.removeAll()
         skipHandlers.removeAll()
     }
 
@@ -1438,6 +1460,15 @@ public actor MCPApprovalServer {
         meshWaitForMessageHandlers[token] = waitForMessage
     }
 
+    /// Register the project knowledge-graph handlers — advertises `nucleic_knowledge_search` /
+    /// `_get` / `_add` / `_edit` and routes them to the per-project store. One registration gates all
+    /// four (the closest precedent is ``registerMeshMessaging(token:send:subscribe:waitForMessage:)``,
+    /// which likewise serves several tool names from one bundle): a session that may read the graph
+    /// may also write it, and a session with no graph sees none of the tools at all.
+    public func registerKnowledge(token: String, handlers: KnowledgeToolHandlers) {
+        knowledgeHandlers[token] = handlers
+    }
+
     /// Register the per-session `nucleic_monitor` handler — advertises the tool and routes an
     /// arm request to the backend, which owns the watch across turns and delivers its events
     /// out-of-band by re-invoking the session (see `MonitorEventSink`).
@@ -1565,6 +1596,7 @@ public actor MCPApprovalServer {
         monitorHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
+        knowledgeHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -1713,6 +1745,7 @@ public actor MCPApprovalServer {
             || orchestraAskSupervisorHandlers[token] != nil
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
+            || knowledgeHandlers[token] != nil
     }
 
     private func handle(_ request: HTTPRequest) async -> HTTPResponse {
@@ -3129,6 +3162,353 @@ public actor MCPApprovalServer {
                     name: Self.linuxVMControlToolName, osLabel: "Linux",
                     sibling: Self.linuxVMExecToolName, capped: false))
             }
+            // The project knowledge graph — all four tools ride ONE registration, so they appear and
+            // disappear together. The descriptions are where the doctrine lives: search before you
+            // grep, and write back what you learned.
+            if knowledgeHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeSearchToolName),
+                        "description": .string(
+                            "Search this project's shared KNOWLEDGE GRAPH — durable notes about how "
+                                + "the project works, written by earlier agent sessions (including "
+                                + "your own past runs) and carried forward for you. QUERY THIS "
+                                + "FIRST, before repo-wide grep/glob exploration, whenever you need "
+                                + "to understand how something in this project works, where a "
+                                + "component lives, why a decision was made, or what gotcha bit the "
+                                + "last session: a hit here costs one call and replaces a long dig "
+                                + "through the tree. Omit `query` (or pass an empty one) to get the "
+                                + "OVERVIEW instead of matches — a digest of the graph plus the full "
+                                + "index of entity names by type, which is how you orient yourself "
+                                + "before you know what to ask for. Narrow with `entity_type`, or "
+                                + "with `path` to ask \"what do we already know about this file?\". "
+                                + "Each match carries the entity's name, type, matching "
+                                + "observations (with ids), anchor paths, and counts; use "
+                                + "`nucleic_knowledge_get` to pull a promising entity in full. If "
+                                + "the graph returns nothing relevant, that is not a dead end — "
+                                + "fall back to ordinary search of the code, AND THEN WRITE WHAT "
+                                + "YOU LEARNED BACK with `nucleic_knowledge_add`, so the next "
+                                + "session does not repeat the dig you just did."),
+                        // Read-only, so the CLI may run it concurrently with sibling calls — the
+                        // whole point of "search first" is that it costs nothing to try.
+                        "annotations": .object(["readOnlyHint": .bool(true)]),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "query": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Free text matched against entity names and observation "
+                                            + "text. OMIT or leave empty for the whole-graph "
+                                            + "overview (digest + type index)."),
+                                ]),
+                                "entity_type": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Restrict to entities of this type, e.g. \"component\", "
+                                            + "\"decision\", \"convention\". The overview lists the "
+                                            + "types this project actually uses."),
+                                ]),
+                                "path": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Restrict to entities anchored to a repo-relative path "
+                                            + "containing this string — the \"what do we know about "
+                                            + "this file or directory?\" query."),
+                                ]),
+                                "limit": .object([
+                                    "type": .string("integer"),
+                                    "description": .string(
+                                        "Maximum matches to return (1–100, default 20). Values "
+                                            + "outside the range are clamped, not refused."),
+                                ]),
+                            ]),
+                        ]),
+                    ]))
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeGetToolName),
+                        "description": .string(
+                            "Fetch entities from this project's knowledge graph IN FULL, by name — "
+                                + "the follow-up to a `nucleic_knowledge_search` hit, which only "
+                                + "summarizes. Each found entity returns every observation with the "
+                                + "`id` you need to correct it later via `nucleic_knowledge_edit`, "
+                                + "every relation at either end with the neighbor's name, type and "
+                                + "direction (so you can walk the graph by name in a follow-up "
+                                + "call), and every file anchor with its detail — start reading "
+                                + "code at those anchors rather than searching for the file "
+                                + "yourself. Pass several names at once; entries come back in "
+                                + "request order. A name that does not exist is NOT an error: it "
+                                + "returns `found:false` with the nearest existing names as "
+                                + "`suggestions`, so a near miss should be retried with the "
+                                + "suggested spelling before you conclude nothing is recorded."),
+                        "annotations": .object(["readOnlyHint": .bool(true)]),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "names": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                    "description": .string(
+                                        "Exact entity names to fetch, as reported by "
+                                            + "`nucleic_knowledge_search`."),
+                                ])
+                            ]),
+                            "required": .array([.string("names")]),
+                        ]),
+                    ]))
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeAddToolName),
+                        "description": .string(
+                            "Record what you learned about this project in the shared knowledge "
+                                + "graph, so the next session starts where you finished. Store "
+                                + "DURABLE, NON-OBVIOUS knowledge: what a component is and where it "
+                                + "lives, an invariant the code relies on, why a design decision "
+                                + "went the way it did, a gotcha that cost you an hour, a "
+                                + "convention the repo follows. Do NOT store transient task state "
+                                + "(\"fixed the test\"), your todo list, or anything a reader "
+                                + "trivially derives from opening one file. Write observations as "
+                                + "ATOMIC facts — one claim per string — because a later session "
+                                + "retracts them one at a time. Anchor entities to the "
+                                + "repo-relative files they describe, and link them with typed "
+                                + "relations (\"MergeQueue\" —serializes→ \"WorktreeMerge\"); a "
+                                + "relation endpoint that does not exist yet is created for you. "
+                                + "Adding is safe and idempotent: an exact-duplicate observation "
+                                + "and a duplicate relation are skipped, and an entity that already "
+                                + "exists is EXTENDED, never overwritten — `type` applies only when "
+                                + "the entity is created, so a careless add cannot reclassify the "
+                                + "graph (use `nucleic_knowledge_edit` for that). The reply reports "
+                                + "exactly what was created, extended, auto-created, and skipped. "
+                                + "Prefer adding a little as you go over saving it all for the end "
+                                + "of the session."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "entities": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "Entities to create or extend. An entity with no usable "
+                                            + "`name` is skipped."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The entity's unique handle in this project, "
+                                                        + "e.g. \"MergeQueue\". Reuse the existing "
+                                                        + "name to extend an entity."),
+                                            ]),
+                                            "type": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Free-form lowercase classifier — "
+                                                        + "\"component\", \"decision\", "
+                                                        + "\"convention\", \"person\". Applied ONLY "
+                                                        + "when the entity is created; it never "
+                                                        + "reclassifies an existing entity."),
+                                            ]),
+                                            "observations": .object([
+                                                "type": .string("array"),
+                                                "items": .object(["type": .string("string")]),
+                                                "description": .string(
+                                                    "Atomic, durable facts — one claim per string. "
+                                                        + "Exact duplicates are skipped. Blank "
+                                                        + "strings are dropped."),
+                                            ]),
+                                            "anchors": .object([
+                                                "type": .string("array"),
+                                                "description": .string(
+                                                    "Repo files this entity is about, so a later "
+                                                        + "search by `path` finds it."),
+                                                "items": .object([
+                                                    "type": .string("object"),
+                                                    "properties": .object([
+                                                        "path": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Repo-relative path, e.g. "
+                                                                    + "\"Sources/App/Store.swift\"."),
+                                                        ]),
+                                                        "detail": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Optional note about WHAT in that "
+                                                                    + "file matters — a symbol, a "
+                                                                    + "section."),
+                                                        ]),
+                                                    ]),
+                                                    "required": .array([.string("path")]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        "required": .array([.string("name")]),
+                                    ]),
+                                ]),
+                                "relations": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "Typed directed edges. Either endpoint that does not exist "
+                                            + "is auto-created, so you never need a separate call "
+                                            + "for the endpoints. Duplicate edges are skipped. An "
+                                            + "entry missing `from`, `to`, or `type` is skipped."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "from": .object([
+                                                "type": .string("string"),
+                                                "description": .string("Source entity name."),
+                                            ]),
+                                            "to": .object([
+                                                "type": .string("string"),
+                                                "description": .string("Target entity name."),
+                                            ]),
+                                            "type": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The verb, read from `from` to `to` — "
+                                                        + "\"depends_on\", \"serializes\", "
+                                                        + "\"supersedes\"."),
+                                            ]),
+                                        ]),
+                                        "required": .array([
+                                            .string("from"), .string("to"), .string("type"),
+                                        ]),
+                                    ]),
+                                ]),
+                            ]),
+                        ]),
+                    ]))
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeEditToolName),
+                        "description": .string(
+                            "CURATE this project's knowledge graph: correct what went stale, retract "
+                                + "what turned out wrong, and delete what no longer exists. This is "
+                                + "the counterpart to `nucleic_knowledge_add` — add appends, edit "
+                                + "changes and removes. When you discover that a recorded fact is "
+                                + "now false, FIX THE OBSERVATION rather than adding a contradicting "
+                                + "one; a graph full of mutually contradictory claims is worse than "
+                                + "no graph, because the next session cannot tell which claim won. "
+                                + "Observations are addressed by the `id` "
+                                + "`nucleic_knowledge_search`/`_get` handed you, entities by name. "
+                                + "`delete_entity` CASCADES — it takes the entity's observations, "
+                                + "its anchors, and every relation at either end — so prefer "
+                                + "renaming or reclassifying when the thing still exists under "
+                                + "another guise. Operations are applied IN ORDER and reported "
+                                + "individually: a failure (a stale id, a name that moved) does not "
+                                + "abandon the operations after it, so read every entry of "
+                                + "`operations` in the reply rather than just `ok`. An operation "
+                                + "whose `op` is unrecognized, or that omits a field that `op` "
+                                + "requires, is DROPPED before execution — its siblings still run, "
+                                + "and the outcome list will be shorter than the batch you sent; if "
+                                + "NOTHING in the batch is readable the whole call is denied with a "
+                                + "message rather than reported as a vacuous success."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "operations": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "The mutations to apply, in order. Each object is "
+                                            + "discriminated by `op`: `rename_entity` {name, "
+                                            + "new_name} keeps observations/relations/anchors; "
+                                            + "`set_entity_type` {name, type} reclassifies; "
+                                            + "`delete_entity` {name} removes the entity AND "
+                                            + "everything hanging off it; `update_observation` "
+                                            + "{id, text} rewrites one fact in place; "
+                                            + "`delete_observation` {id} retracts one fact; "
+                                            + "`delete_relation` {from, to, type} removes one "
+                                            + "directed edge (all three must match); `add_anchor` "
+                                            + "{entity, path, detail?} ties an entity to a file; "
+                                            + "`remove_anchor` {entity, path} unties it."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "op": .object([
+                                                "type": .string("string"),
+                                                "enum": .array([
+                                                    .string("rename_entity"),
+                                                    .string("set_entity_type"),
+                                                    .string("delete_entity"),
+                                                    .string("update_observation"),
+                                                    .string("delete_observation"),
+                                                    .string("delete_relation"),
+                                                    .string("add_anchor"),
+                                                    .string("remove_anchor"),
+                                                ]),
+                                                "description": .string(
+                                                    "Which mutation this object is."),
+                                            ]),
+                                            "name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Entity name — for rename_entity, "
+                                                        + "set_entity_type, delete_entity."),
+                                            ]),
+                                            "new_name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The new name — rename_entity only. Fails if "
+                                                        + "already taken."),
+                                            ]),
+                                            "type": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The new classifier for set_entity_type, or the "
+                                                        + "relation type for delete_relation."),
+                                            ]),
+                                            "id": .object([
+                                                "type": .string("integer"),
+                                                "description": .string(
+                                                    "Observation id from a search/get reply — "
+                                                        + "update_observation, "
+                                                        + "delete_observation."),
+                                            ]),
+                                            "text": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Replacement observation text — "
+                                                        + "update_observation only."),
+                                            ]),
+                                            "from": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Source entity — delete_relation only."),
+                                            ]),
+                                            "to": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Target entity — delete_relation only."),
+                                            ]),
+                                            "entity": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Entity the anchor hangs off — add_anchor, "
+                                                        + "remove_anchor."),
+                                            ]),
+                                            "path": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Repo-relative anchor path — add_anchor, "
+                                                        + "remove_anchor."),
+                                            ]),
+                                            "detail": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Optional note on the anchor — add_anchor "
+                                                        + "only."),
+                                            ]),
+                                        ]),
+                                        "required": .array([.string("op")]),
+                                    ]),
+                                ])
+                            ]),
+                            "required": .array([.string("operations")]),
+                        ]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
@@ -3552,6 +3932,65 @@ public actor MCPApprovalServer {
                 }
                 let reply = await linuxVMControlHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.knowledgeSearchToolName:
+                let request = Self.parseKnowledgeSearchRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeSearchReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.search(request).wireJSON())
+
+            case Self.knowledgeGetToolName:
+                let request = Self.parseKnowledgeGetRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeGetReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.get(request).wireJSON())
+
+            case Self.knowledgeAddToolName:
+                let request = Self.parseKnowledgeAddRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeAddReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.add(request).wireJSON())
+
+            case Self.knowledgeEditToolName:
+                let request = Self.parseKnowledgeEditRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeEditReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                // A batch whose operations were ALL unreadable would otherwise reach the store as an
+                // empty request and come back `{"ok":true,"applied_count":0}` — a success the agent
+                // would believe. Deny it instead, and say why (the tool description promises this).
+                if request.operations.isEmpty {
+                    // Distinguish the two ways a batch arrives empty: no `operations` array at all
+                    // (a single op flattened to the top level) is a shape mistake, and telling that
+                    // caller its entries "were missing `op`" invites the identical retry. An empty
+                    // array has no entries to have been unusable, so it reads as the shape mistake
+                    // too.
+                    let carriedOperations = !(arguments?["operations"]?.arrayValue ?? []).isEmpty
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeEditReply.denied(
+                            message: carriedOperations
+                                ? "No usable operations: every entry was missing `op`, named an "
+                                    + "unknown `op`, or omitted a field that op requires."
+                                : "`operations` must be a non-empty array of edit operations — wrap "
+                                    + "each op object in the `operations` array.").wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.edit(request).wireJSON())
 
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
@@ -4114,6 +4553,127 @@ public actor MCPApprovalServer {
             return OrchestraFileScope(
                 path: path, region: trimmedNonEmpty(element["region"]?.stringValue))
         }
+    }
+
+    // MARK: - Knowledge-graph argument parsing
+
+    /// Parse a `nucleic_knowledge_search` call. Every field is optional: an absent or blank `query`
+    /// is overview mode (``KnowledgeSearchRequest/isOverview``), and an absent `limit` takes the
+    /// contract's default. Clamping is *delegated* — ``KnowledgeSearchRequest/init`` pins the value
+    /// into ``KnowledgeSearchRequest/limitRange``, so a model that asks for 5000 or 0 gets a usable
+    /// page rather than a refusal, and the clamp lives in exactly one place.
+    static func parseKnowledgeSearchRequest(_ arguments: JSONValue?) -> KnowledgeSearchRequest {
+        KnowledgeSearchRequest(
+            query: trimmedNonEmpty(arguments?["query"]?.stringValue),
+            entityType: trimmedNonEmpty(arguments?["entity_type"]?.stringValue),
+            path: trimmedNonEmpty(arguments?["path"]?.stringValue),
+            limit: arguments?["limit"]?.intValue ?? KnowledgeSearchRequest.defaultLimit)
+    }
+
+    /// Parse a `nucleic_knowledge_get` call. Names are trimmed and blanks dropped, so
+    /// `{"names":["MergeQueue","  "]}` asks about one entity rather than about the empty string.
+    static func parseKnowledgeGetRequest(_ arguments: JSONValue?) -> KnowledgeGetRequest {
+        KnowledgeGetRequest(
+            names: (arguments?["names"]?.arrayValue ?? []).compactMap {
+                trimmedNonEmpty($0.stringValue)
+            })
+    }
+
+    /// Parse a `nucleic_knowledge_add` call. Lenient in the same spirit as ``parseFileScopes(_:)``:
+    /// an entity with no usable `name`, an observation that is blank, an anchor with no `path`, and a
+    /// relation missing any of `from`/`to`/`type` are each dropped rather than failing the whole call
+    /// — one malformed element must not cost the agent the rest of a batch it got right. Everything
+    /// is trimmed; `type` is nil when absent so the store applies its own fallback (and, per the
+    /// contract, only on creation).
+    static func parseKnowledgeAddRequest(_ arguments: JSONValue?) -> KnowledgeAddRequest {
+        let entities = (arguments?["entities"]?.arrayValue ?? [])
+            .compactMap { element -> KnowledgeEntityUpsert? in
+                guard let name = trimmedNonEmpty(element["name"]?.stringValue) else { return nil }
+                let observations = (element["observations"]?.arrayValue ?? [])
+                    .compactMap { trimmedNonEmpty($0.stringValue) }
+                let anchors = (element["anchors"]?.arrayValue ?? [])
+                    .compactMap { raw -> KnowledgeAnchorUpsert? in
+                        guard let path = trimmedNonEmpty(raw["path"]?.stringValue) else {
+                            return nil
+                        }
+                        return KnowledgeAnchorUpsert(
+                            path: path, detail: trimmedNonEmpty(raw["detail"]?.stringValue))
+                    }
+                return KnowledgeEntityUpsert(
+                    name: name, type: trimmedNonEmpty(element["type"]?.stringValue),
+                    observations: observations, anchors: anchors)
+            }
+        let relations = (arguments?["relations"]?.arrayValue ?? [])
+            .compactMap { element -> KnowledgeRelationUpsert? in
+                guard let from = trimmedNonEmpty(element["from"]?.stringValue),
+                    let to = trimmedNonEmpty(element["to"]?.stringValue),
+                    let type = trimmedNonEmpty(element["type"]?.stringValue)
+                else { return nil }
+                return KnowledgeRelationUpsert(from: from, to: to, type: type)
+            }
+        return KnowledgeAddRequest(entities: entities, relations: relations)
+    }
+
+    /// Parse a `nucleic_knowledge_edit` call into ``KnowledgeEditOperation`` values, discriminated by
+    /// the `op` field.
+    ///
+    /// **Lenient-drop, then deny if nothing survives.** An operation with an unknown `op`, or missing
+    /// a field that op requires, is dropped — the sibling operations in the batch still run, which is
+    /// the whole point of per-operation outcomes. Dropping silently would be worse than useless
+    /// though, so the *caller* turns a wholly-unreadable batch (nothing parsed, from a request that
+    /// carried operations) into a `.denied` reply rather than an empty success; the tool description
+    /// says so, so a model that mistypes one `op` sees either a short outcome list or an explicit
+    /// refusal, never a fabricated "all applied".
+    static func parseKnowledgeEditRequest(_ arguments: JSONValue?) -> KnowledgeEditRequest {
+        let operations = (arguments?["operations"]?.arrayValue ?? [])
+            .compactMap { element -> KnowledgeEditOperation? in
+                switch trimmedNonEmpty(element["op"]?.stringValue) {
+                case "rename_entity":
+                    guard let name = trimmedNonEmpty(element["name"]?.stringValue),
+                        let newName = trimmedNonEmpty(element["new_name"]?.stringValue)
+                    else { return nil }
+                    return .renameEntity(name: name, newName: newName)
+                case "set_entity_type":
+                    guard let name = trimmedNonEmpty(element["name"]?.stringValue),
+                        let type = trimmedNonEmpty(element["type"]?.stringValue)
+                    else { return nil }
+                    return .setEntityType(name: name, type: type)
+                case "delete_entity":
+                    guard let name = trimmedNonEmpty(element["name"]?.stringValue) else {
+                        return nil
+                    }
+                    return .deleteEntity(name: name)
+                case "update_observation":
+                    guard let id = element["id"]?.intValue,
+                        let text = trimmedNonEmpty(element["text"]?.stringValue)
+                    else { return nil }
+                    return .updateObservation(id: Int64(id), text: text)
+                case "delete_observation":
+                    guard let id = element["id"]?.intValue else { return nil }
+                    return .deleteObservation(id: Int64(id))
+                case "delete_relation":
+                    guard let from = trimmedNonEmpty(element["from"]?.stringValue),
+                        let to = trimmedNonEmpty(element["to"]?.stringValue),
+                        let type = trimmedNonEmpty(element["type"]?.stringValue)
+                    else { return nil }
+                    return .deleteRelation(from: from, to: to, type: type)
+                case "add_anchor":
+                    guard let entity = trimmedNonEmpty(element["entity"]?.stringValue),
+                        let path = trimmedNonEmpty(element["path"]?.stringValue)
+                    else { return nil }
+                    return .addAnchor(
+                        entity: entity, path: path,
+                        detail: trimmedNonEmpty(element["detail"]?.stringValue))
+                case "remove_anchor":
+                    guard let entity = trimmedNonEmpty(element["entity"]?.stringValue),
+                        let path = trimmedNonEmpty(element["path"]?.stringValue)
+                    else { return nil }
+                    return .removeAnchor(entity: entity, path: path)
+                default:
+                    return nil
+                }
+            }
+        return KnowledgeEditRequest(operations: operations)
     }
 
     private func toolResult(id: JSONValue, text: String) -> HTTPResponse {

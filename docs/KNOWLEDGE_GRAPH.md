@@ -1,0 +1,408 @@
+# Nucleic — Project Knowledge Graph (shared, durable context for agent sessions)
+
+> **Status: shipped end to end.** The store and its contract are in
+> [`Sources/NucleicCore/Knowledge/`](../Sources/NucleicCore/Knowledge) — `KnowledgeTypes.swift`
+> (domain model, request/reply wire shapes, the digest), `KnowledgeStore.swift` (the GRDB actor,
+> the `v1-knowledge` migration, search and edit semantics), `KnowledgeStoreManager.swift` (one
+> store per project) — and the four MCP tools are advertised and routed by
+> [`MCPApprovalServer.swift`](../Sources/NucleicCore/Claude/MCPApprovalServer.swift). The app-side
+> wiring is in place too: `AppStore.knowledgeWiring(for:in:)` builds the handler bundle and the
+> digest provider for every project-backed session and is called on both paths a controller comes
+> into being — `createSession` and `reconstructController` (relaunch) — so a chat keeps its graph
+> across restarts; the controller puts the bundle on `RunSpec.knowledge` / `ResumeSpec.knowledge`
+> every turn, and `SessionController.appendedSystemPrompt(knowledgeBriefing:)` composes the digest
+> into the environment briefing. This doc cites those files by name and not by line. When a doc
+> and the code disagree, the code wins.
+
+Every Nucleic project gets a **knowledge graph**: a small, typed, per-project store of durable
+facts about how that project works, written by agent sessions and read back by the sessions that
+come after them. It is reached only through four MCP tools — `nucleic_knowledge_search`,
+`nucleic_knowledge_get`, `nucleic_knowledge_add`, `nucleic_knowledge_edit` — and it lives in its
+own SQLite file next to the project's other app-owned data, never in the repo.
+
+---
+
+## 1. Thesis — programmatic shared context
+
+A fleet of parallel agents rediscovers the same things over and over. Every session that needs to
+know where the merge queue lives, why locks moved into Carbon, or which file owns the vsock
+bridge pays for that answer again with a repo-wide grep and a chain of file reads — and then
+throws the answer away when its transcript ends. `CLAUDE.md` is the usual patch for this, but a
+committed markdown file is a single blob every session reads in full, it merges badly when
+several worktrees edit it at once, and nothing about it is queryable.
+
+The knowledge graph is the programmatic version of that shared context:
+
+1. **Query before you dig.** The `search` tool's description is explicit that it is the *first*
+   move, ahead of repo-wide grep/glob, whenever a session needs to know how something works,
+   where a component lives, why a decision went the way it did, or what gotcha bit the last run.
+   A hit costs one tool call and replaces a long walk through the tree.
+2. **Fall back, then add — the doctrine.** A miss is not a dead end and is deliberately not
+   framed as one. The tool description tells the agent to fall back to ordinary search of the
+   code **and then write back what it learned** with `add`, so the next session does not repeat
+   the dig. Every miss is supposed to convert into a hit for somebody else.
+3. **Curate rather than accumulate.** `edit` exists so a session that finds a recorded fact has
+   gone stale *fixes* it instead of appending a contradiction. A graph of mutually contradictory
+   claims is worse than no graph, because the next reader cannot tell which claim won.
+
+The doctrine lives in the tool descriptions, not in this doc: the descriptions are what the model
+actually reads (`MCPApprovalServer.swift`, the `tools/list` block for the knowledge quartet). This
+doc is the spec behind them.
+
+---
+
+## 2. Data model
+
+Four kinds of row, deliberately small. Everything is addressed from the agent's side by **name**;
+ids are an implementation detail the store hands back so a specific observation can be corrected
+later. See `KnowledgeTypes.swift`.
+
+| Part | What it is | Uniqueness |
+| --- | --- | --- |
+| **Entity** | A named, typed node — `MergeQueue` of type `component`. `type` is a free-form lowercase classifier the agent chooses (`component`, `decision`, `convention`, `person`, …), not a closed enum, so the vocabulary grows with the project. | `name` per project, folded by `nameKey` — trimmed, case-folded, Unicode-precomposed (§3.3) |
+| **Observation** | One **atomic** fact attached to an entity, stamped with the session that recorded it. Atomicity is the point: a later edit retracts exactly one claim. | exact text per entity (duplicate adds are skipped) |
+| **Relation** | A typed **directed** edge; the type reads as the verb from `from` to `to` — `MergeQueue` —`serializes`→ `WorktreeMerge`. | `(from, to, type)` |
+| **Anchor** | A repo-relative file path plus an optional `detail` (a symbol, a section) tying an entity to code, so "what do we already know about this file?" is a query. | `(entity, path)` |
+
+**Provenance.** `observation.created_by_session` and `relation.created_by_session` record the
+session id that wrote the row (`nil` for rows written outside a session — import, migration,
+seeding). It is stamped so it is *there* when a reply or an audit view wants it; today's wire
+contract does not carry it, and the store exposes it only through the internal
+`observationSession(id:)` / `relationSession(from:to:type:)` seam.
+
+**Timestamps.** `created_at` and `updated_at` on each entity; `updated_at` is bumped whenever an
+observation, relation, or anchor of that entity changes. That column is what "recently updated" in
+the digest and the tie-breaker in search ordering key off. Timestamps cross the wire as ISO-8601
+internet date-time strings without fractional seconds — the graph's resolution is "when did we
+learn this", not milliseconds (`KnowledgeWire`).
+
+**Determinism.** Every reply is emitted through `JSONValue.canonicalString()`, so keys are sorted
+and the bytes are reproducible; the wire shapes documented above each reply type in
+`KnowledgeTypes.swift` are pinned by the server tests.
+
+---
+
+## 3. Storage
+
+### 3.1 One SQLite file per project
+
+```
+<data root>/projects/<ProjectID>/knowledge.sqlite
+```
+
+— i.e. `~/Library/Application Support/Nucleic/projects/<ProjectID>/knowledge.sqlite` on macOS,
+derived through `NucleicPaths.projectDataDirectory(for:)` so an install that relocates its data
+root (`NUCLEIC_DATA_DIR`, the Windows branch) relocates the graphs with it.
+`KnowledgeStoreManager` (a process-wide actor, `KnowledgeStoreManager.shared`) owns exactly one
+`KnowledgeStore` per `ProjectID` and hands the same instance to every caller, so the
+one-file-per-project rule does not turn into a pile of duplicate connections. Deleting a project
+calls `removeStore(for:)`, which drops the handle and removes the project's data directory
+best-effort — a knowledge file that refuses to unlink must not abort a project deletion.
+
+Access is a GRDB `DatabasePool` in **WAL** mode with `PRAGMA foreign_keys = ON`, wrapped in a
+Swift actor. WAL means a reader never blocks the writer, and the actor means the four tools can
+hammer the store from any number of concurrent runs without a lock discipline of their own. Tests
+use `KnowledgeStore.inMemory()` (a `DatabaseQueue`), and `KnowledgeStoreManager.setRootDirectory(_:)`
+redirects every project directory so a test never touches the real Application Support tree.
+
+### 3.2 Why a per-project file — and not the alternatives
+
+- **Not the shared `nucleic.sqlite` metadata store.** A project's graph is its own artifact with
+  its own lifetime: it should be deletable with the project, copyable with the project, and
+  inspectable on its own. Putting it in the global store would mean every project's facts share
+  one migration timeline, one file lock, and one blast radius, for no gain — nothing ever queries
+  across projects.
+- **Not files committed to the repo.** This is the important one. Nucleic's whole shape is *many
+  worktrees of the same repo, live at once*. A repo-committed knowledge file would be invisible
+  to a sibling worktree until somebody merged it, and two agents recording what they learned in
+  the same file at the same time is a merge conflict by construction — exactly the failure mode
+  that makes `CLAUDE.md` unpleasant in a fleet. A single app-owned file *outside* every worktree
+  gives instant sharing across concurrent sessions and worktrees (they all open the same store
+  through the same actor), zero merge conflicts (SQLite rows, not text hunks), and no repo churn
+  — the graph never shows up in a diff, a review, or a commit the user did not intend.
+- The cost is that the graph is **machine-local** (§10).
+
+### 3.3 Schema
+
+The `v1-knowledge` migration in `KnowledgeStore.swift` creates four ordinary tables — `entity`,
+`observation`, `relation`, `anchor` — with:
+
+- `INTEGER PRIMARY KEY AUTOINCREMENT` everywhere. Observation ids are handed to the agent and used
+  to edit rows later; a reused rowid would silently retarget a stale id at a different fact.
+- A **unique** index on a stored `entity(name_key)` column. Names are the agent's handle and it
+  will not remember the casing it used last week, so uniqueness is case-insensitive and enforced
+  by the index rather than by a read-then-write race in Swift. The key is `nameKey(name)` — trim,
+  case-fold, precompose — written by Swift on every insert, *not* `name COLLATE NOCASE`: NOCASE
+  folds ASCII only, so it would let `Café` and `CAFÉ` become two entities. Folding in Swift also
+  keeps one authority for "are these the same text": the same function backs by-name lookup, the
+  `get` suggestions, and search's case-insensitivity (as the SQL `nucleic_fold`). `name` itself
+  stores whatever casing the caller wrote, for display.
+- `ON DELETE CASCADE` from `observation`, `relation` (both ends), and `anchor` to `entity`, which
+  is what makes `delete_entity` take everything hanging off the entity with it.
+- Supporting indexes on `entity(type)`, `entity(updated_at)`, `observation(entity_id, id)`,
+  `relation(to_entity_id)`, and `anchor(path)`, plus the `(from, to, type)` and `(entity, path)`
+  unique constraints that make re-adding a relation or an anchor a no-op instead of an error.
+
+### 3.4 FTS5, with LIKE as the contract
+
+An FTS5 external-content index (`entity_fts`, `observation_fts`) is created with triggers that
+keep it in step with the base tables. Two decisions matter:
+
+1. **The substring contract is authoritative; FTS is only a recall accelerator.** Matching is
+   *defined* as case-insensitive substring containment of any whitespace-separated query token in
+   an entity's name, its type, or one of its observations' text — where "case-insensitive" is
+   `KnowledgeStore.nameKey(_:)`, the store's one folding authority, exposed to SQL as the
+   `nucleic_fold` function so the scan folds its columns exactly the way Swift does. FTS5's
+   tokenizer only *approximates* that predicate in both directions: it finds whole words and word
+   prefixes (so it misses mid-word substrings the scan catches), and its unicode61 tokenizer folds
+   diacritics away (so it would otherwise let `cafe` match `café au lait`). The scan therefore
+   guarantees completeness, and every candidate the index adds is **re-verified in Swift against
+   the same predicate** before it can reach a reply — observation hits by an explicit check,
+   entity hits by the ranking's own tier test, which drops a candidate that satisfies no tier.
+   Search returns **identical** results with or without FTS5.
+2. **Index creation is not a migration.** A SQLite build without the FTS5 module would fail a
+   migration and leave the whole store unopenable, when the correct answer is to run without the
+   index. `configureFullTextIndex` catches that, leaves `ftsEnabled` false, and the public API
+   behaves identically. A store first opened without FTS5 picks the index up — and rebuilds it
+   from the existing rows — the next time it is opened on a build that has it. The triggers are
+   created from the start because retrofitting them onto a populated table is the expensive case.
+
+---
+
+## 4. Read semantics
+
+### 4.1 Search
+
+`search` has two modes, chosen by the query:
+
+- **Query mode.** Candidates are entities whose name or type contains a token, plus entities
+  owning an observation that does. `entity_type` filters on an exact case-insensitive type (it is
+  a classifier, not free text); `path` filters on containment against the entity's anchors, so
+  `Sources/NucleicCore` selects everything anchored under it. `limit` defaults to 20 and is
+  **clamped** to 1–100 rather than refused, so a model that asks for 5000 gets a usable page.
+- **Overview mode** (`query` absent or blank). The answer is the *shape* of the graph rather than
+  a page of it: the digest (§8) plus a type index listing entity names by type (capped at 25 names
+  per type). This is how a session orients itself before it knows what to ask for. Filters still
+  narrow — "everything of type `decision`" is a legitimate browse — and with nothing to rank by,
+  the listing is most-recently-updated first.
+
+**Ranking tiers.** A candidate places in the first tier it satisfies; ties break on
+`updated_at` descending, then name, then id. Name hits beat type hits beat observation hits,
+because the agent searched for a *thing* and the thing's own name is the strongest evidence it
+found it:
+
+| Tier | Condition |
+| --- | --- |
+| 0 | the entity name equals the whole query |
+| 1 | every query token appears in the name |
+| 2 | some query token appears in the name |
+| 3 | some query token appears in the type |
+| 4 | an observation matched |
+
+Each match is a summary, not the entity: name, type, `updated_at`, up to 5 observations (leading
+with the ones that matched, so the text that earned the hit is visible), the total observation
+count so a truncated list is visibly truncated, a relation *count* (edges are enumerated by `get`,
+not here), and the anchors. `total_entity_count` reports the whole graph, so a truncated page is
+visibly a page.
+
+### 4.2 Get
+
+`get` takes names and returns entities in full, in request order: every observation with the `id`
+needed to correct it later, every relation at either end with the neighbor's name, type and
+direction (so the agent can walk the graph by name in a follow-up call), and every anchor with its
+detail — the anchors are where the agent should start reading code.
+
+A miss is **not** an error. It returns `found:false` with `suggestions`: the nearest existing
+names, ranked by containment first (the agent typed a fragment or a longer phrase) and then by
+Levenshtein distance within a tolerance of `max(2, typed.count / 3)`, capped at 5. Deliberately
+crude and entirely deterministic — it is a "did you mean", not a second search — and it exists so
+a near miss gets retried with the right spelling instead of being read as "nothing is recorded".
+
+---
+
+## 5. Write semantics
+
+### 5.1 Add is additive and idempotent
+
+`add` applies entities before relations, so a relation may name an entity created earlier in the
+same call. Within that:
+
+- An entity that already exists is **extended, never overwritten**, and `type` is applied *only*
+  at creation. Reclassifying is `edit`'s job (`set_entity_type`), so a careless add cannot
+  reclassify a graph somebody spent a week curating.
+- Exact-duplicate observations are skipped, and duplicate `(from, to, type)` relations and
+  `(entity, path)` anchors are no-ops. Duplicate suppression is case-*sensitive* on the trimmed
+  text: "Uses WAL." and "uses wal." are different claims, and collapsing them would silently drop
+  one. Re-running the same add is still a visible no-op.
+- A relation endpoint that does not exist is **auto-created** (untyped) rather than refused — an
+  edge is worth recording even when its ends are not described yet — and reported back separately
+  so the agent knows a bare node now exists that it may want to flesh out.
+- The reply's three name lists (`created_entities`, `existing_entities`, `auto_created_entities`)
+  are disjoint by contract and together account for every entity the call touched, and the
+  `skipped_*` counts make an idempotent re-run legible rather than a silent doubling.
+
+### 5.2 Edit is per-operation
+
+`edit` carries an ordered batch of eight operation kinds: `rename_entity`, `set_entity_type`,
+`delete_entity`, `update_observation`, `delete_observation`, `delete_relation`, `add_anchor`,
+`remove_anchor`.
+
+- Operations are applied **in order**, each in **its own transaction**, and each is reported
+  independently. One stale id must not lose a batch of unrelated corrections, so a failure rolls
+  back only its own partial work and the following operations still run. `ok:true` means the batch
+  *ran* — the caller has to read `failed_count` and the per-operation entries.
+- `update_observation` rewrites the text in place, keeping the id and the provenance. That is the
+  whole reason it exists next to delete-then-add.
+- `delete_entity` **cascades** — observations, anchors, and every relation at either end — so
+  renaming or reclassifying is preferred when the thing still exists under another guise.
+- A pure re-casing (`mergequeue` → `MergeQueue`) is the same row, not a name collision.
+
+---
+
+## 6. The MCP tools
+
+Four tools, one capability. All four are advertised from a **single registration** —
+`MCPApprovalServer.registerKnowledge(token:handlers:)` taking one `KnowledgeToolHandlers` bundle
+(the closest precedent is `registerMeshMessaging`, which likewise serves several tool names from
+one bundle). A session either has the graph or has none of it: a session that may read it may also
+write it, and a session with no graph sees no knowledge tools in `tools/list` at all.
+
+| Tool | Arguments | Notes |
+| --- | --- | --- |
+| `nucleic_knowledge_search` | `query?`, `entity_type?`, `path?`, `limit?` (1–100, default 20) | All optional. Blank/absent `query` ⇒ overview. `readOnlyHint`, so the CLI may run it concurrently with sibling calls — "search first" is meant to cost nothing. |
+| `nucleic_knowledge_get` | `names` (array of strings, required) | `readOnlyHint`. Entries return in request order; misses carry `suggestions`. |
+| `nucleic_knowledge_add` | `entities[]` — `{name, type?, observations[]?, anchors[]?}` where an anchor is `{path, detail?}` — and `relations[]` — `{from, to, type}` | An entity with no usable `name`, a blank observation, or a relation missing a field is dropped. |
+| `nucleic_knowledge_edit` | `operations[]`, each discriminated by `op` | `rename_entity {name, new_name}`, `set_entity_type {name, type}`, `delete_entity {name}`, `update_observation {id, text}`, `delete_observation {id}`, `delete_relation {from, to, type}`, `add_anchor {entity, path, detail?}`, `remove_anchor {entity, path}`. |
+
+Replies are one of three shapes, always serialized through `wireJSON()`: the success payload
+(`{"ok":true, …}`), `{"denied":true,"message":…}` when the call was refused, or
+`{"failed":true,"message":…}` when it was allowed but the store could not complete it. None of the
+handler closures throw — an agent always gets a readable tool result rather than a transport error.
+
+**Lenient-drop, then deny if nothing survives.** `edit` drops an operation with an unknown `op` or
+a missing required field, so its siblings still run. A batch in which *nothing* parsed would
+otherwise reach the store as an empty request and come back `{"ok":true,"applied_count":0}` — a
+success the agent would believe — so the server denies it with a message that says why. The tool
+description promises exactly this behavior.
+
+**In the UI**, the quartet renders through `SandboxToolDisplay` as "project knowledge" rather than
+"knowledge graph" (the graph is the implementation detail; what the user cares about is that it is
+*this project's*), collapses under one `knowledge` group so a search→read→write run reads as one
+piece of work, and shows the query, the requested names, or a summary of what is being written as
+the row's detail.
+
+---
+
+## 7. Gating posture
+
+The knowledge tools are **pre-allowed** — the qualified tool names go into the CLI's
+`--allowedTools` when the run has knowledge handlers, exactly as `nucleic_monitor`, the mesh
+messaging tools, and the VM lifecycle tools are. Calls therefore reach our handler directly
+instead of taking the provider's permission path, and **the handler is the sole gate**: with no
+`KnowledgeToolHandlers` registered for the token, every knowledge call returns
+`.denied("Project knowledge tools are not enabled in this session.")` rather than reaching a
+store.
+
+That is safe because of what the store *is*. It is app-owned data in Nucleic's own Application
+Support tree — not the repo, not the host filesystem, not the network. A knowledge call cannot
+write a file the user would review, cannot execute anything, cannot leave the machine, and cannot
+touch another project's graph (the manager keys stores by `ProjectID`). The worst a confused agent
+can do is record a wrong fact — which the next session corrects with `edit`, which is why `edit`
+is in the pre-allowed set alongside the reads. Putting an approval prompt in front of "the agent
+wants to remember something" would train users to click through prompts for no safety in return.
+
+---
+
+## 8. The environment briefing digest
+
+A store nobody is told about is a store nobody writes to. So the session's environment briefing —
+the guidance appended to a run's system prompt each turn, assembled in `SessionController`
+alongside the sandbox build guidance and the nvrsion version-control guidance — carries a compact
+plain-text summary of the project's graph, produced by `KnowledgeDigest.renderBriefing()`.
+
+The digest itself (`KnowledgeStore.digest()`) is entity/observation/relation totals, the type
+histogram (descending by count), and the most-recently-updated entities. The briefing renders the
+totals on one line, up to 6 types as `type (count)` with a `+N more` tail, and up to 5 recently
+updated entities — enough for the agent to know what kind of thing is in there and what the fleet
+touched last, and short enough to re-send every turn.
+
+**The digest is read on the first turn of every project-backed session, which materializes the
+project's knowledge file even if no tool is ever called.** That is deliberate, not an oversight:
+the briefing's whole job is to tell a session the graph is there, and the case that most needs
+telling is the empty one — so the provider has to open (and therefore create and migrate) the
+store to report "empty" rather than skip the paragraph. The cost is a few KB of SQLite per
+project, once.
+
+**An empty graph is a first-class case, not an omission.** `renderBriefing()` still emits a line
+saying the graph exists and is empty, and tells the session to seed it as it learns the project.
+The same `KnowledgeDigest` is what `search`'s overview mode embeds as `overview`, so the briefing
+and the tool agree by construction.
+
+---
+
+## 9. Eligibility
+
+The graph is **per project**, so a run gets the tools exactly when it has a project to key on:
+
+- **Project-backed sessions** — ordinary chats in any project, Control or not. `AppStore` resolves
+  the session's `ProjectID`, asks `KnowledgeStoreManager` for that project's store, and puts a
+  `KnowledgeToolHandlers` bundle on the `RunSpec` (`RunSpec.knowledge`), which the backend hands
+  to `MCPApprovalServer.registerKnowledge`. The handlers stamp the calling session's id as the
+  provenance on every row they write.
+- **Orchestra workers included.** A worker is an ordinary observed session in the same project, so
+  it gets the same graph its supervisor and its siblings have. Concurrent workers share one store
+  through one actor, which is precisely the property §3.2 was chosen for: a fact a worker records
+  is visible to its siblings immediately, with no merge and no file conflict.
+- **Not ephemeral chats.** A session with no project has no graph to open, so `RunSpec.knowledge`
+  is nil and the four tools are not advertised at all — the agent never sees a tool it would only
+  be denied.
+
+Nothing about the graph is gated on Control, on Carbon, or on a Settings toggle.
+
+---
+
+## 10. Limitations & future work
+
+- **Machine-local.** The graph is *not* in Carbon snapshots, *not* carried by session transfer,
+  and *not* replicated across the Covalence mesh. A project worked on from two Macs has two
+  independent graphs, and a dead disk takes its graph with it. This is the accepted cost of §3.2's
+  choice; the natural fix is a Carbon stream (the file is small, content-addressable, and already
+  outside every worktree) or a `KnowledgeDigest`-shaped reconciliation over the existing sync
+  protocol. Neither is built.
+- **No embeddings, no semantic search.** Retrieval is FTS5 prefix matching unioned into an
+  authoritative case-insensitive substring scan, ranked by the five tiers in §4.1. A query that
+  shares no token with what was recorded finds nothing, however close it is in meaning. Good entity
+  *names* are therefore load-bearing, which is why the tool descriptions push naming discipline and
+  why overview mode exists.
+- **Single-writer per app, in process.** Concurrency safety comes from the `KnowledgeStore` actor
+  plus WAL, and correctness assumes one Nucleic process per file. Two Nucleic apps (or a headless
+  `nucleicd`) opening the same project directory concurrently is outside what the design accounts
+  for; SQLite's own locking would keep the file consistent, but the per-process actor would no
+  longer be serializing all writes.
+- **Provenance is stored, not surfaced.** `created_by_session` rides on every observation and
+  relation but appears in no reply and no UI (§2). A "who claimed this, and in what run?" view is
+  the obvious next consumer.
+- **No pruning or decay.** Nothing ages a fact out or flags a stale one; curation is entirely the
+  agents' job through `edit`. A long-lived project's graph will need either a review surface or a
+  staleness signal.
+- **Anchors are strings.** An anchor is a repo-relative path with no rename tracking, so moving a
+  file silently orphans its anchors until someone re-anchors the entity.
+
+---
+
+## 11. Testing
+
+- `Tests/NucleicCoreTests/KnowledgeStoreTests.swift` — the store: migration and schema, search
+  ranking and filters, overview mode, add idempotence and the disjoint name lists, per-operation
+  edit outcomes and cascade, suggestions, the digest and its briefing rendering, and the
+  FTS-disabled path (the LIKE scan must return the same matches either way).
+- `Tests/NucleicCoreTests/MCPApprovalServerTests.swift` — the tool layer: `tools/list` advertises
+  the quartet only with a registration, argument parsing including the lenient-drop and
+  wholly-unreadable-batch cases, the `denied` shape with no registration, and the exact reply
+  strings (canonical key order makes them pinnable).
+- `Tests/NucleicCoreTests/SandboxToolDisplayTests.swift` — the titles, activity lines, grouping,
+  and detail summaries for the four tools.
+
+Stores under test are either in-memory (`KnowledgeStore.inMemory()`) or rooted at a temp directory
+via `KnowledgeStoreManager.setRootDirectory(_:)`, so no test touches the real Application Support
+tree. Both take an injectable clock, so timestamps are pinnable.
