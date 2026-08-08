@@ -494,6 +494,13 @@ struct SessionDetailView: View {
                 await store.refreshContainerDownload()
             }
         }
+        // The workers of a run that finished before this launch never get a controller, so their
+        // spend never streams through the store. Fold their transcripts once when the chat opens
+        // so the header's token count covers the whole run, not just the turns taken since.
+        .task(id: store.openSessionID) {
+            guard store.openHostID == nil, let id = store.openSessionID else { return }
+            await store.refreshWorkerTokenTallies(for: id)
+        }
         // A worker's lock notes are persisted on its own hidden transcript. Poll only while this
         // local chat has an active Orchestra wave; one second is prompt enough for an informational
         // blocker and avoids turning every streamed event into parent-view bookkeeping.
@@ -1638,11 +1645,17 @@ struct SessionDetailView: View {
         projectionCache.value.metadata.lastRunDurationMs
     }
 
-    /// Compact token count, e.g. `1.2k` / `3.4M`.
-    private func formatTokens(_ n: Int) -> String {
-        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
-        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
-        return "\(n)"
+    /// What this chat's Orchestra workers have spent, or `nil` when it has spawned none. A
+    /// peer-owned chat is excluded for the same reason its Workers panel is: worker lineage isn't
+    /// carried on the wire, so a remote chat's workers aren't ours to count.
+    private var workerTokens: WorkerTokenRollup? {
+        guard store.openHostID == nil, let id = session?.id else { return nil }
+        return store.workerTokenRollup(for: id)
+    }
+
+    /// The header's token readout: this chat's own spend plus its workers'.
+    private var tokenReadout: SessionTokenReadout? {
+        SessionTokenReadout.make(own: sessionTokens, workers: workerTokens)
     }
 
     /// `m:ss` (or `h:mm:ss` past an hour) for an elapsed-seconds value.
@@ -1654,13 +1667,14 @@ struct SessionDetailView: View {
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
-    /// Running token tally next to the status word.
+    /// Running token tally next to the status word — this chat's own spend plus, in an Orchestra
+    /// chat, everything its workers have spent (see `SessionTokenReadout`).
     @ViewBuilder private var tokenCounter: some View {
-        if let tokens = sessionTokens {
-            Text("\(formatTokens(tokens)) tok")
+        if let readout = tokenReadout {
+            Text(readout.label)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
-                .help("Total tokens (input + output) used this session")
+                .help(readout.help)
         }
     }
 
@@ -4423,7 +4437,9 @@ actor TranscriptProjectionWorker {
             case .turnCompleted(let turn):
                 hasResponse = true
                 if let usage = turn.usage {
-                    tokenTotal += (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+                    // Same rule the store folds worker transcripts by, so the header can add the
+                    // two together (`SessionTokenReadout`).
+                    tokenTotal += usage.headerTokens
                     sawTokens = true
                     if let context = usage.contextInputTokens { contextInputTokens = context }
                 }

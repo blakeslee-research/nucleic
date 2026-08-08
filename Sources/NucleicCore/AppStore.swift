@@ -448,6 +448,27 @@ enum KnowledgeWiring {
     }
 }
 
+/// What an Orchestra run's workers have spent, and how many of them there are — the second half
+/// of a supervisor chat's header token readout. See `AppStore.workerTokenRollup(for:)`.
+public struct WorkerTokenRollup: Sendable, Equatable {
+    public let workers: Int
+    public let tokens: Int
+
+    public init(workers: Int, tokens: Int) {
+        self.workers = workers
+        self.tokens = tokens
+    }
+}
+
+/// One Orchestra worker's token spend, folded with the same rule the chat header uses for a
+/// chat's own tally (`Usage.headerTokens` off `turnCompleted`). `throughSeq` is the last
+/// transcript sequence folded in, so a live batch extends the tally instead of re-reading the
+/// file, and a re-delivered event can't be counted twice.
+struct WorkerTokenTally: Sendable, Equatable {
+    var throughSeq: UInt64
+    var tokens: Int
+}
+
 /// The top-level UI state and object-graph root (RUNTIME §1). `@MainActor` +
 /// `@Observable`: it owns the projects/session list and spawns/owns a
 /// `SessionController` per live session, observing each one's canonical event
@@ -3413,6 +3434,14 @@ public final class AppStore: ConflictArbiter {
         persistedSessionRecords[session.id] = session
         namedSessions.insert(session.id)
         if isEphemeral(session) { ephemeralPersistedSessions.insert(session.id) }
+        // Seed an Orchestra worker's token tally from the history we just decoded, *before*
+        // observation starts: `ingestUI` only ever extends the tally past `throughSeq`, so a
+        // resumed worker's spend to date lands in its supervisor's header exactly once.
+        if session.spawnedBySessionID != nil, workerTokenTallies[session.id] == nil {
+            workerTokenTallies[session.id] = WorkerTokenTally(
+                throughSeq: prepared.events.last?.seq ?? 0,
+                tokens: Self.headerTokens(in: prepared.events))
+        }
         await observe(controller, session.id)
         if changed || !approvals.isEmpty {
             upsertSummary(SessionSummary(session, pendingApprovals: approvals))
@@ -8860,6 +8889,98 @@ public final class AppStore: ConflictArbiter {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
+    /// Per-worker token tallies, keyed by the *worker's* session id. Seeded when a worker's
+    /// controller is hydrated, extended live from `ingestUI`, and filled in for never-hydrated
+    /// workers by `refreshWorkerTokenTallies(for:)`.
+    private(set) var workerTokenTallies: [SessionID: WorkerTokenTally] = [:]
+
+    /// What every Orchestra worker under `sessionID` has spent, for the chat header's token
+    /// readout: a supervisor's own "N tok" covers only its own turns, but the run's real cost is
+    /// mostly its workers'. `nil` when the chat has spawned nothing, so the header falls back to
+    /// its own tally alone. Rolls up the whole spawn tree (`workerSummaries(for:)`), so a worker
+    /// that spawned workers of its own is counted along with them.
+    ///
+    /// A worker with no tally yet contributes 0 rather than suppressing the readout: the number
+    /// fills in a moment later when `refreshWorkerTokenTallies(for:)` lands its transcript fold.
+    public func workerTokenRollup(for sessionID: SessionID) -> WorkerTokenRollup? {
+        let workers = workerSummaries(for: sessionID)
+        guard !workers.isEmpty else { return nil }
+        let tokens = workers.reduce(into: 0) { $0 += workerTokenTallies[$1.id]?.tokens ?? 0 }
+        return WorkerTokenRollup(workers: workers.count, tokens: tokens)
+    }
+
+    /// Fold the transcript of any worker under `sessionID` that has no tally yet — the workers of
+    /// a run that finished before this launch, which never get a controller and so never stream a
+    /// batch through `ingestUI`. Idempotent and off-main: each such worker is read at most once.
+    ///
+    /// Only cold workers are read. A worker that streams events has a controller, and every
+    /// controller install seeds its tally from the same history — so a tally that appears while
+    /// this read is in flight is at least as complete as the file fold and is left alone.
+    public func refreshWorkerTokenTallies(for sessionID: SessionID) async {
+        let cold = workerSummaries(for: sessionID)
+            .filter { workerTokenTallies[$0.id] == nil && controllers[$0.id] == nil }
+        guard !cold.isEmpty else { return }
+        var items: [(id: SessionID, path: String)] = []
+        for worker in cold {
+            var record = persistedSessionRecords[worker.id]
+            if record == nil { record = try? await database.loadSession(id: worker.id) }
+            guard let session = record else { continue }
+            items.append((id: worker.id, path: session.transcriptPath))
+        }
+        guard !items.isEmpty else { return }
+        // Same storage handshake as the dashboard's stale-cache repair: this reads transcripts
+        // outside the controller/hydration funnels, so pin the ids (the compression sweep skips
+        // pinned sessions) and wait out any compression already running.
+        let ids = items.map(\.id)
+        storagePinnedSessions.formUnion(ids)
+        defer { storagePinnedSessions.subtract(ids) }
+        for id in ids {
+            if let compression = sessionCompressionTasks[id] { await compression.value }
+        }
+        let folded = await Task.detached(priority: .utility) {
+            items.map { ($0.id, Self.workerTokenTally(transcriptPath: $0.path)) }
+        }.value
+        for (id, tally) in folded where workerTokenTallies[id] == nil {
+            workerTokenTallies[id] = tally
+        }
+    }
+
+    /// Fold one worker's whole transcript into a tally, off the main actor.
+    nonisolated private static func workerTokenTally(transcriptPath: String) -> WorkerTokenTally {
+        let url = URL(fileURLWithPath: transcriptPath)
+        SessionStorageArchiver.ensureUnpacked(sessionDir: url.deletingLastPathComponent())
+        let events = (try? TranscriptReader(url: url).read().events) ?? []
+        return WorkerTokenTally(throughSeq: events.last?.seq ?? 0, tokens: headerTokens(in: events))
+    }
+
+    /// The chat header's token rule over a run of events: `Usage.headerTokens` summed across
+    /// completed turns. Only `turnCompleted` is counted — `usage`/`runFinished` carry copies of
+    /// the same numbers, so tallying them too would double-count.
+    nonisolated static func headerTokens(in events: [AgentEvent]) -> Int {
+        events.reduce(into: 0) { total, event in
+            guard case .turnCompleted(let turn) = event.kind, let usage = turn.usage else { return }
+            total += usage.headerTokens
+        }
+    }
+
+    /// Extend one worker's tally by a freshly ingested batch. Writes only when the number actually
+    /// moves, so a streaming turn doesn't wake every observer of the store per chunk.
+    func advanceWorkerTokens(_ id: SessionID, by batch: [AgentEvent]) {
+        var tally = workerTokenTallies[id] ?? WorkerTokenTally(throughSeq: 0, tokens: 0)
+        var added = 0
+        var highest = tally.throughSeq
+        for event in batch where event.seq > tally.throughSeq {
+            if case .turnCompleted(let turn) = event.kind, let usage = turn.usage {
+                added += usage.headerTokens
+            }
+            highest = max(highest, event.seq)
+        }
+        guard added > 0 else { return }
+        tally.tokens += added
+        tally.throughSeq = highest
+        workerTokenTallies[id] = tally
+    }
+
     /// The persisted lock lifecycle attributed to one Orchestra worker, for its row in the
     /// Workers panel. Worker copies are persisted by arbitration/release handling even though the
     /// supervisor owns the actual lock; reading the transcript here means the list survives panel
@@ -11052,6 +11173,7 @@ public final class AppStore: ConflictArbiter {
         persistedSessionRecords[id] = nil
         persistedPendingApprovals[id] = nil
         sessionActivities[id] = nil  // nothing left to be doing anything
+        workerTokenTallies[id] = nil  // …and nothing left to have cost anything
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
         nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
@@ -11898,6 +12020,9 @@ public final class AppStore: ConflictArbiter {
             let next = SessionActivity.advanced(
                 from: current, by: batch, relativeTo: snapshot.session.worktreePath)
             if next != current { sessionActivities[sessionID] = next }
+            // …and what it has cost so far, so the supervisor's header token count follows its
+            // workers' spend live rather than only after a relaunch's transcript fold.
+            advanceWorkerTokens(sessionID, by: batch)
         }
         // This batch may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat
