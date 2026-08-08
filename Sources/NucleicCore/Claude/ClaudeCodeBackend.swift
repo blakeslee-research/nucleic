@@ -2431,20 +2431,29 @@ public actor ClaudeCodeBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
                 toolUseID: call.toolUseID)
             switch outcome.resolution {
-            // A refusal that carries its own notice states a specific reason (today: an Orchestra
-            // worker reaching outside its assigned file scope, LOCKING §11.3) — prefer it over the
-            // generic contention text, which would send the agent looking for a conflict that
-            // isn't there.
+            // A refusal that carries its own notice states a specific reason (an Orchestra worker
+            // reaching outside its assigned file scope, LOCKING §11.3; an update-on-grant merge
+            // conflict, §4.5) — prefer it over the generic contention text, which would send the
+            // agent looking for a conflict that isn't there.
+            //
+            // Neither branch below tells the agent to *stop*: real contention never reaches here
+            // (`acquire` parks the call until the holder's work lands, which is the behavior we
+            // want), so these two only fire on a user's own decision. A "stop now" is a directive
+            // the agent obeys literally, ending a turn that could still do the rest of its work.
             case .deferred:
                 if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
-                    "This edit conflicts with another active Nucleic agent and was added to the "
-                        + "to-do list. Stop now and do not edit — tell the user it was deferred.")
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user filed it on Nucleic's to-do list to be handled "
+                        + "later. Leave these files as they are and carry on with the rest of your "
+                        + "task, then tell the user this edit was deferred.")
             case .cancelled:
                 if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
-                    "This edit conflicts with another active Nucleic agent and the user cancelled "
-                        + "it. Stop now and do not edit.")
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user declined it. Leave these files as they are and "
+                        + "carry on with the rest of your task, then tell the user this edit was "
+                        + "declined.")
             case .proceed, .noConflict:
                 // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a
                 // file this edit targets, block THIS edit once with the re-ground notice (the scoped
@@ -3208,7 +3217,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             switch outcome.resolution {
             case .deferred, .cancelled:
                 return .denied(message: outcome.denialNotice
-                    ?? "The artifact destination conflicts with another active agent.")
+                    ?? "This copy was not made: its destination overlaps work another active "
+                        + "Nucleic agent has in progress, and the user declined it. Leave that path "
+                        + "as it is and carry on with the rest of your task.")
             case .proceed, .noConflict:
                 if let notice = outcome.refreshNotice { return .denied(message: notice) }
             }

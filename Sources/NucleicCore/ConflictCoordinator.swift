@@ -55,19 +55,27 @@ public actor ConflictCoordinator {
             sessionID: sessionID, task: command, files: writes, toolUseID: toolUseID)
         switch outcome.resolution {
         // A refusal that came with its own notice explains itself precisely (an Orchestra worker
-        // writing outside its assigned file scope, LOCKING §11.3) — use it instead of the generic
-        // contention wording, which would misdescribe why the command was stopped.
+        // writing outside its assigned file scope, LOCKING §11.3; an update-on-grant merge
+        // conflict, §4.5) — use it instead of the generic contention wording, which would
+        // misdescribe why the command didn't run.
+        //
+        // Neither branch tells the agent to stop. Real contention never lands here — `acquire`
+        // parks the command until the holder's work lands — so these fire only on a user decision,
+        // and a "stop now" is a directive the agent obeys by abandoning the whole turn.
         case .deferred:
             if let notice = outcome.denialNotice { return .deny(notice) }
             return .deny(
-                "This command writes \(Self.pathList(writes)), which conflicts with another active "
-                    + "Nucleic agent; the work was added to the to-do list. Stop now and do not "
-                    + "retry — tell the user it was deferred.")
+                "This command was not run: it writes \(Self.pathList(writes)), which overlaps work "
+                    + "another active Nucleic agent has in progress, and the user filed it on "
+                    + "Nucleic's to-do list to be handled later. Leave those files as they are and "
+                    + "carry on with the rest of your task, then tell the user it was deferred.")
         case .cancelled:
             if let notice = outcome.denialNotice { return .deny(notice) }
             return .deny(
-                "This command writes \(Self.pathList(writes)), which conflicts with another active "
-                    + "Nucleic agent, and the user cancelled it. Stop now and do not retry.")
+                "This command was not run: it writes \(Self.pathList(writes)), which overlaps work "
+                    + "another active Nucleic agent has in progress, and the user declined it. "
+                    + "Leave those files as they are and carry on with the rest of your task, then "
+                    + "tell the user it was declined.")
         case .proceed, .noConflict:
             // Lock held. If update-on-grant pulled a parent change into a file this command is
             // about to overwrite, block it once with the scoped diff so the agent re-grounds; the

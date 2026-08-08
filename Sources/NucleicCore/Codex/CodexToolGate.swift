@@ -261,17 +261,24 @@ public enum CodexToolGate {
                 sessionID: sessionID, task: "", files: paths, toolUseID: call.toolUseID)
             switch outcome.resolution {
             // A refusal carrying its own notice has a specific reason to give (an Orchestra worker
-            // outside its assigned file scope, LOCKING §11.3); it beats the generic contention text.
+            // outside its assigned file scope, LOCKING §11.3; an update-on-grant merge conflict,
+            // §4.5); it beats the generic contention text. Neither branch says "stop": real
+            // contention parks in `acquire` instead of reaching here, so these fire only on a user
+            // decision, and a stop directive costs the agent the rest of its turn.
             case .deferred:
                 if let notice = outcome.denialNotice { return .deny(reason: notice) }
                 return .deny(reason:
-                    "This edit conflicts with another active Nucleic agent and was added to the "
-                        + "to-do list. Stop now and do not edit — tell the user it was deferred.")
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user filed it on Nucleic's to-do list to be handled "
+                        + "later. Leave these files as they are and carry on with the rest of your "
+                        + "task, then tell the user this edit was deferred.")
             case .cancelled:
                 if let notice = outcome.denialNotice { return .deny(reason: notice) }
                 return .deny(reason:
-                    "This edit conflicts with another active Nucleic agent and the user cancelled "
-                        + "it. Stop now and do not edit.")
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user declined it. Leave these files as they are and "
+                        + "carry on with the rest of your task, then tell the user this edit was "
+                        + "declined.")
             case .proceed, .noConflict:
                 // Lock held. If update-on-grant pulled a parent change into a file this patch
                 // targets, block THIS call once with the re-ground notice so the agent re-reads

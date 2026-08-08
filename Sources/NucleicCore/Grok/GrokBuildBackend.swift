@@ -381,13 +381,22 @@ public actor GrokBuildBackend: AgentBackend {
                 files: paths, toolUseID: call.toolUseID)
             switch result.resolution {
             // A refusal with its own notice (an Orchestra worker outside its file scope,
-            // LOCKING §11.3) states the real reason; prefer it over the contention wording.
+            // LOCKING §11.3; an update-on-grant merge conflict, §4.5) states the real reason;
+            // prefer it over the contention wording.
             case .deferred:
                 if let notice = result.denialNotice { return .deny(reason: notice) }
-                return .deny(reason: "This edit conflicts with another active Nucleic agent.")
+                return .deny(reason:
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user filed it on Nucleic's to-do list to be handled "
+                        + "later. Leave these files as they are and carry on with the rest of your "
+                        + "task, then tell the user this edit was deferred.")
             case .cancelled:
                 if let notice = result.denialNotice { return .deny(reason: notice) }
-                return .deny(reason: "The conflicting edit was cancelled by the user.")
+                return .deny(reason:
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user declined it. Leave these files as they are and "
+                        + "carry on with the rest of your task, then tell the user this edit was "
+                        + "declined.")
             case .proceed, .noConflict:
                 if let notice = result.refreshNotice { return .deny(reason: notice) }
             }

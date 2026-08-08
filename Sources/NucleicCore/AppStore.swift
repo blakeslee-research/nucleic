@@ -6165,6 +6165,35 @@ public final class AppStore: ConflictArbiter {
         return head + "\n\nWhat changed:\n```diff\n" + diff + "\n```"
     }
 
+    /// Agent-facing text for an update-on-grant merge conflict (LOCKING §4.5) — the `denialNotice`
+    /// twin of ``regroundNotice(files:diff:)``, and for the same reason. Without it this outcome
+    /// falls through to a gate's generic contention wording, which tells the agent its edit was
+    /// *cancelled by the user over a conflict with another agent*. Every clause of that is false
+    /// here — the lock was granted, this session still holds it, and nobody cancelled anything —
+    /// and the "stop now" it ends with is a directive the agent then obeys, abandoning a turn that
+    /// only needed a merge resolved.
+    ///
+    /// It also corrects what the old wording asked for: `WorktreeManager.updateFromParent` runs
+    /// `git merge --abort` before reporting conflicts, so "resolve in the worktree" pointed the
+    /// agent at a tree that had already been rolled back clean. The work to actually do is redo the
+    /// merge.
+    private static func updateConflictNotice(files: [String], parentRef: String?) -> String {
+        let mergeCommand = parentRef.map { "`git merge \($0)`" } ?? "merge the parent branch"
+        return """
+            Your edit was not applied, and this is expected and recoverable — do not stop or report \
+            a failure. Nucleic granted your file lock and this session still holds it. Before \
+            releasing you to edit, it merged the parent branch into your worktree; that merge \
+            conflicted in \(lockPathList(files)) and was rolled back, so your worktree is unchanged \
+            and carries no conflict markers.
+
+            Reconcile that divergence, then re-issue your edit — the lock is still yours, so the \
+            retry proceeds immediately. To reconcile: run \(mergeCommand) in your worktree, resolve \
+            the conflicts in the files above, and commit the merge. If resolving them needs a \
+            decision you can't make on your own, ask the user how they want it handled rather than \
+            leaving the edit undone.
+            """
+    }
+
     /// Rebuild the LockManager's held locks at launch (LOCKING §6): every live worktree session
     /// holds locks on the files it has changed but not yet landed in its parent (its
     /// `unmergedFiles`, in its root-tree domain). Self-correcting — already-landed work isn't
@@ -6353,14 +6382,19 @@ public final class AppStore: ConflictArbiter {
         case .cancelled: return ArbitrationOutcome(.cancelled)
         case .updateConflict(let paths):
             // The lock was granted but bringing the worktree up to the parent conflicted; the
-            // session keeps its lock and pauses for resolution (LOCKING §4.5). Stop this edit.
+            // session keeps its lock and this edit doesn't land (LOCKING §4.5). The notice is what
+            // the agent reads — carry it as `denialNotice` rather than letting the gates fall back
+            // to their contention wording, which describes a different situation entirely.
             contentionNoteSignatures[sessionID] = nil
-            let list = paths.prefix(3).joined(separator: ", ")
             await requester.note(
-                "Lock granted, but updating from the parent conflicted in \(list) — "
-                    + "resolve in the worktree and retry.",
+                "Lock granted, but merging the parent into this worktree conflicted in "
+                    + "\(Self.lockPathList(paths)) — the merge was rolled back, so the worktree is "
+                    + "unchanged. The agent was asked to reconcile the parent and retry.",
                 icon: "exclamationmark.triangle")
-            return ArbitrationOutcome(.cancelled)
+            return ArbitrationOutcome(
+                .cancelled,
+                denialNotice: Self.updateConflictNotice(
+                    files: paths, parentRef: session.parentRef))
         }
     }
 
@@ -6413,12 +6447,19 @@ public final class AppStore: ConflictArbiter {
                     return ArbitrationOutcome(
                         .proceed, refreshNotice: Self.regroundNotice(files: changed, diff: diff))
                 case .conflicted(let paths):
-                    let list = paths.prefix(3).joined(separator: ", ")
+                    // Same contract as the local path above: the notice travels with the refusal,
+                    // so the agent reads why its edit didn't land instead of a false cancellation.
                     await controller.note(
-                        "Lock granted, but updating from the parent conflicted in \(list) — "
-                            + "resolve in the worktree and retry.",
+                        "Lock granted, but merging the parent into this worktree conflicted in "
+                            + "\(Self.lockPathList(paths)) — the merge was rolled back, so the "
+                            + "worktree is unchanged. The agent was asked to reconcile the parent "
+                            + "and retry.",
                         icon: "exclamationmark.triangle")
-                    return ArbitrationOutcome(.cancelled)
+                    return ArbitrationOutcome(
+                        .cancelled,
+                        denialNotice: Self.updateConflictNotice(
+                            files: paths,
+                            parentRef: await controller.snapshot.session.parentRef))
                 }
             case .cancelled:
                 return ArbitrationOutcome(.cancelled)

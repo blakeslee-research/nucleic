@@ -548,7 +548,8 @@ grant(S, files):                        # `files` = the edit's locked set
         result = updateWorktree(S, ref)   ≡  best-effort `git merge <ref>` in S.worktree  (local; no fetch)
         switch result:
             case .clean:        continue                       # worktree now reflects ref
-            case .conflicted:   keep S's locks; mark S .updateConflict (paused); surface; STOP
+            case .conflicted:   `git merge --abort`; keep S's locks; mark S .updateConflict;
+                                surface + denialNotice; stop reconciling
             case .dirtyRefusal: leave worktree; proceed on current base (still re-grounded by `moved`)
     if moved is empty:  resume S with .granted                       # agent's files didn't move
     else:               resume S with .grantedNeedsReground(files: moved, diff: scoped patch)
@@ -600,6 +601,19 @@ grant(S, files):                        # `files` = the edit's locked set
   **paused holding its lock** — it does not proceed and does not release until the human (or a
   follow-up agent turn) resolves it. This satisfies "once a session receives the lock, update
   its worktree to capture/propagate changes," with a safe failure mode.
+- **Conflict carries its own `denialNotice` (2026-08-07).** The refusal reaches the agent as
+  `.cancelled`, which is the *same* resolution a user's "Cancel" produces — so without a notice
+  every gate in §4.6 fell through to its generic contention text and told the agent its edit
+  "conflicts with another active Nucleic agent, and the user cancelled it — stop now and do not
+  edit." Every clause is false here: the lock was **granted**, the session still holds it, no
+  sibling is contending, and nobody cancelled anything. Claude agents obey the "stop" literally and
+  abandon the turn, reporting a phantom cancellation (the reported symptom). `updateConflictNotice`
+  is the `denialNotice` twin of the re-ground notice and says what actually happened, opens with the
+  same *expected and recoverable — do not stop* framing, and — because `updateFromParent` runs
+  `git merge --abort` before reporting, leaving a clean tree with no conflict markers and no
+  `MERGE_HEAD` — tells the agent to **redo** the merge (`git merge <parentRef>`, resolve, commit)
+  rather than to "resolve in the worktree", which pointed at a tree that had already been rolled
+  back. The lock is still held, so the retry after reconciling re-grants instantly.
 
 ### 4.6 Edit-gate surface
 
@@ -624,7 +638,20 @@ and its worker file scopes (§11.3) are implemented entirely inside it: `arbitra
 lock owner before it acquires anything, and refuses an out-of-scope path before that. The outcome
 gained a second optional field, `denialNotice`, so a refusal can carry precise agent-facing text
 the way `refreshNotice` carries the re-ground diff; every gate below prefers it over its own
-generic contention message.
+generic contention message. Two refusals now set it — an out-of-scope Orchestra worker (§11.3) and
+an update-on-grant merge conflict (§4.5) — and both exist for the same reason: `.cancelled` is also
+what a user's "Cancel" returns, so a refusal that *isn't* contention has to say so itself or be
+misdescribed by the fallback.
+
+**No denial tells the agent to stop (2026-08-07).** Contention never reaches a denial at all —
+`acquire` parks the call until the holder's work lands, and a Claude agent waiting indefinitely on a
+lock is exactly the intended behavior. So every message an agent can actually read here is either a
+*user's own decision* (defer/cancel) or a *recoverable merge*, and in both cases the rest of the turn
+is still worth doing. A "stop now and do not edit" is a directive the agent obeys literally, costing
+the whole turn over one file; the generic texts instead name what didn't happen, say what to tell the
+user, and end with "carry on with the rest of your task". (The asymmetry that surfaced this: Codex
+agents wait briefly and then proceed regardless, so the wording only ever mattered for the agents
+that honor it.) Asserted in `LockDenialWordingTests`.
 
 **Raw-shell writes acquire through the same seam (2026-07-28; NASH §5.6).** The structured edit
 tools are no longer the only callers. A Bash command that authors a worktree file (`echo … > f`,
@@ -903,7 +930,8 @@ diff/UI and as the basis of `hasLanded`, not as the lock authority.
 - **Lock queue viewer:** the existing holders/waiters view, now per-domain, reading
   `snapshot(domain:)`. "Blocked by" links resolve within the domain.
 - **Update-on-grant conflict / pause:** reuse the autoship-conflict surface (transcript note +
-  sidebar "needs attention") for `.updateConflict`; offer "resolve in worktree" or "hand to a
+  sidebar "needs attention") for `.updateConflict`; offer "redo the merge in the worktree" (the
+  reported merge was aborted, so there is nothing half-resolved to finish — §4.5) or "hand to a
   new agent turn" (WORKTREE_MANAGER §9.5 conflict-to-agent loop).
 - **Create-child flow:** parent picker in the new-session sheet + "New child session…" action.
 - **iOS parity (SYNC_PROTOCOL):** sync `parentRef`, `parentSessionID`, and per-domain lock
@@ -975,7 +1003,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 9 | Residue can't pin | Untracked junk present, file landed → released |
 | 10 | Parent isolation | Sessions in domains "dev" vs "main" editing same path → no contention |
 | 11 | Update-on-grant clean | Granted waiter's worktree contains parent's latest before it proceeds |
-| 12 | Update-on-grant conflict | Conflicting parent advance → lock held, session paused, surfaced |
+| 12 | Update-on-grant conflict | Conflicting parent advance → lock held, session paused, surfaced. The agent's refusal carries a `denialNotice` naming the conflicted files and the `git merge <parentRef>` that redoes the rolled-back merge — never the generic contention text, and never a stop directive (§4.5) |
 | 13 | Cascade re-target | Parent merges → child's `parentRef`/domain rewritten to grandparent |
 | 14 | Lock migration on re-target | Child's held locks carried to grandparent domain; contended delta queued |
 | 15 | Persistence/reconcile | Locks + queue survive restart; landed-during-downtime locks reaped; order preserved |
@@ -990,6 +1018,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 18f | **Subagent work goes home** (2026-08-05) | A blocking subagent's edit is in the *parent's* worktree, on the parent's branch, when its run returns, and the parent's tool result says where it landed; the worker forked from the parent branch with `shipBranch`/`parentRef`/`rootRef`/`parentSessionID` wired to it; a subagent that edited nothing merges nothing; an inheriting Orchestra worker's handoff is a no-op even with edits in the shared checkout; a parent branch that moved under the subagent yields a reported conflict with both branches intact and the parent's tree clean (§11.4) |
 | 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |
 | 20 | **Re-routed edit still acquires** (2026-08-04) | The same edit written any other way — `apply_patch <<'EOF'` in a shell command, `cp`/`mv` over the file, `git restore` of it, `python3 -c "open(…,'w')"`, `bash -c` around any of them — locks the same paths the structured edit would; what still can't be named (`git apply`, `cp -r`, a runtime-built path) is denied, not waved through |
+| 21 | **No denial says "stop"** (2026-08-07) | Every generic `.deferred`/`.cancelled` text — at the shared shell gate and the Codex patch gate, and matched at the Claude/Grok edit gates — names what didn't happen, says what to tell the user, and ends "carry on with the rest of your task", with no stop directive anywhere; a refusal carrying a `denialNotice` is relayed verbatim instead (§4.6) |
 
 ---
 
@@ -1100,7 +1129,8 @@ Every gate in §4.6 prefers `denialNotice` over its own generic "another agent h
 `GrokBuildBackend`, `GrokACPBackend`, and `ConflictCoordinator.arbitrateShellWrites` for raw-shell
 writes. So the refusal reaches the worker the same way whatever provider it runs and whichever
 way it tried to write the file — the single-chokepoint property of §4.6 is what makes one check
-cover them all.
+cover them all. The update-on-grant conflict notice (§4.5) rides the same field through the same
+six gates.
 
 The scope is cleared when the worker's run task finishes, alongside its run-task entry.
 

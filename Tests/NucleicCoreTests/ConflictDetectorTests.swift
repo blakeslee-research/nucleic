@@ -318,9 +318,10 @@ struct ConflictCoordinatorTests {
     }
 }
 
-/// Minimal arbiter for the coordinator forwarding test.
+/// Minimal arbiter for the coordinator forwarding tests. Internal, not private: the denial-wording
+/// tests drive the same seam with it (`LockDenialWordingTests`).
 @MainActor
-private final class StubArbiter: ConflictArbiter {
+final class StubArbiter: ConflictArbiter {
     let resolution: ConflictResolution
     let refreshNotice: String?
     let denialNotice: String?
