@@ -1260,7 +1260,8 @@ extension TranscriptRenderIndex.Record {
       case "WebSearch": ["query"]
       case "Task", "Agent": ["description", "prompt"]
       case MCPApprovalServer.qualifiedHostExecToolName: ["command"]
-      case MCPApprovalServer.qualifiedOrchestraSubagentToolName: ["task", "prompt", "worker_id"]
+      case MCPApprovalServer.qualifiedOrchestraWorkerToolName,
+        MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName: ["task", "prompt", "worker_id"]
       case MCPApprovalServer.qualifiedOrchestraPlanToolName: ["plan"]
       case MCPApprovalServer.qualifiedOrchestraSuperviseToolName: ["batch"]
       case MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName: ["reply", "worker_id"]
@@ -1301,7 +1302,8 @@ extension TranscriptRenderIndex.Record {
       case "WebSearch": "query"
       case "Task", "Agent": "description"
       case MCPApprovalServer.qualifiedHostExecToolName: "command"
-      case MCPApprovalServer.qualifiedOrchestraSubagentToolName: "task"
+      case MCPApprovalServer.qualifiedOrchestraWorkerToolName,
+        MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName: "task"
       case MCPApprovalServer.qualifiedOrchestraPlanToolName: "plan"
       case MCPApprovalServer.qualifiedOrchestraSuperviseToolName: "batch"
       case MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName: "reply"

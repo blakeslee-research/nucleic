@@ -112,7 +112,7 @@ enum ModelCatalog {
 
     /// The "orchestra" orchestration mode (`OrchestrationMode`). It rides in the effort menu
     /// like a level, but it isn't an API effort — it pairs `xhigh` with standing consent to
-    /// fan work out to parallel subagents. Kept out of `efforts` (the canonical API levels) so
+    /// fan work out to parallel workers. Kept out of `efforts` (the canonical API levels) so
     /// it can be presented separately, below a divider, with its own purple treatment.
     static let orchestraEffort = OrchestrationMode.effortSentinel
 
@@ -141,7 +141,7 @@ enum ModelCatalog {
     /// One-line description of what orchestra does, for the menu item's help tooltip.
     static let orchestraBlurb =
         "Orchestra: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
-        + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
+        + "out to parallel workers on its own for thorough, verified results (uses more tokens)."
 
     /// Why Orchestra may be unavailable: it's a Nucleic Control capability (the hardened,
     /// sandboxed path), so it's only offered for projects under Nucleic Control. Shown as the

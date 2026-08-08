@@ -37,7 +37,7 @@ struct TranscriptRow: View {
         case .tool(let group):
             // A completed AskUserQuestion reads as a pretty "You answered" Q&A card; a git-commit
             // pipeline as a structured commit card; a host_exec call as a host card (purpose +
-            // command + breakdown); a lone subagent spawn as its own gold subagent card; every
+            // command + breakdown); a lone worker or subagent spawn as its own gold delegation card; every
             // other tool — and an as-yet-unanswered question — is a plain collapsible card. Mirrors
             // the Mac's `toolRow` routing so each family reads the same on both platforms.
             if group.isOrchestration {
@@ -54,7 +54,7 @@ struct TranscriptRow: View {
                 ToolCallCard(group: group)
             }
         case .toolBlock(let groups):
-            // A run made entirely of subagent spawns is a multi-agent fan-out — the gold
+            // A run made entirely of delegation spawns is a multi-agent fan-out — the gold
             // orchestration card; any other run is one contiguous tool block.
             if groups.allSatisfy(\.isOrchestration) {
                 OrchestrationCard(groups: groups)

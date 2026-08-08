@@ -381,17 +381,17 @@ public actor MCPApprovalServer {
         }
     }
 
-    /// A Nucleic-managed Orchestra subagent request. Unlike Claude's native `Task` tool, this
+    /// A Nucleic-managed Orchestra worker request. Unlike Claude's native `Task` tool, this
     /// creates an ordinary Nucleic session so the app owns the worker lifecycle, transcript,
     /// sandbox/control routing, and model selection.
-    public struct OrchestraSubagentCall: Sendable {
+    public struct OrchestraWorkerCall: Sendable {
         public let task: String
         public let prompt: String
         /// Optional batch this worker joins, so the supervisor can wait on the group with
         /// `nucleic_supervise`'s `batch` argument.
         public let batch: String?
         /// The files (and the region of each) the supervisor is allowing this worker to modify.
-        /// Empty = unscoped. Supervisor-only: the blocking subagent shape never advertises it.
+        /// Empty = unscoped. Supervisor-only: the blocking worker shape never advertises it.
         public let files: [OrchestraFileScope]
         /// What the supervisor says this subtask is for and how much it deserves — the model
         /// routing key (``OrchestraTaskIntent``). Supervisor-only, and `.unspecified` when the
@@ -798,7 +798,7 @@ public actor MCPApprovalServer {
     public typealias MacVMClearNotificationsHandler = @Sendable (MacVMClearNotificationsCall) async -> MacVMExecReply
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
-    public typealias OrchestraSubagentHandler = @Sendable (OrchestraSubagentCall) async -> OrchestraSubagentResult
+    public typealias OrchestraWorkerHandler = @Sendable (OrchestraWorkerCall) async -> OrchestraWorkerResult
     /// Supervisor-side: `nucleic_delegate_plan` — spawns a worker for every task in the plan.
     public typealias OrchestraPlanServerHandler = @Sendable (OrchestraPlanCall) async -> OrchestraPlanResult
     /// `nucleic_ask_user` — surfaces the questions to the human and blocks for their answer.
@@ -958,15 +958,27 @@ public actor MCPApprovalServer {
     public static let linuxVMControlToolName = "linux_vm_control"
     /// Fully-qualified name — the Linux-VM sibling of ``qualifiedMacVMControlToolName``.
     public static let qualifiedLinuxVMControlToolName = "mcp__nucleic__linux_vm_control"
-    public static let orchestraSubagentToolName = "nucleic_subagent"
+    public static let orchestraWorkerToolName = "nucleic_worker"
     /// Fully-qualified name — pre-allowed in Orchestra so spawning goes through Nucleic's handler.
-    public static let qualifiedOrchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
+    public static let qualifiedOrchestraWorkerToolName = "mcp__nucleic__nucleic_worker"
+    /// The pre-rename wire name for the same tool. Never advertised, but still accepted on dispatch
+    /// and still matched by the transcript renderers, so worker cards in transcripts recorded before
+    /// the rename keep their dedicated card and saved permission rules keep matching.
+    public static let legacyOrchestraWorkerToolName = "nucleic_subagent"
+    public static let qualifiedLegacyOrchestraWorkerToolName = "mcp__nucleic__nucleic_subagent"
+
+    /// Whether `name` is the fully-qualified worker-spawn tool under *either* wire name. Every
+    /// renderer and grouping predicate goes through this rather than comparing to one constant, so
+    /// a transcript recorded before the rename still gets the worker card instead of a generic row.
+    public static func isQualifiedOrchestraWorkerTool(_ name: String) -> Bool {
+        name == qualifiedOrchestraWorkerToolName || name == qualifiedLegacyOrchestraWorkerToolName
+    }
     /// Submit a whole batched delegation plan in one call; Nucleic spawns a worker per task.
     public static let orchestraPlanToolName = "nucleic_delegate_plan"
     public static let qualifiedOrchestraPlanToolName = "mcp__nucleic__nucleic_delegate_plan"
 
     /// JSON Schema for a delegated task's `files` write scope, shared by `nucleic_delegate_plan`'s
-    /// per-task object and the supervisor's `nucleic_subagent` (LOCKING §11.2). Orchestra file locks
+    /// per-task object and the supervisor's `nucleic_worker` (LOCKING §11.2). Orchestra file locks
     /// belong to the supervisor, so sibling workers never block each other — this list is what keeps
     /// two of them off the same lines, and `path` is enforced at the worker's edit gate.
     static let fileScopeSchema: JSONValue = .object([
@@ -1006,7 +1018,7 @@ public actor MCPApprovalServer {
     ])
     /// JSON Schema for a delegated task's `purpose` — the supervisor's own statement of what the
     /// subtask is, and half the key Nucleic routes the worker's model on (``OrchestraTaskIntent``).
-    /// Shared by `nucleic_delegate_plan`'s per-task object and the supervisor's `nucleic_subagent`
+    /// Shared by `nucleic_delegate_plan`'s per-task object and the supervisor's `nucleic_worker`
     /// so the two can't drift.
     ///
     /// The supervisor is asked for intent and told, in the description, that it does not choose the
@@ -1148,7 +1160,7 @@ public actor MCPApprovalServer {
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var linuxVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
-    private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
+    private var orchestraWorkerHandlers: [String: OrchestraWorkerHandler] = [:]
     private var orchestraPlanHandlers: [String: OrchestraPlanServerHandler] = [:]
     private var askUserHandlers: [String: AskUserServerHandler] = [:]
     private var planReviewHandlers: [String: PlanReviewServerHandler] = [:]
@@ -1185,7 +1197,7 @@ public actor MCPApprovalServer {
     private var skipHandlers: [String: [UUID: @Sendable () -> Void]] = [:]
     /// How often an SSE-streamed `tools/call` response emits a keepalive comment while its handler
     /// is still running. A gated tool call can block for many minutes (a human answering `approve`,
-    /// a `nucleic_subagent` spawn awaiting a whole worker session); the spawned CLI's HTTP client
+    /// a `nucleic_worker` spawn awaiting a whole worker session); the spawned CLI's HTTP client
     /// (Node/undici) aborts a request whose response stays byte-silent past its ~300s
     /// headers/body timeout — a layer *below* the MCP SDK, so the pinned `MCP_TOOL_TIMEOUT` never
     /// governs it. Emitting a keepalive well under that ceiling keeps the client's timeout (and
@@ -1287,7 +1299,7 @@ public actor MCPApprovalServer {
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
         macVMOperatorHandlers.removeAll()
-        orchestraSubagentHandlers.removeAll()
+        orchestraWorkerHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
@@ -1379,10 +1391,10 @@ public actor MCPApprovalServer {
         linuxContainerHandlers[token] = handler
     }
 
-    /// Register the per-session Nucleic-managed Orchestra subagent handler. Registering it advertises
-    /// `nucleic_subagent` and routes worker spawning back into the app instead of Claude's native Task.
-    public func registerOrchestraSubagent(token: String, handler: @escaping OrchestraSubagentHandler) {
-        orchestraSubagentHandlers[token] = handler
+    /// Register the per-session Nucleic-managed Orchestra worker handler. Registering it advertises
+    /// `nucleic_worker` and routes worker spawning back into the app instead of Claude's native Task.
+    public func registerOrchestraWorker(token: String, handler: @escaping OrchestraWorkerHandler) {
+        orchestraWorkerHandlers[token] = handler
     }
 
     /// Register the supervisor-side `nucleic_delegate_plan` handler — advertises the tool and routes a
@@ -1565,7 +1577,7 @@ public actor MCPApprovalServer {
     }
 
     public func unregister(token: String) {
-        // The token's run is over: unwind its suspended calls first (a parked `nucleic_subagent`
+        // The token's run is over: unwind its suspended calls first (a parked `nucleic_worker`
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
         // connection may well stay open — on a shared control-container server it carries other
         // sessions' traffic — so token unregistration, not connection close, is this signal.
@@ -1581,7 +1593,7 @@ public actor MCPApprovalServer {
         linuxVMExecHandlers.removeValue(forKey: token)
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
-        orchestraSubagentHandlers.removeValue(forKey: token)
+        orchestraWorkerHandlers.removeValue(forKey: token)
         orchestraPlanHandlers.removeValue(forKey: token)
         askUserHandlers.removeValue(forKey: token)
         planReviewHandlers.removeValue(forKey: token)
@@ -1734,7 +1746,7 @@ public actor MCPApprovalServer {
             || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
             || linuxVMComputerHandlers[token] != nil || linuxContainerHandlers[token] != nil
-            || orchestraSubagentHandlers[token] != nil
+            || orchestraWorkerHandlers[token] != nil
             || orchestraPlanHandlers[token] != nil
             || askUserHandlers[token] != nil
             || planReviewHandlers[token] != nil
@@ -2376,15 +2388,15 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
-            // Advertise nucleic_subagent whenever a subagent handler is registered — for an Orchestra
+            // Advertise nucleic_worker whenever a worker handler is registered — for an Orchestra
             // supervisor (non-blocking, driven via nucleic_supervise) or for a Control-project blocking
-            // subagent run. The two are told apart by whether a `supervise` handler is registered: only
+            // worker run. The two are told apart by whether a `supervise` handler is registered: only
             // the supervisor has one, so its absence means this is the blocking (Task-drop-in) shape,
             // which gets a matching description.
-            if orchestraSubagentHandlers[token] != nil {
+            if orchestraWorkerHandlers[token] != nil {
                 let isSupervisor = orchestraSuperviseHandlers[token] != nil
                 let description = isSupervisor
-                    ? ("Spawn ONE Nucleic-managed worker subagent for Orchestra — the single-task "
+                    ? ("Spawn ONE Nucleic-managed worker for Orchestra — the single-task "
                         + "sibling of `nucleic_delegate_plan` (prefer the plan tool to dispatch a "
                         + "whole decomposition at once; use this for a one-off follow-up worker). "
                         + "Use either instead of native Task/Agent tools: Nucleic creates an "
@@ -2419,10 +2431,10 @@ public actor MCPApprovalServer {
                         + "`nucleic_reply_to_worker` to answer questions. Returns "
                         + "{ok, worker_id, status:\"running\", title, model} or "
                         + "{denied:true, message}.")
-                    : ("Spawn a Nucleic-managed worker subagent to carry out a delegated subtask. "
+                    : ("Spawn a Nucleic-managed worker to carry out a delegated subtask. "
                         + "Use this instead of the native Task/Agent tools (which are disabled): "
                         + "Nucleic runs the worker as an ordinary observed session — shown in the "
-                        + "Subagents panel with its own transcript and approvals — using the "
+                        + "Workers panel with its own transcript and approvals — using the "
                         + "configured worker model. BLOCKING: the call runs the worker to completion "
                         + "and returns its final report inline, so use it exactly like a Task "
                         + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
@@ -2437,9 +2449,9 @@ public actor MCPApprovalServer {
                         + "{denied:true, message}.")
                 // The write-scope argument is a supervisor-only contract: an Orchestra supervisor
                 // holds its workers' file locks, so it must say what each worker may touch
-                // (LOCKING §11). The blocking subagent shape locks under its own session as before,
+                // (LOCKING §11). The blocking worker shape locks under its own session as before,
                 // so it doesn't advertise `files`.
-                var subagentProperties: [String: JSONValue] = [
+                var workerProperties: [String: JSONValue] = [
                     "task": .object([
                         "type": .string("string"),
                         "description": .string("Short label for the worker session."),
@@ -2460,16 +2472,16 @@ public actor MCPApprovalServer {
                 // `purpose`/`effort` are supervisor-only for the same structural reason: the
                 // supervisor decomposed the work and can state each subtask's intent directly, so
                 // Nucleic routes the worker's model from it instead of re-deriving one by
-                // classifying the prompt. A blocking subagent is spawned by a worker that inherits
+                // classifying the prompt. A blocking worker is spawned by a worker that inherits
                 // its parent's model, so the shape has nothing to route and doesn't advertise them.
                 if isSupervisor {
-                    subagentProperties["files"] = Self.fileScopeSchema
-                    subagentProperties.merge(Self.taskIntentProperties) { current, _ in current }
+                    workerProperties["files"] = Self.fileScopeSchema
+                    workerProperties.merge(Self.taskIntentProperties) { current, _ in current }
                     // For a supervisor the label is not just a caption: it is the worker's
                     // identity, and the only thing a later re-bind is checked against
                     // (LOCKING §11.6). Say so here as well as under `worker_id`, since this is
                     // the field being filled in at spawn time, long before the re-bind exists.
-                    subagentProperties["task"] = .object([
+                    workerProperties["task"] = .object([
                         "type": .string("string"),
                         "description": .string(
                             "Short label for the worker session, naming the one task it is being "
@@ -2477,7 +2489,7 @@ public actor MCPApprovalServer {
                                 + "its life: re-binding it later with `worker_id` requires this "
                                 + "same label."),
                     ])
-                    subagentProperties["worker_id"] = .object([
+                    workerProperties["worker_id"] = .object([
                         "type": .string("string"),
                         "description": .string(
                             "Optional id of an existing worker chat spawned by this supervisor, to "
@@ -2494,16 +2506,16 @@ public actor MCPApprovalServer {
                 // and an omission silently costs an inference trip to classify prose we were
                 // already handed. `effort` stays optional — omitting it is a real answer ("use the
                 // user's default budget"), unlike omitting what the task is for.
-                var subagentRequired: [JSONValue] = [.string("task"), .string("prompt")]
-                if isSupervisor { subagentRequired.append(.string("purpose")) }
+                var workerRequired: [JSONValue] = [.string("task"), .string("prompt")]
+                if isSupervisor { workerRequired.append(.string("purpose")) }
                 tools.append(
                     .object([
-                        "name": .string(Self.orchestraSubagentToolName),
+                        "name": .string(Self.orchestraWorkerToolName),
                         "description": .string(description),
                         // Claude Code executes an MCP tool call concurrently with its siblings only
                         // when the tool advertises `readOnlyHint` (its MCP adapter maps
                         // isConcurrencySafe directly to that annotation; there is no separate
-                        // concurrency hint). Without it, several nucleic_subagent calls in one
+                        // concurrency hint). Without it, several nucleic_worker calls in one
                         // assistant block run strictly one-at-a-time — serializing the whole
                         // fan-out. Spawning is not literally read-only, but the hint is safe here:
                         // the tool is pre-allowed (--allowedTools), so it never rides the
@@ -2513,13 +2525,13 @@ public actor MCPApprovalServer {
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
                             "type": .string("object"),
-                            "properties": .object(subagentProperties),
-                            "required": .array(subagentRequired),
+                            "properties": .object(workerProperties),
+                            "required": .array(workerRequired),
                         ]),
                     ]))
             }
             // Plan submission — the supervisor's primary dispatch path. Advertised alongside
-            // nucleic_subagent for a supervisor run only (a blocking-subagent run has no plan handler).
+            // nucleic_worker for a supervisor run only (a blocking-worker run has no plan handler).
             // readOnlyHint for the same reason the spawn tool carries it: it is pre-allowed, and it may
             // be issued beside other calls in one block.
             if orchestraPlanHandlers[token] != nil {
@@ -2545,7 +2557,7 @@ public actor MCPApprovalServer {
                                 + "dispatch next. Wait for one with `nucleic_supervise` {batch:\"name\"}: "
                                 + "you are woken when that whole group has reported, while the other "
                                 + "batches keep running, and you may then submit another plan (or call "
-                                + "`nucleic_subagent`) based on what it found. Each `prompt` must be "
+                                + "`nucleic_worker`) based on what it found. Each `prompt` must be "
                                 + "complete and self-contained; a dependent sequence task additionally "
                                 + "receives its predecessor's report — and "
                                 + "each writing task needs a `files` write scope, since this chat "
@@ -2633,7 +2645,7 @@ public actor MCPApprovalServer {
                                                 "type": .string("string"),
                                                 "description": .string(
                                                     "Short sequence name; it labels the connected "
-                                                        + "chain in the Subagents panel."),
+                                                        + "chain in the Workers panel."),
                                             ]),
                                             "purpose": .object([
                                                 "type": .string("string"),
@@ -2800,7 +2812,7 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
-            // Supervisor drive loop — advertised alongside nucleic_subagent. No readOnlyHint: this is
+            // Supervisor drive loop — advertised alongside nucleic_worker. No readOnlyHint: this is
             // the single serializing wait the supervisor blocks on, not a concurrent sibling call.
             if orchestraSuperviseHandlers[token] != nil {
                 tools.append(
@@ -2897,7 +2909,7 @@ public actor MCPApprovalServer {
                                 + "no channel to tell it mid-turn, so it learns the new scope from its "
                                 + "next attempt succeeding (or from your reply, if it asks). A worker "
                                 + "with no run in flight is refused — re-bind it with "
-                                + "`nucleic_subagent` (its `worker_id` plus new `files`) instead. A "
+                                + "`nucleic_worker` (its `worker_id` plus new `files`) instead. A "
                                 + "step of a sequence cannot change batch. Returns {ok, worker_id, "
                                 + "scope, batch} or {ok:false, message}."),
                         "inputSchema": .object([
@@ -3723,22 +3735,24 @@ public actor MCPApprovalServer {
                 let reply = await linuxContainerHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
-            case Self.orchestraSubagentToolName:
-                let call = OrchestraSubagentCall(
+            // Both names dispatch here: a CLI resumed against a transcript recorded before the
+            // rename can still call the tool by its old name.
+            case Self.orchestraWorkerToolName, Self.legacyOrchestraWorkerToolName:
+                let call = OrchestraWorkerCall(
                     task: arguments?["task"]?.stringValue ?? "",
                     prompt: arguments?["prompt"]?.stringValue ?? "",
                     batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
                     files: Self.parseFileScopes(arguments?["files"]),
                     intent: Self.parseTaskIntent(arguments),
                     rebindWorkerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue))
-                guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
+                guard let orchestraWorkerHandler = orchestraWorkerHandlers[token] else {
                     return toolResult(
                         id: id,
-                        text: OrchestraSubagentResult.denied(
-                            message: "Nucleic-managed Orchestra subagents are not enabled.")
+                        text: OrchestraWorkerResult.denied(
+                            message: "Nucleic-managed Orchestra workers are not enabled.")
                             .wireJSON())
                 }
-                let reply = await orchestraSubagentHandler(call)
+                let reply = await orchestraWorkerHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraPlanToolName:
@@ -4524,7 +4538,7 @@ public actor MCPApprovalServer {
     /// Parse a delegated task's `purpose`/`effort` — the supervisor's own statement of what the
     /// subtask is for and how much capability it deserves, which routes the worker's model
     /// (``OrchestraTaskIntent``). Reads them off the task object (a plan task) or the call arguments
-    /// (a lone `nucleic_subagent`); the two carry identical keys.
+    /// (a lone `nucleic_worker`); the two carry identical keys.
     ///
     /// Tolerant like the rest of the plan parse, and for the same reason plus one more: an
     /// unrecognized label must fall back to classifying the task text, never fail the spawn or land

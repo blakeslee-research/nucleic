@@ -183,20 +183,30 @@ it's already resolved.
 ### ⭐ Orchestra — standing consent to fan out
 **Orchestra** is Nucleic's orchestration mode, picked from the effort menu like any other level. It
 runs the agent at maximum thoroughness (`xhigh` effort) and rides a standing-consent instruction in
-on every turn that grants the agent blanket permission to fan out into *its own* parallel workers,
-with those spawn tools pre-allowed so the fan-out isn't a wall of approvals. It's a one-way latch
-within a session — the UI offers no way back out, because the fan-out's workers and write scopes
-were granted for the chat's lifetime — and is marked with a gold sparkle. Orchestra's full power is
-reserved for **Nucleic Control** projects (the hardened path described below) and is most developed
-for Claude Code today.
+on every turn that reframes it as a **supervisor**: it plans and delegates rather than implements,
+and it may fan work out in parallel without asking first. It's a one-way latch within a session —
+the UI offers no way back out, because the fan-out's workers and write scopes were granted for the
+chat's lifetime — and is marked with a gold sparkle.
 
 Nucleic no longer merely *grants* the consent: it **spawns and owns the workers itself**. The
-supervisor calls Nucleic's own MCP tools — `nucleic_subagent` (spawn one worker),
+fan-out goes through Nucleic's own MCP tools — `nucleic_worker` (spawn one worker) and
 `nucleic_delegate_plan` (spawn a worker per task in a plan, in independent batches and ordered
-stages), and `nucleic_supervise` (block until worker events arrive, optionally for one batch) —
-instead of the agent's native `Task`/`Agent` tools, so each worker is an ordinary observed Nucleic
-session with its own transcript, approvals, and file-lock write scope, sequenced and batched in
-Nucleic's own database.
+stages) — and each one creates a **Worker**: a real Nucleic session with its own transcript, its own
+approval prompts, its own file-lock write scope, and its own row in the Workers panel, running in a
+checkout of its own whose edits are merged back when it finishes, all sequenced and batched in
+Nucleic's own database. The supervisor drives them through a matching set of tools
+(`nucleic_supervise` to block until worker events arrive, optionally for one batch,
+`nucleic_reply_to_worker`, `nucleic_update_worker`), and those tools are pre-allowed so the fan-out
+isn't a wall of approvals.
+
+Because Nucleic spawns and observes the workers itself, the provider's *own* in-transcript
+delegation (Claude Code's `Task`/`Agent`, Grok's `spawn_subagent`) is hard-disabled in Orchestra: a
+native subagent would be invisible work — unapproved, unattributable, and outside the lock model.
+Delegation is routed to the observable path or it doesn't happen. Orchestra's full power is reserved
+for **Nucleic Control** projects (the hardened path described below) and is most developed for
+Claude Code today. Control projects outside Orchestra get a smaller version of the same thing: a
+single blocking `nucleic_worker` that runs one worker to completion and returns its report inline —
+a drop-in for the `Task` tool, except that you can watch it.
 
 ### ⭐ Approve from your phone (the iPhone remote)
 The companion iOS app (NucleicRemote) turns "an agent is blocked waiting on me" into something you

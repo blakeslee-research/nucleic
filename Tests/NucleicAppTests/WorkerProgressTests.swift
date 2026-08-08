@@ -4,10 +4,10 @@ import Testing
 
 @testable import NucleicApp
 
-/// The counts behind the Subagents panel's header line and the composer's working card. Both
+/// The counts behind the Workers panel's header line and the composer's working card. Both
 /// surfaces read the same struct, so these pin the arithmetic once for both.
-@Suite("Subagent progress")
-struct SubagentProgressTests {
+@Suite("Worker progress")
+struct WorkerProgressTests {
 
     /// A worker session as the list projection sees it: only status/disposition/timing matter to
     /// the tally.
@@ -61,7 +61,7 @@ struct SubagentProgressTests {
                 step: 3, count: 3, dependsOnWorkerID: SessionID(rawValue: "build")),
             createdAt: 4)
 
-        let groups = SubagentPanelGroup.arrange([plain, step2, step1, step3])
+        let groups = WorkerPanelGroup.arrange([plain, step2, step1, step3])
         #expect(groups.count == 2)
         guard case .worker(let standalone) = groups[0],
             case .sequence(_, let name, let purpose, let steps) = groups[1]
@@ -87,7 +87,7 @@ struct SubagentProgressTests {
         let implementOne = worker("implement-one", status: .running, batch: implement, createdAt: 3)
         let exploreTwo = worker("explore-two", status: .finished, batch: explore, createdAt: 4)
 
-        let groups = SubagentPanelGroup.arrange(
+        let groups = WorkerPanelGroup.arrange(
             [exploreOne, standalone, implementOne, exploreTwo])
         #expect(groups.count == 3)
         guard case .batch(_, let exploreName, let explorePurpose, let exploreWorkers) = groups[0],
@@ -109,23 +109,23 @@ struct SubagentProgressTests {
     /// supervisor decision. So "done" comes from the run's outcome: `.finished`, or any
     /// `.awaitingInput` stop. Everything else is working, and an errored or interrupted run failed.
     @Test func stateReadsTheRunOutcome() {
-        #expect(SubagentRunState(summary: worker("a", status: .finished, createdAt: 0)) == .done)
+        #expect(WorkerRunState(summary: worker("a", status: .finished, createdAt: 0)) == .done)
         #expect(
-            SubagentRunState(
+            WorkerRunState(
                 summary: worker("b", status: .awaitingInput, disposition: .completed, createdAt: 0))
                 == .done)
-        // An unclassified stop is still Done: subagents do not become interactive chats.
+        // An unclassified stop is still Done: workers do not become interactive chats.
         #expect(
-            SubagentRunState(summary: worker("c", status: .awaitingInput, createdAt: 0)) == .done)
-        #expect(SubagentRunState(summary: worker("d", status: .running, createdAt: 0)) == .running)
-        #expect(SubagentRunState(summary: worker("e", status: .error, createdAt: 0)) == .failed)
-        #expect(SubagentRunState(summary: worker("f", status: .interrupted, createdAt: 0)) == .failed)
+            WorkerRunState(summary: worker("c", status: .awaitingInput, createdAt: 0)) == .done)
+        #expect(WorkerRunState(summary: worker("d", status: .running, createdAt: 0)) == .running)
+        #expect(WorkerRunState(summary: worker("e", status: .error, createdAt: 0)) == .failed)
+        #expect(WorkerRunState(summary: worker("f", status: .interrupted, createdAt: 0)) == .failed)
     }
 
     /// The tally counts each bucket and reports blocked workers as a subset of the running ones —
     /// a worker waiting on an approval hasn't finished, it just won't move on its own.
     @Test func tallyCountsEachBucket() {
-        let progress = SubagentProgress([
+        let progress = WorkerProgress([
             worker("run", status: .running, createdAt: 0),
             worker("blocked", status: .awaitingApproval, pendingApprovals: 1, createdAt: 0),
             worker("done", status: .finished, createdAt: 0),
@@ -145,20 +145,20 @@ struct SubagentProgressTests {
     /// then acquired/released retire those paths without hiding another path that remains queued.
     @Test func lockWaitPresentationFollowsLatestLifecycleEvent() throws {
         let summary = worker("lock worker", status: .running, createdAt: 0)
-        let waiting = try #require(SubagentLockWaitPresentation(
+        let waiting = try #require(WorkerLockWaitPresentation(
             summary: summary,
             lockEvents: [NoteLock(state: .waiting, paths: ["Sources/App.swift"])]))
         #expect(waiting.id == summary.id)
         #expect(waiting.title == "lock worker")
         #expect(waiting.paths == ["Sources/App.swift"])
 
-        #expect(SubagentLockWaitPresentation(
+        #expect(WorkerLockWaitPresentation(
             summary: summary,
             lockEvents: [
                 NoteLock(state: .waiting, paths: ["Sources/App.swift"]),
                 NoteLock(state: .acquired, paths: ["Sources/App.swift"]),
             ]) == nil)
-        let overlapping = try #require(SubagentLockWaitPresentation(
+        let overlapping = try #require(WorkerLockWaitPresentation(
             summary: summary,
             lockEvents: [
                 NoteLock(state: .waiting, paths: ["Sources/A.swift"]),
@@ -166,25 +166,25 @@ struct SubagentProgressTests {
                 NoteLock(state: .released, paths: ["Sources/A.swift"]),
             ]))
         #expect(overlapping.paths == ["Sources/B.swift"])
-        #expect(SubagentLockWaitPresentation(summary: summary, lockEvents: []) == nil)
+        #expect(WorkerLockWaitPresentation(summary: summary, lockEvents: []) == nil)
     }
 
     /// The card's whole claim is "this turn is waiting on workers", so with nothing running it
     /// must report inactive rather than describing a wave that has already landed.
     @Test func settledWorkIsInactive() {
-        let progress = SubagentProgress.currentWave([
+        let progress = WorkerProgress.currentWave([
             worker("done", status: .finished, createdAt: 0),
             worker("failed", status: .error, createdAt: 10),
         ])
         #expect(!progress.isActive)
         #expect(progress.total == 0)
-        #expect(progress.summary == "no subagents")
+        #expect(progress.summary == "no workers")
     }
 
     /// The wave is what's happening *now*: workers from earlier fan-outs in the same long-lived
     /// chat are excluded, so the card doesn't report "1 working · 40 done" for a wave of three.
     @Test func waveExcludesEarlierFanOuts() {
-        let progress = SubagentProgress.currentWave([
+        let progress = WorkerProgress.currentWave([
             worker("old-1", status: .finished, createdAt: 0),
             worker("old-2", status: .finished, createdAt: 1),
             worker("new-1", status: .running, createdAt: 100),
@@ -203,7 +203,7 @@ struct SubagentProgressTests {
     /// boundary chase whichever worker happens to still be running and drop the ones that
     /// already reported back ("0 of 2").
     @Test func waveSurvivesSiblingsSettlingOutOfLaunchOrder() {
-        let progress = SubagentProgress.currentWave([
+        let progress = WorkerProgress.currentWave([
             worker("a", status: .finished, createdAt: 0),
             worker("b", status: .finished, createdAt: 1),
             worker("c", status: .running, createdAt: 2),

@@ -180,21 +180,35 @@ struct SandboxToolDisplayTests {
     /// says what the session is doing, in both the qualified and bare forms.
     @Test func orchestraToolsReadAsDelegation() {
         #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_supervise")
-            == "Supervising subagents")
+            == "Supervising workers")
         #expect(SandboxToolDisplay.label(for: "nucleic_delegate_plan") == "Delegation plan")
-        #expect(SandboxToolDisplay.label(for: "nucleic_subagent") == "Subagent")
-        #expect(SandboxToolDisplay.label(for: "nucleic_reply_to_worker") == "Reply to subagent")
+        #expect(SandboxToolDisplay.label(for: "nucleic_worker") == "Worker")
+        #expect(SandboxToolDisplay.label(for: "nucleic_reply_to_worker") == "Reply to worker")
         #expect(SandboxToolDisplay.label(for: "nucleic_ask_supervisor") == "Question for supervisor")
+    }
+
+    /// The spawn's pre-rename wire name is still recorded in every transcript written before the
+    /// Workers rename, so it must present exactly like the current one — otherwise reopening an
+    /// old chat turns its gold rows back into raw `mcp__nucleic__…` names.
+    @Test func legacySpawnNamePresentsLikeTheCurrentOne() {
+        #expect(SandboxToolDisplay.label(for: "nucleic_subagent") == "Worker")
+        #expect(SandboxToolDisplay.label(for: "mcp__nucleic__nucleic_subagent") == "Worker")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_subagent") == "Delegating to a worker…")
+        #expect(SandboxToolDisplay.icon(for: "nucleic_subagent")
+            == SandboxToolDisplay.icon(for: "nucleic_worker"))
+        #expect(SandboxToolDisplay.family(for: "nucleic_subagent")?.key
+            == SandboxToolDisplay.family(for: "nucleic_worker")?.key)
+        #expect(SandboxToolDisplay.handles("mcp__nucleic__nucleic_subagent"))
     }
 
     /// The status line's whole job here is to explain a session that looks idle: it's blocked on
     /// its workers, not stuck.
     @Test func orchestraGerundsNameTheWait() {
         #expect(SandboxToolDisplay.gerund(for: "mcp__nucleic__nucleic_supervise")
-            == "Waiting on subagents…")
-        #expect(SandboxToolDisplay.gerund(for: "nucleic_subagent") == "Delegating to a subagent…")
+            == "Waiting on workers…")
+        #expect(SandboxToolDisplay.gerund(for: "nucleic_worker") == "Delegating to a worker…")
         #expect(SandboxToolDisplay.gerund(for: "mcp__nucleic__nucleic_delegate_plan")
-            == "Delegating a plan to subagents…")
+            == "Delegating a plan to workers…")
     }
 
     /// A spawn shows the worker's task label, not its (long) prompt; a supervise call names the
@@ -204,6 +218,8 @@ struct SandboxToolDisplayTests {
             "task": .string("Audit the parser"),
             "prompt": .string("A very long prompt the card body owns"),
         ])
+        #expect(SandboxToolDisplay.detail(for: "nucleic_worker", input: spawn)
+            == "Audit the parser")
         #expect(SandboxToolDisplay.detail(for: "nucleic_subagent", input: spawn)
             == "Audit the parser")
         #expect(SandboxToolDisplay.detail(for: "nucleic_supervise", input: .object([:]))
@@ -435,7 +451,7 @@ struct SandboxToolDisplayTests {
             MCPApprovalServer.qualifiedLinuxVMComputerToolName,
             MCPApprovalServer.qualifiedLinuxVMComputerBatchToolName,
             MCPApprovalServer.qualifiedLinuxContainerToolName,
-            MCPApprovalServer.qualifiedOrchestraSubagentToolName,
+            MCPApprovalServer.qualifiedOrchestraWorkerToolName,
             MCPApprovalServer.qualifiedOrchestraPlanToolName,
             MCPApprovalServer.qualifiedOrchestraSuperviseToolName,
             MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName,
@@ -463,7 +479,7 @@ struct SandboxToolDisplayTests {
     }
 
     /// Family keys are what group a run of calls into one headline — two tools sharing a key by
-    /// accident would silently merge unrelated work under one verb. (`nucleic_subagent` shares
+    /// accident would silently merge unrelated work under one verb. (`nucleic_worker` shares
     /// `Task`'s bucket on purpose, and the four knowledge tools share one of their own; both
     /// pairings are pinned by their own tests, so only one knowledge tool stands in here.)
     @Test func familyKeysAreDistinct() {
@@ -481,14 +497,16 @@ struct SandboxToolDisplayTests {
         #expect(Set(keys).count == keys.count)
     }
 
-    /// A spawn shares `Task`'s summary bucket and verb, so a turn that delegates both ways still
-    /// reads as one run of subagents rather than two unrelated families.
+    /// A worker spawn shares `Task`'s summary bucket and verb, so a turn that delegates both ways
+    /// still reads as one run of delegated work rather than two unrelated families. The verb stays
+    /// the `Task` path's wording because the bucket is shared — a mixed run can't claim either
+    /// word exclusively.
     @Test func spawnSharesTheSubagentFamily() {
-        #expect(SandboxToolDisplay.family(for: "nucleic_subagent")?.key == "task")
-        #expect(SandboxToolDisplay.family(for: "nucleic_subagent")?.verb
+        #expect(SandboxToolDisplay.family(for: "nucleic_worker")?.key == "task")
+        #expect(SandboxToolDisplay.family(for: "nucleic_worker")?.verb
             == HeuristicSummary.subagentVerb)
         #expect(HeuristicSummary.actionDescription(
-            ToolCall(toolCallID: "1", name: "mcp__nucleic__nucleic_subagent",
+            ToolCall(toolCallID: "1", name: "mcp__nucleic__nucleic_worker",
                      input: .object(["task": .string("Audit the parser")])))
             == "ran a subagent `Audit the parser`")
     }

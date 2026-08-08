@@ -541,7 +541,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     ///   pinned to Node's max delay (~24.8 days, the largest `setTimeout` accepts before it wraps).
     ///   The unbounded per-call wait does NOT strand server-side work when the run dies first:
     ///   `teardownRun()`'s token unregister (and any connection close) cancels the approval
-    ///   server's in-flight handler tasks — most importantly parked/running `nucleic_subagent`
+    ///   server's in-flight handler tasks — most importantly parked/running `nucleic_worker`
     ///   spawns, which would otherwise hold Orchestra worker slots for a dead supervisor.
     ///
     /// * `MCP_TIMEOUT` — the initial server *connection/handshake*, which involves no human. Pinning
@@ -733,11 +733,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
-    /// When set, native Claude Task/Agent spawns are blocked so subagent creation goes through
-    /// Nucleic's managed `nucleic_subagent` tool, where model selection and lifecycle are enforced and
+    /// When set, native Claude Task/Agent spawns are blocked so delegation goes through
+    /// Nucleic's managed `nucleic_worker` tool, where model selection and lifecycle are enforced and
     /// each worker is an observed session. True for every Orchestra supervisor (even if its Nucleic
     /// spawner is temporarily unavailable, so the mode fails closed) and for a Control-project run
-    /// with the blocking subagent spawner.
+    /// with the blocking worker spawner.
     private var blockNativeSubagentSpawns = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
@@ -1042,9 +1042,9 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
         // provider-native background tasks, so Nucleic enforces the configured worker model and
         // observes the worker lifecycle/transcript like any other chat.
-        if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
-            await server.registerOrchestraSubagent(token: token) { call in
-                let request = OrchestraSubagentRequest(
+        if run.orchestraActive, let spawner = run.orchestraWorkerSpawner {
+            await server.registerOrchestraWorker(token: token) { call in
+                let request = OrchestraWorkerRequest(
                     task: call.task, prompt: call.prompt, batch: call.batch, files: call.files,
                     intent: call.intent,
                     rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)))
@@ -1061,15 +1061,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return await planHandler(request)
             }
         }
-        // Managed-subagent bridge (non-Orchestra, Nucleic Control projects): the same
-        // `nucleic_subagent` tool in its BLOCKING shape — the call runs a worker session to
+        // Managed-worker bridge (non-Orchestra, Nucleic Control projects): the same
+        // `nucleic_worker` tool in its BLOCKING shape — the call runs a worker session to
         // completion and returns its final reply inline, a drop-in for the native Task/Agent tool
         // (which is denied while this is active). Registered on the same handler slot as the
         // Orchestra spawner; the two are mutually exclusive per run, and the absence of a
         // `supervise` handler is what makes the tool advertise its blocking description.
-        else if let blockingSpawner = run.blockingSubagentSpawner {
-            await server.registerOrchestraSubagent(token: token) { call in
-                let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
+        else if let blockingSpawner = run.blockingWorkerSpawner {
+            await server.registerOrchestraWorker(token: token) { call in
+                let request = OrchestraWorkerRequest(task: call.task, prompt: call.prompt)
                 return await blockingSpawner(request)
             }
         }
@@ -1201,8 +1201,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
-            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
-            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
+            blockingWorkerSpawner: resume.blockingWorkerSpawner,
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
@@ -1657,17 +1657,21 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.allowAgentContainers, containerManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedLinuxContainerToolName)
             }
-            // Orchestra: pre-allow only Nucleic's managed subagent tool. Native Task/Agent are
+            // Orchestra: pre-allow only Nucleic's managed worker tool. Native Task/Agent are
             // deliberately not pre-allowed here, so worker spawning flows through Nucleic where the
-            // app can enforce the configured worker model and observe the worker lifecycle.
-            if run.orchestraActive, run.orchestraSubagentSpawner != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
+            // app can enforce the configured worker model and observe the worker lifecycle. The
+            // pre-rename name rides along so a session resumed from an older transcript — which may
+            // still call the tool by that name — reaches the same handler instead of being prompted.
+            if run.orchestraActive, run.orchestraWorkerSpawner != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraWorkerToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName)
             }
-            // Blocking managed subagent (non-Orchestra Control run): pre-allow the same tool so its
+            // Blocking managed worker (non-Orchestra Control run): pre-allow the same tool so its
             // calls reach our handler directly, and so native Task/Agent (deliberately not pre-allowed)
-            // still routes through the permission path where we deny it toward `nucleic_subagent`.
-            else if run.blockingSubagentSpawner != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
+            // still routes through the permission path where we deny it toward `nucleic_worker`.
+            else if run.blockingWorkerSpawner != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraWorkerToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName)
             }
             // Plan delegation — pre-allowed on the same terms as the spawner it dispatches through.
             if run.orchestraActive, run.orchestraPlanHandler != nil {
@@ -1937,7 +1941,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // Turn the otherwise-silent background-wait cutoff (see `printBackgroundWaitEnv`)
                     // into a visible note. Unreachable while we pin the ceiling to 0, but a finite
                     // override (RunSpec.extraEnv) or a future CLI default would otherwise drop the
-                    // abandoned subagents' work without a trace.
+                    // abandoned workers' work without a trace.
                     if Self.isBackgroundWaitCutoff(text) {
                         await self?.reportBackgroundWaitCutoff()
                     }
@@ -2383,9 +2387,9 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
             return .deny(message:
-                "Subagent spawning must go through Nucleic's `nucleic_subagent` tool so Nucleic can "
-                    + "run the worker as an observed session (shown in the Subagents panel) and enforce "
-                    + "the configured worker model. Call `nucleic_subagent` with a short task label and "
+                "Delegation must go through Nucleic's `nucleic_worker` tool so Nucleic can "
+                    + "run the worker as an observed session (shown in the Workers panel) and enforce "
+                    + "the configured worker model. Call `nucleic_worker` with a short task label and "
                     + "a complete, self-contained worker prompt — it works just like the Task tool.")
         }
 

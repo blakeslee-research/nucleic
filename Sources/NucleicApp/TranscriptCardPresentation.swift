@@ -143,7 +143,7 @@ struct ToolCardPresentation: Sendable {
 /// in payload size. Only a disclosure task calls `displayBody`, off the main actor, and receives an
 /// already-capped string suitable for `Text`/`MarkdownText`.
 struct ToolPayloadReference: Sendable {
-    enum Mode: Sendable { case ordinary, subagentReport }
+    enum Mode: Sendable { case ordinary, workerReport }
 
     struct DisplayBody: Sendable {
         let text: String
@@ -159,7 +159,7 @@ struct ToolPayloadReference: Sendable {
 
     nonisolated func displayBody(mode: Mode = .ordinary) -> DisplayBody? {
         var text = TranscriptRow.resultText(content)
-        if mode == .subagentReport, let envelope = Self.workerEnvelope(text) {
+        if mode == .workerReport, let envelope = Self.workerEnvelope(text) {
             if envelope.denied {
                 text = envelope.message ?? ""
             } else if let ok = envelope.ok {
@@ -832,7 +832,7 @@ struct TranscriptCardPresentationBuilder {
         guard let body = nonEmpty(body) else { return nil }
         return .init(
             workerID: SessionID(rawValue: worker),
-            task: nonEmpty(raw["task"]?.stringValue) ?? "Subagent",
+            task: nonEmpty(raw["task"]?.stringValue) ?? "Worker",
             kind: kind,
             body: body)
     }

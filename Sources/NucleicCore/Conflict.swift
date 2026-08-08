@@ -209,7 +209,7 @@ public struct LockQueueSnapshot: Sendable, Equatable {
 public protocol ConflictArbiter: AnyObject, Sendable {
     /// `toolUseID` is the id of the edit tool call requesting these files, when the backend knows
     /// it (the real edit gate; `nil` when no tool call is being attributed). It lets the arbiter
-    /// attribute the lock-lifecycle notes it emits to that edit, so a subagent's lock notes nest in
+    /// attribute the lock-lifecycle notes it emits to that edit, so a worker's lock notes nest in
     /// its transcript card rather than leaking into the main transcript.
     @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String], toolUseID: String?) async -> ArbitrationOutcome
     /// A ground-truth git op the in-container interceptor shim observed for `sessionID` (the

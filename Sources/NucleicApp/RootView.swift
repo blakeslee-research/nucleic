@@ -359,12 +359,12 @@ struct RootView: View {
             syncPictureInPictureMonitor()
             Task { await applyAutoVMMonitor(running: lastKnownRunningVMs) }
         }
-        // The Subagents panel follows the chat: hidden while the open one has no workers to list,
+        // The Workers panel follows the chat: hidden while the open one has no workers to list,
         // put back when the user returns to one that does. Keyed on the *predicate* rather than on
         // the session id so it also covers a fan-out starting in the chat you're already in, and
         // stays put when both chats have workers.
-        .onChange(of: store.openSessionHasSubagents, initial: true) { _, hasSubagents in
-            panels.syncSubagents(hasSubagents: hasSubagents)
+        .onChange(of: store.openSessionHasWorkers, initial: true) { _, hasWorkers in
+            panels.syncWorkers(hasWorkers: hasWorkers)
         }
         .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
@@ -1278,7 +1278,7 @@ struct RootView: View {
                 || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
                 // A supervisor whose worker is blocked reads as working, but the answer has to
                 // come from the user here — count it with the rest of the "needs you" rollup.
-                || $0.subagentApprovalCount > 0
+                || $0.workerApprovalCount > 0
         }.count
         // The count is every unarchived chat touched in the last 24h — not the (eight-row)
         // listed set — so it reflects the day's real activity, not just what's on screen.
@@ -1538,10 +1538,10 @@ struct SessionRow: View {
     /// embedded surfaces have their own lifecycle and status treatment.
     var showsAttention: Bool = true
     /// Whether this surface treats a newly completed session as unread. The sidebar does; the
-    /// Subagents panel already reports completion inline and must stay visually quiet once a
+    /// Workers panel already reports completion inline and must stay visually quiet once a
     /// worker stops.
     var showsUnseenCompletion: Bool = true
-    /// A surface-specific status label. Subagents use their single-turn lifecycle here, where an
+    /// A surface-specific status label. Workers use their single-turn lifecycle here, where an
     /// idle worker is Done rather than an interactive chat waiting for another prompt.
     var statusLabel: String? = nil
     /// Blocked in the `LockManager` queue — the status dot becomes an hourglass so the

@@ -1,14 +1,14 @@
 import SwiftUI
 import NucleicCore
 
-/// Lists the subagents (Orchestra workers) this chat spawned via the `nucleic_subagent`
-/// MCP tool. These are ordinary sessions kept out of the sidebar (`SessionSummary.isSubagent`)
+/// Lists the Orchestra workers this chat spawned via the `nucleic_worker`
+/// MCP tool. These are ordinary sessions kept out of the sidebar (`SessionSummary.isWorker`)
 /// and surfaced here instead, treated as subsessions of their parent chat: each row opens the
 /// worker in the detail view, and each row's chevron expands in place to the detail that doesn't
 /// fit on one line — what it's doing, how long it's been at it, what it has changed. Reads
 /// straight off the observable store, so it fills in and updates status live as workers spawn
 /// and finish.
-struct SubagentsPanel: View {
+struct WorkersPanel: View {
     let session: Session?
     @Environment(AppStore.self) private var store
 
@@ -17,20 +17,20 @@ struct SubagentsPanel: View {
     @State private var expanded: Set<SessionID> = []
 
     /// Whose workers this panel lists: the open chat's, or — when the open chat is itself a worker
-    /// — its whole lineage, so drilling into a subagent keeps the fan-out (and its siblings) in
-    /// view instead of emptying the panel out. Mirrors `AppStore.subagentAnchor(for:)`, which the
+    /// — its whole lineage, so drilling into a worker keeps the fan-out (and its siblings) in
+    /// view instead of emptying the panel out. Mirrors `AppStore.workerAnchor(for:)`, which the
     /// auto-hide driver asks the same question of.
     private var anchor: SessionID? {
         guard let session else { return nil }
         return session.rootSpawnedBySessionID ?? session.spawnedBySessionID ?? session.id
     }
 
-    private var subagents: [SessionSummary] {
+    private var workers: [SessionSummary] {
         guard let anchor else { return [] }
-        return store.subagentSummaries(for: anchor)
+        return store.workerSummaries(for: anchor)
     }
 
-    private var groups: [SubagentPanelGroup] { SubagentPanelGroup.arrange(subagents) }
+    private var groups: [WorkerPanelGroup] { WorkerPanelGroup.arrange(workers) }
 
     /// The chat that owns this fan-out, when the open session is one of its workers. Every *other*
     /// session in the lineage is a row in the list below; the chat at its root is the one thing the
@@ -54,11 +54,11 @@ struct SubagentsPanel: View {
     @ViewBuilder private var content: some View {
         if session == nil {
             placeholder("No chat open", systemImage: "person.2")
-        } else if subagents.isEmpty {
-            placeholder("No subagents yet", systemImage: "person.2")
+        } else if workers.isEmpty {
+            placeholder("No workers yet", systemImage: "person.2")
         } else {
-            let workers = subagents
-            let progress = SubagentProgress(workers)
+            let workers = self.workers
+            let progress = WorkerProgress(workers)
             VStack(spacing: 0) {
                 tally(progress)
                 Divider()
@@ -77,7 +77,7 @@ struct SubagentsPanel: View {
     }
 
     @ViewBuilder
-    private func groupView(_ group: SubagentPanelGroup) -> some View {
+    private func groupView(_ group: WorkerPanelGroup) -> some View {
         switch group {
         case .worker(let worker):
             workerRow(worker, waitingOn: nil)
@@ -89,7 +89,7 @@ struct SubagentsPanel: View {
     }
 
     private func workerRow(_ sub: SessionSummary, waitingOn: String?) -> some View {
-        SubagentPanelRow(
+        WorkerPanelRow(
             summary: sub,
             activity: store.activity(for: sub.id),
             isSelected: store.openSessionID == sub.id && store.openHostID == sub.hostID,
@@ -106,7 +106,7 @@ struct SubagentsPanel: View {
         name: String, purpose: String?, workers: [SessionSummary]
     ) -> some View {
         let done = workers.filter {
-            if case .done = SubagentRunState(summary: $0) { return true }
+            if case .done = WorkerRunState(summary: $0) { return true }
             return false
         }.count
         return VStack(alignment: .leading, spacing: 0) {
@@ -148,7 +148,7 @@ struct SubagentsPanel: View {
     private func sequenceGroup(
         name: String, purpose: String?, workers: [SessionSummary]
     ) -> some View {
-        let settled = workers.filter { !SubagentRunState(summary: $0).isRunning }.count
+        let settled = workers.filter { !WorkerRunState(summary: $0).isRunning }.count
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "link")
@@ -179,7 +179,7 @@ struct SubagentsPanel: View {
                 HStack(alignment: .top, spacing: 0) {
                     sequenceRail(
                         step: worker.orchestraSequence?.step ?? index + 1,
-                        state: SubagentRunState(summary: worker),
+                        state: WorkerRunState(summary: worker),
                         isFirst: index == 0, isLast: index == workers.count - 1)
                     workerRow(worker, waitingOn: waitingOnTitle(for: worker, in: workers))
                 }
@@ -193,16 +193,16 @@ struct SubagentsPanel: View {
     private func waitingOnTitle(
         for worker: SessionSummary, in sequence: [SessionSummary]
     ) -> String? {
-        guard SubagentRunState(summary: worker).isRunning,
+        guard WorkerRunState(summary: worker).isRunning,
             let dependency = worker.orchestraSequence?.dependsOnWorkerID,
             let predecessor = sequence.first(where: { $0.id == dependency }),
-            SubagentRunState(summary: predecessor).isRunning
+            WorkerRunState(summary: predecessor).isRunning
         else { return nil }
         return predecessor.title
     }
 
     private func sequenceRail(
-        step: Int, state: SubagentRunState, isFirst: Bool, isLast: Bool
+        step: Int, state: WorkerRunState, isFirst: Bool, isLast: Bool
     ) -> some View {
         VStack(spacing: 0) {
             Rectangle()
@@ -254,7 +254,7 @@ struct SubagentsPanel: View {
 
     /// The panel's one-line progress line — the same counts the composer's working bar shows,
     /// so the two never disagree about how the fan-out is going.
-    private func tally(_ progress: SubagentProgress) -> some View {
+    private func tally(_ progress: WorkerProgress) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "person.2.fill")
                 .font(.caption2)
@@ -275,7 +275,7 @@ struct SubagentsPanel: View {
 
     /// The title of the session that spawned `summary`, but only when that's *another worker* —
     /// naming the chat you're already looking at on every row would be noise. Non-nil is what
-    /// makes a nested worker (a subagent's subagent) legible in a flat list.
+    /// makes a nested worker (one a worker spawned in turn) legible in a flat list.
     private func parentTitle(of summary: SessionSummary) -> String? {
         guard let parent = summary.spawnedBySessionID, parent != anchor else { return nil }
         return store.summaries.first { $0.id == parent }?.title
@@ -294,10 +294,10 @@ struct SubagentsPanel: View {
     }
 }
 
-/// Stable display grouping for the Subagents panel. Batch and sequence workers may be interleaved
+/// Stable display grouping for the Workers panel. Batch and sequence workers may be interleaved
 /// with other workers in creation-time order (several plans can be submitted over a chat's life),
 /// so group by durable placement ids rather than relying on adjacency.
-enum SubagentPanelGroup: Identifiable {
+enum WorkerPanelGroup: Identifiable {
     case worker(SessionSummary)
     case batch(
         id: String, name: String, purpose: String?, workers: [SessionSummary])
@@ -312,10 +312,10 @@ enum SubagentPanelGroup: Identifiable {
         }
     }
 
-    static func arrange(_ workers: [SessionSummary]) -> [SubagentPanelGroup] {
+    static func arrange(_ workers: [SessionSummary]) -> [WorkerPanelGroup] {
         var seenSequences: Set<String> = []
         var seenBatches: Set<String> = []
-        var result: [SubagentPanelGroup] = []
+        var result: [WorkerPanelGroup] = []
         for worker in workers {
             if let placement = worker.orchestraSequence {
                 guard seenSequences.insert(placement.id).inserted else { continue }
@@ -350,9 +350,9 @@ enum SubagentPanelGroup: Identifiable {
     }
 }
 
-/// One worker in the panel: the shared sidebar row (so a subagent reads like any other chat),
+/// One worker in the panel: the shared sidebar row (so a worker reads like any other chat),
 /// a disclosure chevron, and — when open — the detail a one-line row can't carry.
-private struct SubagentPanelRow: View {
+private struct WorkerPanelRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
@@ -363,7 +363,7 @@ private struct SubagentPanelRow: View {
     let activity: SessionActivity?
     let isSelected: Bool
     let isExpanded: Bool
-    /// The spawning worker's title, for a nested subagent. Nil when the parent is the chat whose
+    /// The spawning worker's title, for a nested worker. Nil when the parent is the chat whose
     /// panel this is.
     let parentTitle: String?
     /// Non-nil while this prepared sequence step is gated on its predecessor's report.
@@ -371,7 +371,7 @@ private struct SubagentPanelRow: View {
     let toggle: () -> Void
     let open: () -> Void
 
-    private var state: SubagentRunState { SubagentRunState(summary: summary) }
+    private var state: WorkerRunState { WorkerRunState(summary: summary) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -395,7 +395,7 @@ private struct SubagentPanelRow: View {
                 }
                 .buttonStyle(.plain)
                 .help(isExpanded ? "Hide details" : "Show details")
-                .accessibilityLabel(isExpanded ? "Hide subagent details" : "Show subagent details")
+                .accessibilityLabel(isExpanded ? "Hide worker details" : "Show worker details")
                 .padding(.trailing, 6)
             }
             // Collapsed, the live line is the row's second line — the one thing you'd otherwise
@@ -406,7 +406,7 @@ private struct SubagentPanelRow: View {
             if isExpanded { detail }
         }
         .task(id: summary.updatedAt) {
-            lockEvents = await store.subagentLockEvents(for: summary.id)
+            lockEvents = await store.workerLockEvents(for: summary.id)
         }
     }
 
@@ -490,7 +490,7 @@ private struct SubagentPanelRow: View {
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(AppTheme.orchestra.opacity(0.14), in: Capsule())
                 } else {
-                    SubagentStatusChip(state: state)
+                    WorkerStatusChip(state: state)
                 }
                 if summary.isOrchestra {
                     Image(systemName: "music.note.list")

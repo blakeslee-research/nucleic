@@ -420,7 +420,7 @@ public enum TranscriptProjection {
                     // Orchestra workers write in the supervisor's checkout and the supervisor is
                     // the lock holder. Their edit cards live in separate worker transcripts, so a
                     // lock note in the supervisor chat has no path-matching edit here. Keep that
-                    // lifecycle inside the conversation's `Supervising subagents` card: prefer the
+                    // lifecycle inside the conversation's `Supervising workers` card: prefer the
                     // supervise call already in flight, then a following call in the same live
                     // tail, then the latest one sealed in an earlier segment.
                     for j in stride(from: i - 1, through: 0, by: -1) {
@@ -582,13 +582,13 @@ public enum TranscriptProjection {
         call.name == "Task" || call.name == "Agent"
     }
 
-    /// Whether `call` renders as subagent orchestration — a `Task`/`Agent` spawn *or* Nucleic's
-    /// own `nucleic_subagent` worker spawn. This is the run-boundary predicate `coalesceToolRuns`
-    /// uses so a subagent card never coalesces into a mixed group, and it mirrors the view's
-    /// fan-out gate (`TranscriptRow.isSubagentCall`) exactly — worker spawns included — so the two
-    /// never disagree on what counts as orchestration.
+    /// Whether `call` renders as delegation — a `Task`/`Agent` subagent spawn *or* Nucleic's own
+    /// `nucleic_worker` spawn. This is the run-boundary predicate `coalesceToolRuns` uses so a
+    /// delegation card never coalesces into a mixed group, and it mirrors the view's fan-out gate
+    /// (`TranscriptRow.isSubagentCall`) exactly — worker spawns included — so the two never
+    /// disagree on what counts as orchestration.
     static func groupsAsSubagent(_ call: ToolCall) -> Bool {
-        isSubagentSpawn(call) || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
+        isSubagentSpawn(call) || MCPApprovalServer.isQualifiedOrchestraWorkerTool(call.name)
     }
 
     /// Worker/supervisor channel calls have structured transcript cards (question, answer, and a

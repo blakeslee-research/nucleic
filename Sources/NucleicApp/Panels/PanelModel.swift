@@ -7,7 +7,10 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     case editor
     case terminal
     case vmMonitor
-    case subagents
+    /// The raw value stays `"subagents"` from before the Workers rename: it is persisted inside
+    /// every saved panel layout, and changing it would fail the whole `PanelLayout` decode and
+    /// silently discard the user's arrangement.
+    case workers = "subagents"
     case nashViewer
     case plan
 
@@ -19,7 +22,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .editor: "Editor"
         case .terminal: "Terminal"
         case .vmMonitor: "VM Monitor"
-        case .subagents: "Subagents"
+        case .workers: "Workers"
         case .nashViewer: "Nash Viewer"
         case .plan: "Plan"
         }
@@ -31,7 +34,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .editor: "square.and.pencil"
         case .terminal: "terminal"
         case .vmMonitor: "display"
-        case .subagents: "person.2"
+        case .workers: "person.2"
         case .nashViewer: "waveform"
         case .plan: "list.bullet.clipboard"
         }

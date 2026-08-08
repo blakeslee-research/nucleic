@@ -5,7 +5,7 @@ import NucleicProtocol
 /// argument that identifies it ("Running `swift build`", "Reading Sources/AppStore.swift"), or
 /// the non-tool phase it's in (thinking, writing its answer).
 ///
-/// This exists for the sessions you *aren't* looking at — the Orchestra workers in the Subagents
+/// This exists for the sessions you *aren't* looking at — the Orchestra workers in the Workers
 /// panel. The open chat narrates itself through the transcript; a worker is a row in a list, and
 /// "Running" alone doesn't tell you whether it's compiling, waiting on a long test, or stuck on a
 /// tool that never returns. The panel shows this line so the user can follow a fan-out without
@@ -171,7 +171,7 @@ extension SessionActivity {
     /// wire name. Unknown tools fall back to "Running <name>" rather than guessing a gerund.
     ///
     /// The open chat's working row (`SessionDetailView.gerund`) reads the same table, so the line
-    /// under a worker in the Subagents panel and the line under the chat you opened it in can't
+    /// under a worker in the Workers panel and the line under the chat you opened it in can't
     /// drift apart.
     public static func verb(forTool name: String) -> String {
         switch name {

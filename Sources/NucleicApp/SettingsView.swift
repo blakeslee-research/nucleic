@@ -2856,7 +2856,7 @@ private struct AgentsSettingsTab: View {
                         Text(count <= 0 ? "Unlimited" : "\(count)").tag(count)
                     }
                 }
-                .help("How many worker subagents the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
+                .help("How many workers the supervisor may run at once. Extra spawns wait for a free slot. The fan-out multiplies token usage, so raise this deliberately.")
             }
 
             Section("External integrations") {

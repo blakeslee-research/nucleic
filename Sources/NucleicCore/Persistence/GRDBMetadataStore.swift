@@ -237,18 +237,20 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try db.execute(sql: "ALTER TABLE session ADD COLUMN arrived_from_device_id TEXT;")
             try db.execute(sql: "ALTER TABLE session ADD COLUMN arrived_at DATETIME;")
         }
+        // Migration ids are recorded in every existing database, so they keep the pre-Workers-rename
+        // "subagent" spelling — renaming one would make an already-migrated database re-run it.
         migrator.registerMigration("v25-subagent-parent") { db in
-            // The spawning session's id when this session is a machine-spawned subagent (Orchestra's
-            // `nucleic_subagent` tool). Nullable — nil for a user-started chat — so existing rows
+            // The spawning session's id when this session is a machine-spawned worker (Orchestra's
+            // `nucleic_worker` tool). Nullable — nil for a user-started chat — so existing rows
             // migrate untouched. Drives hiding the worker from the sidebar and listing it under its
-            // parent's Subagents panel. See `Session.spawnedBySessionID`.
+            // parent's Workers panel. See `Session.spawnedBySessionID`.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN spawned_by_session_id TEXT;")
         }
         migrator.registerMigration("v26-subagent-root") { db in
-            // The *root* of a subagent's spawn lineage — the top-level chat the whole worker tree
-            // descends from. A subagent can itself spawn subagents (Orchestra nesting); this rolls
+            // The *root* of a worker's spawn lineage — the top-level chat the whole worker tree
+            // descends from. A worker can itself spawn workers (Orchestra nesting); this rolls
             // every descendant up under the one root chat, while `spawned_by_session_id` keeps the
-            // direct spawner. Nullable — nil for a user-started chat and for a subagent spawned
+            // direct spawner. Nullable — nil for a user-started chat and for a worker spawned
             // before this column existed (its direct-parent tag still lists it) — so existing rows
             // migrate untouched. See `Session.rootSpawnedBySessionID`.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN root_spawned_by_session_id TEXT;")

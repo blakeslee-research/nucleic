@@ -476,7 +476,7 @@ struct AppStoreTests {
     /// A worker's interactive request belongs in the Orchestra supervisor's chat, not only in the
     /// worker viewer. Preserve the request's worker session id so answering the projected card
     /// resolves the worker backend (including for a nested worker), then retires it in the parent.
-    @Test func nestedSubagentQuestionSurfacesAndResolvesInRootChat() async throws {
+    @Test func nestedWorkerQuestionSurfacesAndResolvesInRootChat() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
@@ -531,7 +531,7 @@ struct AppStoreTests {
         await waitFor { store.openApprovals.first?.sessionID == nested }
         let request = try #require(store.openApprovals.first)
         #expect(request.toolName == AskUserQuestion.toolName)
-        #expect(store.subagentTitle(for: request) == "decision worker")
+        #expect(store.workerTitle(for: request) == "decision worker")
 
         let updated = AskUserQuestion.updatedInput(
             original: request.input,
@@ -544,9 +544,9 @@ struct AppStoreTests {
     }
 
     /// A blocked Orchestra worker has to light up its supervisor's sidebar row. The worker is
-    /// hidden from the list (`isSubagent`) and its request is answered in the supervisor's
+    /// hidden from the list (`isWorker`) and its request is answered in the supervisor's
     /// composer, so the supervisor's row is the *only* place the run can read as "waiting on you" —
-    /// and before `subagentApprovalCount` it read "Running" with no attention wash, because the
+    /// and before `workerApprovalCount` it read "Running" with no attention wash, because the
     /// summary only ever counted a chat's own pending approvals.
     @Test func supervisorRowSignalsAttentionWhileItsWorkerIsBlocked() async throws {
         let repo = try await GitTestRepo()
@@ -595,7 +595,7 @@ struct AppStoreTests {
             in: project, title: "worker", prompt: "write", spawnedBy: supervisor)
 
         // Nothing is open: the row markers are maintained for every parent, not just the open one.
-        await waitFor { store.summaries.first { $0.id == supervisor }?.subagentApprovalCount == 1 }
+        await waitFor { store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 1 }
         let blocked = try #require(store.summaries.first { $0.id == supervisor })
         #expect(blocked.status == .running)  // its *own* state still reads as working
         #expect(blocked.pendingApprovalCount == 0)  // the request belongs to the worker
@@ -611,10 +611,10 @@ struct AppStoreTests {
         await store.respondToOpenApproval(requestID, .allow())
 
         let answered = try #require(store.summaries.first { $0.id == supervisor })
-        #expect(answered.subagentApprovalCount == 0)
+        #expect(answered.workerApprovalCount == 0)
         #expect(!answered.needsAttention)
         await waitForAsync { await store.liveSnapshot(worker)?.pendingApprovals.isEmpty == true }
-        #expect(store.summaries.first { $0.id == supervisor }?.subagentApprovalCount == 0)
+        #expect(store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 0)
     }
 
     /// The observer must be attached to the controller's fan-out *before* the opening turn
@@ -1847,7 +1847,7 @@ struct AppStoreTests {
         let worker = try await store.createSession(
             in: project, title: "minion", prompt: "go", spawnedBy: supervisor)
         await waitFor { store.summaries.first { $0.id == worker }?.status == .awaitingInput }
-        #expect(store.subagentSummaries(for: supervisor).map(\.id) == [worker])
+        #expect(store.workerSummaries(for: supervisor).map(\.id) == [worker])
         let workerWorktree = (repo.root as NSString)
             .appendingPathComponent(".nucleic/worktrees/minion")
         #expect(FileManager.default.fileExists(atPath: workerWorktree))
@@ -1874,8 +1874,8 @@ struct AppStoreTests {
 
         await store.setSessionArchived(supervisor, true)
         #expect(store.summaries.first { $0.id == worker }?.archived == true)
-        // Still listed by the parent's Subagents panel (it doesn't filter archived).
-        #expect(store.subagentSummaries(for: supervisor).map(\.id) == [worker])
+        // Still listed by the parent's Workers panel (it doesn't filter archived).
+        #expect(store.workerSummaries(for: supervisor).map(\.id) == [worker])
 
         // Unarchiving the supervisor deliberately leaves the finished worker put away.
         await store.setSessionArchived(supervisor, false)
@@ -1895,8 +1895,8 @@ struct AppStoreTests {
         let parent = try #require(await store.liveSnapshot(supervisor)).session
 
         // The spawn is non-blocking: it returns a worker_id right away while the worker runs.
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "scan", prompt: "check it"),
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "scan", prompt: "check it"),
             parent: parent, project: project)
 
         guard case .spawned(let workerID, _, _) = result else {
@@ -1928,14 +1928,14 @@ struct AppStoreTests {
         #expect(store.summaries.first { $0.id == workerID }?.archived == true)
     }
 
-    @Test func nestedSubagentsRollUpUnderTheRootSupervisor() async throws {
+    @Test func nestedWorkersRollUpUnderTheRootSupervisor() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
         let project = try #require(await store.addProject(
             name: "demo", rootPath: repo.root, defaultBranch: "main"))
 
-        // Root → worker A → worker B: B is spawned by a session that is itself a subagent, so the
+        // Root → worker A → worker B: B is spawned by a session that is itself a worker, so the
         // whole tree must roll up under the root, not stop at A.
         let root = try await store.createSession(in: project, title: "boss", prompt: "go")
         let workerA = try await store.createSession(
@@ -1953,12 +1953,12 @@ struct AppStoreTests {
         #expect(b.spawnedBySessionID == workerA)    // direct spawner unchanged
         #expect(b.rootSpawnedBySessionID == root)   // …but it still rolls up under the root
 
-        // List: the root's Subagents panel shows the entire tree; an intermediate worker shows
+        // List: the root's Workers panel shows the entire tree; an intermediate worker shows
         // only its own direct children.
         // (Set-compared: under the fixed test clock A and B share a `createdAt`, so their sort
         // order isn't meaningful — only membership is.)
-        #expect(Set(store.subagentSummaries(for: root).map(\.id)) == [workerA, workerB])
-        #expect(store.subagentSummaries(for: workerA).map(\.id) == [workerB])
+        #expect(Set(store.workerSummaries(for: root).map(\.id)) == [workerA, workerB])
+        #expect(store.workerSummaries(for: workerA).map(\.id) == [workerB])
 
         // Cascade still reaps the whole tree when the root goes away (recurses via the direct tag).
         await store.deleteSession(root)
@@ -4693,7 +4693,7 @@ struct AppStoreTests {
         #expect(!summary(.provisioning).isCompleted)
     }
 
-    @Test func subagentCuesAreMutedInFavourOfTheParent() {
+    @Test func workerCuesAreMutedInFavourOfTheParent() {
         func summary(spawnedBySessionID: SessionID?) -> SessionSummary {
             let session = Session(
                 id: .generate(), projectID: .generate(), backend: .claudeCode,

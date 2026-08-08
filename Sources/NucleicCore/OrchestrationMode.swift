@@ -73,7 +73,7 @@ public enum OrchestrationMode {
     }
 
     /// Which side of an Orchestra session a run is: the user-started chat is the `supervisor` (it
-    /// dispatches and drives workers); a machine-spawned `nucleic_subagent` session is a `worker`
+    /// dispatches and drives workers); a machine-spawned `nucleic_worker` session is a `worker`
     /// (it executes one subtask and reports back). Selects which standing prompt rides in on
     /// `--append-system-prompt` — the supervisor gets ``consentPrompt``, the worker
     /// ``workerBriefing``. `nil` (the default) means neither: an ordinary, non-Orchestra run.
@@ -138,13 +138,13 @@ public enum OrchestrationMode {
     /// The one-worker-one-task paragraph is load-bearing for worker reuse (LOCKING §11.6): a model
     /// that has read a worker's transcript is strongly drawn to spend that context on the next
     /// piece of work, so the prompt has to name the pull and refuse it explicitly rather than
-    /// merely describe `worker_id`'s intended use. `AppStore.rebindOrchestraSubagent` enforces the
+    /// merely describe `worker_id`'s intended use. `AppStore.rebindOrchestraWorker` enforces the
     /// same rule on the task label, and the prompt says so — a model that knows the check exists
     /// spawns a new worker instead of relabeling to slip past it.
     public static let consentPrompt = """
         Orchestra (orchestration mode) is on. Your role this session is SUPERVISOR, never an \
         implementer. Your only work is to understand the user's request, plan and delegate it, \
-        supervise Nucleic-managed worker subagents, clarify decisions, and synthesize worker \
+        supervise Nucleic-managed workers, clarify decisions, and synthesize worker \
         results. Delegate ALL meaningful execution to workers — including research, repository or \
         web exploration, reading or inspecting files, running commands, builds, or tests, making \
         edits, implementation, debugging, verification, and review. Never perform any of those \
@@ -172,7 +172,7 @@ public enum OrchestrationMode {
         a sequence, each task waits for the task immediately before it and receives that worker's \
         final report automatically; chains may be any length, and different sequences still fan \
         out in parallel. The user's worker cap queues excess runnable work, so decompose along the \
-        problem's natural structure rather than to a number. Use `nucleic_subagent` for a one-off \
+        problem's natural structure rather than to a number. Use `nucleic_worker` for a one-off \
         follow-up worker.
 
         Tell Nucleic what each task is worth. Every task takes a `purpose` — what kind of work it \
@@ -195,7 +195,7 @@ public enum OrchestrationMode {
         worker and put whatever it needs from the earlier one — findings, decisions, file paths — \
         into its prompt.
 
-        `worker_id` on `nucleic_subagent` exists for exactly one thing: continuing THE SAME task a \
+        `worker_id` on `nucleic_worker` exists for exactly one thing: continuing THE SAME task a \
         worker already has. Use it to resume a worker whose task was cut short by a process crash \
         or chat restart, or to follow up directly on that worker's own output (its patch broke the \
         build, its report needs one thing clarified). Pass its `worker_id`, the SAME short `task` \
@@ -261,7 +261,7 @@ public enum OrchestrationMode {
 
         Make the fan-out real, not narrated. Never say you are "delegating", "spawning workers", \
         or working "in parallel" unless you have actually issued the corresponding \
-        `nucleic_delegate_plan` / `nucleic_subagent` calls this turn. Do not use native Task/Agent \
+        `nucleic_delegate_plan` / `nucleic_worker` calls this turn. Do not use native Task/Agent \
         spawn tools; Nucleic-managed workers are required so the app can observe their lifecycle \
         and enforce the user's worker-model choice. A pure conversational acknowledgement that \
         requires no work may be answered directly. If the user asks for any meaningful work, \
@@ -275,7 +275,7 @@ public enum OrchestrationMode {
         keep each subtask scoped to a distinct concern rather than splitting per line or file.
         """
 
-    /// The standing prompt appended for a **worker** subagent. It tells the worker what it is (one
+    /// The standing prompt appended for a **worker**. It tells the worker what it is (one
     /// leaf of a supervisor's fan-out), how to return its result (a single self-contained final
     /// reply — that reply *is* what the supervisor reads), and how to reach back up: workers can't
     /// talk to the human, so anything needing a decision or unblocking goes to the supervisor via
@@ -285,7 +285,7 @@ public enum OrchestrationMode {
     /// supervisor holds the locks, and its per-task write scope — not the lock manager — is what
     /// keeps it off a sibling's lines.
     public static let workerBriefing = """
-        You are a Nucleic-managed worker subagent in an Orchestra (orchestration) session. A \
+        You are a Nucleic-managed worker in an Orchestra (orchestration) session. A \
         supervisor agent decomposed a larger task and dispatched this subtask to you; other \
         workers may be running in parallel on sibling subtasks. Carry out the task described in \
         your prompt completely and autonomously, then return a single, self-contained final reply \

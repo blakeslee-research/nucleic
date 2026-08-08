@@ -14,7 +14,7 @@ import NucleicProtocol
 /// tool-block summary lines — routes its label through here so the same call reads the same way
 /// everywhere, and so a new tool is named in exactly one place.
 ///
-/// The Orchestra tools (`nucleic_subagent`, `nucleic_delegate_plan`, `nucleic_supervise`, …) ride
+/// The Orchestra tools (`nucleic_worker`, `nucleic_delegate_plan`, `nucleic_supervise`, …) ride
 /// along for the same reason: they arrive over the same MCP prefix, and a status line reading
 /// "Running mcp__nucleic__nucleic_supervise…" says nothing about the fact that the session is
 /// blocked waiting on its workers. The same goes for the rest of Nucleic's own tool surface that
@@ -65,12 +65,13 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.linuxVMComputerToolName,
              MCPApprovalServer.linuxVMComputerBatchToolName:    "Linux VM screen"
         case MCPApprovalServer.linuxContainerToolName:          "Linux container"
-        case MCPApprovalServer.orchestraSubagentToolName:       "Subagent"
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Worker"
         case MCPApprovalServer.orchestraPlanToolName:           "Delegation plan"
-        case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising subagents"
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to subagent"
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive subagent"
-        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Update subagent"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising workers"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to worker"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive worker"
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Update worker"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Question for supervisor"
         case MCPApprovalServer.askUserToolName:                 "Question for you"
         case MCPApprovalServer.planReviewToolName:              "Plan review"
@@ -116,12 +117,13 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.linuxVMControlToolName:          "Managing the Linux VM…"
         // The orchestra pair that *blocks* — spawning a worker and draining worker events — says
         // so, since "waiting" is the whole reason the session looks idle while it runs.
-        case MCPApprovalServer.orchestraSubagentToolName:       "Delegating to a subagent…"
-        case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to subagents…"
-        case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on subagents…"
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a subagent…"
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a subagent…"
-        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Updating a subagent…"
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Delegating to a worker…"
+        case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to workers…"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on workers…"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a worker…"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a worker…"
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Updating a worker…"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Asking the supervisor…"
         // Both of these park the session on a human, which is the one thing a "working" row that
         // said "Running…" would hide: nothing is going to move until someone answers.
@@ -159,14 +161,18 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.macVMOperatorToolName:           ("macvmoperator", "Asked you to drive the VM")
         case MCPApprovalServer.macVMControlToolName:            ("macvmcontrol", "Managed the macOS VM")
         case MCPApprovalServer.linuxVMControlToolName:          ("linuxvmcontrol", "Managed the Linux VM")
-        // Shares `Task`/`Agent`'s bucket and verb (see `ConversationIntelligence.familyKind`) so a
-        // turn that spawns workers both ways still reads as one run of subagents.
-        case MCPApprovalServer.orchestraSubagentToolName:       ("task", HeuristicSummary.subagentVerb)
+        // Shares `Task`/`Agent`'s bucket *and* its verb (see `ConversationIntelligence.familyKind`)
+        // so a turn that delegates both ways still reads as one run. The verb stays the native
+        // "subagent" one precisely because the group can be mixed — a managed-worker-only run is
+        // titled from the worker cards themselves, not from this fallback.
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:
+            ("task", HeuristicSummary.subagentVerb)
         case MCPApprovalServer.orchestraPlanToolName:           ("delegateplan", "Delegated a plan")
-        case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on subagents")
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a subagent")
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a subagent")
-        case MCPApprovalServer.orchestraUpdateWorkerToolName:  ("updateworker", "Updated a subagent")
+        case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on workers")
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a worker")
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a worker")
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  ("updateworker", "Updated a worker")
         case MCPApprovalServer.orchestraAskSupervisorToolName:  ("asksupervisor", "Asked the supervisor")
         case MCPApprovalServer.askUserToolName:                 ("askuser", "Asked you")
         case MCPApprovalServer.planReviewToolName:              ("planreview", "Presented a plan")
@@ -202,7 +208,8 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.macVMOperatorToolName:           "hand.raised"
         case MCPApprovalServer.macVMControlToolName,
              MCPApprovalServer.linuxVMControlToolName:          "power"
-        case MCPApprovalServer.orchestraSubagentToolName:       "person.2"
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "person.2"
         case MCPApprovalServer.orchestraPlanToolName:           "person.3.sequence"
         case MCPApprovalServer.orchestraSuperviseToolName:      "eye"
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "arrowshape.turn.up.left"
@@ -279,7 +286,8 @@ public enum SandboxToolDisplay {
 
         // The task label is what the worker was sent off to do — the prompt is the card's body,
         // not its headline.
-        case MCPApprovalServer.orchestraSubagentToolName:
+        case MCPApprovalServer.orchestraWorkerToolName,
+            MCPApprovalServer.legacyOrchestraWorkerToolName:
             return arg("task").map(singleLine)
 
         case MCPApprovalServer.orchestraPlanToolName:

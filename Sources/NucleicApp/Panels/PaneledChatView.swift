@@ -63,8 +63,8 @@ struct PaneledChatView: View {
             worktreeName
         case .editor:
             fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
-        case .subagents:
-            subagentsSubtitle
+        case .workers:
+            workersSubtitle
         case .nashViewer:
             nashViewerSubtitle
         case .plan:
@@ -105,17 +105,17 @@ struct PaneledChatView: View {
         return "\(emissions) · \(NashEventLog.formatBytes(bytes)) intercepted"
     }
 
-    /// The Subagents header's status line: a live count of the workers this chat has spawned.
+    /// The Workers header's status line: a live count of the workers this chat has spawned.
     /// Anchored the same way the panel body is — for a worker session that's the root of its
     /// lineage, not the worker itself — so the header never disagrees with what's shown below it.
-    private var subagentsSubtitle: String {
+    private var workersSubtitle: String {
         guard let id = session?.id else { return "No chat open" }
-        let anchor = store.subagentAnchor(for: id)
-        let count = store.subagentSummaries(for: anchor).count
+        let anchor = store.workerAnchor(for: id)
+        let count = store.workerSummaries(for: anchor).count
         switch count {
-        case 0: return "No subagents"
-        case 1: return "1 subagent"
-        default: return "\(count) subagents"
+        case 0: return "No workers"
+        case 1: return "1 worker"
+        default: return "\(count) workers"
         }
     }
 
@@ -124,7 +124,7 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal, .vmMonitor, .subagents, .nashViewer, .plan:
+        case .fileExplorer, .terminal, .vmMonitor, .workers, .nashViewer, .plan:
             AnyView(EmptyView())
         }
     }
