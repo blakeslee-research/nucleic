@@ -85,6 +85,30 @@ public actor ConflictCoordinator {
         }
     }
 
+    /// Ask whether a tool call's paths reach into a *different* Nucleic project — the misrouted-
+    /// prompt guard (docs/PROJECT_MISROUTE.md). Returns the project the prompt was probably meant
+    /// for, or nil when the paths are ordinary work.
+    ///
+    /// This runs in every backend's tool gate ahead of the always-rules and auto-approve, so a
+    /// standing "allow always" or Auto mode can't route a whole turn into the wrong repo. A match
+    /// also raises the in-composer card and halts the run; the gate's only job is to refuse the
+    /// call. **Fail-open**, as everywhere else here.
+    public func checkProjectScope(
+        sessionID: SessionID, paths: [String]
+    ) async -> ProjectMisrouteMatch? {
+        guard let arbiter, !paths.isEmpty else { return nil }
+        return await arbiter.projectMisrouteTarget(sessionID: sessionID, paths: paths)
+    }
+
+    /// The same check for a raw shell command: the paths come from `WorktreeMutationGuard`'s parse
+    /// rather than a named tool argument, so the gate doesn't have to know how to read a pipeline.
+    public func checkProjectScope(
+        sessionID: SessionID, command: String, workdir: String?
+    ) async -> ProjectMisrouteMatch? {
+        let paths = WorktreeMutationGuard.namedPaths(command: command, workdir: workdir)
+        return await checkProjectScope(sessionID: sessionID, paths: paths)
+    }
+
     private static func pathList(_ paths: [String]) -> String {
         let names = paths.map { ($0 as NSString).lastPathComponent }
         return names.count <= 3

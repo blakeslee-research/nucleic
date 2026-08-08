@@ -212,6 +212,16 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// attribute the lock-lifecycle notes it emits to that edit, so a worker's lock notes nest in
     /// its transcript card rather than leaking into the main transcript.
     @MainActor func arbitrate(sessionID: SessionID, task: String, files: [String], toolUseID: String?) async -> ArbitrationOutcome
+    /// Whether `paths` reach into a Nucleic project other than the one `sessionID` runs in — the
+    /// misrouted-prompt guard (docs/PROJECT_MISROUTE.md). Returns the project the prompt was
+    /// probably meant for, or nil.
+    ///
+    /// The arbiter owns the whole policy, not just the path match: the feature toggle, the
+    /// per-chat mute, the one-card-per-chat rule, and the "this chat hasn't changed a file yet"
+    /// precondition that keeps a deliberate cross-project read late in a real session from
+    /// nagging. A non-nil result means the gate must refuse the call; raising the card and halting
+    /// the run is the arbiter's own doing.
+    @MainActor func projectMisrouteTarget(sessionID: SessionID, paths: [String]) async -> ProjectMisrouteMatch?
     /// A ground-truth git op the in-container interceptor shim observed for `sessionID` (the
     /// tokens after `git`, plus its exit code). The arbiter uses it to release file locks the
     /// moment work lands — the certain `git merge` signal the content poll only approximated —
@@ -270,6 +280,12 @@ extension ConflictArbiter {
     ) async {
         await observeShellEvents(sessionID: sessionID, calls: [call])
     }
+
+    /// Fail-open default: an arbiter that doesn't know about projects never claims a misroute. The
+    /// guard is a safety net, so a conformer that hasn't opted in must never block a tool call.
+    @MainActor public func projectMisrouteTarget(
+        sessionID _: SessionID, paths _: [String]
+    ) async -> ProjectMisrouteMatch? { nil }
 }
 
 /// Pure, deterministic conflict detection — the model-free core (mirrors

@@ -38,6 +38,25 @@ public enum RiskClassifier {
         }
     }
 
+    /// Every file path a tool call names, reading *or* writing — `editedPaths` plus the read-class
+    /// tools (Read/Glob/Grep/LS/NotebookRead). Used by the misrouted-prompt guard
+    /// (`ProjectMisrouteScope`), which has to see the first *read* into another project: by the
+    /// time an edit-class call arrives it is already too late to halt "before any edits".
+    ///
+    /// Bash is absent by design — a command's paths come from `WorktreeMutationGuard`, which
+    /// actually parses the shell rather than guessing at an argument name.
+    public static func referencedPaths(toolName: String, input: JSONValue) -> [String] {
+        switch toolName {
+        case "Read", "NotebookRead":
+            return [input["file_path"]?.stringValue ?? input["notebook_path"]?.stringValue]
+                .compactMap { $0 }
+        case "Glob", "Grep", "LS":
+            return [input["path"]?.stringValue].compactMap { $0 }
+        default:
+            return editedPaths(toolName: toolName, input: input)
+        }
+    }
+
     private static func classifyCommand(_ command: String) -> Risk {
         let destructive: [String] = [
             "rm ", "rm\t", "rmdir", "sudo ", "mkfs", "dd ", "shutdown", "reboot",
