@@ -139,6 +139,33 @@ public enum WorktreeMutationGuard {
         })
     }
 
+    /// Every **absolute** path `command` names, whether it reads or writes it.
+    ///
+    /// The rest of this type is about writes, because locking only cares about writes. The
+    /// misrouted-prompt guard (`ProjectMisrouteScope`) cares about the opposite: a `cat` or a `cd`
+    /// into another project's tree is exactly the tell it exists to catch, and it has to catch it
+    /// on the *read* to halt the chat before any edit. So this is a deliberately coarse sweep of
+    /// the tokenized command for absolute path operands, plus the analyzed write targets.
+    ///
+    /// Only absolute paths are returned: a relative one resolves inside the session's own worktree
+    /// and can never be evidence of a misroute. Ephemeral destinations (`/tmp`, `/dev/null`, git
+    /// plumbing) and anything the shell would still expand are dropped — the first is noise, the
+    /// second isn't a path yet.
+    public static func namedPaths(command: String, workdir: String?) -> [String] {
+        let (flattened, _) = ShellLexer.stripHeredocs(command)
+        var found: [String] = []
+        for segment in ShellLexer.splitSegments(flattened) {
+            for token in ShellLexer.tokenize(segment) {
+                let clean = token.trimmingCharacters(in: CharacterSet(charactersIn: " \t'\""))
+                guard clean.hasPrefix("/"), clean.count > 1 else { continue }
+                guard isNameable(clean), !isEphemeral(clean) else { continue }
+                found.append(normalized(clean))
+            }
+        }
+        found.append(contentsOf: lockableWrites(command: command, workdir: workdir))
+        return orderedUnique(found)
+    }
+
     /// A human-readable denial when `command` mutates a worktree file in a way that **can't** be
     /// locked, because its target isn't statically nameable; nil otherwise (including for writes
     /// that are nameable — those are arbitrated and allowed, not denied).

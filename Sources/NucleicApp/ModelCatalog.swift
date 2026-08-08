@@ -355,6 +355,9 @@ enum ModelCatalog {
     /// Whether Intelligence-routed chats may offer an in-place handover when their work drifts
     /// to a purpose whose routing lane uses a different model. Dark-shipped off by default.
     static let contextSwitchEnabledKey = "nucleic.contextSwitchEnabled"
+    /// Whether a chat halts and offers to restart elsewhere when the agent reaches into another
+    /// registered project's files (docs/PROJECT_MISROUTE.md). On by default.
+    static let projectMisrouteEnabledKey = "nucleic.projectMisrouteEnabled"
     /// The Intelligence level new chats start on (raw `IntelligenceLevel` 1–5).
     static let defaultIntelligenceLevelKey = "nucleic.defaultIntelligenceLevel"
     /// Restrict Intelligence routing to a single provider (`BackendID` raw value; "" = any
@@ -394,6 +397,10 @@ enum ModelCatalog {
     }
     static var storedContextSwitchEnabled: Bool {
         UserDefaults.standard.object(forKey: contextSwitchEnabledKey) as? Bool ?? false
+    }
+    /// On unless explicitly turned off, like the Intelligence slider above.
+    static var storedProjectMisrouteEnabled: Bool {
+        UserDefaults.standard.object(forKey: projectMisrouteEnabledKey) as? Bool ?? true
     }
     static var storedDefaultIntelligenceLevel: IntelligenceLevel {
         IntelligenceLevel(rawValue: UserDefaults.standard.integer(forKey: defaultIntelligenceLevelKey))

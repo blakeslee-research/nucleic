@@ -2680,6 +2680,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.defaultAutoKey) private var defaultAuto = false
     @AppStorage(ModelCatalog.intelligenceSliderEnabledKey) private var intelligenceSliderEnabled = true
     @AppStorage(ModelCatalog.contextSwitchEnabledKey) private var contextSwitchEnabled = false
+    @AppStorage(ModelCatalog.projectMisrouteEnabledKey) private var projectMisrouteEnabled = true
     @AppStorage(ModelCatalog.defaultIntelligenceLevelKey) private var defaultIntelligenceLevel =
         IntelligenceLevel.fallback.rawValue
     @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var intelligencePinnedProvider = ""
@@ -2793,6 +2794,12 @@ private struct AgentsSettingsTab: View {
                             .textSelection(.enabled)
                     }
                 }
+                Toggle("Catch prompts meant for another project", isOn: $projectMisrouteEnabled)
+                Text(
+                    "If an agent reaches for a file belonging to a different project, stop the "
+                        + "chat before anything is edited and offer to restart it there with the "
+                        + "same prompt.")
+                    .settingsCaption()
                 if intelligenceSliderEnabled {
                     Picker("Default level", selection: $defaultIntelligenceLevel) {
                         ForEach(IntelligenceLevel.allCases) { level in
@@ -2936,6 +2943,7 @@ private struct AgentsSettingsTab: View {
         // must retire the phone's rail too, not just this Mac's.
         .onChange(of: intelligenceSliderEnabled) { _, _ in pushDefaults() }
         .onChange(of: contextSwitchEnabled) { _, _ in pushDefaults() }
+        .onChange(of: projectMisrouteEnabled) { _, _ in pushDefaults() }
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
         .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
     }
@@ -3019,6 +3027,7 @@ private struct AgentsSettingsTab: View {
             IntelligenceLevel(rawValue: defaultIntelligenceLevel) ?? .fallback
         store.intelligenceRoutingEnabled = intelligenceSliderEnabled
         store.contextSwitchEnabled = contextSwitchEnabled
+        store.projectMisrouteEnabled = projectMisrouteEnabled
         store.intelligencePinnedProvider =
             intelligencePinnedProvider.isEmpty
                 ? nil : BackendID(rawValue: intelligencePinnedProvider)

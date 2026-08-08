@@ -230,7 +230,20 @@ public enum CodexToolGate {
         worktreeRoot: String?,
         coordinator: ConflictCoordinator?
     ) async -> MCPApprovalServer.PreToolUseDecision {
-        switch classify(toolName: call.toolName, input: call.input) {
+        let gate = classify(toolName: call.toolName, input: call.input)
+
+        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks: a call that reaches
+        // into another Nucleic project means the prompt was typed in the wrong project, so refuse it
+        // and let the store raise the card and halt the run. Codex reads through the shell, so the
+        // shell branch is what catches a misroute before any edit.
+        if let coordinator,
+            let match = await misrouteTarget(gate, call: call, sessionID: sessionID,
+                coordinator: coordinator)
+        {
+            return .deny(reason: ProjectMisroutePrompt.denial(match: match))
+        }
+
+        switch gate {
         case .ignore:
             return .allow
 
@@ -287,6 +300,27 @@ public enum CodexToolGate {
                 if let notice = outcome.refreshNotice { return .deny(reason: notice) }
                 return .allow
             }
+        }
+    }
+
+    /// The paths this call names, asked of the store's misrouted-prompt check. A patch resolves its
+    /// declared paths against the turn's `cwd` with **no root bound** — the whole point here is the
+    /// path that lands *outside* the worktree, which `lockablePaths` drops for arbitration.
+    private static func misrouteTarget(
+        _ gate: Gate,
+        call: MCPApprovalServer.PreToolUseCall,
+        sessionID: SessionID,
+        coordinator: ConflictCoordinator
+    ) async -> ProjectMisrouteMatch? {
+        switch gate {
+        case .ignore:
+            return nil
+        case .shell(let command):
+            return await coordinator.checkProjectScope(
+                sessionID: sessionID, command: command, workdir: call.cwd)
+        case .patch(let declared):
+            let paths = lockablePaths(declared, cwd: call.cwd, root: nil)
+            return await coordinator.checkProjectScope(sessionID: sessionID, paths: paths)
         }
     }
 

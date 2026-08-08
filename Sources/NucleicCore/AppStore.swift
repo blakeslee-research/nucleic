@@ -635,6 +635,8 @@ public final class AppStore: ConflictArbiter {
             }
             openContextSwitchOffer = openHostID == nil
                 ? openSessionID.flatMap { contextSwitchOffers[$0] } : nil
+            openProjectMisroute = openHostID == nil
+                ? openSessionID.flatMap { projectMisrouteAlerts[$0] } : nil
             if let id = openSessionID, controllers[id] == nil,
                let previewSession = persistedSessionRecords[id]
             {
@@ -705,6 +707,9 @@ public final class AppStore: ConflictArbiter {
     /// Context Switch offer for the selected local chat. Background sessions retain theirs in the
     /// registry and project it here when opened; peer-owned sessions never originate a v1 offer.
     public private(set) var openContextSwitchOffer: ContextSwitchOffer?
+    /// Misrouted-prompt alert for the selected local chat — the "this looks like it was meant for
+    /// another project" card. Projected from the per-session registry exactly like the offer above.
+    public private(set) var openProjectMisroute: ProjectMisrouteAlert?
     /// Approvals the user has answered here but whose authoritative `approvalResolved` hasn't come
     /// back yet. Answering travels a long way — main actor → controller → backend → the approval
     /// coordinator → the blocked tool handler → back through the run stream → ingest → projector →
@@ -908,6 +913,10 @@ public final class AppStore: ConflictArbiter {
     /// Offers live per session so switching chats does not discard background detection.
     private var contextSwitchOffers: [SessionID: ContextSwitchOffer] = [:]
     private var contextSwitchThrottle = ContextSwitchThrottle()
+    /// Misrouted-prompt alerts, per session, and the suppression that keeps one chat from being
+    /// asked twice (docs/PROJECT_MISROUTE.md).
+    private var projectMisrouteAlerts: [SessionID: ProjectMisrouteAlert] = [:]
+    private var projectMisrouteThrottle = ProjectMisrouteThrottle()
     /// Last logged canary identity per session, preventing draft debounce edits from recording the
     /// same visible situation over and over while the feature is dark-shipped.
     private var contextSwitchCanaryKeys: [SessionID: String] = [:]
@@ -973,6 +982,10 @@ public final class AppStore: ConflictArbiter {
     /// Context Switch rollout gate. Dark by default; the app layer pushes the Settings value.
     /// Preflight runs before local classification, so an ordinary disabled build spends no work.
     public var contextSwitchEnabled = false
+    /// Misrouted-prompt guard (docs/PROJECT_MISROUTE.md). On by default — it costs nothing until a
+    /// tool call names a path outside this chat's project, and the cost of *not* catching one is a
+    /// chat that quietly does its work in the wrong repo. The app layer pushes the Settings value.
+    public var projectMisrouteEnabled = true
     /// Restrict routing to one provider (the Settings pin; nil = any connected). Honored for
     /// remote-originated routing exactly as the Mac's composers honor it for their own.
     public var intelligencePinnedProvider: BackendID?
@@ -11030,7 +11043,12 @@ public final class AppStore: ConflictArbiter {
         contextSwitchOffers[id] = nil
         contextSwitchCanaryKeys[id] = nil
         contextSwitchThrottle.removeSession(id)
-        if openSessionID == id { openContextSwitchOffer = nil }
+        projectMisrouteAlerts[id] = nil
+        projectMisrouteThrottle.removeSession(id)
+        if openSessionID == id {
+            openContextSwitchOffer = nil
+            openProjectMisroute = nil
+        }
         persistedSessionRecords[id] = nil
         persistedPendingApprovals[id] = nil
         sessionActivities[id] = nil  // nothing left to be doing anything
@@ -13581,6 +13599,201 @@ public final class AppStore: ConflictArbiter {
         contextSwitchOffers[sessionID] = offer
         if openSessionID == sessionID, openHostID == nil {
             openContextSwitchOffer = offer
+        }
+    }
+
+    // MARK: - Misrouted prompts (docs/PROJECT_MISROUTE.md)
+
+    private func setProjectMisroute(_ alert: ProjectMisrouteAlert?, for sessionID: SessionID) {
+        projectMisrouteAlerts[sessionID] = alert
+        if openSessionID == sessionID, openHostID == nil {
+            openProjectMisroute = alert
+        }
+    }
+
+    /// `ConflictArbiter`: does this tool call reach into another project?
+    ///
+    /// Runs in every backend's tool gate, so it is written to be cheap and to say "no" fast — the
+    /// common case is a path inside the chat's own worktree, which the first containment test
+    /// settles. Only a genuine match does any further work, and even then the card and the halt are
+    /// raised on a detached task so the gate can return its denial immediately (a gate that awaits
+    /// its own session's interrupt would deadlock the very waiter it is trying to stop).
+    public func projectMisrouteTarget(
+        sessionID: SessionID, paths: [String]
+    ) async -> ProjectMisrouteMatch? {
+        guard projectMisrouteEnabled, !paths.isEmpty else { return nil }
+        guard !projectMisrouteThrottle.isSuppressed(sessionID) else { return nil }
+        guard let summary = summaries.first(where: { $0.id == sessionID }) else { return nil }
+        // A subagent works inside its supervisor's checkout and never owns the decision to restart
+        // a chat, so it is not the place to raise this.
+        guard summary.spawnedBySessionID == nil else { return nil }
+        // The guard's whole promise is "before any edits". Once this chat has changed a file it is
+        // real work, and a cross-project read is far more likely to be deliberate than a misroute.
+        if let stat = summary.diffStat, stat.filesChanged > 0 { return nil }
+        guard let project = resolvedProject(summary.projectID),
+              project.id != Self.ephemeralProjectID
+        else { return nil }
+
+        // Everything that counts as "here": the checkout, the shared trunk, the worktree base this
+        // chat's sibling worktrees live under, and this chat's own worktree.
+        var ownRoots = [
+            project.rootPath, project.resolvedTrunkPath, project.resolvedWorktreeBase,
+        ]
+        if let worktree = persistedSessionRecords[sessionID]?.worktreePath {
+            ownRoots.append(worktree)
+        }
+
+        let candidates = projects.compactMap { other -> ProjectMisrouteCandidate? in
+            guard other.id != project.id, !other.isArchived else { return nil }
+            return ProjectMisrouteCandidate(
+                id: other.id, name: other.name,
+                roots: [other.rootPath, other.resolvedTrunkPath, other.resolvedWorktreeBase])
+        }
+        guard let match = ProjectMisrouteScope.match(
+            paths: paths, ownRoots: ownRoots, candidates: candidates)
+        else { return nil }
+
+        // One card per chat, claimed here so two tool calls racing the gate can't raise two.
+        projectMisrouteThrottle.noteFired(sessionID)
+        Task { [weak self] in
+            await self?.raiseProjectMisroute(
+                match, for: sessionID, in: project, title: summary.title)
+        }
+        return match
+    }
+
+    /// Build the card and stop the run. Split out of the gate so the denial can return first.
+    private func raiseProjectMisroute(
+        _ match: ProjectMisrouteMatch, for sessionID: SessionID, in project: Project,
+        title: String
+    ) async {
+        let events = await controllers[sessionID]?.transcriptSoFar() ?? []
+        let userMessages = events.compactMap { event -> String? in
+            guard case .userText(let chunk) = event.kind else { return nil }
+            return chunk.text
+        }
+        // The prompt is materialized now, while the transcript still exists: accepting the restart
+        // discards this chat, transcript and all.
+        let carried = ProjectMisroutePrompt.carried(
+            userMessages: userMessages.isEmpty ? [title] : userMessages)
+        let worktree = persistedSessionRecords[sessionID]?.worktreePath
+        let dirty = await Self.worktreeIsDirty(worktree)
+        setProjectMisroute(ProjectMisrouteAlert(
+            sessionID: sessionID, fromProjectID: project.id, fromProjectName: project.name,
+            match: match, carriedPrompt: carried, canCarryChanges: dirty), for: sessionID)
+        await interruptSession(sessionID)
+    }
+
+    /// Whether a worktree has uncommitted work — what turns on "Bring my changes over".
+    private static func worktreeIsDirty(_ path: String?) async -> Bool {
+        guard let path, !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else { return false }
+        let result = try? await GitRunner().run(["status", "--porcelain"], in: path)
+        guard let result, result.ok else { return false }
+        return !result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// "Stay here" — the user says this chat is in the right place after all. The throttle already
+    /// holds the one-shot flag, so the card doesn't come back.
+    public func dismissProjectMisroute(_ sessionID: SessionID) {
+        setProjectMisroute(nil, for: sessionID)
+    }
+
+    /// "Don't ask again for this chat" — dismiss and mute, so even a reset of the one-shot flag
+    /// (a future re-arm) leaves this chat alone.
+    public func muteProjectMisroute(_ sessionID: SessionID) {
+        projectMisrouteThrottle.mute(sessionID)
+        setProjectMisroute(nil, for: sessionID)
+    }
+
+    /// "Restart in ‹Project›" — recreate this chat in the project it was meant for, carrying the
+    /// user's own messages, then discard the misrouted one.
+    ///
+    /// Ordering is the safety property: the diff is captured *before* anything is destroyed, the
+    /// new chat must exist before the old one is deleted, and any failure short of that leaves the
+    /// old chat exactly as it was with the reason on the card.
+    public func restartInCorrectProject(
+        _ alert: ProjectMisrouteAlert, carryChanges: Bool
+    ) async {
+        guard let target = resolvedProject(alert.match.targetProjectID), !target.isArchived else {
+            markProjectMisrouteFailed(
+                alert, "“\(alert.match.targetProjectName)” is no longer an open project.")
+            return
+        }
+        var restarting = alert
+        restarting.phase = .restarting
+        setProjectMisroute(restarting, for: alert.sessionID)
+
+        // 1. Capture the diff while the old worktree still exists. `add -N` is what makes new,
+        // untracked files show up in `diff` — without it the carry would silently drop exactly the
+        // files the agent had just created.
+        var patch: String?
+        if carryChanges, let source = persistedSessionRecords[alert.sessionID]?.worktreePath {
+            let git = GitRunner()
+            _ = try? await git.run(["add", "-N", "."], in: source)
+            if let result = try? await git.run(["diff", "HEAD", "--binary"], in: source),
+               result.ok, !result.stdout.isEmpty {
+                patch = result.stdout
+            }
+        }
+
+        // 2/3. Stand-in first so the pane flips immediately, then the real chat.
+        let title = beginPendingNewChat(in: target, message: alert.carriedPrompt)
+        guard let newID = await startChat(
+            in: target, message: alert.carriedPrompt, title: title)
+        else {
+            clearPendingNewChat()
+            markProjectMisrouteFailed(alert, "Couldn't start a chat in “\(target.name)”.")
+            return
+        }
+
+        // 4. Land the carried diff. A failed apply is expected often enough to plan for — the two
+        // repos have different layouts — so the patch is *left on disk* in the new worktree rather
+        // than thrown away with the chat that produced it.
+        if let patch, let destination = persistedSessionRecords[newID]?.worktreePath {
+            await applyCarriedPatch(patch, to: destination, session: newID)
+        }
+
+        // 5. Only now is the misrouted chat expendable.
+        setProjectMisroute(nil, for: alert.sessionID)
+        await deleteSession(alert.sessionID)
+    }
+
+    private func markProjectMisrouteFailed(_ alert: ProjectMisrouteAlert, _ message: String) {
+        var failed = alert
+        failed.phase = .failed(message: message)
+        setProjectMisroute(failed, for: alert.sessionID)
+        lastError = message
+    }
+
+    /// The name the carried diff is written under when it can't be applied cleanly.
+    static let carriedPatchName = ".nucleic/carried-changes.patch"
+
+    private func applyCarriedPatch(
+        _ patch: String, to worktree: String, session: SessionID
+    ) async {
+        let patchURL = URL(fileURLWithPath: worktree)
+            .appendingPathComponent(Self.carriedPatchName)
+        try? FileManager.default.createDirectory(
+            at: patchURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (try? patch.write(to: patchURL, atomically: true, encoding: .utf8)) != nil else {
+            await controllers[session]?.note(
+                "Couldn't carry the changes from the previous chat into this worktree.",
+                icon: "exclamationmark.triangle")
+            return
+        }
+        let result = try? await GitRunner().run(
+            ["apply", "--3way", patchURL.path], in: worktree)
+        if let result, result.ok {
+            try? FileManager.default.removeItem(at: patchURL)
+            await controllers[session]?.note(
+                "Brought your uncommitted changes over from the previous chat.",
+                icon: "arrow.turn.down.right")
+        } else {
+            await controllers[session]?.note(
+                "Your uncommitted changes couldn't be applied here — they're saved as "
+                    + "`\(Self.carriedPatchName)` in this worktree.",
+                icon: "exclamationmark.triangle")
         }
     }
 

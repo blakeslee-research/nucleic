@@ -793,6 +793,28 @@ public actor CodexAppServerBackend: AgentBackend {
                 : CodexDecisionMapping.reviewReply(for: decision)
         }
 
+        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks and the auto-allows:
+        // a call reaching into another Nucleic project means the prompt was typed in the wrong
+        // project, so refuse it and let the store raise the card and halt the run.
+        if let conflictCoordinator, let sessionID {
+            let match: ProjectMisrouteMatch?
+            if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue {
+                match = await conflictCoordinator.checkProjectScope(
+                    sessionID: sessionID, command: command, workdir: agentShellWorkdir)
+            } else {
+                match = await conflictCoordinator.checkProjectScope(
+                    sessionID: sessionID,
+                    paths: RiskClassifier.referencedPaths(
+                        toolName: fields.toolName, input: fields.input))
+            }
+            if let match {
+                try? await rpc.reply(
+                    to: request.id,
+                    result: reply(for: .deny(reason: ProjectMisroutePrompt.denial(match: match))))
+                return
+            }
+        }
+
         // Raw-shell writes take real locks instead of being refused (shared with Claude/Grok;
         // docs/NASH.md §5.2). Every workspace file the command authors is arbitrated exactly like a
         // fileChange's paths, so the write is conflict-checked before it happens and lands in the

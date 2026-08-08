@@ -1,0 +1,174 @@
+# PROJECT_MISROUTE — catching a prompt that was typed in the wrong project
+
+> **Status:** v1 implemented, 2026-08-08. Detection core, arbiter seam, all four backend tool
+> gates, store state, the restart action, the composer card and the Settings toggle are in place,
+> with unit coverage in `Tests/NucleicCoreTests/ProjectMisrouteTests.swift`. The Settings toggle
+> ships **default-on**. This document is the self-contained specification. Sibling of
+> docs/CONTEXT_SWITCH.md, whose app-originated-offer → in-composer card → accept → continue shape
+> this feature copies, and docs/LOCKING.md §4, whose tool-gate placement rules it obeys. Product
+> decisions in §0.1 were confirmed with the maintainer on 2026-08-07/08 and are fixed; everything
+> else is design.
+
+---
+
+## 0. Summary and goals
+
+Nucleic keeps many projects open at once, and a chat is always started *inside* one of them.
+Nothing noticed when the prompt you typed belonged to a different project. The agent simply
+started working in whichever worktree it was handed: it read files that weren't there, designed
+an approach against the wrong tree, and in the worst case edited it. The user found out after
+the damage, and recovering meant retyping the prompt in the right place and cleaning up a junk
+worktree and branch.
+
+The tell is already observable and needs no classifier: **the agent reaches for a file that
+belongs to another registered Nucleic project.** That is a strong, low-noise signal, and it
+almost always fires on a *read* — before any edit lands.
+
+**Project Misroute** closes that gap:
+
+1. **Detect** — every tool gate hands the paths a call names to the store, which asks whether any
+   of them fall inside another non-archived project's roots.
+2. **Halt** — the call is denied with an explanation the model reads, and the run is interrupted.
+   Because the check runs on reads too, and ahead of the always-rule cache and auto-approve, the
+   halt lands before the first edit.
+3. **Offer** — an inline card in the composer's glass reveal slot: *"This chat is running in
+   Alpha, but the agent went looking in Beta"*, with the offending path, **Restart in Beta** and
+   **Stay here**.
+4. **Restart** — on accept, a new chat opens in the correct project carrying the user's own
+   messages verbatim; the misrouted chat is discarded once the new one exists.
+
+### 0.1 Confirmed product decisions (fixed)
+
+| Decision | Choice |
+| --- | --- |
+| Trigger | Cross-project file access only. No prompt-time name heuristics, no agent self-report. |
+| Halt | Deny the offending tool call, then interrupt the run. Must fire before any edit. |
+| Prompt carried over | **All user messages, verbatim, in order.** Agent replies and tool output are excluded — they were produced against the wrong repo and would seed the new agent with false claims. |
+| Misrouted chat | Discarded (session + worktree + branch) *after* the restart succeeds. |
+| Uncommitted edits | The card offers **Bring my uncommitted changes over**; when chosen the diff is carried into the new worktree, *then* the old chat is discarded. Otherwise discarded outright. |
+| Rollout | Settings toggle, default **on**. The card is always dismissible, and mutable per chat. |
+
+---
+
+## 1. Detection core — `Sources/NucleicCore/ProjectMisroute.swift`
+
+Pure and store-free, so the rules that decide whether to halt a chat are testable as rules.
+
+- `ProjectMisrouteMatch` — `targetProjectID`, `targetProjectName`, `targetRoot`, `evidencePath`.
+- `ProjectMisrouteScope.match(paths:ownRoots:candidates:)`:
+  - Absolute paths only. A relative path resolves inside this chat's own worktree, so it is never
+    evidence of anything.
+  - Containment is by **path component**, not string prefix: `/a/foobar` does not match root
+    `/a/foo`.
+  - Own roots are checked first, so a project checked out *inside* another project's tree is not
+    a misroute merely because the outer one contains it.
+  - Candidate roots are tried longest-first, so nested projects resolve to the innermost.
+  - The first offending path in the call becomes `evidencePath`.
+- `ProjectMisrouteAlert` — the card's model: `sessionID`, `fromProjectID`/`fromProjectName`,
+  `match`, `carriedPrompt`, `canCarryChanges`, `phase` (`.offered` / `.restarting` / `.failed`).
+- `ProjectMisrouteThrottle` — in-memory per-session "already fired" and "muted" sets, the twin of
+  `ContextSwitchThrottle`, with `removeSession(_:)` for teardown.
+- `ProjectMisroutePrompt.carried(userMessages:)` — one message is returned **byte-identically**
+  (literally "copy the original prompt"); several are joined in order under `---` separators
+  beneath a one-line note. Never includes agent text.
+- `ProjectMisroutePrompt.denial(match:)` — the text the blocked model reads. It names the project
+  and the path and explicitly forbids retrying that or any other outside path, so the agent
+  doesn't spend the rest of the turn probing for a way in.
+
+### Path extraction (reuse, not reinvention)
+
+- `RiskClassifier.referencedPaths(toolName:input:)` — `editedPaths` plus the read-class tools
+  (`Read`/`NotebookRead` → `file_path`/`notebook_path`; `Glob`/`Grep`/`LS` → `path`). This is what
+  makes "halt before any edit" possible; by the time an edit-class call arrives it is too late.
+- `WorktreeMutationGuard.namedPaths(command:workdir:)` — every absolute path a shell command
+  names, reading or writing, filtered through the existing `isNameable`/`isEphemeral` helpers so
+  `/tmp` and shell noise don't trigger. Bash is deliberately absent from `referencedPaths`: a
+  command's paths come from the shell parse, not from guessing at an argument name.
+
+Sandboxed sessions bind-mount the worktree at the same absolute path inside the container, so
+container paths compare against host roots with no translation.
+
+## 2. Seam — `ConflictCoordinator` / `ConflictArbiter`
+
+Every backend already holds a `ConflictCoordinator`, so one method covers all four engines.
+
+- `ConflictCoordinator.checkProjectScope(sessionID:paths:)` and its `(sessionID:command:workdir:)`
+  overload, which runs the shell parse for the caller.
+- `ConflictArbiter.projectMisrouteTarget(sessionID:paths:)`, implemented by `AppStore`, with a
+  **fail-open** default returning `nil` — a coordination gap must never block an agent.
+
+## 3. Gates — halting before the edit
+
+The check runs in each backend's tool gate **before** the file locks, the always-rule cache and
+auto-approve, so neither a standing "allow always" rule nor Auto mode can route a whole turn into
+the wrong repo:
+
+- `Claude/ClaudeCodeBackend.swift` — `handleApprovalCall`, via `projectMisrouteMatch(_:)`.
+- `Codex/CodexToolGate.swift` — the shared `PreToolUse` gate (`misrouteTarget`). A patch's
+  declared paths are resolved with **no root bound**, since the path that lands outside the
+  worktree is exactly the one arbitration drops.
+- `Codex/CodexAppServerBackend.swift` — `handleReviewApproval`, for parity.
+- `Grok/GrokBuildBackend.swift` and `Grok/GrokACPBackend.swift`.
+
+On a match the gate returns a denial carrying `ProjectMisroutePrompt.denial(match:)`. The card and
+the interrupt are raised by the store on a detached task, *after* the match is returned, so a gate
+awaiting its own session's interrupt can never deadlock the waiter it is stopping.
+
+## 4. Store — `AppStore`
+
+Mirrors the Context Switch state exactly: `projectMisrouteAlerts: [SessionID: ProjectMisrouteAlert]`
+with the published `openProjectMisroute` mirror maintained by `setProjectMisroute(_:for:)`, the
+`projectMisrouteEnabled` kill switch, and teardown in `deleteSession`.
+
+`projectMisrouteTarget(sessionID:paths:)` applies, in order: the kill switch; the per-session mute
+and one-card-per-chat flag (claimed inside the gate, so racing calls can't double-raise); a
+subagent bail-out (a worker's scope is its parent's problem); a `diffStat.filesChanged > 0`
+bail-out, so a deliberate cross-project read in a session that is already doing real work never
+nags; then `ProjectMisrouteScope.match`. Own roots are the project's checkout, its resolved trunk,
+its worktree base and this chat's own worktree.
+
+## 5. Restart — `restartInCorrectProject(_:carryChanges:)`
+
+1. If carrying changes, capture the diff **first**, while the old worktree still exists:
+   `git add -N .` then `git diff HEAD --binary`.
+2. `beginPendingNewChat(in:message:)` for the instant "Preparing…" pane.
+3. `startChat(in:message:title:)` — returns the new session once its worktree exists.
+4. Apply the patch with `git apply --3way`. On failure the patch is **left on disk** at
+   `.nucleic/carried-changes.patch` in the new worktree and a session note points at it, so
+   nothing is lost to the discard that follows.
+5. `deleteSession(oldID)` — worktree, branch, container, transcript and DB row.
+
+Any failure before step 5 sets `phase = .failed`, surfaces the reason in the card, and leaves the
+old chat untouched. **The misrouted chat is never discarded until the new one exists.**
+
+`dismissProjectMisroute(_:)` clears the card; `muteProjectMisroute(_:)` also mutes the chat.
+
+## 6. UI
+
+`ProjectMisrouteBar` in `Sources/NucleicApp/SessionDetailView.swift`, rendered in
+`floatingBottomCluster` between the lock cards and the approval bar, wired into
+`hasComposerRevealContent` and the cluster's animation list. Unlike the Context Switch offer it is
+not yielded to a permission request: the run is already halted, so there is no competing blocker.
+
+Settings: **Catch prompts meant for another project**, `ModelCatalog.projectMisrouteEnabledKey`,
+default on (read with `object(forKey:)` so a missing key means enabled, not false).
+
+## 7. Verification
+
+Unit: `Tests/NucleicCoreTests/ProjectMisrouteTests.swift` — the match rules (sibling roots, own
+roots and own worktree, nested-own-inside-candidate, `/a/foobar` vs `/a/foo`, innermost candidate,
+relative paths, normalization, first-offender evidence), `referencedPaths`, `namedPaths` for a
+shell read, the carried-prompt passthrough and ordering, the denial text, and the throttle.
+
+End-to-end, in the app, with two registered projects A and B:
+
+1. Start a chat in A naming a file that only exists in B. The first read of it is denied, the run
+   stops, the card names B and the path, and the transcript shows no file changes.
+2. **Restart in B** opens a new chat in B whose first user bubble is the original prompt verbatim;
+   the chat in A is gone, along with its worktree directory and branch.
+3. **Stay here** leaves the chat alive with the card gone, and it does not immediately re-fire.
+4. "Don't ask again for this chat" suppresses it for that session only.
+5. Turning the Setting off means no card and no deny.
+6. With an uncommitted edit in A, **Bring my uncommitted changes over** either applies cleanly in
+   B's worktree or leaves `.nucleic/carried-changes.patch` plus a session note — and A is only
+   discarded once B exists.

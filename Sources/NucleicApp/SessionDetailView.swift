@@ -2952,12 +2952,23 @@ struct SessionDetailView: View {
         return offer
     }
 
+    /// The wrong-project card for this chat (docs/PROJECT_MISROUTE.md). Unlike the Context Switch
+    /// offer this isn't yielded to a permission request: the run is already halted, so there is no
+    /// competing blocker to defer to — the only thing that hides it is the host pane.
+    private var visibleProjectMisroute: ProjectMisrouteAlert? {
+        guard !isArchived, store.openHostID == nil, let sessionID = session?.id,
+              let alert = store.openProjectMisroute, alert.sessionID == sessionID
+        else { return nil }
+        return alert
+    }
+
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
-    /// a hang alert, a lock-contention card, a context-switch offer, a subagent fan-out in
-    /// flight, a background watch being kept, or any combination.
+    /// a hang alert, a lock-contention card, a context-switch offer, a wrong-project alert, a
+    /// subagent fan-out in flight, a background watch being kept, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
             || visibleSubagentLockWait != nil || visibleContextSwitchOffer != nil
+            || visibleProjectMisroute != nil
             || visibleSubagentProgress != nil || isMonitoring
     }
 
@@ -3254,6 +3265,23 @@ struct SessionDetailView: View {
                             .id(offer.id)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
+                    // A prompt that landed in the wrong project (docs/PROJECT_MISROUTE.md). The run
+                    // is already halted, so this is the ask the user has to answer before the chat
+                    // means anything — it sits below the informational cards for that reason.
+                    if let misroute = visibleProjectMisroute {
+                        ProjectMisrouteBar(
+                            alert: misroute,
+                            onRestart: { carry in
+                                Task {
+                                    await store.restartInCorrectProject(
+                                        misroute, carryChanges: carry)
+                                }
+                            },
+                            onStay: { store.dismissProjectMisroute(misroute.sessionID) },
+                            onMute: { store.muteProjectMisroute(misroute.sessionID) })
+                            .id(misroute.id)
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
@@ -3361,6 +3389,14 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: store.openContextSwitchOffer?.phase)
+        // Same shape for the wrong-project card: identity when the detection changes, phase while
+        // the restart runs in place.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openProjectMisroute?.id)
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openProjectMisroute?.phase)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
@@ -4753,6 +4789,128 @@ struct ContextSwitchBar: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .tint(palette.accent)
+            }
+        }
+    }
+}
+
+/// Composer card for a prompt that was almost certainly typed in the wrong project
+/// (docs/PROJECT_MISROUTE.md): the agent reached for a file belonging to another registered
+/// Nucleic project, so the call was refused and the run halted before anything was edited.
+///
+/// The offer is one click — restart this work in the project the prompt was meant for, carrying
+/// the user's own messages verbatim — and it is always dismissible, because a deliberate
+/// cross-project read is a legitimate (if rare) thing to do.
+struct ProjectMisrouteBar: View {
+    @Environment(\.appPalette) private var palette
+
+    let alert: ProjectMisrouteAlert
+    let onRestart: (Bool) -> Void
+    let onStay: () -> Void
+    let onMute: () -> Void
+
+    /// Defaults on: if there are changes to carry, losing them to the discard that follows is the
+    /// worse outcome, and the patch is kept on disk when it can't be applied.
+    @State private var carryChanges = true
+
+    private var targetName: String { alert.match.targetProjectName }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Wrong project?", systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.accent)
+
+            switch alert.phase {
+            case .offered:
+                offeredContent
+            case .restarting:
+                restartingContent
+            case .failed(let message):
+                failedContent(message)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.accent.opacity(0.10), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(palette.accent.opacity(0.38), lineWidth: 1))
+    }
+
+    private var offeredContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(
+                "This chat is running in \(alert.fromProjectName), but the agent went looking in "
+                    + "\(targetName). The run was stopped before anything was edited.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(alert.match.evidencePath)
+                .font(.caption.monospaced())
+                .lineLimit(1)
+                .truncationMode(.head)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
+
+            if alert.canCarryChanges {
+                Toggle("Bring my uncommitted changes over", isOn: $carryChanges)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+            }
+
+            HStack(spacing: 8) {
+                Menu {
+                    Button("Don't ask again for this chat", action: onMute)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 20, height: 16)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("More wrong-project options")
+                Spacer()
+                Button("Stay here", action: onStay)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Restart in \(targetName)") {
+                    onRestart(alert.canCarryChanges && carryChanges)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(palette.accent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var restartingContent: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Starting this over in \(targetName)…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func failedContent(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(palette.attention)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("This chat is untouched — nothing was discarded.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Dismiss", action: onStay)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
     }

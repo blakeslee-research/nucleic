@@ -2389,6 +2389,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                     + "a complete, self-contained worker prompt — it works just like the Task tool.")
         }
 
+        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md): the first touch of a file belonging to
+        // a *different* Nucleic project means the prompt was almost certainly typed in the wrong
+        // project. Refuse the call — ahead of the locks, the always-rule cache and auto-approve, so
+        // nothing can wave it through — while the store raises the in-composer card and halts the
+        // run. It fires on reads too, which is what makes the halt land before any edit.
+        if let match = await projectMisrouteMatch(call) {
+            return .deny(message: ProjectMisroutePrompt.denial(match: match))
+        }
+
         // Raw-shell writes take real locks instead of being refused (docs/NASH.md §5.2). A shell
         // command that authors a workspace file (`echo … > f`, `cat > f`, `sed -i`, `tee`) used to
         // be denied outright, because it emits no `fileChange` and so skipped the conflict lock and
@@ -2507,6 +2516,22 @@ public actor ClaudeCodeBackend: AgentBackend {
             handle?.sendSignal(SIGINT)
         }
         return ClaudeDecisionMapping.reply(for: resolved.decision, originalInput: call.input)
+    }
+
+    /// Ask the store whether this call reaches into another Nucleic project — the misrouted-prompt
+    /// guard (docs/PROJECT_MISROUTE.md). Named tools hand over their path arguments directly; Bash
+    /// goes through `WorktreeMutationGuard`'s parse, which reads the pipeline rather than guessing
+    /// at an argument name. Fail-open: no coordinator, no session, or nothing named → `nil`.
+    private func projectMisrouteMatch(
+        _ call: MCPApprovalServer.ApprovalCall
+    ) async -> ProjectMisrouteMatch? {
+        guard let conflictCoordinator, let sessionID else { return nil }
+        if call.toolName == "Bash", let command = call.input["command"]?.stringValue {
+            return await conflictCoordinator.checkProjectScope(
+                sessionID: sessionID, command: command, workdir: agentShellWorkdir)
+        }
+        let paths = RiskClassifier.referencedPaths(toolName: call.toolName, input: call.input)
+        return await conflictCoordinator.checkProjectScope(sessionID: sessionID, paths: paths)
     }
 
     /// Reject provider-native tools whose completion is delivered as an unsolicited message to the

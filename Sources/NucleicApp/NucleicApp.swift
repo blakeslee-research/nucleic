@@ -207,6 +207,7 @@ struct NucleicApp: App {
             store.intelligenceRoutingEnabled = ModelCatalog.storedIntelligenceSliderEnabled
             store.intelligencePinnedProvider = ModelCatalog.storedIntelligencePinnedProvider
             store.contextSwitchEnabled = ModelCatalog.storedContextSwitchEnabled
+            store.projectMisrouteEnabled = ModelCatalog.storedProjectMisrouteEnabled
             store.defaultAuto = ModelCatalog.storedDefaultAuto
             store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
             store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls
