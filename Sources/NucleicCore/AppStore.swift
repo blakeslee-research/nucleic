@@ -5667,6 +5667,15 @@ public final class AppStore: ConflictArbiter {
         // the queue must not merge (autoship is a Control-only capability).
         guard projectsByID[session.projectID]?.isNucleicControlled == true
         else { return .skipped("autoship requires Nucleic Control") }
+
+        if request.mode == .push {
+            // Push mode measures against the *remote*, not a merge target: a branch already
+            // published at this tip has nothing to ship even though its footprint vs. the base
+            // branch is still non-empty (nothing merged it).
+            guard await hasUnpushedWork(controller, session)
+            else { return .skipped("nothing to push") }
+            return await performPush(controller)
+        }
         guard await hasShippableChanges(controller, session) else { return .skipped("nothing to ship") }
 
         do {
@@ -5724,6 +5733,41 @@ public final class AppStore: ConflictArbiter {
         return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
+    /// Whether a session has work its upstream doesn't have — the push destination's counterpart
+    /// to `hasShippableChanges`. Same fail-open shape: an unreachable remote or a transient git
+    /// error falls back to the diff-vs-base count rather than dropping a real push.
+    private func hasUnpushedWork(_ controller: SessionController, _ session: Session) async -> Bool {
+        if let unpushed = try? await controller.hasUnpushedWork() { return unpushed }
+        return (session.diffStat?.filesChanged ?? 0) > 0
+    }
+
+    /// Commit the worktree and publish this session's own branch — the `.push` half of
+    /// `performShip`. Merges nothing, so there is no target checkout to stash and no conflict to
+    /// report; the only refusal a remote can hand back is a non-fast-forward, which surfaces as a
+    /// failure with the branch (and the remote) untouched.
+    private func performPush(_ controller: SessionController) async -> ShipStatus {
+        do {
+            let outcome = try await controller.pushUpstream(
+                onCommit: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
+                })
+            switch outcome {
+            case .pushed(let remote, let branch, let commit):
+                return .pushed(remote: "\(remote)/\(branch)", commit: commit)
+            case .upToDate(let remote, let branch, _):
+                return .skipped("\(remote)/\(branch) already has this work")
+            case .rejected(let reason):
+                // The remote branch moved under us. Reported rather than force-pushed —
+                // discarding someone else's commits is not autoship's call to make.
+                return .failed(
+                    "the remote rejected the push (it has commits this chat doesn't): \(reason)")
+            }
+        } catch {
+            return .failed("\(error)")
+        }
+    }
+
     /// Land a finished worker's edits in the chat that spawned it, and report what happened in one
     /// line the parent's agent can read (LOCKING §11.4). `nil` when there was nothing to land.
     ///
@@ -5752,7 +5796,9 @@ public final class AppStore: ConflictArbiter {
         // its work is already where it needs to be. Both checks, because either alone would be a
         // silent no-op if the spawn topology ever changed.
         guard session.baseSHA != nil, await controller.hasWorktree else { return nil }
-        let target = session.shipDestination(in: project)
+        // Always a real branch: a handoff *is* a merge into the parent chat's branch, so a push
+        // destination configured on the worker (inherited from the project) is skipped here.
+        let target = session.shipBaseBranch(in: project)
         guard session.branch != target.value else { return nil }
         guard await hasShippableChanges(controller, session) else { return nil }
         let status = await ship(ShipRequest(
@@ -5769,7 +5815,8 @@ public final class AppStore: ConflictArbiter {
         case .failed(let reason):
             return "Nucleic could NOT merge this worker's edits into \(target.value) — \(reason). "
                 + "Its branch \(session.branch ?? "?") is left intact."
-        case .skipped, .queued, .merging:
+        case .pushed, .skipped, .queued, .merging:
+            // `.pushed` is unreachable: a handoff always enqueues `.merge` mode.
             return nil
         }
     }
@@ -5796,12 +5843,12 @@ public final class AppStore: ConflictArbiter {
         }.value
     }
 
-    /// A status the Autoship row can safely retire after a while: the work shipped (`.merged`) or
-    /// there was nothing to ship (`.skipped`). Conflicts/failures are NOT benign — they stay until
-    /// the user acts. `nil` (plain "Armed") never retires.
+    /// A status the Autoship row can safely retire after a while: the work shipped (`.merged` /
+    /// `.pushed`) or there was nothing to ship (`.skipped`). Conflicts/failures are NOT benign —
+    /// they stay until the user acts. `nil` (plain "Armed") never retires.
     private func isBenignTerminal(_ status: ShipStatus?) -> Bool {
         switch status {
-        case .merged, .skipped: return true
+        case .merged, .pushed, .skipped: return true
         default: return false
         }
     }
@@ -5817,14 +5864,20 @@ public final class AppStore: ConflictArbiter {
         }
         shipStatuses[id] = status
         shippedAt[id] = isBenignTerminal(status) ? now() : nil
-        // Fleet activity feed: a landed merge, from the one choke point every ship path
-        // (autoship queue, agent-performed merge, remote integrate) flows through.
-        if case .merged(let commit) = status, let controller = controllers[id] {
+        // Fleet activity feed: work that shipped — landed in a branch or published to a remote —
+        // from the one choke point every ship path (autoship queue, agent-performed merge, remote
+        // integrate) flows through.
+        let shippedCommit: String? = switch status {
+        case .merged(let commit): commit
+        case .pushed(_, let commit): commit
+        default: nil
+        }
+        if let shippedCommit, let controller = controllers[id] {
             Task { [weak self] in
                 guard let self else { return }
                 self.recordFeedEvent(
                     .shipped, session: await controller.snapshot.session,
-                    detail: String(commit.prefix(7)))
+                    detail: String(shippedCommit.prefix(7)))
             }
         }
     }
@@ -5851,8 +5904,13 @@ public final class AppStore: ConflictArbiter {
             break
         case .merging:
             let target = await shipTargetLabel(update.sessionID)
-            await controller?.note(
-                "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
+            if await isPushDestination(update.sessionID) {
+                await controller?.note(
+                    "\(NoteEvent.autoshipPrefix) pushing to \(target)…", icon: "arrow.up.circle")
+            } else {
+                await controller?.note(
+                    "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
+            }
         case .merged(let commit):
             // Landed — the session's branch merged into its parent. Release its locks now
             // (mediated release, LOCKING §4.4) so any waiters it was blocking are granted
@@ -5873,6 +5931,16 @@ public final class AppStore: ConflictArbiter {
             agentMergeShippedSessions.insert(update.sessionID)
             // A successful merge resolves any flagged conflict — drop the sticky marker so the
             // sidebar's "needs attention" icon clears now that the work landed.
+            await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
+        case .pushed(let remote, let commit):
+            // Published, not landed. Deliberately no `publishLockRelease` and no
+            // `agentMergeShippedSessions`: the work is on a remote, not in this chat's parent
+            // branch, so the files this chat changed are still legitimately held against its
+            // siblings. Those locks release the ordinary way — when the work is eventually merged,
+            // or when the chat archives (the reconcile sweep's terminal path).
+            await controller?.note(
+                "\(NoteEvent.autoshipPrefix) pushed to \(remote) · \(commit.prefix(7))",
+                icon: "arrow.up.circle.fill", autoshipShipped: true)
             await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
         case .conflicted(let paths):
             // A conflict does NOT turn autoship off — leave it armed so the work re-ships on the
@@ -5903,13 +5971,41 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The branch autoship merges a session into, for transcript notes (e.g. `dev`).
-    /// Falls back to a generic label when the project can't be resolved.
+    /// Where autoship sends a session, for transcript notes and the Control panel — a branch name
+    /// (`dev`) when it merges, the upstream it publishes to (`origin/nucleic/fix-login`) when it
+    /// pushes. Falls back to a generic label when the project can't be resolved.
     private func shipTargetLabel(_ sessionID: SessionID) async -> String {
         guard let session = await controllers[sessionID]?.snapshot.session,
               let project = projectsByID[session.projectID]
         else { return "the default branch" }
-        return session.shipDestination(in: project).value
+        switch session.shipDestination(in: project) {
+        case .merge(let branch):
+            return branch.value
+        case .push:
+            // The remote name isn't known without touching git; `origin` is what push mode sets
+            // up when the branch has no upstream, and the note is descriptive, not authoritative
+            // (the `.pushed` note that follows carries the real remote).
+            return "origin/\(session.branch ?? "this chat's branch")"
+        }
+    }
+
+    /// The branch a session's work is measured against (`Session.shipBaseBranch`), for notes about
+    /// an actual *merge* — including one the agent performed itself in-container, which lands in
+    /// this branch regardless of what autoship is configured to do.
+    private func shipBaseBranchLabel(_ sessionID: SessionID) async -> String {
+        guard let session = await controllers[sessionID]?.snapshot.session,
+              let project = projectsByID[session.projectID]
+        else { return "the default branch" }
+        return session.shipBaseBranch(in: project).value
+    }
+
+    /// Whether a session's resolved ship destination publishes rather than merges — the note and
+    /// label switch. False when the session or project can't be resolved.
+    private func isPushDestination(_ sessionID: SessionID) async -> Bool {
+        guard let session = await controllers[sessionID]?.snapshot.session,
+              let project = projectsByID[session.projectID]
+        else { return false }
+        return session.shipDestination(in: project).isPush
     }
 
     /// Human label for an autoship error, naming the responsible chat and its branch
@@ -7928,7 +8024,9 @@ public final class AppStore: ConflictArbiter {
         // 2. Note + shipped marker — only while autoship is armed, and only once per landing.
         guard session.autoShip else { return }
         guard agentMergeShippedSessions.insert(sessionID).inserted else { return }  // already noted (atomic)
-        let target = await shipTargetLabel(sessionID)
+        // The agent's own `git merge` landed in the base branch — that's a merge, whatever the
+        // configured ship destination is — so name that branch, not a push upstream.
+        let target = await shipBaseBranchLabel(sessionID)
         await controller.note(
             "\(NoteEvent.autoshipPrefix) merged into \(target) by the agent",
             icon: "checkmark.seal", autoshipShipped: true)
@@ -8170,7 +8268,8 @@ public final class AppStore: ConflictArbiter {
                 continue
             }
             autoship.append(AutoshipEntry(
-                id: id, title: session.title, target: await shipTargetLabel(id), status: status))
+                id: id, title: session.title, target: await shipTargetLabel(id), status: status,
+                isPush: await isPushDestination(id)))
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
 
@@ -14265,10 +14364,23 @@ public final class AppStore: ConflictArbiter {
         // (No shipped-marker backstop here: an empty footprint can't distinguish "the agent
         // merged its work" from a plain conversational turn, so lighting the marker would
         // false-positive. The interceptor's direct path is the only signal that a merge ran.)
-        guard await hasShippableChanges(controller, session) else { return }
-        await mergeQueue.enqueue(ShipRequest(
-            sessionID: sessionID, projectID: project.id,
-            target: session.shipDestination(in: project), strategy: .squash))
+        switch session.shipDestination(in: project) {
+        case .merge(let branch):
+            guard await hasShippableChanges(controller, session) else { return }
+            await mergeQueue.enqueue(ShipRequest(
+                sessionID: sessionID, projectID: project.id, target: branch, strategy: .squash))
+        case .push:
+            // Push mode publishes the chat's own branch, so the "is there anything to ship?"
+            // question is about the *remote*, not a merge target — a branch already pushed at
+            // this tip has nothing to do even though its footprint vs. the base branch is
+            // non-empty. The request's target is that same branch, which keeps the queue's
+            // serialization per-chat (two pushes of one branch never overlap).
+            guard let branch = session.branch else { return }
+            guard await hasUnpushedWork(controller, session) else { return }
+            await mergeQueue.enqueue(ShipRequest(
+                sessionID: sessionID, projectID: project.id, target: GitRef(branch),
+                strategy: .squash, mode: .push))
+        }
     }
 
     /// A session classified `.completed` has finished its work, so free its sandbox
@@ -19526,7 +19638,9 @@ extension AppStore {
         let worktree = Worktree(
             sessionID: sessionID, path: path, branch: branch, baseSHA: baseSHA,
             createdAt: session.createdAt)
-        let resolvedBase = base.map { GitRef($0) } ?? session.shipDestination(in: project)
+        // A PR always needs a real base branch, so a push ship destination is skipped here in
+        // favor of the next real branch in the precedence (`shipBaseBranch`).
+        let resolvedBase = base.map { GitRef($0) } ?? session.shipBaseBranch(in: project)
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = (trimmedTitle?.isEmpty ?? true)
             ? (session.title.isEmpty ? sessionID.rawValue : session.title) : trimmedTitle!

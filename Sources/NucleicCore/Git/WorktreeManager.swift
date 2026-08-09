@@ -167,6 +167,28 @@ public struct OpenedPullRequest: Sendable, Equatable {
     }
 }
 
+/// What `push` did with a session's branch — the push-mode counterpart of `IntegrationResult`.
+public enum PushOutcome: Sendable, Equatable {
+    /// The branch is now on the remote at `commit`, tracking `remote`/`branch`.
+    case pushed(remote: String, branch: String, commit: String)
+    /// The remote already had this exact tip; nothing was sent.
+    case upToDate(remote: String, branch: String, commit: String)
+    /// The remote refused the update — almost always a non-fast-forward, i.e. someone else moved
+    /// the branch. Reported as-is; Nucleic never force-pushes on the user's behalf.
+    case rejected(String)
+
+    /// The remote/branch pair this outcome concerns, for labels and notes (nil when rejected
+    /// before we knew them).
+    public var upstream: String? {
+        switch self {
+        case .pushed(let remote, let branch, _), .upToDate(let remote, let branch, _):
+            return "\(remote)/\(branch)"
+        case .rejected:
+            return nil
+        }
+    }
+}
+
 /// A divergence between the DB's expected worktrees and `git worktree list`
 /// (WORKTREE_MANAGER §8).
 public struct Orphan: Sendable, Equatable {
@@ -210,6 +232,13 @@ public protocol WorktreeManaging: Sendable {
     func finalize(_ worktree: Worktree, commit: CommitOption, onCommit: (@Sendable () async -> Void)?) async throws
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?, onSigned: (@Sendable (String) async -> Void)?) async throws -> IntegrationResult
     func openPullRequest(_ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient?) async throws -> OpenedPullRequest
+    /// Publish `worktree.branch` to its default upstream — the push ship destination
+    /// (`ShipDestination.push`). Merges nothing.
+    func push(_ worktree: Worktree) async throws -> PushOutcome
+    /// Whether this worktree holds work the remote doesn't have yet — the push-mode counterpart
+    /// of the `unmergedFiles` footprint, and the gate that keeps a purely conversational turn
+    /// from re-pushing an unchanged branch.
+    func hasUnpushedWork(_ worktree: Worktree) async throws -> Bool
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
     /// Remove ignored, generated build/dependency output from an idle linked checkout while
@@ -950,6 +979,117 @@ public actor GitWorktreeManager: WorktreeManaging {
             throw GitError.commandFailed(command: "gh pr create", status: 0, stderr: "no URL in gh output: \(out)")
         }
         return OpenedPullRequest(url: url, number: Int(url.lastPathComponent), apiModel: nil)
+    }
+
+    // MARK: push
+
+    /// Publish the session's own branch — the `.push` ship destination. Nothing is merged: this is
+    /// for teams that review through the remote (PR/CI) rather than by landing work in someone's
+    /// local checkout.
+    ///
+    /// Pushes to the branch's configured upstream when it has one, else sets one up
+    /// (`push -u origin <branch>`), so the first ship establishes tracking and later ships follow
+    /// wherever the user pointed the branch. Uses the same Managed Git transport env as
+    /// `openPullRequest`, and the same generous network timeout — the local-op bound is far too
+    /// tight for an honest first push of a large pack.
+    ///
+    /// A rejected push is returned, never worked around: a non-fast-forward means the remote branch
+    /// moved (another machine, a rewritten history), and force-pushing that away is not a decision
+    /// autoship gets to make silently.
+    public func push(_ worktree: Worktree) async throws -> PushOutcome {
+        let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
+        defer { cleanup() }
+
+        let head = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
+        let upstream = try await configuredUpstream(of: worktree, env: pushEnv)
+        let remote = upstream?.remote ?? "origin"
+        let remoteBranch = upstream?.branch ?? worktree.branch
+
+        // A remote must exist before we can talk about "the branch's upstream" at all. Checked up
+        // front so a project with no remote fails typed rather than as an opaque push error.
+        let remotes = try await git.checked(["remote"], in: worktree.path, env: pushEnv)
+            .split(separator: "\n").map(String.init)
+        guard remotes.contains(remote) else {
+            throw GitError.commandFailed(
+                command: "git push \(remote) \(worktree.branch)", status: 128,
+                stderr: "no remote named '\(remote)' in \(worktree.path)")
+        }
+
+        // Already published at this exact tip (a completed turn that changed nothing, or a re-ship
+        // after a manual push) — skip the network write and report it.
+        if let remoteSHA = try await remoteSHA(
+            of: remoteBranch, remote: remote, in: worktree, env: pushEnv), remoteSHA == head {
+            return .upToDate(remote: remote, branch: remoteBranch, commit: head)
+        }
+
+        var args = ["push"]
+        if upstream == nil { args.append("-u") }
+        args += [remote, "HEAD:refs/heads/\(remoteBranch)"]
+        let result = try await git.run(args, in: worktree.path, env: pushEnv, timeout: 600)
+        guard result.ok else {
+            let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combined = stderr.isEmpty
+                ? result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : stderr
+            // "rejected"/"non-fast-forward" is the remote declining our update — a normal,
+            // reportable outcome. Anything else (auth, network, a hook) is a real failure.
+            let lowered = combined.lowercased()
+            if lowered.contains("rejected") || lowered.contains("non-fast-forward") {
+                return .rejected(combined)
+            }
+            throw GitError.commandFailed(
+                command: "git push \(remote) \(worktree.branch)", status: result.status,
+                stderr: combined)
+        }
+        return .pushed(remote: remote, branch: remoteBranch, commit: head)
+    }
+
+    /// Whether the session has anything the remote doesn't already have: uncommitted work
+    /// (which ship would commit), or committed work not yet on the upstream.
+    ///
+    /// The comparison is against the *remote-tracking* ref when the branch has an upstream, and
+    /// against `baseSHA` when it doesn't (an unpublished branch with commits on it has unpushed
+    /// work by definition). Deliberately cheap and local — no fetch — matching `unmergedFiles`,
+    /// which this stands in for on the push path.
+    public func hasUnpushedWork(_ worktree: Worktree) async throws -> Bool {
+        let porcelain = try await git.checked(["status", "--porcelain"], in: worktree.path)
+        if !porcelain.isEmpty { return true }
+
+        let head = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
+        if let upstream = try await configuredUpstream(of: worktree, env: [:]) {
+            guard let remoteSHA = try await remoteSHA(
+                of: upstream.branch, remote: upstream.remote, in: worktree, env: [:])
+            else { return true }  // upstream configured but not fetched/present ⇒ assume unpushed
+            return remoteSHA != head
+        }
+        return head != worktree.baseSHA
+    }
+
+    /// The branch's configured upstream, split into remote and remote branch name — `nil` when the
+    /// branch has never been pushed (or tracks a non-remote ref, which `push -u` will re-point).
+    private func configuredUpstream(
+        of worktree: Worktree, env: [String: String]
+    ) async throws -> (remote: String, branch: String)? {
+        let remote = (try? await git.checked(
+            ["config", "--get", "branch.\(worktree.branch).remote"], in: worktree.path, env: env)) ?? ""
+        let merge = (try? await git.checked(
+            ["config", "--get", "branch.\(worktree.branch).merge"], in: worktree.path, env: env)) ?? ""
+        guard !remote.isEmpty, merge.hasPrefix("refs/heads/") else { return nil }
+        return (remote, String(merge.dropFirst("refs/heads/".count)))
+    }
+
+    /// The remote's current tip for `branch`, read straight from the remote (`ls-remote`) so the
+    /// answer doesn't depend on how stale our remote-tracking refs are. `nil` when the remote has
+    /// no such branch, or when it can't be reached — both mean "don't claim it's up to date".
+    private func remoteSHA(
+        of branch: String, remote: String, in worktree: Worktree, env: [String: String]
+    ) async throws -> String? {
+        let result = try await git.run(
+            ["ls-remote", "--heads", remote, "refs/heads/\(branch)"],
+            in: worktree.path, env: env, timeout: 600)
+        guard result.ok else { return nil }
+        guard let line = result.stdout.split(separator: "\n").first else { return nil }
+        let sha = line.split(whereSeparator: { $0 == "\t" || $0 == " " }).first.map(String.init)
+        return sha?.isEmpty == false ? sha : nil
     }
 
     /// Cap a re-ground diff: skip the inline patch above this many files…

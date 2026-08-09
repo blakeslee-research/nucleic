@@ -138,9 +138,10 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// conflict is surfaced via `autoShipConflict` (so it retries on the next merge). A hard
     /// merge *error* still disables autoship via `autoShipFailed`.
     public var autoShip: Bool
-    /// Per-session override for the branch autoship merges this session's work into.
-    /// `nil` → inherit the project's `resolvedAutoShipBranch` (which itself defaults to the
-    /// project root repo's default branch). See `shipDestination(in:)`.
+    /// Per-session override for where autoship sends this session's work: a branch name to merge
+    /// into, or `ShipDestination.pushToken` to push this session's own branch to its default
+    /// upstream instead of merging. `nil` → inherit the project's `resolvedAutoShipBranch` (which
+    /// itself defaults to the project root repo's default branch). See `shipDestination(in:)`.
     public var shipBranch: String?
     public var favorite: Bool
     public var archived: Bool
@@ -381,17 +382,41 @@ extension Session {
         }
     }
 
-    /// The branch this session's work autoship-merges (and manually integrates) into. Resolves
-    /// the per-session override (`shipBranch`) first, then the project-wide `autoShipBranch`,
-    /// then the legacy default — the branch this session forked from (`parentRef`), falling back
-    /// to the project's `defaultBranch`. Both overrides default to nil, so out of the box this is
-    /// the project root repo's default branch (and, for a nested child, its parent branch).
-    public func shipDestination(in project: Project) -> GitRef {
-        if let override = shipBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty {
-            return GitRef(override)
+    /// What shipping this session does: merge its work into a branch, or push its own branch to
+    /// its default upstream (`ShipDestination`). Resolves the per-session override (`shipBranch`)
+    /// first, then the project-wide `autoShipBranch`, then the legacy default — the branch this
+    /// session forked from (`parentRef`), falling back to the project's `defaultBranch`. Both
+    /// overrides default to nil, so out of the box this is `.merge` into the project root repo's
+    /// default branch (and, for a nested child, its parent branch). A level holding
+    /// `ShipDestination.pushToken` resolves to `.push`.
+    public func shipDestination(in project: Project) -> ShipDestination {
+        if let stored = storedShipOverride { return ShipDestination(stored: stored) }
+        if let projectBranch = project.autoShipBranch {
+            return ShipDestination(stored: projectBranch.value)
         }
-        if let projectBranch = project.autoShipBranch { return projectBranch }
+        return .merge(parentRef.map { GitRef($0) } ?? project.defaultBranch)
+    }
+
+    /// The branch this session's work is *measured against* — its merge destination, and in push
+    /// mode the branch it would still merge into (a pull request's base, the unmerged-files
+    /// footprint, update-on-grant). Same precedence as `shipDestination(in:)` with push tokens
+    /// skipped at every level, so a push-configured session still has a real branch to compare to.
+    public func shipBaseBranch(in project: Project) -> GitRef {
+        if let stored = storedShipOverride, let branch = ShipDestination(stored: stored).branch {
+            return branch
+        }
+        if let projectBranch = project.autoShipBranch,
+           let branch = ShipDestination(stored: projectBranch.value).branch {
+            return branch
+        }
         return parentRef.map { GitRef($0) } ?? project.defaultBranch
+    }
+
+    /// The per-session destination override as stored, or nil when blank (inherit the project).
+    private var storedShipOverride: String? {
+        guard let trimmed = shipBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else { return nil }
+        return trimmed
     }
 }

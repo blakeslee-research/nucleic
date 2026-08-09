@@ -1488,11 +1488,11 @@ struct SessionDetailView: View {
     }
 
     /// Combined Merge toggle + destination picker, rendered as one bordered unit so the
-    /// "Merge" action and the branch it ships into read as a single control. The left half
+    /// "Merge" action and where it ships read as a single control. The left half
     /// toggles autoship; once autoship is on, a divider and the destination menu slide out
-    /// within the same border. The destination defaults to the project's autoship branch
-    /// (the project root repo) and can be redirected to any branch; "Project default"
-    /// clears the override.
+    /// within the same border. The destination defaults to the project's autoship setting
+    /// (the project root repo) and can be redirected to any branch — or to **Push**, which
+    /// publishes this chat's own branch instead of merging; "Project default" clears the override.
     private var shipControl: some View {
         let on = session?.autoShip ?? false
         let project = session.flatMap { store.project($0.projectID) }
@@ -1500,9 +1500,12 @@ struct SessionDetailView: View {
         // stale "on" (persisted before this gate, or a project that left control) can still
         // be turned off, so only disable the toggle when off-control AND currently off.
         let controlled = project?.isNucleicControlled == true
-        let inherited = project?.resolvedAutoShipBranch.value ?? "main"
+        let inheritedDestination = project?.resolvedAutoShipDestination ?? .merge(GitRef("main"))
+        let inherited = Self.shipDestinationLabel(inheritedDestination)
         let override = session?.shipBranch
-        let current = (override?.isEmpty == false) ? override! : inherited
+        let destination = (override?.isEmpty == false)
+            ? ShipDestination(stored: override!) : inheritedDestination
+        let current = Self.shipDestinationLabel(destination)
         return HStack(spacing: 0) {
             Button {
                 Task { await store.setOpenSessionAutoShip(!on) }
@@ -1519,7 +1522,9 @@ struct SessionDetailView: View {
             .help(!controlled
                 ? "Autoship requires Nucleic Control — clone or move this project under Nucleic Control to enable it."
                 : (on
-                    ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
+                    ? (destination.isPush
+                        ? "Autoship on: when the agent finishes, commit and push this chat's branch to its upstream — nothing is merged (keeps Auto on)."
+                        : "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on).")
                     : "Autoship off: finished work waits for a manual merge."))
             // macOS suppresses .help tooltips on disabled controls, so overlay an enabled,
             // transparent hit area to carry the explanation when Merge is grayed out off-control.
@@ -1538,15 +1543,25 @@ struct SessionDetailView: View {
                 // With the shared border gone, this hairline is the only thing binding Ship to
                 // the branch it ships into — so it stays, trimmed to the shorter row.
                 Divider().frame(height: 11)
-                shipDestinationMenu(inherited: inherited, override: override, current: current)
+                shipDestinationMenu(
+                    inherited: inherited, override: override, destination: destination)
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
         }
         .fixedSize()
     }
 
-    /// Destination-branch menu nested inside `shipControl`'s shared border.
-    private func shipDestinationMenu(inherited: String, override: String?, current: String) -> some View {
+    /// How a ship destination reads in the picker: a branch name, or "Push" for the publish
+    /// destination (which names no branch — see `ShipDestination`).
+    static func shipDestinationLabel(_ destination: ShipDestination) -> String {
+        destination.branch?.value ?? "Push"
+    }
+
+    /// Ship-destination menu nested inside `shipControl`'s shared border: the project default,
+    /// **Push** (publish this chat's own branch instead of merging), then the branch list.
+    private func shipDestinationMenu(
+        inherited: String, override: String?, destination: ShipDestination
+    ) -> some View {
         Menu {
             Button {
                 Task { await store.setOpenSessionShipBranch(nil) }
@@ -1555,6 +1570,18 @@ struct SessionDetailView: View {
                     Label("Project default (\(inherited))", systemImage: "checkmark")
                 } else {
                     Text("Project default (\(inherited))")
+                }
+            }
+            Divider()
+            // Not a branch, so it sits in its own section above the branch list: this ships by
+            // publishing the chat's branch rather than merging it anywhere.
+            Button {
+                Task { await store.setOpenSessionShipBranch(ShipDestination.pushToken) }
+            } label: {
+                if override == ShipDestination.pushToken {
+                    Label("Push (publish this branch)", systemImage: "checkmark")
+                } else {
+                    Text("Push (publish this branch)")
                 }
             }
             if !shipBranches.isEmpty { Divider() }
@@ -1571,8 +1598,8 @@ struct SessionDetailView: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "arrow.triangle.merge")
-                Text(current)
+                Image(systemName: destination.isPush ? "arrow.up.circle" : "arrow.triangle.merge")
+                Text(Self.shipDestinationLabel(destination))
                 Image(systemName: "chevron.down").font(.caption2)
             }
             .font(Self.composerControlFont)
@@ -1582,8 +1609,9 @@ struct SessionDetailView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .help("Destination branch autoship merges this chat into. Defaults to the project's "
-            + "autoship branch (the project root repo).")
+        .help("Where autoship sends this chat: a branch it squash-merges into, or Push to publish "
+            + "this chat's own branch to its upstream without merging. Defaults to the project's "
+            + "autoship setting (the project root repo).")
     }
 
     /// Live autoship status for the open session (from the merge queue), as a header pill.
@@ -1703,15 +1731,19 @@ struct SessionDetailView: View {
         case .queued: return ("Queued to ship", "clock")
         case .merging: return ("Shipping…", "shippingbox")
         case .merged: return ("Shipped", "checkmark.seal")
+        case .pushed(let remote, _): return ("Pushed to \(remote)", "arrow.up.circle.fill")
         case .conflicted: return ("Ship conflict", "exclamationmark.triangle")
         case .failed: return ("Ship failed", "exclamationmark.triangle")
         case .skipped: return nil
         }
     }
 
+    /// The branch the *manual* Integrate commands merge into — `Session.shipBaseBranch`, matching
+    /// `SessionController.integrate`. A "Push" ship destination doesn't redirect these: an explicit
+    /// "Squash & merge" is still a merge, into the next real branch in the precedence.
     private var targetBranch: String {
         guard let session, let project = store.project(session.projectID) else { return "main" }
-        return session.shipDestination(in: project).value
+        return session.shipBaseBranch(in: project).value
     }
 
     /// Refresh the branch list backing the autoship destination picker for the open

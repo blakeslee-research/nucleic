@@ -2449,12 +2449,17 @@ public actor SessionController {
             worktreePath: worktree.path, parentRef: parentTarget(project).value, heldPaths: held)
     }
 
-    /// The branch this session merges into when it ships — the resolved ship destination
-    /// (`Session.shipDestination`): the per-session override, then the project's autoship
-    /// branch, else the legacy default (`parentRef` / project default branch). Distinct from
+    /// The branch this session's work is measured and merged against when it ships
+    /// (`Session.shipBaseBranch`): the per-session override, then the project's autoship branch,
+    /// else the legacy default (`parentRef` / project default branch). Distinct from
     /// `parentTarget`, which stays anchored to the fork base for locking/update-on-grant.
+    ///
+    /// Push destinations (`ShipDestination.push`) name no branch, so they're skipped here and the
+    /// precedence falls through to the next real branch: even when autoship publishes rather than
+    /// merges, `shippableFiles` and the manual "Integrate" command still need a branch to compare
+    /// against.
     private func shipTarget(_ project: Project) -> GitRef {
-        session.shipDestination(in: project)
+        session.shipBaseBranch(in: project)
     }
 
     /// Repo-relative files this session has changed that aren't yet merged into its **ship
@@ -2483,6 +2488,27 @@ public actor SessionController {
         return try await manager.integrate(
             worktree, in: project, into: shipTarget(project), strategy: strategy, message: nil,
             onStash: onStash, onSync: onSync, onSigned: onSigned)
+    }
+
+    /// Finalize (commit) then publish the session's own branch to its default upstream — the
+    /// `.push` ship destination's counterpart to `integrate`. Nothing is merged anywhere; the
+    /// commit step is deliberately identical so both ship paths capture the turn's work the
+    /// same way.
+    public func pushUpstream(
+        commit: CommitOption? = nil, onCommit: (@Sendable () async -> Void)? = nil
+    ) async throws -> PushOutcome {
+        let (manager, worktree) = try gitContext()
+        let commitOption = commit ?? .auto(message: "Nucleic: \(session.title)")
+        try await manager.finalize(worktree, commit: commitOption, onCommit: onCommit)
+        return try await manager.push(worktree)
+    }
+
+    /// Whether this session holds work its upstream doesn't have yet — the push destination's
+    /// "is there anything to ship?" gate, standing in for `shippableFiles` (which measures against
+    /// a branch that push mode never merges into). `false` for a worktree-less session.
+    public func hasUnpushedWork() async throws -> Bool {
+        guard let worktreeManager, let worktree else { return false }
+        return try await worktreeManager.hasUnpushedWork(worktree)
     }
 
     /// `"<ref>:<path>"` → the parent-side blob sha this session was last re-grounded on. Makes the

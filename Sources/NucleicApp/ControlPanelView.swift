@@ -355,12 +355,19 @@ struct SidebarControlPanel: View {
             let where_ = position == 0 ? "Next to ship" : "Queued #\(position + 1)"
             return ("clock", palette.attention, "\(where_) → \(e.target)")
         case .merging:
-            return ("arrow.triangle.merge", palette.accent, "Merging → \(e.target)…")
+            // One status covers both modes (the queue doesn't distinguish "in flight"); the
+            // entry's own destination decides how it reads.
+            return e.isPush
+                ? ("arrow.up.circle", palette.accent, "Pushing → \(e.target)…")
+                : ("arrow.triangle.merge", palette.accent, "Merging → \(e.target)…")
         case .merged(let commit):
             // Commit is empty for an agent-performed merge observed in-container (no SHA on hand);
             // omit the "· <sha>" suffix in that case.
             let sha = commit.isEmpty ? "" : " · \(commit.prefix(7))"
             return ("checkmark.seal.fill", palette.success, "Shipped → \(e.target)\(sha)")
+        case .pushed(let remote, let commit):
+            return ("arrow.up.circle.fill", palette.success,
+                "Pushed → \(remote) · \(commit.prefix(7))")
         case .conflicted(let paths):
             let list = paths.prefix(2).joined(separator: ", ")
             let more = paths.count > 2 ? "…" : ""
