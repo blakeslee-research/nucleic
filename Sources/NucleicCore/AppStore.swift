@@ -1926,6 +1926,13 @@ public final class AppStore: ConflictArbiter {
     private var macVMUsageSamples: [String: MacVMResourceSample] = [:]
     private var macVMUsageProbes: Set<String> = []
 
+    /// App-lifetime Systems-sidebar caches. The sidebar view is recreated whenever the user changes
+    /// modes, so keeping these on AppStore makes a tab switch instant and lets the first snapshots
+    /// warm in the background before Systems is ever opened.
+    public private(set) var systemsControlSnapshot: ControlSnapshot?
+    public private(set) var systemsCarbonSnapshot: CarbonStoreSnapshot?
+    @ObservationIgnored private var systemsPollTask: Task<Void, Never>?
+
 
     /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
     /// unpack), or `nil` when nothing is downloading — the steady state once everything is cached.
@@ -8246,7 +8253,7 @@ public final class AppStore: ConflictArbiter {
     /// container's health, the autoship/merge-queue state of each Control session, the file-lock
     /// queue, and the git-interceptor activity feed. All four are Nucleic-Control-only, so this is
     /// the one place that aggregates them. The view polls this while the Control pane is open.
-    public func controlSnapshot() async -> ControlSnapshot {
+    public func controlSnapshot(includeSessionContainers: Bool = false) async -> ControlSnapshot {
         // Container health. Resources are config; running/exists is a best-effort runtime probe,
         // only attempted while the service is on and a manager is wired (else all false).
         let serviceEnabled = ContainerServiceSettings.serviceEnabled
@@ -8304,10 +8311,23 @@ public final class AppStore: ConflictArbiter {
         var busyPerContainer: [String: Int] = [:]          // logical name → agent processes live now
         var autoship: [AutoshipEntry] = []
         var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
+        var sessionByContainerName:
+            [String: (id: SessionID, title: String, isWorker: Bool, agentRunning: Bool)] = [:]
+        var scratchContainerOwners:
+            [(prefix: String, owner: (id: SessionID, title: String, isWorker: Bool,
+                                      agentRunning: Bool))] = []
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
             sessionByVMName[MacVMManager.vmName(for: session.id)] = (session.id, session.title)
             sessionByVMName[MacVMManager.linuxVMName(for: session.id)] = (session.id, session.title)
+            let containerOwner: (
+                id: SessionID, title: String, isWorker: Bool, agentRunning: Bool
+            ) = (
+                session.id, session.title, session.spawnedBySessionID != nil,
+                Self.sessionAgentIsRunning(session.status))
+            sessionByContainerName[ContainerManager.containerName(for: session.id)] = containerOwner
+            scratchContainerOwners.append((
+                prefix: "nucleic-scr-\(session.id.short.lowercased())-", owner: containerOwner))
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             if sharedBoxProjectIDs.contains(session.projectID) {
@@ -8357,6 +8377,35 @@ public final class AppStore: ConflictArbiter {
             } else {
                 containerEntries[i].usage = nil
             }
+        }
+
+        // The Control pane intentionally inventories only its shared boxes. Systems is broader: add
+        // every per-session sandbox plus every `linux_container` scratch box owned by a loaded chat.
+        // Orchestra workers are hidden from the ordinary sidebar but have controllers here, so the
+        // same exact-name / session-prefix ownership mapping includes their containers too.
+        if includeSessionContainers, let containerManager {
+            let materialized = await containerManager.materializedContainers()
+            containerEntries.append(contentsOf: materialized.compactMap { runtime in
+                // Shared containers are already present above with their family label and tallies.
+                guard !ContainerManager.allSharedControlContainerNames.contains(runtime.logicalName)
+                else { return nil }
+                let sandboxOwner = sessionByContainerName[runtime.logicalName]
+                let scratchOwner = scratchContainerOwners.first {
+                    runtime.logicalName.hasPrefix($0.prefix)
+                }?.owner
+                guard let owner = sandboxOwner ?? scratchOwner else { return nil }
+                let kind: String
+                if sandboxOwner != nil {
+                    kind = owner.isWorker ? "Worker sandbox" : "Session"
+                } else {
+                    kind = owner.isWorker ? "Worker container" : "Container"
+                }
+                return ControlContainerEntry(
+                    typeLabel: "\(kind) · \(owner.title)",
+                    name: runtime.physicalName, logicalName: runtime.logicalName,
+                    running: runtime.running, sessions: 1,
+                    activeSessions: owner.agentRunning ? 1 : 0)
+            })
         }
 
         let container = ControlContainerInfo(
@@ -8454,10 +8503,38 @@ public final class AppStore: ConflictArbiter {
         backend: BackendID, status: SessionStatus, split: Bool
     ) -> (logicalName: String, agentRunning: Bool) {
         let logical = ContainerManager.sharedContainerName(for: backend, split: split)
+        return (logical, sessionAgentIsRunning(status))
+    }
+
+    private static func sessionAgentIsRunning(_ status: SessionStatus) -> Bool {
         switch status {
-        case .running, .provisioning, .awaitingApproval: return (logical, true)
-        case .idle, .awaitingInput, .finished, .interrupted, .error: return (logical, false)
+        case .running, .provisioning, .awaitingApproval: return true
+        case .idle, .awaitingInput, .finished, .interrupted, .error: return false
         }
+    }
+
+    /// Start the eager AppStore-owned Systems cache (idempotent). The first refresh starts
+    /// immediately; later passes keep actor-backed VM/container registries and Carbon holdings
+    /// current even while another sidebar mode is selected.
+    public func startSystemsPolling() {
+        guard systemsPollTask == nil else { return }
+        systemsPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refreshSystemsSnapshots()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    /// One eager-cache pass, also used after a user stops a VM so the sidebar reflects the action
+    /// immediately instead of waiting for the next cadence tick.
+    public func refreshSystemsSnapshots() async {
+        async let control = controlSnapshot(includeSessionContainers: true)
+        async let carbon = carbonStoreSnapshot()
+        let (freshControl, freshCarbon) = await (control, carbon)
+        if systemsControlSnapshot != freshControl { systemsControlSnapshot = freshControl }
+        systemsCarbonSnapshot = freshCarbon
     }
 
     /// Refresh the cached per-container resource samples off the snapshot's critical path. The

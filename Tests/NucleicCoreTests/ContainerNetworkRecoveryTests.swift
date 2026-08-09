@@ -47,6 +47,22 @@ struct ContainerNetworkRecoveryTests {
         #expect(probedHostnames == ["chatgpt.com"])
     }
 
+    @Test func materializedInventoryIncludesSessionAndScratchContainers() async throws {
+        let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
+        let manager = ContainerManager(engine: engine)
+        let session = Self.spec("nucleic-session")
+        let worker = Self.spec("nucleic-worker")
+        let scratch = Self.spec("nucleic-scr-deadbeef-build")
+        _ = try await manager.ensureRunning(session)
+        _ = try await manager.ensureRunning(worker)
+        _ = try await manager.ensureRunning(scratch)
+
+        let entries = await manager.materializedContainers()
+
+        #expect(Set(entries.map(\.logicalName)) == [session.name, worker.name, scratch.name])
+        #expect(entries.allSatisfy { $0.running })
+    }
+
     private static func spec(_ name: String) -> ContainerSpec {
         ContainerSpec(
             name: name, image: "test", mounts: [], workdir: "/work", env: [:],

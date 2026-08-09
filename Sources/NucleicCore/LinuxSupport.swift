@@ -243,6 +243,7 @@ public actor ContainerManager {
     public func teardownShared() async {}
     public func controlContainerStatus() async -> (exists: Bool, running: Bool) { (false, false) }
     public func controlContainers() async -> [ControlContainerEntry] { [] }
+    func materializedContainers() async -> [MaterializedContainerEntry] { [] }
     public func controlContainerUsages() async -> [String: ContainerResourceSample] { [:] }
     public func controlDownloadProgress() async -> ContainerDownloadProgress? { nil }
     public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {

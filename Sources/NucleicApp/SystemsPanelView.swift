@@ -2,8 +2,9 @@ import SwiftUI
 import NucleicCore
 
 /// The sidebar's compact systems overview: terse Carbon and Covalence health, followed by one
-/// row for every live VM and every materialized Control container. The heavier Control pane keeps
-/// the operational feeds; this pane answers only "what infrastructure is up right now?".
+/// row for every live VM and every materialized shared or per-session container. The heavier
+/// Control pane keeps the operational feeds; this pane answers only "what infrastructure is up
+/// right now?".
 struct SidebarSystemsPanel: View {
     let bodyHeight: CGFloat
     /// Used only to narrow VMs to chats matching the sidebar omnisearch. Carbon, Covalence, and
@@ -14,8 +15,6 @@ struct SidebarSystemsPanel: View {
     @Environment(PanelLayoutStore.self) private var panels
     @Environment(\.appPalette) private var palette
 
-    @State private var control: ControlSnapshot?
-    @State private var carbon: CarbonStoreSnapshot?
     /// Containers whose resource meters the user has tapped open, keyed by `ControlContainerEntry.id`.
     @State private var expandedContainerIDs: Set<String> = []
 
@@ -28,19 +27,6 @@ struct SidebarSystemsPanel: View {
             EmptyView()
         } content: {
             content
-        }
-        .task { await poll() }
-    }
-
-    /// Carbon and the container/VM registries are actor-backed rather than observable. Poll only
-    /// while this tab exists; Covalence's service, transports, and peers update reactively.
-    private func poll() async {
-        while !Task.isCancelled {
-            let freshControl = await store.controlSnapshot()
-            let freshCarbon = await store.carbonStoreSnapshot()
-            if control != freshControl { control = freshControl }
-            carbon = freshCarbon
-            try? await Task.sleep(for: .seconds(2))
         }
     }
 
@@ -57,6 +43,8 @@ struct SidebarSystemsPanel: View {
     }
 
     private var summary: String {
+        let control = store.systemsControlSnapshot
+        let carbon = store.systemsCarbonSnapshot
         guard let control, carbon != nil else { return "Loading systems…" }
         let vmCount = control.vms.count
         let containerCount = control.container.entries.count
@@ -70,6 +58,8 @@ struct SidebarSystemsPanel: View {
     // MARK: - Body
 
     private var content: some View {
+        let control = store.systemsControlSnapshot
+        let carbon = store.systemsCarbonSnapshot
         let q = SearchQuery(query)
         let vms: [ControlVMEntry] = {
             guard let control else { return [] }
@@ -195,7 +185,7 @@ struct SidebarSystemsPanel: View {
     private func stop(_ vm: ControlVMEntry) {
         Task {
             await store.stopControlVM(name: vm.name)
-            control = await store.controlSnapshot()
+            await store.refreshSystemsSnapshots()
         }
     }
 

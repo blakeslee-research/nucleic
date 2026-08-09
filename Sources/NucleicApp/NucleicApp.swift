@@ -323,6 +323,9 @@ struct NucleicApp: App {
                     // no turn can run against unreconciled lock state), and the orphan/GC
                     // maintenance waits for runDeferredStartupMaintenanceOnce() below.
                     await store.loadSessions(deferringStartupMaintenance: true)
+                    // Warm the Systems sidebar before it is opened and retain its VM, container,
+                    // and Carbon snapshots on AppStore across sidebar-mode switches.
+                    store.startSystemsPolling()
                     // Noncritical hydration, CONCURRENT once sessions are installed (plan item
                     // 6): the three are mutually independent — the activity feed reads the
                     // durable cast table, todos their own table, and the provider probe shells

@@ -862,6 +862,42 @@ public actor ContainerManager {
         return out
     }
 
+    /// Every container materialized during this app run, including stopped clones retained for a
+    /// later turn. This is the superset needed by Systems: shared boxes, per-session sandboxes, and
+    /// session-owned `linux_container` scratch boxes all pass through `ensureRunning` and therefore
+    /// have an entry here. Runtime checks fan out because one unresponsive guest must not serialize
+    /// the whole sidebar.
+    func materializedContainers() async -> [MaterializedContainerEntry] {
+        let candidates = physicalNames.map {
+            (logicalName: $0.key, physicalName: $0.value)
+        }
+        let engine = self.engine
+        return await withTaskGroup(of: MaterializedContainerEntry?.self) { group in
+            for candidate in candidates {
+                group.addTask {
+                    let running = await engine.isRunning(candidate.physicalName)
+                    let exists: Bool
+                    if running {
+                        exists = true
+                    } else {
+                        exists = await engine.containerExists(candidate.physicalName)
+                    }
+                    guard exists else { return nil }
+                    return MaterializedContainerEntry(
+                        logicalName: candidate.logicalName,
+                        physicalName: candidate.physicalName,
+                        running: running)
+                }
+            }
+
+            var entries: [MaterializedContainerEntry] = []
+            for await entry in group {
+                if let entry { entries.append(entry) }
+            }
+            return entries.sorted { $0.logicalName < $1.logicalName }
+        }
+    }
+
     /// Each container probe gets this independent wall-clock budget. It is slightly larger than the
     /// engine's two-second-per-read statistics budget plus its CPU sampling interval.
     private static let controlUsagePerContainerDeadlineSeconds: TimeInterval = 4.5
