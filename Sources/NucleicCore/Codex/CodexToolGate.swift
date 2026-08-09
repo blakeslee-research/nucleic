@@ -314,7 +314,9 @@ public enum CodexToolGate {
     ) async -> ProjectMisrouteMatch? {
         switch gate {
         case .ignore:
-            return nil
+            // A path mentioned by the user can identify another project's knowledge graph even
+            // when this particular tool has no path argument.
+            return await coordinator.checkProjectScope(sessionID: sessionID, paths: [])
         case .shell(let command):
             return await coordinator.checkProjectScope(
                 sessionID: sessionID, command: command, workdir: call.cwd)

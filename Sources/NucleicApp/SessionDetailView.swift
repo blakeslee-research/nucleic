@@ -4851,9 +4851,7 @@ struct ProjectMisrouteBar: View {
 
     private var offeredContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(
-                "This chat is running in \(alert.fromProjectName), but the agent went looking in "
-                    + "\(targetName). The run was stopped before anything was edited.")
+            Text(explanation)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4895,6 +4893,17 @@ struct ProjectMisrouteBar: View {
                 .tint(palette.accent)
                 .keyboardShortcut(.defaultAction)
             }
+        }
+    }
+
+    private var explanation: String {
+        switch alert.match.evidence {
+        case .toolAccess:
+            return "This chat is running in \(alert.fromProjectName), but the agent went looking "
+                + "in \(targetName). The run was stopped before anything was edited."
+        case .promptKnowledge:
+            return "This chat is running in \(alert.fromProjectName), but the prompt names a file "
+                + "known only to \(targetName). The run was stopped before anything was edited."
         }
     }
 

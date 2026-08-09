@@ -244,6 +244,15 @@ public actor KnowledgeStore {
 
     // MARK: - Search
 
+    /// Every distinct repo-relative file anchor in the graph. This is intentionally a narrow
+    /// index API rather than a whole-graph export: project-misroute detection needs file identity,
+    /// not entity observations or relations.
+    public func anchorPaths() async throws -> [String] {
+        try await writer.read { db in
+            try String.fetchAll(db, sql: "SELECT DISTINCT path FROM anchor ORDER BY path")
+        }
+    }
+
     public func search(_ request: KnowledgeSearchRequest) async throws -> KnowledgeSearchResult {
         let fts = ftsEnabled
         let limit = request.limit

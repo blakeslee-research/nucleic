@@ -96,7 +96,10 @@ public actor ConflictCoordinator {
     public func checkProjectScope(
         sessionID: SessionID, paths: [String]
     ) async -> ProjectMisrouteMatch? {
-        guard let arbiter, !paths.isEmpty else { return nil }
+        guard let arbiter else { return nil }
+        if let promptMatch = await arbiter.projectMisroutePromptTarget(sessionID: sessionID) {
+            return promptMatch
+        }
         return await arbiter.projectMisrouteTarget(sessionID: sessionID, paths: paths)
     }
 

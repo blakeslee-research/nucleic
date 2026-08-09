@@ -20,14 +20,17 @@ an approach against the wrong tree, and in the worst case edited it. The user fo
 the damage, and recovering meant retyping the prompt in the right place and cleaning up a junk
 worktree and branch.
 
-The tell is already observable and needs no classifier: **the agent reaches for a file that
-belongs to another registered Nucleic project.** That is a strong, low-noise signal, and it
-almost always fires on a *read* — before any edit lands.
+The strongest tell is already observable and needs no classifier: **the agent reaches for a file
+that belongs to another registered Nucleic project.** A second high-confidence signal is a file
+path in the prompt that is anchored in exactly one other project's knowledge graph and not this
+one. Both are low-noise signals that can fire before any edit lands.
 
 **Project Misroute** closes that gap:
 
 1. **Detect** — every tool gate hands the paths a call names to the store, which asks whether any
-   of them fall inside another non-archived project's roots.
+   of them fall inside another non-archived project's roots. The gate also extracts file-looking
+   paths from the user's messages and compares relative paths with each project's knowledge-graph
+   anchors.
 2. **Halt** — the call is denied with an explanation the model reads, and the run is interrupted.
    Because the check runs on reads too, and ahead of the always-rule cache and auto-approve, the
    halt lands before the first edit.
@@ -41,7 +44,7 @@ almost always fires on a *read* — before any edit lands.
 
 | Decision | Choice |
 | --- | --- |
-| Trigger | Cross-project file access only. No prompt-time name heuristics, no agent self-report. |
+| Trigger | Cross-project file access, or a prompt path uniquely anchored in one other project's knowledge graph. No project-name heuristic or agent self-report. |
 | Halt | Deny the offending tool call, then interrupt the run. Must fire before any edit. |
 | Prompt carried over | **All user messages, verbatim, in order.** Agent replies and tool output are excluded — they were produced against the wrong repo and would seed the new agent with false claims. |
 | Misrouted chat | Discarded (session + worktree + branch) *after* the restart succeeds. |
@@ -64,6 +67,10 @@ Pure and store-free, so the rules that decide whether to halt a chat are testabl
     a misroute merely because the outer one contains it.
   - Candidate roots are tried longest-first, so nested projects resolve to the innermost.
   - The first offending path in the call becomes `evidencePath`.
+- `ProjectMisrouteMessageScope` extracts path-looking references from user messages, strips source
+  locations such as `:42:7`, and compares them with repo-relative knowledge anchors. A match must
+  be absent from the current project's graph and owned by exactly one other graph; shared paths,
+  conflicting references, URLs and `..` paths fail open.
 - `ProjectMisrouteAlert` — the card's model: `sessionID`, `fromProjectID`/`fromProjectName`,
   `match`, `carriedPrompt`, `canCarryChanges`, `phase` (`.offered` / `.restarting` / `.failed`).
 - `ProjectMisrouteThrottle` — in-memory per-session "already fired" and "muted" sets, the twin of
@@ -125,7 +132,9 @@ and one-card-per-chat flag (claimed inside the gate, so racing calls can't doubl
 subagent bail-out (a worker's scope is its parent's problem); a `diffStat.filesChanged > 0`
 bail-out, so a deliberate cross-project read in a session that is already doing real work never
 nags; then `ProjectMisrouteScope.match`. Own roots are the project's checkout, its resolved trunk,
-its worktree base and this chat's own worktree.
+its worktree base and this chat's own worktree. Its prompt-side companion reads the current user
+messages and graph anchor indexes once per distinct accumulated prompt, then re-enters this same
+policy seam for a match. Graphs that do not yet exist are not created by the read-only check.
 
 ## 5. Restart — `restartInCorrectProject(_:carryChanges:)`
 

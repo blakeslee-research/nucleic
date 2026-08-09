@@ -35,6 +35,15 @@ public actor KnowledgeStoreManager {
         return store
     }
 
+    /// Read the file-anchor index when this project already has a graph. Unlike `store(for:)`, an
+    /// absent graph stays absent, so merely checking for a misrouted prompt does not create empty
+    /// project data directories for every project in the sidebar.
+    public func existingAnchorPaths(for projectID: ProjectID) async throws -> [String] {
+        if let existing = stores[projectID] { return try await existing.anchorPaths() }
+        guard FileManager.default.fileExists(atPath: databasePath(for: projectID)) else { return [] }
+        return try await store(for: projectID).anchorPaths()
+    }
+
     /// Forgets the project's store and deletes its data directory. Best-effort by design: this
     /// runs as part of deleting a project, and a knowledge file that refuses to unlink must not
     /// abort that.

@@ -4,10 +4,10 @@ import NucleicProtocol
 /// Detection for a prompt that was typed into the wrong project.
 ///
 /// Nucleic keeps many projects open and a chat always starts *inside* one of them, so it is easy to
-/// ask in the wrong window. Nothing about the prompt itself reliably says which project it meant —
-/// but the agent's first move does: if it reaches for a file that belongs to *another* registered
-/// project, the prompt almost certainly belonged there too. That touch is nearly always a **read**,
-/// which is what lets the guard halt the chat before a single edit lands.
+/// ask in the wrong window. The strongest signal is the agent's first move: if it reaches for a
+/// file that belongs to *another* registered project, the prompt almost certainly belonged there
+/// too. A relative file path in the prompt can also be strong evidence when exactly one other
+/// project's knowledge graph anchors it. Both signals can halt before a single edit lands.
 ///
 /// Everything here is pure and `AppStore`-free so the matching rules are unit-testable without a
 /// repo on disk. The seam that calls it is `ConflictArbiter.projectMisrouteTarget`, and the UI it
@@ -15,22 +15,30 @@ import NucleicProtocol
 
 /// One project the agent reached into, plus the path that gave it away.
 public struct ProjectMisrouteMatch: Sendable, Equatable, Hashable {
+    public enum Evidence: Sendable, Equatable, Hashable {
+        /// The agent named an absolute path below another registered project's root.
+        case toolAccess
+        /// The user's message named a repo-relative file anchored only in another project's graph.
+        case promptKnowledge
+    }
+
     public var targetProjectID: ProjectID
     public var targetProjectName: String
     /// The candidate root the evidence path fell under (the *most specific* one, when roots nest).
     public var targetRoot: String
-    /// The absolute path the agent tried to touch. Shown verbatim in the card — it is the whole
-    /// argument for why the guard fired.
+    /// The path that supplied the evidence: either an absolute tool path or a prompt reference.
     public var evidencePath: String
+    public var evidence: Evidence
 
     public init(
         targetProjectID: ProjectID, targetProjectName: String, targetRoot: String,
-        evidencePath: String
+        evidencePath: String, evidence: Evidence = .toolAccess
     ) {
         self.targetProjectID = targetProjectID
         self.targetProjectName = targetProjectName
         self.targetRoot = targetRoot
         self.evidencePath = evidencePath
+        self.evidence = evidence
     }
 }
 
@@ -40,16 +48,117 @@ public struct ProjectMisrouteCandidate: Sendable, Equatable {
     public var id: ProjectID
     public var name: String
     public var roots: [String]
+    /// Repo-relative file anchors from this project's knowledge graph.
+    public var knowledgePaths: [String]
 
-    public init(id: ProjectID, name: String, roots: [String]) {
+    public init(
+        id: ProjectID, name: String, roots: [String], knowledgePaths: [String] = []
+    ) {
         self.id = id
         self.name = name
         self.roots = roots
+        self.knowledgePaths = knowledgePaths
+    }
+}
+
+/// Prompt-side evidence for the wrong-project guard.
+///
+/// Knowledge anchors are deliberately used as an index rather than walking every registered repo.
+/// A reference is evidence only when the current graph does not contain it and exactly one other
+/// project's graph does. That makes a distinctive `Sources/Foo/Bar.swift` useful while keeping
+/// shared names such as `README.md` and `package.json` fail-open.
+public enum ProjectMisrouteMessageScope {
+    /// Path-looking references in a user message. The extractor accepts ordinary prose, Markdown
+    /// code spans and line suffixes (`Sources/App.swift:42`), but rejects URLs and dot-dot paths.
+    public static func referencedPaths(in message: String) -> [String] {
+        guard !message.isEmpty else { return [] }
+        let searchable = message.replacingOccurrences(
+            of: #"\b[A-Za-z][A-Za-z0-9+.-]*://\S+"#, with: " ", options: .regularExpression)
+        let pattern = #"(?<![A-Za-z0-9_])(?:(?:~|\.?\.?)/)?[A-Za-z0-9_@+%.-]+(?:/[A-Za-z0-9_@+%.-]+)+(?::[0-9]+(?::[0-9]+)?)?|(?<![A-Za-z0-9_])[A-Za-z0-9_@+%-]+\.[A-Za-z0-9_@+%.-]+(?::[0-9]+(?::[0-9]+)?)?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(searchable.startIndex..<searchable.endIndex, in: searchable)
+        var seen = Set<String>()
+        var result: [String] = []
+        for match in regex.matches(in: searchable, range: range) {
+            guard let swiftRange = Range(match.range, in: searchable),
+                  let path = cleanReference(String(searchable[swiftRange])),
+                  seen.insert(path).inserted
+            else { continue }
+            result.append(path)
+        }
+        return result
+    }
+
+    /// Match message references against graph anchors. Conflicting or shared ownership is not
+    /// enough evidence: all unambiguous foreign hits must agree on one project.
+    public static func match(
+        message: String, ownKnowledgePaths: [String], candidates: [ProjectMisrouteCandidate]
+    ) -> ProjectMisrouteMatch? {
+        let references = referencedPaths(in: message).compactMap(normalize)
+        guard !references.isEmpty else { return nil }
+        let own = ownKnowledgePaths.compactMap(normalizeAnchor)
+        let indexed = candidates.map { candidate in
+            (candidate, candidate.knowledgePaths.compactMap(normalizeAnchor))
+        }
+
+        var winner: (candidate: ProjectMisrouteCandidate, evidence: String)?
+        for reference in references {
+            if own.contains(where: { anchor($0, matches: reference) }) { continue }
+            let owners = indexed.filter { entry in
+                entry.1.contains(where: { anchor($0, matches: reference) })
+            }
+            guard owners.count == 1, let owner = owners.first?.0 else { continue }
+            if let winner, winner.candidate.id != owner.id { return nil }
+            if winner == nil { winner = (owner, reference) }
+        }
+        guard let winner else { return nil }
+        return ProjectMisrouteMatch(
+            targetProjectID: winner.candidate.id,
+            targetProjectName: winner.candidate.name,
+            targetRoot: winner.candidate.roots.first ?? "",
+            evidencePath: winner.evidence,
+            evidence: .promptKnowledge)
+    }
+
+    private static func normalize(_ raw: String) -> String? {
+        guard var path = cleanReference(raw), !path.hasPrefix("/") else { return nil }
+        while path.hasPrefix("./") { path.removeFirst(2) }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.isEmpty, !components.contains("..") else { return nil }
+        return components.joined(separator: "/")
+    }
+
+    private static func cleanReference(_ raw: String) -> String? {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Source locations are common in bug reports, but are not part of the file name.
+        path = path.replacingOccurrences(
+            of: #":[0-9]+(?::[0-9]+)?$"#, with: "", options: .regularExpression)
+        while let last = path.last, ".,;!?".contains(last) { path.removeLast() }
+        guard !path.isEmpty, !path.contains("://") else { return nil }
+        return path
+    }
+
+    private static func normalizeAnchor(_ raw: String) -> String? {
+        normalize(raw.trimmingCharacters(in: CharacterSet(charactersIn: "`'\"()[]{}<>.,;!?")))
+    }
+
+    private static func anchor(_ anchor: String, matches reference: String) -> Bool {
+        if reference.contains("/") { return anchor == reference }
+        return (anchor as NSString).lastPathComponent == reference
     }
 }
 
 /// The matching rules: which of `candidates`, if any, owns one of `paths`.
 public enum ProjectMisrouteScope {
+    private static let promptMarker = "/.nucleic/project-misroute-prompt/"
+
+    /// Attribute a graph match through the existing absolute-path arbiter while preserving that
+    /// the evidence came from the prompt. Only the AppStore prompt bridge produces this sentinel.
+    static func attributedPromptPath(root: String, evidencePath: String) -> String {
+        root.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .withLeadingSlash + promptMarker + evidencePath
+    }
+
     /// The first path that belongs to another project, attributed to the most specific candidate
     /// root that contains it.
     ///
@@ -81,6 +190,13 @@ public enum ProjectMisrouteScope {
             if own.contains(where: { contains(root: $0, path: path) }) { continue }
             guard let hit = rooted.first(where: { contains(root: $0.root, path: path) })
             else { continue }
+            let promptPrefix = hit.root + promptMarker
+            if path.hasPrefix(promptPrefix) {
+                return ProjectMisrouteMatch(
+                    targetProjectID: hit.candidate.id, targetProjectName: hit.candidate.name,
+                    targetRoot: hit.root, evidencePath: String(path.dropFirst(promptPrefix.count)),
+                    evidence: .promptKnowledge)
+            }
             return ProjectMisrouteMatch(
                 targetProjectID: hit.candidate.id, targetProjectName: hit.candidate.name,
                 targetRoot: hit.root, evidencePath: raw)
@@ -109,6 +225,10 @@ public enum ProjectMisrouteScope {
         let prefix = root.hasSuffix("/") ? root : root + "/"
         return path.hasPrefix(prefix)
     }
+}
+
+private extension String {
+    var withLeadingSlash: String { hasPrefix("/") ? self : "/" + self }
 }
 
 /// The in-composer offer to restart this chat in the project it was meant for. One card that morphs
@@ -206,7 +326,16 @@ public enum ProjectMisroutePrompt {
     /// The message the denied tool call carries back to the agent. It has to read as a hard stop:
     /// the agent must not retry the read, pick a different path, or start guessing.
     public static func denial(match: ProjectMisrouteMatch) -> String {
-        """
+        if match.evidence == .promptKnowledge {
+            return """
+            Stopped before this tool call: the prompt mentions `\(match.evidencePath)`, a file \
+            uniquely anchored in another Nucleic project's knowledge graph \
+            (“\(match.targetProjectName)”). This prompt was probably sent in the wrong project. \
+            Do not continue or edit files in this chat — the user has been asked whether to \
+            restart this work in “\(match.targetProjectName)”.
+            """
+        }
+        return """
         Stopped: `\(match.evidencePath)` belongs to a different Nucleic project \
         (“\(match.targetProjectName)”), not the one this chat is running in. This prompt was \
         probably sent in the wrong project. Do not retry this or any other path outside this \
