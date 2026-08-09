@@ -206,14 +206,14 @@ public enum ContextSwitchTurnVerdict {
     ) -> PurposeVerdict? {
         if prompt.confidence == .high,
            prompt.purpose != routedPurpose,
-           PromptPurpose.classifiable.contains(prompt.purpose)
+           PromptPurpose.actionable.contains(prompt.purpose)
         {
             return prompt
         }
         guard let reply,
               reply.confidence == .high,
               reply.purpose != routedPurpose,
-              PromptPurpose.classifiable.contains(reply.purpose),
+              PromptPurpose.actionable.contains(reply.purpose),
               !replyEndsInQuestion
         else { return nil }
 
@@ -365,7 +365,7 @@ public enum ContextSwitchEvaluator {
         guard verdict.confidence == .high else {
             return .ineligible(.insufficientConfidence)
         }
-        guard PromptPurpose.classifiable.contains(verdict.purpose) else {
+        guard PromptPurpose.actionable.contains(verdict.purpose) else {
             return .ineligible(.unclassifiablePurpose)
         }
 

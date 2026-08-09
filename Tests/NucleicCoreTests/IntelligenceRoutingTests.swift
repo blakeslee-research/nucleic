@@ -144,7 +144,9 @@ import Testing
     /// except the top of the two rows that genuinely reward more thinking. Those two cells
     /// are named, so a third one can't appear without this test failing.
     @Test func opusExceedsHighOnlyOnTheDocumentedTopCells() {
-        let allowed: [PromptPurpose: String] = [.debugging: "max", .review: "xhigh"]
+        let allowed: [PromptPurpose: String] = [
+            .debugging: "max", .review: "xhigh", .adversarialReview: "max",
+        ]
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.sku.hasPrefix("claude-opus") {
@@ -186,11 +188,13 @@ import Testing
         }
     }
 
-    /// `max` effort is the top of the ladder and stays at the top of the two rows that earn
-    /// it: Planning (on the specialist) and Debugging (on Opus).
-    @Test func maxEffortReservedForTheTopOfPlanningAndDebugging() {
+    /// `max` effort is the top of the ladder and stays at the top of the three rows that earn
+    /// it: Planning (on the specialist), and Debugging and Adversarial review (on Opus) — the
+    /// two rows whose top stop is spent looking for something that is hiding.
+    @Test func maxEffortReservedForTheTopOfTheRowsThatEarnIt() {
         let allowed: [PromptPurpose: String] = [
             .planning: "claude-fable-5", .debugging: "claude-opus-5",
+            .adversarialReview: "claude-opus-5",
         ]
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
@@ -375,6 +379,62 @@ import Testing
             purpose: .backendImpl, level: .balanced, connected: [.claudeCode, .codex],
             degraded: [.claudeCode, .codex], fallback: fallback)
         #expect(allDown.model == healthy.model)
+    }
+
+    // MARK: Adversarial review
+
+    /// The row's reason for existing: an explicitly adversarial pass gets the strongest
+    /// analytical model on whatever lane the account has, at *every* stop — a model that can't
+    /// see the flaw doesn't return a cheaper review, it returns "looks fine". The slider then
+    /// buys reasoning depth on that model, so effort never falls as it rises either.
+    @Test func adversarialReviewHoldsTheTopAnalyticalModelAtEveryStop() {
+        let strongest: [BackendID: String] = [
+            .claudeCode: "claude-opus-5", .codex: "gpt-5.6-sol", .grok: "grok-4.5",
+        ]
+        for lane in routedLanes {
+            var previousEffort = -1
+            for level in allLevels {
+                let r = IntelligenceRouter.route(
+                    purpose: .adversarialReview, level: level, connected: [lane],
+                    fallback: fallback)
+                #expect(r.model == strongest[lane], "\(lane)/\(level) resolved \(r.model)")
+                let rung = EffortLadder.efforts.firstIndex(of: r.effort) ?? -1
+                #expect(rung >= previousEffort, "\(lane): effort dropped at \(level)")
+                previousEffort = rung
+            }
+        }
+    }
+
+    /// It can never route *under* the ordinary review row it splits off from — at any stop, on
+    /// any connected set. That's the bound that makes the split safe: the worst case of reading
+    /// a plain review as adversarial is an overpay, never a weaker model on harder work.
+    @Test func adversarialReviewNeverRoutesUnderOrdinaryReview() {
+        for level in allLevels {
+            for connected in connectedCombos.dropFirst() {
+                let review = IntelligenceRouter.route(
+                    purpose: .review, level: level, connected: connected, fallback: fallback)
+                let adversarial = IntelligenceRouter.route(
+                    purpose: .adversarialReview, level: level, connected: connected,
+                    fallback: fallback)
+                #expect(
+                    IntelligenceRouter.costTier(of: adversarial.model)
+                        >= IntelligenceRouter.costTier(of: review.model),
+                    "\(level)/\(connected): \(adversarial.model) routes under \(review.model)")
+            }
+        }
+    }
+
+    /// At the top stop the row spends the top of the ladder too — Opus at `max`, and Sol's
+    /// Pro-only `ultra` for an account that has it.
+    @Test func adversarialReviewTopStopReachesTheTopOfTheLadder() {
+        let claude = IntelligenceRouter.route(
+            purpose: .adversarialReview, level: .max, connected: [.claudeCode],
+            fallback: fallback)
+        #expect(claude.model == "claude-opus-5" && claude.effort == "max")
+        let pro = IntelligenceRouter.route(
+            purpose: .adversarialReview, level: .max, connected: [.codex],
+            codexPro: true, fallback: fallback)
+        #expect(pro.model == "gpt-5.6-sol" && pro.effort == "ultra")
     }
 
     @Test func reachedQuotaWindowsBecomeTemporaryRoutingLimits() {

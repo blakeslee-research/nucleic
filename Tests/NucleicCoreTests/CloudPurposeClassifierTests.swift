@@ -131,6 +131,19 @@ import Testing
         #expect(result == HeuristicPurposeClassifier.classify(text))
     }
 
+    /// The one heuristic verdict the lane does *not* replace. No model below can answer with
+    /// `adversarialReview` (it's outside `classifiable`), so asking one here wouldn't be a
+    /// second opinion — it would quietly demote a stated adversarial pass to an ordinary review.
+    @Test func adversarialFramingSurvivesTheCloudLane() async {
+        let text = "Red team this session-resume design and tell me where it falls over"
+        let cloud = CloudSpy(verdict: cloudVerdict(.review))
+        let result = await LayeredPurposeClassifier.classify(
+            text, modelClassifier: nil, cloud: cloud, intelligence: nil, escalation: nil)
+        #expect(result.purpose == .adversarialReview)
+        #expect(result.source == .heuristic)
+        #expect(cloud.calls == 0)
+    }
+
     /// A three-word draft carries no signal worth a network round trip — the length gate holds
     /// on the cloud ladder exactly as it does locally.
     @Test func shortDraftsNeverReachTheCloud() async {

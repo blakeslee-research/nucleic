@@ -46,6 +46,13 @@ public enum LayeredPurposeClassifier {
         escalation: (any IntelligenceProviding)?
     ) async -> PurposeVerdict {
         let heuristic = HeuristicPurposeClassifier.classify(text)
+        // An explicit adversarial framing survives every mode. No layer below can answer with
+        // this label (it's outside `classifiable`), so deferring to one wouldn't be a second
+        // opinion — it would silently drop the stance the user stated and route the pass as an
+        // ordinary review.
+        if heuristic.purpose == .adversarialReview, heuristic.confidence == .high {
+            return heuristic
+        }
         // Locally, an unambiguous keyword verdict is final and no model runs at all. With the
         // cloud lane on, the heuristic is demoted to a fallback: prompts it merely pattern-matches
         // are precisely the ones the user opted into a real model for.

@@ -71,11 +71,13 @@ public enum IntelligenceLevel: Int, CaseIterable, Codable, Sendable, Comparable,
     }
 }
 
-/// What a prompt is *for* — the routing key the purpose classifier produces. The first
-/// eight cases are the classifier's fixed label set (mutually distinguishable by keyword
-/// and structural signals); `general` is never offered to a model — it's the conservative
-/// fallback bucket whose routing row is deliberately mid-tier, so a failed classification
-/// can never mean "Fable at max" or "Haiku on a hard task".
+/// What a prompt is *for* — the routing key the purpose classifier produces. The eight
+/// `classifiable` cases are the model layers' fixed label set (mutually distinguishable by
+/// keyword and structural signals); the other two are reachable only from the deterministic
+/// heuristic, at opposite ends of the ladder. `general` is the conservative fallback bucket
+/// whose routing row is deliberately mid-tier, so a failed classification can never mean
+/// "Fable at max" or "Haiku on a hard task". `adversarialReview` is the opposite case: an
+/// explicit, unambiguous framing whose row is deliberately top-tier at every stop.
 public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
     /// Architecture, design docs, migration strategy, multi-step project planning.
     case planning
@@ -91,17 +93,32 @@ public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
     case debugging
     /// Reviewing/explaining/answering questions about existing code.
     case review
+    /// A review asked to *attack*: adversarial review, red-teaming, poking holes, refuting a
+    /// design. Split out from `review` because the work is different in kind — the failure
+    /// mode is a weaker model confidently reporting "looks fine", which no amount of effort
+    /// on that model recovers — so its routing row is the strongest analytical lane at every
+    /// stop. Heuristic-only, like `general` (see type comment).
+    case adversarialReview
     /// Docs, commit messages, extraction, formatting — prose over code.
     case writing
     /// Fallback only — not a classifier label (see type comment).
     case general
 
     /// The labels the model-backed classifier may answer with (`general` excluded — it
-    /// exists so "no idea" routes conservatively, not so a model can shrug).
+    /// exists so "no idea" routes conservatively, not so a model can shrug; and
+    /// `adversarialReview` excluded — an explicit framing the keyword layer reads directly,
+    /// which the bundled Core ML model isn't trained for and shouldn't be guessed at, since
+    /// a false positive spends the top tier).
     public static let classifiable: [PromptPurpose] = [
         .planning, .backendImpl, .frontendImpl, .quickFix,
         .refactor, .debugging, .review, .writing,
     ]
+
+    /// The purposes that name the work definitely enough to *act* on — a route worth offering,
+    /// a switch worth proposing. That is a different question from `classifiable`, which is the
+    /// model layers' menu: `general` is off this list because it means "we couldn't tell", while
+    /// `adversarialReview` is on it because the user said so in as many words.
+    public static let actionable: [PromptPurpose] = classifiable + [.adversarialReview]
 
     /// Human-readable noun phrase for the resolved-chip tooltip and session info.
     public var displayName: String {
@@ -113,6 +130,7 @@ public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
         case .refactor: return "Refactor"
         case .debugging: return "Debugging"
         case .review: return "Review / explain"
+        case .adversarialReview: return "Adversarial review"
         case .writing: return "Writing / docs"
         case .general: return "General"
         }
@@ -130,6 +148,9 @@ public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
         case .refactor: return "REFACTOR"
         case .debugging: return "DEBUGGING"
         case .review: return "REVIEW"
+        // Not in `classifiable`, so `fromClassifierToken` never returns it — the token exists
+        // only so a routing note can name the purpose in the same vocabulary as its siblings.
+        case .adversarialReview: return "ADVERSARIAL"
         case .writing: return "WRITING"
         case .general: return "GENERAL"
         }
@@ -215,6 +236,12 @@ public struct PurposeVerdict: Sendable, Equatable {
 /// with at least two independent hits and no structural contradiction — a false HIGH
 /// misroutes a whole chat, while a false MEDIUM/LOW merely costs one model call. Ties and
 /// thin signals therefore lean toward `low`, which routes through the model layers.
+///
+/// The one documented exception is `adversarialReview`, which a single explicit phrase carries
+/// to HIGH: it is a stance the user states in so many words ("red team this", "poke holes in
+/// this design"), no model layer can answer with that label, and the cost of missing it — a
+/// weaker model reporting "looks fine" on work asked to find what's wrong — is the failure the
+/// label exists to prevent. The trigger list is kept tight instead (see `adversarialWords`).
 public enum HeuristicPurposeClassifier {
     /// Keyword buckets per purpose. Multi-word phrases are matched as substrings of the
     /// lowered prompt; single words are matched against the tokenized word set, so "api"
@@ -255,6 +282,28 @@ public enum HeuristicPurposeClassifier {
          ["commit message", "release notes", "write up", "doc comment", "pull request description"]),
     ]
 
+    /// Framings that ask a review to *attack* rather than describe. Multi-word and idiomatic:
+    /// each one names the adversarial stance outright, which is why a single hit is enough for
+    /// HIGH here while an ordinary bucket needs two (see the bias note) — there is no second
+    /// reading of "poke holes in this" to weigh against.
+    static let adversarialPhrases: [String] = [
+        "adversarial review", "adversarial pass", "red team", "red-team", "poke holes",
+        "devil's advocate", "devils advocate", "argue against", "argue the other side",
+        "tear it apart", "tear this apart", "rip it apart", "pick this apart",
+        "try to break", "try and break", "prove me wrong", "prove this wrong",
+        "worst-case analysis", "find every flaw", "find the flaws", "what could go wrong",
+        "attack this design", "attack the design", "steelman", "steel-man",
+        "stress-test the argument", "convince me this is wrong",
+    ]
+
+    /// Single words that *name* the adversarial stance but can also appear innocently ("an
+    /// adversarial-example dataset", "refute the paper"). They reach HIGH only alongside a real
+    /// review keyword; alone they merely add weight to the review bucket, which routes normally
+    /// and — at MEDIUM — still gets a model layer's opinion.
+    static let adversarialWords: [String] = [
+        "adversarial", "adversarially", "redteam", "refute", "disprove", "falsify", "debunk",
+    ]
+
     /// Classify `prompt`. Deterministic and cheap (<1 ms) — safe to call synchronously at
     /// send time when the model layers haven't answered yet.
     public static func classify(_ prompt: String) -> PurposeVerdict {
@@ -285,6 +334,20 @@ public enum HeuristicPurposeClassifier {
                 matched[bucket.purpose] = terms
             }
         }
+
+        // An explicit adversarial framing settles the question before the structural signals
+        // get a vote: this is the one label the user states outright rather than implies, and
+        // it decides the routing row rather than a position within one.
+        let statedPhrases = adversarialPhrases.filter { head.contains($0) }
+        let adversarialHits = statedPhrases + adversarialWords.filter { words.contains($0) }
+        if !statedPhrases.isEmpty || (!adversarialHits.isEmpty && matched[.review] != nil) {
+            return PurposeVerdict(
+                purpose: .adversarialReview, confidence: .high, source: .heuristic,
+                reason: "Matched \(adversarialHits.prefix(2).joined(separator: ", "))")
+        }
+        // A bare adversarial word with nothing to corroborate it is still review-shaped, but
+        // only as much as any other keyword — it can't spend the top tier on its own.
+        if !adversarialHits.isEmpty { hits[.review, default: 0] += 1 }
 
         // Structural signals — they nudge or veto, never outweigh a strong bucket alone.
         let wordCount = trimmed.split(whereSeparator: { $0 == " " || $0.isNewline }).count
