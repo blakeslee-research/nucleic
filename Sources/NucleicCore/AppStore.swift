@@ -3558,6 +3558,67 @@ public final class AppStore: ConflictArbiter {
             KnowledgeWiring.digestProvider(resolveStore: resolveStore))
     }
 
+    // MARK: - Knowledge graph viewer
+
+    /// Whether a project has a knowledge graph a human can open. Same rule as
+    /// ``knowledgeWiring(for:in:)``: everything except the ephemeral pseudo-project. The viewer's
+    /// entry points ask this so the button simply isn't there for a Scratch window, rather than
+    /// being there and failing.
+    public func hasKnowledgeGraph(_ projectID: ProjectID) -> Bool {
+        projectID != Self.ephemeralProjectID
+    }
+
+    /// The viewer's data source: the whole graph for one project, polled on a cadence.
+    ///
+    /// Note this *materializes* the project's `knowledge.sqlite` if no agent has written to it yet
+    /// — `KnowledgeStoreManager` creates and migrates on first open. That is the same thing the
+    /// first `nucleic_knowledge_search` of a session does, and an empty file is the honest answer
+    /// to "show me this project's graph", so the viewer opening one is deliberate.
+    public func knowledgeGraphSnapshot(
+        for projectID: ProjectID, limit: Int = KnowledgeGraphSnapshot.defaultLimit
+    ) async throws -> KnowledgeGraphSnapshot {
+        guard hasKnowledgeGraph(projectID) else { return KnowledgeGraphSnapshot() }
+        return try await KnowledgeStoreManager.shared.store(for: projectID)
+            .graphSnapshot(limit: limit)
+    }
+
+    /// One entity in full for the inspector, or nil when the name is gone — which is the normal
+    /// outcome after another session (or the inspector itself) deleted or renamed it between polls.
+    public func knowledgeEntityRecord(
+        for projectID: ProjectID, name: String
+    ) async throws -> KnowledgeEntityRecord? {
+        guard hasKnowledgeGraph(projectID) else { return nil }
+        return try await KnowledgeStoreManager.shared.store(for: projectID).entityRecord(name: name)
+    }
+
+    /// Applies viewer edits — the same eight operations the `nucleic_knowledge_edit` tool exposes,
+    /// through the same store method, so the UI cannot drift from the tool's semantics.
+    ///
+    /// `sessionID: nil` because a person clicking a delete button is not a session; the docs
+    /// already define a null `created_by_session` as "written outside a session", and that is
+    /// exactly what the inspector shows for its own writes.
+    @discardableResult
+    public func applyKnowledgeEdit(
+        for projectID: ProjectID, operations: [KnowledgeEditOperation]
+    ) async throws -> KnowledgeEditResult {
+        guard hasKnowledgeGraph(projectID), !operations.isEmpty else {
+            return KnowledgeEditResult(outcomes: [])
+        }
+        return try await KnowledgeStoreManager.shared.store(for: projectID)
+            .edit(KnowledgeEditRequest(operations: operations), sessionID: nil)
+    }
+
+    /// Adds entities, observations, relations and anchors from the viewer, session-less for the
+    /// same reason as ``applyKnowledgeEdit(for:operations:)``.
+    @discardableResult
+    public func addKnowledge(
+        for projectID: ProjectID, request: KnowledgeAddRequest
+    ) async throws -> KnowledgeAddResult {
+        guard hasKnowledgeGraph(projectID) else { return KnowledgeAddResult() }
+        return try await KnowledgeStoreManager.shared.store(for: projectID)
+            .add(request, sessionID: nil)
+    }
+
     private func reconstructController(
         for session: Session, in project: Project, events: [AgentEvent],
         pendingApprovals: [ApprovalRequest] = []

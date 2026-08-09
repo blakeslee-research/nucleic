@@ -787,6 +787,129 @@ public actor KnowledgeStore {
         return order.map { KnowledgeTypeIndexEntry(type: $0, names: namesByType[$0] ?? []) }
     }
 
+    // MARK: - Whole-graph reads (the viewer window)
+
+    /// Every entity and the relations between them, for a view that draws the graph rather than
+    /// answering a question about it (`KnowledgeGraphSnapshot.swift` explains why this is not
+    /// `search`). One read transaction, so the counts in the header can never disagree with the
+    /// rows under them.
+    ///
+    /// `limit` bounds the entities loaded, most recently updated first — the cut falls on the part
+    /// of the graph a reviewer is least likely to be looking for, and
+    /// ``KnowledgeGraphSnapshot/isTruncated`` tells the window to say so. Edges whose other end was
+    /// cut are dropped with it, so `edges` never dangles.
+    public func graphSnapshot(limit: Int = KnowledgeGraphSnapshot.defaultLimit)
+        async throws -> KnowledgeGraphSnapshot
+    {
+        let cap = max(0, limit)
+        return try await writer.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT e.id AS id, e.name AS name, e.type AS type,
+                           e.created_at AS created_at, e.updated_at AS updated_at,
+                      (SELECT COUNT(*) FROM observation o WHERE o.entity_id = e.id) AS observations,
+                      (SELECT COUNT(*) FROM anchor a WHERE a.entity_id = e.id) AS anchors,
+                      (SELECT COUNT(*) FROM relation r
+                         WHERE r.from_entity_id = e.id OR r.to_entity_id = e.id) AS relations
+                    FROM entity e
+                    ORDER BY e.updated_at DESC, e.name_key ASC
+                    LIMIT ?
+                    """,
+                arguments: [cap])
+            let ids: [Int64] = rows.map { $0["id"] }
+            let nodes = rows.map {
+                KnowledgeGraphSnapshot.Node(
+                    name: $0["name"], type: $0["type"], createdAt: $0["created_at"],
+                    updatedAt: $0["updated_at"], observationCount: $0["observations"],
+                    anchorCount: $0["anchors"], relationCount: $0["relations"])
+            }
+
+            var edges: [KnowledgeGraphSnapshot.Edge] = []
+            if !ids.isEmpty {
+                let list = Self.placeholders(ids.count)
+                edges = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT f.name AS from_name, t.name AS to_name, r.type AS type,
+                               r.created_at AS created_at,
+                               r.created_by_session AS created_by_session
+                        FROM relation r
+                        JOIN entity f ON f.id = r.from_entity_id
+                        JOIN entity t ON t.id = r.to_entity_id
+                        WHERE r.from_entity_id IN (\(list)) AND r.to_entity_id IN (\(list))
+                        ORDER BY f.name_key, t.name_key, r.type
+                        """,
+                    arguments: StatementArguments(ids + ids)
+                ).map {
+                    KnowledgeGraphSnapshot.Edge(
+                        from: $0["from_name"], to: $0["to_name"], type: $0["type"],
+                        createdAt: $0["created_at"], createdBySession: $0["created_by_session"])
+                }
+            }
+
+            return KnowledgeGraphSnapshot(
+                nodes: nodes, edges: edges,
+                totalEntities: try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM entity") ?? 0,
+                totalRelations: try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM relation") ?? 0,
+                totalObservations: try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM observation") ?? 0)
+        }
+    }
+
+    /// One entity in full, addressed the way the agent addresses it, with the timestamps and the
+    /// writing session that ``get`` does not carry. Nil when no entity has that name.
+    public func entityRecord(name: String) async throws -> KnowledgeEntityRecord? {
+        try await writer.read { db in
+            guard let entity = try Self.entity(db, named: name) else { return nil }
+            let observations = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT id, text, created_at, created_by_session FROM observation
+                    WHERE entity_id = ? ORDER BY created_at, id
+                    """,
+                arguments: [entity.id]
+            ).map {
+                KnowledgeEntityRecord.Observation(
+                    id: $0["id"], text: $0["text"], createdAt: $0["created_at"],
+                    createdBySession: $0["created_by_session"])
+            }
+
+            // Same order as `get`: outgoing first, each side by neighbor name then relation type.
+            var relations = try Self.relations(db, entityID: entity.id, direction: .outgoing)
+            relations += try Self.relations(db, entityID: entity.id, direction: .incoming)
+
+            return KnowledgeEntityRecord(
+                name: entity.name, type: entity.type, createdAt: entity.createdAt,
+                updatedAt: entity.updatedAt, observations: observations, relations: relations,
+                anchors: try Self.anchors(db, entityID: entity.id))
+        }
+    }
+
+    private static func relations(
+        _ db: Database, entityID: Int64, direction: KnowledgeRelationDirection
+    ) throws -> [KnowledgeEntityRecord.Relation] {
+        // The two directions are the same query with the ends swapped; the interpolated column
+        // names are these two literals and never anything a caller supplied.
+        let (own, neighbor) = direction == .outgoing
+            ? ("from_entity_id", "to_entity_id")
+            : ("to_entity_id", "from_entity_id")
+        return try Row.fetchAll(
+            db,
+            sql: """
+                SELECT r.type AS type, e.name AS name, e.type AS neighbor_type,
+                       r.created_at AS created_at, r.created_by_session AS created_by_session
+                FROM relation r JOIN entity e ON e.id = r.\(neighbor)
+                WHERE r.\(own) = ? ORDER BY e.name, r.type
+                """,
+            arguments: [entityID]
+        ).map {
+            KnowledgeEntityRecord.Relation(
+                direction: direction, type: $0["type"], neighborName: $0["name"],
+                neighborType: $0["neighbor_type"], createdAt: $0["created_at"],
+                createdBySession: $0["created_by_session"])
+        }
+    }
+
     // MARK: - Provenance (internal test/diagnostic seam)
 
     /// The session that recorded an observation. Internal because the wire contract does not carry

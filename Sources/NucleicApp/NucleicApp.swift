@@ -432,6 +432,17 @@ struct NucleicApp: App {
                     CovalenceMeshViewerWindowController.shared.open(store: store)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
+                // The current project's knowledge graph (docs/KNOWLEDGE_GRAPH.md). Per-project,
+                // so it needs a current project — disabled on the home screen and for the
+                // ephemeral Scratch project, which has no graph.
+                Button("Knowledge Graph") {
+                    if let project = store.currentProject {
+                        KnowledgeGraphViewerWindowController.shared.open(
+                            store: store, project: project)
+                    }
+                }
+                .keyboardShortcut("k", modifiers: [.command, .option])
+                .disabled(store.currentProject.map { !store.hasKnowledgeGraph($0.id) } ?? true)
             }
         }
         Settings {
