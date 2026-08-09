@@ -701,6 +701,8 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     private let source: StreamingRequestBody
     /// Confines all `writeEnd` operations; streams are not thread-safe.
     private let queue = DispatchQueue(label: "xyz.blakeslee.nucleic.claude-token-proxy.upload-pump")
+    /// Accessed only on `queue`; makes normal EOF and cancellation teardown idempotent.
+    private var writeEndClosed = false
 
     init(_ source: StreamingRequestBody) {
         var readEnd: InputStream?
@@ -719,7 +721,13 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     /// disconnect, body cap); the caller must cancel the URLSession task so the truncated upload
     /// fails fast instead of ending in a clean-looking EOF.
     func start(onSourceFailure: @escaping @Sendable () -> Void) {
-        queue.async { self.writeEnd.open() }
+        queue.async {
+            guard !self.source.isFinished else {
+                self.closeWriteEndOnQueue()
+                return
+            }
+            self.writeEnd.open()
+        }
         Task {
             var sourceFailed = false
             do {
@@ -737,6 +745,14 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
         }
     }
 
+    /// Stops the NIO producer and severs the bound pair from its write end. CFNetwork exclusively
+    /// owns closing `bodyStream` after request submission; closing that read end concurrently with
+    /// `RequestBodyStream::cleanup()` corrupts CFStream cleanup state (canary SIGSEGV, 2026-08-08).
+    func cancel() {
+        source.cancel()
+        queue.async { self.closeWriteEndOnQueue() }
+    }
+
     /// Copies `chunk` into the transfer buffer, yielding between partial writes until the reader
     /// makes room. Returns false when the read end is gone or the request was torn down.
     private func write(_ chunk: Data) async -> Bool {
@@ -745,6 +761,10 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
             let writeOffset = offset
             let step: Int = await withCheckedContinuation { continuation in
                 queue.async {
+                    guard !self.source.isFinished, !self.writeEndClosed else {
+                        continuation.resume(returning: -1)
+                        return
+                    }
                     guard self.writeEnd.hasSpaceAvailable else {
                         continuation.resume(returning: 0)
                         return
@@ -775,10 +795,16 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     private func closeWriteEnd() async {
         await withCheckedContinuation { continuation in
             queue.async {
-                self.writeEnd.close()
+                self.closeWriteEndOnQueue()
                 continuation.resume()
             }
         }
+    }
+
+    private func closeWriteEndOnQueue() {
+        guard !writeEndClosed else { return }
+        writeEndClosed = true
+        writeEnd.close()
     }
 }
 
@@ -809,7 +835,7 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
     private var bufferedBytes = 0
     private var task: URLSessionDataTask?
     private var session: URLSession?
-    private var uploadStream: InputStream?
+    private var uploadPump: BoundPairUploadPump?
     private var finished = false
     private var bodyProductionSuspended = false
     private var terminalError: Error?
@@ -818,23 +844,23 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         _ request: URLRequest, bodyPump: BoundPairUploadPump? = nil
     ) async throws -> (HTTPURLResponse, Body, StreamingUpstreamTask) {
         let bridge = StreamingUpstreamTask()
-        bridge.adoptUploadStream(request.httpBodyStream)
+        bridge.adoptUploadPump(bodyPump)
         bodyPump?.start(onSourceFailure: { [weak bridge] in bridge?.cancel() })
         let response = try await bridge.response(for: request)
         let body = Body(unfolding: { try await bridge.nextBodyChunk() })
         return (response, body, bridge)
     }
 
-    /// Records the body stream before the task exists so every teardown path closes the read end,
-    /// severing the bound pair even when the request fails before URLSession opens the stream.
-    private func adoptUploadStream(_ stream: InputStream?) {
+    /// Records the pump before the task exists so every teardown path stops the producer and closes
+    /// the pair's write end even when URLSession never opens the read end.
+    private func adoptUploadPump(_ pump: BoundPairUploadPump?) {
         lock.lock()
         guard !finished else {
             lock.unlock()
-            stream?.close()
+            pump?.cancel()
             return
         }
-        uploadStream = stream
+        uploadPump = pump
         lock.unlock()
     }
 
@@ -930,9 +956,7 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
     fileprivate func cancel() {
         lock.lock()
         let task = self.task
-        let uploadStream = self.uploadStream
         lock.unlock()
-        uploadStream?.close()
         complete(CancellationError())
         task?.cancel()
     }
@@ -991,8 +1015,8 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         bodyContinuation = nil
         let session = self.session
         self.session = nil
-        let uploadStream = self.uploadStream
-        self.uploadStream = nil
+        let uploadPump = self.uploadPump
+        self.uploadPump = nil
         bodyProductionSuspended = false
         task = nil
         lock.unlock()
@@ -1007,7 +1031,7 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         } else {
             body?.resume(returning: nil)
         }
-        uploadStream?.close()
+        uploadPump?.cancel()
         session?.finishTasksAndInvalidate()
     }
 }

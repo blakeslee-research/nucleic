@@ -58,10 +58,10 @@ struct RootView: View {
     /// Whether the trailing swipe offers Delete beside Archive — dropped when the column is too
     /// narrow to fit both buttons without clipping.
     ///
-    /// A latched boolean rather than the raw width on purpose: changing a row's swipe action set
-    /// while that row sits swiped open is one of the things AppKit throws on (see
-    /// ``afterSwipeDismissal``), and gating directly on live geometry re-evaluated the set on every
-    /// drag tick — so a column parked near the threshold flipped it continuously.
+    /// A latched boolean rather than the raw width on purpose: on systems where sidebar swipes are
+    /// enabled, changing a row's action set while it sits open is one of the things AppKit throws
+    /// on. Gating directly on live geometry re-evaluated the set on every drag tick, so a column
+    /// parked near the threshold flipped it continuously.
     @State private var showsDeleteSwipeAction = false
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
@@ -1402,51 +1402,23 @@ struct RootView: View {
                     Task { await store.deleteSession(summary) }
                 }
             }
-            // Both edges route their work through `afterSwipeDismissal` — each of these actions
-            // pulls its own row out from under the swipe that invoked it, which AppKit throws on
-            // if it lands before the row finishes closing.
-            //
-            // A tombstone has no leading action at all, so it also drops `allowsFullSwipe`: a full
-            // swipe commits the first button in the set, and on an empty set there isn't one.
-            .swipeActions(edge: .leading, allowsFullSwipe: summary.movedTo == nil) {
-                // Favoriting a moved-away tombstone (mesh P5) would no-op (no controller) — omit it.
-                if summary.movedTo == nil {
-                    Button {
-                        afterSwipeDismissal {
-                            Task { await store.setSessionFavorite(summary, !summary.favorite) }
-                        }
-                    } label: {
-                        Label(summary.favorite ? "Unfavorite" : "Favorite",
-                              systemImage: summary.favorite ? "star.slash" : "star")
+            .modifier(SidebarSessionSwipeActions(
+                enabled: SidebarSwipeActionPolicy.actionsEnabled,
+                summary: summary,
+                showsDelete: showsDeleteSwipeAction,
+                favoriteAction: {
+                    afterSwipeDismissal {
+                        Task { await store.setSessionFavorite(summary, !summary.favorite) }
                     }
-                    .tint(.yellow)
-                }
-            }
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                // In a narrow sidebar both buttons can't fit, so the second one
-                // (Delete) clips off-screen. Keep only Archive there; Delete is
-                // still reachable from the context menu. Latched with hysteresis rather than read
-                // from the live width — see `showsDeleteSwipeAction`.
-                if showsDeleteSwipeAction {
-                    Button(role: .destructive) {
-                        afterSwipeDismissal { Task { await store.deleteSession(summary) } }
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+                },
+                archiveAction: {
+                    afterSwipeDismissal {
+                        Task { await store.setSessionArchived(summary, !summary.archived) }
                     }
-                }
-                // A moved tombstone can't be (un)archived from here — it lives on another Mac.
-                if summary.movedTo == nil {
-                    Button {
-                        afterSwipeDismissal {
-                            Task { await store.setSessionArchived(summary, !summary.archived) }
-                        }
-                    } label: {
-                        Label(summary.archived ? "Unarchive" : "Archive",
-                              systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
-                    }
-                    .tint(.gray)
-                }
-            }
+                },
+                deleteAction: {
+                    afterSwipeDismissal { Task { await store.deleteSession(summary) } }
+                }))
     }
 
     /// A sidebar row for a Covalence chat still waiting for a runner (item 5): a globe, the queued
@@ -1491,6 +1463,55 @@ struct RootView: View {
             } label: {
                 Label("Cancel", systemImage: "xmark.circle")
             }
+        }
+    }
+}
+
+/// Installs the sidebar's convenience swipe surface only on AppKit versions where its row-action
+/// animation is safe. All three commands remain available from `sessionRow`'s context menu when
+/// this modifier returns `content` unchanged.
+private struct SidebarSessionSwipeActions: ViewModifier {
+    let enabled: Bool
+    let summary: SessionSummary
+    let showsDelete: Bool
+    let favoriteAction: () -> Void
+    let archiveAction: () -> Void
+    let deleteAction: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                // A tombstone has no leading action at all, so it also drops `allowsFullSwipe`: a
+                // full swipe commits the first button in the set, and an empty set has no button.
+                .swipeActions(edge: .leading, allowsFullSwipe: summary.movedTo == nil) {
+                    if summary.movedTo == nil {
+                        Button(action: favoriteAction) {
+                            Label(summary.favorite ? "Unfavorite" : "Favorite",
+                                  systemImage: summary.favorite ? "star.slash" : "star")
+                        }
+                        .tint(.yellow)
+                    }
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    // In a narrow sidebar both buttons cannot fit. Delete stays in the context
+                    // menu, and this value is latched with hysteresis while swipes are supported.
+                    if showsDelete {
+                        Button(role: .destructive, action: deleteAction) {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                    if summary.movedTo == nil {
+                        Button(action: archiveAction) {
+                            Label(summary.archived ? "Unarchive" : "Archive",
+                                  systemImage: summary.archived
+                                    ? "tray.and.arrow.up" : "archivebox")
+                        }
+                        .tint(.gray)
+                    }
+                }
+        } else {
+            content
         }
     }
 }
