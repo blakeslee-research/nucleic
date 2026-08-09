@@ -3539,11 +3539,15 @@ struct SessionDetailView: View {
             // attachments) and can be cancelled individually; they still send as one combined turn.
             if let queued = session?.queuedMessages, !queued.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    // Keep Interject beside the oldest queued message. An overlay anchored to the
-                    // stack tracked its bottom edge as later messages arrived, leaving the first
-                    // pill needlessly short and putting the action beside the last one instead.
+                    // Earlier messages move up as follow-ups arrive; keep their pills on ordinary
+                    // queue rows and anchor Interject to the stable bottom row beside the newest
+                    // message. With one queued message, that message is both oldest and newest.
+                    ForEach(queued.dropLast()) { message in
+                        queuedMessageBar(message)
+                            .padding(.trailing, sendButtonWidth + 8)
+                    }
                     HStack(alignment: .center, spacing: 8) {
-                        queuedMessageBar(queued[0])
+                        queuedMessageBar(queued[queued.index(before: queued.endIndex)])
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if store.openHostID == nil {
                             Button("Interject") {
@@ -3555,10 +3559,6 @@ struct SessionDetailView: View {
                             .tint(Color(hue: 0.0, saturation: 0.52, brightness: 0.72))
                             .help("Interject: interrupt the current run and send the queued messages now")
                         }
-                    }
-                    ForEach(queued.dropFirst()) { message in
-                        queuedMessageBar(message)
-                            .padding(.trailing, sendButtonWidth + 8)
                     }
                 }
             }
