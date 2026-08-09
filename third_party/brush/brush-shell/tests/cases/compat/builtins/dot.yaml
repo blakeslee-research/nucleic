@@ -11,6 +11,16 @@ cases:
       . script.sh
       echo "var: ${var}"
 
+  - name: "Dot searches PATH for git setup scripts"
+    test_files:
+      - path: "git-core/git-sh-setup"
+        contents: |
+          require_work_tree() { echo "sourced git setup"; }
+    stdin: |
+      PATH="$PWD/git-core:$PATH"
+      . git-sh-setup
+      require_work_tree
+
   - name: "Basic source usage"
     test_files:
       - path: "script.sh"
